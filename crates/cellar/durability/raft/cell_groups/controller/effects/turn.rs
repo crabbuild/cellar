@@ -146,15 +146,16 @@ pub(super) async fn run(
     // slot is retained. If that is the only possible due work, do not compete
     // with foreground writers for a fresh barrier and SQL scan first.
     // This is only a scheduling omission, never execution or output authority.
+    // A skipped turn marks the slots, so their next release wakes discovery
+    // instead of waiting for the effect interval.
     // Independent alarm capabilities, possible KV payload retirement and any
     // binding/outbox/inbox work keep the ordinary scan; its exact callback
     // check and atomic slot admission remain below as well.
     if native_callback_only(&registration.class, execution.cell().effects)
-        && (shared
+        && shared
             .callback_cells
-            .contains(&cell)
+            .blocks(&cell)
             .map_err(Error::Runtime)?
-            || shared.callback_cells.is_full().map_err(Error::Runtime)?)
     {
         return Ok(false);
     }
@@ -256,7 +257,7 @@ pub(super) async fn run(
     if native_callback
         && shared
             .callback_cells
-            .contains(&cell)
+            .blocks(&cell)
             .map_err(Error::Runtime)?
     {
         return Ok(false);
