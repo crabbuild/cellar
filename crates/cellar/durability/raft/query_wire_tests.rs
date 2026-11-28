@@ -2320,7 +2320,9 @@ fn command_origin_refusal_is_bound_to_body_request_and_channel() {
         route().for_command().unwrap(),
         route().for_command_probe().unwrap(),
         route().for_receipt().unwrap(),
+        route().for_enrollment().unwrap(),
     ] {
+        let enrollment = route.is_enrollment();
         let request = RequestHead::new(route.clone(), 7, body);
         let head = request_head(&auth, &[3; 32], &request, body, &options).unwrap();
         let denied = command_origin_refusal_body(&request).unwrap();
@@ -2332,6 +2334,15 @@ fn command_origin_refusal_is_bound_to_body_request_and_channel() {
             verified.verify(denied),
             Err(TransportError::CommandOriginRefused)
         );
+        if enrollment {
+            // A signed read denial still cannot turn an uncertain creation
+            // into non-admission under the enrollment request tag.
+            let read = response_head(&auth, &[3; 32], &request, &head.tag, READ_REFUSED, &options)
+                .unwrap();
+            let read =
+                read_response(&read, &auth, &[3; 32], &request, &head.tag, &options).unwrap();
+            assert_eq!(read.verify(READ_REFUSED), Err(TransportError::Protocol));
+        }
         assert_eq!(
             TransportError::CommandOriginRefused.for_read(),
             TransportError::CommandOriginRefused
@@ -2374,7 +2385,6 @@ fn command_origin_refusal_cannot_change_other_purposes() {
         route().for_event_command().unwrap(),
         route().for_event_query().unwrap(),
         route().for_binding_retirement().unwrap(),
-        route().for_enrollment().unwrap(),
         route().for_name().unwrap(),
     ] {
         let request = RequestHead::new(route, 7, body);
