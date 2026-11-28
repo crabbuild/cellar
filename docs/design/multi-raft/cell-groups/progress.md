@@ -23638,3 +23638,58 @@ remaining failures are expired SQL dequeue, joint membership authority (two),
 stale-pending settlement (two) and remote enrollment over TLS. The three new
 CG-13 cases pass with an in-memory store, and the 225 filtered library tests
 pass.
+
+## Native execution failure triage — 2026-11-28
+
+Source: main `f2a148bf1` (#202). The six remaining `native_cell_groups_execution`
+failures were reproduced and traced:
+
+- **Joint membership demotion (two cases): fixed.** `selected_leader` accepted
+  either joint voter set (`JointConfig::contains`), although its comment
+  required incoming membership. During a joint demotion the outgoing-only
+  leader therefore stayed application-ready. It admitted commands and issued
+  execution authority, which the already revoked execution fence then refused
+  at check time; it also served leader read barriers and could prepare park.
+  Application readiness in `status_at` now also requires `incoming_voter()`.
+  Protocol control is unchanged, so the outgoing leader still finishes Joint.
+  Both cases and the other ten membership cases pass.
+- **Expired SQL dequeue and retained pending producer (three cases): outdated
+  test premise.** Each holds a background apply in its page directory sync and
+  expects other SQL work on the single worker to queue behind it. Since #174,
+  physical apply runs as bounded blocking work outside the SQL worker, so that
+  work is dequeued at once. In the expired case the command executes before
+  its deadline, and only its settlement then waits behind the held apply's
+  per-worker completion lane. In the pending cases reconciliation runs at once
+  and conservatively reports `Uncertain`. Neither violates the safety oracles;
+  the tests need a blocker that genuinely occupies the SQL worker.
+- **Remote enrollment over TLS: protocol mismatch.** #167 made a peer unable to
+  turn an uncertain write into non-admission: read and empty refusals decode as
+  `Protocol` on mutation routes, and only command, probe and receipt routes may
+  carry the signed `COMMAND_ORIGIN_REFUSED` observation. Enrollment is not
+  included, so a missing write grant drops the connection and the client sees an
+  opaque TLS close instead of the typed refusal the #174 test expects. The test's
+  ambiguity and no-execution oracles still hold. Resolved below by extending the
+  signed origin refusal to enrollment routes.
+
+Checks on this source with the readiness fix: `native_cell_groups_execution`
+passes 293 of 297, leaving only the four cases above; hibernate passes 7/7; the
+126 cell-group library tests and strict all-target Clippy pass. Two failures in
+other targets reproduce unchanged on `f2a148bf1` without the fix on this host,
+so they are not caused by it: `split_merge_under_writes` (cached native handles
+miss the merged route before their host stops, with varying intermediate
+deadlines) and `saturated_query_peer_refuses_and_expires_queued_work` (a queued
+query receives `Overloaded`). They are not diagnosed here.
+
+Enrollment now carries the signed command-origin refusal. Enrollment already
+passes the namespace write-grant check, which returns `CommandOriginRefused`, so
+adding it to `command_origin_refusal_allowed` covers both the server's signed
+reply and the client's decoding. The observation remains distinct from mutation
+disposition: it never settles an earlier uncertain creation. Read and empty
+refusals still decode as `Protocol` on enrollment, and the wire tests now cover
+both. The remote enrollment case expects `CommandOriginRefused` with ambiguity
+retained. Event commands, event and queue queries and binding retirement also
+require the command grant without this signed refusal; they are unchanged.
+With both changes, 169 wire and cell-group library tests pass, including the
+updated origin-refusal cases. `native_cell_groups_execution` passes 294 of 297,
+leaving only the three outdated-premise cases, and strict all-target Clippy
+passes.

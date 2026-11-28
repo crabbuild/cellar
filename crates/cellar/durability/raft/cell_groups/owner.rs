@@ -1071,11 +1071,16 @@ impl CellGroupOwner {
                     .committed
                     .max(cache.hard_state.commit),
             ),
+            // Application readiness, which admits commands, execution authority,
+            // leader reads and park preparation, requires incoming membership.
+            // An outgoing-only leader may still finish Joint through protocol
+            // control, but it is not an application leader meanwhile.
             ready: !self.managed_recovery_fenced
                 && !self.park_fenced()
                 && self.pending_seal.is_none()
                 && self.current.marker().is_active()
-                && self.protocol_ready(cache),
+                && self.protocol_ready(cache)
+                && self.incoming_voter(),
         }
     }
 
@@ -1242,8 +1247,10 @@ impl CellGroupOwner {
     }
 
     fn selected_leader(&self, cache: &crate::raft::cache::CachedGroup) -> bool {
-        // Configuration control can finish Joint under its outgoing leader.
-        // Application readiness and captured authority require incoming membership.
+        // Configuration control can finish Joint under its outgoing leader, so
+        // this accepts either voter set. Application readiness (`status_at`)
+        // and captured authority (`refresh_execution_fence`) also require
+        // incoming membership.
         self.node.raft.state == StateRole::Leader
             && self.node.raft.lead_transferee.is_none()
             && self

@@ -90,10 +90,12 @@ pub(crate) async fn remote_enrollment() -> Result<()> {
             .await
             .err()
             .context("missing write grant must refuse")?;
+        // The namespace write-grant check returns a signed origin refusal,
+        // distinct from both read denial and an opaque disconnect.
         assert!(
             matches!(
                 denied.cause.as_ref(),
-                CellDispatchError::Transport(TransportError::Refused)
+                CellDispatchError::Transport(TransportError::CommandOriginRefused)
             ),
             "{denied:?}"
         );

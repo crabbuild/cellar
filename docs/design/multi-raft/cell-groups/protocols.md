@@ -238,6 +238,9 @@ before initialization. Its admitted controller owner survives disconnect,
 revocation and response deadline. Return only the exact committed creation record,
 including the original enrollment image after later mutations. That record is not
 a current-version token. Conflicting creation/incarnation refuses without replay.
+An origin without the namespace write grant receives the signed command-origin
+refusal, as a command does. It settles no earlier uncertain creation, and read
+or empty refusals still cannot decode on an enrollment request.
 
 Standalone receipt lookup has its own authenticated purpose and requires the
 explicit command-origin grant. Read permission alone cannot inspect command
