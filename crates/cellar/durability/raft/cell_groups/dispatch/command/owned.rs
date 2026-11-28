@@ -51,6 +51,21 @@ impl CellCommandInvocation {
         self.origin.is_some()
     }
 
+    /// Whether this group's recent settle times predict that a write submitted
+    /// now would outlive the command's deadline. None of this node's writes
+    /// settling there means no prediction, so an idle group always admits.
+    fn settle_misses_deadline(
+        &self,
+        runtime: &CellGroupRuntime,
+        group: &cellar_logic::cell_group::GroupHistory,
+    ) -> Result<bool, CellDispatchError> {
+        let Some(bound) = runtime.settle_bound_ms(group) else {
+            return Ok(false);
+        };
+        let now = self.dispatcher.domain.mono_ms().map_err(|_| closed())?;
+        Ok(now.saturating_add(bound) >= self.session.deadline_ms())
+    }
+
     pub(super) fn expired(&self) -> Result<bool, CellDispatchError> {
         Ok(self.dispatcher.domain.mono_ms().map_err(|_| closed())? >= self.session.deadline_ms())
     }
@@ -259,6 +274,18 @@ impl CellCommandInvocation {
         {
             return Err(CellDispatchError::Runtime(RuntimeError::NotFound));
         }
+        // Refuse before any preparation when this group's recent settle times
+        // already predict a missed deadline. Nothing has been prepared, so the
+        // refusal is definite and costs no SQL work on a forwarded retry.
+        if self.settle_misses_deadline(runtime, &attempt.route().history)? {
+            runtime.log().performance().increment(
+                crate::raft::performance::Counter::CellCommandDeadlineRefusals,
+                1,
+            );
+            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                CommandFailure::Overloaded,
+            )));
+        }
         self.dispatched = true;
         // Unlike the response-facing phase API, do not drop this SQL waiter at
         // the response deadline. It carries the exact preparation or refusal.
@@ -277,6 +304,27 @@ impl CellCommandInvocation {
             }
             Err(error) => return Err(error),
         }
+        // Once submitted, a write that outlives its deadline has an ambiguous
+        // outcome. Refuse while it is still definite when this group's recent
+        // settle times predict a miss. Only an exact cancellation proof refuses;
+        // an uncancellable preparation continues as before. An idle group has
+        // no estimate, so a drained backlog always admits and samples again.
+        let group = attempt.route().history;
+        if self.settle_misses_deadline(runtime, &group)?
+            && self.cancel_unsubmitted(progress).await?
+        {
+            performance.increment(
+                crate::raft::performance::Counter::CellCommandDeadlineRefusals,
+                1,
+            );
+            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                CommandFailure::Overloaded,
+            )));
+        }
+        let settling = runtime.start_settle(
+            group,
+            self.dispatcher.domain.mono_ms().map_err(|_| closed())?,
+        );
         let accepted = performance
             .measure(
                 crate::raft::performance::Operation::CellCommandSubmit,
@@ -289,12 +337,23 @@ impl CellCommandInvocation {
             .as_mut()
             .ok_or(CellDispatchError::Invalid("missing origin"))?
             .submitted = true;
-        performance
+        let settled = performance
             .measure(
                 crate::raft::performance::Operation::CellCommandSettle,
                 self.settle_owned(runtime, accepted.as_ref(), progress),
             )
-            .await
+            .await;
+        let outcome = match &settled {
+            Ok(_) => crate::raft::cell_groups::runtime::Settled::Completed,
+            Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)) => {
+                crate::raft::cell_groups::runtime::Settled::DeadlineExceeded
+            }
+            Err(_) => crate::raft::cell_groups::runtime::Settled::Other,
+        };
+        if let Ok(now) = self.dispatcher.domain.mono_ms() {
+            settling.finish(outcome, now);
+        }
+        settled
     }
 
     async fn submit_owned(

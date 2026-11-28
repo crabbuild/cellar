@@ -8,8 +8,10 @@ mod park_deadlines;
 mod read_cohort;
 pub(super) mod reads;
 mod retirement;
+mod settle;
 mod worker;
 use leadership::LeadershipBatch;
+pub(in crate::raft::cell_groups) use settle::Settled;
 
 use super::{
     hibernate::{ParkAcknowledgement, ParkPreparation, ParkPrepareRequest},
@@ -142,6 +144,8 @@ struct Handle {
     closing: Arc<AtomicBool>,
     terminal: Arc<Terminal>,
     stop: Arc<Notify>,
+    /// Leader-local settle estimates for deadline-aware write admission.
+    settles: Arc<settle::Estimates>,
 }
 
 enum Command {
@@ -355,6 +359,7 @@ impl CellGroupRuntime {
                 closing: closing.clone(),
                 terminal: terminal.clone(),
                 stop: stop.clone(),
+                settles: Arc::default(),
             }),
         };
         let worker_domain = domain.clone();
@@ -1181,6 +1186,25 @@ impl CellGroupRuntime {
         self.call(Some(history), Command::ReadIndex(context), bytes + 4096)
             .await
             .map(|_| ())
+    }
+
+    /// Track one submitted write of this node until it settles. The guard only
+    /// feeds [`Self::settle_bound_ms`]; it grants no authority and proves nothing.
+    pub(in crate::raft::cell_groups) fn start_settle(
+        &self,
+        history: GroupHistory,
+        now_ms: u64,
+    ) -> settle::Settling {
+        self.inner.settles.start(history, now_ms)
+    }
+
+    /// Predicted upper bound on a new write's settle time in `history`, or None
+    /// while no other submitted write from this node is settling there.
+    pub(in crate::raft::cell_groups) fn settle_bound_ms(
+        &self,
+        history: &GroupHistory,
+    ) -> Option<u64> {
+        self.inner.settles.bound_ms(history)
     }
 
     pub async fn complete_apply(

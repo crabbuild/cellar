@@ -164,3 +164,24 @@ fn dequeued_group_returns_on_its_next_observation() -> anyhow::Result<()> {
     assert!(manager.waiting.contains(&(10, follower)));
     Ok(())
 }
+
+#[test]
+fn released_callback_slot_skips_the_remaining_interval() {
+    let mut manager = Manager {
+        next_at: 5_000,
+        ..Default::default()
+    };
+    manager.callback_released(1_000);
+    assert_eq!(manager.next_at, 1_000);
+    // A release never postpones an earlier turn.
+    manager.callback_released(2_000);
+    assert_eq!(manager.next_at, 1_000);
+    // A running turn sets the next time when it completes; the controller
+    // defers the release until then.
+    manager.next_at = 5_000;
+    manager
+        .jobs
+        .push(Box::pin(futures_util::future::pending::<Completed>()));
+    manager.callback_released(1_000);
+    assert_eq!(manager.next_at, 5_000);
+}

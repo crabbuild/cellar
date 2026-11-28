@@ -23509,7 +23509,7 @@ formal cases are now complete.
 
 ## Native execution progress — 2026-11-28
 
-Two deterministic native failures were fixed on PR #197:
+Two deterministic native failures were fixed in #201 (follow-ups to #197):
 
 - Fair admission: the completed receipt keeps its active-cell lease until
   dropped, and resume now waits for the worker to publish the prepared command
@@ -23523,3 +23523,118 @@ Two deterministic native failures were fixed on PR #197:
 from 284/13/2 in the earlier CI run). Remaining: expired SQL dequeue (1),
 joint membership authority timing (2), stale-pending settlement semantics (2)
 and remote enrollment/TLS (1). No assertions were weakened or cases skipped.
+
+## Overload refusal, callback wake and parallel apply — 2026-11-28 follow-up
+
+Source: main `a60ec71aa` (#200, the same tree as `5e572d84e`) plus the changes
+below, uncommitted when measured. Topology as above: three 1-vCPU/2-GiB RF3 voters,
+three groups and real RustFS in the internal-SSD Colima VM. The host was much
+quieter than for the record above. Raft log syncs averaged 0.7–1.9 ms rather
+than 5.5–6.2 ms, so absolute rates are not comparable with that record; only the
+matched comparisons below are.
+
+Source changes:
+
+- **Callback-slot wake.** An effect turn that skips native callback work because
+  its cell or every slot is held marks the slots. The slot's release notifies
+  the controller, which starts the next effect turn without waiting for the
+  effect interval. A release during a running turn applies when that turn
+  completes. Admission still acquires slots atomically.
+- **Deadline-aware refusal.** Before a prepared owned command is submitted, its
+  leader compares the remaining deadline with a per-group settle estimate built
+  from this node's submitted writes: the smoothed settle time plus four mean
+  deviations, as in RFC 6298. While other writes are still settling and the
+  estimate reaches the deadline, an exact cancellation proof seals the
+  preparation and the caller receives a definite `Overloaded`, counted by
+  `cell_command_deadline_refusals`. A group with no settling write never refuses.
+- **Parallel group apply in the primitive harness.** Physical apply already runs
+  as bounded blocking work admitted by the SQL pool's apply bank, not on the SQL
+  worker. The perf profile nonetheless tied `max_parallel_apply` to its single
+  SQL worker, so each node applied one group's entry at a time across its three
+  groups. The primitive harness now lets all three groups apply in parallel, and
+  `--max-parallel-apply` restores the old limit for comparisons.
+
+A prototype that published two prepared, committed cell edits with one root
+write was withdrawn. `ReplicaLog` requires each root write's base to be the
+selected root and its position to be the next applied index, and a persistence
+cohort accepts one write per group. The prototype also kept a second reference
+to the successor's apply reservation, which broke the uniquely held cached
+permit that successor reuse depends on: six existing prefetch tests failed with
+`Refused(Overloaded)`. After its removal the 16 prefetch cases pass again.
+
+Matched comparisons on one executable, interleaved, 10-second windows at
+concurrency 4 and 16, Raft Quorum. Every run verified exact readback or exact
+Queue delivery:
+
+| Case | Arm | Writes/s, C4 | Writes/s, C16 | Write p99 ms, C16 | Settle mean ms |
+| --- | --- | --- | --- | --- | --- |
+| SQL | one group at a time | 164, 112 | 145, 41 | 581, 1204 | 53, 103 |
+| SQL | three groups in parallel | 168, 182 | 189, 198 | 325, 223 | 33, 30 |
+| KV | one group at a time | 63, 181 | 83, 167 | 605, 280 | 98, 43 |
+| KV | three groups in parallel | 94, 184 | 220, 214 | 182, 221 | 37, 30 |
+
+The second one-group SQL round and the first one-group KV round coincided with
+a host compile (load 21). In the quiet rounds, parallel apply raised C16 write
+throughput by 28–37 %, lowered C16 p99 by 21–62 % and halved the mean settle
+time, with no change at C4.
+
+The callback-slot wake made no measurable difference to Queue Quorum. With the
+same default limits, Queue drain was 248–269 messages/s at C4 and 208–217 at
+C16 for this source, against 268–271 and 216–227 for PR #200's scheduler. No
+write in these windows met the deadline-refusal condition, so its counter stayed
+at zero; the load harness also records a definite refusal as an unconfirmed
+write and stops that worker, so it cannot yet show the refusal's benefit.
+
+The full 30-second, two-repetition matrix at concurrency 1/4/16 then ran on
+the same internal-SSD VM against the `cand3` executable (this source before the
+pre-preparation refusal check) with all three groups applying in parallel.
+Host load stayed at 3–7. Rates are per repetition in run order:
+
+| Case | Result | Writes/s, C1/4/16 | Write p99 ms, C1/4/16 | Reads/s, C1/4/16 | Read p99 ms, C1/4/16 |
+| --- | --- | --- | --- | --- | --- |
+| SQL raft-quorum | PASS | 107, 61 / 137, 98 / 144, 124 | 15, 34 / 70, 97 / 251, 282 | 563, 518 / 1291, 1239 / 1632, 1706 | 3, 4 / 7, 7 / 26, 23 |
+| SQL raft-s3 | PASS | 20, 14 / 40, 32 / 70, 67 | 94, 130 / 236, 210 / 597, 531 | 592, 553 / 1380, 1299 / 1853, 1856 | 3, 3 / 6, 7 / 20, 20 |
+| KV raft-quorum | PASS | 108, 80 / 144, 119 / 157, 142 | 16, 22 / 68, 80 / 300, 310 | 619, 572 / 1446, 1336 / 1837, 1838 | 3, 3 / 6, 7 / 22, 23 |
+| KV raft-s3 | PASS | 20, 15 / 39, 36 / 77, 68 | 98, 163 / 240, 239 / 416, 485 | 265, 141 / 602, 572 / 960, 974 | 7, 28 / 12, 12 / 33, 29 |
+| Queue raft-quorum | FAIL (store) | — | — | — | — |
+| Queue raft-s3 | FAIL (store) | — | — | — | — |
+
+Every SQL and KV window verified exact readback. Both Queue cases failed when
+the VM's 40-GiB disk filled with 33 GiB of retained run volumes. RustFS then
+returned HTTP 500 for the nodes' conditional node-lease writes. All three nodes
+logged each write as ambiguous, fenced with `NodeLeaseExpired` and exited
+before serving further; the next case's store could not start. This is
+environment capacity, not a Cellar result, and Queue at 30 seconds remains
+unmeasured.
+
+Checks on the final source, with incremental compilation off after an
+incremental-cache compiler panic: strict locked
+`cargo clippy -p cellar --all-targets --all-features -- -D warnings`, formatting,
+module layout, documentation, native-dependency and the 345 perf-tool Python
+tests pass. 225 filtered library tests (cell groups, performance, host SQL,
+query wire and versions), including the settle-estimate, slot-wake and
+scheduler cases, pass. So do the 9 contract tests and the 11 effects cases;
+the two RustFS effects cases were not run. `native_cell_groups_execution`
+passes 285 of 297, including all 16 prefetch cases. The same 12 failures
+(automatic query routing, joint membership demotion, retained producer
+resume, fair shared-group admission, remote enrollment and expired-command
+dequeue) reproduce on clean pre-change sources `5e572d84e` and `4ea355ce1` on
+this host, so they predate this change; they are not diagnosed here. The
+managed daemon fault suites were not rerun on this source.
+
+After merging #201 (local-first automatic queries, fair-admission
+synchronization and the six CG-13 formal cases), main itself failed
+`cargo format --check` and strict Clippy on `native_cell_groups_disaster`. The
+path-anchored formal module loads the archive-recovery fixtures' support tree a
+second time, which is reported as 107 `clippy::duplicate_mod` errors. Eight
+fixture functions also exposed the private `formal::Cluster` through
+`pub(crate)` signatures. This branch adds the missing declaration spacing,
+declares the formal module's duplicate support modules as an expected lint with
+its reason, and gives those eight functions the visibility of their parent
+module. With CI's `--all-targets --all-features -- -D warnings --force-warn
+dead_code` flags, strict Clippy for `cellar` then passes. On the merged source
+`native_cell_groups_execution` passes 291 of 297, matching #201's record. The six
+remaining failures are expired SQL dequeue, joint membership authority (two),
+stale-pending settlement (two) and remote enrollment over TLS. The three new
+CG-13 cases pass with an in-memory store, and the 225 filtered library tests
+pass.

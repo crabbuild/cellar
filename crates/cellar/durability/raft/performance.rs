@@ -332,9 +332,10 @@ pub(crate) enum Counter {
     CellApplyPrefetchNoSuccessor,
     CellApplyPrefetchAdmissionRefusals,
     CellApplyPrefetchSkipped,
+    CellCommandDeadlineRefusals,
 }
 
-const COUNTERS: [Counter; 88] = [
+const COUNTERS: [Counter; 89] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -423,6 +424,7 @@ const COUNTERS: [Counter; 88] = [
     Counter::CellApplyPrefetchNoSuccessor,
     Counter::CellApplyPrefetchAdmissionRefusals,
     Counter::CellApplyPrefetchSkipped,
+    Counter::CellCommandDeadlineRefusals,
 ];
 
 impl Counter {
@@ -436,6 +438,7 @@ impl Counter {
             Self::SqlPrivateOpenRefusals => "sql_private_open_refusals",
             Self::CellCommandSubmissionRejections => "cell_command_submission_rejections",
             Self::CellCommandSettlementOverloads => "cell_command_settlement_overloads",
+            Self::CellCommandDeadlineRefusals => "cell_command_deadline_refusals",
             Self::CellIngressSequenceHints => "cell_ingress_sequence_hints",
             Self::CellApplyPreparedPairs => "cell_apply_prepared_pairs",
             Self::CellApplyPrefetchHits => "cell_apply_prefetch_hits",

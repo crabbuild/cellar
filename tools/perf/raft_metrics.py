@@ -176,6 +176,7 @@ COUNTERS = CHECKPOINT_COUNTERS + (
     'cell_apply_prefetch_no_successor',
     'cell_apply_prefetch_admission_refusals',
     'cell_apply_prefetch_skipped',
+    'cell_command_deadline_refusals',
 )
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.

@@ -35,6 +35,13 @@ pub use source_fixture::runtime_fixture::catalog_fault;
 #[path = "support/cell_group_managed_process.rs"]
 mod process;
 
+// The path-anchored formal module gives the shared archive-recovery fixtures
+// their own support tree, which this target also loads for its managed
+// fixtures. Each load is a separate module instance.
+#[expect(
+    clippy::duplicate_mod,
+    reason = "formal CG-13 cases instantiate the archive recovery fixtures with their own support modules"
+)]
 mod formal;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

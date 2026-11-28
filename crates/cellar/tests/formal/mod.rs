@@ -35,6 +35,7 @@ pub(super) use disaster_fixture::{
     all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with, cancel_import, import,
     resume, topology_wins,
 };
+
 pub(super) fn backend(case: &str, rooted: bool) -> Result<Arc<dyn object_store::ObjectStore>> {
     if std::env::var_os("CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT").is_some() {
         rustfs::store(case, rooted)

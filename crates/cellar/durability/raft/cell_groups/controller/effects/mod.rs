@@ -356,6 +356,15 @@ impl Manager {
         self.jobs.next().await
     }
 
+    /// A callback slot that a skipped turn waited for was released: start the
+    /// next idle turn without waiting for the effect interval. A running turn
+    /// sets the next time on completion, so the caller defers this until then.
+    pub fn callback_released(&mut self, now: u64) {
+        if !self.running() {
+            self.next_at = self.next_at.min(now);
+        }
+    }
+
     pub fn complete(&mut self, completed: Completed, shared: &Shared) {
         if let Some(cell) = completed.cell {
             if self.hints.contains_key(&completed.group) {

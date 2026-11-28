@@ -11,7 +11,13 @@ use std::sync::MutexGuard;
 /// Only active callbacks retain entries. A response timeout cannot release the
 /// cell while its physical invocation or result still retains node admission.
 /// The slot count is fixed at controller start by `max_callbacks`.
-pub(super) struct CallbackCells(Mutex<Vec<Option<CellHistory>>>);
+pub(super) struct CallbackCells {
+    slots: Mutex<Vec<Option<CellHistory>>>,
+    /// An effect turn skipped native callback work because its cell or every
+    /// slot was retained. A later release then wakes the effect scheduler.
+    blocked: std::sync::atomic::AtomicBool,
+    released: tokio::sync::Notify,
+}
 
 pub(super) struct CallbackCell {
     cells: Arc<CallbackCells>,
@@ -20,31 +26,58 @@ pub(super) struct CallbackCell {
 
 impl CallbackCells {
     pub fn new(slots: usize) -> Self {
-        Self(Mutex::new(vec![None; slots]))
+        Self {
+            slots: Mutex::new(vec![None; slots]),
+            blocked: std::sync::atomic::AtomicBool::new(false),
+            released: tokio::sync::Notify::new(),
+        }
     }
 
+    #[cfg(test)]
     pub fn contains(&self, cell: &CellHistory) -> Result<bool, RuntimeError> {
         Ok(self
-            .0
+            .slots
             .lock()
             .map_err(|_| RuntimeError::Closed)?
             .iter()
             .any(|value| value.as_ref() == Some(cell)))
     }
 
-    /// Every slot is retained by an active callback. This is a scheduling
-    /// hint only: admission still acquires a free slot atomically.
-    pub fn is_full(&self) -> Result<bool, RuntimeError> {
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| RuntimeError::Closed)?
-            .iter()
-            .all(Option::is_some))
+    /// Native callback work for `cell` cannot be admitted now: the cell already
+    /// retains a callback or every slot is held. This is a scheduling hint only;
+    /// admission still acquires a free slot atomically. The mark is set before
+    /// the check, so a release that races it still wakes the scheduler, and a
+    /// check that finds capacity clears it.
+    pub fn blocks(&self, cell: &CellHistory) -> Result<bool, RuntimeError> {
+        self.blocked
+            .store(true, std::sync::atomic::Ordering::Release);
+        let blocked = {
+            let slots = self.slots.lock().map_err(|_| RuntimeError::Closed)?;
+            slots.iter().any(|value| value.as_ref() == Some(cell))
+                || slots.iter().all(Option::is_some)
+        };
+        if !blocked {
+            self.blocked
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        Ok(blocked)
+    }
+
+    /// Consume a skipped turn's mark. True means the next turn need not wait
+    /// for the effect interval.
+    pub fn take_blocked(&self) -> bool {
+        self.blocked
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Completes after a callback releases its slot. A release with no waiter
+    /// leaves one permit, so a release before this wait starts is not lost.
+    pub async fn released(&self) {
+        self.released.notified().await;
     }
 
     pub fn acquire(self: &Arc<Self>, cell: &CellHistory) -> Result<CallbackCell, RuntimeError> {
-        let mut cells = self.0.lock().map_err(|_| RuntimeError::Closed)?;
+        let mut cells = self.slots.lock().map_err(|_| RuntimeError::Closed)?;
         // Acquire the bounded callback slots first. Fixed metadata never
         // grows with idle cells, failed admissions or duplicate discoveries.
         if cells.iter().any(|value| value.as_ref() == Some(cell)) {
@@ -64,13 +97,17 @@ impl CallbackCells {
 
 impl Drop for CallbackCell {
     fn drop(&mut self) {
-        let mut cells = self.cells.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cells = self.cells.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = cells
             .iter_mut()
             .find(|value| value.as_ref() == Some(&self.cell))
         {
             *slot = None;
         }
+        drop(cells);
+        // Retention drops its byte permit before this cell, so the woken turn
+        // observes both released. Waking is advisory; admission still decides.
+        self.cells.released.notify_one();
     }
 }
 
@@ -263,7 +300,7 @@ mod tests {
             .collect();
         // Every configured slot is in use: a further cell refuses, and a
         // retained cell can never receive a second overlapping callback.
-        assert!(cells.is_full().unwrap());
+        assert!(cells.blocks(&history("e")).unwrap());
         assert!(matches!(
             cells.acquire(&history("e")),
             Err(RuntimeError::Overloaded)
@@ -273,9 +310,12 @@ mod tests {
             cells.acquire(&history("a")),
             Err(RuntimeError::Overloaded)
         ));
-        assert!(!cells.is_full().unwrap());
+        // A free slot admits a new cell but never a second callback for a
+        // retained one.
+        assert!(!cells.blocks(&history("e")).unwrap());
+        assert!(cells.blocks(&history("a")).unwrap());
         let reused = cells.acquire(&history("e")).unwrap();
-        assert!(cells.is_full().unwrap());
+        assert!(cells.blocks(&history("f")).unwrap());
         assert!(cells.contains(&history("e")).unwrap());
         assert!(!cells.contains(&history("b")).unwrap());
         drop(reused);
@@ -283,5 +323,35 @@ mod tests {
         assert!(cells.contains(&history("a")).unwrap());
         drop(held);
         assert!(!cells.contains(&history("a")).unwrap());
+    }
+
+    #[test]
+    fn released_slot_wakes_only_a_blocked_scheduler() {
+        use futures_util::FutureExt;
+        let history = |name: &str| CellHistory {
+            cluster: ClusterId::new([1; 16]).unwrap(),
+            namespace: NamespaceId::new([2; 16]).unwrap(),
+            incarnation: IncarnationId::new([3; 16]).unwrap(),
+            cell: cellar_logic::cell_group::CellId::new(name).unwrap(),
+        };
+        let cells = Arc::new(CallbackCells::new(1));
+        // Capacity clears the mark, so a later release does not wake.
+        assert!(!cells.blocks(&history("a")).unwrap());
+        let held = cells.acquire(&history("a")).unwrap();
+        assert!(!cells.take_blocked());
+        // A turn skips because every slot is held. The release that follows
+        // completes a wait started after it and reports the skipped turn once.
+        assert!(cells.blocks(&history("b")).unwrap());
+        drop(held);
+        assert!(cells.released().now_or_never().is_some());
+        assert!(cells.take_blocked());
+        assert!(!cells.take_blocked());
+        // One release leaves one permit; a second wait stays pending.
+        assert!(cells.released().now_or_never().is_none());
+        // A release without a skipped turn still consumes its notification
+        // without reporting blocked work.
+        drop(cells.acquire(&history("b")).unwrap());
+        assert!(cells.released().now_or_never().is_some());
+        assert!(!cells.take_blocked());
     }
 }

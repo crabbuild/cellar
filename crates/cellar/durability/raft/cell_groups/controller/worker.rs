@@ -50,6 +50,8 @@ pub(super) struct Worker {
     archives: archive::Manager,
     late_archives: archive::late::Manager,
     effects: effects::Manager,
+    /// A callback slot was released while an effect turn ran.
+    callback_released: bool,
     _checkpoint_routes: Vec<crate::raft::transport::CellGroupCheckpointRegistration>,
     removed_after: Option<GroupHistory>,
     removed_at: u64,
@@ -112,6 +114,7 @@ impl Worker {
             archives,
             late_archives: archive::late::Manager::default(),
             effects,
+            callback_released: false,
             _checkpoint_routes: checkpoint_routes,
             removed_after: None,
             removed_at: 0,
@@ -334,8 +337,21 @@ impl Worker {
                 .map_err(|_| CellGroupControllerError::Closed)?;
             let mut archive_capacity = self.archives.capacity_released();
             let capacity_armed = archive_capacity.is_some();
+            let callbacks = self.shared.callback_cells.clone();
             crate::asyncrt::select! {
                 _ = self.shared.stop.notified() => return Ok(()),
+                // Wake only after a turn skipped callback work; other releases
+                // consume their notification without changing the schedule.
+                _ = callbacks.released() => {
+                    if callbacks.take_blocked() {
+                        if self.effects.running() {
+                            self.callback_released = true;
+                        } else {
+                            let now = domain.mono_ms().map_err(|_| CellGroupControllerError::Closed)?;
+                            self.effects.callback_released(now);
+                        }
+                    }
+                },
                 group = async { archive_capacity.as_mut().expect("armed archive capacity").await }, if capacity_armed => {
                     let now = domain.mono_ms().map_err(|_| CellGroupControllerError::Closed)?;
                     self.archives.wake_capacity(group, now);
@@ -447,6 +463,10 @@ impl Worker {
                 Some(completed) = self.effects.next(), if self.effects.running() => {
                     if let Some(applier) = self.roster.get(&completed.group) { self.effects.register(applier)?; }
                     self.effects.complete(completed, &self.shared);
+                    if std::mem::take(&mut self.callback_released) {
+                        let now = domain.mono_ms().map_err(|_| CellGroupControllerError::Closed)?;
+                        self.effects.callback_released(now);
+                    }
                 }
                 completed = self.late_archives.next(), if self.late_archives.running() => {
                     self.late_archives.complete(completed, &mut self.archives, &self.shared);
