@@ -253,6 +253,11 @@ constant-time. `pin_cell` selects a coherent leaf/image pair from that root; rea
 authority still belongs to the caller. Memory admission conservatively charges
 each owner for its entire tree, including cell IDs and pin-node allocations.
 
+A node applies its groups independently, up to
+`CellGroupControllerLimits::max_parallel_apply`. Physical apply runs as bounded
+blocking work admitted by the SQL pool's apply bank rather than on a SQL worker,
+so this limit need not follow the SQL worker count.
+
 Incremental capabilities bind the exact previous manifest and page-store owner.
 The engine refuses a staged successor of a different branch at the same index;
 an identical already-selected result remains retryable. Reopening the page store
@@ -924,6 +929,17 @@ Existing completion and read-index work does not consume ordinary entry admissio
 Sealed pre-append rejection or authoritative receipt reconciliation retires an
 unused preparation independently of client clones.
 
+Before a prepared command is submitted, its leader compares the remaining
+deadline with a per-group settle estimate: the smoothed settle time of this
+node's recent submitted writes in that group plus four mean deviations, as for
+TCP's retransmission timer. When other writes are still settling there and the
+estimate would reach the deadline, an exact cancellation proof seals the
+preparation and the caller receives a definite `Overloaded`, instead of an
+outcome made ambiguous by the deadline expiring after submission.
+`cell_command_deadline_refusals` counts these refusals. A group with no settling
+write never refuses, so a drained backlog admits again and samples afresh. The
+estimate grants no authority and proves nothing about commit or receipts.
+
 Entered storage retains exact engine/group/entry-bound leases after waiter loss.
 After sync and cache/root publication, one ledger operation transfers them into
 actual selected entry debt without a release gap or double charge. Suffix
@@ -955,7 +971,10 @@ callbacks, run in at most `CellGroupControllerLimits::max_callbacks` node slots
 (1–64), one per cell. The slots share the callback lane's byte ceiling and wait
 for child commands independently of ordinary command admission. A parked
 callback can retain a private SQL workspace, so configure fewer slots than the
-workspace bank. Empty and future-only groups require no runtime probe or SQLite open.
+workspace bank. A turn that skips callback work because its cell or every slot
+is held marks the slots, and the next release starts the following turn without
+waiting for the effect interval. Empty and future-only groups require no runtime
+probe or SQLite open.
 Outbox summaries retain the minimum time among lane fronts; a blocked later
 sequence with an earlier timestamp cannot keep a sleeping lane busy. Hints remain
 advisory: the actual ready leader issues cell execution authority and a fresh

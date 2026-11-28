@@ -12,28 +12,42 @@ The [2026-11-28 constrained verification](progress.md#constrained-colima-quorum-
 of main `4ea355ce1` used three 1-vCPU/2-GiB RF3 voters, three groups and real
 RustFS. Every completed SQL/KV/Queue window verified, the managed daemon fault
 suite passed both image modes, and its SQL/KV primitive campaign passed all four
-image/minimum configurations. Two C16 smoke cases ended with `unconfirmed`
-writes at the original deadline. The host was swap-saturated, so only matched
-comparisons carry weight. The priorities supported by that evidence are:
+image/minimum configurations. Its [follow-up](progress.md#overload-refusal-callback-wake-and-parallel-apply--2026-11-28-follow-up)
+added the callback-slot wake and deadline-aware refusal and measured parallel
+group apply. The priorities supported by that evidence are:
 
-1. **Review and merge the scheduler and clock-lead candidates.** Dropping
-   `NotLeader` follower groups from effect discovery raised Queue drain from
-   about 106 to 197–302 messages/s and turned 0/2 verified C16 runs into 4/4.
-   The bounded 500-ms issuer clock lead for signed versions is a documented
-   contract change. `max_callbacks` remains two by default.
-2. **Batch apply across a contiguous committed prefix.** `CellGroupApply`
-   carries one entry and successors wait for each publication, so every write
-   pays its own image, manifest and root persistence on every replica. Preserve
-   receipts, root atomicity and the crash-cut table per batch.
-3. **Separate replica apply from leader SQL preparation.** In the 1-vCPU
-   profile one worker prepares the node's own writes and applies every entry of
-   all three groups, about 50 ms per cluster write at the measured costs.
-4. **Refuse early instead of timing out after admission.** Return a definite
-   `Overloaded` before SQL entry when the measured group backlog exceeds the
-   remaining deadline, and wake effect discovery when a callback slot frees.
-5. **Requalify on an unshared host with internal storage.** Repeat the full
-   30-second, two-repeat matrix, the daemon fault suites and the CG-17 formal
-   cases before claiming throughput, latency or full primitive compatibility.
+1. **Review and merge the scheduler, clock-lead, wake and refusal changes.**
+   Dropping `NotLeader` follower groups from effect discovery raised Queue drain
+   from about 106 to 197–302 messages/s. The bounded 500-ms issuer clock lead
+   for signed versions is a documented contract change. `max_callbacks` remains
+   two by default.
+2. **Apply a node's groups in parallel by default.** Physical apply already runs
+   off the SQL worker; the binding limit was `max_parallel_apply` tied to the SQL
+   worker count. All three groups in parallel raised C16 writes by 28–37 % and
+   halved mean settle time. Deployments that copied the one-per-worker setting
+   should be reviewed.
+3. **Engine-level multi-entry root publication.** Prepared pairs already share
+   page preparation and the directory barrier, but every entry still pays its own
+   root write. `ReplicaLog` accepts only a root based on the selected root at the
+   next applied index, and a persistence cohort takes one write per group. A
+   shared publication needs an engine write that validates an ordered chain of
+   prepared roots under one sync, keeping each entry's receipt, root atomicity and
+   the crash-cut table. Successor reuse also depends on a uniquely held cached
+   permit, which any shared path must keep.
+4. **Use the Raft log as the apply write-ahead log, as TiKV does.** Publish
+   applied roots without image and manifest syncs, persist the durable root
+   lazily, retain log entries until the durable root covers them, and replay on
+   restart. Archive publication, receipt reads and recovery must then distinguish
+   the applied root from the durable one.
+5. **Qualify the deadline refusal under overload.** The load harness treats a
+   definite `Overloaded` as an unconfirmed write and stops that worker. Record
+   refusals as definite and retry the same identity, then compare ambiguous
+   outcomes at C16 under sustained overload.
+6. **Complete formal acceptance.** CG-17's 32 cases and CG-13's three disaster
+   cases still have no entry points, and the OPT-04/05/07 lifecycle cases need
+   their features. Repeat the full matrix and the daemon fault suites on an
+   unshared host before claiming throughput, latency or full primitive
+   compatibility.
 
 Main `b23ec563f` now includes merged #186 after #187/#188. The bounded
 workspace follow-up integrates that source; combined native and constrained
