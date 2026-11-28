@@ -20,11 +20,11 @@ pub(crate) struct ArchiveDestination {
     pub(crate) apply_images: CellGroupApplyImages,
 }
 
-pub(crate) async fn destination(cluster: &Cluster) -> Result<ArchiveDestination> {
+pub(super) async fn destination(cluster: &Cluster) -> Result<ArchiveDestination> {
     destination_with_filesystem(cluster, Arc::new(DirectFileSystem)).await
 }
 
-pub(crate) async fn destination_with_filesystem(
+pub(super) async fn destination_with_filesystem(
     cluster: &Cluster,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
 ) -> Result<ArchiveDestination> {
@@ -35,7 +35,7 @@ pub(crate) async fn destination_with_filesystem(
     destination_mode(cluster, rooted, filesystem).await
 }
 
-pub(crate) async fn destination_mode(
+pub(super) async fn destination_mode(
     cluster: &Cluster,
     rooted: bool,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
@@ -45,7 +45,7 @@ pub(crate) async fn destination_mode(
     destination_at(cluster, rooted, filesystem, base, route).await
 }
 
-pub(crate) async fn destination_at(
+pub(super) async fn destination_at(
     cluster: &Cluster,
     rooted: bool,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
@@ -110,7 +110,7 @@ pub(crate) async fn destination_at(
         .await?
 }
 
-pub(crate) fn receiver(
+pub(super) fn receiver(
     pool: &CellGroupCheckpointPool,
     destination: &ArchiveDestination,
     cluster: &Cluster,
@@ -125,7 +125,7 @@ pub(crate) fn receiver(
     )?)
 }
 
-pub(crate) fn source(
+pub(super) fn source(
     pool: &CellGroupCheckpointPool,
     cluster: &Cluster,
 ) -> Result<CellGroupCheckpoint> {
@@ -137,7 +137,7 @@ pub(crate) fn source(
     )?)
 }
 
-pub(crate) async fn new_archive(
+pub(super) async fn new_archive(
     cluster: &Cluster,
     store: Arc<dyn ObjectStore>,
     prefix: Path,
@@ -152,7 +152,7 @@ pub(crate) async fn new_archive(
     start_upload(cluster, &archive, &label).await
 }
 
-pub(crate) async fn start_upload(
+pub(super) async fn start_upload(
     cluster: &Cluster,
     archive: &CellGroupArchive,
     label: &str,
