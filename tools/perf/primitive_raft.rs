@@ -147,6 +147,20 @@ pub async fn run() -> Result<()> {
         );
         shared.controller.max_callbacks = slots;
     }
+    // Physical apply is bounded blocking work admitted by the SQL pool's apply
+    // bank, not a SQL worker thread. Let all three groups apply in parallel, so
+    // one group's syncs overlap another's and their root writes can share one
+    // persistence cohort. Matched experiments may limit this on the same
+    // executable.
+    shared.controller.max_parallel_apply = shared.controller.max_groups;
+    if let Ok(value) = std::env::var("CELLAR_PERF_MAX_PARALLEL_APPLY") {
+        let parallel: usize = value.parse().context("CELLAR_PERF_MAX_PARALLEL_APPLY")?;
+        ensure!(
+            (1..=shared.controller.max_groups).contains(&parallel),
+            "parallel apply must stay within the node's group capacity"
+        );
+        shared.controller.max_parallel_apply = parallel;
+    }
     // Record the pre-existing production harness page budget. This is a new
     // resource profile, not a repair of the separate 1,024-page fixture failure.
     let inventory = host.extents.context("primitive extent options")?.inventory;
@@ -157,7 +171,8 @@ pub async fn run() -> Result<()> {
         "imageOwnershipCopies":8,"manifestBudgetScope":"per physical group page store","images":"extents",
         "privateWorkspaceBytes":RootPrivateOptions::workspace_bounds(host.execution)?.reservation()?,
         "extentInventoryBytes":inventory.max_bytes,"extentWriterWorkspaces":inventory.max_workspaces,
-        "maxCallbacks":shared.controller.max_callbacks,"layout":layout.json(placement)});
+        "maxCallbacks":shared.controller.max_callbacks,
+        "maxParallelApply":shared.controller.max_parallel_apply,"layout":layout.json(placement)});
     let initialize = std::env::var("RAFT_INITIALIZE").as_deref() == Ok("1");
     ensure!(!initialize || i == 1, "initialization owner");
     raft_setup::prepare(

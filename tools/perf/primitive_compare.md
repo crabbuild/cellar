@@ -158,6 +158,14 @@ executable. Unset keeps the controller's default of two. The run profile records
 the value as `raft_max_callbacks`; Fleet and bucket nodes ignore it. The node
 refuses a value that would leave no private SQL workspace for foreground writes.
 
+`--max-parallel-apply N` (1–3) sets how many of a Raft node's three groups may
+prepare committed entries at once, on the same executable. Physical apply runs
+as bounded blocking work admitted by the SQL pool's apply bank rather than on a
+SQL worker, so it does not need more SQL workers. Unset, all three groups may
+apply at once; runs before 2026-11-28 applied one group at a time, matching
+`--max-parallel-apply 1`. The run profile records the value as
+`raft_max_parallel_apply`.
+
 For signed cell version refusals, use `--version-clock-trace` with Raft modes.
 The node log records the signed validity bounds and the verifier's wall-clock
 sample when time validation fails. It identifies whether the failure occurred
