@@ -23621,3 +23621,20 @@ resume, fair shared-group admission, remote enrollment and expired-command
 dequeue) reproduce on clean pre-change sources `5e572d84e` and `4ea355ce1` on
 this host, so they predate this change; they are not diagnosed here. The
 managed daemon fault suites were not rerun on this source.
+
+After merging #201 (local-first automatic queries, fair-admission
+synchronization and the six CG-13 formal cases), main itself failed
+`cargo format --check` and strict Clippy on `native_cell_groups_disaster`. The
+path-anchored formal module loads the archive-recovery fixtures' support tree a
+second time, which is reported as 107 `clippy::duplicate_mod` errors. Eight
+fixture functions also exposed the private `formal::Cluster` through
+`pub(crate)` signatures. This branch adds the missing declaration spacing,
+declares the formal module's duplicate support modules as an expected lint with
+its reason, and gives those eight functions the visibility of their parent
+module. With CI's `--all-targets --all-features -- -D warnings --force-warn
+dead_code` flags, strict Clippy for `cellar` then passes. On the merged source
+`native_cell_groups_execution` passes 291 of 297, matching #201's record. The six
+remaining failures are expired SQL dequeue, joint membership authority (two),
+stale-pending settlement (two) and remote enrollment over TLS. The three new
+CG-13 cases pass with an in-memory store, and the 225 filtered library tests
+pass.

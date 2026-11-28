@@ -43,11 +43,12 @@ group apply. The priorities supported by that evidence are:
    definite `Overloaded` as an unconfirmed write and stops that worker. Record
    refusals as definite and retry the same identity, then compare ambiguous
    outcomes at C16 under sustained overload.
-6. **Complete formal acceptance.** CG-17's 32 cases and CG-13's three disaster
-   cases still have no entry points, and the OPT-04/05/07 lifecycle cases need
-   their features. Repeat the full matrix and the daemon fault suites on an
-   unshared host before claiming throughput, latency or full primitive
-   compatibility.
+6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
+   All six CG-13 formal cases now pass (#201), but CG-13 stays open until its
+   256-cell `rustfs_disaster` campaign profile has an adapter. The OPT-04/05/07
+   lifecycle cases need their features. Repeat the full matrix, including the
+   unmeasured 30-second Queue cases, and the daemon fault suites on an unshared
+   host before claiming throughput, latency or full primitive compatibility.
 
 Main `b23ec563f` now includes merged #186 after #187/#188. The bounded
 workspace follow-up integrates that source; combined native and constrained
