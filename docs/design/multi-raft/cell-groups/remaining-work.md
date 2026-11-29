@@ -8,7 +8,10 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Merged main `2a21c4cfa` includes #207, #208, #209 and #211. The earlier
+Updated main `d20d5206b` includes #210's alarm scheduling repair, #213's initial
+range pages/read-credit fix and #212's body-reader repair. The latest frozen
+cohort below predates #210/#213; qualification of that merged production source
+is required. The earlier
 [checkpoint/handoff qualification](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
 closed the extent-controller, three-second EventStream Consume and compound S3
 RPC failures in two fresh original cohorts. All 16 memory/real-RustFS adapter
@@ -17,7 +20,7 @@ runtime. These component results do not accept CG-17's complete cases.
 
 Cache/body support is delivered in merged [PR #211](https://github.com/crabbuild/cellar/pull/211).
 Follow-up [PR #212](https://github.com/crabbuild/cellar/pull/212) fixes ready-empty
-body starvation and strengthens receipt replay. Its current
+body starvation and strengthens receipt replay. Its frozen
 [checkpoint](progress.md#cg-17-ordinary-cache-and-response-body-ownership), runtime
 `21459007a` with test source `296420873`, passes four collector controls, seven
 Fleet regressions and all four native Cache profiles. Real RustFS passes both

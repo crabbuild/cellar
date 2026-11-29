@@ -34,9 +34,12 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ### CG-17 ordinary Cache and response-body ownership
 
-**Current combined gate: FAILED.** Follow-up
-[PR #212](https://github.com/crabbuild/cellar/pull/212) uses runtime `21459007a`
-on merged main `2a21c4cfa`, with test-only source `296420873`. It fixes a bounded
+**Latest frozen cohort: FAILED.** The fix is delivered in merged
+[PR #212](https://github.com/crabbuild/cellar/pull/212). This cohort uses runtime
+`21459007a` on main `2a21c4cfa`, with test-only source `296420873`. Updated main
+`d20d5206b` also includes #210 and #213, which landed during qualification. The
+test/report follow-up is based on that updated main; the results below do not
+qualify its additional production changes. The fix addresses a bounded
 collector that could monopolize one poll on ready empty chunks, preventing its
 original deadline/cancellation owner from running. A cooperative yield preserves
 the existing byte bound, authority checks and request deadlines. HTTP and its
@@ -44,7 +47,7 @@ private helpers now use the component layout; retained Cache replay also checks
 the exact command ID and group witness.
 
 The deterministic old collector fails the single-poll control; the fixed
-collector passes it with the original assertions. Four current-source controls
+collector passes it with the original assertions. Four measured-source controls
 cover empty-chunk yielding and drop, ordered completion over 1,024 ready chunks,
 finite bytes/headers and typed overflow. The ordinary Fleet stream-size profile
 and its assertions are preserved.
@@ -90,6 +93,14 @@ No full CG-17 case, default cutover or legacy removal is accepted. Follow the
 [closure priorities](remaining-work.md#cg-17-closure-priorities) for current
 startup, recovery/read-authority and S3 completion failures, remaining APIs and
 the complete recovery/coverage matrix.
+
+The main refresh adds the public, unstable `AlarmDiagnostics` snapshot and
+`Storage::alarm_diagnostics`. Their storage-authority boundary is included in
+the partial inventory, whose SDK-root pin now matches updated main. The catalog
+lists 425 public symbols and 4,872 required coverage rows; these are requirements,
+not observed passes. #213's cold-route repair addresses a distinct `Overloaded`
+admission refusal and does not justify retrying the fenced `Unavailable` seen in
+this cohort. #210 and #213 need their own current-source qualification.
 
 #### Earlier component run
 
