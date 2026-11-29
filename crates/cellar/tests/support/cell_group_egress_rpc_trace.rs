@@ -31,7 +31,7 @@ impl Write for Writer {
     }
 }
 
-pub(super) async fn qualify() -> Result<()> {
+pub(crate) async fn qualify() -> Result<()> {
     let trace = Arc::new(Mutex::new(Trace::default()));
     let writer = Writer(trace.clone());
     tracing_subscriber::fmt()
