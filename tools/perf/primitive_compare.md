@@ -28,7 +28,7 @@ Fleet and bucket retain owner routing. Historical results using `prepare` for
 SQL reads keep their recorded source and algorithm. A measured gain requires
 matched runs with these source and read-path differences recorded.
 
-SQL and KV each use 24 service identities in three Raft groups of eight cells.
+By default, SQL and KV each use 24 service identities in three Raft groups of eight cells.
 Queue uses 24 queues and their 24 declared dead-letter cells in three groups of
 16. Each group has the same three voters. Readiness checks the complete enrolled
 population and physical group inventory on every node, requires coherent terms
@@ -64,6 +64,64 @@ a kernel filesystem quota. The first three-node experiment used the older
 overlap. Its failed observations remain separate. The corrected profile records
 both byte and workspace-count ceilings and preserves CPU, RAM, deadlines, image
 and manifest limits. It does not fix production admission fairness or GC.
+
+## Wide populations and group width
+
+`--cells N` sets the logical Raft cells per case (1–1,024 service identities per
+family) and `--cells-per-group G` sets the RF3 group width (1–256). The group count
+is `ceil(N / G)`; the last group may be partial. A namespace's first directory
+mutation [pages its group routes](../../docs/design/multi-raft/cell-groups/initial-range-pages.md),
+64 per bounded catalog record, up to the directory's `max_groups`, which each node
+sizes from the layout. `MAX_INITIAL_GROUPS` mirrors the directory's own ceiling of
+1,000,000 groups, so every layout up to one group per cell can initialize. The whole
+first publication must still finish within the directory's five-second operation
+deadline. Node 1's `initialization.log` reports it as `raft_perf_initial_map`, with
+the reservation and publication times. Queue uses `N / 2` queues, each
+with its declared dead-letter cell, so `N` must be even. `--entities` instead sets
+the service identities directly. Without either option the historical 24-identity,
+three-group profile is unchanged. For example, `--cells 1024 --cells-per-group 64`
+runs 16 groups, `128` runs 8 and `256` runs 4; every group keeps all three nodes as
+voters, and leaders are balanced round-robin (`group % 3 + 1`) before load.
+
+Each node sizes its group capacity, close report, Raft log and consensus group
+limits, directory and route cache from the derived layout; shared image, SQL,
+workspace and payload banks stay node-wide and unchanged. Physical apply admits
+every group in parallel unless `--max-parallel-apply` limits it. Readiness requires
+the exact declared partition on all three nodes, and setup enrolls each group
+concurrently (cells within a group stay in canonical order), allowing 240 seconds
+plus one second per cell. Load rotates writes and reads across every identity, so
+wide populations also exercise cold cells. Seeding and Queue settlement probes use
+eight bounded connections; a failed probe keeps every other probe's evidence.
+
+The `cell` family exercises an application-owned Raft class through the ordinary
+`exported_namespace(...).get_by_name(...).rpc(...)` path: `Put`/`Get` keyed Storage
+values with the same write/read windows and exact readback as KV, then an `alarm`
+batch per concurrency level. The batch arms exactly one durable alarm per cell,
+500 ms ahead, with a unique label, then reads every cell's committed firing ledger.
+It qualifies only if each label fired exactly once and no alarm remains pending;
+an unknown arm outcome stops its worker and is never replaced with a fresh label.
+Firing probes only read committed Storage. A probe refused while groups drain
+their firings is reissued in a later polling pass, and the final confirmation
+round reissues refused probes for up to 60 seconds; a cell that still cannot be
+confirmed fails the window. Each row keeps the exact retry count and the first
+256 retry errors.
+
+Firing probes also report late-alarm evidence without changing that oracle.
+Each reply carries the cell's wall clock, its next due time and the installed
+alarm's unstable counters from `Storage::alarm_diagnostics`: due time, claims,
+failed and counted retries, and whether a claim is held (the SQLite runtime
+counts neither claims nor claim state). Beside each label's firing count, the
+handler records its scheduled deadline, firing time and the counters of the
+claim that ran it. For a pending cell the row keeps its first sample, each
+counter change and a heartbeat at most 5 s apart, up to 32 samples with an exact
+count, each placed by the client's monotonic offset from the first arm. A still
+pending alarm is listed with its due time and counters. A past due time with no
+new claim is a missed wake; a future one is a backoff or a held claim's lease.
+The controller recomputes every firing's delay, and the firings that needed
+more than one claim or followed a failure, from the cells' own records. Both
+times can come from different leaders' clocks.
+Arm throughput and latency are closed-loop; `fire_complete_seconds` bounds the time
+from the first arm to the last observed firing, including probe intervals.
 
 ## Run
 
@@ -187,6 +245,17 @@ budget and also Queue settlement. A shorter deadline brings a group's settle
 estimate within reach, so deadline-aware write refusals can be measured under
 sustained overload. The run profile records the value as
 `raft_operation_deadline_ms`; Fleet and bucket nodes keep five seconds.
+
+`--continue-after-failure` keeps the load client running every later window
+after one fails, so a diagnostic run still reaches, for example, a `cell` alarm
+batch behind a failed write window. Each window keeps its own verification and
+the load, case and run still fail. The run is labelled `diagnostic` and records
+`continue_after_failure` in its profile; it cannot qualify a comparison.
+
+`--sql-workers N` (1–4) sets each Raft node's SQL worker threads on the same
+executable; unset keeps one. Leader command execution runs on these threads, so
+additional workers let blocking file synchronization overlap within the unchanged
+one-CPU cgroup. The run profile records the value as `raft_sql_workers`.
 
 For signed cell version refusals, use `--version-clock-trace` with Raft modes.
 The node log records the signed validity bounds and the verifier's wall-clock

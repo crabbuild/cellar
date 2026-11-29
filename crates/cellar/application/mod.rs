@@ -48,6 +48,8 @@ pub mod streams;
 pub mod websocket;
 pub(crate) mod websocket_shared;
 pub mod workflow;
+#[doc(hidden)]
+pub use storage::AlarmDiagnostics;
 pub use storage::{
     ListOptions, OutboxBlocked, OutboxLane, OutboxObservation, OutboxOptions, OutboxPage,
     OutboxRevision, Storage,

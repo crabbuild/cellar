@@ -56,6 +56,7 @@ pub mod internal {
         },
         tree::{
             ExtentId, ExtentManifest, Geometry, ImageBinding, ImageRoot, RootError, EXTENT_BYTES,
+            MAX_MANIFEST_BYTES as MAX_EXTENT_MANIFEST_BYTES,
         },
         working::{ExtentWorkspace, WorkspaceOptions, WorkspaceStats},
     };

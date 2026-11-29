@@ -2,7 +2,6 @@
 
 //! Quorum/S3 source proof and bounded external I/O under the original turn.
 use super::*;
-use futures_util::StreamExt;
 use std::time::Duration;
 
 pub(super) fn request(
@@ -125,45 +124,4 @@ where
             })
         }
     }
-}
-
-pub(super) async fn buffer(
-    mut response: HttpResponse,
-    limit: Option<usize>,
-) -> Result<HttpResponse> {
-    let Some(limit) = limit else {
-        return Ok(response);
-    };
-    anyhow::ensure!(
-        response.websocket.is_none(),
-        consensus::CommandFailure::UnsupportedCapability
-    );
-    let headers = response
-        .headers
-        .iter()
-        .try_fold(0usize, |bytes, (name, value)| {
-            bytes
-                .checked_add(name.len())
-                .and_then(|n| n.checked_add(value.len()))
-        })
-        .ok_or(consensus::CommandFailure::Overloaded)?;
-    let maximum = limit
-        .checked_sub(headers)
-        .and_then(|n| n.checked_sub(64))
-        .ok_or(consensus::CommandFailure::Overloaded)?;
-    anyhow::ensure!(
-        response.body.len() <= maximum,
-        consensus::CommandFailure::Overloaded
-    );
-    if let Some(mut stream) = response.stream.take() {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(anyhow::Error::msg)?;
-            anyhow::ensure!(
-                chunk.len() <= maximum - response.body.len(),
-                consensus::CommandFailure::Overloaded
-            );
-            response.body.extend_from_slice(&chunk);
-        }
-    }
-    Ok(response)
 }

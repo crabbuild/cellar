@@ -3629,3 +3629,19 @@ async fn rustfs_trace_original_http_service_generated_rpc_budget() -> Result<()>
 async fn trace_original_http_service_generated_rpc_budget() -> Result<()> {
     egress_rpc::trace::qualify(false).await
 }
+
+#[path = "support/cache_contract.rs"]
+mod cache_contract;
+#[path = "support/cell_group_cache.rs"]
+mod cache_primitives;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_cache_and_response_bodies_use_shared_quorum() -> Result<()> {
+    cache_primitives::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_ordinary_cache_and_response_bodies_use_shared_quorum() -> Result<()> {
+    cache_primitives::qualify(true).await
+}

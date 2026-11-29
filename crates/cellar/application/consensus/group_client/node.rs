@@ -216,24 +216,87 @@ impl RaftCells {
             .handle
             .admission
             .registration(super::super::admission::Access::Cleanup)?;
+        let deadline = self.metadata_deadline(timeout)?;
+        let memory = self
+            .control_budget()
+            .acquire(bytes)
+            .ok_or(CommandFailure::Overloaded)?;
+        Ok((deadline, memory))
+    }
+
+    /// The same lifecycle and deadline checks for metadata work that its caller
+    /// already admitted with one reservation for the whole request. This takes
+    /// no control credit: an admitted request never waits for a second one.
+    pub(super) fn admitted_metadata_deadline(
+        &self,
+        timeout: Duration,
+    ) -> Result<u64, CommandFailure> {
+        let _gate = self
+            .handle
+            .admission
+            .registration(super::super::admission::Access::Cleanup)?;
+        self.metadata_deadline(timeout)
+    }
+
+    fn metadata_deadline(&self, timeout: Duration) -> Result<u64, CommandFailure> {
         if self.is_closed() {
             return Err(CommandFailure::Unavailable);
         }
         if timeout.as_millis() == 0 || timeout > Duration::from_secs(60) {
             return Err(CommandFailure::VersionUnavailable);
         }
-        let deadline = self
-            .handle
+        self.handle
             .domain
             .mono_ms()
             .ok()
             .and_then(|now| now.checked_add(timeout.as_millis() as u64))
-            .ok_or(CommandFailure::Unavailable)?;
-        let memory = self
-            .control_budget()
-            .acquire(bytes)
-            .ok_or(CommandFailure::Overloaded)?;
-        Ok((deadline, memory))
+            .ok_or(CommandFailure::Unavailable)
+    }
+
+    /// Public ingress waits for released control metadata credit until its own
+    /// deadline instead of refusing a transiently full bank. Waiting holds no
+    /// credit. A request that can never fit, closure and other refusals stay
+    /// immediate, and expiry is still a definite `Overloaded` before submission.
+    pub(super) async fn metadata_admission_waiting(
+        &self,
+        deadline: u64,
+        bytes: usize,
+    ) -> Result<crate::raft::budget::Permit, CommandFailure> {
+        let budget = self.control_budget().clone();
+        if bytes > budget.capacity().0 {
+            return Err(CommandFailure::Overloaded);
+        }
+        let mut timer = std::pin::pin!(self
+            .handle
+            .domain
+            .sleep_until(deadline)
+            .map_err(|_| CommandFailure::Unavailable)?);
+        loop {
+            let wake = budget.wake.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            let now = self
+                .handle
+                .domain
+                .mono_ms()
+                .map_err(|_| CommandFailure::Unavailable)?;
+            let remaining = deadline.saturating_sub(now);
+            if remaining == 0 {
+                return Err(CommandFailure::Overloaded);
+            }
+            match self.metadata_admission(Duration::from_millis(remaining), bytes) {
+                Err(CommandFailure::Overloaded) => (),
+                result => return result.map(|(_, permit)| permit),
+            }
+            self.handle.core.log.performance().increment(
+                crate::raft::performance::Counter::CellIngressAdmissionWaits,
+                1,
+            );
+            crate::asyncrt::select! {
+                _ = wake => (),
+                _ = timer.as_mut() => return Err(CommandFailure::Overloaded),
+            }
+        }
     }
 
     pub(super) fn metadata_live(&self, deadline: u64) -> Result<(), CommandFailure> {

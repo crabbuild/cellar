@@ -5,6 +5,7 @@
 
 use super::super::InitialMember;
 use super::*;
+use futures_util::{StreamExt, TryStreamExt};
 
 #[derive(Clone)]
 pub struct CellGroupBirthSpec {
@@ -470,6 +471,43 @@ impl RangeDirectory {
             self.namespace.verify_cell_group_intent(&request).await?;
         }
         Ok(request)
+    }
+
+    /// The same checks for many routes: every exact reservation, then their
+    /// ordinary intents against one inventory observation, each with at most
+    /// `window` reads in flight.
+    pub(super) async fn require_ordinary_birth_reservations(
+        &self,
+        routes: &[GroupRoute],
+        window: usize,
+    ) -> Result<(), CatalogError> {
+        // A standby genesis selects no route and reads no birth inventory.
+        if routes.is_empty() {
+            return Ok(());
+        }
+        let reads = routes
+            .iter()
+            .map(|route| self.birth_reservation(route))
+            .collect::<Vec<_>>();
+        let reserved = futures_util::stream::iter(reads)
+            .buffer_unordered(window.max(1))
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut requests = Vec::with_capacity(reserved.len());
+        for (request, recovery) in reserved {
+            if recovery.is_some() {
+                return Err(CatalogError::Fenced);
+            }
+            requests.push(request);
+        }
+        if self.namespace.config.managed_fleet.is_none()
+            && self.namespace.cell_group_owner().await?.is_none()
+        {
+            self.namespace
+                .verify_cell_group_intents(&requests, window)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn birth_reservation(

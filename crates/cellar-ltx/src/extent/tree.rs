@@ -12,7 +12,9 @@ const DEPTH: u8 = 12;
 const MAGIC: &[u8; 8] = b"CLEXT001";
 const HEADER_BYTES: usize = 112;
 const MAX_EXTENTS: u32 = crate::stream_snapshot::MAX_IMAGE_BYTES.div_ceil(EXTENT_BYTES) as u32;
-pub(crate) const MAX_MANIFEST_BYTES: usize = HEADER_BYTES + MAX_EXTENTS as usize * 32;
+/// Largest canonical extent manifest for any supported image. Root references
+/// longer than this refuse, so it bounds every retained per-cell manifest.
+pub const MAX_MANIFEST_BYTES: usize = HEADER_BYTES + MAX_EXTENTS as usize * 32;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RootError {

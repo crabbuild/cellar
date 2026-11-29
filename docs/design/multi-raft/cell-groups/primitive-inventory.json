@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "9685b5153b15258bccb04bd47b466a68545e2d178e25f93feade7d3c083b3ecb",
-    "crates/cellar/application/mod.rs": "2dc2b702b71ea60260f236cbcf8942e2420c00bb8c0deb4916b7b7008fcce2c8"
+    "crates/cellar/application/mod.rs": "2633767727df25651f3dfe3454b4e9a5f2051f91393d7d6dae3157a1a501f4aa"
   },
   "entries": [
     {
@@ -576,7 +576,7 @@
         "crates/cellar/application/cells.rs",
         "crates/cellar/application/rpc/mod.rs",
         "crates/cellar/application/consensus/group_client/names.rs",
-        "crates/cellar/application/http.rs",
+        "crates/cellar/application/http/mod.rs",
         "crates/cellar/application/cell_bindings.rs",
         "crates/cellar/application/consensus/class.rs",
         "crates/cellar/application/consensus/native_cell.rs",
@@ -981,6 +981,18 @@
         "cellar::sdk::assets::Fetcher::fetch",
         "cellar::sdk::cache::Cache::put",
         "cellar::sdk::cache::Cache::match_request",
+        "cellar::sdk::cache::CacheStorage",
+        "cellar::sdk::cache::CacheStorage::default",
+        "cellar::sdk::cache::CacheStorage::open",
+        "cellar::sdk::cache::CacheStorage::open_utf16",
+        "cellar::sdk::cache::Cache::delete",
+        "cellar::sdk::http::Response::bytes",
+        "cellar::sdk::http::Response::array_buffer",
+        "cellar::sdk::http::Response::text",
+        "cellar::sdk::http::Response::json",
+        "cellar::sdk::http::Response::blob",
+        "cellar::sdk::http::Response::form_data",
+        "cellar::sdk::http::Response::into_http",
         "cellar::sdk::loader::Loader::load",
         "cellar::sdk::loader::Worker::dispose",
         "cellar::sdk::sockets::Socket",
@@ -991,6 +1003,9 @@
         "crates/cellar/application/mod.rs",
         "crates/cellar/application/assets.rs",
         "crates/cellar/application/cache.rs",
+        "crates/cellar/application/http/mod.rs",
+        "crates/cellar/application/http/body.rs",
+        "crates/cellar/application/http/buffer.rs",
         "crates/cellar/application/loader.rs",
         "crates/cellar/application/facets.rs",
         "crates/cellar/application/sockets.rs",

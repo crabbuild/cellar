@@ -475,7 +475,18 @@ impl RaftCells {
                     .filter(|n| *n != 0)
                     .ok_or(RuntimeError::DeadlineExceeded)?,
             );
-            let (_, memory) = self.metadata_admission(timeout, bytes)?;
+            // Admit at once when control metadata credit is free. A transiently
+            // full bank defers to a wait inside the future, bounded by this
+            // call's deadline; nothing is routed or submitted before admission.
+            let memory = match self.metadata_admission(timeout, bytes) {
+                Ok((_, memory)) => Some(memory),
+                Err(super::super::CommandFailure::Overloaded)
+                    if bytes <= self.control_budget().capacity().0 =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
             let mut rng = crate::asyncrt::rng("stateless-sql-command");
             let mut nonce = [0; 16];
             let mut creation = [0; 16];
@@ -559,6 +570,7 @@ impl RaftCells {
                 input,
                 deadline,
                 memory,
+                bytes,
             ))
         })();
         tracing::debug!(target: "cellar::raft::sql_ingress", phase = "prepared", success = prepared.is_ok());
@@ -577,7 +589,16 @@ impl RaftCells {
                 input,
                 deadline,
                 memory,
+                admission_bytes,
             ) = prepared?;
+            let memory = match memory {
+                Some(memory) => memory,
+                None => {
+                    owner
+                        .metadata_admission_waiting(deadline, admission_bytes)
+                        .await?
+                }
+            };
             // Local contenders must not repeatedly overtake a caller after
             // consuming its observed sequence. The retained metadata admission
             // bounds this waiter; the original deadline includes its FIFO wait.

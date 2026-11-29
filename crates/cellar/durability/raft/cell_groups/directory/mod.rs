@@ -23,6 +23,7 @@ mod birth;
 mod bootstrap;
 mod import;
 pub use import::CellGroupBirthDisposition;
+mod initial;
 mod inventory;
 pub use inventory::{CellGroupDirectoryCursor, CellGroupDirectoryPage};
 mod recovery;
@@ -135,6 +136,7 @@ impl DirectoryView {
 /// Persist these canonical bytes before issuing a topology mutation. Resuming
 /// decodes the same expected root and operation, rather than rebasing a retry.
 pub struct DirectoryMutation {
+    /// Every parent and child, including an initial map's continuation pages.
     request: wire::Request,
     bytes: Vec<u8>,
     digest: [u8; 32],
@@ -142,10 +144,13 @@ pub struct DirectoryMutation {
 }
 
 impl DirectoryMutation {
+    /// The request record, followed by an initial map's continuation pages.
+    /// Each record is self-delimiting and bounded; together they are the intent.
     pub fn encode(&self) -> &[u8] {
         &self.bytes
     }
 
+    /// Digest of the request record, which commits to every continuation page.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -239,6 +244,20 @@ impl RangeDirectory {
         Ok(())
     }
 
+    /// A replacement changes at most one page of parents and one of children.
+    /// An initial map (no parents) selects up to the directory's group bound.
+    fn check_route_counts(&self, parents: usize, children: usize) -> Result<(), CatalogError> {
+        let limit = if parents == 0 {
+            usize::try_from(self.limits.max_groups).map_err(|_| CatalogError::Limit)?
+        } else {
+            wire::PAGE_ROUTES
+        };
+        if parents > wire::PAGE_ROUTES || children > limit {
+            return Err(CatalogError::Limit);
+        }
+        Ok(())
+    }
+
     fn request(
         &self,
         operation: ProposalId,
@@ -246,9 +265,7 @@ impl RangeDirectory {
         parents: &[GroupRoute],
         children: &[GroupRoute],
     ) -> Result<DirectoryMutation, CatalogError> {
-        if parents.len() > 64 || children.len() > if expected.is_none() { 128 } else { 64 } {
-            return Err(CatalogError::Limit);
-        }
+        self.check_route_counts(parents.len(), children.len())?;
         let request = wire::Request {
             namespace: self.namespace.root_digest,
             operation: operation.bytes(),
@@ -261,8 +278,9 @@ impl RangeDirectory {
                 .iter()
                 .map(|r| wire::Route::encode(r, self))
                 .collect::<Result<_, _>>()?,
+            next: None,
         };
-        self.decode_mutation(&record::encode(wire::REQUEST, &request, wire::LIMIT)?)
+        self.decode_mutation(&self.encode_request(request)?)
     }
 
     pub fn prepare_initialization(
@@ -427,14 +445,14 @@ impl RangeDirectory {
     }
 
     pub fn decode_mutation(&self, bytes: &[u8]) -> Result<DirectoryMutation, CatalogError> {
-        let request: wire::Request = record::decode(wire::REQUEST, bytes, wire::LIMIT)?;
+        let (request, digest) = self.decode_request(bytes)?;
         self.check_request(&request)?;
         let operation = ProposalId::new(request.operation)
             .map_err(|_| CatalogError::Invalid("directory operation"))?;
         Ok(DirectoryMutation {
             request,
             operation,
-            digest: record::digest(bytes),
+            digest,
             bytes: bytes.to_vec(),
         })
     }
@@ -463,16 +481,20 @@ impl RangeDirectory {
             return Err(CatalogError::Conflict("directory namespace"));
         }
         if request.children.is_empty() {
-            return if request.expected.is_none() && request.parents.is_empty() {
+            return if request.expected.is_none()
+                && request.parents.is_empty()
+                && request.next.is_none()
+            {
                 Ok(())
             } else {
                 Err(CatalogError::Invalid("empty replacement range set"))
             };
         }
-        if request.children.len() > if request.expected.is_none() { 128 } else { 64 }
-            || request.parents.len() > 64
+        self.check_route_counts(request.parents.len(), request.children.len())?;
+        if request.next.is_some()
+            && (!request.parents.is_empty() || request.children.len() <= wire::PAGE_ROUTES)
         {
-            return Err(CatalogError::Limit);
+            return Err(CatalogError::Invalid("directory request continuation"));
         }
         let children = self.union(&request.children)?;
         let epoch = if request.parents.is_empty() {
@@ -808,36 +830,45 @@ impl RangeDirectory {
         if revision > self.limits.max_mutations {
             return Err(CatalogError::Limit);
         }
-        let mut tree = base.and_then(|h| h.tree.clone());
-        // A route can be lazy, but its exact cell-independent birth and global
-        // group identity must be reserved before it can enter the directory.
-        for child in &request.children {
-            let route = child.decode(self)?;
-            if let Some(recovery) = recovery {
-                recovery.check_child(&route)?;
-            } else if let Some(recovery) = managed_recovery {
-                recovery.check_child(self, &route).await?;
-            } else {
-                let birth = self.require_ordinary_birth_reservation(&route).await?;
-                if transition.is_some() {
-                    self.decide_live_birth(&birth).await?;
+        let (tree, groups) = if request.parents.is_empty() {
+            if recovery.is_some() || managed_recovery.is_some() || transition.is_some() {
+                // Recovery and transfer publications replace selected ranges.
+                return Err(CatalogError::Fenced);
+            }
+            self.select_initial_map(base, &request.children).await?
+        } else {
+            let mut tree = base.and_then(|h| h.tree.clone());
+            // A route can be lazy, but its exact cell-independent birth and global
+            // group identity must be reserved before it can enter the directory.
+            for child in &request.children {
+                let route = child.decode(self)?;
+                if let Some(recovery) = recovery {
+                    recovery.check_child(&route)?;
+                } else if let Some(recovery) = managed_recovery {
+                    recovery.check_child(self, &route).await?;
+                } else {
+                    let birth = self.require_ordinary_birth_reservation(&route).await?;
+                    if transition.is_some() {
+                        self.decide_live_birth(&birth).await?;
+                    }
                 }
             }
-        }
-        for parent in &request.parents {
-            tree = self.remove(tree, parent.clone(), 0).await?;
-        }
-        let mut groups = base.and_then(|h| h.groups);
-        for child in &request.children {
-            let key = hex::encode(child.group);
-            if Index::new(self).lookup(groups, &key).await?.is_some() {
-                return Err(CatalogError::Conflict("group identity already assigned"));
+            for parent in &request.parents {
+                tree = self.remove(tree, parent.clone(), 0).await?;
             }
-            groups = Index::new(self)
-                .update(groups, &key, Some(child.incarnation.to_vec()), 0)
-                .await?;
-            tree = Some(self.insert(tree, child.clone(), 0).await?);
-        }
+            let mut groups = base.and_then(|h| h.groups);
+            for child in &request.children {
+                let key = hex::encode(child.group);
+                if Index::new(self).lookup(groups, &key).await?.is_some() {
+                    return Err(CatalogError::Conflict("group identity already assigned"));
+                }
+                groups = Index::new(self)
+                    .update(groups, &key, Some(child.incarnation.to_vec()), 0)
+                    .await?;
+                tree = Some(self.insert(tree, child.clone(), 0).await?);
+            }
+            (tree, groups)
+        };
         if let Some(tree) = &tree {
             tree.require_complete(self)?;
         } else if revision != 1 || request.expected.is_some() {
@@ -855,8 +886,7 @@ impl RangeDirectory {
         // The journal already commits this digest. Retain its exact bounded
         // intent so caches can verify the complete changed interval without
         // inventing a second topology authority or scanning the full history.
-        self.immutable("changes", mutation.digest, &mutation.bytes)
-            .await?;
+        self.retain_request(mutation).await?;
         let bytes = record::encode(wire::JOURNAL, &journal, wire::LIMIT)?;
         let id = record::digest(&bytes);
         self.immutable("journal", id, &bytes).await?;

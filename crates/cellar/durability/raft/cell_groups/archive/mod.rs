@@ -269,6 +269,17 @@ impl CellGroupArchivePool {
         self.limits.background_interval_ms
     }
 
+    /// Deadline for one complete archive PUT or GET, including its body.
+    pub(crate) fn io_timeout_ms(&self) -> u64 {
+        self.limits.io_timeout_ms
+    }
+
+    /// Resolves after an archive operation releases node-wide credit. Enable
+    /// it before admitting, so a release that precedes the await still wakes.
+    pub(crate) fn released(&self) -> tokio::sync::futures::Notified<'_> {
+        self.budget.wake.notified()
+    }
+
     /// Share the node's external-byte admission with foreground reads and
     /// publication. Archives containing external references require this pool.
     pub fn with_payloads(mut self, payloads: super::CellGroupPayloadPool) -> Self {
@@ -339,5 +350,43 @@ impl CellGroupArchive {
             .acquire(self.workspace)
             .map(Arc::new)
             .ok_or(CellGroupArchiveError::Busy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cellar_logic::consensus::{ClusterId, GroupId, IncarnationId, NamespaceId};
+    use futures_util::FutureExt as _;
+
+    #[test]
+    fn released_operation_credit_wakes_an_enabled_waiter() {
+        let pool = CellGroupArchivePool::new(CellGroupArchiveLimits {
+            max_operations: 1,
+            ..Default::default()
+        })
+        .expect("archive pool");
+        let history = GroupHistory {
+            cluster: ClusterId::new([1; 16]).unwrap(),
+            namespace: NamespaceId::new([2; 16]).unwrap(),
+            group: GroupId::new([3; 16]).unwrap(),
+            incarnation: IncarnationId::new([4; 16]).unwrap(),
+        };
+        let archive = pool
+            .for_group(
+                Arc::new(object_store::memory::InMemory::new()),
+                Path::from("released"),
+                history,
+            )
+            .expect("group archive");
+        let held = archive.admit().expect("first operation");
+        assert!(matches!(archive.admit(), Err(CellGroupArchiveError::Busy)));
+        let released = pool.released();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        assert!(released.as_mut().now_or_never().is_none());
+        drop(held);
+        assert!(released.as_mut().now_or_never().is_some());
+        assert!(archive.admit().is_ok());
     }
 }

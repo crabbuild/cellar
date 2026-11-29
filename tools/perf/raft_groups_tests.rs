@@ -33,7 +33,7 @@ fn public_binding_scopes_partition_without_substituting_counter_names() -> Resul
 
 #[test]
 fn canonical_population_partitions_complete_ranges() -> Result<()> {
-    for occupancy in [1, 2, 32, 64, 128] {
+    for occupancy in [1, 2, 32, 64, 128, 256] {
         for total in [1, occupancy, occupancy + 1, 257] {
             let layout = Layout::new(total, occupancy, "Counter", 0)?;
             assert_eq!(layout.groups.len(), total.div_ceil(occupancy));
@@ -80,7 +80,7 @@ fn logical_and_physical_histories_are_distinct_and_bounded() -> Result<()> {
     assert!(old.group(33).is_err());
     assert!(Layout::new(0, 32, "Counter", 0).is_err());
     assert!(Layout::new(1, 0, "Counter", 0).is_err());
-    assert!(Layout::new(1, 129, "Counter", 0).is_err());
+    assert!(Layout::new(1, MAX_OCCUPANCY + 1, "Counter", 0).is_err());
     assert!(Layout::new(1, 32, "Other", 0).is_err());
     assert!(Layout::new(1, 32, "Counter", 2).is_err());
     Ok(())

@@ -207,6 +207,16 @@ Persist `retry_until`/receipt retention policy. Capacity pressure cannot silentl
 | `ArchiveUnavailable` | S3 requirement not yet proven; a submitted command remains ambiguous |
 | `CorruptState` | Stop that replica's serving/proof role and recover through the protocol |
 
+Public stateless SQL, KV, cell, EventStream-read and Queue-metadata calls admit
+control metadata at once when credit is free; on a transiently full bank they
+wait for released credit until the call's own deadline, and expiry is a definite
+`Overloaded` before routing or submission. Ordinary SQL reads wait in FIFO order for a full per-worker SQL queue,
+and cell reads for a node read pin and a runtime request slot, each bounded by
+the read's own deadline. A waiting read holds no credit; an expired waiter is
+dropped before it is queued, and execution rechecks read authority. The per-group
+SQL byte bank, stage and initialization keep their immediate refusal: completed
+unpolled responses keep their charge until dropped.
+
 `RaftCellHandle::command`, `query` and `receipt` admit synchronously before returning a future. Dropping the future cancels its waiter. An unpolled waiter does not suspend its deadline: the node checks expiry before starting queued private work and before submission. A readiness observation is a hint; every command still checks live authority and can be refused if it changed.
 
 `CellCommandError` preserves the original command ID, a conservative ambiguity
@@ -254,6 +264,14 @@ Cancellation before submission rolls back private work. Cancellation after submi
 - Multi-cell service calls, WebSockets, mutable containers, existing Workflow and Queue callbacks are refused for Raft classes until their capability adapters receive equivalent qualification; classes in Fleet mode continue to support their existing behavior.
 
 ## Deployment and authentication
+
+A Raft cell deployment admits at most 1,024 entries in each exported-class,
+cell-binding, SQL, KV, Blob, Queue, consumer, EventStream and Workflow list
+(`MAX_CONFIGURATION_ENTRIES`), 256 variables, and 256 KiB of names, identities,
+variables and encoded consumer and stream declarations (`MAX_CONFIGURATION_BYTES`).
+Only the admitted values' digest enters the replicated class schema; a deployment
+past a bound refuses registration before activation. Earlier bounds were 256
+entries and 64 KiB.
 
 Keep separate command and query contract digests. A follower can hold the correct physical data while lacking compatible query code; it then remains a voter but does not serve that query. Leadership eligibility requires a compatible command implementation and applied schema. Do not silently migrate on query opening.
 

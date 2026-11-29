@@ -320,6 +320,7 @@ deliverable, not those implementation or deployment gates.
 | `plan.py`, `test_plan.py` | Executable package validator, drift checks, task briefs and negative validation tests |
 | `tikv-informed-optimization.md` | Proposed direct routing, cache repair, physical cleanup and shared-worker optimization packages, building on accepted CG-11/12 foundations |
 | `manifest-page-packs.md` | Candidate immutable manifest packing, publication barriers, physical accounting and bounded compaction |
+| `initial-range-pages.md` | Paged initial range maps up to the directory's group bound, and their one-pass first publication |
 | `websocket-sessions.md` | Shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments |
 
 The complete scope includes managed fleet integration, effect identity preservation

@@ -8,43 +8,119 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current follow-up is based on main `c4b47e3b1` (merged #205/#206), in
-[PR #208](https://github.com/crabbuild/cellar/pull/208). The
-[checkpoint/handoff checkpoint](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
-records two fresh passing original cohorts on `ce9c16137`: extent controller,
-three-second EventStream Consume and all 16 memory/real-RustFS adapter profiles.
-The full execution rerun passes 303 tests with zero failures and two existing
-ignores after explicit recovery-readiness fixture corrections. The 24
-namespace/Fleet controls and six selected primitive functions pass. The earlier
-[contention/cohort checkpoint](progress.md#cg-17-extent-contention-archive-cohorts-and-follower-fences)
-retains the preceding failed cohorts and their distinct source boundaries.
-Earlier
-[settlement-delivery](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
-and [HTTP/service/generated-RPC](progress.md#cg-17-http-service-and-generated-rpc-adapters)
-checkpoints retain their original failures and causal controls. The latest
-results above close the three requested failures; the remaining priorities are:
+Merged main `25a1fa21b` includes #208 and #209. The
+[checkpoint/handoff qualification](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
+closed the extent-controller, three-second EventStream Consume and compound S3
+RPC failures in two fresh original cohorts. All 16 memory/real-RustFS adapter
+profiles and the corrected 303-test execution suite passed on its source-pinned
+runtime. These component results do not accept CG-17's complete cases.
 
-1. **Complete the real-RustFS primitive-family matrix.** The requested original
-   controller, three-second Consume and all 16 memory/real-RustFS adapter profiles
-   pass in two fresh cohorts on `ce9c16137`. The corrected full execution suite
-   passes 303/0/2, with every original assertion, ID, call and timeout preserved.
-   The six selected native primitive functions remain scoped gates; extend their
-   real-RustFS/public-adapter coverage and the remaining filesystem, payload,
-   WebSocket and provider contracts before complete family acceptance.
-   [WebSocket increment 1](progress.md#cg-17-shared-group-websocket-sessions-increment-1)
-   adds leader-co-located sessions under the
-   [session design](websocket-sessions.md). Ingress-owned sessions that survive
-   leader moves, polled and outbound sockets, and the Axum and JavaScript paths
-   remain required for case 9.
-2. Complete each primitive's combined managed lifecycle and recovery contracts:
-   leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
-   reclamation and fenced zero-quorum recovery.
-3. Run the unchanged full public suite and independent Linux-voter load, crash
-   and disk-loss matrix. Formal CG-17's 32 cases and its complete coverage ledger
-   remain mandatory; focused adapter passes cannot substitute for them.
-4. Cut over public defaults and remove legacy paths only after those release
-   gates pass on the same source. Performance work below remains separately
-   source-scoped.
+Cache/body support is delivered in merged [PR #211](https://github.com/crabbuild/cellar/pull/211).
+Its [Cache/body checkpoint](progress.md#cg-17-ordinary-cache-and-response-body-ownership)
+passes all four real-RustFS Cache configurations and both filesystem image modes,
+but the combined gate remains **FAILED**: managed extent startup, initial event
+activation and both S3 compound-RPC profiles still need closure. A retained
+pre-change binary also fails the S3 profiles on the current host; that is not an
+exclusive causal diagnosis. The user selected this host for correctness-first
+qualification, preserving every original timeout and oracle.
+
+[WebSocket increment 1](progress.md#cg-17-shared-group-websocket-sessions-increment-1)
+adds leader-co-located shared-group sessions under the
+[session design](websocket-sessions.md), in draft
+[PR #215](https://github.com/crabbuild/cellar/pull/215). Its new unit and RF3
+tests have not run yet. Ingress-owned sessions that survive leader moves,
+polled and outbound sockets, and the Axum and JavaScript paths remain required
+for case 9 under priority 1 below.
+
+## CG-17 closure priorities
+
+The [32 unchanged acceptance oracles](primitive-acceptance-cases.md) remain the
+completion contract. The inventory is partial, the declared Rust target has no
+full `primitives_*` acceptance drivers, and no complete coverage report is
+accepted. Existing focused tests are useful implementation evidence; renaming or
+aliasing them cannot fill missing public operations or lifecycle coverage.
+
+| Priority | Concrete remaining delivery | Closure evidence |
+| --- | --- | --- |
+| 0. Close current combined failures | Trace and close retained startup/preparation and stop ownership, initial EventStream resource activation and the original five-second compound S3 completion path. Do not erase failed cohorts or infer a cure from an unchanged diagnostic pass. | Fresh original native and RustFS gates on the corrected source; exact identities, all compound calls, original budgets and joined ownership. |
+| 1. Finish public adapters | Complete auxiliary APIs, streamed HTTP contracts and a WebSocket session owner with replicated attachments/tags and fenced sends; finish Container/provider interactive, port and volume-recovery contracts. The current Cache/body implementation passes its four real-RustFS profiles; the full auxiliary family remains open. Assets, loaders, facets and HTML handlers still need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
+| 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
+| 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
+
+CG-13 is still an acceptance dependency: its six formal cases passed at their
+recorded source, but the required 256-cell `rustfs_disaster` profile still needs
+its executable adapter and current-source evidence. Historical DONE-task
+evidence custody must also be restored or the unchanged gates rerun; full plan
+validation currently refuses the unavailable historical CG-01 record.
+
+After those gates, CG-15 repeats the combined primitive matrix with the crash,
+load, disk-loss, 24-hour and independent-domain profiles. CG-16 then qualifies
+the same release source, switches public defaults, removes the temporary legacy
+paths and publishes the supported envelope. Neither task can waive CG-17 or
+silently narrow primitive support. Performance optimizations below retain their
+separate source and acceptance boundaries.
+
+### Wide-population scale campaign
+
+The [wide-population record](progress.md#wide-populations-on-three-constrained-voters--2026-11-28)
+ran 128–1,024 cells per family on the same three 1-vCPU/2-GiB voters at 64,
+128 and 256 cells per group, and at 64 and 128 groups per namespace. It fixed
+the deployment bounds, the archive replay reservation, immediate read and
+ingress refusals, setup enrollment and the startup archive refusal that blocked
+those layouts. Every failure there was a definite refusal, a retained ambiguous
+identity or an incomplete verification probe; no acknowledged write was lost or
+replaced. Its open items, in order:
+
+1. **Per-group apply is the write ceiling.** Each committed entry still pays its
+   own image, manifest and root syncs on every replica, applied one at a time per
+   group, so narrower groups (more parallel pipelines) beat 256-wide groups at
+   C16. Engine-level multi-entry root publication or the Raft log as the apply
+   write-ahead log, both listed in the earlier priorities below, is the
+   structural fix.
+2. **Qualify the ingress and read waits.** Public stateless calls now wait for
+   control metadata credit (the C16 refusal's source) and reads wait for SQL
+   worker queues, read pins and runtime request slots, all within their own
+   deadlines. In the final matrix every SQL and KV read window that ran
+   qualified, including C16 at 1,024 cells. Repeat the matrix on an unshared
+   host. The per-group pending-read bank and read cohorts still refuse inside
+   the group owner; their counters should stay at zero before that admission is
+   moved.
+3. **Remeasure ambiguity with definite refusals.** This matrix ran before
+   forwarded and sealed deadline refusals became
+   [definite](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29),
+   so it does not show which of its ambiguous outcomes that change settles.
+   Writes that outlived their deadline after admission stay ambiguous either
+   way. Repeat the C16 and `cell` cases on the merged source; stage-refused
+   writes are item 5 under the earlier campaign below.
+4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
+   WebSocket and Container are not driven by the scale harness yet.
+5. **256-group namespaces start, but their C16 reads refuse.** The first
+   directory mutation now [pages its initial routes](initial-range-pages.md) up
+   to the directory's `max_groups`, and its first publication builds the range
+   tree and group index in one pass. In the
+   [256-group record](progress.md#paged-initial-range-maps-and-256-groups--2026-11-29),
+   1,024 SQL cells in groups of four initialized within 0.36–2.26 s of the 5 s
+   directory deadline and started on all three voters. Every C1 and C4 window
+   passed in all three runs that reached load, and C16 writes passed in two of
+   them. The case still fails: both C16 read windows refused five or six reads
+   with a definite `Execution(Refused(Overloaded))` that no refusal counter
+   records, and one run lost a C16 write to its deadline (item 1). Identify and
+   count that read refusal (item 2), then repeat the case. Maps much wider than
+   256 groups still share one directory deadline for their first publication.
+6. **Due alarms wait for callback capacity.** The late C16 alarm was not
+   backing off. A Raft alarm refused before its claim stays due, an interrupted
+   claim waits for its lease, and only a returned application failure records a
+   retry. Instead, while both of a node's callback slots were held, effect turns
+   skipped due cells and moved past them, so some waited several full rotations
+   of their group ([diagnosis](progress.md#late-durable-alarms-under-callback-saturation--2026-11-29)).
+   Such cells now keep their place, and the constrained C16 batch fired all
+   1,024 alarms inside its window, at most 160 s late. What remains is drain
+   throughput: one discovery turn per node, two callback slots, a node-wide
+   100 ms delay after each `NotReady` turn, follower turns on every publication
+   and an uneven leader spread. A callback refused after admission but before
+   its claim still waits for its group's next sweep. The runtime path's
+   excused-shed backoff is unchanged and was not measured at scale.
 
 ### Earlier constrained performance campaign
 

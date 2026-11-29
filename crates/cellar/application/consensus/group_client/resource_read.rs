@@ -43,21 +43,37 @@ impl RaftCells {
                     .filter(|remaining| *remaining != 0)
                     .ok_or(RuntimeError::DeadlineExceeded)?,
             );
-            let (_, memory) = self.metadata_admission(timeout, bytes)?;
+            // Admit at once when control metadata credit is free. A transiently
+            // full bank defers to a wait inside the future, bounded by this
+            // read's original deadline; no route is queried before admission.
+            let memory = match self.metadata_admission(timeout, bytes) {
+                Ok((_, memory)) => Some(memory),
+                Err(CommandFailure::Overloaded) if bytes <= self.control_budget().capacity().0 => {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
             let input = native_rpc::encode_request(
                 admitted.name.as_deref(),
                 &admitted.args,
                 route.max_input_bytes,
             )?;
-            let held = crate::rpc_reservation::Reservation::shared(Arc::new((
-                admitted.reservation,
-                memory,
-            )));
-            Ok((route, input, timeout, held))
+            Ok((route, input, memory, bytes, admitted.reservation))
         })();
         let owner = self.internal_observer();
         Box::pin(async move {
-            let (route, input, timeout, held) = prepared?;
+            let (route, input, memory, bytes, reservation) = prepared?;
+            let memory = match memory {
+                Some(memory) => memory,
+                None => owner.metadata_admission_waiting(deadline, bytes).await?,
+            };
+            let timeout = Duration::from_millis(
+                deadline
+                    .checked_sub(owner.handle.domain.mono_ms()?)
+                    .filter(|remaining| *remaining != 0)
+                    .ok_or(RuntimeError::DeadlineExceeded)?,
+            );
+            let held = crate::rpc_reservation::Reservation::shared(Arc::new((reservation, memory)));
             let operation = owner.query_resource(route, input, timeout, false);
             let operation = crate::runtime::cancellation::receive(
                 call_scope.parent_cancellation.as_ref(),
@@ -109,6 +125,10 @@ impl RaftCells {
         })
     }
 
+    /// Every public caller (`!source_proven`) already holds one admitted control
+    /// metadata reservation for this whole request, so a cold history discovery
+    /// runs under it. Source-proven callers are bounded by their source and
+    /// reserve the discovery's own credit.
     pub(super) fn query_resource_after(
         &self,
         route: Route,
@@ -117,6 +137,11 @@ impl RaftCells {
         source_proven: bool,
         after: Option<crate::raft::version::CellVersionToken>,
     ) -> HandlerFuture<(RpcData, crate::raft::version::CellVersionToken)> {
+        let credit = if source_proven {
+            super::names::DiscoveryCredit::Reserve
+        } else {
+            super::names::DiscoveryCredit::Admitted
+        };
         let prepared = (|| -> anyhow::Result<_> {
             self.check_open()?;
             let class = route
@@ -187,6 +212,10 @@ impl RaftCells {
                         let history = match route.history_hint.clone() {
                             Some(history) => history,
                             None => {
+                                owner.handle.core.log.performance().increment(
+                                    crate::raft::performance::Counter::CellResourceHistoryDiscoveries,
+                                    1,
+                                );
                                 let options = QueryOptions {
                                     timeout: remaining()?,
                                     ..Default::default()
@@ -198,6 +227,7 @@ impl RaftCells {
                                         route.cell.clone(),
                                         options,
                                         source_proven,
+                                        credit,
                                     )
                                     .await;
                                 found?.ok_or(RuntimeError::NotFound)?

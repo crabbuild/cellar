@@ -12,6 +12,10 @@ pub use cellar_native::web::{
 };
 use futures_util::StreamExt;
 
+mod body;
+mod buffer;
+pub(in crate::application) use buffer::buffer;
+
 #[derive(Clone, Copy, Default)]
 pub enum Redirect {
     #[default]
@@ -216,8 +220,22 @@ impl Response {
     /// Successful stream drains materialize bytes, retaining the existing
     /// adapter's repeatable reads. A failed or interrupted drain stays claimed.
     async fn consume(&mut self, context: &Context) -> Result<Vec<u8>> {
-        self.check_body_turn(context)?;
+        context.check_binding_turn()?;
+        if context.raft_storage.is_some() {
+            anyhow::ensure!(
+                self.head.websocket.is_none(),
+                super::consensus::CommandFailure::UnsupportedCapability
+            );
+        }
         self.used = true;
+        if context.raft_storage.is_some() {
+            if let Body::Stream(source) = &mut self.body {
+                let stream = source.take().ok_or(BodyError::Locked)?;
+                let bytes = body::read(context, stream, self.headers()).await?;
+                self.body = Body::Bytes(bytes.clone());
+                return Ok(bytes);
+            }
+        }
         match &mut self.body {
             Body::None => Ok(Vec::new()),
             Body::Bytes(bytes) => Ok(bytes.clone()),

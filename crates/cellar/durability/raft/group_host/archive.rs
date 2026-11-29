@@ -34,6 +34,52 @@ impl Pools {
             .transpose()
     }
 
+    /// Opening only reads a group's binding and registry. Groups registered
+    /// earlier in this startup may already hold every node-wide archive slot
+    /// for background publication, so a busy pool delays this group instead of
+    /// failing the node. The wait ends at released credit, bounded by three
+    /// complete archive I/O deadlines; every other refusal still fails at once.
+    async fn open_group_archive(
+        &self,
+        log: &super::super::storage::ReplicaLog,
+        directory: &RangeDirectory,
+        birth: &crate::raft::catalog::CellGroupBirth,
+    ) -> anyhow::Result<()> {
+        let domain = log.domain();
+        let busy = || {
+            crate::raft::catalog::CellGroupArchiveBindingError::Archive(CellGroupArchiveError::Busy)
+        };
+        let mut deadline = None;
+        loop {
+            let released = self.io.released();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            match directory.open_group_archive(&domain, &self.io, birth).await {
+                Err(crate::raft::catalog::CellGroupArchiveBindingError::Archive(
+                    CellGroupArchiveError::Busy,
+                )) => (),
+                result => return result.map(drop).map_err(Into::into),
+            }
+            let now = domain.mono_ms()?;
+            let until = *deadline.get_or_insert_with(|| {
+                now.saturating_add(self.io.io_timeout_ms().saturating_mul(3))
+            });
+            if now >= until {
+                return Err(busy().into());
+            }
+            tracing::debug!(
+                target: "cellar::raft::archive_startup",
+                group = ?birth.route().history,
+                "group archive open waits for released archive credit"
+            );
+            let timer = domain.sleep_until(until)?;
+            crate::asyncrt::select! {
+                _ = released => (),
+                _ = timer => return Err(busy().into()),
+            }
+        }
+    }
+
     pub async fn register(
         &self,
         prepared: &Prepared,
@@ -86,9 +132,7 @@ impl Pools {
                 // until the operator creates this child's archive binding.
                 continue;
             }
-            namespace
-                .directory
-                .open_group_archive(&log.domain(), &self.io, &assignment.birth)
+            self.open_group_archive(log, &namespace.directory, &assignment.birth)
                 .await?;
             let route = assignment.birth.route().clone();
             let path = ManifestPageStore::group_pages_path(&base, route.history);

@@ -306,6 +306,30 @@ impl<S: PageStore> Index<'_, S> {
         })
     }
 
+    /// Build a new index over distinct keys without reading any page. With no
+    /// deletions an index's shape depends only on its key set, so this equals
+    /// inserting the same entries one at a time into an empty index.
+    pub(crate) async fn build(
+        &self,
+        entries: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> Result<Option<[u8; 32]>, S::Error> {
+        let mut entries: Vec<Entry> = entries
+            .into_iter()
+            .map(|(key, value)| Entry { key, value })
+            .collect();
+        for entry in &entries {
+            validate_key(&entry.key).map_err(S::Error::from)?;
+            if entry.value.len() > 4096 {
+                return Err(CatalogError::Limit.into());
+            }
+        }
+        entries.sort_by(|left, right| ordering(&left.key, &right.key));
+        if entries.windows(2).any(|pair| pair[0].key == pair[1].key) {
+            return Err(CatalogError::Invalid("duplicate index key").into());
+        }
+        self.leaf(entries, 0).await
+    }
+
     fn leaf(
         &self,
         entries: Vec<Entry>,
@@ -406,5 +430,74 @@ impl<S: PageStore> Index<'_, S> {
             entries,
             next: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashMap, sync::Mutex};
+
+    #[derive(Default)]
+    struct Pages(Mutex<HashMap<[u8; 32], Bytes>>);
+
+    impl PageStore for Pages {
+        type Error = CatalogError;
+
+        fn page_limit(&self) -> usize {
+            64 * 1024
+        }
+
+        fn read_page(&self, id: [u8; 32]) -> BoxFuture<'_, Result<Bytes, CatalogError>> {
+            let page = self.0.lock().unwrap().get(&id).cloned();
+            Box::pin(async move { page.ok_or(CatalogError::Corrupt("missing index page")) })
+        }
+
+        fn create_page(
+            &self,
+            id: [u8; 32],
+            bytes: Vec<u8>,
+        ) -> BoxFuture<'_, Result<(), CatalogError>> {
+            self.0.lock().unwrap().insert(id, bytes.into());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn build_equals_inserting_one_entry_at_a_time() {
+        // Leaf, one split and two-level shapes, crossing the 128-entry leaf bound.
+        for count in [0_u32, 1, 128, 129, 600, 2500] {
+            let store = Pages::default();
+            let index = Index::new(&store);
+            let entries: Vec<_> = (0..count)
+                .map(|i| (format!("{i:032x}"), i.to_be_bytes().to_vec()))
+                .collect();
+            let mut root = None;
+            for (key, value) in &entries {
+                root = index
+                    .update(root, key, Some(value.clone()), 0)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(index.build(entries.clone()).await.unwrap(), root, "{count}");
+            for (key, value) in &entries {
+                assert_eq!(index.lookup(root, key).await.unwrap().as_ref(), Some(value));
+            }
+        }
+        let store = Pages::default();
+        let index = Index::new(&store);
+        let duplicate = vec![("a".to_string(), vec![1]), ("a".to_string(), vec![2])];
+        assert!(matches!(
+            index.build(duplicate).await,
+            Err(CatalogError::Invalid("duplicate index key"))
+        ));
+        assert!(matches!(
+            index.build([(String::new(), vec![1])]).await,
+            Err(CatalogError::Invalid("index key"))
+        ));
+        assert!(matches!(
+            index.build([("a".to_string(), vec![0; 4097])]).await,
+            Err(CatalogError::Limit)
+        ));
     }
 }

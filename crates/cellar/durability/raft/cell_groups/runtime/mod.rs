@@ -415,6 +415,10 @@ impl CellGroupRuntime {
             Command::Apply(..) | Command::CheckpointBeforeApply(..) | Command::Quarantine
         );
         let snapshot_hint = matches!(command, Command::SnapshotStatus(..));
+        // A cell read already carries its own deadline timer (`select_authority`)
+        // and holds no credit while waiting, so it waits for a request slot
+        // instead of refusing a transiently full bank. Others still refuse.
+        let read = matches!(command, Command::Read(..));
         let budget = if snapshot_hint {
             &self.inner.snapshot_hints
         } else if completion {
@@ -433,8 +437,18 @@ impl CellGroupRuntime {
             if let Some(permit) = budget.acquire(bytes) {
                 break permit;
             }
-            if !completion && !snapshot_hint {
+            if !completion && !snapshot_hint && !read {
+                self.inner
+                    .log
+                    .performance()
+                    .increment(crate::raft::performance::Counter::RuntimeRequestRefusals, 1);
                 return Err(RuntimeError::Overloaded);
+            }
+            if read {
+                self.inner
+                    .log
+                    .performance()
+                    .increment(crate::raft::performance::Counter::CellReadCapacityWaits, 1);
             }
             crate::asyncrt::select! {
                 _ = wake => (),
@@ -464,7 +478,13 @@ impl CellGroupRuntime {
                 inbound: None,
             })
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
+                mpsc::error::TrySendError::Full(_) => {
+                    self.inner
+                        .log
+                        .performance()
+                        .increment(crate::raft::performance::Counter::RuntimeQueueRefusals, 1);
+                    RuntimeError::Overloaded
+                }
                 mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
             })?;
         let result = wait.await.map_err(|_| RuntimeError::Closed)?;
@@ -607,21 +627,43 @@ impl CellGroupRuntime {
             return Err(RuntimeError::DeadlineExceeded);
         }
         let bytes = kind.reservation_bytes();
-        let reservation = self
+        let mut timer = std::pin::pin!(self
             .inner
-            .read_pins
-            .acquire(bytes)
-            .ok_or(RuntimeError::Overloaded)?;
+            .domain
+            .sleep_until(deadline)
+            .map_err(|_| RuntimeError::Closed)?);
+        if bytes > self.inner.read_pins.capacity().0 {
+            self.inner
+                .log
+                .performance()
+                .increment(crate::raft::performance::Counter::CellReadPinRefusals, 1);
+            return Err(RuntimeError::Overloaded);
+        }
+        // A fitting read waits for a released pin within its own deadline; it
+        // holds no pin while waiting and the read barrier is unchanged.
+        let reservation = loop {
+            let wake = self.inner.read_pins.wake.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            self.admit()?;
+            if let Some(reservation) = self.inner.read_pins.acquire(bytes) {
+                break reservation;
+            }
+            self.inner
+                .log
+                .performance()
+                .increment(crate::raft::performance::Counter::CellReadCapacityWaits, 1);
+            crate::asyncrt::select! {
+                _ = wake => (),
+                _ = timer.as_mut() => return Err(RuntimeError::DeadlineExceeded),
+                _ = self.inner.terminal.wait() => return Err(RuntimeError::Closed),
+            }
+        };
         let request = reads::ReadRequest {
             kind,
             deadline,
             reservation,
         };
-        let timer = self
-            .inner
-            .domain
-            .sleep_until(deadline)
-            .map_err(|_| RuntimeError::Closed)?;
         crate::asyncrt::select! {
             result = self.call(Some(history), Command::Read(Box::new(request)), bytes) => {
                 result

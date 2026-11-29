@@ -123,7 +123,7 @@ impl Cache {
         key: impl Into<Key<'a>>,
         response: &mut http::Response,
     ) -> Result<()> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         let method = key.into().validate()?;
         if method != "GET" {
             return Err(Error::NonGet.into());
@@ -154,7 +154,7 @@ impl Cache {
         key: impl Into<Key<'a>>,
         _options: MatchOptions,
     ) -> Result<Option<http::Response>> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         key.into().validate()?;
         Ok(None)
     }
@@ -165,7 +165,7 @@ impl Cache {
         key: impl Into<Key<'a>>,
         _options: MatchOptions,
     ) -> Result<bool> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         key.into().validate()?;
         Ok(false)
     }

@@ -174,3 +174,99 @@ async fn shared_service_routes_match_compiled_schemas_and_refuse_replacements() 
     domain.shutdown().await;
     result
 }
+
+fn options() -> WorkerConfigOptions {
+    WorkerConfigOptions {
+        src: String::new(),
+        script_name: "configuration-bounds".into(),
+        do_classes: vec![],
+        bindings: vec![],
+        blob_bindings: vec![],
+        sql_bindings: vec![],
+        kv_bindings: vec![],
+        queue_bindings: vec![],
+        stream_bindings: vec![],
+        queue_consumers: vec![],
+        workflow_bindings: vec![],
+        vars: vec![],
+        node: String::new(),
+        modules: vec![],
+        compat: Compat::default(),
+    }
+}
+
+fn queue(ordinal: usize, dead: bool) -> String {
+    format!("q-{}{ordinal}", if dead { "dead-" } else { "" })
+}
+
+#[test]
+fn thousand_cell_service_populations_admit_at_the_entry_bound() {
+    let mut sql = options();
+    sql.sql_bindings = (0..MAX_CONFIGURATION_ENTRIES)
+        .map(|ordinal| (format!("P{ordinal}"), format!("primitive/sql/{ordinal}")))
+        .collect();
+    let admitted = AdmittedCellConfiguration::from_options(&sql).expect("1,024 SQL bindings");
+    assert_eq!(admitted.sql_bindings.len(), MAX_CONFIGURATION_ENTRIES);
+
+    // 512 queues, their 512 dead-letter queues and 512 consumers: 1,024 cells.
+    let mut queues = options();
+    for ordinal in 0..MAX_CONFIGURATION_ENTRIES / 2 {
+        for dead in [false, true] {
+            queues.queue_bindings.push(crate::engine_api::QueueBinding {
+                environment: format!("{}{ordinal}", if dead { "D" } else { "P" }),
+                queue: queue(ordinal, dead),
+                delivery_delay: 0,
+            });
+        }
+        queues
+            .queue_consumers
+            .push(crate::protocol::QueueConsumerConfig {
+                queue: queue(ordinal, false),
+                max_batch_size: 8,
+                max_batch_timeout: 0,
+                max_retries: 1,
+                dead_letter_queue: Some(queue(ordinal, true)),
+                max_concurrency: Some(2),
+                retry_delay: Some(1),
+            });
+    }
+    let admitted = AdmittedCellConfiguration::from_options(&queues).expect("1,024 Queue cells");
+    assert_eq!(admitted.queue_bindings.len(), MAX_CONFIGURATION_ENTRIES);
+    assert_eq!(
+        admitted.queue_consumers.len(),
+        MAX_CONFIGURATION_ENTRIES / 2
+    );
+}
+
+#[test]
+fn entry_and_byte_bounds_still_refuse_before_activation() {
+    let mut entries = options();
+    entries.kv_bindings = (0..=MAX_CONFIGURATION_ENTRIES)
+        .map(|ordinal| (format!("K{ordinal}"), format!("kv-{ordinal}")))
+        .collect();
+    assert!(matches!(
+        AdmittedCellConfiguration::from_options(&entries),
+        Err(RegistrationError::Limit)
+    ));
+
+    let mut vars = options();
+    vars.vars = (0..=MAX_CONFIGURATION_VARS)
+        .map(|ordinal| (format!("V{ordinal}"), String::new()))
+        .collect();
+    assert!(matches!(
+        AdmittedCellConfiguration::from_options(&vars),
+        Err(RegistrationError::Limit)
+    ));
+
+    // Few entries can still exceed the total encoded configuration bound.
+    let mut bytes = options();
+    let identity = "x".repeat(1024);
+    bytes.sql_bindings = (0..=MAX_CONFIGURATION_BYTES / 1024)
+        .map(|ordinal| (format!("S{ordinal}"), identity.clone()))
+        .collect();
+    assert!(bytes.sql_bindings.len() <= MAX_CONFIGURATION_ENTRIES);
+    assert!(matches!(
+        AdmittedCellConfiguration::from_options(&bytes),
+        Err(RegistrationError::Limit)
+    ));
+}

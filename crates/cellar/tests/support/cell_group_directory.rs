@@ -275,6 +275,73 @@ fn ranges(count: usize) -> Vec<GroupRoute> {
     result
 }
 
+/// A paged first map up to the directory's group bound selects every route in
+/// one pass: one created range page per route, read back once, and no tree walk.
+pub async fn wide_initial_selection() -> Result<()> {
+    let limits = DirectoryLimits {
+        max_groups: 300,
+        ..DirectoryLimits::default()
+    };
+    let f = Fixture::new(limits).await?;
+    let d = &f.directory;
+    assert!(matches!(
+        d.prepare_initialization(operation(73000), &ranges(301)),
+        Err(CatalogError::Limit)
+    ));
+    let mut initial = ranges(300);
+    f.reserve(&mut initial).await?;
+    let init = d.prepare_initialization(operation(73001), &initial)?;
+    let saved = init.encode().to_vec();
+    anyhow::ensure!(
+        saved.len() > 64 * 1024,
+        "300 routes need continuation pages"
+    );
+    let puts = f.store.range_page_puts.load(Ordering::Acquire);
+    let reads = f.store.range_page_reads.load(Ordering::Acquire);
+    // Lose the read after the genesis head create; a reopened owner retries the
+    // exact persisted bytes and resumes only that identical first head.
+    f.store
+        .fail_head_confirmation
+        .store(true, Ordering::Release);
+    anyhow::ensure!(f.run(d.publish(&init)).await.is_err());
+    f.store.fail_read.store(false, Ordering::Release);
+    anyhow::ensure!(f.store.range_page_puts.load(Ordering::Acquire) - puts == 300);
+    anyhow::ensure!(f.store.range_page_reads.load(Ordering::Acquire) - reads == 300);
+    let reopened = f.reopen().await?;
+    let accepted = f
+        .run(reopened.publish(&reopened.decode_mutation(&saved)?))
+        .await?;
+    anyhow::ensure!(accepted.revision() == 1 && accepted.tree_digest().is_some());
+    let view = f.run(reopened.observe()).await?;
+    anyhow::ensure!(view.groups() == 300);
+    let mut routes = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = f
+            .run(reopened.group_page(&view, cursor.as_ref(), 128))
+            .await?;
+        routes.extend(page.routes);
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    anyhow::ensure!(routes == initial);
+    for i in 0..100 {
+        let cell = CellId::new(format!("wide-{i}"))?;
+        let (found, reads) = fault::count_reads(f.run(reopened.lookup(&view, &cell))).await;
+        anyhow::ensure!(
+            reads.values().sum::<usize>() <= 9,
+            "one AVL path: {reads:?}"
+        );
+        let key = cell_routing_key(f.config.namespace, &cell);
+        anyhow::ensure!(found?.range.contains(&key));
+    }
+    anyhow::ensure!(f.store.listing_calls.load(Ordering::Acquire) == 0);
+    f.domain.shutdown().await;
+    Ok(())
+}
+
 pub async fn inventory_pages() -> Result<()> {
     let f = Fixture::new(DirectoryLimits {
         max_cached_pages: 2,
