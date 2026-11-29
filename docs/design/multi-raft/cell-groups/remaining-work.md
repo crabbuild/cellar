@@ -8,38 +8,40 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current follow-up is based on main `c4b47e3b1` (merged #205/#206), in
-[PR #208](https://github.com/crabbuild/cellar/pull/208). The
-[checkpoint/handoff checkpoint](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
-records two fresh passing original cohorts on `ce9c16137`: extent controller,
-three-second EventStream Consume and all 16 memory/real-RustFS adapter profiles.
-The full execution rerun passes 303 tests with zero failures and two existing
-ignores after explicit recovery-readiness fixture corrections. The 24
-namespace/Fleet controls and six selected primitive functions pass. The earlier
-[contention/cohort checkpoint](progress.md#cg-17-extent-contention-archive-cohorts-and-follower-fences)
-retains the preceding failed cohorts and their distinct source boundaries.
-Earlier
-[settlement-delivery](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
-and [HTTP/service/generated-RPC](progress.md#cg-17-http-service-and-generated-rpc-adapters)
-checkpoints retain their original failures and causal controls. The latest
-results above close the three requested failures; the remaining priorities are:
+Merged main `25a1fa21b` includes #208 and #209. The
+[checkpoint/handoff qualification](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
+closed the extent-controller, three-second EventStream Consume and compound S3
+RPC failures in two fresh original cohorts. All 16 memory/real-RustFS adapter
+profiles and the corrected 303-test execution suite passed on its source-pinned
+runtime. These component results do not accept CG-17's complete cases.
 
-1. **Complete the real-RustFS primitive-family matrix.** The requested original
-   controller, three-second Consume and all 16 memory/real-RustFS adapter profiles
-   pass in two fresh cohorts on `ce9c16137`. The corrected full execution suite
-   passes 303/0/2, with every original assertion, ID, call and timeout preserved.
-   The six selected native primitive functions remain scoped gates; extend their
-   real-RustFS/public-adapter coverage and the remaining filesystem, payload,
-   WebSocket and provider contracts before complete family acceptance.
-2. Complete each primitive's combined managed lifecycle and recovery contracts:
-   leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
-   reclamation and fenced zero-quorum recovery.
-3. Run the unchanged full public suite and independent Linux-voter load, crash
-   and disk-loss matrix. Formal CG-17's 32 cases and its complete coverage ledger
-   remain mandatory; focused adapter passes cannot substitute for them.
-4. Cut over public defaults and remove legacy paths only after those release
-   gates pass on the same source. Performance work below remains separately
-   source-scoped.
+## CG-17 closure priorities
+
+The [32 unchanged acceptance oracles](primitive-acceptance-cases.md) remain the
+completion contract. The inventory is partial, the declared Rust target has no
+full `primitives_*` acceptance drivers, and no complete coverage report is
+accepted. Existing focused tests are useful implementation evidence; renaming or
+aliasing them cannot fill missing public operations or lifecycle coverage.
+
+| Priority | Concrete remaining delivery | Closure evidence |
+| --- | --- | --- |
+| 1. Finish public adapters | Complete auxiliary APIs, streamed HTTP contracts and a WebSocket session owner with replicated attachments/tags and fenced sends; finish Container/provider interactive, port and volume-recovery contracts. The current follow-up implements ordinary Cache and bounded response-body consumption first. Assets, loaders, facets and HTML handlers still need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
+| 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
+| 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
+
+CG-13 is still an acceptance dependency: its six formal cases passed at their
+recorded source, but the required 256-cell `rustfs_disaster` profile still needs
+its executable adapter and current-source evidence. Historical DONE-task
+evidence custody must also be restored or the unchanged gates rerun; full plan
+validation currently refuses the unavailable historical CG-01 record.
+
+After those gates, CG-15 repeats the combined primitive matrix with the crash,
+load, disk-loss, 24-hour and independent-domain profiles. CG-16 then qualifies
+the same release source, switches public defaults, removes the temporary legacy
+paths and publishes the supported envelope. Neither task can waive CG-17 or
+silently narrow primitive support. Performance optimizations below retain their
+separate source and acceptance boundaries.
 
 ### Earlier constrained performance campaign
 

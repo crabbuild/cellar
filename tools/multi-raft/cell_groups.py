@@ -375,6 +375,18 @@ SUITES = {
         "process; this does not qualify independent process crashes, all-voter disk "
         "loss, full-size boundaries or deployment changes.",
     ),
+    "ordinary-cache": (
+        "native_cell_groups_primitives",
+        ("rustfs_ordinary_cache_and_response_bodies_use_shared_quorum",),
+        "ordinary Cache and bounded response-body conformance over shared RF3",
+        "Both image forms and requested Quorum/S3 minima, two cells in one group, "
+        "one SQL worker per voter and original five-second requests. Reuses the "
+        "ordinary Cache validation/body contract and checks typed body overflow, "
+        "cancelled-reader join, stale Context refusal, nested-transaction I/O refusal "
+        "and exact receipt replay after retained restart. Cache remains always-miss "
+        "and supplies no durability proof. No streaming ingress/egress, WebSocket, "
+        "independent voter processes or complete auxiliary API family is qualified.",
+    ),
     "ordinary-blob": (
         "native_cell_groups_primitives",
         ("rustfs_blob_provider_contracts_follow_proven_shared_group_turns",),
@@ -1137,16 +1149,32 @@ def routing_observations(output, case):
     return rows, len(callers) * 2
 
 
+def cache_observations(output):
+    """Require every real-backend image/minimum profile, once, in order."""
+    rows = re.findall(
+        r"^CG17_CACHE_PROFILE extents=(true|false) minimum=(Quorum|S3) "
+        r"real_rustfs=(true|false) callbacks=(\d+) cells=(\d+) PASSED$", output, re.M)
+    required = [(mode, minimum, "true", "6", "2")
+                for mode in ("false", "true") for minimum in ("Quorum", "S3")]
+    if rows != required:
+        raise ValueError("incomplete, duplicated or foreign Cache profile evidence")
+    return [{"extents": mode == "true", "minimum": minimum,
+             "realRustFS": True, "callbacks": int(calls), "cells": int(cells)}
+            for mode, minimum, _, calls, cells in rows]
+
+
 def exact_case_passed(output, case):
     """Keep exact selection strict when validated observations interrupt libtest."""
     pattern = r"cell_group_log_reclamation_observations (\{[^\n]+\})\n"
     observations = [json.loads(value) for value in re.findall(pattern, output)]
+    interleaved = bool(observations)
     if observations:
         if [value.get("mode") for value in observations] != ["materialized", "extents"]:
             raise ValueError("incomplete or duplicated reclamation observations")
         output = re.sub(pattern, "", output)
     pattern = r"QUEUE_LOAD (\{[^\n]+\})\n"
     observations = [json.loads(value) for value in re.findall(pattern, output)]
+    interleaved |= bool(observations)
     queue_load_limits = {
         "rustfs_queue_load_preserves_acknowledged_messages": (2, 1),
         "rustfs_queue_four_in_flight_preserves_acknowledged_messages": (4, 2),
@@ -1182,7 +1210,7 @@ def exact_case_passed(output, case):
     started = re.search(rf"^test {re.escape(case)} \.\.\.", output, re.M)
     same_line = re.search(rf"^test {re.escape(case)} \.\.\. ok$", output, re.M)
     result_ok = "test result: ok. 1 passed; 0 failed; 0 ignored;" in output
-    return bool(started and result_ok and (same_line or re.search(r"^ok$", output, re.M)))
+    return bool(started and result_ok and (same_line or (interleaved and re.search(r"^ok$", output, re.M))))
 
 
 def sha(path):
@@ -1271,7 +1299,7 @@ def main():
     parser.add_argument("--keep-going", action="store_true",
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
-    if args.keep_going and args.suite not in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "external-payload-recovery", "filesystem-disaster", "queue-primitives"):
+    if args.keep_going and args.suite not in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
     if not args.target_directory.is_absolute():
@@ -1343,7 +1371,7 @@ def main():
         if args.suite == "native-docker":
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives"):
+        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1351,7 +1379,7 @@ def main():
                 "CARGO_PROFILE_TEST_OPT_LEVEL", "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
                 "CARGO_PROFILE_TEST_OVERFLOW_CHECKS", "CARGO_PROFILE_TEST_DEBUG")}
         cargo = ["cargo", "+1.98.1", "test", "-p", "cellar", "--locked", "--test", target, "--"]
-        if args.suite in ("ordinary-filesystem", "ordinary-event-stream", "ordinary-blob", "external-payload-recovery", "filesystem-disaster"):
+        if args.suite in ("ordinary-filesystem", "ordinary-event-stream", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster"):
             # Large coroutine layouts make incremental cache serialization a
             # poor fit for the constrained local qualification machine.
             env.update(CARGO_INCREMENTAL="0", CARGO_BUILD_JOBS="1")
@@ -1374,7 +1402,7 @@ def main():
             if (selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                               "rustfs_queue_four_in_flight_preserves_acknowledged_messages")):
                 argv.append("--nocapture")
-            elif args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "external-payload-recovery", "filesystem-disaster") and number != 0:
+            elif args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster") and number != 0:
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. The strict success verifier remains unchanged.
                 argv.append("--show-output")
@@ -1469,6 +1497,14 @@ def main():
                     "case": selection, "path": ledger.name, "sha256": sha(ledger),
                     "records": len(rows), "scenarios": scenarios,
                 })
+            if number and args.suite == "ordinary-cache":
+                rows = cache_observations(output)
+                ledger = out / f"{number:02}-cache-evidence.json"
+                ledger.write_text(json.dumps(rows, indent=2) + "\n")
+                record["cache_evidence"] = {
+                    "case": selection, "path": ledger.name, "sha256": sha(ledger),
+                    "records": len(rows),
+                }
             if number and selection == ARCHIVE_OWNER_CASE:
                 rows = archive_owner_observations(output, selection)
                 ledger = out / f"{number:02}-physical-owner-evidence.json"
