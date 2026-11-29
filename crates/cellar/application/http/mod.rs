@@ -12,9 +12,9 @@ pub use cellar_native::web::{
 };
 use futures_util::StreamExt;
 
-#[path = "http_body.rs"]
 mod body;
-pub(in crate::application) use body::buffer;
+mod buffer;
+pub(in crate::application) use buffer::buffer;
 
 #[derive(Clone, Copy, Default)]
 pub enum Redirect {

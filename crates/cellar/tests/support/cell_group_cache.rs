@@ -243,7 +243,7 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                 for (history, options, original) in saved {
                     let cell = cluster.hosts[leader].cell(history)?;
                     let replay = cell.command(&cell.contract("Exercise")?, b"{}".to_vec(), options).await?;
-                    ensure!(replay.result == original.result && replay.durability == original.durability && replay.version.history == original.version.history);
+                    ensure!(replay.id == original.id && replay.witness.group == original.witness.group && replay.result == original.result && replay.durability == original.durability && replay.version.history == original.version.history);
                 }
                 ensure!(control.calls.load(Ordering::Acquire) == before, "retained receipts replayed ephemeral work");
                 eprintln!("CG17_CACHE_PROFILE extents={rooted} minimum={minimum:?} real_rustfs={real_rustfs} callbacks={before} cells=2 PASSED");
