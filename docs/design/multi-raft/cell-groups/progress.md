@@ -32,6 +32,37 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 selected reader authority
+
+**Qualification in progress; no acceptance case closed.** Runtime `11b613525`
+starts from main `d20d5206b`, including merged #210/#213. Immutable SQL readers
+were using the command-authority error conversion: a selected read invalidated
+by an election became `Refused(Unavailable)`. That erased the router's distinction
+between a temporary need for fresh quorum authority and loss of a shared SQL
+owner. The read-specific conversion now preserves typed `NotReady` at admission,
+before callback entry and after the callback joins. Invalidated output is discarded;
+the next immutable attempt still needs fresh authority and the original deadline.
+Command conversion, cancelled/closed readers and retired SQL admission retain
+their terminal `Unavailable` fences. The immutable retry policy is unchanged.
+
+The actual RF3 regression reproduces the old refusal in **all four controls**:
+before/after callback entry in materialized/extent mode. It uses the frozen normal
+library from runtime `21459007a`; the affected SQL producer, read-authority checks
+and command conversion are byte-identical to pre-fix merged main `38db1e40c`.
+This establishes the owning defect, not qualification of merged #210/#213.
+The existing actual-source reader-policy unit passes, including its explicit
+fenced-`Unavailable` rejection. Corrected-source controls also require a new quorum
+read of the unchanged cell and refusal after physical SQL-pool close.
+
+The locked optimized normal build and original native qualification are in
+progress. Planned gates include the four RF3 controls, pin/deadline/cancellation
+ownership, the original EventStream/HTTP/service/generated-RPC/Cache workloads,
+and merged SQL cold-credit/alarm recovery. Corrected-source runtime and real
+RustFS passes are not yet recorded. Startup, S3 completion, complete adapter and
+family semantics, combined recovery and all 32 full acceptance cases remain open.
+Builds, frozen executables and raw controls are retained outside source under
+`CG-17-merged-20261129-01` and `CG-17-read-authority-20261129-01`.
+
 ### CG-17 ordinary Cache and response-body ownership
 
 **Latest frozen cohort: FAILED.** The fix is delivered in merged

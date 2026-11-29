@@ -11,7 +11,15 @@ preserve their source, scope and unresolved failures.
 Updated main `d20d5206b` includes #210's alarm scheduling repair, #213's initial
 range pages/read-credit fix and #212's body-reader repair. The latest frozen
 cohort below predates #210/#213; qualification of that merged production source
-is required. The earlier
+is required. Runtime `11b613525` repairs a reproduced read-authority conversion
+defect on that merged base; its corrected-source qualification is in progress.
+All four real RF3 old-library controls reproduce the wrong terminal refusal,
+before/after callback entry in both image modes. The repair preserves the typed
+request for fresh quorum authority, discards invalidated output and leaves
+command, cancellation, closure and retired-admission fences unchanged. This is
+not yet a current-source EventStream, startup or S3 completion pass. See the
+[reader checkpoint](progress.md#cg-17-selected-reader-authority).
+The earlier
 [checkpoint/handoff qualification](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
 closed the extent-controller, three-second EventStream Consume and compound S3
 RPC failures in two fresh original cohorts. All 16 memory/real-RustFS adapter
