@@ -435,7 +435,7 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
                 .services
                 .push(("SERVICE".into(), String::new(), None)),
             14 => deployment.loader_bindings.push("LOADER".into()),
-            15 => deployment.crons.push("* * * * *".into()),
+            15 => deployment.crons.push("not-a-cron".into()),
             16 => deployment.script_name = "different-script".into(),
             17 => {
                 deployment.services = vec![
@@ -450,7 +450,12 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
             )),
             _ => {}
         }
-        let error = app.validate_deployment(&deployment).unwrap_err();
+        let result = app.validate_deployment(&deployment);
+        assert!(
+            result.is_err(),
+            "invalid adapter case {invalid} was admitted"
+        );
+        let error = result.unwrap_err();
         assert!(error.downcast_ref::<RegistrationError>().is_some());
         assert!(!error.to_string().contains("secret-"));
         assert!(Arc::ptr_eq(&raw, &app.resolve_raft_class("Counter")?));
