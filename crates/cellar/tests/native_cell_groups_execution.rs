@@ -842,7 +842,12 @@ async fn rooted_rpc_checkpoint_retirement_keeps_unrelated_sql_runnable() -> Resu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn rooted_s3_checkpoint_proof_overlaps_private_retirement() -> Result<()> {
-    receipt_retention::s3_checkpoint_retirement().await
+    receipt_retention::s3_checkpoint_retirement(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_s3_checkpoint_retirement_joins_before_shutdown() -> Result<()> {
+    receipt_retention::s3_checkpoint_retirement(true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

@@ -68,10 +68,11 @@ pub(super) async fn checkpoint_retirement() -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn s3_checkpoint_retirement() -> Result<()> {
+pub(super) async fn s3_checkpoint_retirement(stop: bool) -> Result<()> {
     let store = Arc::new(object_store::memory::InMemory::new());
     let outcome = std::panic::AssertUnwindSafe(runtime_fixture::s3_checkpoint_retirement_progress(
         store.clone(),
+        stop,
     ))
     .catch_unwind()
     .await;

@@ -1024,6 +1024,16 @@ bounded and its failure is reported. Sealed committed images, receipts and pendi
 proposal bytes remain independently owned. Extent workspaces retain their existing
 bounded store ownership and joined release.
 
+An S3 RPC checkpoint starts archive verification after its exact applied-root
+proof, concurrently with retirement of its private preview. The callback, cell
+lease and SQL/workspace charges remain held until retirement joins. Completed
+archive verification retains strong coverage and journal custody through that
+join. The owning SQL worker then adopts the exact committed checkpoint, checks
+the archived receipt identity and revalidates archive authority within the
+original deadline before binding read-source custody and resuming. Stop and
+failure paths still join physical retirement; early archive completion grants
+no continuation or admission refund.
+
 The [native effect cases](../../../tests/native_cell_groups_effects.rs) exercise
 due discovery among cold cells, exact committed-base reopening after disposable
 state is removed, retained SQL/delivery ownership, and joined shutdown. Two

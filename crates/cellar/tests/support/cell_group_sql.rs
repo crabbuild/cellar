@@ -537,8 +537,9 @@ mod s3_checkpoint_retirement;
 
 pub(super) async fn s3_checkpoint_retirement_progress(
     store: Arc<object_store::memory::InMemory>,
+    stop: bool,
 ) -> Result<()> {
-    Box::pin(s3_checkpoint_retirement::progress(store)).await
+    Box::pin(s3_checkpoint_retirement::progress(store, stop)).await
 }
 
 pub(super) async fn checkpoint_retirement_progress(

@@ -26,7 +26,7 @@ impl Cell for CheckpointCell {
     }
 }
 
-pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Result<()> {
+pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: bool) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let resumed = Arc::new(AtomicUsize::new(0));
     let (counted, continued) = (calls.clone(), resumed.clone());
@@ -235,20 +235,32 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
         let withheld = resumed.load(Ordering::Acquire) == 0;
         let admission = pool.usage()?;
         let charge = inventory.usage()?;
+        let mut closing = stop.then(|| Box::pin(controllers[0].close()));
+        if let Some(closing) = &mut closing {
+            anyhow::ensure!(futures_util::poll!(closing.as_mut()).is_pending(),
+                "shutdown returned before physical retirement joined");
+            anyhow::ensure!(resumed.load(Ordering::Acquire) == 0);
+            anyhow::ensure!(pool.usage()?.active_cells == 1,
+                "shutdown refunded command admission before retirement joined");
+        }
         drop(release);
-        physical
-            .take()
-            .context("physical inventory reader")?
-            .await??;
-        let output = call.await?;
-        anyhow::ensure!(output.durability() == Durability::S3);
-        let receipt = output.local_receipt().context("final receipt")?;
-        anyhow::ensure!(
-            receipt.receipt.result() == b"11"
-                && calls.load(Ordering::Acquire) == 1
-                && resumed.load(Ordering::Acquire) == 1
-        );
-        drop(output);
+        physical.take().context("physical inventory reader")?.await??;
+        if let Some(closing) = closing {
+            closing.await?;
+            anyhow::ensure!(call.await.is_err(), "stopped invocation returned success");
+            anyhow::ensure!(calls.load(Ordering::Acquire) == 1 && resumed.load(Ordering::Acquire) == 0,
+                "stopped checkpoint resumed its callback");
+        } else {
+            let output = call.await?;
+            anyhow::ensure!(output.durability() == Durability::S3);
+            let receipt = output.local_receipt().context("final receipt")?;
+            anyhow::ensure!(
+                receipt.receipt.result() == b"11"
+                    && calls.load(Ordering::Acquire) == 1
+                    && resumed.load(Ordering::Acquire) == 1
+            );
+            drop(output);
+        }
         anyhow::ensure!(
             withheld,
             "callback continued before private retirement joined"
