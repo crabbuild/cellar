@@ -34,6 +34,65 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ### CG-17 ordinary Cache and response-body ownership
 
+**Current combined gate: FAILED.** Follow-up
+[PR #212](https://github.com/crabbuild/cellar/pull/212) uses runtime `21459007a`
+on merged main `2a21c4cfa`, with test-only source `296420873`. It fixes a bounded
+collector that could monopolize one poll on ready empty chunks, preventing its
+original deadline/cancellation owner from running. A cooperative yield preserves
+the existing byte bound, authority checks and request deadlines. HTTP and its
+private helpers now use the component layout; retained Cache replay also checks
+the exact command ID and group witness.
+
+The deterministic old collector fails the single-poll control; the fixed
+collector passes it with the original assertions. Four current-source controls
+cover empty-chunk yielding and drop, ordered completion over 1,024 ready chunks,
+finite bytes/headers and typed overflow. The ordinary Fleet stream-size profile
+and its assertions are preserved.
+
+| Gate on runtime `21459007a`, test source `296420873` | Result |
+| --- | --- |
+| Collector controls | **PASS**, 4 tests |
+| Ordinary Fleet Cache/body/egress | **PASS**, 7 tests |
+| Native RF3 Cache/body | **PASS**, all 4 image/request-minimum profiles, two cells, six positive callbacks per profile and retained replay |
+| Original EventStream | **FAILED**, extent `Read` sequence 6 returns ambiguous `Execution(Refused(Unavailable))` while checking independent S3 delivery after retained restart; this is not a newly observed Consume deadline failure |
+| Original native HTTP/service/generated RPC | **FAILED**, both Quorum profiles pass; materialized/S3 fails voter startup with `Transport(Timeout)`, and extent/S3 sequence 6 exceeds its original 5 s deadline |
+| Real-RustFS Cache/body | **FAILED**, both materialized Quorum/S3 profiles pass; extent startup times out before Cache execution, and extent/S3 is unrun |
+| Original real-RustFS HTTP/service/generated RPC | **UNRUN** after the Cache prerequisite failure |
+
+The native selection totals **12 passed / 2 failed**. The Resource-read trace
+shows temporary admission retries before the EventStream command's final
+refusal. Fenced `Unavailable` failures remain outside the immutable-admission
+retry rule. No exclusive environmental or code cause is established for these
+remaining failures, and the earlier failed cohorts are retained.
+
+The locked optimized build passes in 5,502.50 s on this host. Its rebuilt normal
+library includes all three HTTP component dependencies and has SHA-256
+`a7e9c58b39f17faa11cf2386df0fbb043d2d269e7c91b1e36a11f55ece29a6b5`.
+The test-only extension rebuilds in 7.92 s with the identical normal-library
+hash. Full production/five-target Clippy passed at `21459007a`; the new test
+passes direct Clippy using the verified library, matching package cfg and
+forbidden-macro rules, with warnings denied. A redundant production recheck was
+interrupted and is not counted as a pass. Canonical formatting checks all
+2,585 Rust files. The earlier module-layout, native-dependency, catalog, runner
+and generated-index checks remain scoped to their recorded inputs.
+
+Build records and frozen executables are retained in checkout-owned
+`CG-17-cache-20261128-03` and `CG-17-cache-20261128-04`. An earlier normal build
+used an LTX artifact missing a newly exported manifest bound despite current
+source containing it. Its diagnostics/artifacts remain; only this checkout's
+LTX profile output was rebuilt before the verified build. Neither that build
+failure nor the unexecuted pre-extension cohort receives runtime credit.
+The actual RustFS backend and its owned VM stopped and joined. Failed voter
+disks, object prefixes and logs remain; no request deadline, minimum or
+assertion was weakened.
+
+No full CG-17 case, default cutover or legacy removal is accepted. Follow the
+[closure priorities](remaining-work.md#cg-17-closure-priorities) for current
+startup, recovery/read-authority and S3 completion failures, remaining APIs and
+the complete recovery/coverage matrix.
+
+#### Earlier component run
+
 Runtime `0213ad2c3`, based on merged main `25a1fa21b`, implements the ordinary
 always-miss Cache adapter and bounded streamed response-body consumption in the
 shared SDK. Reads use the existing source-proof/dispatch owner, current-authority
@@ -94,8 +153,8 @@ do not establish that the collector caused the S3 RPC failures.
 The follow-up also places the HTTP implementation and its private body owner in
 the repository's component layout and strengthens replay checks with the exact
 command ID and group witness. Public Rust paths, byte limits and original
-request deadlines are retained. Current-source component qualification is
-pending. The [closure priorities](remaining-work.md#cg-17-closure-priorities)
+request deadlines are retained. Its current-source results are recorded above.
+The [closure priorities](remaining-work.md#cg-17-closure-priorities)
 retain startup/resource activation, S3 deadlines, remaining adapters, family
 semantics, combined recovery and complete source-pinned evidence. The catalog is
 still partial: 423 listed public symbols and 4,872 required rows are inventory
