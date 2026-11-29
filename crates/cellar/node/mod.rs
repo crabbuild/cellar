@@ -2980,6 +2980,8 @@ mod rpc_failure;
 mod rpc_lease;
 #[path = "network/rpc_upload.rs"]
 mod rpc_upload;
+#[path = "network/shared_websocket.rs"]
+mod shared_websocket;
 #[path = "network/websocket.rs"]
 mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};

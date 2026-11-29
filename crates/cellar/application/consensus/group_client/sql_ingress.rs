@@ -29,6 +29,8 @@ enum Origin {
 enum Input {
     Rpc(RpcData),
     Fetch(crate::application::Request),
+    /// One inbound frame or close of a node-owned shared-group session.
+    WebSocket(super::super::native_websocket::Request),
 }
 
 struct Submission {
@@ -37,18 +39,24 @@ struct Submission {
     name: Option<String>,
     method: String,
     input: Input,
+    /// An upgrade fetch reserved in this node's session owner. Its nonce
+    /// names the command, so only this node's leader runs the handler.
+    upgrade: Option<crate::ws_shared::Reservation>,
 }
 
 enum Reply {
     Rpc(RpcData),
     Fetch(crate::engine_api::HttpResponse),
+    WebSocket(u8),
 }
 
 impl Input {
     fn rpc(&self) -> anyhow::Result<&RpcData> {
         match self {
             Self::Rpc(args) => Ok(args),
-            Self::Fetch(_) => Err(super::super::CommandFailure::UnsupportedCapability.into()),
+            Self::Fetch(_) | Self::WebSocket(_) => {
+                Err(super::super::CommandFailure::UnsupportedCapability.into())
+            }
         }
     }
 }
@@ -97,6 +105,20 @@ impl RaftCells {
             name,
             request,
         } = admitted;
+        let upgrade = if super::super::native_fetch::is_upgrade(&request) {
+            let mut nonce = [0; 16];
+            crate::asyncrt::rng("shared-websocket-upgrade").fill_bytes(&mut nonce);
+            match crate::asyncrt::services()
+                .websockets()
+                .shared()
+                .reserve(nonce, deadline)
+            {
+                Ok(upgrade) => Some(upgrade),
+                Err(error) => return Box::pin(async move { Err(error) }),
+            }
+        } else {
+            None
+        };
         let call = self.submit_command(
             Submission {
                 reservation,
@@ -104,6 +126,7 @@ impl RaftCells {
                 name,
                 method: super::super::native_fetch::OPERATION.into(),
                 input: Input::Fetch(request),
+                upgrade,
             },
             call_scope,
             deadline,
@@ -112,7 +135,49 @@ impl RaftCells {
         Box::pin(async move {
             match call.await? {
                 Reply::Fetch(response) => Ok(response),
-                Reply::Rpc(_) => Err(super::super::CommandFailure::CorruptState.into()),
+                Reply::Rpc(_) | Reply::WebSocket(_) => {
+                    Err(super::super::CommandFailure::CorruptState.into())
+                }
+            }
+        })
+    }
+
+    /// Submit one inbound event of a session this node's owner holds. The
+    /// reply says whether the handler ran (`DELIVERED`) or the session is not
+    /// live in the executing leader term (`REVOKED`).
+    pub(crate) fn websocket_event(
+        &self,
+        admitted: crate::outbound_rpc::Admitted,
+        call_scope: crate::host_rpc::CallScope,
+        deadline: u64,
+        configuration: [u8; 32],
+        event: super::super::native_websocket::Request,
+    ) -> HandlerFuture<u8> {
+        let crate::outbound_rpc::Admitted {
+            reservation,
+            scope,
+            name,
+            ..
+        } = admitted;
+        let call = self.submit_command(
+            Submission {
+                reservation,
+                scope,
+                name,
+                method: super::super::native_websocket::OPERATION.into(),
+                input: Input::WebSocket(event),
+                upgrade: None,
+            },
+            call_scope,
+            deadline,
+            Origin::Native { configuration },
+        );
+        Box::pin(async move {
+            match call.await? {
+                Reply::WebSocket(outcome) => Ok(outcome),
+                Reply::Rpc(_) | Reply::Fetch(_) => {
+                    Err(super::super::CommandFailure::CorruptState.into())
+                }
             }
         })
     }
@@ -260,6 +325,7 @@ impl RaftCells {
                 name,
                 method,
                 input: Input::Rpc(args),
+                upgrade: None,
             },
             call_scope,
             deadline,
@@ -268,7 +334,9 @@ impl RaftCells {
         Box::pin(async move {
             match call.await? {
                 Reply::Rpc(response) => Ok(response),
-                Reply::Fetch(_) => Err(super::super::CommandFailure::CorruptState.into()),
+                Reply::Fetch(_) | Reply::WebSocket(_) => {
+                    Err(super::super::CommandFailure::CorruptState.into())
+                }
             }
         })
     }
@@ -286,8 +354,17 @@ impl RaftCells {
             name,
             method,
             input: payload,
+            upgrade,
         } = submission;
         let fetch = matches!(payload, Input::Fetch(_));
+        let websocket = matches!(payload, Input::WebSocket(_));
+        // Only a reserved upgrade needs these to bind its claimed transport.
+        let transport = match (&upgrade, &origin) {
+            (Some(_), Origin::Native { configuration }) => {
+                Some((scope.clone(), name.clone(), *configuration))
+            }
+            _ => None,
+        };
         let prepared = (|| -> anyhow::Result<_> {
             self.check_open()?;
             let route = match &origin {
@@ -404,6 +481,9 @@ impl RaftCells {
             let mut creation = [0; 16];
             let mut incarnation = [0; 16];
             rng.fill_bytes(&mut nonce);
+            if let Some(upgrade) = &upgrade {
+                nonce = upgrade.nonce();
+            }
             rng.fill_bytes(&mut creation);
             rng.fill_bytes(&mut incarnation);
             creation[0] |= 1;
@@ -422,6 +502,22 @@ impl RaftCells {
                     )?
                 }
                 (Input::Fetch(_), _) => {
+                    anyhow::bail!(super::super::CommandFailure::UnsupportedCapability)
+                }
+                (Input::WebSocket(event), Origin::Native { .. }) => {
+                    anyhow::ensure!(
+                        method == super::super::native_websocket::OPERATION,
+                        super::super::CommandFailure::UnsupportedCapability
+                    );
+                    super::super::native_websocket::encode(
+                        nonce,
+                        event.session,
+                        &event.token,
+                        &event.event,
+                        route.max_input_bytes,
+                    )?
+                }
+                (Input::WebSocket(_), _) => {
                     anyhow::bail!(super::super::CommandFailure::UnsupportedCapability)
                 }
                 (_, Origin::Event(authority)) => super::super::native_event_rpc::encode_ingress(
@@ -491,6 +587,7 @@ impl RaftCells {
                 .core
                 .sql_ingress_lanes
                 .enter(&candidate, memory)?;
+            let upgrade = Mutex::new(upgrade);
             let selected = Mutex::new(None);
             let command = Mutex::new(None);
             let submitted = std::sync::atomic::AtomicBool::new(false);
@@ -810,8 +907,42 @@ impl RaftCells {
                         && receipt.durability >= durability,
                     super::super::CommandFailure::CorruptState
                 );
+                if websocket {
+                    let outcome = match receipt.result.as_slice() {
+                        [outcome @ (super::super::native_websocket::DELIVERED
+                        | super::super::native_websocket::REVOKED)] => *outcome,
+                        _ => anyhow::bail!(super::super::CommandFailure::CorruptState),
+                    };
+                    remaining()?;
+                    return Ok((Reply::WebSocket(outcome), Some((history, id)), Some(turn)));
+                }
                 if fetch {
-                    let response = super::super::native_fetch::decode_response(&receipt.result)?;
+                    let mut response =
+                        super::super::native_fetch::decode_response(&receipt.result)?;
+                    if let Some(crate::engine_api::HttpResponseWebSocket::Shared(shared)) =
+                        &mut response.websocket
+                    {
+                        // The leader ran this handler only for this node's
+                        // reservation and installed the transport after proof.
+                        let key = crate::ws_shared::SessionKey {
+                            cell: crate::raft::cell_groups::cell_image_history_digest(&history),
+                            id: shared.session,
+                        };
+                        let reservation = upgrade.lock().unwrap().take();
+                        match (reservation.and_then(|r| r.claim(key)), &transport) {
+                            (Some(claimed), Some((scope, name, configuration))) => {
+                                shared.transport = Some(crate::ws_shared::Transport {
+                                    claimed,
+                                    scope: scope.clone(),
+                                    name: name.clone(),
+                                    configuration: *configuration,
+                                });
+                            }
+                            // An expired reservation leaves a transportless row
+                            // that listing skips and the cell's next command purges.
+                            _ => response = super::super::native_websocket::leader_required(),
+                        }
+                    }
                     remaining()?;
                     return Ok((Reply::Fetch(response), Some((history, id)), Some(turn)));
                 }

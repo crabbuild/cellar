@@ -176,6 +176,14 @@ async fn rustfs_axum_stateless_enrollment_timeout_retains_creation_identity() ->
     fetch_ingress::qualify_enrollment(true, true).await
 }
 
+#[path = "support/cell_group_websocket.rs"]
+mod websocket_sessions;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_group_websocket_sessions_fence_their_leader_term() -> Result<()> {
+    websocket_sessions::qualify().await
+}
+
 #[path = "support/cell_group_fetch.rs"]
 mod fetch_bindings;
 

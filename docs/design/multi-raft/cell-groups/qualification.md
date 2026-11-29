@@ -288,7 +288,7 @@ stateless/ephemeral regression; unclassified entries fail the coverage oracle.
 | Filesystem | SQLite-backed file data and metadata, file-plus-business transactions, descriptor/inode/cookie behavior, sync/fsync, quotas and revision-aware reclamation. |
 | Blob and external payloads | Public object conditions, ranges, checksums and multipart behavior; ordinary KV external values and provider volumes retain explicit publication, recovery, fencing and retention contracts. In-SQL Raft Blob values are a separate storage mechanism. |
 | HTTP, services, cell calls and RPC | Normal request/response, authorization, streaming, original deadlines, cancellation and explicit uncertain outcomes. |
-| WebSockets | Upgrades, callbacks, attachments/tags, auto-responses, hibernation and defined reconnect behavior under fenced ownership. |
+| WebSockets | Upgrades, callbacks, attachments/tags, auto-responses, hibernation and defined reconnect behavior under fenced ownership. See the [session design](websocket-sessions.md). |
 | Container, supervision and sandbox | Desired state, provider-enforced execution fencing, stable operation identity, restart and persistent storage recovery. |
 | Other SDK exports | Assets, cache, facets, loader, streams, sockets, HTML rewriting, codecs and utilities retain their public behavior and applicable feature regressions. Record which resources are ephemeral. |
 

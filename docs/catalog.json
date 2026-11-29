@@ -974,6 +974,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/websocket-sessions.md",
+      "title": "WebSocket sessions on shared groups",
+      "summary": "Define shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/workflow-durability.md",
       "title": "Workflow on shared-group Quorum durability",
       "summary": "Define ordinary Workflow execution, journal proofs and remaining qualification boundaries.",

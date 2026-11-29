@@ -31,6 +31,11 @@ results above close the three requested failures; the remaining priorities are:
    The six selected native primitive functions remain scoped gates; extend their
    real-RustFS/public-adapter coverage and the remaining filesystem, payload,
    WebSocket and provider contracts before complete family acceptance.
+   [WebSocket increment 1](progress.md#cg-17-shared-group-websocket-sessions-increment-1)
+   adds leader-co-located sessions under the
+   [session design](websocket-sessions.md). Ingress-owned sessions that survive
+   leader moves, polled and outbound sockets, and the Axum and JavaScript paths
+   remain required for case 9.
 2. Complete each primitive's combined managed lifecycle and recovery contracts:
    leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
    reclamation and fenced zero-quorum recovery.

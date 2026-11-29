@@ -30,6 +30,8 @@ pub(crate) struct Resources {
     pub(crate) durable_callbacks: AtomicBool,
     pub(crate) sandbox_catalog: AtomicBool,
     pub(crate) sandbox_execution: AtomicBool,
+    /// The class accepts shared-group WebSocket sessions (`cell_websockets`).
+    pub(crate) websockets: AtomicBool,
     pub(crate) provider_lifecycle: super::container_bindings::LifecycleLocks,
     pub(crate) retired: AtomicBool,
     /// A completed handler requests retirement after its final image commits.

@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "9685b5153b15258bccb04bd47b466a68545e2d178e25f93feade7d3c083b3ecb",
-    "crates/cellar/application/mod.rs": "0895e8f6886c9f41f522b5f28a742b6b772874fc4a56a46c5b02d9cc3b3b9e24"
+    "crates/cellar/application/mod.rs": "2dc2b702b71ea60260f236cbcf8942e2420c00bb8c0deb4916b7b7008fcce2c8"
   },
   "entries": [
     {
@@ -671,12 +671,20 @@
         "cellar::sdk::websocket::WebSocket::deserialize_attachment",
         "cellar::sdk::Invocation::WebSocketOpen",
         "cellar::sdk::Invocation::WebSocketMessage",
-        "cellar::sdk::Invocation::WebSocketClose"
+        "cellar::sdk::Invocation::WebSocketClose",
+        "cellar::sdk::RaftClass::cell_websockets"
       ],
       "owners": [
-        "crates/cellar/application/websocket.rs"
+        "crates/cellar/application/websocket.rs",
+        "crates/cellar/application/websocket_shared.rs",
+        "crates/cellar/storage/sqlite/websocket_sessions.rs",
+        "crates/cellar/transport/websocket/shared.rs",
+        "crates/cellar/application/consensus/native_websocket.rs",
+        "crates/cellar/node/network/shared_websocket.rs"
       ],
-      "schemas": [],
+      "schemas": [
+        "Replicated shared-group session rows and auto-response pair in the private Raft image; transports remain node-local"
+      ],
       "bindings": [
         "WebSocket ingress and current connection owner"
       ],
@@ -688,9 +696,9 @@
         "axum"
       ],
       "permission": "Socket and activation ownership",
-      "proof": "Network send is separate from cell mutation proof",
+      "proof": "Outbound frames wait for a framework checkpoint of the invocation's writes at the namespace minimum and a current leader-term fence",
       "ordering": "Connection callbacks, tags, attachments and auto-responses",
-      "recovery": "Reconnect after fenced owner loss",
+      "recovery": "Increment 1 closes leader-local sessions with 1012 on ownership change; clients reconnect and the new term purges stale rows",
       "case": "primitives_websocket_reconnect_and_stale_owner",
       "refusals": {}
     },

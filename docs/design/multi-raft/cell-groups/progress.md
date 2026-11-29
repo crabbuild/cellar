@@ -32,6 +32,67 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group WebSocket sessions, increment 1
+
+This follow-up starts from main `25a1fa21b`. Shared-group WebSockets refused
+every API before it: each entry point began with the Fleet-only turn guard. The
+[WebSocket session design](websocket-sessions.md) now defines the shared-group
+contract and three delivery increments. Increment 1 implements co-located
+sessions on the cell's leader node. **It is a component delivery, not
+acceptance of formal case 9 or of the WebSocket family.**
+
+- `RaftClass::cell_websockets` declares sessions on a `cell_fetch` class and
+  binds them into the namespace schema digest.
+- Session rows and the auto-response pair live in the private Raft image. Each
+  row's owner digest names the group history, leader member, process
+  generation and leader term that accepted it.
+- An upgrade runs application code only when the executing leader's node holds
+  the ingress nonce of that request. Otherwise the leader returns 503 without
+  invoking the handler. The 101 receipt carries only the session id and headers.
+- Each inbound frame or close is one `__cellar_websocket` framework command. A
+  per-session token, known only to the node's session owner, authenticates it.
+  Stale or missing rows return a typed revocation, and the transport closes with
+  1012.
+- Staged frames leave only after a framework checkpoint proves the invocation's
+  writes at the namespace minimum and its leader-term fence is current. A failed
+  proof closes the cell's local sessions with 1011; a revoked term with 1012.
+- A fence watcher closes a transport with 1012 when its leader term ends. Later
+  commands purge rows of earlier terms and current-term rows whose node-local
+  transport is gone.
+
+Local verification only; no CI runner verifies this delivery. Passed:
+
+- Library plus `native_cell_groups_primitives` type-check. After a later
+  mechanical refactor and formatting pass, the final-source check is recorded
+  in the pull request.
+- `cargo format --check` and `cargo check-layout` on 2,587 Rust files.
+- Native dependency guard, docs check on 137 documents, coverage catalog at
+  412 symbols, and the 15 coverage-validator unit tests.
+
+The new unit tests and the four-configuration RF3 test,
+`shared_group_websocket_sessions_fence_their_leader_term`, are written but
+have **not run**. The unit tests cover session storage, the node registry, the
+upgrade and event wire formats and class registration. The local test build
+was stopped under host memory pressure and must be rerun on this source.
+
+Remaining WebSocket work: ingress-owned sessions that survive leader moves
+(increment 2), polled and outbound sockets (increment 3), Axum and JavaScript
+paths, real RustFS profiles, and the CG17-08 lifecycle matrix and coverage
+ledger.
+
+### CG-17 current-main Docker and Sandbox Linux rerun
+
+[Linux run 46281881092](https://github.com/crabbuild/cellar/actions/runs/46281881092)
+reruns the bounded Container/Sandbox profile on merged main `25a1fa21b`. It
+uses the same ARM runner, RustFS image, scaffold image and test profile as the
+`240d6e230` and `4485c26a5` runs. **It passes 12 of 12 selections**: the
+non-ignored `native_cell_groups_docker` tests, the `cellar-container` library,
+and all ten real Docker and RustFS functions. These cover physical fencing,
+original receipts, source-proof refusal, retained recovery, Sandbox cleanup,
+retirement minimum custody, Delete input proof and Start output proof. RF3
+remains in-process. Independent voters, interactive and port APIs, erasure,
+provider volumes and fresh-history recovery remain unqualified.
+
 ### CG-17 checkpoint proof before SQL handoff
 
 The requested extent-controller, EventStream and adapter deadline gates now
