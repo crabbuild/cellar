@@ -23693,3 +23693,113 @@ With both changes, 169 wire and cell-group library tests pass, including the
 updated origin-refusal cases. `native_cell_groups_execution` passes 294 of 297,
 leaving only the three outdated-premise cases, and strict all-target Clippy
 passes.
+
+## Execution premises, read saturation and merged-route queries — 2026-11-28
+
+Source: main `1c8431a9c` (#203) with this change. The five failures left by the
+triage above are closed:
+
+- **Expired SQL dequeue and retained pending producer (three cases):
+  rewritten.** Since #174, physical apply runs outside the SQL worker, so these
+  fixtures now hold a registered query as the unrelated SQL work. A query runs
+  inline on its cell's worker, so later requests on that worker queue behind
+  it, whether they use an ordinary slot or the progress lane. A query
+  reservation takes one item from the same node and group bank as a pending
+  producer, so each fixture restarts node 0's pool with a second pending item.
+  The expired case also adds a second ordinary queue slot for the command behind
+  the query; the controller still admits one pending command and refuses the
+  second. The same worker thread polls physical apply completions between
+  requests, so the pending case releases the query before joining B's apply.
+  Its reconciliation, queued with the old term's observation, then dequeues and
+  stays conservatively `Uncertain` without a redundant SQL resume. The SQL queue
+  timer confirms the reconciliation stays queued while the query holds the
+  worker.
+- **Saturated query peer: destination refusal accepted.** The held
+  destination's SQL worker queue (`queue_per_worker` 4) admits three requests
+  behind the held query. Requests beyond it receive the destination's signed
+  `Overloaded` refusal before any callback runs. Three isolated runs observed
+  31–37 transport refusals, exactly 3 expirations and 24–30 signed destination
+  refusals. The test now accepts that definite refusal; its transport-saturation,
+  expiry and no-execution assertions are unchanged.
+- **Split/merge under writes: queries follow a superseded route.** After the
+  merge, a cached native handle's linearizable read for a former child returned
+  `NotReady` within milliseconds on every attempt until its 5-second deadline.
+  The failure reproduced alone, so it is not host contention. #167 maps the
+  trusted directory's stale placement (`Fenced` for an unselected history) to
+  `NotReady` in `refresh_managed_router`. Mutation selection refreshes its route
+  on that outcome, but query routing returned it, or retried the superseded
+  route until its attempt bank was spent. Query routing now refreshes the cell's
+  route once on a stale placement, without replenishing the deadline or attempt
+  bank, and continues on the selected successor. If the directory still selects
+  the same history, as while a recovery or transition publishes, the read reports
+  the transient `NotReady` it did before. Explicit replica plans keep their plan.
+  Other refresh errors and `NotFound` handling are unchanged. Without a stale
+  placement every query path behaves as on main.
+
+A wider in-process run then found six `native_cell_groups_routing_optimization`
+failures. All six reproduce on main `1c8431a9c` without this change, and the
+four `Transport(Protocol)` and endpoint cases also fail on `f2a148bf1`,
+`a60ec71aa` and `4ea355ce1`:
+
+- **Four advice cases: stale fixture framing.** `wire_advice_preserves_admission`,
+  `untrusted_tls_advice_cannot_grant_authority`,
+  `superseded_boot_advice_cannot_change_route` and
+  `removed_member_advice_cannot_grant_authority` answer through an independent
+  faulty TLS peer. #174 added the required `kind` field to the query lane's
+  response header; the fixture last changed in #167 without it, so the real
+  client rejected every faulty reply as `Protocol` before inspecting its advice.
+  The fixture now sends `kind` in the production field order. All four pass on
+  main; the wire case records all 60 evidence rows in isolation.
+- **Unrelated endpoint during an in-flight command: probe accounting.** #186 lets
+  an outbound node inspection start one bounded endpoint discovery. The test's
+  own `inspect_peer_node` wait, which races the released NodeView installation,
+  therefore added one endpoint demand refresh and one discovery owner to the
+  command's routing ledger (`[1, 1, 0, 0, 1, 1, 0]` on every source tested). The
+  test now measures the probe separately: the probe may start at most one
+  bounded discovery and no command work, and the command's own work still
+  matches the original oracle exactly.
+- **`read_preferences_preserve_proof` (RO-10): open, contract conflict.** It
+  passes on `a60ec71aa` and fails from #201, which puts the local replica first
+  for every automatic query. RO-10 and [the read-selection table](tikv-informed-optimization.md#7-read-selection-and-barrier-amortization)
+  prefer the leader for linearizable reads; #201's execution cases expect a
+  follower origin's linearizable read to be served locally, as the
+  [workflow contract](workflow-durability.md) states for automatic routing. One
+  of the two preferences must be chosen; this change does not alter either.
+
+The wider run of every in-process cell-group target also found failures that
+this change does not cause or fix:
+
+- **Nine `native_cell_groups_primitives` cases that hold a group apply or private
+  preparation behind a filesystem fault hook** (`applied_rpc_checkpoint_does_not_wait_for_unrelated_group_apply`,
+  `cancelled_private_preparation_keeps_physical_custody_until_close_joins`,
+  `failed_private_image_tasks_join_and_fence_rpc_owners`,
+  `new_rpc_preparation_overlaps_unrelated_group_apply`, both
+  `one_sql_worker_prepares_during_*_group_apply` cases,
+  `private_image_preparation_releases_the_single_sql_worker`,
+  `proven_rpc_continuation_does_not_wait_for_unrelated_group_apply` and
+  `registered_image_preparation_releases_the_single_sql_worker`). All nine fail on
+  main; six also fail on `623eac80b`, and the two representatives also fail on
+  `5ae2b21f4` (#174) on this host. Five end in `deadline elapsed`; in the
+  preparation cases that is the wait for the held apply to report entry, which
+  suggests the hook no longer engages. They are not diagnosed here.
+- **Three flaky cases.** `outbox_claim_and_intent_share_the_first_source_proof`
+  (a definite `Overloaded` SQL refusal) and `filesystem_archive_outage_movement_and_park_wake`
+  (`NotReady` after park) fail intermittently on both main and this source.
+  `unrelated_follower_keeps_leader` fails one of three main runs with the same
+  `[1, 1, 0, 0, 1, 1, 0]` endpoint-work delta seen on this source: an endpoint
+  demand refresh and discovery owner land in the command's ledger after the
+  test's old-boot inspection, which also points at #186 discovery timing.
+- **Managed CLI deadline cases under load.** The bootstrap transition cases and
+  two `native_cell_groups_managed` cases failed only in full-target runs while the
+  host's load average was 17–31 on 12 cores from unrelated workloads. They pass
+  in isolation on both sources. In one failing published-disaster run on this
+  source, instrumentation showed the new stale-placement path did not run.
+
+Checks on this source: `native_cell_groups_execution` passes 297 of 297 (2
+ignored); reads 18/18, public 8/8 and the 169 wire and cell-group library tests
+pass. `split_merge_under_writes` passes in both image modes in isolation (127 and
+132 seconds). `native_cell_groups_routing_optimization` passes 22 of 24, with only
+RO-10 and the flaky follower case above failing. Full-target transition, disaster
+and managed runs fail only the load-sensitive cases above; each passes in
+isolation. Formatting, layout, native dependencies, documentation and strict
+all-target Clippy pass. No real-RustFS or Colima case ran.

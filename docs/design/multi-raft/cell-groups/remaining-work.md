@@ -44,6 +44,9 @@ group apply. The priorities supported by that evidence are:
    refusals as definite and retry the same identity, then compare ambiguous
    outcomes at C16 under sustained overload.
 6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
+   The native execution, read-saturation and split/merge failures recorded on
+   `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);
+   queries now follow a route superseded by a split, merge or move.
    All six CG-13 formal cases now pass (#201), but CG-13 stays open until its
    256-cell `rustfs_disaster` campaign profile has an adapter. The OPT-04/05/07
    lifecycle cases need their features. Repeat the full matrix, including the
