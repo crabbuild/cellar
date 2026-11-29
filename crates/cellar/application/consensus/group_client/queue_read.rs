@@ -88,8 +88,11 @@ impl RaftCells {
                     .resolve_queue_metadata(&mut route, deadline, false)
                     .await?;
                 route.contract = native_queue_query::contract();
-                let (_, memory) =
-                    owner.metadata_admission(remaining()?, retained_bytes(&route)?)?;
+                // The deadline bounds any wait for released metadata credit.
+                remaining()?;
+                let memory = owner
+                    .metadata_admission_waiting(deadline, retained_bytes(&route)?)
+                    .await?;
                 let input = native_queue_query::encode(
                     &admitted.scope,
                     admitted.name.as_deref(),

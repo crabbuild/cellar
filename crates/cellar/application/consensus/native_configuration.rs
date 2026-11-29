@@ -11,6 +11,17 @@ use std::{
     sync::Arc,
 };
 
+/// Entries in each binding, class or consumer list of one deployment. Sized
+/// for one thousand-cell namespace population of SQL, KV or Queue services;
+/// only the admitted values' digest enters the replicated class schema.
+pub(crate) const MAX_CONFIGURATION_ENTRIES: usize = 1024;
+/// Variables remain limited separately from service bindings.
+pub(crate) const MAX_CONFIGURATION_VARS: usize = 256;
+/// Total admitted names, identities, variables and encoded consumer/stream
+/// declarations. The configuration is held in memory and digested; it is
+/// never carried in a Raft entry, receipt or command envelope.
+pub(crate) const MAX_CONFIGURATION_BYTES: usize = 256 * 1024;
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeQueueBinding {
@@ -129,7 +140,7 @@ impl AdmittedCellConfiguration {
         if options.script_name.is_empty() || options.script_name.chars().any(char::is_control) {
             return Err(RegistrationError::Invalid("Raft cell script"));
         }
-        if options.vars.len() > 256 {
+        if options.vars.len() > MAX_CONFIGURATION_VARS {
             return Err(RegistrationError::Limit);
         }
         let mut bytes = options.script_name.len();
@@ -142,7 +153,7 @@ impl AdmittedCellConfiguration {
                 .checked_add(name.len())
                 .and_then(|bytes| bytes.checked_add(value.len()))
                 .ok_or(RegistrationError::Limit)?;
-            if bytes > 64 * 1024 {
+            if bytes > MAX_CONFIGURATION_BYTES {
                 return Err(RegistrationError::Limit);
             }
             if vars.insert(name.clone(), value.clone()).is_some() {
@@ -151,19 +162,22 @@ impl AdmittedCellConfiguration {
                 return Err(RegistrationError::Invalid("duplicate Raft cell variable"));
             }
         }
-        if bytes > 64 * 1024 {
+        if bytes > MAX_CONFIGURATION_BYTES {
             return Err(RegistrationError::Limit);
         }
-        if options.do_classes.len() > 256
-            || options.bindings.len() > 256
-            || options.sql_bindings.len() > 256
-            || options.kv_bindings.len() > 256
-            || options.blob_bindings.len() > 256
-            || options.queue_bindings.len() > 256
-            || options.queue_consumers.len() > 256
-            || options.stream_bindings.len() > 256
-            || options.workflow_bindings.len() > 256
-            || options.stream_bindings.len() > 256
+        if [
+            options.do_classes.len(),
+            options.bindings.len(),
+            options.sql_bindings.len(),
+            options.kv_bindings.len(),
+            options.blob_bindings.len(),
+            options.queue_bindings.len(),
+            options.queue_consumers.len(),
+            options.stream_bindings.len(),
+            options.workflow_bindings.len(),
+        ]
+        .into_iter()
+        .any(|entries| entries > MAX_CONFIGURATION_ENTRIES)
         {
             return Err(RegistrationError::Limit);
         }
@@ -213,7 +227,7 @@ impl AdmittedCellConfiguration {
                 return Err(RegistrationError::Invalid("duplicate Raft SQL binding"));
             }
         }
-        if bytes > 64 * 1024 {
+        if bytes > MAX_CONFIGURATION_BYTES {
             return Err(RegistrationError::Limit);
         }
         let valid_name = |name: &str| {
@@ -371,7 +385,7 @@ impl AdmittedCellConfiguration {
                 )
                 .ok_or(RegistrationError::Limit)?;
         }
-        if bytes > 64 * 1024 {
+        if bytes > MAX_CONFIGURATION_BYTES {
             return Err(RegistrationError::Limit);
         }
         Ok(Self {

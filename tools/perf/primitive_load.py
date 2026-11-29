@@ -3,6 +3,7 @@
 
 """Closed-loop public-binding load; run inside the separately capped client."""
 import argparse
+import collections
 import concurrent.futures
 import hashlib
 import http.client
@@ -12,8 +13,20 @@ from pathlib import Path
 import threading
 import time
 
-ENTITIES = 24
+DEFAULT_ENTITIES = 24
+MAX_ENTITIES = 1024
 BATCH = 8
+# Setup and settlement probes fan out over this many connections per host set.
+PROBE_WORKERS = 8
+FAMILIES = ('sql', 'kv', 'queue', 'cell')
+# Bounded attempts for idempotent, unmeasured setup of each entity.
+SETUP_ATTEMPTS = 4
+# Bounded attempts for one read-only verification probe.
+PROBE_ATTEMPTS = 3
+# Retained probe failure evidence per window; the count stays exact.
+MAX_RETAINED_PROBE_RETRIES = 256
+# Durable alarms fire this long after their arm request commits.
+ALARM_DELAY_MS = 500
 
 
 def require(condition, message):
@@ -84,7 +97,47 @@ def latency_summary(micros):
             'max_ms': values[-1] / 1000 if values else None}
 
 
-def window(hosts, token, family, prefix, phase, concurrency, seconds):
+def parallel(hosts, token, items, call, record=None):
+    """Run independent probes on bounded connections.
+
+    Every probe runs. Successful observations are recorded in item order, so a
+    failed probe never discards another's evidence; the first failure in item
+    order is then raised.
+    """
+    local = threading.local()
+    clients = []
+    lock = threading.Lock()
+
+    def run(item):
+        client = getattr(local, 'client', None)
+        if client is None:
+            client = local.client = Client(hosts, token)
+            with lock:
+                clients.append(client)
+        return call(client, item)
+    items = list(items)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=PROBE_WORKERS) as executor:
+            futures = [executor.submit(run, item) for item in items]
+            concurrent.futures.wait(futures)
+    finally:
+        for client in clients:
+            client.close()
+    results, failure = [], None
+    for item, future in zip(items, futures):
+        error = future.exception()
+        if error is not None:
+            failure = failure or error
+            continue
+        results.append(future.result())
+        if record is not None:
+            record(item, results[-1])
+    if failure is not None:
+        raise failure
+    return results
+
+
+def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
     barrier = threading.Barrier(concurrency + 1)
     deadline = [0.0]
     def worker(worker_id):
@@ -96,7 +149,7 @@ def window(hosts, token, family, prefix, phase, concurrency, seconds):
         try:
             while time.monotonic() < deadline[0]:
                 sequence += 1
-                entity = ((sequence - 1) * concurrency + worker_id) % ENTITIES
+                entity = ((sequence - 1) * concurrency + worker_id) % entities
                 identity = f'{prefix}.{worker_id}.{sequence}'
                 value = value_for(identity)
                 key = f'{prefix}.{worker_id}'
@@ -226,12 +279,12 @@ def window(hosts, token, family, prefix, phase, concurrency, seconds):
             def read_metrics():
                 row['queue_metrics_probe_round'] += 1
                 row['queue_metrics_probe_complete'] = False
-                metrics = []
-                for entity in range(ENTITIES):
-                    metric = client.request(entity % 3, 'metrics', {'entity': entity})
+                def observe(entity, metric):
                     row['queue_metric_observations'][str(entity)] = {
                         'round': row['queue_metrics_probe_round'], 'metrics': metric}
-                    metrics.append(metric)
+                metrics = parallel(hosts, token, range(entities),
+                                   lambda probe, entity: probe.request(entity % 3, 'metrics', {'entity': entity}),
+                                   observe)
                 row['queue_metrics_probe_complete'] = True
                 return metrics
             metrics = read_metrics()
@@ -284,30 +337,193 @@ def window(hosts, token, family, prefix, phase, concurrency, seconds):
     return row
 
 
+def alarm_batch(hosts, token, entities, prefix, concurrency):
+    """Arm exactly one durable alarm per cell, then observe every firing once.
+
+    Arming is closed-loop; completion is verified independently by reading each
+    cell's committed firing ledger. An unknown arm outcome stops its worker and
+    keeps the window unqualified; it is never replaced with a fresh label.
+    """
+    remaining = collections.deque(range(entities))
+    lock = threading.Lock()
+    barrier = threading.Barrier(concurrency + 1)
+
+    def worker(worker_id):
+        client = Client(hosts, token)
+        attempts, successful, failures, armed = [], [], [], {}
+        barrier.wait()
+        try:
+            while True:
+                with lock:
+                    if not remaining:
+                        break
+                    entity = remaining.popleft()
+                label = f'{prefix}.{entity}'
+                entered = time.monotonic_ns()
+                try:
+                    reply = client.request(worker_id + entity, 'arm',
+                                           {'entity': entity, 'label': label, 'after_ms': ALARM_DELAY_MS})
+                    require(reply is True, 'alarm arm was not acknowledged')
+                    elapsed = (time.monotonic_ns() - entered) // 1000
+                    successful.append(elapsed)
+                    attempts.append(elapsed)
+                    armed[entity] = label
+                except Exception as error:
+                    attempts.append((time.monotonic_ns() - entered) // 1000)
+                    failures.append({'worker': worker_id, 'entity': entity, 'label': label,
+                                     'error': str(error), 'mutation_outcome': 'unconfirmed'})
+                    break
+        finally:
+            client.close()
+        return attempts, successful, failures, armed
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+        futures = [executor.submit(worker, i) for i in range(concurrency)]
+        start = time.monotonic()
+        barrier.wait()
+        results = [future.result() for future in futures]
+    armed_seconds = time.monotonic() - start
+    attempts = [latency for result in results for latency in result[0]]
+    successful = [latency for result in results for latency in result[1]]
+    errors = [error for result in results for error in result[2]]
+    armed = {entity: label for result in results for entity, label in result[3].items()}
+    row = {'phase': 'alarm', 'prefix': prefix, 'concurrency': concurrency, 'entities': entities,
+           'alarm_delay_ms': ALARM_DELAY_MS, 'attempts': len(attempts), 'successful_requests': len(successful),
+           'errors': errors, 'elapsed_seconds': armed_seconds,
+           'requests_per_second': len(successful) / armed_seconds if armed_seconds > 0 else 0.0,
+           'attempt_latency_us': attempts, 'success_latency_us': successful,
+           'attempt_latency': latency_summary(attempts), 'success_latency': latency_summary(successful),
+           'armed_labels': {str(entity): label for entity, label in sorted(armed.items())},
+           'fired_observations': {}, 'fired_probe_round': 0, 'fired_probe_complete': False,
+           'verified': False}
+    try:
+        deadline = time.monotonic() + 60 + entities * 0.05
+        observed = {}
+        probe_retries = row['fired_probe_retries'] = []
+        row['fired_probe_retry_count'] = 0
+        retry_lock = threading.Lock()
+
+        def fired(probe, entity):
+            # The probe handler only reads committed Storage, so a lost or
+            # refused probe reply may be reissued; the firing oracle is unchanged.
+            for attempt in range(1, PROBE_ATTEMPTS + 1):
+                try:
+                    return probe.request(entity, 'fired', {'entity': entity})
+                except Exception as error:
+                    with retry_lock:
+                        row['fired_probe_retry_count'] += 1
+                        if len(probe_retries) < MAX_RETAINED_PROBE_RETRIES:
+                            probe_retries.append({'entity': entity, 'attempt': attempt, 'error': str(error)[:512]})
+                    if attempt == PROBE_ATTEMPTS:
+                        raise
+                    time.sleep(0.2 * attempt)
+
+        def polled(probe, entity):
+            # Overload refusals persist while a group drains its firings. A
+            # probe that exhausts its attempts leaves the cell for a later pass.
+            try:
+                return fired(probe, entity)
+            except Exception:
+                return None
+
+        def settled(entity):
+            value = observed.get(entity)
+            return value is not None and not value['pending'] and value['fired'].get(armed.get(entity, '')) == 1
+
+        def observe(entity, value):
+            if value is None:
+                return
+            observed[entity] = value
+            row['fired_observations'][str(entity)] = {'round': row['fired_probe_round'], 'value': value}
+        # Probe unsettled cells until every armed label is observed, then confirm
+        # every cell once more so a late duplicate or re-armed alarm still fails.
+        while True:
+            row['fired_probe_round'] += 1
+            row['fired_probe_complete'] = False
+            pending = [entity for entity in range(entities) if not settled(entity)]
+            parallel(hosts, token, pending, polled, observe)
+            if all(settled(entity) for entity in armed) or time.monotonic() >= deadline:
+                break
+            time.sleep(.2)
+        # The confirmation round reissues refused probes until its own deadline;
+        # its last pass raises a persistent probe failure.
+        row['fired_probe_round'] += 1
+        confirm_deadline = time.monotonic() + 60
+        while True:
+            unconfirmed = [entity for entity in range(entities)
+                           if row['fired_observations'].get(str(entity), {}).get('round') != row['fired_probe_round']]
+            if not unconfirmed:
+                break
+            last = time.monotonic() >= confirm_deadline
+            parallel(hosts, token, unconfirmed, fired if last else polled, observe)
+            if last:
+                break
+            time.sleep(.5)
+        row['fired_probe_complete'] = True
+        row['fire_complete_seconds'] = time.monotonic() - start
+        row['missing_alarms'] = sorted(entity for entity, label in armed.items()
+                                       if observed[entity]['fired'].get(label, 0) == 0)
+        row['duplicate_alarms'] = sorted(entity for entity, value in observed.items()
+                                         if any(count != 1 for count in value['fired'].values()))
+        row['pending_alarms'] = sorted(entity for entity, value in observed.items() if value['pending'])
+        require(not row['missing_alarms'] and not row['duplicate_alarms'] and not row['pending_alarms'],
+                'alarm firing ledger differs from armed alarms')
+        require(not errors, 'request failures retained; this window is not qualified')
+        require(len(armed) == entities, 'not every cell armed its alarm')
+        row['verified'] = True
+    except Exception as error:
+        row['verification_error'] = str(error)
+    return row
+
+
 def run(args):
-    require(args.family in ('sql', 'kv', 'queue'), 'invalid family')
+    require(args.family in FAMILIES, 'invalid family')
+    require(1 <= args.entities <= MAX_ENTITIES, 'invalid service population')
     require(1 <= args.seconds <= 120 and 1 <= args.repetitions <= 5 and 1 <= args.warmup <= 30, 'invalid timing')
     require(len(args.hosts) == 3 and all(1 <= c <= 32 for c in args.concurrency), 'invalid offered topology/concurrency')
     token = Path('/config/token').read_text().strip()
     client = Client(args.hosts, token)
     try:
         for node in range(3):
-            require(client.request(node, 'ready', {}) == {'family': args.family, 'entities': ENTITIES}, 'readiness identity mismatch')
-        if args.family != 'queue':
-            for entity in range(ENTITIES):
-                if args.family == 'sql':
-                    require(client.request(entity, 'setup', {'entity': entity}) is True, 'SQL setup failed')
-                require(client.request(entity, 'write', {'entity': entity, 'key': 'readseed', 'value': value_for('readseed')}) is True, 'read seed failed')
+            require(client.request(node, 'ready', {}) == {'family': args.family, 'entities': args.entities}, 'readiness identity mismatch')
     finally:
         client.close()
+    if args.family != 'queue':
+        retries = []
+
+        def seed(probe, entity):
+            # Unmeasured setup is idempotent (CREATE TABLE IF NOT EXISTS and a
+            # constant upsert), so an ambiguous or refused attempt may be
+            # reissued. Measured windows never retry an unknown mutation.
+            for attempt in range(1, SETUP_ATTEMPTS + 1):
+                try:
+                    if args.family == 'sql':
+                        require(probe.request(entity, 'setup', {'entity': entity}) is True, 'SQL setup failed')
+                    require(probe.request(entity, 'write', {'entity': entity, 'key': 'readseed',
+                                                            'value': value_for('readseed')}) is True, 'read seed failed')
+                    return
+                except Exception as error:
+                    retries.append({'entity': entity, 'attempt': attempt, 'error': str(error)[:512]})
+                    if attempt == SETUP_ATTEMPTS:
+                        raise
+                    time.sleep(min(2.0, 0.25 * attempt))
+        try:
+            parallel(args.hosts, token, range(args.entities), seed)
+        finally:
+            print('PRIMITIVE_SETUP ' + json.dumps({'entities': args.entities, 'retries': retries},
+                                                 separators=(',', ':')), flush=True)
     for repeat in range(args.repetitions):
         order = args.concurrency if repeat % 2 == 0 else list(reversed(args.concurrency))
         for concurrency in order:
             phases = ['warmup', 'enqueue'] if args.family == 'queue' else ['warmup', 'write', 'read']
+            if args.family == 'cell':
+                phases.append('alarm')
             for phase in phases:
                 prefix = f'{args.case}.{repeat}.{concurrency}.{phase}'
-                row = window(args.hosts, token, args.family, prefix, phase, concurrency,
-                             args.warmup if phase == 'warmup' else args.seconds)
+                if phase == 'alarm':
+                    row = alarm_batch(args.hosts, token, args.entities, prefix, concurrency)
+                else:
+                    row = window(args.hosts, token, args.family, args.entities, prefix, phase, concurrency,
+                                 args.warmup if phase == 'warmup' else args.seconds)
                 row.update(family=args.family, repeat=repeat)
                 print('PRIMITIVE_COMPARE ' + json.dumps(row, separators=(',', ':')), flush=True)
                 if not row['verified']:
@@ -324,6 +540,7 @@ if __name__ == '__main__':
     parser.add_argument('--warmup', type=int, default=5)
     parser.add_argument('--repetitions', type=int, default=2)
     parser.add_argument('--concurrency', nargs='+', type=int, default=[1, 4, 16])
+    parser.add_argument('--entities', type=int, default=DEFAULT_ENTITIES)
     try:
         raise SystemExit(run(parser.parse_args()))
     except Exception as error:

@@ -656,3 +656,35 @@ async fn run(
     cleanup?;
     Ok(())
 }
+
+#[test]
+fn setup_retries_only_capacity_or_ambiguous_creations_under_their_identity() -> Result<()> {
+    let error = |ambiguous, cause| CellEnrollmentError {
+        creation: ProposalId::new([7; 16]).expect("creation"),
+        ambiguous,
+        cause: Box::new(cause),
+    };
+    use cellar::sdk::consensus::verification::ExecutionError;
+    use cellar_logic::consensus::CommandFailure;
+    // Unknown or capacity-refused creations reissue the same deterministic request.
+    assert!(retry_creation(&error(
+        true,
+        CellDispatchError::Invalid("lost reply")
+    )));
+    for cause in [
+        CellDispatchError::Runtime(RuntimeError::Overloaded),
+        CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
+        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded)),
+    ] {
+        assert!(retry_creation(&error(false, cause)));
+    }
+    // Definite conflicts or invalid requests still stop setup.
+    for cause in [
+        CellDispatchError::Invalid("destination route binding"),
+        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::CommandConflict)),
+        CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::WrongIncarnation)),
+    ] {
+        assert!(!retry_creation(&error(false, cause)));
+    }
+    Ok(())
+}

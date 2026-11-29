@@ -236,6 +236,52 @@ impl RaftCells {
         Ok((deadline, memory))
     }
 
+    /// Public ingress waits for released control metadata credit until its own
+    /// deadline instead of refusing a transiently full bank. Waiting holds no
+    /// credit. A request that can never fit, closure and other refusals stay
+    /// immediate, and expiry is still a definite `Overloaded` before submission.
+    pub(super) async fn metadata_admission_waiting(
+        &self,
+        deadline: u64,
+        bytes: usize,
+    ) -> Result<crate::raft::budget::Permit, CommandFailure> {
+        let budget = self.control_budget().clone();
+        if bytes > budget.capacity().0 {
+            return Err(CommandFailure::Overloaded);
+        }
+        let mut timer = std::pin::pin!(self
+            .handle
+            .domain
+            .sleep_until(deadline)
+            .map_err(|_| CommandFailure::Unavailable)?);
+        loop {
+            let wake = budget.wake.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            let now = self
+                .handle
+                .domain
+                .mono_ms()
+                .map_err(|_| CommandFailure::Unavailable)?;
+            let remaining = deadline.saturating_sub(now);
+            if remaining == 0 {
+                return Err(CommandFailure::Overloaded);
+            }
+            match self.metadata_admission(Duration::from_millis(remaining), bytes) {
+                Err(CommandFailure::Overloaded) => (),
+                result => return result.map(|(_, permit)| permit),
+            }
+            self.handle.core.log.performance().increment(
+                crate::raft::performance::Counter::CellIngressAdmissionWaits,
+                1,
+            );
+            crate::asyncrt::select! {
+                _ = wake => (),
+                _ = timer.as_mut() => return Err(CommandFailure::Overloaded),
+            }
+        }
+    }
+
     pub(super) fn metadata_live(&self, deadline: u64) -> Result<(), CommandFailure> {
         if self.is_closed() {
             return Err(CommandFailure::Unavailable);

@@ -35,16 +35,44 @@ fn namespace(layout: &raft_groups::Layout, schema: [u8; 32]) -> Result<RaftNames
     Ok(result)
 }
 
+/// Explicit group width. Unset keeps the historical three-group layout.
+fn cells_per_group(cells: usize) -> Result<usize> {
+    let occupancy = match std::env::var("CELLAR_PERF_CELLS_PER_GROUP") {
+        Ok(value) => value.parse().context("CELLAR_PERF_CELLS_PER_GROUP")?,
+        Err(std::env::VarError::NotPresent) => cells.div_ceil(3),
+        Err(error) => return Err(error).context("CELLAR_PERF_CELLS_PER_GROUP"),
+    };
+    ensure!(
+        (1..=raft_groups::MAX_OCCUPANCY).contains(&occupancy),
+        "cells per group must be 1-{}",
+        raft_groups::MAX_OCCUPANCY
+    );
+    Ok(occupancy)
+}
+
+/// SQL worker threads per node. Unset keeps the historical single worker;
+/// matched experiments may overlap blocking I/O on the same one-CPU limit.
+fn sql_workers() -> Result<usize> {
+    let workers = match std::env::var("CELLAR_PERF_SQL_WORKERS") {
+        Ok(value) => value.parse().context("CELLAR_PERF_SQL_WORKERS")?,
+        Err(std::env::VarError::NotPresent) => 1,
+        Err(error) => return Err(error).context("CELLAR_PERF_SQL_WORKERS"),
+    };
+    ensure!((1..=4).contains(&workers), "SQL workers must be 1-4");
+    Ok(workers)
+}
+
 pub async fn run() -> Result<()> {
     let family = primitive_app::family()?;
+    let entities = primitive_app::entities()?;
     let application = primitive_app::application(true)?;
     let class = primitive_app::class(&family);
     let schema = application.resolve_raft_class(class)?.schema_digest();
     // Keep the actual binding scopes; Queue includes its declared dead-letter
-    // cells. Every family has three groups, and all groups have three voters.
+    // cells. The group width is explicit, and every group has three voters.
     let mut identities = Vec::new();
     for (ordinal, dead) in
-        (0..primitive_app::ENTITIES).flat_map(|ordinal| [false, true].map(|dead| (ordinal, dead)))
+        (0..entities).flat_map(|ordinal| [false, true].map(|dead| (ordinal, dead)))
     {
         if dead && family != "queue" {
             continue;
@@ -53,14 +81,17 @@ pub async fn run() -> Result<()> {
         let scope = match family.as_str() {
             "sql" => cellar::engine_api::sql_cell_scope(&id),
             "kv" => cellar::engine_api::kv_cell_scope(&id, 0),
-            _ => cellar::engine_api::queue_cell_scope(&id),
+            "queue" => cellar::engine_api::queue_cell_scope(&id),
+            // Ordinary cells are already addressed by their exported scope.
+            _ => id,
         };
         identities.push(CellId::new(scope)?);
     }
-    let occupancy = identities.len() / 3;
+    let occupancy = cells_per_group(identities.len())?;
     let layout = Arc::new(raft_groups::Layout::from_cells(
         identities, occupancy, class, 0,
     )?);
+    let groups = layout.groups.len();
     let placement = Placement::new(3)?;
     let i: u8 = std::env::var("RAFT_NODE")?.parse()?;
     ensure!((1..=3).contains(&i), "invalid voter");
@@ -96,8 +127,8 @@ pub async fn run() -> Result<()> {
     )?;
     let store = bucket.raft_store();
     let mut host = RaftHostOptions {
-        max_groups: 3,
-        blocking_workers: 1,
+        max_groups: groups,
+        blocking_workers: sql_workers()?,
         worker_queue: 32,
         max_requests: 128,
         max_input_bytes: 16 * 1024,
@@ -114,21 +145,27 @@ pub async fn run() -> Result<()> {
     host.extents = Some(extents(&host)?);
     // The public local inventory API requires an explicit inspection profile.
     // This fixed cohort does not advertise managed fleet capacity qualification.
+    let group_count = u64::try_from(groups)?;
     host.node_profile = Some(RaftNodeProfile {
         pool: "primitive-static".into(),
         region: "us-east-1".into(),
         zone: "shared-colima".into(),
-        group_capacity: 3,
-        byte_capacity: 3 * host.images.max_bytes,
+        group_capacity: u32::try_from(groups)?,
+        byte_capacity: group_count
+            .checked_mul(host.images.max_bytes)
+            .context("declared byte capacity")?,
         bytes_per_group: host.images.max_bytes,
-        leader_capacity: 3,
+        leader_capacity: u32::try_from(groups)?,
         draining: false,
     });
-    host.close_report.max_groups = 3;
+    host.close_report.max_groups = groups;
     host.archive.max_producers = 1;
     host.archive.max_blocking_jobs = 1;
     host.archive.max_batch_groups = 1;
-    let mut shared = raft_limits::shared(&host, 3, occupancy)?;
+    let mut shared = raft_limits::shared(&host, groups, occupancy)?;
+    // Route hints cover the complete frozen population, including Queue's
+    // dead-letter cells, rather than evicting during the measured window.
+    shared.dispatch.max_cached_routes = shared.dispatch.max_cached_routes.max(2 * layout.total);
     if family == "kv" {
         shared.payloads = Some(CellGroupPayloadLimits {
             max_operations: 2,
@@ -173,9 +210,9 @@ pub async fn run() -> Result<()> {
     // Record the pre-existing production harness page budget. This is a new
     // resource profile, not a repair of the separate 1,024-page fixture failure.
     let inventory = host.extents.context("primitive extent options")?.inventory;
-    let profile = serde_json::json!({"family":family,"logicalCells":layout.total,"groups":3,"votersPerGroup":3,
+    let profile = serde_json::json!({"family":family,"entities":entities,"logicalCells":layout.total,"groups":groups,"votersPerGroup":3,
         "cellsPerGroup":occupancy,"manifestPages":shared.manifest_pages,"manifestBytes":shared.manifest_bytes,
-        "manifestRetainedRoots":shared.retained_roots,"sqlWorkers":1,"actorOperationMs":operation_ms,"actorLeaseMs":5000,
+        "manifestRetainedRoots":shared.retained_roots,"sqlWorkers":host.blocking_workers,"actorOperationMs":operation_ms,"actorLeaseMs":5000,
         "callbackMs":5000,"imageBytes":host.images.max_bytes,"perCellImageBytes":host.execution.max_image_bytes,
         "imageOwnershipCopies":8,"manifestBudgetScope":"per physical group page store","images":"extents",
         "privateWorkspaceBytes":RootPrivateOptions::workspace_bounds(host.execution)?.reservation()?,
@@ -345,10 +382,12 @@ async fn serve(
                 consensus:RaftRuntimeOptions { tick_interval_ms:Some(100),..Default::default() },transport:TransportOptions::default() },
             catalog:raft_setup::catalog_options(),namespaces:vec![namespace(&layout,schema)?],
             groups:layout.groups.iter().map(|group|RaftGroupAssignment{history:group.history,placement:RaftGroupPlacement::Replica}).collect(), peers,host };
-        raft.infrastructure.log.max_groups=3;raft.infrastructure.consensus.max_groups=3;
+        raft.infrastructure.log.max_groups=layout.groups.len();raft.infrastructure.consensus.max_groups=layout.groups.len();
         let service = node.start_raft_cells(raft,RaftCellsServices {recovery:None,listeners:bind_raft_listeners(&peer).await?,tls,store,application,
             versions:VersionKeys::new(VersionSigningKey::new([29;32],u64::MAX)?,vec![],Duration::from_secs(86400))? }).await?;
-        raft_setup::enroll(&service,&layout,Placement::new(3)?,i,Duration::from_secs(180)).await?;
+        // Wider populations get one additional second per frozen cell.
+        let setup = Duration::from_secs(180 + u64::try_from(layout.total)?);
+        raft_setup::enroll(&service,&layout,Placement::new(3)?,i,setup).await?;
         let balancing = service.clone(); let balancing_layout = layout.clone();
         let observed = service.clone(); let observed_layout = layout.clone();
         let token = std::env::var("CELLAR_PERF_TOKEN")?;

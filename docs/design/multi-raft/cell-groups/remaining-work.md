@@ -41,6 +41,54 @@ results above close the three requested failures; the remaining priorities are:
    gates pass on the same source. Performance work below remains separately
    source-scoped.
 
+### Wide-population scale campaign
+
+The [wide-population record](progress.md#wide-populations-on-three-constrained-voters--2026-11-28)
+ran 128–1,024 cells per family on the same three 1-vCPU/2-GiB voters at 64,
+128 and 256 cells per group, and at 64 and 128 groups per namespace. It fixed
+the deployment bounds, the archive replay reservation, immediate read and
+ingress refusals, setup enrollment and the startup archive refusal that blocked
+those layouts. Every failure there was a definite refusal, a retained ambiguous
+identity or an incomplete verification probe; no acknowledged write was lost or
+replaced. Its open items, in order:
+
+1. **Per-group apply is the write ceiling.** Each committed entry still pays its
+   own image, manifest and root syncs on every replica, applied one at a time per
+   group, so narrower groups (more parallel pipelines) beat 256-wide groups at
+   C16. Engine-level multi-entry root publication or the Raft log as the apply
+   write-ahead log, both listed in the earlier priorities below, is the
+   structural fix.
+2. **Qualify the ingress and read waits.** Public stateless calls now wait for
+   control metadata credit (the C16 refusal's source) and reads wait for SQL
+   worker queues, read pins and runtime request slots, all within their own
+   deadlines. In the final matrix every SQL and KV read window that ran
+   qualified, including C16 at 1,024 cells. Repeat the matrix on an unshared
+   host. The per-group pending-read bank and read cohorts still refuse inside
+   the group owner; their counters should stay at zero before that admission is
+   moved.
+3. **Remeasure ambiguity with definite refusals.** This matrix ran before
+   forwarded and sealed deadline refusals became
+   [definite](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29),
+   so it does not show which of its ambiguous outcomes that change settles.
+   Writes that outlived their deadline after admission stay ambiguous either
+   way. Repeat the C16 and `cell` cases on the merged source; stage-refused
+   writes are item 5 under the earlier campaign below.
+4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
+   WebSocket and Container are not driven by the scale harness yet.
+5. **A namespace starts with at most 128 groups.** The first directory mutation
+   lists every initial route in one JSON catalog record bounded at 64 KiB, and
+   `RangeDirectory::request` admits at most 128 initial routes. So 1,024 cells
+   in 256 groups of four refuse with `Raft catalog: Limit` before any group
+   starts. Wider births need a paged or more compact initial-route record, a
+   format change under the existing marker, or later growth through splits.
+6. **Shed alarm firings back off for minutes.** A firing shed under pressure never
+   reaches the six-failure ceiling but still backs off 2 s × 2^retry up to 128 s,
+   so in a 1,024-alarm C16 batch one durable alarm was still pending about 215 s
+   after it was due. Report the next due time from the scale probe, to exclude a
+   missed wake, then decide whether shed firings need a shorter bounded backoff
+   or priority over new admissions. Faster retries must not become a retry storm
+   under sustained overload.
+
 ### Earlier constrained performance campaign
 
 The [2026-11-28 constrained verification](progress.md#constrained-colima-quorum-verification-on-main-4ea355ce1--2026-11-28)

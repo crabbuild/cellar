@@ -188,7 +188,11 @@ impl Reads {
                 .unwrap_or_else(|| Budget::new(self.max_bytes, self.max_items));
             let group = budget
                 .acquire(request.kind.reservation_bytes())
-                .ok_or(RuntimeError::Overloaded)?;
+                .ok_or_else(|| {
+                    self.performance
+                        .increment(crate::raft::performance::Counter::CellReadGroupRefusals, 1);
+                    RuntimeError::Overloaded
+                })?;
             self.groups.insert(history, Arc::downgrade(&budget));
             self.sequence = self
                 .sequence
@@ -270,6 +274,12 @@ impl Reads {
                             Some(context)
                         }
                         Err(error) => {
+                            if matches!(error, RuntimeError::Overloaded) {
+                                self.performance.increment(
+                                    crate::raft::performance::Counter::CellReadCohortRefusals,
+                                    1,
+                                );
+                            }
                             let _ = reply.send(Err(error));
                             return;
                         }

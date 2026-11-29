@@ -177,6 +177,15 @@ COUNTERS = CHECKPOINT_COUNTERS + (
     'cell_apply_prefetch_admission_refusals',
     'cell_apply_prefetch_skipped',
     'cell_command_deadline_refusals',
+    # Wide-population admission waits and per-site read refusal attribution.
+    'sql_worker_queue_waits',
+    'runtime_request_refusals',
+    'runtime_queue_refusals',
+    'cell_read_pin_refusals',
+    'cell_read_group_refusals',
+    'cell_read_cohort_refusals',
+    'cell_read_capacity_waits',
+    'cell_ingress_admission_waits',
 )
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
@@ -238,6 +247,7 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (COMMAND_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
            (SETTLEMENT_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
            (CHECKPOINT_OPERATIONS, CHECKPOINT_COUNTERS, BOUNDS),
+           (OPERATIONS, COUNTERS[:COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 
