@@ -70,9 +70,13 @@ and manifest limits. It does not fix production admission fairness or GC.
 `--cells N` sets the logical Raft cells per case (1–1,024 service identities per
 family) and `--cells-per-group G` sets the RF3 group width (1–256). The group count
 is `ceil(N / G)`; the last group may be partial. A namespace's first directory
-mutation admits at most 128 group routes, so the runner refuses layouts with more
-than 128 groups before starting containers (for example `--cells 1024` needs
-`--cells-per-group 8` or wider). Queue uses `N / 2` queues, each
+mutation [pages its group routes](../../docs/design/multi-raft/cell-groups/initial-range-pages.md),
+64 per bounded catalog record, up to the directory's `max_groups`, which each node
+sizes from the layout. `MAX_INITIAL_GROUPS` mirrors the directory's own ceiling of
+1,000,000 groups, so every layout up to one group per cell can initialize. The whole
+first publication must still finish within the directory's five-second operation
+deadline. Node 1's `initialization.log` reports it as `raft_perf_initial_map`, with
+the reservation and publication times. Queue uses `N / 2` queues, each
 with its declared dead-letter cell, so `N` must be even. `--entities` instead sets
 the service identities directly. Without either option the historical 24-identity,
 three-group profile is unchanged. For example, `--cells 1024 --cells-per-group 64`

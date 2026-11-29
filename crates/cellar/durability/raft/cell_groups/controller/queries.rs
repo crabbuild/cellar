@@ -105,6 +105,14 @@ pub(super) async fn drive(
     )
     .await
     .map_err(Arc::new);
+    if let Err(error) = &result {
+        tracing::debug!(
+            target: "cellar::raft::read_refusal",
+            phase = "returned",
+            ?error,
+            "cell read failed"
+        );
+    }
     let _ = reply.send(Delivery {
         result,
         _permit: permit,

@@ -306,6 +306,55 @@ fn observations(cluster: &ManagedCluster, name: &str) -> Result<u64> {
     Ok(total)
 }
 
+fn host_observation(host: &RaftCells, name: &str) -> Result<u64> {
+    let sample = host.performance();
+    ensure!(sample.available && !sample.saturated);
+    Ok(sample
+        .counters
+        .iter()
+        .find(|counter| counter.name == name)
+        .with_context(|| format!("missing {name}"))?
+        .value)
+}
+
+/// A restarted voter has no cached route, so its first public read discovers
+/// the cell's history inside the read's own admitted control reservation.
+/// With exactly one free control item that read must still succeed: taking a
+/// second item for discovery refused it as `Overloaded`.
+async fn cold_read_with_one_control_item(
+    cluster: &ManagedCluster,
+    node: usize,
+    expected: &serde_json::Value,
+) -> Result<()> {
+    let host = &cluster.hosts[node];
+    let discoveries = host_observation(host, "cell_resource_history_discoveries")?;
+    let refusals = host_observation(host, "cell_name_discovery_admission_refusals")?;
+    let usage = host.resource_usage().control;
+    let free = usage
+        .max_items
+        .checked_sub(usage.items)
+        .filter(|free| *free > 0)
+        .context("no free control item before the cold read")?;
+    let held = (1..free)
+        .map(|_| host.hold_control_metadata(1).context("hold control item"))
+        .collect::<Result<Vec<_>>>()?;
+    let read = public_sql(cluster, node, "ReadOnly", json!(null)).await;
+    drop(held);
+    ensure!(
+        read? == *expected,
+        "cold read-only SQL with one free control item"
+    );
+    ensure!(
+        host_observation(host, "cell_resource_history_discoveries")? > discoveries,
+        "the restarted voter's read did not discover its history"
+    );
+    ensure!(
+        host_observation(host, "cell_name_discovery_admission_refusals")? == refusals,
+        "an admitted read reserved separate discovery credit"
+    );
+    Ok(())
+}
+
 async fn database_group(cluster: &ManagedCluster) -> Result<GroupHistory> {
     super::named_service::activate(cluster, "sql-archive").await
 }
@@ -517,6 +566,8 @@ async fn run(
         let duplicate = source.command(&source.contract("FailedBatch")?, b"null".to_vec(), batch_options.clone()).await?;
         restart(&mut cluster).await?;
         managed_fixture::leader(&cluster.hosts, sql_group).await?;
+        // Before any call warms a route cache on the restarted voters.
+        cold_read_with_one_control_item(&cluster, 1, &expected).await?;
         let leader = managed_fixture::leader(&cluster.hosts, group).await?;
         let source = cluster.hosts[leader].cell(history)?;
         operator::after_restart(&cluster).await?;

@@ -66,6 +66,11 @@ async fn group_import_freeze_retains_pending_and_fences_topology() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn wide_initial_map_selects_every_route_in_one_pass() -> anyhow::Result<()> {
+    directory::wide_initial_selection().await
+}
+
+#[tokio::test]
 async fn directory_inventory_pages_bind_the_exact_topology_cut() -> anyhow::Result<()> {
     directory::inventory_pages().await
 }

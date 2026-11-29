@@ -85,6 +85,30 @@ pub(super) fn decode<T: DeserializeOwned + Serialize>(
     Ok(value)
 }
 
+/// Split the first framed record from a concatenated record sequence. Only the
+/// declared length is checked here; `decode` still validates the record.
+pub(super) fn split(bytes: &[u8], limit: usize) -> Result<(&[u8], &[u8]), CatalogError> {
+    let header = bytes
+        .get(..PREFIX)
+        .ok_or(CatalogError::Corrupt("catalog framing/domain"))?;
+    let length = u32::from_be_bytes(
+        header[9..13]
+            .try_into()
+            .map_err(|_| CatalogError::Corrupt("catalog length"))?,
+    ) as usize;
+    let end = PREFIX
+        .checked_add(length)
+        .and_then(|n| n.checked_add(TRAILER))
+        .ok_or(CatalogError::Limit)?;
+    if end > limit {
+        return Err(CatalogError::Limit);
+    }
+    if end > bytes.len() {
+        return Err(CatalogError::Corrupt("catalog length/digest"));
+    }
+    Ok(bytes.split_at(end))
+}
+
 pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -172,6 +196,26 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_frames_one_record_of_a_sequence() {
+        let first = encode(ROOT, &"first", 1024).unwrap();
+        let second = encode(BIRTH, &"second", 1024).unwrap();
+        let joined = [first.clone(), second.clone()].concat();
+        let (head, rest) = split(&joined, 1024).unwrap();
+        assert_eq!((head, rest), (&first[..], &second[..]));
+        assert_eq!(split(rest, 1024).unwrap(), (&second[..], &[][..]));
+        for end in 0..first.len() {
+            assert!(matches!(
+                split(&first[..end], 1024),
+                Err(CatalogError::Corrupt(_))
+            ));
+        }
+        assert!(matches!(
+            split(&first, first.len() - 1),
+            Err(CatalogError::Limit)
+        ));
+    }
 
     #[test]
     fn managed_namespace_accepts_both_image_domains_and_enforces_raft_policy() {

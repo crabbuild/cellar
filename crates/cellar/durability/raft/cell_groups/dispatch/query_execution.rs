@@ -282,7 +282,27 @@ impl CellQueryExecution {
                         // it; the attempt, fence and absolute deadline are retained.
                         consistency = CellReadConsistency::LinearizableAfter(observed);
                     }
-                    QueryError::Return(error) => return Err(error),
+                    QueryError::Return(error) => {
+                        if matches!(
+                            error,
+                            CellDispatchError::Execution(ExecutionError::Refused(
+                                cellar_logic::consensus::CommandFailure::Overloaded
+                            ))
+                        ) {
+                            runtime.log().performance().increment(
+                                crate::raft::performance::Counter::CellReadExecutionRefusals,
+                                1,
+                            );
+                            tracing::debug!(
+                                target: "cellar::raft::read_refusal",
+                                site = "sql",
+                                ?cell,
+                                group = ?attempt.route().history,
+                                "local read refused by SQL execution"
+                            );
+                        }
+                        return Err(error);
+                    }
                 },
                 Ok(selected) => break selected,
             }

@@ -172,6 +172,10 @@ impl RangeDirectory {
             }
             let request: wire::Request = record::decode(wire::REQUEST, &bytes, wire::LIMIT)?;
             drop(bytes);
+            // Only an initial map continues, and it is never a replacement proof.
+            if request.next.is_some() {
+                return Err(CatalogError::Limit);
+            }
             self.check_request(&request)?;
             if request.operation != journal.operation || ProposalId::new(request.operation).is_err()
             {

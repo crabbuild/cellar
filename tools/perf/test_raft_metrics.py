@@ -205,11 +205,19 @@ class ReclamationVocabulary(unittest.TestCase):
             raw['counters'].pop()
             with self.assertRaises(ValueError):
                 snapshot(raw)
-        for missing in range(1, 8):
+        # Retained evidence ends at a complete earlier vocabulary; every partial
+        # truncation of the two newest counter blocks still refuses.
+        oldest = COUNTERS.index('sql_worker_queue_waits')
+        retained = {oldest, COUNTERS.index('sql_read_admission_refusals')}
+        for kept in range(oldest + 1, len(COUNTERS)):
             raw = observation()
-            raw['counters'] = raw['counters'][:-missing]
-            with self.assertRaises(ValueError):
-                snapshot(raw)
+            raw['counters'] = raw['counters'][:kept]
+            with self.subTest(kept=kept):
+                if kept in retained:
+                    snapshot(raw)
+                else:
+                    with self.assertRaises(ValueError):
+                        snapshot(raw)
 
     def test_retained_routing_windows_keep_their_complete_source_vocabulary(self):
         for counter_count in (COUNTERS.index('cell_command_rpc_attempts'),

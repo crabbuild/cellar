@@ -216,24 +216,41 @@ impl RaftCells {
             .handle
             .admission
             .registration(super::super::admission::Access::Cleanup)?;
+        let deadline = self.metadata_deadline(timeout)?;
+        let memory = self
+            .control_budget()
+            .acquire(bytes)
+            .ok_or(CommandFailure::Overloaded)?;
+        Ok((deadline, memory))
+    }
+
+    /// The same lifecycle and deadline checks for metadata work that its caller
+    /// already admitted with one reservation for the whole request. This takes
+    /// no control credit: an admitted request never waits for a second one.
+    pub(super) fn admitted_metadata_deadline(
+        &self,
+        timeout: Duration,
+    ) -> Result<u64, CommandFailure> {
+        let _gate = self
+            .handle
+            .admission
+            .registration(super::super::admission::Access::Cleanup)?;
+        self.metadata_deadline(timeout)
+    }
+
+    fn metadata_deadline(&self, timeout: Duration) -> Result<u64, CommandFailure> {
         if self.is_closed() {
             return Err(CommandFailure::Unavailable);
         }
         if timeout.as_millis() == 0 || timeout > Duration::from_secs(60) {
             return Err(CommandFailure::VersionUnavailable);
         }
-        let deadline = self
-            .handle
+        self.handle
             .domain
             .mono_ms()
             .ok()
             .and_then(|now| now.checked_add(timeout.as_millis() as u64))
-            .ok_or(CommandFailure::Unavailable)?;
-        let memory = self
-            .control_budget()
-            .acquire(bytes)
-            .ok_or(CommandFailure::Overloaded)?;
-        Ok((deadline, memory))
+            .ok_or(CommandFailure::Unavailable)
     }
 
     /// Public ingress waits for released control metadata credit until its own

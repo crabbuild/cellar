@@ -12,7 +12,7 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from primitive_compare import Engine, FAMILIES, GIB, parse_cgroup, population, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
+from primitive_compare import Engine, FAMILIES, GIB, MAX_INITIAL_GROUPS, parse_cgroup, population, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
 from primitive_load import (MAX_PENDING_SAMPLES, MAX_RETAINED_PROBE_RETRIES, PENDING_HEARTBEAT_MS, PROBE_ATTEMPTS,
                             Client, Refused, alarm_batch, latency_summary, retain_pending, value_for, window)
 
@@ -94,11 +94,19 @@ class ComparisonEvidenceTests(unittest.TestCase):
         self.assertEqual((queue['entities'], queue['cells'], queue['groups']), (512, 1024, 8))
         partial = layout('sql', cells=300, cells_per_group=128)
         self.assertEqual(partial['group_cells'], [128, 128, 44])
-        # The directory admits at most 128 initial routes per namespace.
+        # Initial routes page up to the directory's own max_groups ceiling, so
+        # every layout the runner can express initializes, up to one group per cell.
+        self.assertEqual(MAX_INITIAL_GROUPS, 1_000_000)
         self.assertEqual(layout('sql', cells=1024, cells_per_group=8)['groups'], 128)
+        self.assertEqual(layout('sql', cells=1024, cells_per_group=7)['groups'], 147)
+        self.assertEqual(layout('sql', cells=1024, cells_per_group=4)['group_cells'], [4]*256)
+        self.assertEqual(layout('queue', cells=1024, cells_per_group=1)['groups'], 1024)
+        with patch('primitive_compare.MAX_INITIAL_GROUPS', 255):
+            self.assertEqual(layout('sql', cells=1020, cells_per_group=4)['groups'], 255)
+            with self.assertRaises(ValueError):
+                layout('sql', cells=1024, cells_per_group=4)
         for invalid in [dict(cells=1025), dict(cells=1024, cells_per_group=257), dict(cells=0),
-                        dict(cells=1024, cells_per_group=0), dict(cells=1024, cells_per_group=7),
-                        dict(cells=1024, cells_per_group=4)]:
+                        dict(cells=1024, cells_per_group=0)]:
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 layout('sql', **invalid)
         with self.assertRaises(ValueError):
@@ -669,6 +677,29 @@ class DefiniteRefusalTests(unittest.TestCase):
                 self.assertNotIsInstance(caught.exception, Refused)
             replies.append(Response(200, b'true'))
             self.assertIs(client.request(0, 'write', {}), True)
+
+    def test_transport_failure_closes_the_connection_and_propagates(self):
+        events = []
+        class Response:
+            status = 200
+            def read(self, _): return b'true'
+        class Connection:
+            def __init__(self, *_, **__): pass
+            def request(self, *_):
+                events.append('request')
+                if events.count('request') == 1:
+                    raise BrokenPipeError(32, 'Broken pipe')
+            def getresponse(self): return Response()
+            def close(self): events.append('close')
+        with patch('primitive_load.http.client.HTTPConnection', Connection):
+            client = Client(['a'], 'token')
+            # The failure is never converted into a refusal or a success.
+            with self.assertRaises(BrokenPipeError):
+                client.request(0, 'setup', {})
+            self.assertEqual(events, ['request', 'close'])
+            # The closed connection reconnects on its next request.
+            self.assertIs(client.request(0, 'setup', {}), True)
+            self.assertEqual(events, ['request', 'close', 'request'])
 
     def test_refused_write_retries_its_identity_until_acknowledged(self):
         for family in REFUSAL_FAMILIES:

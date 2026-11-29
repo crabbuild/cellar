@@ -390,7 +390,18 @@ impl Admission {
     ) -> Result<Arc<Bytes>, ExecutionError> {
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         self.reserve_bytes(&mut state, group, bytes)
-            .map_err(|failure| failure.error)
+            .map_err(|failure| {
+                if matches!(
+                    failure.error,
+                    ExecutionError::Refused(CommandFailure::Overloaded)
+                ) {
+                    self.performance.increment(
+                        crate::raft::performance::Counter::SqlReadAdmissionRefusals,
+                        1,
+                    );
+                }
+                failure.error
+            })
     }
 
     fn reserve_bytes(
@@ -409,6 +420,14 @@ impl Admission {
                 crate::raft::performance::Counter::SqlNodeAdmissionRefusals,
                 1,
             );
+            tracing::debug!(
+                target: "cellar::raft::sql_admission",
+                bank = "node",
+                bytes,
+                usage = ?self.node.usage(),
+                capacity = ?self.node.capacity(),
+                "SQL reservation refused"
+            );
             Failure::capacity(&self.node, bytes)
         })?;
         // Reclaim metadata only, never authority or pending physical ownership.
@@ -424,6 +443,14 @@ impl Admission {
             self.performance.increment(
                 crate::raft::performance::Counter::SqlGroupAdmissionRefusals,
                 1,
+            );
+            tracing::debug!(
+                target: "cellar::raft::sql_admission",
+                bank = "group",
+                bytes,
+                usage = ?group_budget.usage(),
+                capacity = ?group_budget.capacity(),
+                "SQL reservation refused"
             );
             Failure::capacity(&group_budget, bytes)
         })?;

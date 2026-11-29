@@ -103,6 +103,20 @@ Discovery drops callback responses, so this is the only record of a callback
 refused before its claim, which leaves the installed work unchanged. An
 ambiguous failure does not establish that the callback's effects did not commit.
 
+Read refusals have their own counters. `sql_read_admission_refusals` counts
+immutable reads refused by the node or group SQL bank; those refusals are also
+in the node and group counters, beside staging. `cell_read_execution_refusals`
+counts local read attempts that SQL execution refused as overloaded, at any
+site; the router may still serve that read from another replica.
+`cell_resource_history_discoveries` counts resource queries that had no applied
+history hint, for example after a route cache miss, and discovered the cell's
+history first. A public read discovers under its own admitted control
+reservation. `cell_name_discovery_admission_refusals` counts discoveries that
+reserve their own control credit and found the bank full. Debug targets
+`cellar::raft::read_refusal` and `cellar::raft::sql_admission` log each failed
+read attempt and refused SQL reservation, with the bank's usage; ordinary reads
+log nothing.
+
 ## Event-delivery observations
 
 ### Host counters and histograms

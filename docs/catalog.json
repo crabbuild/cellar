@@ -722,6 +722,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/initial-range-pages.md",
+      "title": "Paged initial range maps",
+      "summary": "Let a Raft namespace select its first range map with up to its directory's `max_groups` groups.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/main-168-sql-followup-2026-11-14.md",
       "title": "Main-168 SQL recovery and persistence follow-up, 2026-11-14 UTC",
       "summary": "Record SQL recovery reruns and constrained sync profiling with retained failures and unchanged durability proofs.",
@@ -782,9 +794,9 @@
       "category": "Design and evidence"
     },
     {
-      "path": "design/multi-raft/cell-groups/primitive-performance-2026-11-14.md",
-      "title": "Local SQL, KV and Queue measurements, 2026-11-14 UTC",
-      "summary": "Partial verified windows, resource observations and all six failed RustFS/Colima primitive-image cases.",
+      "path": "design/multi-raft/cell-groups/primitive-acceptance-cases.md",
+      "title": "CG-17 full primitive acceptance cases",
+      "summary": "Explain the 32 required primitive compatibility cases and how their acceptance differs from focused test results.",
       "roles": [
         "builder",
         "platform",
@@ -794,9 +806,9 @@
       "category": "Design and evidence"
     },
     {
-      "path": "design/multi-raft/cell-groups/primitive-acceptance-cases.md",
-      "title": "CG-17 full primitive acceptance cases",
-      "summary": "Explain the 32 required primitive compatibility cases and how their acceptance differs from focused test results.",
+      "path": "design/multi-raft/cell-groups/primitive-performance-2026-11-14.md",
+      "title": "Local SQL, KV and Queue measurements, 2026-11-14 UTC",
+      "summary": "Partial verified windows, resource observations and all six failed RustFS/Colima primitive-image cases.",
       "roles": [
         "builder",
         "platform",

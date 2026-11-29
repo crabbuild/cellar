@@ -24905,3 +24905,96 @@ The `native_cell_groups_primitives` ordinary alarm and workflow tests (5) pass.
 under host load and passed twice when run alone. The 366 perf Python tests pass.
 Not run: RustFS variants, workspace-wide Clippy, other native targets and
 `cellar_internal_tests`.
+
+## Paged initial range maps and 256 groups — 2026-11-29
+
+Scope: `11017e904` on the wide-population branch tip `aa02fb568`
+(crabbuild/cellar#207), measured with the constrained comparison topology above
+(three node containers at 1 vCPU / 2 GiB / no swap, RustFS and the load client on
+separate 1-vCPU / 2-GiB containers) in an owned 6-CPU / 12-GiB Colima VM,
+`cellar-zen-groups256`, reached through a `colima-cellar-multi-raft-zen256`
+Docker context alias. Other sessions' VMs and builds shared the 12-core host
+(load average 9–14). Windows were 10 s with a 3 s warmup and one repetition; no
+release, CG-17 or throughput gate is accepted by this record.
+
+### Change
+
+A namespace's first directory mutation listed every initial route in one 64-KiB
+catalog record, so `RangeDirectory::request` refused more than 128 initial routes
+(64 over a standby root). [Paged initial range maps](initial-range-pages.md)
+records the options and the chosen format:
+
+- An initial map's request record holds its first 64 routes and names a chain of
+  continuation pages (record kind 185), built back to front so the request
+  digest commits to every route. `DirectoryMutation::encode()` is the request
+  record followed by its pages; `decode_mutation` checks framing, canonical
+  records, the digest chain, page shape and binding, then validates the
+  assembled request as before. An initial map admits up to
+  `DirectoryLimits::max_groups` routes. A replacement keeps one record of at most
+  64 parents and 64 children.
+- The first publication verifies every birth reservation, then every intent
+  against one inventory observation, with 16 reads in flight. It then builds a
+  balanced range tree and the group index in one pass. Before, each route cost
+  one AVL insert and one index update, each rewriting a page path in sequence
+  under the single 5 s directory deadline. A 300-route map now creates exactly
+  300 range pages, each read back once, and walks no tree path.
+- `MAX_INITIAL_GROUPS` in `primitive_compare.py` mirrors the directory's ceiling
+  of 1,000,000 groups. Node 1's `initialization.log` reports
+  `raft_perf_initial_map` with the reservation and first-publication times.
+
+### Result
+
+Image `sha256:bab9d884…` holds `11017e904`; its source manifest equals this
+checkout. SQL, Raft Quorum, 1,024 cells in 256 groups of four. Initial map shows
+the sequential birth reservations, then the first publication (one directory
+operation, 5 s deadline). `✗` marks an unqualified window.
+
+| Attempt | Initial map (reserve / publish) | Writes/s (p99 ms), C1/C4/C16 | Reads/s, C1/C4/C16 | Result |
+| --- | --- | --- | --- | --- |
+| 1 | — | — | — | FAIL (store probe; no Cellar process ran) |
+| 2 | 4.52 s / 2.26 s | 9.8 (266) / 13.7 (602) / 14.8 (3,591)✗ | 40.6 / 123.5 / — | FAIL |
+| 3 | 3.18 s / 0.36 s | 10.6 (192) / 25.0 (355) / 40.6 (821) | 51.7 / 160.9 / 406.0✗ | FAIL |
+| 4 | 2.94 s / 0.42 s | 12.8 (206) / 27.5 (305) / 33.9 (1,115) | 62.6 / 322.5 / 338.7✗ | FAIL |
+
+In attempts 2–4 the 256-group namespace initialized from a 116,875-byte intent
+in four records, well inside the directory deadline. Every node started all 256
+groups, 1,024 cells enrolled and leaders balanced before load. Every window
+without an error verified exact readback, including the C16 write windows of
+attempts 3 and 4, and no unknown mutation was retried. The failures were:
+
+- **Attempt 1, host port collision.** Docker in every Colima VM allocates
+  published ports from 32768, and Colima forwards each to the same port on the
+  host's loopback. Another session's VM already forwarded 32768–32774, so this
+  runner's store probe reached that VM's RustFS, which refused the
+  unauthenticated bucket create with 403. Nothing was created there. This VM
+  now allocates 40000–44999, verified by a forwarded token, and no later run
+  collided.
+- **Attempt 2, C16 write deadline.** One of 199 writes outlived its 5 s
+  deadline (`DeadlineExceeded`, ambiguous and not retried), so that window, and
+  with it the case, failed before the C16 read window. Every node ran at 70–108 %
+  of its vCPU from enrollment through load and RustFS at 45–90 %: the per-group
+  apply ceiling of item 1 in
+  [remaining work](remaining-work.md#wide-population-scale-campaign).
+- **Attempt 3, C16 read refusals.** Six of 4,079 reads failed with a definite
+  `cell dispatch: Execution(Refused(Overloaded))` on ingress nodes 2 and 3.
+  None of the refusal counters moved; only Raft `send_refusals` rose
+  (1,200–1,500 per node). The dispatcher budget would refuse as
+  `Runtime(Overloaded)`, so another, uncounted immediate refusal site is
+  involved. It is not identified yet.
+- **Attempt 4, the same read refusals.** Every write window verified again. The
+  C16 read window refused 5 of 3,419 reads the same way, on all three ingress
+  nodes. The read refusal therefore reproduces for this layout. The 128-group
+  layout passed the same window in the wide-population record.
+
+### Checks
+
+On `11017e904`: `cargo format --check`, `cargo check-layout`,
+`check_native_dependencies.py` and `tools/docs/check.py` pass. Strict Clippy for
+`cellar` (all targets and features, `-D warnings --force-warn dead_code`) passes,
+with no warning in a changed file. The `range_directory`, `coordination_index`
+and `catalog_wire` library tests (21) pass, including the new bound, refusal one
+past it, standby, continuation, retry and birth cases. The
+`native_cell_groups_catalog` target (32, one RustFS case ignored) and the perf
+executable's 29 tests pass, as do the 359 perf Python tests (one skipped). Not
+run: the remaining native targets, workspace-wide Clippy and
+`cellar_internal_tests`.

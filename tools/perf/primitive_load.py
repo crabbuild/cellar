@@ -70,10 +70,17 @@ class Client:
     def request(self, node, operation, value):
         connection = self.connections[node % len(self.connections)]
         body = json.dumps(value, separators=(',', ':')).encode()
-        connection.request('POST', '/' + operation, body,
-                           {'authorization': 'Bearer ' + self.token, 'content-type': 'application/json'})
-        response = connection.getresponse()
-        body = response.read(64 * 1024 * 1024 + 1)
+        try:
+            connection.request('POST', '/' + operation, body,
+                               {'authorization': 'Bearer ' + self.token, 'content-type': 'application/json'})
+            response = connection.getresponse()
+            body = response.read(64 * 1024 * 1024 + 1)
+        except (OSError, http.client.HTTPException):
+            # A failed exchange leaves the connection mid-request. Close it so the
+            # next request reconnects instead of raising CannotSendRequest. The
+            # failure still propagates; callers decide whether a retry is safe.
+            connection.close()
+            raise
         require(len(body) <= 64 * 1024 * 1024, 'response observer bound exceeded')
         detail = f'HTTP {response.status}: {body[:2048].decode(errors="replace")}'
         if refusal(response.status, body):
