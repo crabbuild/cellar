@@ -146,19 +146,24 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
             &fixture.cluster.voters[0].log.performance_snapshot(),
             "cell_checkpoint_proof",
         )?;
-        // Hold append before commitment, then occupy SQL. Committed apply has
-        // its independent lane and can finish without this callback returning.
+        // Hold the actual applied-root sync after SQL apply preparation has
+        // joined. Its proof can then finish while unrelated SQL is held.
         let append_gate = fixture.cluster.voters[0].gate.clone();
         let called = calls.clone();
-        *append_gate.sync_when.lock().unwrap() =
-            Some(Arc::new(move || called.load(Ordering::Acquire) != 0));
+        let applying = fixture.cluster.voters[0].log.clone();
+        let before_apply = pending::calls(&applying.performance_snapshot(), "sql_prepare")?;
+        *append_gate.sync_when.lock().unwrap() = Some(Arc::new(move || {
+            called.load(Ordering::Acquire) != 0
+                && pending::calls(&applying.performance_snapshot(), "sql_prepare")
+                    .is_ok_and(|count| count > before_apply)
+        }));
         let append_release = append_gate.arm(files::HOLD_SYNC);
         let mut call = Box::pin(controllers[0].command(invocation, options.clone())?.response());
         tokio::select! {
             entered = tokio::time::timeout(Duration::from_secs(5), append_gate.entered.notified()) => {
-                entered.with_context(|| format!("append sync did not enter: callbacks={}", calls.load(Ordering::Acquire)))?;
+                entered.with_context(|| format!("applied-root sync did not enter: callbacks={}", calls.load(Ordering::Acquire)))?;
             }
-            outcome = &mut call => anyhow::bail!("command returned before append: {}", outcome.err().map_or_else(|| "unexpected success".into(), |e| format!("{e:?}"))),
+            outcome = &mut call => anyhow::bail!("command returned before applied-root sync: {}", outcome.err().map_or_else(|| "unexpected success".into(), |e| format!("{e:?}"))),
         }
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let (release_sql, wait_sql) = std::sync::mpsc::sync_channel::<()>(0);
