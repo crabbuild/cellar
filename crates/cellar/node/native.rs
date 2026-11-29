@@ -394,7 +394,10 @@ impl CompiledApplications {
                 anyhow::anyhow!("no compiled application registered for {script} at {version}")
             })?;
         let application = factory()?;
-        if configuration.crons.is_empty() && configuration.services.is_empty() {
+        if configuration.crons.is_empty()
+            && configuration.services.is_empty()
+            && configuration.asset_binding.is_none()
+        {
             anyhow::ensure!(
                 configuration.cron_history.is_none(),
                 "cron history requires a schedule"
@@ -419,7 +422,7 @@ impl CompiledApplications {
                 options: configuration.options(script),
                 native: None,
                 event_streams: Vec::new(),
-                asset_binding: None,
+                asset_binding: configuration.asset_binding.clone(),
                 loader_bindings: Vec::new(),
                 assets: None,
                 services: configuration.services.clone(),

@@ -9,7 +9,7 @@ use crate::worker_config::{EgressPolicy, LoaderEnvRoute, OutboundBroker};
 use cellar_native::clone::{Object, StructuredValue, Value};
 use tokio::sync::oneshot;
 mod persistent;
-mod shared;
+pub(in crate::application) mod shared;
 pub(crate) use persistent::{HttpHandler, Persistent};
 
 pub(crate) const ENV_SERVICE_MARKER: &str = "__cellar$loaderSvc";

@@ -6,15 +6,23 @@ use super::{Context, HandlerFuture, Request};
 use crate::engine_api::{HttpResponse, RequestBody};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+pub(super) mod shared;
+
+/// Assets capability scoped to its originating deployment and serving host.
+/// Shared-group calls prove the source checkpoint at the requested durability
+/// before reading assets and return a bounded, fully collected response under
+/// the original command deadline. Asset contents remain external resources.
+#[derive(Clone)]
 pub struct Fetcher {
     script: Arc<str>,
+    owner: Option<shared::Owner>,
 }
 
 impl Fetcher {
     pub(crate) fn new(script: &str) -> Self {
         Self {
             script: script.into(),
+            owner: None,
         }
     }
 
@@ -36,6 +44,9 @@ impl Fetcher {
     }
 
     pub fn fetch(&self, context: &Context, request: Request) -> HandlerFuture<HttpResponse> {
+        if context.raft_storage.is_some() || self.owner.is_some() {
+            return shared::fetch(self, context, request);
+        }
         let prepared: anyhow::Result<_> = (|| {
             context.check_turn()?;
             url::Url::parse(&request.url)?;
@@ -59,5 +70,14 @@ impl Fetcher {
             context.check_turn()?;
             Ok(response)
         })
+    }
+}
+
+impl std::fmt::Debug for Fetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fetcher")
+            .field("script", &self.script)
+            .field("shared", &self.owner.is_some())
+            .finish()
     }
 }

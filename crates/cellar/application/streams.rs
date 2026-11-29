@@ -186,7 +186,9 @@ impl Request {
         headers: &Headers,
         readable: &ByteReadable,
     ) -> Result<Self> {
-        context.check_turn()?;
+        // Constructing an owned body does not poll its producer. The selected
+        // adapter still admits (or refuses) streaming before any external I/O.
+        context.check_binding_turn()?;
         let method = super::http::normalize_method(method)?;
         let headers = Headers::from_headers(headers);
         if !headers.has("content-length")? && !headers.has("transfer-encoding")? {

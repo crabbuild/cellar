@@ -4,7 +4,7 @@
 use super::*;
 use std::time::Duration;
 
-pub(super) fn request(
+pub(in crate::application) fn request(
     context: &Context,
     method: &str,
     url: &str,
@@ -79,7 +79,7 @@ pub(super) fn rpc_request(
     Ok(())
 }
 
-pub(super) fn call<T, F, Fut>(context: &Context, action: F) -> HandlerFuture<T>
+pub(in crate::application) fn call<T, F, Fut>(context: &Context, action: F) -> HandlerFuture<T>
 where
     T: Send + 'static,
     F: FnOnce(Option<usize>) -> Fut + Send + 'static,

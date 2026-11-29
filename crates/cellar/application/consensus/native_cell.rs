@@ -483,7 +483,8 @@ impl NativeCellFactory {
         let script = options.script_name.clone();
         let mut config = WorkerConfig::new(options)
             .with_egress(EgressPolicy::Allow)
-            .with_services(declared.map_or_else(Vec::new, |config| config.services.clone()));
+            .with_services(declared.map_or_else(Vec::new, |config| config.services.clone()))
+            .with_asset_binding(declared.and_then(|config| config.asset_binding.clone()));
         if !config.stream_bindings.is_empty() {
             config.event_readiness = Arc::new(
                 crate::application::event_stream::readiness::Readiness::new(false),
@@ -1212,7 +1213,12 @@ impl NativeCellFactory {
                     })
                     .collect(),
             ),
-            asset_binding: None,
+            asset_binding: self.config.asset_binding.as_ref().map(|binding| {
+                (
+                    binding.clone().into(),
+                    crate::application::assets::Fetcher::new(&self.config.script_name),
+                )
+            }),
             queue_config: if self.class == crate::deploy::QUEUE_CLASS {
                 Some(Arc::new(serde_json::from_value(
                     crate::queue_policy::consumer_config(&self.config)?,

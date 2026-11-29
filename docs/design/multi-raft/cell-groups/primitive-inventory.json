@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "9685b5153b15258bccb04bd47b466a68545e2d178e25f93feade7d3c083b3ecb",
-    "crates/cellar/application/mod.rs": "2633767727df25651f3dfe3454b4e9a5f2051f91393d7d6dae3157a1a501f4aa"
+    "crates/cellar/application/mod.rs": "6dc6902588bd31cd28ae9cb7906cbbba45354b4613fdba24c3d3bcfbc98ad061"
   },
   "entries": [
     {
@@ -981,6 +981,7 @@
         "cellar::sdk::Context::loader",
         "cellar::sdk::Context::facets",
         "cellar::sdk::assets::Fetcher::fetch",
+        "cellar::sdk::assets::Fetcher::fetch_url",
         "cellar::sdk::cache::Cache::put",
         "cellar::sdk::cache::Cache::match_request",
         "cellar::sdk::cache::CacheStorage",
@@ -1003,7 +1004,8 @@
       ],
       "owners": [
         "crates/cellar/application/mod.rs",
-        "crates/cellar/application/assets.rs",
+        "crates/cellar/application/assets/mod.rs",
+        "crates/cellar/application/assets/shared.rs",
         "crates/cellar/application/cache.rs",
         "crates/cellar/application/http/mod.rs",
         "crates/cellar/application/http/body.rs",
