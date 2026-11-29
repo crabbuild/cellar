@@ -224,8 +224,10 @@ reconciliation state until authoritative settlement.
    active range/epoch, membership, role, readiness, capacity and command identity
    before entering SQL or proposal work.
 5. On a proven pre-admission refusal, apply the smallest typed repair and retry
-   within the same invocation budget. Unknown leadership may use the existing
-   bounded candidate-probe path, coalesced per group/configuration.
+   within the same invocation budget. A definite error that the destination's
+   controller delivers is such a proof: the command never entered SQL there, or
+   its preparation was sealed. Unknown leadership may use the existing bounded
+   candidate-probe path, coalesced per group/configuration.
 6. After possible admission, retain the original producer/reconciliation owner.
    Resolve its authoritative receipt or retry the same command under the existing
    deduplication contract. Do not execute a fresh callback with a new command ID.
