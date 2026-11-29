@@ -3193,25 +3193,57 @@ impl CellGroupOwner {
         if hard.commit == cache.hard_state.commit {
             return Ok(true);
         }
-        // Bound owner-thread inspection by the existing event quantum. A
-        // complete retained preparation is required for every newly committed
-        // entry; ordinary protocol/configuration work keeps its prior sync.
-        if self.node.raft.state != StateRole::Leader
-            || hard.commit - cache.hard_state.commit > self.options.max_events as u64
-            || (cache.hard_state.commit + 1..=hard.commit).any(|index| {
-                cache.entries.get(&index).is_none_or(|entry| {
-                    entry.get_entry_type() != EntryType::EntryNormal
-                        || entry.data.is_empty()
-                        || self
-                            .proposals
-                            .prepared_image(entry_position(entry), &entry.data)
-                            .is_none()
-                })
-            })
-        {
+        // Bound owner-thread inspection by the existing event/Ready quantum.
+        // Retain the immutable entry map, not the cache lock, while validating
+        // follower payloads. These log bytes already passed their append sync.
+        if hard.commit - cache.hard_state.commit > self.options.max_events as u64 {
             return Ok(false);
         }
+        let first = cache.hard_state.commit + 1;
+        let entries = cache.entries.clone();
         drop(cache);
+        let mut bytes = 0usize;
+        for index in first..=hard.commit {
+            let Some(entry) = entries.get(&index) else {
+                return Ok(false);
+            };
+            if entry.get_entry_type() != EntryType::EntryNormal || entry.data.is_empty() {
+                return Ok(false);
+            }
+            match self.node.raft.state {
+                StateRole::Leader => {
+                    if self
+                        .proposals
+                        .prepared_image(entry_position(entry), &entry.data)
+                        .is_none()
+                    {
+                        return Ok(false);
+                    }
+                }
+                StateRole::Follower => {
+                    bytes = bytes.saturating_add(entry.data.len());
+                    if bytes > self.options.max_ready_bytes
+                        || !matches!(
+                            CellGroupEntry::decode(
+                                &entry.data,
+                                self.current.marker().route(),
+                                GroupEntryLimits::default(),
+                            ),
+                            Ok(CellGroupEntry {
+                                command: GroupCommand::Mutation(_),
+                                ..
+                            })
+                        )
+                    {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        // Followers need no producer preparation: their live, engine-bound
+        // apply ticket carries this volatile commit to the same atomic root
+        // fence. Enrollment, configuration and topology work keep their sync.
         self.deferred_commit = Some(hard);
         self.refresh_prefetch()?;
         Ok(true)
