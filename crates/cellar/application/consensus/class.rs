@@ -1323,7 +1323,11 @@ impl RaftClass {
     }
 
     pub(crate) fn binding_json_only(&self, operation: &str) -> Option<bool> {
-        match &self.commands.get(operation)?.handler {
+        let command = self.commands.get(operation).or_else(|| {
+            self.commands
+                .get(&super::native_rpc::binding_operation(operation))
+        })?;
+        match &command.handler {
             CommandHandler::JsonCellRpc => Some(true),
             CommandHandler::NativeCellRpc { json_only, .. } => Some(*json_only),
             CommandHandler::NativeFetch => Some(false),

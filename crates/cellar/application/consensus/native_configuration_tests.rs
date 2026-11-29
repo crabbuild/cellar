@@ -63,10 +63,18 @@ fn generated_provider_methods_compile_without_explicit_untyped_operations() -> a
         "example.counter.v1.Counter/GetCount",
     ] {
         assert!(class.binding_contract(method).is_some());
+        assert_eq!(class.binding_json_only(method), Some(false));
+        let operation = super::super::native_rpc::binding_operation(method);
+        assert!(class.binding_contract(&operation).is_some());
+        assert_eq!(class.binding_json_only(&operation), Some(false));
     }
     assert!(class
         .binding_contract("example.counter.v1.Counter/Undeclared")
         .is_none());
+    assert_eq!(
+        class.binding_json_only("example.counter.v1.Counter/Undeclared"),
+        None
+    );
     Ok(())
 }
 
