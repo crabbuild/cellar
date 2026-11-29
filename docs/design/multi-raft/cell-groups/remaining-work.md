@@ -8,33 +8,40 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current follow-up is based on main `ad923c512` (merged #204). The
-[settlement-delivery repair](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
-adds deterministic failing finish/reconciliation controls before changing reply
-ownership. Its repaired-source qualification is in progress. The
-[HTTP/service/generated-RPC delivery](progress.md#cg-17-http-service-and-generated-rpc-adapters)
-keeps the three reproduced fixture failures and original request deadlines as
-explicit gates. Its next priorities are:
+Merged main `25a1fa21b` includes #208 and #209. The
+[checkpoint/handoff qualification](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
+closed the extent-controller, three-second EventStream Consume and compound S3
+RPC failures in two fresh original cohorts. All 16 memory/real-RustFS adapter
+profiles and the corrected 303-test execution suite passed on its source-pinned
+runtime. These component results do not accept CG-17's complete cases.
 
-1. **Close the final-source S3 deadline gate.** Runtime `4ffd01cdd` passes all
-   four requested fixture controls, 24 namespace/Fleet regressions and four
-   memory-store adapter profiles. Real RustFS passes three of four profiles;
-   extent/S3's original compound generated-RPC request (source sequence 6)
-   expires ambiguously at five seconds. Preserve its three calls, original IDs,
-   deadline, proofs and failed disks while isolating the source/target/output
-   proof budget. Earlier same-runtime passes cannot waive this failed campaign.
-   Keep the preceding full sweep's enrollment `NotReady`, extent-controller
-   `Overloaded` and terminal lease-release outcomes open. Isolated and baseline
-   TLS comparisons have mixed results; they do not close the full-sweep gate.
-2. Complete each primitive's combined managed lifecycle and recovery contracts:
-   leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
-   reclamation and fenced zero-quorum recovery.
-3. Run the unchanged full public suite and independent Linux-voter load, crash
-   and disk-loss matrix. Formal CG-17's 32 cases and its complete coverage ledger
-   remain mandatory; focused adapter passes cannot substitute for them.
-4. Cut over public defaults and remove legacy paths only after those release
-   gates pass on the same source. Performance work below remains separately
-   source-scoped.
+## CG-17 closure priorities
+
+The [32 unchanged acceptance oracles](primitive-acceptance-cases.md) remain the
+completion contract. The inventory is partial, the declared Rust target has no
+full `primitives_*` acceptance drivers, and no complete coverage report is
+accepted. Existing focused tests are useful implementation evidence; renaming or
+aliasing them cannot fill missing public operations or lifecycle coverage.
+
+| Priority | Concrete remaining delivery | Closure evidence |
+| --- | --- | --- |
+| 1. Finish public adapters | Complete auxiliary APIs, streamed HTTP contracts and a WebSocket session owner with replicated attachments/tags and fenced sends; finish Container/provider interactive, port and volume-recovery contracts. The current follow-up implements ordinary Cache and bounded response-body consumption first. Assets, loaders, facets and HTML handlers still need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
+| 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
+| 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
+
+CG-13 is still an acceptance dependency: its six formal cases passed at their
+recorded source, but the required 256-cell `rustfs_disaster` profile still needs
+its executable adapter and current-source evidence. Historical DONE-task
+evidence custody must also be restored or the unchanged gates rerun; full plan
+validation currently refuses the unavailable historical CG-01 record.
+
+After those gates, CG-15 repeats the combined primitive matrix with the crash,
+load, disk-loss, 24-hour and independent-domain profiles. CG-16 then qualifies
+the same release source, switches public defaults, removes the temporary legacy
+paths and publishes the supported envelope. Neither task can waive CG-17 or
+silently narrow primitive support. Performance optimizations below retain their
+separate source and acceptance boundaries.
 
 ### Wide-population scale campaign
 
@@ -61,17 +68,13 @@ replaced. Its open items, in order:
    host. The per-group pending-read bank and read cohorts still refuse inside
    the group owner; their counters should stay at zero before that admission is
    moved.
-3. **Definite refusals stay ambiguous.** A local deadline-predicted refusal after
-   an exact cancellation proof keeps the attempt's sticky ambiguity, unlike the
-   remote rejection path, so clients cannot distinguish it from an unknown write.
-   A forwarded attempt records the routing session's previous `submitted` mark
-   and the invocation's ambiguity, and restores both only on an authenticated
-   rejection. The local path would need the same pair, recorded before
-   preparation and restored only after `cancel_unsubmitted` seals the exact
-   preparation, plus formal cases showing that no archive or event registration
-   made during preparation outlives the seal. Forwarded refusals that end
-   ambiguous are the other half of the same gap: item 5 under the earlier
-   campaign below.
+3. **Remeasure ambiguity with definite refusals.** This matrix ran before
+   forwarded and sealed deadline refusals became
+   [definite](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29),
+   so it does not show which of its ambiguous outcomes that change settles.
+   Writes that outlived their deadline after admission stay ambiguous either
+   way. Repeat the C16 and `cell` cases on the merged source; stage-refused
+   writes are item 5 under the earlier campaign below.
 4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
    WebSocket and Container are not driven by the scale harness yet.
 5. **A namespace starts with at most 128 groups.** The first directory mutation
@@ -128,15 +131,16 @@ group apply. The priorities supported by that evidence are:
    lazily, retain log entries until the durable root covers them, and replay on
    restart. Archive publication, receipt reads and recovery must then distinguish
    the applied root from the durable one.
-5. **Make forwarded and sealed deadline refusals definite.** The load harness
-   now [records definite refusals and retries the same write](progress.md#definite-refusals-in-the-primitive-load-harness--2026-11-28).
-   Under sustained C16 overload, every leader-local refusal before preparation
-   was definite and its retry acknowledged. Every forwarded refusal returned as
-   an unconfirmed reply and ended ambiguous, as did one sealed refusal after
-   preparation; at a 1000 ms deadline all 16 workers ended ambiguous. Report a
-   controller-delivered non-ambiguous error as `RejectedBeforeAdmission` at the
-   destination and restore the earlier ambiguity after an exact seal, then
-   repeat the comparison.
+5. **Make stage-refused writes definite.** Deadline refusals are now
+   [definite for forwarded and sealed writes](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29),
+   and the load harness [retries a definite refusal with the same write](progress.md#definite-refusals-in-the-primitive-load-harness--2026-11-28).
+   At a 1000 ms C16 deadline, 89 forwarded refusals reached their senders as
+   rejections, and 11 of 16 workers ended ambiguous instead of 16. Four of the
+   remaining ambiguous writes are SQL stage refusals that install no producer
+   and carry no capacity-wait hint; they keep the ambiguity set before staging.
+   Decide which stage failures prove that no producer exists, including
+   application errors, before restoring their earlier ambiguity. The other
+   seven outlived their callers after admission and stay ambiguous.
 6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);

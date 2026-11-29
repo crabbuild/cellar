@@ -29,6 +29,10 @@ pub async fn busy_leader_keeps_placement() -> Result<()> {
     optimization::busy_leader_keeps_placement().await
 }
 
+pub async fn deadline_refusals_are_definite() -> Result<()> {
+    Box::pin(optimization::deadline_refusals_are_definite()).await
+}
+
 pub async fn election_repairs_leader_only() -> Result<()> {
     optimization::election_repairs_leader_only().await
 }

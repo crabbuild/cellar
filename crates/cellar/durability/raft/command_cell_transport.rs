@@ -1211,11 +1211,17 @@ impl State {
                 .command(invocation, options)
                 .map_err(|error| command_failure(&error.error.cause))?;
             // From here the controller retains physical ownership even when
-            // its response waiter expires. A generic error is never rejection.
+            // its response waiter expires, so a generic error is never a
+            // rejection. A delivered definite error is one: a command becomes
+            // ambiguous when it enters SQL staging, only an exact seal of that
+            // preparation clears it, and a waiter's own expiry is ambiguous.
             disposition = MutationDisposition::AdmittedOrUnknown;
-            call.response()
-                .await
-                .map_err(|error| command_failure(&error.cause))
+            call.response().await.map_err(|error| {
+                if !error.ambiguous {
+                    disposition = MutationDisposition::RejectedBeforeAdmission;
+                }
+                command_failure(&error.cause)
+            })
         }
         .await;
         if result.is_ok() {

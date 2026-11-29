@@ -91,12 +91,13 @@ struct SubmittedCheckpoint {
     reply: oneshot::Sender<Result<(), String>>,
     prepared: crate::raft::execution::CellPreparedCommand,
     expected: cellar_logic::cell_group::CellVersion,
+    archive: Option<CheckpointArchive>,
     phase: CheckpointPhase,
 }
 
 enum CheckpointPhase {
     Applying(BoxFuture<'static, Result<CheckpointProof, ExecutionError>>),
-    Retiring(CleanupTask<CellCheckpointRetirement>),
+    Retiring(RetiringCheckpoint),
     Reconciled(CleanupTask<CellPrivateRetirement>),
     Archiving(
         BoxFuture<
@@ -106,10 +107,49 @@ enum CheckpointPhase {
     ),
 }
 
+type CheckpointArchive =
+    BoxFuture<'static, Result<crate::raft::cell_groups::S3CommandSettled, ExecutionError>>;
+
+struct RetiringCheckpoint {
+    // Join physical work before releasing even a completed archive proof.
+    task: CleanupTask<CellCheckpointRetirement>,
+    archive: Option<CheckpointArchive>,
+}
+
+async fn finish_checkpoint_archive(
+    archive: CheckpointArchive,
+    receipt: CellCommittedReceipt,
+    commits: RpcCommitContext,
+    domain: crate::asyncrt::DomainToken,
+) -> Result<Option<Arc<crate::raft::cell_groups::S3ReadSourceProof>>, ExecutionError> {
+    let settled = archive.await?;
+    let observed = settled.receipt.receipt();
+    if observed.receipt != receipt.receipt
+        || observed.version != receipt.version
+        || observed.position != receipt.position
+        || observed.witness != receipt.witness
+    {
+        return Err(ExecutionError::Invalid("RPC checkpoint archive identity"));
+    }
+    // A proof obtained before retirement may have lost authority during that
+    // wait. Strong coverage/journal custody survives this fresh admission gate.
+    commits
+        .runtime
+        .log()
+        .performance()
+        .measure(
+            crate::raft::performance::Operation::CellCommandS3Freshness,
+            settled.proof.require_current(&domain, commits.deadline),
+        )
+        .await
+        .map_err(crate::raft::execution::storage)?;
+    Ok(Some(settled.into_read_source()))
+}
+
 // Keep an immediately ready outcome for normal proof/reply-bridge processing.
 // Polling the completed submission again would violate its future contract.
-fn prime_submission(
-    future: &mut BoxFuture<'static, Result<CheckpointProof, ExecutionError>>,
+fn prime_submission<T: Send + 'static>(
+    future: &mut BoxFuture<'static, Result<T, ExecutionError>>,
     cx: &mut Context<'_>,
 ) {
     if let Poll::Ready(result) = future.as_mut().poll(cx) {
@@ -138,9 +178,10 @@ impl Suspended {
                 adopted.and(returned.outcome.map(|_| ()))
             }
             Some(Checkpoint::Submitted(checkpoint)) => match &mut checkpoint.phase {
-                CheckpointPhase::Retiring(task) => {
-                    task.join(&Waker::from(self.ready.clone())).map(drop)
-                }
+                CheckpointPhase::Retiring(retiring) => retiring
+                    .task
+                    .join(&Waker::from(self.ready.clone()))
+                    .map(drop),
                 CheckpointPhase::Reconciled(task) => task.join(&Waker::from(self.ready.clone())),
                 _ => Ok(()),
             },
@@ -233,6 +274,34 @@ impl Suspended {
         Ok(())
     }
 
+    fn start_checkpoint_archive(
+        &self,
+        receipt: CellCommittedReceipt,
+    ) -> Result<CheckpointArchive, ExecutionError> {
+        let commits = self.commits.as_ref().ok_or_else(unavailable)?.clone();
+        let archive = commits.archive.ok_or(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability,
+        ))?;
+        let receipt = Box::new(CellSqlReceipt {
+            receipt,
+            _retention: OutputRetention::Sql {
+                _bytes: self.retention.bytes.clone(),
+            },
+        });
+        Ok(Box::pin(async move {
+            archive
+                .checkpoint(
+                    &commits.runtime,
+                    commits.route,
+                    receipt,
+                    commits.limits,
+                    commits.deadline,
+                )
+                .await
+                .map_err(crate::raft::execution::storage)
+        }))
+    }
+
     fn poll_checkpoint(
         &mut self,
         cx: &mut Context<'_>,
@@ -269,6 +338,14 @@ impl Suspended {
                     reply,
                     prepared,
                     expected,
+                    archive: returned.archive.map(|queued| -> CheckpointArchive {
+                        Box::pin(async move {
+                            queued
+                                .response()
+                                .await
+                                .map_err(crate::raft::execution::storage)
+                        })
+                    }),
                     phase: CheckpointPhase::Applying(Box::pin(std::future::ready(Ok(proof)))),
                 }
             }
@@ -309,8 +386,25 @@ impl Suspended {
                         .prepare_rpc_checkpoint_retirement(*execution, *proof)
                     {
                         Ok(retirement) => {
+                            let receipt = retirement.archive_receipt();
+                            // Own cleanup before any fallible S3 setup. Rejection
+                            // must still join the original physical custodian.
+                            let task = CleanupTask::new(retirement, domain);
+                            let archive = match checkpoint.archive.take() {
+                                Some(archive) => {
+                                    if receipt.is_none() {
+                                        return Poll::Ready(Err(ExecutionError::Invalid(
+                                            "RPC checkpoint archive minimum",
+                                        )));
+                                    }
+                                    Some(archive)
+                                }
+                                None => receipt
+                                    .map(|receipt| self.start_checkpoint_archive(receipt))
+                                    .transpose()?,
+                            };
                             checkpoint.phase =
-                                CheckpointPhase::Retiring(CleanupTask::new(retirement, domain));
+                                CheckpointPhase::Retiring(RetiringCheckpoint { task, archive });
                             self.checkpoint = Some(Checkpoint::Submitted(Box::new(checkpoint)));
                             self.ready.0.store(true, Ordering::Release);
                             return Poll::Pending;
@@ -326,76 +420,50 @@ impl Suspended {
                 }
                 Poll::Ready(result) => return Poll::Ready(result.and(Err(unavailable()))),
             },
-            CheckpointPhase::Retiring(task) => match task.poll(cx) {
-                Poll::Pending => {
-                    self.checkpoint = Some(Checkpoint::Submitted(Box::new(checkpoint)));
-                    return Poll::Pending;
+            CheckpointPhase::Retiring(retiring) => {
+                if let Some(archive) = &mut retiring.archive {
+                    // Retain strong coverage, its journal and bounded permit
+                    // while cleanup joins, without re-polling a completed owner.
+                    prime_submission(archive, cx);
                 }
-                Poll::Ready(result) => {
-                    match result.and_then(|retired| {
-                        self.executor
-                            .as_mut()
-                            .ok_or_else(unavailable)?
-                            .adopt_rpc_checkpoint(retired)
-                    }) {
-                        Ok(receipt) => {
-                            tracing::debug!(target: "cellar::raft::checkpoint", phase = "applied",
-                                history = ?self.cell, sequence = checkpoint.expected.sequence.get(),
-                                at_ms = ?domain.mono_ms().ok());
-                            self.check(domain.mono_ms().map_err(|_| unavailable())?)?;
-                            if receipt.receipt.minimum_durability()
-                                == cellar_logic::consensus::Durability::S3
-                            {
-                                let commits =
-                                    self.commits.as_ref().ok_or_else(unavailable)?.clone();
-                                let archive = commits.archive.ok_or(ExecutionError::Refused(
-                                    CommandFailure::UnsupportedCapability,
-                                ))?;
-                                let receipt = Box::new(CellSqlReceipt {
-                                    receipt,
-                                    _retention: OutputRetention::Sql {
-                                        _bytes: self.retention.bytes.clone(),
-                                    },
-                                });
-                                let domain = domain.clone();
-                                checkpoint.phase = CheckpointPhase::Archiving(Box::pin(
-                                    async move {
-                                        let settled = archive
-                                            .checkpoint(
-                                                &commits.runtime,
-                                                commits.route,
-                                                receipt,
-                                                commits.limits,
-                                                commits.deadline,
-                                            )
-                                            .await
-                                            .map_err(crate::raft::execution::storage)?;
-                                        commits
-                                            .runtime
-                                            .log()
-                                            .performance()
-                                            .measure(
-                                                crate::raft::performance::Operation::CellCommandS3Freshness,
-                                                settled.proof.require_current(
-                                                    &domain,
-                                                    commits.deadline,
-                                                ),
-                                            )
-                                            .await
-                                            .map_err(crate::raft::execution::storage)?;
-                                        Ok(Some(settled.into_read_source()))
-                                    },
-                                ));
-                                self.checkpoint = Some(Checkpoint::Submitted(Box::new(checkpoint)));
-                                self.ready.0.store(true, Ordering::Release);
-                                return Poll::Pending;
+                match retiring.task.poll(cx) {
+                    Poll::Pending => {
+                        self.checkpoint = Some(Checkpoint::Submitted(Box::new(checkpoint)));
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(result) => {
+                        match result.and_then(|retired| {
+                            self.executor
+                                .as_mut()
+                                .ok_or_else(unavailable)?
+                                .adopt_rpc_checkpoint(retired)
+                        }) {
+                            Ok(receipt) => {
+                                tracing::debug!(target: "cellar::raft::checkpoint", phase = "applied",
+                                    history = ?self.cell, sequence = checkpoint.expected.sequence.get(),
+                                    at_ms = ?domain.mono_ms().ok());
+                                self.check(domain.mono_ms().map_err(|_| unavailable())?)?;
+                                if let Some(archive) = retiring.archive.take() {
+                                    let commits =
+                                        self.commits.as_ref().ok_or_else(unavailable)?.clone();
+                                    let domain = domain.clone();
+                                    checkpoint.phase = CheckpointPhase::Archiving(Box::pin(
+                                        finish_checkpoint_archive(
+                                            archive, receipt, commits, domain,
+                                        ),
+                                    ));
+                                    self.checkpoint =
+                                        Some(Checkpoint::Submitted(Box::new(checkpoint)));
+                                    self.ready.0.store(true, Ordering::Release);
+                                    return Poll::Pending;
+                                }
+                                Ok(None)
                             }
-                            Ok(None)
+                            Err(error) => Err(error),
                         }
-                        Err(error) => Err(error),
                     }
                 }
-            },
+            }
             CheckpointPhase::Archiving(future) => match future.as_mut().poll(cx) {
                 Poll::Pending => {
                     self.checkpoint = Some(Checkpoint::Submitted(Box::new(checkpoint)));

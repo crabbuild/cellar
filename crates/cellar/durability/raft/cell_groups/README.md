@@ -29,9 +29,12 @@ and trust fencing invalidate advice. Replies captured before an entry or endpoin
 generation changes cannot update its replacement. Advice cannot introduce a peer
 or address, grant membership or extend authority.
 
-An authenticated rejection before controller admission can repair leadership and
-retry the same invocation within its original deadline and attempt bank. A lost
-reply retains ambiguity and the command's original identity. Incoming commands
+A destination rejects an attempt it proves cannot commit: before controller
+admission, or afterwards with a definite delivered error, because the command
+never entered SQL there or its preparation was sealed. An authenticated
+rejection can repair leadership and retry the same invocation within its
+original deadline and attempt bank. A lost reply retains ambiguity and the
+command's original identity. Incoming commands
 use their actual applied local manifest for route observation; the current Raft
 execution authority still checks readiness, seal/activation/recovery state and
 the exact cell before SQL or proposal admission. Receipt and enrollment discovery
@@ -748,8 +751,9 @@ The lower-level controller `command` API retains local-only execution; SDK
 either a local result or authenticated remote output. `local_receipt` returns an
 inspected SQL receipt only for the local variant. Remote results retain transport
 admission and cannot authorize local effects, local archive settlement or another
-forwarding hop. Any possible outbound transmission makes an error ambiguous;
-the owner does not automatically retry it or create a new command identity.
+forwarding hop. Any possible outbound transmission makes an error ambiguous
+unless the destination's authenticated reply rejects that attempt; the owner
+does not automatically retry an ambiguous error or create a new command identity.
 
 SDK enrollment uses the same leader selection and command grant. One controller
 invocation captures the creation ID, initializer inputs and preview before
@@ -929,13 +933,16 @@ Existing completion and read-index work does not consume ordinary entry admissio
 Sealed pre-append rejection or authoritative receipt reconciliation retires an
 unused preparation independently of client clones.
 
-Before a prepared command is submitted, its leader compares the remaining
-deadline with a per-group settle estimate: the smoothed settle time of this
-node's recent submitted writes in that group plus four mean deviations, as for
-TCP's retransmission timer. When other writes are still settling there and the
-estimate would reach the deadline, an exact cancellation proof seals the
-preparation and the caller receives a definite `Overloaded`, instead of an
-outcome made ambiguous by the deadline expiring after submission.
+Before preparing a command and again before submitting it, its leader compares
+the remaining deadline with a per-group settle estimate: the smoothed settle
+time of this node's recent submitted writes in that group plus four mean
+deviations, as for TCP's retransmission timer. When other writes are still
+settling there and the estimate would reach the deadline, the caller receives a
+definite `Overloaded`, instead of an outcome made ambiguous by the deadline
+expiring after submission. Before preparation nothing has entered SQL; after
+it, an exact cancellation proof seals the preparation, which restores the
+invocation's earlier ambiguity. A forwarded write's destination reports either
+refusal as an authenticated rejection.
 `cell_command_deadline_refusals` counts these refusals. A group with no settling
 write never refuses, so a drained backlog admits again and samples afresh. The
 estimate grants no authority and proves nothing about commit or receipts.
@@ -1028,6 +1035,20 @@ post-open authority also discard scratch before releasing that lock. Cleanup is
 bounded and its failure is reported. Sealed committed images, receipts and pending
 proposal bytes remain independently owned. Extent workspaces retain their existing
 bounded store ownership and joined release.
+
+An S3 RPC checkpoint can queue archive verification immediately after its exact
+applied-root proof, before a busy SQL owner accepts the handoff. The SQL owner
+captures the actual receipt before immutable preparation; the unique producer
+checks that receipt against its request and step. Early enqueue acquires only
+existing S3 and controller queue capacity. Contention or temporarily unavailable
+authority leaves the existing bounded wait on SQL, without a new timer or task.
+The callback, cell lease and SQL/workspace charges stay held until its original
+SQL owner adopts and retires the producer. That owner rereads the exact frozen
+receipt, compares the archive result, and revalidates archive authority within
+the original deadline before binding read-source custody and resuming. Completed
+verification retains strong coverage and journal custody through retirement.
+Stop and failure still join physical retirement; early archive completion grants
+no continuation or admission refund.
 
 The [native effect cases](../../../tests/native_cell_groups_effects.rs) exercise
 due discovery among cold cells, exact committed-base reopening after disposable

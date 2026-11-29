@@ -14,6 +14,9 @@ mod authority;
 #[path = "cell_group_routing_busy.rs"]
 mod busy;
 
+#[path = "cell_group_routing_deadline.rs"]
+mod deadline;
+
 #[path = "cell_group_routing_endpoint.rs"]
 mod endpoint;
 
@@ -88,6 +91,10 @@ pub(super) async fn superseded_boot_advice_cannot_change_route(
     make: Option<RoutingStoreFactory>,
 ) -> Result<()> {
     advice::superseded_boot(make).await
+}
+
+pub(super) async fn deadline_refusals_are_definite() -> Result<()> {
+    Box::pin(deadline::run()).await
 }
 
 pub(super) async fn busy_leader_keeps_placement() -> Result<()> {

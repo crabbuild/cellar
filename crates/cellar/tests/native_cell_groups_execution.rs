@@ -841,6 +841,16 @@ async fn rooted_rpc_checkpoint_retirement_keeps_unrelated_sql_runnable() -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_s3_checkpoint_proof_overlaps_private_retirement() -> Result<()> {
+    receipt_retention::s3_checkpoint_retirement(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_s3_checkpoint_retirement_joins_before_shutdown() -> Result<()> {
+    receipt_retention::s3_checkpoint_retirement(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn enrollment_authority_loss_keeps_controller_alive() -> Result<()> {
     Box::pin(runtime_fixture::enrollment_authority_loss_keeps_controller_alive()).await
 }
@@ -1283,7 +1293,34 @@ async fn apply_prefix_never_skips_slow_cell() -> Result<()> {
             .marker(),
         &before
     );
+    // A durable tail is not a commit announcement. After restart the peer
+    // learns any deferred commit through the ordinary leader/quorum protocol.
+    let leader_index = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .status()?
+        .committed;
+    let restored_log = cluster.voters[2].log.cell_group(&route.history)?;
+    let tail = raft::Storage::last_index(&restored_log)?;
+    let durable_commit = raft::Storage::initial_state(&restored_log)?
+        .hard_state
+        .commit;
+    assert_eq!(tail, leader_index.get(), "restart lost a durable entry");
+    eprintln!(
+        "RETAINED_PREFIX durable_commit={durable_commit} tail={tail} leader={}",
+        leader_index.get()
+    );
+    let read_context = b"restarted-apply-prefix".to_vec();
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .read_index(read_context.clone())?;
     cluster.drive(false).await?;
+    assert!(cluster.reads.iter().any(|(node, _, index, context)| {
+        *node == 0 && *index == leader_index && context == &read_context
+    }));
     for voter in &cluster.voters {
         let owner = voter.owner.as_ref().unwrap();
         assert_eq!(
@@ -2035,6 +2072,16 @@ async fn commit_metadata_joins_applied_root_publication() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn rooted_commit_metadata_joins_applied_root_publication() -> Result<()> {
     Box::pin(runtime_fixture::commit_metadata_publication(true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn follower_commit_metadata_joins_applied_root_publication() -> Result<()> {
+    Box::pin(runtime_fixture::follower_commit_metadata_publication(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_follower_commit_metadata_joins_applied_root_publication() -> Result<()> {
+    Box::pin(runtime_fixture::follower_commit_metadata_publication(true)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

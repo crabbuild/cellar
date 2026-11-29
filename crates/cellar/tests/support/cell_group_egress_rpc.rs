@@ -405,6 +405,7 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                 let options = bindings::options(index as u64 + 1, minimum)?;
                 ensure!(options.timeout == Duration::from_secs(5));
                 last_request = Some((input.clone(), options.clone()));
+                let observations = trace::before(&cluster, index as u64 + 1);
                 let started = cellar::asyncrt::instant();
                 let response = source
                     .command(&operation, input.clone(), options.clone())
@@ -415,6 +416,7 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                     started.elapsed().as_millis(),
                     response.is_ok()
                 );
+                trace::after(&cluster, index as u64 + 1, observations);
                 let response = response
                     .with_context(|| format!("{kind} extents={rooted} minimum={minimum:?}"))?;
                 let value = if kind == "http" { "hello" } else { kind };
@@ -449,9 +451,15 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                 let input = serde_json::to_vec(
                     &json!({"operation":kind,"url":format!("http://{address}/hello")}),
                 )?;
+                let observations = trace::before(&cluster, sequence);
+                let started = cellar::asyncrt::instant();
                 let response = source
                     .command(&operation, input, bindings::options(sequence, minimum)?)
-                    .await
+                    .await;
+                eprintln!("CG17_ADAPTER_REQUEST sequence={sequence} operation={kind} retained=true elapsed_ms={} ok={}",
+                    started.elapsed().as_millis(), response.is_ok());
+                trace::after(&cluster, sequence, observations);
+                let response = response
                     .with_context(|| format!("retained {kind} sequence={sequence}"))?;
                 ensure!(response.durability >= minimum);
             }
