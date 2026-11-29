@@ -13,12 +13,18 @@ pub(crate) struct Entered {
 
 impl Entered {
     pub(crate) fn new(invocation: &Invocation) -> Self {
-        let digest = match invocation {
-            Invocation::CellRpc { args, .. } => envelope::view(args).ok().map(|(digest, _)| digest),
-            _ => None,
-        };
+        if let Invocation::CellRpc { args, .. } = invocation {
+            return Self::cell_rpc(args);
+        }
         Self {
-            digest,
+            digest: None,
+            response: None,
+        }
+    }
+
+    pub(crate) fn cell_rpc(args: &crate::engine_api::RpcData) -> Self {
+        Self {
+            digest: envelope::view(args).ok().map(|(digest, _)| digest),
             response: None,
         }
     }

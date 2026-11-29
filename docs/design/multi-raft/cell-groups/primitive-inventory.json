@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "9685b5153b15258bccb04bd47b466a68545e2d178e25f93feade7d3c083b3ecb",
-    "crates/cellar/application/mod.rs": "c2703c9b9558365001f9101fa41077d777e4f5a6a27bbfab17745d8cf0448823"
+    "crates/cellar/application/mod.rs": "0895e8f6886c9f41f522b5f28a742b6b772874fc4a56a46c5b02d9cc3b3b9e24"
   },
   "entries": [
     {
@@ -555,7 +555,20 @@
         "cellar::sdk::Invocation::CellRpc",
         "cellar::sdk::Context::wait_until",
         "cellar::sdk::consensus::RaftCells::resolve_cell_history",
-        "cellar::sdk::RaftClass::cell_fetch"
+        "cellar::sdk::RaftClass::cell_fetch",
+        "cellar::sdk::Context::fetch",
+        "cellar::sdk::rpc::Client::bind",
+        "cellar::sdk::rpc::Client::call",
+        "cellar::sdk::rpc::Client::call_bytes",
+        "cellar::sdk::rpc::Client::call_bytes_in_budget",
+        "cellar::sdk::rpc::Client::call_response_bytes",
+        "cellar::sdk::rpc::Client::call_response_bytes_in_budget",
+        "cellar::sdk::rpc::Router::method",
+        "cellar::sdk::rpc::Router::dispatch",
+        "cellar::sdk::rpc::Prepared::from_context",
+        "cellar::sdk::rpc::BudgetSource::capture",
+        "cellar::sdk::rpc::BudgetSource::start",
+        "cellar::sdk::rpc::CallBudget::remaining_ms"
       ],
       "owners": [
         "crates/cellar/application/mod.rs",
@@ -572,9 +585,18 @@
         "crates/cellar/application/consensus/group_client/sql_ingress.rs",
         "crates/cellar/execution/outbound_rpc.rs",
         "crates/cellar/execution/services.rs",
-        "crates/cellar/application/consensus/ingress_cursor.rs"
+        "crates/cellar/application/consensus/ingress_cursor.rs",
+        "crates/cellar/application/service/shared.rs",
+        "crates/cellar/application/rpc/client.rs",
+        "crates/cellar/application/rpc/router.rs",
+        "crates/cellar/application/rpc/catalog.rs",
+        "crates/cellar/application/rpc/budget.rs",
+        "crates/cellar/application/consensus/native_configuration.rs",
+        "crates/cellar/runtime/mod.rs"
       ],
-      "schemas": [],
+      "schemas": [
+        "Immutable service destinations, generated provider exposure, descriptor digests and effective codec policy"
+      ],
       "bindings": [
         "Service, cell and RPC endpoints"
       ],
@@ -586,9 +608,9 @@
         "axum"
       ],
       "permission": "Origin, target, operation and original deadline",
-      "proof": "Buffered stateless cell Fetch/RPC require independently verified target minimum proofs; source-cell calls also retain independent source proofs; transport outcomes may remain uncertain",
+      "proof": "Buffered cell Fetch/RPC require independently verified target minimum proofs; shared-source HTTP and declared service calls require the exact invocation-owned Quorum/S3 checkpoint before external entry and the original fenced response handoff. Generated calls retain binding intents and target receipts. Transport outcomes may remain uncertain.",
       "ordering": "Separate cross-cell and provider transactions",
-      "recovery": "Retain owned command results and durable binding identities; reconnect sessions and reconcile stable external identities",
+      "recovery": "Retain owned command results and original binding identities; replay proven replies after retained restart, reconcile interrupted bindings and stable external identities, and cancel/join owned HTTP/service I/O. Arbitrary external effects remain uncertain; live streams and WebSocket sessions require separate ownership and reconnect contracts.",
       "case": "primitives_http_rpc_and_cross_cell_effects",
       "refusals": {}
     },

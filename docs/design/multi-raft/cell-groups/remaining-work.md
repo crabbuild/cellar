@@ -8,6 +8,33 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
+Current follow-up is based on main `1c8431a9c` (#203). The
+[HTTP/service/generated-RPC delivery](progress.md#cg-17-http-service-and-generated-rpc-adapters)
+keeps the three reproduced fixture failures and original request deadlines as
+explicit gates. Its next priorities are:
+
+1. **Close the final-source S3 deadline gate.** Runtime `4ffd01cdd` passes all
+   four requested fixture controls, 24 namespace/Fleet regressions and four
+   memory-store adapter profiles. Real RustFS passes three of four profiles;
+   extent/S3's original compound generated-RPC request (source sequence 6)
+   expires ambiguously at five seconds. Preserve its three calls, original IDs,
+   deadline, proofs and failed disks while isolating the source/target/output
+   proof budget. Earlier same-runtime passes cannot waive this failed campaign.
+   Keep the preceding full sweep's enrollment `NotReady`, extent-controller
+   `Overloaded` and terminal lease-release outcomes open. Isolated and baseline
+   TLS comparisons have mixed results; they do not close the full-sweep gate.
+2. Complete each primitive's combined managed lifecycle and recovery contracts:
+   leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
+   reclamation and fenced zero-quorum recovery.
+3. Run the unchanged full public suite and independent Linux-voter load, crash
+   and disk-loss matrix. Formal CG-17's 32 cases and its complete coverage ledger
+   remain mandatory; focused adapter passes cannot substitute for them.
+4. Cut over public defaults and remove legacy paths only after those release
+   gates pass on the same source. Performance work below remains separately
+   source-scoped.
+
+### Earlier constrained performance campaign
+
 The [2026-11-28 constrained verification](progress.md#constrained-colima-quorum-verification-on-main-4ea355ce1--2026-11-28)
 of main `4ea355ce1` used three 1-vCPU/2-GiB RF3 voters, three groups and real
 RustFS. Every completed SQL/KV/Queue window verified, the managed daemon fault

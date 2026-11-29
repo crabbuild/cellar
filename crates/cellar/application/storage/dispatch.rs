@@ -14,6 +14,7 @@ mod reply;
 pub(crate) struct RaftDispatchContext {
     pub domain: DomainToken,
     pub deadline: u64,
+    pub schema_digest: [u8; 32],
     pub result_limit: usize,
     /// The private producer still enforces the complete encoded envelope bound.
     pub checkpoint_limit: usize,
@@ -114,6 +115,16 @@ impl RaftDispatchPermit {
 }
 
 impl RaftDispatch {
+    pub(crate) fn source_deadline(&self) -> Result<u64> {
+        self.remaining()?;
+        Ok(self.context.deadline)
+    }
+
+    pub(crate) fn source_schema(&self) -> Result<[u8; 32]> {
+        self.remaining()?;
+        Ok(self.context.schema_digest)
+    }
+
     /// Metadata from this exact executing history; no dispatch or publication
     /// authority is granted and no transaction is suspended by reading it.
     pub(crate) fn source_history(&self) -> Result<consensus::CellHistory> {

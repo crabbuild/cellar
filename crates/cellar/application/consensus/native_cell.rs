@@ -62,10 +62,12 @@ pub(crate) struct NativeCellFactory {
     vars: Arc<std::collections::HashMap<String, String>>,
     config: Arc<WorkerConfig>,
     identity: Arc<()>,
+    rpc_catalog: Arc<crate::application::rpc::Catalog>,
     callbacks: bool,
     event_source: Option<Arc<crate::application::storage::EventSourceConfiguration>>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum CellRpcMethod<'a> {
     Json(&'a str),
     Work,
@@ -478,7 +480,9 @@ impl NativeCellFactory {
             .map(|(_, identity)| crate::engine_api::sql_cell_scope(identity))
             .collect();
         let script = options.script_name.clone();
-        let mut config = WorkerConfig::new(options).with_egress(EgressPolicy::Deny);
+        let mut config = WorkerConfig::new(options)
+            .with_egress(EgressPolicy::Allow)
+            .with_services(declared.map_or_else(Vec::new, |config| config.services.clone()));
         if !config.stream_bindings.is_empty() {
             config.event_readiness = Arc::new(
                 crate::application::event_stream::readiness::Readiness::new(false),
@@ -504,6 +508,10 @@ impl NativeCellFactory {
             config: Arc::new(config),
             event_source: event_source.clone(),
             identity: identity.clone(),
+            rpc_catalog: declared.map_or_else(
+                || Arc::new(crate::application::rpc::Catalog::new()),
+                |config| config.rpc.clone(),
+            ),
             callbacks,
         });
         Arc::new(CellRpcFactory {
@@ -687,6 +695,24 @@ impl NativeCellFactory {
             name,
             epoch: epoch.get(),
         };
+        // The descriptor and namespace identity are checked before a cold
+        // constructor or any business callback. Refusal bytes still travel
+        // through the ordinary independently durable command receipt.
+        if matches!(method, CellRpcMethod::Owned { .. }) {
+            if let Some(refusal) = self.rpc_catalog.refusal(&self.class, &operation, &args)? {
+                let bytes = super::native_rpc::encode_response(&refusal)?;
+                return Ok(Box::pin(async move { Ok(bytes) }));
+            }
+        }
+        let mut entered = crate::application::rpc::Entered::cell_rpc(&args);
+        let limits = self
+            .rpc_catalog
+            .limits(&self.class, &operation)
+            .unwrap_or_default();
+        if let Some(refusal) = entered.admit_response(limits)? {
+            let bytes = super::native_rpc::encode_response(&refusal)?;
+            return Ok(Box::pin(async move { Ok(bytes) }));
+        }
         let authority = transaction.storage()?.raft_command_authority()?;
         if let Some(cached) = activation.as_ref() {
             anyhow::ensure!(
@@ -968,6 +994,7 @@ impl NativeCellFactory {
             } else {
                 future.await?
             };
+            let output = entered.finish(output)?;
             if let Some(limit) = fetch_limit {
                 let Output::Http(response) = output else {
                     anyhow::bail!(CommandFailure::UnsupportedCapability);
@@ -1024,7 +1051,7 @@ impl NativeCellFactory {
         Ok(Context {
             raft_storage: Some(storage),
             container_supervision,
-            rpc_catalog: None,
+            rpc_catalog: Some(self.rpc_catalog.clone()),
             event_authority: None,
             name_authority: None,
             catalog_authority: None,

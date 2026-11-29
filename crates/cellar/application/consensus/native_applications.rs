@@ -40,6 +40,10 @@ impl RaftApplications {
 }
 
 impl Application for RaftApplications {
+    fn rpc_catalog(&self) -> Option<&crate::application::rpc::Catalog> {
+        self.primary.rpc_catalog()
+    }
+
     fn supports_cell(&self, class: &str) -> bool {
         self.primary.supports_cell(class)
     }

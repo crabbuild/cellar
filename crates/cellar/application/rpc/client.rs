@@ -88,7 +88,7 @@ impl Client {
         contract: Arc<Contract>,
     ) -> Result<Self, Failure> {
         context
-            .check_turn()
+            .check_binding_turn()
             .map_err(|_| Failure::refused(Code::ContextExpired))?;
         // Generated code carries the schema with conservative defaults. A
         // provider or consumer declaration owns the actual application limits.
@@ -122,7 +122,7 @@ impl Client {
         let deadline = self.deadline(&options, started);
         let admission = self
             .context
-            .check_turn()
+            .check_binding_turn()
             .map_err(|_| Failure::refused(Code::ContextExpired))
             .and_then(|_| {
                 if self.contract.method(method).is_some() {
@@ -174,7 +174,7 @@ impl Client {
                 .map_err(|_| Failure::new(Code::InvalidResponse));
             check_completion(received.deadline, signal.as_ref())?;
             context
-                .check_turn()
+                .check_binding_turn()
                 .map_err(|_| Failure::new(Code::ContextExpired))?;
             response
         })
@@ -246,7 +246,7 @@ impl Client {
             started,
             host_ms,
             options.timeout,
-            self.context.io.rpc_deadline_ms.get().copied(),
+            super::parent_deadline(&self.context)?,
         ))
     }
 
@@ -262,7 +262,7 @@ impl Client {
         let contract = self.contract.clone();
         let prepared = (|| {
             context
-                .check_turn()
+                .check_binding_turn()
                 .map_err(|_| Failure::refused(Code::ContextExpired))?;
             let method = contract
                 .method(method)
@@ -294,7 +294,7 @@ impl Client {
         Box::pin(async move {
             let (method, args, deadline) = prepared?;
             context
-                .check_turn()
+                .check_binding_turn()
                 .map_err(|_| Failure::refused(Code::ContextExpired))?;
             let remaining = deadline.saturating_sub(crate::asyncrt::mono_ms());
             if remaining == 0 {
@@ -333,7 +333,7 @@ impl Client {
                     )
                 })?;
                 context
-                    .check_turn()
+                    .check_binding_turn()
                     .map_err(|_| Failure::new(Code::ContextExpired))?;
                 let bytes = envelope::response(contract.digest(), &data, contract.limits())?;
                 contract

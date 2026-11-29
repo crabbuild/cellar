@@ -200,31 +200,24 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
     });
     let executions = Arc::new(AtomicUsize::new(0));
     let observed = executions.clone();
-    let gate = Arc::new(held_query::Gate::default());
-    let holding = gate.clone();
-    let class = Arc::new(
-        RaftClass::new("Counter", 1, [219; 32])?
-            .command("Add", [220; 32], move |context, _| {
-                observed.fetch_add(1, Ordering::SeqCst);
-                context.sql().execute("UPDATE value SET n=n+1", [])?;
-                Ok(b"retained-result".to_vec())
-            })?
-            .query(held_query::HOLD, [225; 32], move |_, _| holding.hold())?,
-    );
-    let (mut fixture, route, a, b) =
-        Box::pin(registered::setup_in(rooted, &class, root, filesystem)).await?;
-    // A second pending item admits the held query beside A's producer.
-    apply::replace_pool(&mut fixture, route.history, |limits| {
-        limits.max_pending_cells = 2;
-        limits.group_pending_cells = 2;
-    })
+    let class = Arc::new(RaftClass::new("Counter", 1, [219; 32])?.command(
+        "Add",
+        [220; 32],
+        move |context, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            context.sql().execute("UPDATE value SET n=n+1", [])?;
+            Ok(b"retained-result".to_vec())
+        },
+    )?);
+    let (mut fixture, route, a, b) = Box::pin(registered::setup_in_with_callback_blocker(
+        rooted, &class, root, filesystem, true,
+    ))
     .await?;
     let (pool, applier) = fixture.appliers[&(0, route.history)].clone();
     let runtime = fixture.runtimes[0].clone();
     // As in the pipeline fixture, stage B through the native verification
     // producer before occupying the one-worker pool with A. Physical apply has
-    // its existing independent progress reservation, with no larger bank, and
-    // runs outside the SQL worker; a held query for B occupies the worker.
+    // its existing independent progress reservation, with no larger bank.
     let mut producer_b = fixture.private_cell(&b).await?;
     let (mut producer_b, prepared_b) = fixture
         .cluster
@@ -322,20 +315,39 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
         result = &mut applying => anyhow::bail!("held B apply finished: {:?}", result.err()),
         result = tokio::time::timeout(Duration::from_secs(5), started) => result??,
     }
-    let release_query = held_query::Release(gate.clone());
-    let holder = held_query::start(&fixture, &pool, route.history, &b, &class, &gate).await?;
-    let log = fixture.cluster.voters[0].log.clone();
-    anyhow::ensure!(held_query::queued(&log)? == 0);
-    let before = log.performance_snapshot();
+    let callback = callback_gate::Gate::enter(&fixture, route.history, &a).await?;
+    let before = fixture.cluster.voters[0].log.performance_snapshot();
+    let started = |snapshot: &RaftPerformanceSnapshot, name: &str| -> Result<u64> {
+        anyhow::ensure!(snapshot.available && !snapshot.saturated);
+        Ok(snapshot
+            .operations
+            .iter()
+            .find(|operation| operation.name == name)
+            .context("SQL queue observation")?
+            .started)
+    };
+    let queued_before = started(&before, "sql_queue")?;
+    let publish_before = started(&before, "sql_publish")?;
     let mut settlement = Box::pin(invocation.settle());
     cellar::asyncrt::select! {
         result = &mut settlement => anyhow::bail!("queued reconciliation finished: {}", result.is_ok()),
         result = tokio::time::timeout(Duration::from_secs(5), async {
-            while held_query::queued(&log)? != 1 {
+            loop {
+                let usage = pool.usage()?;
+                let observed = fixture.cluster.voters[0].log.performance_snapshot();
+                // Apply releases its queue permit when physical work starts;
+                // reconciliation shares the retained progress lease. The
+                // blocked reader owns the ordinary slot. Require a newly
+                // queued SQL operation and no entry into publication yet.
+                if usage.queued_or_running + usage.completion_reservations == 2
+                    && usage.queued_or_running == 1
+                    && started(&observed, "sql_queue")? == queued_before + 1
+                    && started(&observed, "sql_publish")? == publish_before
+                { break; }
                 tokio::task::yield_now().await;
             }
             Ok::<_, anyhow::Error>(())
-        }) => result.context("reconciliation queued behind the held query")??,
+        }) => result.context("reconciliation queued behind B apply")??,
     }
     let mut transfer = Message::default();
     transfer.set_msg_type(MessageType::MsgTimeoutNow);
@@ -363,16 +375,9 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
     .await
     .context("new term persisted while old reconciliation remains queued")??;
     anyhow::ensure!(original.check().is_err() && held.is_empty());
-    // The reconciliation still carries the old term's observation.
-    anyhow::ensure!(held_query::queued(&log)? == 1);
-    // The worker also polls physical apply completions, so B's apply joins
-    // only after the held query returns; the reconciliation then dequeues.
+    callback.release().await?;
     drop(release);
-    drop(release_query);
     let applied_b = applying.await?;
-    tokio::time::timeout(Duration::from_secs(5), holder)
-        .await
-        .context("held query joined after release")???;
     let error = settlement
         .await
         .err()

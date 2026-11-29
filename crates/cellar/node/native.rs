@@ -394,34 +394,37 @@ impl CompiledApplications {
                 anyhow::anyhow!("no compiled application registered for {script} at {version}")
             })?;
         let application = factory()?;
-        if configuration.crons.is_empty() {
+        if configuration.crons.is_empty() && configuration.services.is_empty() {
             anyhow::ensure!(
                 configuration.cron_history.is_none(),
                 "cron history requires a schedule"
             );
             application.validate_configuration(&configuration.options(script))?;
         } else {
-            let history = configuration
-                .cron_history
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("cron provisioning requires deployment metadata"))?;
+            let history = configuration.cron_history.as_ref();
             anyhow::ensure!(
-                history.deployment_version == version,
-                "cron provisioning code version differs"
+                configuration.crons.is_empty() || history.is_some(),
+                "cron provisioning requires deployment metadata"
             );
+            if let Some(history) = history {
+                anyhow::ensure!(
+                    !configuration.crons.is_empty() && history.deployment_version == version,
+                    "cron provisioning code version differs"
+                );
+            }
             application.validate_deployment(&LoadedDeployment {
                 script_name: script.into(),
                 version: version.into(),
-                prefix: history.prefix.clone(),
+                prefix: history.map_or_else(String::new, |history| history.prefix.clone()),
                 options: configuration.options(script),
                 native: None,
                 event_streams: Vec::new(),
                 asset_binding: None,
                 loader_bindings: Vec::new(),
                 assets: None,
-                services: Vec::new(),
+                services: configuration.services.clone(),
                 crons: configuration.crons.clone(),
-                cron_revision: history.schedule_revision.clone(),
+                cron_revision: history.and_then(|history| history.schedule_revision.clone()),
                 containers: Vec::new(),
                 fence_image: None,
                 container_images: Vec::new(),

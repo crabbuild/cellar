@@ -1,16 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Unrelated SQL work and an application command share one physical SQL worker.
-//!
-//! Physical apply runs outside the SQL worker, so the unrelated work is a held
-//! registered query for another cell. The command is admitted behind it.
+//! Background apply and an application command share one physical SQL worker.
 use super::*;
 
 pub(crate) async fn run(expire: bool) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
-    let gate = Arc::new(held_query::Gate::default());
-    let holding = gate.clone();
     let class = Arc::new(
         RaftClass::new("Counter", 1, [81; 32])?
             .command("Add", [82; 32], move |ctx, _| {
@@ -21,18 +16,28 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
             .query("Get", [83; 32], |ctx, _| {
                 let value: i64 = ctx.query_row("SELECT n FROM value", [], |row| row.get(0))?;
                 Ok(value.to_be_bytes().to_vec())
-            })?
-            .query(held_query::HOLD, [84; 32], move |_, _| holding.hold())?,
+            })?,
     );
-    let (mut fixture, route, cell, unrelated) = Box::pin(registered::setup(false, &class)).await?;
-    // A second ordinary slot and pending item admit the command behind the
-    // held query; the controller still admits only one pending command.
-    let pool = apply::replace_pool(&mut fixture, route.history, |limits| {
-        limits.queue_per_worker = 2;
-        limits.max_pending_cells = 2;
-        limits.group_pending_cells = 2;
-    })
+    let (mut fixture, route, cell, _) = Box::pin(registered::setup_in_with_callback_blocker(
+        false,
+        &class,
+        tempfile::tempdir()?,
+        Arc::new(DirectFileSystem),
+        true,
+    ))
     .await?;
+    let faults = physical::Faults::new(
+        fixture.cluster._root.path().join("extra-31-node-0/pages"),
+        None,
+    );
+    let background = fixture
+        .add_group_with_filesystem(31, |_| {
+            Arc::new(physical::FaultFileSystem {
+                faults: faults.clone(),
+            })
+        })
+        .await?;
+    controller::attach_group_appliers(&mut fixture, route.history, background).await?;
     let controllers = controller::start_with_limits(
         &mut fixture,
         CellGroupControllerLimits {
@@ -42,15 +47,51 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
     )
     .await?;
     let owner = &controllers[0];
-    let release = held_query::Release(gate.clone());
-    let holder =
-        held_query::start(&fixture, &pool, route.history, &unrelated, &class, &gate).await?;
+    fixture.runtimes[0].campaign(background).await?;
+    controller::wait_for(async || Ok(fixture.runtimes[0].status(background).await?.ready)).await?;
+    let bg_route = fixture.cluster.voters[0]
+        .log
+        .cell_group(&background)?
+        .group_manifest()?
+        .context("background route")?
+        .route()
+        .clone();
+
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::sync_channel(1);
+    *faults.before_directory_sync.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        let _ = hold.recv_timeout(Duration::from_secs(15));
+    }));
+    let image = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES(42);")?;
+    let bg_cell = history(&bg_route, "background-apply")?;
+    let accepted = fixture.runtimes[0]
+        .propose(
+            background,
+            apply::enrollment_bytes(&bg_route, &bg_cell, &image, false)?,
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .context("background apply entered physical page sync")??;
+    let pool = fixture.appliers[&(0, route.history)].0.clone();
     let held = pool.usage()?;
     assert_eq!(held.limits.workers, 1);
     assert_eq!(held.worker_capacity, 1);
-    assert_eq!(held.queued_or_running, 1);
+    assert_eq!(held.apply_retained_operations, 1);
+    assert_eq!(held.queued_or_running, 0);
     assert_eq!(owner.usage().retained_commands, 0);
 
+    let callback = callback_gate::Gate::enter(&fixture, route.history, &cell).await?;
+    let held = pool.usage()?;
+    assert_eq!(held.queued_or_running, 1);
+    assert_eq!(held.limits.queue_per_worker - held.queued_or_running, 1);
+    assert_eq!(held.retained_operations, 1);
+    assert_eq!(held.limits.max_pending_cells - held.retained_operations, 1);
+    assert_eq!(
+        held.limits.group_pending_cells - held.retained_operations,
+        1
+    );
     let dispatcher = CellGroupDispatcher::new(
         &fixture.cluster.domain,
         fixture.cluster.directory.clone(),
@@ -120,17 +161,14 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
             error.cause.as_ref(),
             CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
         ));
-        // The expired stage is still queued behind the held query.
         assert_eq!(pool.usage()?.queued_or_running, 2);
-        assert_eq!(calls.load(Ordering::Acquire), 0);
         None
     } else {
         Some(call)
     };
-    drop(release);
-    tokio::time::timeout(Duration::from_secs(5), holder)
-        .await
-        .context("held query joined after release")???;
+    callback.release().await?;
+    release.send(())?;
+    controller::applied(&fixture, background, accepted.position.index).await?;
     let committed = match pending {
         Some(call) => call.response().await?,
         None => {
@@ -138,11 +176,7 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
                 Ok(pool.usage()?.queued_or_running == 0 && owner.usage().retained_commands == 0)
             })
             .await?;
-            assert_eq!(
-                calls.load(Ordering::Acquire),
-                0,
-                "a stage dequeued after its deadline executed"
-            );
+            assert_eq!(calls.load(Ordering::Acquire), 0);
             let state = fixture.runtimes[0]
                 .reconciliation_authority(route.history, cell.clone())
                 .await?;

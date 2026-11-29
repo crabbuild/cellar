@@ -17,6 +17,9 @@ pub use crate::rpc_response::Usage as RpcResponseUsage;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) type ServiceGenerationResolver =
+    dyn Fn(&str, &str, [u8; 32]) -> anyhow::Result<crate::generation::GenerationId> + Send + Sync;
+
 /// Complete application event lifetimes, including post-response background
 /// work. Maintenance tasks and idle resident cells do not hold these counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,6 +92,7 @@ pub struct HostServices {
     loader: Arc<dyn crate::host_loader::LoaderService>,
     facets: Arc<dyn crate::host_facets::FacetService>,
     containers: Arc<crate::container::ContainerService>,
+    service_generations: Mutex<Option<Arc<ServiceGenerationResolver>>>,
     node_load: OnceLock<Arc<LiveLoad>>,
     node_operations: OnceLock<Arc<crate::daemon::operations::NodeOperations>>,
     raft_lifecycle: Arc<crate::raft::operations::NodeLifecycle>,
@@ -115,6 +119,25 @@ pub struct HostServices {
 }
 
 impl HostServices {
+    pub(crate) fn install_service_generations(&self, resolver: Arc<ServiceGenerationResolver>) {
+        *self.service_generations.lock().unwrap() = Some(resolver);
+    }
+
+    pub(crate) fn raft_service_generation(
+        &self,
+        script: &str,
+        class: &str,
+        schema: [u8; 32],
+    ) -> anyhow::Result<crate::generation::GenerationId> {
+        let resolver = self
+            .service_generations
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(crate::application::consensus::CommandFailure::Unavailable)?;
+        resolver(script, class, schema)
+    }
+
     pub(crate) fn production() -> Self {
         Self {
             domain: OnceLock::new(),
@@ -125,6 +148,7 @@ impl HostServices {
             loader: Arc::new(crate::host_loader::LoaderRegistry::default()),
             facets: Arc::new(crate::host_facets::FacetRegistry::default()),
             containers: Arc::new(crate::container::ContainerService::default()),
+            service_generations: Mutex::new(None),
             node_load: OnceLock::new(),
             node_operations: OnceLock::new(),
             raft_lifecycle: Arc::new(crate::raft::operations::NodeLifecycle::default()),
@@ -162,6 +186,7 @@ impl HostServices {
             loader: Arc::new(crate::host_loader::LoaderRegistry::default()),
             facets: Arc::new(crate::host_facets::FacetRegistry::default()),
             containers: Arc::new(crate::container::ContainerService::default()),
+            service_generations: Mutex::new(None),
             node_load: OnceLock::new(),
             node_operations: OnceLock::new(),
             raft_lifecycle: Arc::new(crate::raft::operations::NodeLifecycle::default()),

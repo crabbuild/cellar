@@ -21,7 +21,7 @@ impl BudgetSource {
     /// Capture policy and clock ownership during the context's native SDK turn.
     pub fn capture(context: &Context) -> Result<Self, Failure> {
         context
-            .check_turn()
+            .check_binding_turn()
             .map_err(|_| Failure::refused(Code::ContextExpired))?;
         let services = context.io.host_services();
         Ok(Self {
@@ -33,7 +33,7 @@ impl BudgetSource {
             host_ms: services
                 .operation_deadline_ms()
                 .map_err(|_| Failure::refused(Code::Unavailable))?,
-            parent: context.io.rpc_deadline_ms.get().copied(),
+            parent: super::parent_deadline(context)?,
         })
     }
 

@@ -560,8 +560,6 @@ pub(super) async fn bounded_queued_submissions(rooted: bool) -> Result<()> {
     submission::queued(rooted, false, 4).await
 }
 
-#[path = "cell_group_sql_held_query.rs"]
-mod held_query;
 #[path = "cell_group_sql_reads.rs"]
 mod reads;
 
@@ -626,6 +624,9 @@ pub(crate) use dispatch::routed as routed_queries;
 #[path = "cell_group_sql_command_dispatch.rs"]
 mod command_dispatch;
 pub(crate) use command_dispatch::commands as routed_commands;
+#[path = "cell_group_sql_callback_gate.rs"]
+mod callback_gate;
+
 #[path = "cell_group_sql_pending.rs"]
 mod pending;
 pub(crate) use pending::{pending_progress, stale_pending_progress};
