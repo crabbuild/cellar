@@ -415,7 +415,7 @@ impl CellGroupSqlPool {
         }
         authority
             .check(domain.mono_ms().map_err(|_| unavailable())?)
-            .map_err(crate::raft::execution::authority_failure)?;
+            .map_err(read_authority_failure)?;
         options.limits().validate()?;
         let input_bytes = match &callback {
             Callback::Verification(_) | Callback::Effects { .. } => 0,
@@ -473,6 +473,17 @@ impl CellGroupSqlPool {
     }
 }
 
+// A selected immutable read can lose its leader/source epoch without a
+// mutation of this cell. Discard its output and preserve the typed request for
+// fresh authority; routing must prove a new read inside the original deadline.
+// Cancellation, shutdown and retired SQL admission still refuse Unavailable.
+fn read_authority_failure(error: RuntimeError) -> ExecutionError {
+    match error {
+        RuntimeError::NotReady => crate::raft::execution::storage(error),
+        error => crate::raft::execution::authority_failure(error),
+    }
+}
+
 // The SQLite wrapper catches progress-hook panics. This wrapper allows the
 // domain clock to be captured without claiming that arbitrary clock backends
 // themselves implement unwind-safety; a clock failure interrupts the query.
@@ -496,7 +507,7 @@ pub(super) fn run(
         query
             .authority
             .check(domain.mono_ms().map_err(|_| unavailable())?)
-            .map_err(crate::raft::execution::authority_failure)
+            .map_err(read_authority_failure)
     };
     check(&query)?;
     if let Callback::Registered {
@@ -633,7 +644,7 @@ pub(super) fn run(
     query
         .authority
         .check(domain.mono_ms().map_err(|_| unavailable())?)
-        .map_err(crate::raft::execution::authority_failure)?;
+        .map_err(read_authority_failure)?;
     if result.retained_bytes() > query.options.limits().max_result_bytes {
         return Err(overloaded());
     }
