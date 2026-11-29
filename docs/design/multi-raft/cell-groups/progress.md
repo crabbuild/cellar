@@ -101,6 +101,11 @@ This follow-up starts from main `e20e951a9`, which also contains #215's first
 WebSocket increment and #216/#217's command-refusal changes. Those newer inputs
 are **not qualified by this bundle**. Their owning tests and the combined
 original workloads require a new build and source-pinned run.
+On the follow-up base, canonical formatting and layout pass on 2,596 Rust
+files. Native dependencies pass for 496 reachable packages; documentation
+validation passes for 138 documents and 2,857 local references. The generated
+index matches unchanged acceptance statuses. These static checks do not qualify
+the newer runtime.
 
 **Reader controls pass; the original native cohort fails. No full
 acceptance case is closed.** Runtime `11b613525`

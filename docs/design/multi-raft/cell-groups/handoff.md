@@ -6,7 +6,10 @@ Purpose: Current implementation checkpoint, evidence transfer and next executor 
 
 ## Current merged-source reader and public qualification checkpoint
 
-Continue from main `e20e951a9` on branch `codex/cg17-reader-qualification`.
+Results and next steps are tracked in
+[PR #219](https://github.com/crabbuild/cellar/pull/219), based on main
+`e20e951a9`, on branch `codex/cg17-reader-qualification`. After its merge,
+continue from updated main.
 Main includes #215's leader-co-located WebSocket increment and #216/#217's
 before-entry/after-checkpoint refusal classification. They are later than the
 runtime qualified below. First run their owning controls, the new WebSocket
