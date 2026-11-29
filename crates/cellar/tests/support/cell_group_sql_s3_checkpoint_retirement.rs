@@ -243,9 +243,19 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
             anyhow::ensure!(pool.usage()?.active_cells == 1,
                 "shutdown refunded command admission before retirement joined");
         }
+        // Controller close drains admitted work. Explicit SQL-owner shutdown
+        // is the boundary which stops suspended native continuations.
+        let mut stopping = stop.then(|| Box::pin(pool.close()));
+        if let Some(stopping) = &mut stopping {
+            anyhow::ensure!(futures_util::poll!(stopping.as_mut()).is_pending(),
+                "SQL shutdown returned before physical retirement joined");
+            anyhow::ensure!(pool.usage()?.active_cells == 1,
+                "SQL shutdown refunded command admission before retirement joined");
+        }
         drop(release);
         physical.take().context("physical inventory reader")?.await??;
         if let Some(closing) = closing {
+            stopping.context("SQL-owner shutdown")?.await?;
             closing.await?;
             anyhow::ensure!(call.await.is_err(), "stopped invocation returned success");
             anyhow::ensure!(calls.load(Ordering::Acquire) == 1 && resumed.load(Ordering::Acquire) == 0,
