@@ -456,7 +456,10 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
         let error = result.unwrap_err();
         assert!(error.downcast_ref::<RegistrationError>().is_some());
         assert!(!error.to_string().contains("secret-"));
-        assert!(Arc::ptr_eq(&raw, &app.resolve_raft_class("Counter")?));
+        assert!(
+            Arc::ptr_eq(&raw, &app.resolve_raft_class("Counter")?),
+            "invalid adapter case {invalid} partially installed configuration"
+        );
         // Refusal must not partially pin configuration or poison a valid retry.
         app.validate_configuration(&configuration::options("counter-service"))?;
     }

@@ -294,6 +294,7 @@ pub struct Registry {
     raft_classes: HashMap<String, Arc<consensus::RaftClass>>,
     raft_streams: Vec<event_stream::Definition>,
     raft_primitives: bool,
+    raft_admission: Mutex<()>,
     raft_configuration: std::sync::OnceLock<RaftConfiguration>,
     raft_cron: std::sync::OnceLock<Arc<consensus::RaftClass>>,
     workflows: HashMap<String, WorkflowHandler>,
@@ -318,6 +319,7 @@ impl Registry {
             raft_classes: HashMap::new(),
             raft_streams: Vec::new(),
             raft_primitives: false,
+            raft_admission: Mutex::new(()),
             raft_configuration: std::sync::OnceLock::new(),
             raft_cron: std::sync::OnceLock::new(),
             workflows: HashMap::new(),
@@ -560,11 +562,11 @@ impl Registry {
 }
 
 impl Registry {
-    fn configure_raft(
+    fn prepare_raft(
         &self,
         options: &crate::engine_api::WorkerConfigOptions,
         services: &[(String, String, Option<String>)],
-    ) -> Result<()> {
+    ) -> Result<Option<RaftConfiguration>> {
         let shared = self.uses_raft_primitives();
         for class in self.rpc.classes() {
             anyhow::ensure!(
@@ -670,15 +672,25 @@ impl Registry {
                     )?),
                 );
             }
-            let installed = self
-                .raft_configuration
-                .get_or_init(|| RaftConfiguration { digest, classes });
+            return Ok(Some(RaftConfiguration { digest, classes }));
+        }
+        Ok(None)
+    }
+
+    fn check_raft_configuration(&self, candidate: Option<&RaftConfiguration>) -> Result<()> {
+        if let (Some(installed), Some(candidate)) = (self.raft_configuration.get(), candidate) {
             anyhow::ensure!(
-                installed.digest == digest,
+                installed.digest == candidate.digest,
                 consensus::RegistrationError::ContractMismatch
             );
         }
         Ok(())
+    }
+
+    fn install_raft_configuration(&self, candidate: Option<RaftConfiguration>) {
+        if let Some(candidate) = candidate {
+            self.raft_configuration.get_or_init(|| candidate);
+        }
     }
 }
 
@@ -699,10 +711,15 @@ impl Application for Registry {
         &self,
         options: &crate::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
-        self.configure_raft(options, &[])
+        let _admission = self.raft_admission.lock().unwrap();
+        let configuration = self.prepare_raft(options, &[])?;
+        self.check_raft_configuration(configuration.as_ref())?;
+        self.install_raft_configuration(configuration);
+        Ok(())
     }
 
     fn validate_deployment(&self, deployment: &crate::fleet::LoadedDeployment) -> Result<()> {
+        let _admission = self.raft_admission.lock().unwrap();
         if self.uses_raft_primitives() {
             anyhow::ensure!(
                 deployment.options.script_name == deployment.script_name
@@ -720,8 +737,9 @@ impl Application for Registry {
                 )
             );
         }
-        self.configure_raft(&deployment.options, &deployment.services)?;
-        if self.raft_primitives
+        let configuration = self.prepare_raft(&deployment.options, &deployment.services)?;
+        self.check_raft_configuration(configuration.as_ref())?;
+        let cron = if self.raft_primitives
             || !self.raft_classes.is_empty()
             || !self.workflow_digests.is_empty()
         {
@@ -732,10 +750,7 @@ impl Application for Registry {
                     .iter()
                     .all(|binding| binding.settings.schedules.is_empty())
             {
-                anyhow::ensure!(
-                    self.raft_cron.get().is_none(),
-                    consensus::RegistrationError::ContractMismatch
-                );
+                None
             } else {
                 let config =
                     consensus::AdmittedCellConfiguration::from_options(&deployment.options)?
@@ -750,13 +765,24 @@ impl Application for Registry {
                         schedule_revision: deployment.cron_revision.clone(),
                     },
                 )?);
-                let digest = class.schema_digest();
-                let installed = self.raft_cron.get_or_init(|| class);
-                anyhow::ensure!(
-                    installed.schema_digest() == digest,
-                    consensus::RegistrationError::ContractMismatch
-                );
+                Some(class)
             }
+        } else {
+            None
+        };
+        if let Some(installed) = self.raft_cron.get() {
+            anyhow::ensure!(
+                cron.as_ref()
+                    .is_some_and(|candidate| installed.schema_digest() == candidate.schema_digest()),
+                consensus::RegistrationError::ContractMismatch
+            );
+        }
+        // Both admission entrypoints serialize preparation. Validate every
+        // component before either immutable definition is published: a failed
+        // deployment must leave a fresh registry unpinned and allow valid retry.
+        self.install_raft_configuration(configuration);
+        if let Some(cron) = cron {
+            self.raft_cron.get_or_init(|| cron);
         }
         Ok(())
     }
