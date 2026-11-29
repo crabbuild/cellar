@@ -64,7 +64,9 @@ impl Preparation {
                     Err(error) if busy(&error) && !stopped => {
                         let now = self.domain.mono_ms().map_err(|_| unavailable())?;
                         if now >= self.deadline {
-                            return Poll::Ready(Err(error));
+                            return Poll::Ready(Err(crate::raft::execution::authority_failure(
+                                RuntimeError::DeadlineExceeded,
+                            )));
                         }
                         // Only physical inventory contention retries here. SQL,
                         // callbacks, command IDs and captured bytes never replay.
