@@ -209,8 +209,8 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
             Ok(b"retained-result".to_vec())
         },
     )?);
-    let (mut fixture, route, a, b) = Box::pin(registered::setup_in_with_queue(
-        rooted, &class, root, filesystem, 2,
+    let (mut fixture, route, a, b) = Box::pin(registered::setup_in_with_callback_blocker(
+        rooted, &class, root, filesystem, true,
     ))
     .await?;
     let (pool, applier) = fixture.appliers[&(0, route.history)].clone();
@@ -317,15 +317,33 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
     }
     let callback = callback_gate::Gate::enter(&fixture, route.history, &a).await?;
     let before = fixture.cluster.voters[0].log.performance_snapshot();
+    let started = |snapshot: &RaftPerformanceSnapshot, name: &str| -> Result<u64> {
+        anyhow::ensure!(snapshot.available && !snapshot.saturated);
+        Ok(snapshot
+            .operations
+            .iter()
+            .find(|operation| operation.name == name)
+            .context("SQL queue observation")?
+            .started)
+    };
+    let queued_before = started(&before, "sql_queue")?;
+    let publish_before = started(&before, "sql_publish")?;
     let mut settlement = Box::pin(invocation.settle());
     cellar::asyncrt::select! {
         result = &mut settlement => anyhow::bail!("queued reconciliation finished: {}", result.is_ok()),
         result = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let usage = pool.usage()?;
-                // One callback blocker, one queued reconciliation, and the
-                // existing independent physical completion reservation.
-                if usage.queued_or_running == 2 && usage.completion_reservations == 1 { break; }
+                let observed = fixture.cluster.voters[0].log.performance_snapshot();
+                // Apply releases its queue permit when physical work starts;
+                // reconciliation shares the retained progress lease. The
+                // blocked reader owns the ordinary slot. Require a newly
+                // queued SQL operation and no entry into publication yet.
+                if usage.queued_or_running + usage.completion_reservations == 2
+                    && usage.queued_or_running == 1
+                    && started(&observed, "sql_queue")? == queued_before + 1
+                    && started(&observed, "sql_publish")? == publish_before
+                { break; }
                 tokio::task::yield_now().await;
             }
             Ok::<_, anyhow::Error>(())

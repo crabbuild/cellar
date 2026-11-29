@@ -23710,19 +23710,23 @@ The red source, executable, exact logs and record remain in the checkout-owned
 Physical group apply now uses an independent I/O lane. Holding its page sync
 therefore no longer establishes the intended callback-worker cut. The corrected
 fixtures also hold a real immutable SQL query callback, with an entered handshake
-and joined release. One additional admission slot is reserved for that known
-fixture blocker, leaving exactly the original one application slot. The physical
+and joined release. One additional queue slot and retained-operation item are reserved for that
+known fixture blocker, leaving exactly the original one application slot/item. The physical
 apply cut, original deadlines, overflow refusal, command identity, callback counts,
 stale-authority observations and receipt/replica assertions remain required.
 
-The adapter candidate delivers bounded `Context::fetch`, declared service Fetch
+The adapter candidate is published in [draft PR #204](https://github.com/crabbuild/cellar/pull/204)
+and delivers bounded `Context::fetch`, declared service Fetch
 and Worker RPC, and generated typed cell clients/routers. External calls use the
 existing invocation-owned checkpoint/proof, original deadline, parked I/O and
 response handoff. The response body must finish inside the result bound and
 original budget. Service routes and typed catalog exposure/codec policy are
 immutable namespace inputs; service dispatch pins a nonzero generation matching
 the compiled source schema, with no current-generation fallback after retirement.
-Typed envelopes are validated before cold business construction; normal generated
+Typed envelopes are validated before cold business construction, and entered
+handlers cannot forge a proven no-effects reply. Dropping an unpolled HTTP/service
+future cancels its owned external action; the proof/task still joins. RPC codec
+budgets inherit the original shared command deadline. Normal generated
 registration compiles operation contracts and uses the existing child intent,
 receipt and reconciliation path. Lost arbitrary HTTP effects remain uncertain;
 provider idempotency and reconciliation are application contracts.

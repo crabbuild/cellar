@@ -18,12 +18,12 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
                 Ok(value.to_be_bytes().to_vec())
             })?,
     );
-    let (mut fixture, route, cell, _) = Box::pin(registered::setup_in_with_queue(
+    let (mut fixture, route, cell, _) = Box::pin(registered::setup_in_with_callback_blocker(
         false,
         &class,
         tempfile::tempdir()?,
         Arc::new(DirectFileSystem),
-        2,
+        true,
     ))
     .await?;
     let faults = physical::Faults::new(
@@ -86,6 +86,12 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
     let held = pool.usage()?;
     assert_eq!(held.queued_or_running, 1);
     assert_eq!(held.limits.queue_per_worker - held.queued_or_running, 1);
+    assert_eq!(held.retained_operations, 1);
+    assert_eq!(held.limits.max_pending_cells - held.retained_operations, 1);
+    assert_eq!(
+        held.limits.group_pending_cells - held.retained_operations,
+        1
+    );
     let dispatcher = CellGroupDispatcher::new(
         &fixture.cluster.domain,
         fixture.cluster.directory.clone(),

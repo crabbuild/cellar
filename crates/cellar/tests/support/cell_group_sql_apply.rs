@@ -109,21 +109,23 @@ pub(crate) async fn committed_apply_reuses_verified_preview() -> Result<()> {
 }
 
 pub(super) fn pool(fixture: &RuntimeCluster, node: usize) -> Result<CellGroupSqlPool> {
-    pool_with_queue(fixture, node, 1)
+    pool_with_callback_blocker(fixture, node, false)
 }
 
-pub(super) fn pool_with_queue(
+pub(super) fn pool_with_callback_blocker(
     fixture: &RuntimeCluster,
     node: usize,
-    queue_per_worker: usize,
+    callback_blocker: bool,
 ) -> Result<CellGroupSqlPool> {
     Ok(CellGroupSqlPool::start(
         &fixture.cluster.voters[node].log,
         CellSqlLimits {
             workers: 1,
-            queue_per_worker,
-            max_pending_cells: 1,
-            group_pending_cells: 1,
+            // The known immutable blocker owns one queue slot and one
+            // retained-operation item in both the node and group banks.
+            queue_per_worker: if callback_blocker { 2 } else { 1 },
+            max_pending_cells: if callback_blocker { 2 } else { 1 },
+            group_pending_cells: if callback_blocker { 2 } else { 1 },
             node_bytes: 1024 * 1024 * 1024,
             group_bytes: 512 * 1024 * 1024,
         },

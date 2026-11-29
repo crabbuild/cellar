@@ -332,6 +332,7 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                 )
                 .await?;
             let operation = source.contract("Exercise")?;
+            let mut last_request = None;
             for (index, kind) in [
                 "http",
                 "service",
@@ -349,6 +350,7 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                 )?;
                 let options = bindings::options(index as u64 + 1, minimum)?;
                 ensure!(options.timeout == Duration::from_secs(5));
+                last_request = Some((input.clone(), options.clone()));
                 let response = source
                     .command(&operation, input.clone(), options.clone())
                     .await
@@ -372,15 +374,8 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
             Box::pin(bindings::restart(&mut cluster)).await?;
             let leader = managed_fixture::leader(&cluster.hosts, group).await?;
             let source = cluster.hosts[leader].cell(history)?;
-            let replay = source
-                .command(
-                    &operation,
-                    serde_json::to_vec(
-                        &json!({"operation":"typed","url":format!("http://{address}/hello")}),
-                    )?,
-                    bindings::options(6, minimum)?,
-                )
-                .await?;
+            let (input, options) = last_request.context("original typed request")?;
+            let replay = source.command(&operation, input, options).await?;
             ensure!(
                 replay.result == b"\"typed\""
                     && http_calls.load(Ordering::Acquire) == 1

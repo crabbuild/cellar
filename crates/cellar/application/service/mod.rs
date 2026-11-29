@@ -129,7 +129,13 @@ impl Fetcher {
             context.check_binding_turn()?;
             request.method = super::http::normalize_method(&request.method)?;
             context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
-            shared::request(context, &request.url, &request.headers, Some(&request.body))?;
+            shared::request(
+                context,
+                &request.method,
+                &request.url,
+                &request.headers,
+                Some(&request.body),
+            )?;
             let guard = body_guard(context, Some(&request.body))?;
             Ok((
                 guard,
@@ -202,10 +208,13 @@ impl Fetcher {
             .check_binding_turn()
             .and_then(|_| context.io.charge_subrequest().map_err(anyhow::Error::msg))
             .map(|_| egress_gate_request(&context.io, cellar_logic::Channel::Service));
+        let gate = match prepared {
+            Ok(gate) => gate,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         let fetcher = self.clone();
         let context = context.clone();
         shared::call(&context.clone(), move |limit| async move {
-            let gate = prepared?;
             let (reply, receive) = oneshot::channel();
             let entry = fetcher.entrypoint.unwrap_or(crate::WorkerFetchEntrypoint {
                 name: "default".into(),
@@ -395,7 +404,13 @@ impl Context {
             request.method = super::http::normalize_method(&request.method)?;
             self.io.charge_subrequest().map_err(anyhow::Error::msg)?;
             anyhow::ensure!(self.worker_config.egress != EgressPolicy::Deny, "{DENIED}");
-            shared::request(self, &request.url, &request.headers, request.body.as_ref())?;
+            shared::request(
+                self,
+                &request.method,
+                &request.url,
+                &request.headers,
+                request.body.as_ref(),
+            )?;
             let guard = body_guard(self, request.body.as_ref())?;
             Ok((
                 guard,

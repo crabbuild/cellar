@@ -1368,7 +1368,9 @@ impl RaftClass {
         mut self,
         factory: crate::application::Factory,
     ) -> Result<Self, RegistrationError> {
-        if self.cell_factory.is_some() || !self.uses_cell_factory() {
+        // Generated RPC declarations arrive through Registry::rpc_service.
+        // They are compiled before deployment admission, after this builder.
+        if self.cell_factory.is_some() {
             return Err(RegistrationError::Invalid("Raft cell factory registration"));
         }
         self.cell_factory = Some(NativeCellFactory::bind(
@@ -1573,6 +1575,11 @@ impl RaftClass {
                     },
                 },
             );
+        }
+        if class.has_cell_factory() && !class.uses_cell_factory() {
+            return Err(RegistrationError::Invalid(
+                "Raft cell has no native operations",
+            ));
         }
         class.bind_command_manifest();
         Ok(class.configured_cell(configuration))

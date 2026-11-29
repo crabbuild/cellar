@@ -7,6 +7,7 @@ use std::time::Duration;
 
 pub(super) fn request(
     context: &Context,
+    method: &str,
     url: &str,
     headers: &[(String, String)],
     body: Option<&RequestBody>,
@@ -16,7 +17,10 @@ pub(super) fn request(
     }
     let dispatch = crate::storage::capture_raft_dispatch()?
         .ok_or(consensus::CommandFailure::UnsupportedCapability)?;
-    let mut bytes = url.len();
+    let mut bytes = url
+        .len()
+        .checked_add(method.len())
+        .ok_or(consensus::CommandFailure::Overloaded)?;
     for (name, value) in headers {
         bytes = bytes
             .checked_add(name.len())

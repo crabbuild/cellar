@@ -3,8 +3,8 @@
 //! A real callback-worker cut; page publication uses an independent I/O lane.
 use super::*;
 
-// The fixture starts its original one-worker pool with two ordinary slots.
-// This reader occupies exactly one, leaving the original one application slot.
+// The fixture starts its original one-worker pool with one extra queue slot
+// and retained-operation item. This reader owns both, leaving one for the app.
 pub(super) struct Gate {
     release: Option<std::sync::mpsc::SyncSender<()>>,
     joined: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
@@ -32,7 +32,9 @@ impl Gate {
         fixture.cluster.domain.spawn(async move {
             let result = pool
                 .query(options, authority, move |query, _| {
-                    let _: i64 = query.query_row("SELECT n FROM value", [], |row| row.get(0))?;
+                    let value: i64 =
+                        query.query_row("SELECT n FROM value", [], |row| row.get(0))?;
+                    anyhow::ensure!(value == 0, "blocker reads the committed image");
                     let _ = entered.send(());
                     wait.recv_timeout(Duration::from_secs(15))?;
                     Ok(Vec::new())

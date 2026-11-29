@@ -45,6 +45,11 @@ fn generated_provider_methods_compile_without_explicit_untyped_operations() -> a
         include_bytes!("../../../../tools/rpc/fixtures/counter.binpb"),
         rpc::Limits::default(),
     )?);
+    let undeclared = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
+        super::super::RaftClass::new("Counter", 1, [91; 32])?,
+        |_, _| anyhow::bail!("undeclared native routes must not construct code"),
+    )?;
+    assert!(undeclared.validate_configuration(&options).is_err());
     let app = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
         .raft_cell(
             super::super::RaftClass::new("Counter", 1, [91; 32])?,
@@ -75,7 +80,8 @@ async fn shared_service_routes_match_compiled_schemas_and_refuse_replacements() 
             let app = |code| -> anyhow::Result<Arc<Registry>> {
                 Ok(Arc::new(
                     Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
-                        super::super::RaftClass::new("Counter", 1, [code; 32])?,
+                        super::super::RaftClass::new("Counter", 1, [code; 32])?
+                            .json_cell_rpc("Probe", [code; 32])?,
                         |_, _| anyhow::bail!("routing must not construct cells"),
                     )?,
                 ))
