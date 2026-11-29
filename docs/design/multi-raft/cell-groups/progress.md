@@ -32,6 +32,78 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 extent contention, archive cohorts and follower fences
+
+The follow-up starts from main `c4b47e3b1`, including merged #205 and #206,
+and is delivered in [PR #208](https://github.com/crabbuild/cellar/pull/208).
+The changes below were made after #206 merged and are not part of that merge.
+
+Runtime `e0ce3294c` preserves typed image-inventory `Busy` through immutable
+capture so its existing retry owner can retry the same captured bytes. The
+earlier conversion to `Refused(Overloaded)` bypassed that owner. Physical work
+joins, callbacks and SQL do not replay, and expiry returns the original typed
+deadline failure. Twenty fresh original extent-controller probes pass. Runtime
+`ba8f60070` renews the archive scheduling cohort only after proven S3 progress,
+retains all active parent/child users, and rejects old-cohort hints. A new
+overlap regression fails before the repair; all 13 actual scheduler module
+tests pass, compiled standalone with the real runtime error and logic types.
+
+The integrated optimized runtime `9bbf8ba3b` has freshly verified normal-library
+SHA-256 `2298504d8602f292e71bfb6f2b7b193566e44ad0e76dc720c1d3e3737c554b97`.
+Its locked build, strict library/six-target Clippy, canonical formatting and
+layout checks pass. Original qualification on this frozen source is:
+
+| Original case | Result |
+| --- | --- |
+| Extent TLS controller | **PASS**, 2.31 s |
+| EventStream Consume, both images, unchanged three-second request budget | **PASS**, 56.76 s |
+| Memory HTTP/service/generated-RPC, four profiles | **PASS**, 117.26 s |
+| Real RustFS HTTP/service/generated-RPC | **FAILED: 2/4 profiles**, 191.12 s |
+
+Both Quorum RustFS profiles pass. Materialized/S3 fails cold startup with
+`Transport(Timeout)`; extent/S3's original source sequence 6 expires at 5,002 ms.
+A separate buffered diagnostic remains failed too and cannot replace this
+original gate. The failed voter disks, raw logs, frozen executables, hashes and
+joined backend/VM shutdown records are retained in checkout-owned
+`CG-17-proof-admission-20261128-02/merged-cohort-01` on the workspace volume.
+No second success-seeking qualification cohort was run after this failure.
+
+Candidate `026797716` lets bounded, validated ordinary follower mutations join
+commit-only metadata to the existing applied-root fence. Their log append is
+already durable. The exact live, engine-bound ticket supplies preparation only;
+terms, votes, enrollment, configuration and topology work keep their existing
+barriers. Both image-mode regressions fail on the old runtime at the extra-sync
+check, after releasing and joining the held physical fence. The fresh optimized
+build passes in 947.47 s with normal-library SHA-256
+`53ce999c3009f7f081b5ce776f9877f29bb9e3a0d581a5e16d5c303f4e98ebd3`.
+All seven current-source fence controls pass: follower and leader publication in
+both image modes, checkpoint preservation in both modes, and foreign-engine
+ticket refusal. The 13 scheduler module tests pass again against this normal
+library. Test-only canonical formatting is committed at `d639455b8`; production
+inputs are identical to `026797716`. The pre-test source identity record retains
+that formatting boundary. Strict library/six-target Clippy, canonical formatting
+and layout checks pass. The unchanged original cohort is **FAILED**:
+
+| Original case on `026797716` | Result |
+| --- | --- |
+| Extent TLS controller | **PASS**, 4.71 s |
+| EventStream Consume, both images | **PASS**, 78.22 s |
+| Memory HTTP/service/generated-RPC | **FAILED: 3/4 profiles**, 143.31 s |
+| Real RustFS HTTP/service/generated-RPC | **FAILED: 2/4 profiles**, 109.48 s |
+
+Memory extent/S3 passes, but materialized/S3 retained sequence 7 exceeds five
+seconds. Both real-S3 profiles fail initial sequence 6: their three nested calls
+finish at 3,455 ms (materialized) and 4,497 ms (extent), then the parent expires
+before final source proof/settlement. The follower optimization is causally
+verified at its sync boundary; it does **not** close the RPC deadline gate.
+The backend and VM stop successfully and join. All failed disks and artifacts
+are retained under `follower-fixed-01` beside the earlier run; the second cohort
+and broader sweep do not run after this failed first gate. A test-only diagnostic
+adds bounded public operation observations for physical I/O, archive work, SQL
+handoff and transport, without changing the normal qualification workload.
+No original call, identity, assertion, deadline, archive proof or ambiguity rule is changed.
+CG-17 and the combined release/default-cutover gates remain open.
+
 ### CG-17 settlement delivery and original-budget proof
 
 The follow-up starts from merged main `ad923c512` (#204). Runtime `ac76fbbae`

@@ -8,7 +8,12 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current follow-up is based on main `ad923c512` (merged #204). The
+Current follow-up is based on main `c4b47e3b1` (merged #205/#206), in
+[PR #208](https://github.com/crabbuild/cellar/pull/208). The
+[contention/cohort checkpoint](progress.md#cg-17-extent-contention-archive-cohorts-and-follower-fences)
+records original extent-controller and EventStream passes at `9bbf8ba3b`, four
+passing memory adapter profiles and a failed two-of-four real-RustFS gate.
+The earlier
 [settlement-delivery repair](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
 adds deterministic failing finish/reconciliation controls before changing reply
 ownership. Both controls now pass both image modes; the combined campaign stays
@@ -17,18 +22,24 @@ failed. The
 keeps the three reproduced fixture failures and original request deadlines as
 explicit gates. Its next priorities are:
 
-1. **Close the three reproduced admission/deadline gaps.** Runtime `ac76fbbae`
-   fixes terminal SQL delivery custody with unchanged forced-wake red/green
-   controls. Its full execution target passes 298 cases and fails the extent
-   TLS-controller case with `Refused(Overloaded)`; enrollment-authority-loss and
-   fair admission now pass in that sweep. Preserve that workload while locating
-   the refusing call. Both original adapter drivers pass 3/4 profiles and fail
-   extent/S3's compound generated-RPC request at five seconds. Real RustFS returns
-   all nested calls by 4,573 ms but cannot finish parent settlement in budget.
-   EventStream's public Consume also fails its original deadline. Preserve all
-   calls, IDs, proofs, assertions and ambiguity rules. The selected Workflow,
-   alarms, named-cell, KV, SQL and Queue controls pass; these six functions do
-   not supply complete family or recovery acceptance.
+1. **Close current-source startup and S3 RPC deadlines.** Typed immutable-capture
+   retry fixes the observed extent-controller refusal without replay. Proof-gated
+   archive cohort renewal preserves active parents and rejects stale hints.
+   Original EventStream Consume passes both images within its unchanged request
+   budget. The real-RustFS gate still fails materialized/S3 cold startup and
+   extent/S3 source sequence 6 at five seconds. Candidate `026797716` reduces
+   follower commit-only syncs for ordinary mutations through the existing exact
+   root fence; both old-source held-sync regressions reproduce the extra barrier.
+   All seven current-source fence controls pass, but that runtime's original
+   cohort stays failed: memory materialized/S3 retained sequence 7 and both
+   real-S3 initial sequence 6 miss five seconds. All nested real calls return
+   before the final parent proof/settlement expires. Distinguish physical sync,
+   archive publication/verification, SQL handoff and transport with bounded
+   diagnostic observations, fix the measured owner, then rerun all original
+   workloads after an owning change. A retry pass cannot waive a failed cohort.
+   Preserve IDs, all three compound RPC calls, proofs, assertions and ambiguity
+   rules. The preceding six primitive-function passes remain scoped to their
+   earlier source and do not supply complete family or recovery acceptance.
 2. Complete each primitive's combined managed lifecycle and recovery contracts:
    leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
    reclamation and fenced zero-quorum recovery.
