@@ -20,6 +20,7 @@ struct Work {
     completion_input: Arc<Mutex<Option<(CellPrivatePrepared, CellCheckpointGrant)>>>,
     handoff: Option<crate::raft::performance::Timer>,
     proof: Option<CheckpointProof>,
+    archive: Option<crate::raft::cell_groups::S3CheckpointQueued>,
 }
 
 // Constructed before spawning: even an unpolled or rejected future returns its
@@ -45,6 +46,7 @@ pub(super) struct CheckpointTask {
 pub(super) struct CheckpointReturn {
     pub producer: Option<CellCheckpointPrepared>,
     pub proof: Option<CheckpointProof>,
+    pub archive: Option<crate::raft::cell_groups::S3CheckpointQueued>,
     pub outcome: Result<bool, ExecutionError>,
 }
 
@@ -71,6 +73,7 @@ impl CheckpointTask {
                 completion_input: Arc::new(Mutex::new(None)),
                 handoff: None,
                 proof: None,
+                archive: None,
             })),
             slot: returned.clone(),
         };
@@ -132,7 +135,7 @@ impl CheckpointTask {
                             &commits.runtime,
                             &token,
                             &command,
-                            retained,
+                            retained.clone(),
                             Some(commits.deadline),
                             || check(),
                         ),
@@ -151,9 +154,48 @@ impl CheckpointTask {
                         .expected()
                         .clone();
                     work.proof = Some(
-                        wait_checkpoint_proof(commits.runtime, token, command, expected, fence)
-                            .await?,
+                        wait_checkpoint_proof(
+                            commits.runtime.clone(),
+                            token,
+                            command,
+                            expected,
+                            fence,
+                        )
+                        .await?,
                     );
+                    // The immutable producer and exact applied proof can queue
+                    // verification before an unrelated SQL turn returns. This
+                    // never adopts the producer or resumes its callback.
+                    if let (
+                        Some(archive),
+                        Some(CheckpointProof::Current(execution, reconciliation)),
+                    ) = (&commits.archive, &work.proof)
+                    {
+                        let producer = work.producer.as_ref().expect("checkpoint producer");
+                        let receipt = match producer.archive_receipt(execution, reconciliation) {
+                            Err(
+                                ExecutionError::Uncertain
+                                | ExecutionError::Refused(
+                                    cellar_logic::consensus::CommandFailure::Unavailable,
+                                ),
+                            ) => None,
+                            outcome => outcome?,
+                        };
+                        if let Some(receipt) = receipt {
+                            work.archive = archive
+                                .try_checkpoint(
+                                    &commits.runtime,
+                                    commits.route.clone(),
+                                    Box::new(CellSqlReceipt {
+                                        receipt,
+                                        _retention: OutputRetention::Sql { _bytes: retained },
+                                    }),
+                                    commits.limits,
+                                    commits.deadline,
+                                )
+                                .map_err(crate::raft::execution::storage)?;
+                        }
+                    }
                 }
                 outcome
             },
@@ -210,12 +252,13 @@ impl CheckpointTask {
                 }
             }
         }
-        let (producer, proof) = self.work.take().map_or((None, None), |mut work| {
-            (work.producer.take(), work.proof.take())
+        let (producer, proof, archive) = self.work.take().map_or((None, None, None), |mut work| {
+            (work.producer.take(), work.proof.take(), work.archive.take())
         });
         Poll::Ready(CheckpointReturn {
             producer,
             proof,
+            archive,
             outcome: self.outcome.take().unwrap_or_else(|| Err(unavailable())),
         })
     }

@@ -1024,14 +1024,18 @@ bounded and its failure is reported. Sealed committed images, receipts and pendi
 proposal bytes remain independently owned. Extent workspaces retain their existing
 bounded store ownership and joined release.
 
-An S3 RPC checkpoint starts archive verification after its exact applied-root
-proof, concurrently with retirement of its private preview. The callback, cell
-lease and SQL/workspace charges remain held until retirement joins. Completed
-archive verification retains strong coverage and journal custody through that
-join. The owning SQL worker then adopts the exact committed checkpoint, checks
-the archived receipt identity and revalidates archive authority within the
-original deadline before binding read-source custody and resuming. Stop and
-failure paths still join physical retirement; early archive completion grants
+An S3 RPC checkpoint can queue archive verification immediately after its exact
+applied-root proof, before a busy SQL owner accepts the handoff. The SQL owner
+captures the actual receipt before immutable preparation; the unique producer
+checks that receipt against its request and step. Early enqueue acquires only
+existing S3 and controller queue capacity. Contention or temporarily unavailable
+authority leaves the existing bounded wait on SQL, without a new timer or task.
+The callback, cell lease and SQL/workspace charges stay held until its original
+SQL owner adopts and retires the producer. That owner rereads the exact frozen
+receipt, compares the archive result, and revalidates archive authority within
+the original deadline before binding read-source custody and resuming. Completed
+verification retains strong coverage and journal custody through retirement.
+Stop and failure still join physical retirement; early archive completion grants
 no continuation or admission refund.
 
 The [native effect cases](../../../tests/native_cell_groups_effects.rs) exercise

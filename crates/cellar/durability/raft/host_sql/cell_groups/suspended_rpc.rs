@@ -91,6 +91,7 @@ struct SubmittedCheckpoint {
     reply: oneshot::Sender<Result<(), String>>,
     prepared: crate::raft::execution::CellPreparedCommand,
     expected: cellar_logic::cell_group::CellVersion,
+    archive: Option<CheckpointArchive>,
     phase: CheckpointPhase,
 }
 
@@ -337,6 +338,14 @@ impl Suspended {
                     reply,
                     prepared,
                     expected,
+                    archive: returned.archive.map(|queued| -> CheckpointArchive {
+                        Box::pin(async move {
+                            queued
+                                .response()
+                                .await
+                                .map_err(crate::raft::execution::storage)
+                        })
+                    }),
                     phase: CheckpointPhase::Applying(Box::pin(std::future::ready(Ok(proof)))),
                 }
             }
@@ -381,9 +390,19 @@ impl Suspended {
                             // Own cleanup before any fallible S3 setup. Rejection
                             // must still join the original physical custodian.
                             let task = CleanupTask::new(retirement, domain);
-                            let archive = receipt
-                                .map(|receipt| self.start_checkpoint_archive(receipt))
-                                .transpose()?;
+                            let archive = match checkpoint.archive.take() {
+                                Some(archive) => {
+                                    if receipt.is_none() {
+                                        return Poll::Ready(Err(ExecutionError::Invalid(
+                                            "RPC checkpoint archive minimum",
+                                        )));
+                                    }
+                                    Some(archive)
+                                }
+                                None => receipt
+                                    .map(|receipt| self.start_checkpoint_archive(receipt))
+                                    .transpose()?,
+                            };
                             checkpoint.phase =
                                 CheckpointPhase::Retiring(RetiringCheckpoint { task, archive });
                             self.checkpoint = Some(Checkpoint::Submitted(Box::new(checkpoint)));

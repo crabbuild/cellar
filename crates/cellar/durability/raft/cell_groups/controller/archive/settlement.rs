@@ -94,6 +94,22 @@ impl CommandSettled {
     }
 }
 
+/// The controller already owns verification; SQL handoff need not poll this.
+pub(crate) struct CheckpointQueued(PendingSettlement);
+
+impl CheckpointQueued {
+    pub(crate) async fn response(self) -> std::result::Result<CommandSettled, CellDispatchError> {
+        let settled = self.0.response().await?;
+        let Output::Command(receipt) = settled.output else {
+            return Err(CellDispatchError::Invalid("S3 checkpoint output"));
+        };
+        Ok(CommandSettled {
+            receipt,
+            proof: settled.proof,
+        })
+    }
+}
+
 pub(crate) struct EnrollmentSettled {
     pub enrollment: Box<CellSqlEnrollment>,
     pub proof: Box<OutputProof>,
@@ -370,6 +386,33 @@ impl Client {
         })
     }
 
+    /// Queue an exact applied checkpoint without waiting for SQL or capacity.
+    /// Contention returns no admission, leaving the existing bounded wait to its
+    /// SQL owner. A successful queue transfer keeps all verification node-owned.
+    pub(crate) fn try_checkpoint(
+        &self,
+        runtime: &CellGroupRuntime,
+        route: GroupRoute,
+        receipt: Box<CellSqlReceipt>,
+        limits: ExecutionLimits,
+        deadline: u64,
+    ) -> std::result::Result<Option<CheckpointQueued>, CellDispatchError> {
+        let prepared = match self.prepare(
+            runtime,
+            route,
+            Output::Command(receipt),
+            Some(limits),
+            deadline,
+        ) {
+            Ok(prepared) => prepared,
+            Err(CellDispatchError::Runtime(RuntimeError::Overloaded | RuntimeError::NotReady)) => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(prepared.try_enqueue()?.map(CheckpointQueued))
+    }
+
     /// A committed intermediate checkpoint belongs to an admitted invocation.
     /// Retain its original SQL bytes while awaiting the existing S3 bank; a
     /// temporary refusal must not abort/replay its native continuation. Ordinary
@@ -575,6 +618,10 @@ impl Prepared {
     }
 
     async fn respond(self, checkpoint: bool) -> std::result::Result<Settled, CellDispatchError> {
+        self.enqueue(checkpoint).await?.response().await
+    }
+
+    fn waiter(self) -> std::result::Result<(Request, PendingSettlement), CellDispatchError> {
         let Self {
             client,
             request,
@@ -585,22 +632,43 @@ impl Prepared {
             .0
             .upgrade()
             .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
-        let deadline = request.deadline;
-        if shared.closing.load(Ordering::Acquire) {
-            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
-        }
-        let now = shared
-            .domain
-            .mono_ms()
-            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
-        if now >= deadline {
-            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
-        }
         let timer = shared
             .domain
-            .sleep_until(deadline)
+            .sleep_until(request.deadline)
             .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
-        tokio::pin!(timer);
+        let waiting = PendingSettlement {
+            shared,
+            deadline: request.deadline,
+            receiver,
+            timer,
+            _cancel,
+        };
+        waiting.check()?;
+        Ok((request, waiting))
+    }
+
+    fn try_enqueue(self) -> std::result::Result<Option<PendingSettlement>, CellDispatchError> {
+        let (request, waiting) = self.waiter()?;
+        match waiting
+            .shared
+            .requests
+            .try_send(requests::Request::S3(Box::new(request)))
+        {
+            Ok(()) => Ok(Some(waiting)),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(None),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(CellDispatchError::Runtime(RuntimeError::Closed))
+            }
+        }
+    }
+
+    async fn enqueue(
+        self,
+        checkpoint: bool,
+    ) -> std::result::Result<PendingSettlement, CellDispatchError> {
+        let (request, mut waiting) = self.waiter()?;
+        let shared = waiting.shared.clone();
+        let deadline = waiting.deadline;
         if checkpoint {
             // Each waiter already owns one S3 permit and its original invocation
             // admission. Queue backpressure allocates no additional request and
@@ -615,7 +683,7 @@ impl Prepared {
                     return Err(CellDispatchError::Runtime(RuntimeError::Closed));
                 }
                 crate::asyncrt::select_biased! { "original checkpoint S3 enqueue deadline";
-                    _ = &mut timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                    _ = waiting.timer.as_mut() => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
                     result = &mut queued => break result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
                     _ = changed => (),
                 }
@@ -643,21 +711,42 @@ impl Prepared {
                     })
                 })?;
         }
-        let result = crate::asyncrt::select! {
-            result = receiver => result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
-            _ = &mut timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
-        };
-        if shared.closing.load(Ordering::Acquire) {
+        Ok(waiting)
+    }
+}
+
+struct PendingSettlement {
+    shared: Arc<Shared>,
+    deadline: u64,
+    receiver: oneshot::Receiver<std::result::Result<Settled, CellDispatchError>>,
+    timer: crate::asyncrt::Sleep,
+    _cancel: Cancel,
+}
+
+impl PendingSettlement {
+    fn check(&self) -> std::result::Result<(), CellDispatchError> {
+        if self.shared.closing.load(Ordering::Acquire) {
             return Err(CellDispatchError::Runtime(RuntimeError::Closed));
         }
-        if shared
+        if self
+            .shared
             .domain
             .mono_ms()
             .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?
-            >= deadline
+            >= self.deadline
         {
             return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
         }
+        Ok(())
+    }
+
+    async fn response(mut self) -> std::result::Result<Settled, CellDispatchError> {
+        self.check()?;
+        let result = crate::asyncrt::select! {
+            result = &mut self.receiver => result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+            _ = self.timer.as_mut() => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+        };
+        self.check()?;
         result
     }
 }

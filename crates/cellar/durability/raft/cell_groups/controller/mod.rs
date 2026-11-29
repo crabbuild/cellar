@@ -7,8 +7,8 @@ mod admission;
 mod archive;
 pub(crate) use archive::foreground::Invocation as S3Invocation;
 pub(crate) use archive::settlement::{
-    Client as S3Client, CommandSettled as S3CommandSettled, LookupPrepared as S3LookupPrepared,
-    OutputProof as S3OutputProof,
+    CheckpointQueued as S3CheckpointQueued, Client as S3Client, CommandSettled as S3CommandSettled,
+    LookupPrepared as S3LookupPrepared, OutputProof as S3OutputProof,
 };
 pub(crate) use archive::source_read::SourceReadProof as S3ReadSourceProof;
 pub(crate) use archive::Provisioning as CellGroupArchiveProvisioning;

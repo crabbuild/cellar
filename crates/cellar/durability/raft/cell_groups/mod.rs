@@ -54,7 +54,7 @@ pub use controller::{
     CellGroupRegistration, CellGroupRegistrationCall, CellGroupRegistrationError, CellQueryCall,
 };
 pub(crate) use controller::{
-    RetiredSource, S3Client, S3CommandSettled, S3OutputProof, S3ReadSourceProof,
+    RetiredSource, S3CheckpointQueued, S3Client, S3CommandSettled, S3OutputProof, S3ReadSourceProof,
 };
 mod disaster;
 mod dispatch;

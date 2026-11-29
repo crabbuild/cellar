@@ -405,6 +405,25 @@ impl CellPrivateExecutor {
             .database_mut()
             .checkpoint(&turn.transaction)
             .map_err(private_failure)?;
+        // Read the actual frozen row on its SQL owner, before handing immutable
+        // capture to another task. This metadata grants no continuation rights.
+        let receipt = if turn.attempt.request.durability == Durability::S3 {
+            Some(
+                receipts::lookup_rpc_identity(
+                    self.working
+                        .as_ref()
+                        .ok_or(ExecutionError::RebuildRequired)?
+                        .database()
+                        .framework(),
+                    &turn.attempt.request,
+                    &self.options.limits,
+                )
+                .map_err(private_failure)?
+                .ok_or(ExecutionError::Invalid("checkpoint captured receipt"))?,
+            )
+        } else {
+            None
+        };
         use rand::RngCore as _;
         let mut rng = crate::asyncrt::rng("cell-rpc-checkpoint");
         let mut proposal = [0; 16];
@@ -427,7 +446,7 @@ impl CellPrivateExecutor {
             .capture_stage_input(attempt, preparation)?
             .checkpoint(step);
         turn.step = step;
-        let grant = self.checkpoint_grant(&captured)?;
+        let grant = self.checkpoint_grant(&captured, receipt)?;
         Ok((captured, grant))
     }
 
