@@ -151,6 +151,22 @@ pub(crate) fn visible_alarm(db: &Connection, active: Option<[u8; 16]>) -> Result
         .optional()?)
 }
 
+/// The installed ordinary alarm with its counters, including a claim the
+/// running handler holds: `(due, attempts, retry, counted_retry, claimed)`.
+/// Diagnostic only; scheduling reads `due` and claims through `claim`.
+pub(crate) fn alarm_counters(db: &Connection) -> Result<Option<(i64, u32, u32, u32, bool)>> {
+    if !exists(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT due,attempts,retry,counted_retry,claimed FROM __sys_raft_native_work WHERE reason='alarm'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?)
+}
+
 pub(crate) fn cancel(db: &Connection, reason: &str) -> Result<()> {
     validate(reason)?;
     if exists(db)? {

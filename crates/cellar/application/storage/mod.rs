@@ -195,6 +195,23 @@ pub struct ListOptions {
     pub reverse: bool,
 }
 
+/// Unstable snapshot of an installed alarm, from [`Storage::alarm_diagnostics`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlarmDiagnostics {
+    /// The installed due time; a claimed Raft alarm shows its lease expiry.
+    pub due_ms: i64,
+    /// Raft callback claims since the alarm was armed. The runtime does not
+    /// count claims.
+    pub attempts: Option<u32>,
+    /// Failed or shed firings since the alarm was armed.
+    pub retry: u32,
+    /// The subset of `retry` that counts toward the retry ceiling.
+    pub counted_retry: u32,
+    /// Raft only: a callback attempt holds the alarm's claim.
+    pub claimed: Option<bool>,
+}
+
 #[derive(Clone)]
 pub struct Storage(Owner, pub(super) Option<Arc<Transaction>>, pub(super) u64);
 
@@ -836,6 +853,36 @@ impl Storage {
                 &[scope.to_owned().into()],
             )?
             .is_empty())
+    }
+
+    /// Unstable scheduling diagnostics for the installed alarm, including one
+    /// whose handler is running. Applications schedule through `get_alarm`;
+    /// these counters explain late firings and carry no compatibility promise.
+    #[doc(hidden)]
+    pub fn alarm_diagnostics(&self) -> Result<Option<AlarmDiagnostics>> {
+        if self.is_raft() {
+            self.data_scope()?;
+            return Ok(crate::storage::raft_alarm_counters()?.map(
+                |(due_ms, attempts, retry, counted_retry, claimed)| AlarmDiagnostics {
+                    due_ms,
+                    attempts: Some(attempts),
+                    retry,
+                    counted_retry,
+                    claimed: Some(claimed),
+                },
+            ));
+        }
+        Ok(
+            crate::storage::alarm_counters(self.scope()?)?.map(|(due_ms, retry, counted_retry)| {
+                AlarmDiagnostics {
+                    due_ms,
+                    attempts: None,
+                    retry,
+                    counted_retry,
+                    claimed: None,
+                }
+            }),
+        )
     }
 
     pub fn set_alarm(&self, at_ms: i64) -> Result<()> {

@@ -4696,6 +4696,21 @@ pub fn due_alarm_entry(scope: &str, now_ms: i64) -> Option<(i64, i64)> {
     .flatten()
 }
 
+/// Diagnostic counters of the installed runtime alarm, including one whose
+/// handler is running: `(due, retry, counted_retry)`.
+pub(crate) fn alarm_counters(scope: &str) -> anyhow::Result<Option<(i64, u32, u32)>> {
+    with(scope, |connection| {
+        connection
+            .prepare_cached(
+                "SELECT at_ms,retry,counted_retry FROM __sys_cell_alarm WHERE scope=?1",
+            )?
+            .query_row([scope], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()
+            .map_err(anyhow::Error::from)
+    })
+    .ok_or_else(|| anyhow::anyhow!("no alarm storage"))?
+}
+
 fn alarm_state(scope: &str) -> Option<(i64, i64)> {
     with(scope, |connection| {
         connection
@@ -4889,6 +4904,15 @@ pub(crate) fn raft_visible_alarm() -> anyhow::Result<Option<i64>> {
         as_framework_sql(|| {
             crate::application::consensus::native_work::visible_alarm(connection, active)
         })
+    })
+    .ok_or_else(|| anyhow::anyhow!("no Raft alarm storage"))?
+}
+
+/// Diagnostic alarm counters in the admitted command or immutable query,
+/// including a claim held by the running handler.
+pub(crate) fn raft_alarm_counters() -> anyhow::Result<Option<(i64, u32, u32, u32, bool)>> {
+    with(RAFT_STORAGE_SCOPE, |connection| {
+        as_framework_sql(|| crate::application::consensus::native_work::alarm_counters(connection))
     })
     .ok_or_else(|| anyhow::anyhow!("no Raft alarm storage"))?
 }
