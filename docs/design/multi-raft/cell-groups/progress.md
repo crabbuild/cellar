@@ -69,11 +69,33 @@ Local verification only; no CI runner verifies this delivery. Passed:
 - Native dependency guard, docs check on 137 documents, coverage catalog at
   412 symbols, and the 15 coverage-validator unit tests.
 
-The new unit tests and the four-configuration RF3 test,
-`shared_group_websocket_sessions_fence_their_leader_term`, are written but
-have **not run**. The unit tests cover session storage, the node registry, the
-upgrade and event wire formats and class registration. The local test build
-was stopped under host memory pressure and must be rerun on this source.
+After [PR #215](https://github.com/crabbuild/cellar/pull/215) merged as
+`02f9fd6aa`, its tests ran locally on that main with the qualification test
+profile (opt-level 1, debug assertions and overflow checks):
+
+| Check on main `02f9fd6aa` | Result |
+| --- | --- |
+| RF3 `shared_group_websocket_sessions_fence_their_leader_term`, first run | **FAILED in all four configurations** at the durable close check. The close callback ran, but the test queried state before that command committed. |
+| Same test after a test-only oracle fix | **PASS: 4/4** (both image modes × Quorum/S3), 56.53 s; a second fresh run passes 4/4 in 39.74 s |
+| Session storage, wire-format and class-registration unit tests | **PASS: 15/15** on the first run |
+| Node session-registry unit tests, first run | **FAILED: 0/4**; the tests used the execution-domain clock outside a domain |
+| All 19 WebSocket unit tests after the harness fix | **PASS: 19/19** |
+
+The passing RF3 run covers:
+- follower refusal before application code;
+- proof-gated replies;
+- replicated attachments;
+- room listing and broadcast;
+- auto-response without an invocation;
+- durable close callbacks;
+- leader transfer closing the old term's session with 1012;
+- reconnect through the new leader, with stale rows unlisted and durable state
+  continuing.
+
+Neither failure was a production defect, and no production code changed. The
+RF3 oracle now waits for the durable state instead of the callback's in-memory
+counter. The registry tests now run inside an execution domain, as node owners
+do.
 
 Remaining WebSocket work: ingress-owned sessions that survive leader moves
 (increment 2), polled and outbound sockets (increment 3), Axum and JavaScript
