@@ -171,6 +171,9 @@ pub(super) struct Manager {
     deferred: BTreeMap<GroupHistory, u64>,
     ready: BTreeSet<GroupHistory>,
     next_at: u64,
+    /// After a native callback is refused before its claim, no turn starts
+    /// before this monotonic time, whatever slot releases occur meanwhile.
+    paused_until: u64,
     jobs: FuturesUnordered<BoxFuture<'static, Completed>>,
 }
 
@@ -300,7 +303,7 @@ impl Manager {
         shared: &Arc<Shared>,
         now: u64,
     ) -> Result<(), CellGroupControllerError> {
-        if self.running() || now < self.next_at || shared.closing.load(Ordering::Acquire) {
+        if self.running() || now < self.start_at() || shared.closing.load(Ordering::Acquire) {
             return Ok(());
         }
         let Some(config) = shared
@@ -397,10 +400,42 @@ impl Manager {
     /// A callback slot that a skipped turn waited for was released: start the
     /// next idle turn without waiting for the effect interval. A running turn
     /// sets the next time on completion, so the caller defers this until then.
+    /// A pause after a refused callback still holds.
     pub fn callback_released(&mut self, now: u64) {
         if !self.running() {
             self.next_at = self.next_at.min(now);
         }
+    }
+
+    /// The earliest monotonic time the next turn may start.
+    fn start_at(&self) -> u64 {
+        self.next_at.max(self.paused_until)
+    }
+
+    /// A native callback that discovery admitted was refused before its claim,
+    /// typically because SQL admission is overloaded. Its work stays due and
+    /// its release wakes discovery, so the next turn could readmit the same
+    /// cell at once, and again after each refusal. Instead no turn starts for
+    /// the effect interval of the cell's namespace. The refusal recorded no
+    /// attempt, and the pause adds none.
+    pub fn callback_refused(&mut self, cell: &CellHistory, shared: &Shared, now: u64) {
+        let interval = shared
+            .effects
+            .lock()
+            .ok()
+            .and_then(|config| {
+                config
+                    .as_ref()?
+                    .namespaces
+                    .get(&(cell.cluster, cell.namespace))
+                    .map(|registration| registration.options.interval_ms)
+            })
+            .unwrap_or(shared.limits.retry_interval_ms);
+        self.pause(now, interval);
+    }
+
+    fn pause(&mut self, now: u64, interval: u64) {
+        self.paused_until = self.paused_until.max(now.saturating_add(interval));
     }
 
     pub fn complete(&mut self, completed: Completed, shared: &Shared) {

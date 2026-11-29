@@ -314,6 +314,29 @@ fn dequeue_and_removal_clear_a_deferral() -> anyhow::Result<()> {
 }
 
 #[test]
+fn refused_callback_pauses_discovery_through_releases() {
+    let busy = group(5);
+    let mut manager = Manager::default();
+    manager.schedule(busy, None, AfterTurn::Continue, (1_000, Some(100)), 100);
+    assert_eq!(manager.start_at(), 1_000);
+    // A callback refused before its claim pauses the node's next turn.
+    manager.pause(1_000, 100);
+    assert_eq!(manager.start_at(), 1_100);
+    // Its own release and productive turns cannot readmit the cell sooner.
+    manager.callback_released(1_010);
+    manager.schedule(busy, None, AfterTurn::Continue, (1_020, Some(120)), 100);
+    assert_eq!(manager.start_at(), 1_100);
+    // Later refusals extend the pause; none shortens it.
+    manager.pause(1_050, 100);
+    assert_eq!(manager.start_at(), 1_150);
+    manager.pause(1_000, 10);
+    assert_eq!(manager.start_at(), 1_150);
+    // After it passes, the ordinary schedule applies again.
+    manager.schedule(busy, None, AfterTurn::Delay, (1_200, Some(300)), 100);
+    assert_eq!(manager.start_at(), 1_300);
+}
+
+#[test]
 fn dequeued_group_returns_on_its_next_observation() -> anyhow::Result<()> {
     let (follower, led) = (group(5), group(6));
     let mut manager = Manager::default();
