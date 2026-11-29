@@ -13,10 +13,16 @@ Current follow-up is based on main `1c8431a9c` (#203). The
 keeps the three reproduced fixture failures and original request deadlines as
 explicit gates. Its next priorities are:
 
-1. Qualify the corrected SQL worker cuts and bounded ordinary HTTP, declared
-   service Fetch/RPC and generated RPC adapters, including source-proof refusal,
-   durable replies and retained restart. The repaired fixture controls pass 4/4
-   on unchanged main; the combined adapter source is still being qualified.
+1. **Close the final-source S3 deadline gate.** Runtime `4ffd01cdd` passes all
+   four requested fixture controls, 24 namespace/Fleet regressions and four
+   memory-store adapter profiles. Real RustFS passes three of four profiles;
+   extent/S3's original compound generated-RPC request (source sequence 6)
+   expires ambiguously at five seconds. Preserve its three calls, original IDs,
+   deadline, proofs and failed disks while isolating the source/target/output
+   proof budget. Earlier same-runtime passes cannot waive this failed campaign.
+   Keep the preceding full sweep's enrollment `NotReady`, extent-controller
+   `Overloaded` and terminal lease-release outcomes open. Isolated and baseline
+   TLS comparisons have mixed results; they do not close the full-sweep gate.
 2. Complete each primitive's combined managed lifecycle and recovery contracts:
    leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
    reclamation and fenced zero-quorum recovery.

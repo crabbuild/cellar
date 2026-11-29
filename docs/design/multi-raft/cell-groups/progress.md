@@ -32,6 +32,172 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 HTTP, service and generated RPC adapters
+
+On 2026-11-28 the follow-up starts from main `1c8431a9c` (#203). A frozen
+optimized build reproduces all three reported execution-fixture failures:
+`command_expired_before_sql_dequeue_does_not_execute` (5.21 s),
+`retained_pending_producer_skips_resume_after_stale_observation` (1.99 s), and
+`rooted_retained_pending_producer_skips_resume_after_stale_observation` (1.98 s).
+Its executable SHA-256 is
+`fefa373b675b226f571cb396d69179f8e2911ac527b00e6658302be817459c89`.
+The red source, executable, exact logs and record remain in the checkout-owned
+`CG-17-http-rpc-20261128-01` qualification directory on the workspace volume.
+
+Physical group apply now uses an independent I/O lane. Holding its page sync
+therefore no longer establishes the intended callback-worker cut. The corrected
+fixtures also hold a real immutable SQL query callback, with an entered handshake
+and joined release. One additional queue slot and retained-operation item are reserved for that
+known fixture blocker, leaving exactly the original one application slot/item. The physical
+apply cut, original deadlines, overflow refusal, command identity, callback counts,
+stale-authority observations and receipt/replica assertions remain required.
+
+The adapter candidate is published in [draft PR #204](https://github.com/crabbuild/cellar/pull/204)
+and delivers bounded `Context::fetch`, declared service Fetch
+and Worker RPC, and generated typed cell clients/routers. External calls use the
+existing invocation-owned checkpoint/proof, original deadline, parked I/O and
+response handoff. The response body must finish inside the result bound and
+original budget. Service routes and typed catalog exposure/codec policy are
+immutable namespace inputs; service dispatch pins a nonzero generation matching
+the compiled source schema, with no current-generation fallback after retirement.
+Typed envelopes are validated before cold business construction, and entered
+handlers cannot forge a proven no-effects reply. Dropping an unpolled HTTP/service
+future cancels its owned external action; the proof/task still joins. RPC codec
+budgets inherit the original shared command deadline. Normal generated
+registration compiles operation contracts and uses the existing child intent,
+receipt and reconciliation path. Lost arbitrary HTTP effects remain uncertain;
+provider idempotency and reconciliation are application contracts.
+
+The corrected fixture source passes **4/4** exact controls against unchanged
+main `1c8431a9c`: normal admission (9.00 s), queued expiry (10.68 s), materialized
+stale reconciliation (10.29 s), and extent stale reconciliation (6.76 s).
+These are whole-test durations; request/fault-cut deadlines remain unchanged.
+The `fixture-05` executable SHA-256 is
+`fed584c457ba0b81f4bf6e4ff78f1d16bbdbd9d691454b827e92a09bf493d719`.
+The final cut uses the existing `sql_queue.started` observation to prove that
+reconciliation queued while publication has not started: physical apply releases
+its queue permit but shares the retained progress lease. Original stale-outcome,
+no-resume, receipt and replica checks remain in force. Earlier setup failures are
+retained separately in `fixture-01` through `fixture-04` records.
+
+On initial runtime `7b36ccedd`, all **67 RPC owning tests pass**. Two new
+configuration tests refuse registration because a generated-only factory has no
+manually declared native operation. Runtime `a8f802d3c` now defers that declaration
+to configuration, compiles generated methods before admission, and explicitly
+refuses a factory that still has no native routes. The corresponding no-route
+negative assertion remains required.
+
+The first combined run is **invalid for integration-runtime qualification**.
+Its normal Cellar library was reused from the earlier baseline build and its
+dependency list does not contain `application/service/shared.rs`; the separate
+unit-test library does contain the candidate source. The observed 297 execution
+passes and ordinary adapter refusals cannot qualify `a8f802d3c`. The stale
+library, fingerprint, dependency list, executables and logs are retained, and
+only that checkout-owned normal-library fingerprint is invalidated for a
+verified rebuild. The routing unit also needs the same deployment compilation
+that normal node startup performs, before directly constructing its generation.
+No result is waived or attributed to the candidate from this run.
+
+Verified runtime `8197cc950` fixes generated method codec-policy lookup using
+both the full method and its compiled operation identity. All **70 owning
+configuration/routing/RPC checks pass**. The complete six-thread library passes
+**1,465 tests**, with zero failures and two existing ignores. That unit build uses
+Cellar opt-level 0, dependency opt-level 1, and enabled debug/overflow assertions;
+it is not an optimized-library or performance qualification. Its first attempt
+has 13 Unix-socket setup errors because the evidence directory exceeds macOS's
+socket path bound. The same executable passes with a short checkout-owned
+workspace-volume temporary root; the original failed record remains retained.
+
+The original optimized public driver on `8197cc950` passes **all four real-RustFS
+image/minimum profiles** (120.88 s). Two unchanged memory-store runs each fail
+extent/S3's original five-second source sequence 6: three sequential generated
+calls share that single parent budget. Later test-only `aa349703f`, with the
+byte-identical production library, passes the ordinary four-profile memory gate
+(70.29 s). Core-proof tracing and the isolated extent/S3 control also pass, but
+neither is a causal latency repair. Preserve the earlier failures and original
+compound request, IDs, deadlines and proofs. Joined diagnostic profiles report
+zero live Tokio tasks; this does not establish an exclusive cause for the timing
+variation.
+
+The public driver exercises real HTTP, normal node-owned native service routing,
+generated client/server code, durable reply replay, a cold-target typed refusal,
+retained restart and S3 source-proof outage with zero external requests. The
+normal source sequences and all correctness assertions remain unchanged.
+`182204b2f` additionally bounds service RPC path/argument and route-property bytes
+before scheduling I/O. A separate new source verifies oversized admission refuses
+without entering the service; it does not replace any original request.
+Test-only `8277e3270` gives the HTTP probe its owning execution-domain task and
+clock. Strict Clippy passes for the library and six affected integration targets;
+that source's optimized build is stopped before runtime qualification when the
+preserved namespace-admission test exposes partial configuration pinning.
+`4ffd01cdd` now prepares all definitions and validates cron before publishing
+configuration, with serialized admission and all existing mismatch checks. The
+original no-pinning, no-secret, typed-error and valid-retry assertions remain;
+only an assertion diagnostic is added. All **15 namespace tests now pass** on the
+final runtime, including that preserved no-partial-pinning assertion.
+
+The verified full execution sweep on `aa349703f` (runtime `8197cc950`) is
+**FAILED: 294 passed, three failed, two explicit ignores**. Its failures are: `enrollment_authority_loss_keeps_controller_alive`
+returns `NotReady` in materialized mode, and
+`rooted_group_controller_drives_tls_apply_and_bounded_retry` returns
+`Refused(Overloaded)`. `shared_group_fair_admission` observes one active-cell
+lease at the original terminal-release assertion expecting zero. All four
+requested fixture controls pass in that sweep. The same-source Fleet egress,
+generated RPC and uncertainty regressions pass **9/9**. The namespace target is
+**14 passed, one failed** at the original no-partial-pinning assertion; this is
+the real admission defect fixed in `4ffd01cdd`. The whole sweep remains failed;
+passing focused or isolated controls cannot waive those outcomes or establish
+the cause of the three execution failures.
+
+Final optimized runtime `4ffd01cdd` has a freshly built, verified normal
+library SHA-256 `b70eb166c14ba47476ab28faa9927aa050050054413afcc7782eb9803b70a23c`.
+The complete scoped campaign in `verified-10/final-gates-record.json` is
+**FAILED**; results are kept separate from the earlier runtime:
+
+| Final-source check | Result |
+| --- | --- |
+| Requested fixture controls, including normal admission | **4/4 pass** |
+| Namespace/registration target | **15/15 pass** |
+| Ordinary Fleet HTTP, generated RPC and failure provenance | **9/9 pass** |
+| Ordinary memory-store public driver | **4/4 profiles pass**, 74.92 s |
+| Actual RustFS public driver | **3/4 profiles pass**, whole function **FAILED**, 150.08 s |
+| Isolated probes for the three full-sweep failures | Enrollment and fair admission pass; extent TLS-controller admission fails. |
+
+The final real-store failure is extent/S3's **original source sequence 6**.
+Increment completes at 1,943 ms and GetCount at 3,227 ms cumulatively within the
+compound callback. Its third generated call has not returned when the original
+parent fails at 5,001 ms with `DeadlineExceeded`, ambiguous=true. The original
+three-call request, five-second deadline, IDs and uncertainty rule remain intact.
+This is not a passing S3 family or evidence that the earlier timing variation is
+fixed. The new oversized-service control passes in all four memory profiles and
+the three completed real profiles; it is not reached in failed extent/S3.
+
+A subsequent unchanged TLS-controller comparison fails on the frozen
+fixture-only main `1c8431a9c` executable with `Refused(Overloaded)` (1.85 s), then
+passes on the frozen candidate (2.32 s). The candidate's preceding isolated run
+fails the same way (0.88 s). These mixed outcomes neither identify an exclusive
+cause nor waive the failed full sweep or final campaign.
+
+Each public profile uses host-native in-process RF3, one SQL worker per voter and
+three ordinary slots/64 KiB. RustFS is the actual digest-pinned server with one
+CPU/2 GiB inside the owned three-CPU/5-GiB Colima VM. All seven protocol probes
+pass; that is backend preparation, not Cellar acceptance. The owned backend and
+VM stop successfully and join; failed voter roots, source snapshots, exact
+executables, hashes and logs remain retained. Independent Linux voters, load and
+disk loss are not qualified here.
+
+Canonical formatting/layout, native dependency checks, documentation checks and
+all 44 plan-tool/15 coverage-tool tests pass. The generated implementation index
+matches its source, and the partial API inventory validates 411 symbols. Full
+plan validation still fails on missing historical CG-01 evidence; no result is
+fabricated. All source archives, exact executable/library hashes, raw logs and
+failed roots remain under `CG-17-http-rpc-20261128-01` on the workspace volume.
+
+Full CG-17 acceptance, live streams/WebSockets, the complete managed-transition
+and recovery matrix, independent Linux voters, load and disk-loss qualification,
+default cutover and legacy removal remain gated. This focused follow-up does not
+close any of the 32 formal acceptance cases. PR #204 remains draft.
+
 ### CG-17 retirement, retained endpoints and seed expiry
 
 [PR #190](https://github.com/crabbuild/cellar/pull/190) follows merged #186 on
@@ -23693,79 +23859,3 @@ With both changes, 169 wire and cell-group library tests pass, including the
 updated origin-refusal cases. `native_cell_groups_execution` passes 294 of 297,
 leaving only the three outdated-premise cases, and strict all-target Clippy
 passes.
-
-
-## CG-17 HTTP, service and generated RPC adapters
-
-On 2026-11-28 the follow-up starts from main `1c8431a9c` (#203). A frozen
-optimized build reproduces all three reported execution-fixture failures:
-`command_expired_before_sql_dequeue_does_not_execute` (5.21 s),
-`retained_pending_producer_skips_resume_after_stale_observation` (1.99 s), and
-`rooted_retained_pending_producer_skips_resume_after_stale_observation` (1.98 s).
-Its executable SHA-256 is
-`fefa373b675b226f571cb396d69179f8e2911ac527b00e6658302be817459c89`.
-The red source, executable, exact logs and record remain in the checkout-owned
-`CG-17-http-rpc-20261128-01` qualification directory on the workspace volume.
-
-Physical group apply now uses an independent I/O lane. Holding its page sync
-therefore no longer establishes the intended callback-worker cut. The corrected
-fixtures also hold a real immutable SQL query callback, with an entered handshake
-and joined release. One additional queue slot and retained-operation item are reserved for that
-known fixture blocker, leaving exactly the original one application slot/item. The physical
-apply cut, original deadlines, overflow refusal, command identity, callback counts,
-stale-authority observations and receipt/replica assertions remain required.
-
-The adapter candidate is published in [draft PR #204](https://github.com/crabbuild/cellar/pull/204)
-and delivers bounded `Context::fetch`, declared service Fetch
-and Worker RPC, and generated typed cell clients/routers. External calls use the
-existing invocation-owned checkpoint/proof, original deadline, parked I/O and
-response handoff. The response body must finish inside the result bound and
-original budget. Service routes and typed catalog exposure/codec policy are
-immutable namespace inputs; service dispatch pins a nonzero generation matching
-the compiled source schema, with no current-generation fallback after retirement.
-Typed envelopes are validated before cold business construction, and entered
-handlers cannot forge a proven no-effects reply. Dropping an unpolled HTTP/service
-future cancels its owned external action; the proof/task still joins. RPC codec
-budgets inherit the original shared command deadline. Normal generated
-registration compiles operation contracts and uses the existing child intent,
-receipt and reconciliation path. Lost arbitrary HTTP effects remain uncertain;
-provider idempotency and reconciliation are application contracts.
-
-The corrected fixture source passes **4/4** exact controls against unchanged
-main `1c8431a9c`: normal admission (9.00 s), queued expiry (10.68 s), materialized
-stale reconciliation (10.29 s), and extent stale reconciliation (6.76 s).
-These are whole-test durations; request/fault-cut deadlines remain unchanged.
-The `fixture-05` executable SHA-256 is
-`fed584c457ba0b81f4bf6e4ff78f1d16bbdbd9d691454b827e92a09bf493d719`.
-The final cut uses the existing `sql_queue.started` observation to prove that
-reconciliation queued while publication has not started: physical apply releases
-its queue permit but shares the retained progress lease. Original stale-outcome,
-no-resume, receipt and replica checks remain in force. Earlier setup failures are
-retained separately in `fixture-01` through `fixture-04` records.
-
-On initial runtime `7b36ccedd`, all **67 RPC owning tests pass**. Two new
-configuration tests refuse registration because a generated-only factory has no
-manually declared native operation. Runtime `a8f802d3c` now defers that declaration
-to configuration, compiles generated methods before admission, and explicitly
-refuses a factory that still has no native routes. The corresponding no-route
-negative assertion remains required.
-
-The first combined run is **invalid for integration-runtime qualification**.
-Its normal Cellar library was reused from the earlier baseline build and its
-dependency list does not contain `application/service/shared.rs`; the separate
-unit-test library does contain the candidate source. The observed 297 execution
-passes and ordinary adapter refusals cannot qualify `a8f802d3c`. The stale
-library, fingerprint, dependency list, executables and logs are retained, and
-only that checkout-owned normal-library fingerprint is invalidated for a
-verified rebuild. The routing unit also needs the same deployment compilation
-that normal node startup performs, before directly constructing its generation.
-No result is waived or attributed to the candidate from this run.
-
-Verified combined qualification is pending. The public driver requires both image modes and both
-Quorum/S3 minima, real HTTP, normal node-owned native service routing, generated
-client/server code, durable reply replay, a cold-target typed refusal, retained
-restart and S3 source-proof outage with zero external requests. Request budgets
-remain five seconds. Full CG-17 acceptance, live streams/WebSockets, the complete
-managed-transition/recovery matrix, independent Linux voters, load and disk-loss
-qualification, default cutover and legacy removal remain gated. This focused
-follow-up does not close any of the 32 formal acceptance cases.
