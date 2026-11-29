@@ -474,6 +474,13 @@ pub(super) async fn cell_receipts(rooted: bool) -> Result<()> {
 #[path = "cell_group_sql_pool.rs"]
 mod pool;
 
+#[path = "cell_group_sql_settlement_delivery.rs"]
+mod settlement_delivery;
+
+pub(super) async fn settlement_delivery(rooted: bool, reconcile: bool) -> Result<()> {
+    settlement_delivery::qualify(rooted, reconcile).await
+}
+
 pub(super) async fn pool_admission(rooted: bool) -> Result<()> {
     pool::admission(rooted).await
 }

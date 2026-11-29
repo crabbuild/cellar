@@ -1018,6 +1018,10 @@ pub(super) async fn sql_pool_admission(rooted: bool) -> Result<()> {
     sql::pool_admission(rooted).await
 }
 
+pub(super) async fn sql_settlement_delivery(rooted: bool, reconcile: bool) -> Result<()> {
+    sql::settlement_delivery(rooted, reconcile).await
+}
+
 pub(super) async fn admission_refusal_observations(rooted: bool) -> Result<()> {
     sql::admission_refusal_observations(rooted).await
 }

@@ -16,6 +16,9 @@ const SERVICE: &str = "quorum-service";
 const CLASS: &str = "AdapterCell";
 static TRACE_IO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[path = "cell_group_egress_rpc_trace.rs"]
+pub(super) mod trace;
+
 struct Adapter {
     storage: Storage,
     router: Arc<dyn Cell>,
