@@ -141,7 +141,7 @@ impl Cell for Adapter {
                 }
                 "typed" => {
                     let client = generated::CounterClient::bind(&context, "CELLS", "target")?;
-                    let started = std::time::Instant::now();
+                    let started = cellar::asyncrt::instant();
                     eprintln!("CG17_TYPED_STEP increment begin");
                     let response = client
                         .increment(generated::IncrementRequest {
@@ -336,7 +336,8 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
     let address = listener.local_addr()?;
     let http_calls = Arc::new(AtomicUsize::new(0));
     let observed = http_calls.clone();
-    let server = tokio::spawn(async move {
+    let domain = cluster.fixtures[0].domain.clone();
+    let server = domain.spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await?;
             let mut request = Vec::new();
@@ -359,8 +360,7 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
         }
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
-    });
-    let domain = cluster.fixtures[0].domain.clone();
+    })?;
     let result = domain
         .run(async {
             let group = cluster.history;
@@ -400,7 +400,7 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                 let options = bindings::options(index as u64 + 1, minimum)?;
                 ensure!(options.timeout == Duration::from_secs(5));
                 last_request = Some((input.clone(), options.clone()));
-                let started = std::time::Instant::now();
+                let started = cellar::asyncrt::instant();
                 let response = source
                     .command(&operation, input.clone(), options.clone())
                     .await;
