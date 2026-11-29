@@ -24140,14 +24140,118 @@ preparation was sealed but still reported ambiguous. With balanced leaders,
 about two-thirds of writes are forwarded. Under this overload the
 deadline-aware refusal therefore does not yet give most callers the definite
 `Overloaded` that the [runtime contract](../../../../crates/cellar/durability/raft/cell_groups/README.md)
-describes. The `DeadlineExceeded` outcomes are writes the estimate admitted
-that then outlived the deadline.
+describes.
 
-Two runtime changes would make both refusals definite; neither is made here:
-the destination would report a controller-delivered non-ambiguous error as
-`RejectedBeforeAdmission`, and an exactly sealed preparation would restore the
+The leaders' operation timers place the other outcomes. In the 500 ms run, seven
+writes were prepared but never submitted, with no failed preparation: seven of
+the twelve refusals came after preparation, including six of the nine forwarded
+ones. In the 1000 ms run no leader settle failed, because the leader keeps
+settling past a caller's deadline, so most of the ten `DeadlineExceeded` writes
+outlived their callers and then committed; they are correctly ambiguous. Three
+preparations failed, one per node. Those can be writes that waited for SQL stage
+capacity after a definite group admission refusal and timed out. Such a write
+never entered SQL, but its ambiguity was set before staging, so it is also
+reported ambiguous. Routine stage refusals do not cause this alone: the 5000 ms
+run saw 266 with no ambiguous outcome.
+
+Two runtime changes make the deadline refusals themselves definite; the
+[next section](#definite-forwarded-and-sealed-deadline-refusals--2026-11-29)
+makes them. The destination reports a controller-delivered non-ambiguous error
+as `RejectedBeforeAdmission`, and an exactly sealed preparation restores the
 invocation's earlier ambiguity, as a remote rejection already does. Evidence:
 `r6-d5000`, `r6-d1000` and `r6-d500` under this checkout's ignored
+`.cellar/primitive-comparison/`.
+
+## Definite forwarded and sealed deadline refusals — 2026-11-29
+
+Source: main `c4b47e3b1` (#206) with this change, on branch
+`claude/cg17-definite-refusals`. The checks and the comparison below ran on the
+same change applied to `5316157df`, the #205 head; #206 changes SQL completion
+cleanup, not command dispatch or transport. Rerun on main, the new test passes in
+both image modes, and the routing optimization and execution targets pass 25 of
+25 and 299 of 299. Three of those cases pass only in isolation: the flaky
+`unrelated_follower_keeps_leader` with its known endpoint delta, one startup
+deadline, and a remote query's `Overloaded`.
+
+**Change.**
+
+- A forwarded write's destination now reports a definite error that its
+  controller delivers as `RejectedBeforeAdmission` instead of
+  `AdmittedOrUnknown` (`command_cell_transport.rs`). A command becomes ambiguous
+  when it enters SQL staging, only an exact seal of that preparation clears it,
+  and a response waiter's own expiry is always ambiguous. A definite delivered
+  error therefore proves that the attempt never entered SQL there or that its
+  preparation was sealed. The sender restores its earlier ambiguity, as for any
+  authenticated rejection, and may retry the same command within its deadline
+  and attempt bank.
+- An exact seal of an unsubmitted preparation now restores the invocation's
+  ambiguity from before that staging (`dispatch/command/mod.rs`). Both deadline
+  checks therefore refuse definitely, as the runtime contract says. The seal is
+  the proof [protocols](protocols.md) already requires: only a never-attempted
+  preparation can be sealed, under the same lock as every entering clone.
+- Unchanged: a stage admission refusal that installs no producer still keeps the
+  ambiguity set before staging, and the routing session keeps its conservative
+  submission mark after a seal; no route is retried after one.
+
+**Regression test.** `deadline_refusals_are_definite` in the routing
+optimization target holds one S3 write's archive publication to give the leader
+a settle sample S of about 1.2 s, then holds a second one so the group stays
+settling. A forwarded write with a 600 ms deadline is refused before
+preparation. A local write with a deadline above 3S passes that check; its
+callback is held until the estimate reaches the deadline, and the check after
+preparation seals it. Before the change both errors were
+`Execution(Refused(Overloaded))` with `ambiguous=true`, although replaying each
+command executed it once (values 2 and 3), so neither had committed. After the
+change both are definite in both image modes. The forwarded write's 4 refusals
+reach the sender as 4 rejections and no unconfirmed reply; the local refusal
+returns 3.5 s into its 4.5 s deadline.
+
+**Checks.** On the fixed tree, `native_cell_groups_routing_optimization` passes
+25 of 25 (13 ignored), `native_cell_groups_execution` 297 of 297 (2 ignored),
+`native_cell_groups_public` 8 of 8, `native_cell_groups_reads` 18 of 18 and the
+598 Raft library tests. In the full-target runs, eight cases failed during
+cluster setup on the managed CLI's 5-second `first-group standby` deadline, or
+with `NotReady` in the enrollment-authority-loss case, at host load 12–24 while
+the VM image built. All eight pass alone. Formatting, layout and documentation
+checks pass, as does strict Clippy on Rust 1.98.1 for the library and the
+eleven test targets that compile the changed fixtures.
+
+**Overload comparison.** The same harness and arms as the
+[previous section](#definite-refusals-in-the-primitive-load-harness--2026-11-28),
+with the image rebuilt from this tree (before: `84b5a95c3`):
+
+| Deadline | Image | Leader deadline refusals | Definite, retried and acknowledged | Definite rejections at senders | Unconfirmed forwarded replies | Ambiguous `Overloaded` | Ambiguous `DeadlineExceeded` | Workers ended ambiguous |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 5000 ms | before | 0 | 0 | 0 | 0 | 0 | 0 | 0 of 16 |
+| 5000 ms | after | 0 | 0 | 0 | 0 | 0 | 0 | 0 of 16 |
+| 1000 ms | before | 14 | 8 | 0 | 6 | 6 | 10 | 16 of 16 |
+| 1000 ms | after | 115 | 39 | 89 | 3 | 4 | 7 | 11 of 16 |
+
+At the default deadline all three windows now verify: 2,382 writes with exact
+readback and 45,133 reads, the first fully verified C16 case in these runs. The
+earlier control lost one read to read admission. At 1000 ms, forwarded refusals
+now reach their senders as definite rejections. There are more refusals because
+both the sender, within its attempt bank, and the load client retry a definite
+one. No write stayed refused when the window ended, and no readback observed a
+refused write's value. The 1000 ms readback did observe one unconfirmed write,
+`…write.4.147`, which had committed after its caller's deadline. That is exactly
+why the ambiguous outcomes stay ambiguous.
+
+Two sources of ambiguity remain at 1000 ms:
+
+- **Seven `DeadlineExceeded` writes** were admitted and then outlived their
+  callers. They are correctly ambiguous.
+- **Four ambiguous `Overloaded` writes**, three through unconfirmed forwarded
+  replies, come from SQL stage refusals that install no producer and carry no
+  capacity-wait hint. `prepare_when_applied` returns them at once, and they keep
+  the ambiguity that staging set. Making those definite would also cover
+  application errors from a failed stage, so it is left for a separate change.
+
+At 500 ms, host load (25, and 40 in a discarded first attempt) kept writes
+beyond the deadline before the estimate had samples to refuse them. The
+estimate made no refusals, and 15 of 16 workers timed out within the warmup.
+The estimate cannot protect a deadline below the group's normal settle time.
+Evidence: `r7-d5000`, `r7-d1000` and `r8-d500` under this checkout's ignored
 `.cellar/primitive-comparison/`.
 
 ## Wide populations on three constrained voters — 2026-11-28
@@ -24457,4 +24561,3 @@ performance (5) and configuration (2). The `native_cell_groups_reads` target
 only when run two at a time beside the matrix, and each passed alone. The 352
 perf Python tests pass. Not run: the remaining native targets, the other
 real-RustFS cases, workspace-wide Clippy and `cellar_internal_tests`.
-

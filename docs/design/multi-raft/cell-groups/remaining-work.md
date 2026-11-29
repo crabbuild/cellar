@@ -61,17 +61,13 @@ replaced. Its open items, in order:
    host. The per-group pending-read bank and read cohorts still refuse inside
    the group owner; their counters should stay at zero before that admission is
    moved.
-3. **Definite refusals stay ambiguous.** A local deadline-predicted refusal after
-   an exact cancellation proof keeps the attempt's sticky ambiguity, unlike the
-   remote rejection path, so clients cannot distinguish it from an unknown write.
-   A forwarded attempt records the routing session's previous `submitted` mark
-   and the invocation's ambiguity, and restores both only on an authenticated
-   rejection. The local path would need the same pair, recorded before
-   preparation and restored only after `cancel_unsubmitted` seals the exact
-   preparation, plus formal cases showing that no archive or event registration
-   made during preparation outlives the seal. Forwarded refusals that end
-   ambiguous are the other half of the same gap: item 5 under the earlier
-   campaign below.
+3. **Remeasure ambiguity with definite refusals.** This matrix ran before
+   forwarded and sealed deadline refusals became
+   [definite](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29),
+   so it does not show which of its ambiguous outcomes that change settles.
+   Writes that outlived their deadline after admission stay ambiguous either
+   way. Repeat the C16 and `cell` cases on the merged source; stage-refused
+   writes are item 5 under the earlier campaign below.
 4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
    WebSocket and Container are not driven by the scale harness yet.
 5. **A namespace starts with at most 128 groups.** The first directory mutation
@@ -122,15 +118,16 @@ group apply. The priorities supported by that evidence are:
    lazily, retain log entries until the durable root covers them, and replay on
    restart. Archive publication, receipt reads and recovery must then distinguish
    the applied root from the durable one.
-5. **Make forwarded and sealed deadline refusals definite.** The load harness
-   now [records definite refusals and retries the same write](progress.md#definite-refusals-in-the-primitive-load-harness--2026-11-28).
-   Under sustained C16 overload, every leader-local refusal before preparation
-   was definite and its retry acknowledged. Every forwarded refusal returned as
-   an unconfirmed reply and ended ambiguous, as did one sealed refusal after
-   preparation; at a 1000 ms deadline all 16 workers ended ambiguous. Report a
-   controller-delivered non-ambiguous error as `RejectedBeforeAdmission` at the
-   destination and restore the earlier ambiguity after an exact seal, then
-   repeat the comparison.
+5. **Make stage-refused writes definite.** Deadline refusals are now
+   [definite for forwarded and sealed writes](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29),
+   and the load harness [retries a definite refusal with the same write](progress.md#definite-refusals-in-the-primitive-load-harness--2026-11-28).
+   At a 1000 ms C16 deadline, 89 forwarded refusals reached their senders as
+   rejections, and 11 of 16 workers ended ambiguous instead of 16. Four of the
+   remaining ambiguous writes are SQL stage refusals that install no producer
+   and carry no capacity-wait hint; they keep the ambiguity set before staging.
+   Decide which stage failures prove that no producer exists, including
+   application errors, before restoring their earlier ambiguity. The other
+   seven outlived their callers after admission and stay ambiguous.
 6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);

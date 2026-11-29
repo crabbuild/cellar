@@ -99,7 +99,9 @@ A definitive owner capacity refusal before append may retire a preparation only
 with an exact preparation-bound rejection proof. Issuing that proof irreversibly
 seals every clone against later submission, even after capacity returns. A generic
 queue error, lost response or same-term receipt absence proves nothing about an
-earlier attempt. Remember an accepted preparation's original position/digest;
+earlier attempt. The seal settles only the uncertainty its preparation added: the
+invocation returns to its ambiguity before staging, so a refusal sealed this way is
+definite, and a destination reports it to the sender as a rejection. Remember an accepted preparation's original position/digest;
 returning that acceptance again grants no commit or current authority. Keep raw
 byte submission closed once the owner receives prepared SQL work so queued raw
 retries cannot bypass the seal. A proof for another engine, cell or replacement

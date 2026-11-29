@@ -33,8 +33,11 @@ pub struct CellCommandRequest {
 #[derive(Debug)]
 pub struct CellCommandError {
     pub command: CommandId,
-    /// Conservatively sticky after SQL entry. Definitive resolution is returned
-    /// separately; an error is never a non-commit proof. Retry the same identity.
+    /// Set when the command enters SQL staging or is sent to a destination, and
+    /// kept unless an exact seal of that preparation or the destination's
+    /// authenticated rejection restores the ambiguity of earlier attempts. A
+    /// definite error therefore means this command did not commit; retry an
+    /// ambiguous one with the same identity. Commits are returned separately.
     pub ambiguous: bool,
     pub cause: Box<CellDispatchError>,
 }
@@ -144,6 +147,9 @@ struct Origin {
     // Only a positive worker observation can populate this per-invocation
     // hint. It retains no image pin or authority and never resolves a command.
     pending_view: Option<(Term, CellVersion)>,
+    // Ambiguity before this preparation entered SQL staging. An exact seal
+    // settles only the uncertainty that this staging added.
+    prior_ambiguity: bool,
 }
 
 /// The controller retains this non-cloneable invocation across waiter cancellation.
@@ -667,6 +673,7 @@ impl CellCommandInvocation {
         self.session
             .mark_submitted(attempt)
             .map_err(CellDispatchError::Routing)?;
+        let prior_ambiguity = self.ambiguous;
         self.ambiguous = true;
         self.origin = Some(Origin {
             runtime: runtime.clone(),
@@ -678,6 +685,7 @@ impl CellCommandInvocation {
             prepared: None,
             submitted: false,
             pending_view: None,
+            prior_ambiguity,
         });
         let command = self.command_attempt(
             self.origin
@@ -915,7 +923,11 @@ impl CellCommandInvocation {
             Ok(()) | Err(ExecutionError::Uncertain) => (),
             Err(error) => return Err(CellDispatchError::Execution(error)),
         }
-        self.origin = None;
+        // That proof settles only the uncertainty this preparation's staging
+        // added. Uncertainty retained from an earlier attempt stays.
+        if let Some(origin) = self.origin.take() {
+            self.ambiguous = origin.prior_ambiguity;
+        }
         Ok(CellCommandSubmission::Rejected)
     }
 
