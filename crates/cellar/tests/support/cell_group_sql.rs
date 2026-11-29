@@ -719,7 +719,7 @@ pub(crate) use controller::{
 pub(crate) use controller_commands::{
     background_admission, capacity_queue_refusal, capacity_terminal_refusals,
     capacity_wait_shutdown, command_admission_starts_before_poll, command_waits_for_apply,
-    command_waits_for_capacity, owned_command_failure, owned_commands,
+    command_waits_for_capacity, owned_command_failure, owned_commands, sealed_deadline_refusal,
 };
 
 pub(super) async fn commands_over_tcp(rooted: bool) -> Result<()> {

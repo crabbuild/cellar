@@ -281,6 +281,12 @@ impl CellSqlPrepared {
         }))
     }
 
+    /// Whether committed root checkpoints of this RPC invocation precede this
+    /// final preparation, so that its seal leaves the invocation ambiguous.
+    pub(crate) fn follows_checkpoint(&self) -> bool {
+        self.prepared.follows_checkpoint()
+    }
+
     pub fn term(&self) -> cellar_logic::consensus::Term {
         self.prepared.term()
     }

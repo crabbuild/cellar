@@ -1214,8 +1214,8 @@ impl State {
             // its response waiter expires, so a generic error is never a
             // rejection. A delivered definite error is one: a command becomes
             // ambiguous when it is offered to SQL staging, only a refusal before
-            // enqueue or an exact seal of that preparation clears it, and a
-            // waiter's own expiry is ambiguous.
+            // enqueue or an exact seal of a preparation after no committed RPC
+            // checkpoint clears it, and a waiter's own expiry is ambiguous.
             disposition = MutationDisposition::AdmittedOrUnknown;
             call.response().await.map_err(|error| {
                 if !error.ambiguous {

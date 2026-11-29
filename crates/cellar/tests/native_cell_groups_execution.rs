@@ -544,6 +544,11 @@ async fn controller_owned_commands_join_accepted_shutdown() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn controller_deadline_refusal_is_definite_only_after_its_seal() -> Result<()> {
+    runtime_fixture::sealed_deadline_refusal().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn controller_owned_commands_release_completed_callback_errors() -> Result<()> {
     runtime_fixture::owned_command_failure(false).await
 }

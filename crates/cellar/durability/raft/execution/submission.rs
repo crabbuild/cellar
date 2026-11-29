@@ -33,6 +33,9 @@ pub struct CellPreparedCommand {
     term: Term,
     group: GroupHistory,
     submission: Arc<Submission>,
+    // A final RPC preparation staged after root checkpoints of its invocation.
+    // Those transactions stay committed whatever happens to this one.
+    after_checkpoint: bool,
 }
 
 /// This preparation was sealed before append. It is not a claim about other
@@ -67,7 +70,20 @@ impl CellPreparedCommand {
                 engine,
                 decision: Mutex::new(Decision::Open),
             }),
+            after_checkpoint: false,
         }
+    }
+
+    pub(super) fn after_checkpoints(mut self, prior_steps: u64) -> Self {
+        self.after_checkpoint = prior_steps != 0;
+        self
+    }
+
+    /// Whether earlier root checkpoints of this RPC invocation committed before
+    /// this final preparation. Sealing it then excludes only this proposal, so
+    /// the seal cannot prove that the invocation committed nothing.
+    pub(crate) fn follows_checkpoint(&self) -> bool {
+        self.after_checkpoint
     }
 
     pub(super) fn with_log_reservation(

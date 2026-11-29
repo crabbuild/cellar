@@ -104,7 +104,10 @@ invocation returns to its ambiguity before staging, so a refusal sealed this way
 definite, and a destination reports it to the sender as a rejection. A stage
 refused before enqueue, by its busy writer, an admission bank or a full worker
 queue, reached no worker and returns to the same earlier ambiguity. A worker's
-stage error does not, because it may follow application entry. Remember an accepted preparation's original position/digest;
+stage error does not, because it may follow application entry. A final RPC
+preparation staged after committed root checkpoints of its invocation stays
+ambiguous when sealed, because those checkpoints and the child calls they
+authorized outlive its seal. Remember an accepted preparation's original position/digest;
 returning that acceptance again grants no commit or current authority. Keep raw
 byte submission closed once the owner receives prepared SQL work so queued raw
 retries cannot bypass the seal. A proof for another engine, cell or replacement
