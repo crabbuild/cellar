@@ -862,27 +862,9 @@ impl Storage {
     pub fn alarm_diagnostics(&self) -> Result<Option<AlarmDiagnostics>> {
         if self.is_raft() {
             self.data_scope()?;
-            return Ok(crate::storage::raft_alarm_counters()?.map(
-                |(due_ms, attempts, retry, counted_retry, claimed)| AlarmDiagnostics {
-                    due_ms,
-                    attempts: Some(attempts),
-                    retry,
-                    counted_retry,
-                    claimed: Some(claimed),
-                },
-            ));
+            return crate::storage::raft_alarm_counters();
         }
-        Ok(
-            crate::storage::alarm_counters(self.scope()?)?.map(|(due_ms, retry, counted_retry)| {
-                AlarmDiagnostics {
-                    due_ms,
-                    attempts: None,
-                    retry,
-                    counted_retry,
-                    claimed: None,
-                }
-            }),
-        )
+        crate::storage::alarm_counters(self.scope()?)
     }
 
     pub fn set_alarm(&self, at_ms: i64) -> Result<()> {

@@ -161,12 +161,21 @@ fn alarm_failures_commit_backoff_and_exhaust_only_counted_failures() -> Result<(
 #[test]
 fn alarm_counters_report_claims_failures_and_held_leases() -> Result<()> {
     let db = Connection::open_in_memory()?;
+    let counters = |due_ms, attempts, retry, counted_retry, claimed| {
+        Some(crate::application::storage::AlarmDiagnostics {
+            due_ms,
+            attempts: Some(attempts),
+            retry,
+            counted_retry,
+            claimed: Some(claimed),
+        })
+    };
     assert_eq!(alarm_counters(&db)?, None);
     // Other callback reasons never appear as the alarm's counters.
     arm(&db, "queue", 50_000)?;
     assert_eq!(alarm_counters(&db)?, None);
     arm(&db, "alarm", 10)?;
-    assert_eq!(alarm_counters(&db)?, Some((10, 0, 0, 0, false)));
+    assert_eq!(alarm_counters(&db)?, counters(10, 0, 0, 0, false));
     let first = due(&db, 10)?.unwrap();
     assert_eq!(first.reason, "alarm");
     assert!(claim(&db, &first, 10)?);
@@ -174,11 +183,11 @@ fn alarm_counters_report_claims_failures_and_held_leases() -> Result<()> {
     let leased_until = 10 + first.lease_ms;
     assert_eq!(
         alarm_counters(&db)?,
-        Some((i64::try_from(leased_until)?, 1, 0, 0, true))
+        counters(i64::try_from(leased_until)?, 1, 0, 0, true)
     );
     assert_eq!(visible_alarm(&db, Some(first.generation))?, None);
     assert!(retry_failed(&db, &first, leased_until, 10, true)?);
-    assert_eq!(alarm_counters(&db)?, Some((2_010, 1, 1, 1, false)));
+    assert_eq!(alarm_counters(&db)?, counters(2_010, 1, 1, 1, false));
     let second = due(&db, 2_010)?.unwrap();
     assert!(claim(&db, &second, 2_010)?);
     complete(&db, &second, 2_010 + second.lease_ms)?;
