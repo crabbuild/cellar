@@ -217,23 +217,38 @@ pub(super) async fn exercise(
                 // The application command is admitted and awaiting actual S3
                 // I/O. Install only the other voter's new authenticated endpoint.
                 view.resume.notify_one();
+                // Since cold-node discovery (#186), an inspection that races
+                // this installation may start one bounded endpoint discovery.
+                // Account for the probe's own work apart from the command's.
+                let probing = work(cluster)?;
                 loop {
                     ensure!(!done.load(Ordering::Acquire), "inflight command finished while its archive proof was held");
                     if cluster.managed.hosts[INGRESS].inspect_peer_node(current.node, cut.revision(), TIMEOUT).await.is_ok() { break; }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
+                let probed = work(cluster)?;
                 ensure!(cluster.managed.peers[0] == leader && callbacks.load(Ordering::Acquire) == before_callbacks + 1);
                 eprintln!("ENDPOINT_INFLIGHT_CUT {}", serde_json::json!({"caller": caller, "extents": rooted, "event": "follower_accepted_while_admitted_s3_held", "command": format!("{:?}", selected.id), "callbacks": callbacks.load(Ordering::Acquire), "retained_s3": cluster.managed.hosts[0].resource_usage().host.controller.retained_s3, "selected_leader_unchanged": true, "membership_revision": format!("{revision:?}"), "directory": hex::encode(before_view.digest())}));
                 release.archive();
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>((probing, probed))
             }).await.context("unrelated endpoint update within original command deadline")?
         };
         let (result, changed) = tokio::join!(pending, change);
         let result = result.with_context(|| format!("inflight {caller} after follower endpoint acceptance, cut={changed:?}, command={:?}, before={before:?}, after={:?}, callbacks={}", selected.id, work(cluster), callbacks.load(Ordering::Acquire)))?;
-        changed?;
+        let (probing, probed) = changed?;
         ensure!(tokio::time::Instant::now() < deadline);
         let after = work(cluster)?;
-        let delta: Vec<_> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        let probe: Vec<_> = probed.iter().zip(probing).map(|(a, b)| a - b).collect();
+        ensure!(
+            probe[..4] == [0, 0, 0, 0] && probe[4..].iter().all(|work| *work <= 1),
+            "endpoint inspection probe work={probe:?}"
+        );
+        let delta: Vec<_> = after
+            .iter()
+            .zip(before)
+            .zip(&probe)
+            .map(|((a, b), probe)| a - b - probe)
+            .collect();
         ensure!(
             delta[0] == 1 && (1..=4).contains(&delta[1]) && delta[2..] == [0, 0, 0, 0, 0],
             "inflight endpoint routing work={delta:?}"
