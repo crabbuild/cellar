@@ -148,11 +148,14 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
         )?;
         // Hold append before commitment, then occupy SQL. Committed apply has
         // its independent lane and can finish without this callback returning.
-        *gate.log_sync_prefix.lock().unwrap() = Some(fixture.cluster._root.path().join("node-0"));
-        let append_release = gate.arm(files::HOLD_SYNC);
+        let append_gate = fixture.cluster.voters[0].gate.clone();
+        let called = calls.clone();
+        *append_gate.sync_when.lock().unwrap() =
+            Some(Arc::new(move || called.load(Ordering::Acquire) != 0));
+        let append_release = append_gate.arm(files::HOLD_SYNC);
         let mut call = Box::pin(controllers[0].command(invocation, options.clone())?.response());
         tokio::select! {
-            entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()) => {
+            entered = tokio::time::timeout(Duration::from_secs(5), append_gate.entered.notified()) => {
                 entered.with_context(|| format!("append sync did not enter: callbacks={}", calls.load(Ordering::Acquire)))?;
             }
             outcome = &mut call => anyhow::bail!("command returned before append: {}", outcome.err().map_or_else(|| "unexpected success".into(), |e| format!("{e:?}"))),
