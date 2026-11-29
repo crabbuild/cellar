@@ -96,6 +96,13 @@ report unresolved private-publication attempts and their receipt/authority phase
 They distinguish an unchanged checkpoint from missing receipt or authority
 readiness. These traces describe an attempt, not whether a mutation committed.
 
+Trace target `cellar::raft::native_callbacks` records, at debug level, how each
+admitted native callback (alarm, Queue or other durable work) settled on its
+node, with its cell: the private result code, or the error and its ambiguity.
+Discovery drops callback responses, so this is the only record of a callback
+refused before its claim, which leaves the installed work unchanged. An
+ambiguous failure does not establish that the callback's effects did not commit.
+
 ## Event-delivery observations
 
 ### Host counters and histograms
