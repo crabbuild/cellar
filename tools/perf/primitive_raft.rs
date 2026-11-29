@@ -147,12 +147,8 @@ pub async fn run() -> Result<()> {
         );
         shared.controller.max_callbacks = slots;
     }
-    // Physical apply is bounded blocking work admitted by the SQL pool's apply
-    // bank, not a SQL worker thread. Let all three groups apply in parallel, so
-    // one group's syncs overlap another's and their root writes can share one
-    // persistence cohort. Matched experiments may limit this on the same
-    // executable.
-    shared.controller.max_parallel_apply = shared.controller.max_groups;
+    // The shared limits let every group apply in parallel. Matched experiments
+    // may limit this on the same executable.
     if let Ok(value) = std::env::var("CELLAR_PERF_MAX_PARALLEL_APPLY") {
         let parallel: usize = value.parse().context("CELLAR_PERF_MAX_PARALLEL_APPLY")?;
         ensure!(
