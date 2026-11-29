@@ -159,7 +159,7 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         }));
         let append_release = append_gate.arm(files::HOLD_SYNC);
         let mut call = Box::pin(controllers[0].command(invocation, options.clone())?.response());
-        tokio::select! {
+        cellar::asyncrt::select! {
             entered = tokio::time::timeout(Duration::from_secs(5), append_gate.entered.notified()) => {
                 entered.with_context(|| format!("applied-root sync did not enter: callbacks={}", calls.load(Ordering::Acquire)))?;
             }
