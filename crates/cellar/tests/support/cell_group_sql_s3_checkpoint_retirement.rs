@@ -26,6 +26,25 @@ impl Cell for CheckpointCell {
     }
 }
 
+async fn published(
+    controller: &CellGroupController,
+    history: GroupHistory,
+    index: LogIndex,
+) -> Result<()> {
+    loop {
+        let status = controller
+            .archive_status(history)?
+            .context("archive status")?;
+        if status
+            .published
+            .is_some_and(|m| m.position().index >= index)
+        {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: bool) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let resumed = Arc::new(AtomicUsize::new(0));
@@ -198,6 +217,12 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         anyhow::ensure!(
             checkpoint.cell().version.sequence.get() == 2 && resumed.load(Ordering::Acquire) == 0
         );
+        let handoff_progressed = matches!(
+            tokio::time::timeout(Duration::from_secs(2), published(
+                &controllers[0], route.history, checkpoint.cell().last_mutation.index,
+            )).await,
+            Ok(Ok(()))
+        );
         let charged = inventory.usage()?;
         let release = gate.arm(files::HOLD_EXTENT_READ);
         let checking = inventory.clone();
@@ -217,17 +242,7 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         // satisfying this oracle. This must be the actual S3 input-proof lane.
         let progressed = matches!(
             tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let status = controllers[0]
-                        .archive_status(route.history)?
-                        .context("archive status")?;
-                    if status.published.is_some_and(|m| {
-                        m.position().index >= checkpoint.cell().last_mutation.index
-                    }) {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    tokio::task::yield_now().await;
-                }
+                published(&controllers[0], route.history, checkpoint.cell().last_mutation.index).await
             })
             .await,
             Ok(Ok(()))
@@ -284,6 +299,8 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
                 && charge.workspace_bytes == charged.workspace_bytes,
             "retirement refunded workspace admission"
         );
+        anyhow::ensure!(handoff_progressed,
+            "S3 checkpoint proof waited for the SQL owner's handoff");
         anyhow::ensure!(
             progressed,
             "S3 checkpoint proof waited for independent private retirement"
