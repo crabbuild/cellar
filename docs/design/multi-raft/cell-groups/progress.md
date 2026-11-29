@@ -23693,3 +23693,45 @@ With both changes, 169 wire and cell-group library tests pass, including the
 updated origin-refusal cases. `native_cell_groups_execution` passes 294 of 297,
 leaving only the three outdated-premise cases, and strict all-target Clippy
 passes.
+
+
+## CG-17 HTTP, service and generated RPC adapters
+
+On 2026-11-28 the follow-up starts from main `1c8431a9c` (#203). A frozen
+optimized build reproduces all three reported execution-fixture failures:
+`command_expired_before_sql_dequeue_does_not_execute` (5.21 s),
+`retained_pending_producer_skips_resume_after_stale_observation` (1.99 s), and
+`rooted_retained_pending_producer_skips_resume_after_stale_observation` (1.98 s).
+Its executable SHA-256 is
+`fefa373b675b226f571cb396d69179f8e2911ac527b00e6658302be817459c89`.
+The red source, executable, exact logs and record remain in the checkout-owned
+`CG-17-http-rpc-20261128-01` qualification directory on the workspace volume.
+
+Physical group apply now uses an independent I/O lane. Holding its page sync
+therefore no longer establishes the intended callback-worker cut. The corrected
+fixtures also hold a real immutable SQL query callback, with an entered handshake
+and joined release. One additional admission slot is reserved for that known
+fixture blocker, leaving exactly the original one application slot. The physical
+apply cut, original deadlines, overflow refusal, command identity, callback counts,
+stale-authority observations and receipt/replica assertions remain required.
+
+The adapter candidate delivers bounded `Context::fetch`, declared service Fetch
+and Worker RPC, and generated typed cell clients/routers. External calls use the
+existing invocation-owned checkpoint/proof, original deadline, parked I/O and
+response handoff. The response body must finish inside the result bound and
+original budget. Service routes and typed catalog exposure/codec policy are
+immutable namespace inputs; service dispatch pins a nonzero generation matching
+the compiled source schema, with no current-generation fallback after retirement.
+Typed envelopes are validated before cold business construction; normal generated
+registration compiles operation contracts and uses the existing child intent,
+receipt and reconciliation path. Lost arbitrary HTTP effects remain uncertain;
+provider idempotency and reconciliation are application contracts.
+
+Qualification is pending. The public driver requires both image modes and both
+Quorum/S3 minima, real HTTP, normal node-owned native service routing, generated
+client/server code, durable reply replay, a cold-target typed refusal, retained
+restart and S3 source-proof outage with zero external requests. Request budgets
+remain five seconds. Full CG-17 acceptance, live streams/WebSockets, the complete
+managed-transition/recovery matrix, independent Linux voters, load and disk-loss
+qualification, default cutover and legacy removal remain gated. This focused
+follow-up does not close any of the 32 formal acceptance cases.

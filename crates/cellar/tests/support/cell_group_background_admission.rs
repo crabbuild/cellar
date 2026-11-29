@@ -18,7 +18,14 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
                 Ok(value.to_be_bytes().to_vec())
             })?,
     );
-    let (mut fixture, route, cell, _) = Box::pin(registered::setup(false, &class)).await?;
+    let (mut fixture, route, cell, _) = Box::pin(registered::setup_in_with_queue(
+        false,
+        &class,
+        tempfile::tempdir()?,
+        Arc::new(DirectFileSystem),
+        2,
+    ))
+    .await?;
     let faults = physical::Faults::new(
         fixture.cluster._root.path().join("extra-31-node-0/pages"),
         None,
@@ -75,6 +82,10 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
     assert_eq!(held.queued_or_running, 0);
     assert_eq!(owner.usage().retained_commands, 0);
 
+    let callback = callback_gate::Gate::enter(&fixture, route.history, &cell).await?;
+    let held = pool.usage()?;
+    assert_eq!(held.queued_or_running, 1);
+    assert_eq!(held.limits.queue_per_worker - held.queued_or_running, 1);
     let dispatcher = CellGroupDispatcher::new(
         &fixture.cluster.domain,
         fixture.cluster.directory.clone(),
@@ -113,7 +124,7 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
         options.clone(),
     )?;
     controller::wait_for(async || {
-        Ok(pool.usage()?.queued_or_running == 1 && owner.usage().retained_commands == 1)
+        Ok(pool.usage()?.queued_or_running == 2 && owner.usage().retained_commands == 1)
     })
     .await?;
     assert_eq!(calls.load(Ordering::Acquire), 0);
@@ -144,11 +155,12 @@ pub(crate) async fn run(expire: bool) -> Result<()> {
             error.cause.as_ref(),
             CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
         ));
-        assert_eq!(pool.usage()?.queued_or_running, 1);
+        assert_eq!(pool.usage()?.queued_or_running, 2);
         None
     } else {
         Some(call)
     };
+    callback.release().await?;
     release.send(())?;
     controller::applied(&fixture, background, accepted.position.index).await?;
     let committed = match pending {

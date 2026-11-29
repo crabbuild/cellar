@@ -1269,7 +1269,10 @@ impl RaftClass {
         {
             return None;
         }
-        let command = self.commands.get(operation)?;
+        let (operation, command) = self.commands.get_key_value(operation).or_else(|| {
+            self.commands
+                .get_key_value(&super::native_rpc::binding_operation(operation))
+        })?;
         match &command.handler {
             CommandHandler::NativeCellRpc { .. } | CommandHandler::NativeFetch => {
                 self.contract(operation)
@@ -1547,6 +1550,32 @@ impl RaftClass {
             class.bind_command_manifest();
         }
         class
+    }
+
+    pub(in crate::application) fn configured_rpc(
+        &self,
+        configuration: &super::AdmittedCellConfiguration,
+    ) -> Result<Self, RegistrationError> {
+        let mut class = self.clone_definition();
+        for (method, _) in configuration.rpc.methods(&self.name) {
+            let operation = super::native_rpc::binding_operation(method);
+            let digest =
+                super::native_rpc::binding_digest(method, configuration.rpc.configuration_digest());
+            // A generated method may not shadow an explicitly declared operation.
+            class.validate_new(&operation, digest)?;
+            class.commands.insert(
+                operation,
+                Command {
+                    digest,
+                    handler: CommandHandler::NativeCellRpc {
+                        method: method.into(),
+                        json_only: false,
+                    },
+                },
+            );
+        }
+        class.bind_command_manifest();
+        Ok(class.configured_cell(configuration))
     }
 
     pub(crate) fn event_source_configuration(

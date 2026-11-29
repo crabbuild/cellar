@@ -109,11 +109,19 @@ pub(crate) async fn committed_apply_reuses_verified_preview() -> Result<()> {
 }
 
 pub(super) fn pool(fixture: &RuntimeCluster, node: usize) -> Result<CellGroupSqlPool> {
+    pool_with_queue(fixture, node, 1)
+}
+
+pub(super) fn pool_with_queue(
+    fixture: &RuntimeCluster,
+    node: usize,
+    queue_per_worker: usize,
+) -> Result<CellGroupSqlPool> {
     Ok(CellGroupSqlPool::start(
         &fixture.cluster.voters[node].log,
         CellSqlLimits {
             workers: 1,
-            queue_per_worker: 1,
+            queue_per_worker,
             max_pending_cells: 1,
             group_pending_cells: 1,
             node_bytes: 1024 * 1024 * 1024,

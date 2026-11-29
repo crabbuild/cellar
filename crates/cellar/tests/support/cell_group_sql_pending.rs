@@ -209,8 +209,10 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
             Ok(b"retained-result".to_vec())
         },
     )?);
-    let (mut fixture, route, a, b) =
-        Box::pin(registered::setup_in(rooted, &class, root, filesystem)).await?;
+    let (mut fixture, route, a, b) = Box::pin(registered::setup_in_with_queue(
+        rooted, &class, root, filesystem, 2,
+    ))
+    .await?;
     let (pool, applier) = fixture.appliers[&(0, route.history)].clone();
     let runtime = fixture.runtimes[0].clone();
     // As in the pipeline fixture, stage B through the native verification
@@ -313,6 +315,7 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
         result = &mut applying => anyhow::bail!("held B apply finished: {:?}", result.err()),
         result = tokio::time::timeout(Duration::from_secs(5), started) => result??,
     }
+    let callback = callback_gate::Gate::enter(&fixture, route.history, &a).await?;
     let before = fixture.cluster.voters[0].log.performance_snapshot();
     let mut settlement = Box::pin(invocation.settle());
     cellar::asyncrt::select! {
@@ -320,8 +323,9 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
         result = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let usage = pool.usage()?;
-                // Include the existing independent completion reservation.
-                if usage.queued_or_running + usage.completion_reservations == 2 { break; }
+                // One callback blocker, one queued reconciliation, and the
+                // existing independent physical completion reservation.
+                if usage.queued_or_running == 2 && usage.completion_reservations == 1 { break; }
                 tokio::task::yield_now().await;
             }
             Ok::<_, anyhow::Error>(())
@@ -353,6 +357,7 @@ pub(crate) async fn stale_pending_progress(rooted: bool) -> Result<()> {
     .await
     .context("new term persisted while old reconciliation remains queued")??;
     anyhow::ensure!(original.check().is_err() && held.is_empty());
+    callback.release().await?;
     drop(release);
     let applied_b = applying.await?;
     let error = settlement

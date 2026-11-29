@@ -8,6 +8,26 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
+Current follow-up is based on main `1c8431a9c` (#203). The
+[HTTP/service/generated-RPC delivery](progress.md#cg-17-http-service-and-generated-rpc-adapters)
+keeps the three reproduced fixture failures and original request deadlines as
+explicit gates. Its next priorities are:
+
+1. Qualify the corrected SQL worker cuts and bounded ordinary HTTP, declared
+   service Fetch/RPC and generated RPC adapters, including source-proof refusal,
+   durable replies and retained restart. Candidate checks are still pending.
+2. Complete each primitive's combined managed lifecycle and recovery contracts:
+   leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
+   reclamation and fenced zero-quorum recovery.
+3. Run the unchanged full public suite and independent Linux-voter load, crash
+   and disk-loss matrix. Formal CG-17's 32 cases and its complete coverage ledger
+   remain mandatory; focused adapter passes cannot substitute for them.
+4. Cut over public defaults and remove legacy paths only after those release
+   gates pass on the same source. Performance work below remains separately
+   source-scoped.
+
+### Earlier constrained performance campaign
+
 The [2026-11-28 constrained verification](progress.md#constrained-colima-quorum-verification-on-main-4ea355ce1--2026-11-28)
 of main `4ea355ce1` used three 1-vCPU/2-GiB RF3 voters, three groups and real
 RustFS. Every completed SQL/KV/Queue window verified, the managed daemon fault

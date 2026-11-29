@@ -46,6 +46,7 @@ pub(crate) struct NativeCellConfiguration {
     pub(crate) queue_bindings: Vec<NativeQueueBinding>,
     pub(crate) queue_consumers: Vec<crate::protocol::QueueConsumerConfig>,
     pub(crate) stream_bindings: Vec<crate::application::event_stream::BindingConfig>,
+    pub(crate) services: Vec<(String, String, Option<String>)>,
     pub(crate) crons: Vec<String>,
     pub(crate) cron_history: Option<crate::application::cron::HistoryConfiguration>,
 }
@@ -91,6 +92,8 @@ impl NativeCellConfiguration {
 
 #[derive(Clone)]
 pub(in crate::application) struct AdmittedCellConfiguration {
+    pub(in crate::application) services: Vec<(String, String, Option<String>)>,
+    pub(in crate::application) rpc: Arc<crate::application::rpc::Catalog>,
     pub(in crate::application) workflow_bindings: Arc<BTreeMap<String, NativeWorkflowBinding>>,
     pub(in crate::application) script: String,
     pub(in crate::application) vars: Arc<BTreeMap<String, String>>,
@@ -372,6 +375,8 @@ impl AdmittedCellConfiguration {
             return Err(RegistrationError::Limit);
         }
         Ok(Self {
+            services: Vec::new(),
+            rpc: Arc::new(crate::application::rpc::Catalog::new()),
             workflow_bindings: Arc::new(workflow_bindings),
             script: options.script_name.clone(),
             vars: Arc::new(vars),
@@ -387,9 +392,50 @@ impl AdmittedCellConfiguration {
         })
     }
 
+    pub(in crate::application) fn with_adapters(
+        mut self,
+        services: &[(String, String, Option<String>)],
+        rpc: &crate::application::rpc::Catalog,
+    ) -> Result<Self, RegistrationError> {
+        if services.len() > 256 {
+            return Err(RegistrationError::Limit);
+        }
+        let mut names = BTreeSet::new();
+        let mut bytes = 0usize;
+        for (binding, script, entrypoint) in services {
+            if binding.is_empty()
+                || script.is_empty()
+                || [
+                    Some(binding.as_str()),
+                    Some(script.as_str()),
+                    entrypoint.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| {
+                    value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
+                })
+                || !names.insert(binding.clone())
+            {
+                return Err(RegistrationError::Invalid("Raft service binding"));
+            }
+            bytes += binding.len() + script.len() + entrypoint.as_ref().map_or(0, String::len);
+        }
+        if bytes > 64 * 1024 {
+            return Err(RegistrationError::Limit);
+        }
+        self.services = services.to_vec();
+        self.services.sort();
+        self.rpc = Arc::new(rpc.clone());
+        Ok(self)
+    }
+
     pub(in crate::application) fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"cellar-raft-cell-configuration-1");
+        hash.update(b"bounded-native-http-services-typed-rpc-1");
+        hash.update(serde_json::to_vec(&self.services).expect("bounded service configuration"));
+        hash.update(self.rpc.configuration_digest());
         // BTree order and all compatibility switches participate, independent
         // of declaration order. Serialization of these bounded values is total.
         hash.update(
@@ -490,6 +536,7 @@ impl AdmittedCellConfiguration {
                 .collect(),
             queue_consumers: self.queue_consumers.values().cloned().collect(),
             stream_bindings: self.stream_bindings.values().cloned().collect(),
+            services: self.services.clone(),
             crons: Vec::new(),
             cron_history: None,
             sql_bindings: self
@@ -511,3 +558,7 @@ impl AdmittedCellConfiguration {
         .options(&self.script)
     }
 }
+
+#[cfg(test)]
+#[path = "native_configuration_tests.rs"]
+mod tests;

@@ -33,6 +33,7 @@ pub struct Fixture {
     pub application: Arc<dyn Application>,
     /// One deployed application declaration, independent of each voter label.
     pub configuration: Option<cellar::engine_api::WorkerConfigOptions>,
+    pub services: Vec<(String, String, Option<String>)>,
     pub crons: Vec<String>,
     pub event_streams: Vec<cellar::sdk::event_stream::Definition>,
     pub cohosted: Vec<(
@@ -224,6 +225,7 @@ impl Fixture {
             additional_namespaces: declarations.into_iter().skip(1).collect(),
             application,
             configuration: None,
+            services: Vec::new(),
             crons: Vec::new(),
             event_streams: Vec::new(),
             cohosted: Vec::new(),
@@ -257,6 +259,7 @@ impl Fixture {
             self.filesystem.clone(),
             Frontend {
                 options: self.configuration.clone(),
+                services: self.services.clone(),
                 crons: self.crons.clone(),
                 event_streams: self.event_streams.clone(),
                 external_http: self.external_http.clone(),
@@ -569,6 +572,7 @@ pub async fn start_node_with_filesystem(
 
 #[derive(Default)]
 struct Frontend {
+    services: Vec<(String, String, Option<String>)>,
     options: Option<cellar::engine_api::WorkerConfigOptions>,
     crons: Vec<String>,
     event_streams: Vec<cellar::sdk::event_stream::Definition>,
@@ -589,6 +593,7 @@ async fn start_configured_node(
     frontend: Frontend,
 ) -> Result<Node> {
     let Frontend {
+        services: service_bindings,
         options,
         crons,
         event_streams,
@@ -655,6 +660,7 @@ async fn start_configured_node(
         .as_ref()
         .map_or(label, |options| &options.script_name);
     let mut graph = graph::graph(script, "", classes);
+    graph.primary.services = service_bindings;
     graph.primary.crons = crons;
     graph.primary.event_streams = event_streams;
     if let Some(options) = options {

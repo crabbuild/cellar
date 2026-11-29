@@ -559,27 +559,21 @@ impl Registry {
     }
 }
 
-impl Application for Registry {
-    fn uses_raft_primitives(&self) -> bool {
-        Registry::uses_raft_primitives(self)
-    }
-
-    fn raft_event_definitions(&self) -> &[event_stream::Definition] {
-        &self.raft_streams
-    }
-
-    fn rpc_catalog(&self) -> Option<&rpc::Catalog> {
-        Some(&self.rpc)
-    }
-
-    fn validate_configuration(
+impl Registry {
+    fn configure_raft(
         &self,
         options: &crate::engine_api::WorkerConfigOptions,
+        services: &[(String, String, Option<String>)],
     ) -> Result<()> {
         let shared = self.uses_raft_primitives();
         for class in self.rpc.classes() {
             anyhow::ensure!(
-                self.cells.contains_key(class),
+                self.cells.contains_key(class)
+                    || (shared
+                        && self
+                            .raft_classes
+                            .get(class)
+                            .is_some_and(|definition| definition.has_cell_factory())),
                 "RPC service requires an ordinary cell factory"
             );
         }
@@ -628,7 +622,8 @@ impl Application for Registry {
             );
         }
         if shared {
-            let config = consensus::AdmittedCellConfiguration::from_options(options)?;
+            let config = consensus::AdmittedCellConfiguration::from_options(options)?
+                .with_adapters(services, &self.rpc)?;
             if config.has_cell_bindings() {
                 for class in self.raft_classes.values() {
                     class.validate_binding_configuration()?;
@@ -638,8 +633,8 @@ impl Application for Registry {
             let mut classes: HashMap<_, _> = self
                 .raft_classes
                 .iter()
-                .map(|(name, class)| (name.clone(), Arc::new(class.configured_cell(&config))))
-                .collect();
+                .map(|(name, class)| Ok((name.clone(), Arc::new(class.configured_rpc(&config)?))))
+                .collect::<std::result::Result<_, consensus::RegistrationError>>()?;
             if !options.sql_bindings.is_empty() {
                 classes.insert(
                     crate::deploy::SQL_CLASS.into(),
@@ -685,6 +680,27 @@ impl Application for Registry {
         }
         Ok(())
     }
+}
+
+impl Application for Registry {
+    fn uses_raft_primitives(&self) -> bool {
+        Registry::uses_raft_primitives(self)
+    }
+
+    fn raft_event_definitions(&self) -> &[event_stream::Definition] {
+        &self.raft_streams
+    }
+
+    fn rpc_catalog(&self) -> Option<&rpc::Catalog> {
+        Some(&self.rpc)
+    }
+
+    fn validate_configuration(
+        &self,
+        options: &crate::engine_api::WorkerConfigOptions,
+    ) -> Result<()> {
+        self.configure_raft(options, &[])
+    }
 
     fn validate_deployment(&self, deployment: &crate::fleet::LoadedDeployment) -> Result<()> {
         if self.uses_raft_primitives() {
@@ -696,7 +712,6 @@ impl Application for Registry {
                     && deployment.asset_binding.is_none()
                     && deployment.assets.is_none()
                     && deployment.loader_bindings.is_empty()
-                    && deployment.services.is_empty()
                     && deployment.containers.is_empty()
                     && deployment.fence_image.is_none()
                     && deployment.container_images.is_empty(),
@@ -705,7 +720,7 @@ impl Application for Registry {
                 )
             );
         }
-        self.validate_configuration(&deployment.options)?;
+        self.configure_raft(&deployment.options, &deployment.services)?;
         if self.raft_primitives
             || !self.raft_classes.is_empty()
             || !self.workflow_digests.is_empty()
@@ -723,7 +738,8 @@ impl Application for Registry {
                 );
             } else {
                 let config =
-                    consensus::AdmittedCellConfiguration::from_options(&deployment.options)?;
+                    consensus::AdmittedCellConfiguration::from_options(&deployment.options)?
+                        .with_adapters(&deployment.services, &self.rpc)?;
                 let class = Arc::new(consensus::cron_service(
                     &config,
                     self.handler.clone(),
