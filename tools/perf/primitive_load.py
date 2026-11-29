@@ -22,7 +22,7 @@ def require(condition, message):
 
 
 class Refused(Exception):
-    """The application proved this attempt never entered SQL; it cannot commit."""
+    """The application proved this attempt cannot commit."""
 
 
 def refusal(status, body):
@@ -122,8 +122,8 @@ def window(hosts, token, family, prefix, phase, concurrency, seconds):
                     except Exception as error:
                         finished = time.monotonic_ns()
                         if isinstance(error, Refused) and phase != 'read':
-                            # The refused try never entered SQL, so the same write
-                            # may be sent again to the same ingress until the window ends.
+                            # The refused try cannot commit, so the same write may
+                            # be sent again to the same ingress until the window ends.
                             refusals.append((finished - tried) // 1000)
                             tries += 1
                             if time.monotonic() < deadline[0]:

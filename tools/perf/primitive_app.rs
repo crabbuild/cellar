@@ -274,9 +274,10 @@ async fn handle(
     }))
 }
 
-/// A binding call refused before it entered SQL cannot have committed, so the
-/// load client may retry the same logical write. Every other failure, including
-/// any call that entered SQL or wraps one that may have, remains unknown.
+/// A definite binding call cannot have committed: it never entered SQL, or the
+/// runtime sealed its preparation. The load client may retry the same logical
+/// write. Every other failure, including one that wraps an ambiguous call,
+/// remains unknown.
 fn outcome(error: &anyhow::Error) -> &'static str {
     let mut calls = error
         .chain()

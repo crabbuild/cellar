@@ -73,6 +73,11 @@ async fn busy_leader_keeps_placement() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deadline_refusals_are_definite() -> anyhow::Result<()> {
+    Box::pin(managed_fixture::requests::deadline_refusals_are_definite()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn election_repairs_leader_only() -> anyhow::Result<()> {
     Box::pin(managed_fixture::requests::election_repairs_leader_only()).await
 }

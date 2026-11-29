@@ -25,6 +25,9 @@ pub(crate) struct RoutingObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MutationDisposition {
     Applied,
+    /// This attempt cannot commit at the destination: it was refused before
+    /// controller admission, or its delivered error is definite because the
+    /// command never entered SQL there or its preparation was sealed.
     RejectedBeforeAdmission,
     AdmittedOrUnknown,
 }
