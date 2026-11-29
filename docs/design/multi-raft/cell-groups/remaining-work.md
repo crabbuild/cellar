@@ -77,12 +77,19 @@ replaced. Its open items, in order:
    writes are item 5 under the earlier campaign below.
 4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
    WebSocket and Container are not driven by the scale harness yet.
-5. **A namespace starts with at most 128 groups.** The first directory mutation
-   lists every initial route in one JSON catalog record bounded at 64 KiB, and
-   `RangeDirectory::request` admits at most 128 initial routes. So 1,024 cells
-   in 256 groups of four refuse with `Raft catalog: Limit` before any group
-   starts. Wider births need a paged or more compact initial-route record, a
-   format change under the existing marker, or later growth through splits.
+5. **256-group namespaces start, but their C16 reads refuse.** The first
+   directory mutation now [pages its initial routes](initial-range-pages.md) up
+   to the directory's `max_groups`, and its first publication builds the range
+   tree and group index in one pass. In the
+   [256-group record](progress.md#paged-initial-range-maps-and-256-groups--2026-11-29),
+   1,024 SQL cells in groups of four initialized within 0.36–2.26 s of the 5 s
+   directory deadline and started on all three voters. Every C1 and C4 window
+   passed in all three runs that reached load, and C16 writes passed in two of
+   them. The case still fails: both C16 read windows refused five or six reads
+   with a definite `Execution(Refused(Overloaded))` that no refusal counter
+   records, and one run lost a C16 write to its deadline (item 1). Identify and
+   count that read refusal (item 2), then repeat the case. Maps much wider than
+   256 groups still share one directory deadline for their first publication.
 6. **Shed alarm firings back off for minutes.** A firing shed under pressure never
    reaches the six-failure ceiling but still backs off 2 s × 2^retry up to 128 s,
    so in a 1,024-alarm C16 batch one durable alarm was still pending about 215 s
