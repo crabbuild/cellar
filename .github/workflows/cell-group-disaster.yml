@@ -1,66 +1,153 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-
-name: Cell-group disaster diagnostics
-
+name: CG17 Docker and Sandbox qualification on main 25a1fa21b
 on:
-  pull_request:
-    paths:
-      - "crates/cellar/**"
-      - "crates/cellar-logic/**"
-      - "crates/cellar-ltx/**"
-      - "crates/cellar-native/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/cell-group-disaster.yml"
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  disaster:
-    name: Managed transition disaster target
-    runs-on: ubuntu-22.04
-    # The cold all-features build plus the unchanged serial suite must fit;
-    # a one-job build consumed the original 45-minute diagnostic budget.
-    timeout-minutes: 60
+  sandbox:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
     env:
-      RUSTUP_TOOLCHAIN: "1.98.1"
-      CARGO_BUILD_JOBS: "4"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
-      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
-      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: "true"
-      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: 1.98.1
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
+      RUST_BACKTRACE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PROOF_ROOT: /tmp/cg17-sandbox-main-proof
+      TMPDIR: /tmp/cg17-sandbox-main-voters
     steps:
       - uses: actions/checkout@v6
-      - name: Configure private build and fixture paths
+        with:
+          ref: 25a1fa21bdfaa0696d93302bd2ca5b142e9f34b4
+          persist-credentials: false
+      - name: Prepare pinned source and record runner
         run: |
-          mkdir -p "$RUNNER_TEMP/native-failure-fixtures"
-          printf 'CARGO_TARGET_DIR=%s\nTMPDIR=%s\n' "$RUNNER_TEMP/cellar-disaster-target" "$RUNNER_TEMP/native-failure-fixtures" >> "$GITHUB_ENV"
-      - name: Install the SDK Rust toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal
-      - name: Build the existing disaster target
+          mkdir -p "$PROOF_ROOT" "$TMPDIR"
+          git rev-parse HEAD > "$PROOF_ROOT/source.txt"
+          git archive --format=tar.gz HEAD > "$PROOF_ROOT/source.tar.gz"
+          uname -a > "$PROOF_ROOT/platform.txt"
+          docker version > "$PROOF_ROOT/docker-version.txt"
+          lscpu > "$PROOF_ROOT/cpu.txt"
+          free -b > "$PROOF_ROOT/memory.txt"
+          df -B1 > "$PROOF_ROOT/disks.txt"
+          rustup toolchain install 1.98.1 --profile minimal
+          rustc --version --verbose > "$PROOF_ROOT/rustc.txt"
+      - name: Build the Docker and Sandbox qualification targets
         run: |
-          cargo test --locked -p cellar --all-features --test native_cell_groups_disaster --no-run
-          # Finish compilation writeback before entering original-budget voters.
-          # The test retains all of its existing file/directory syncs and limits.
-          sync -f "$CARGO_TARGET_DIR"
-      - name: Run the original serial disaster sequence
-        # This focused Linux diagnostic supplements the full SDK matrix. It
-        # retains the same tests and never retries a failed case or mutation.
-        run: cargo test --locked -p cellar --all-features --test native_cell_groups_disaster -- --test-threads=1
-      - name: Preserve structured transition observations
+          set -o pipefail
+          cargo test --locked -p cellar --test native_cell_groups_docker --no-run \
+            2>&1 | tee "$PROOF_ROOT/build.log"
+          cargo test --locked -p cellar-container --lib --no-run \
+            2>&1 | tee -a "$PROOF_ROOT/build.log"
+      - name: Run owning checks then real Docker and RustFS selections
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib, re, secrets, shutil, subprocess, sys, time
+          root=pathlib.Path(os.environ['PROOF_ROOT'])
+          tmp=pathlib.Path(os.environ['TMPDIR'])
+          source=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+          assert source=='25a1fa21bdfaa0696d93302bd2ca5b142e9f34b4'
+          executables={}
+          for line in (root/'build.log').read_text().splitlines():
+              m=re.search(r'Executable .* \(([^()]+)\)$',line)
+              if not m: continue
+              path=pathlib.Path(m.group(1)); name=path.name.rsplit('-',1)[0]
+              if 'Executable unittests lib.rs ' in line:name += '_library'
+              if name not in ('native_cell_groups_docker','cellar_container_library'):continue
+              dest=root/name;shutil.copy2(path,dest)
+              executables[name]={'path':str(dest)}
+          assert len(executables)==2,executables
+          def file_sha(path):
+              digest=hashlib.sha256()
+              with path.open('rb') as stream:
+                  for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
+              return digest.hexdigest()
+          for item in executables.values():item['sha256']=file_sha(pathlib.Path(item['path']))
+          (root/'compiled.json').write_text(json.dumps({'source':source,'status':'BUILT_NOT_RUNTIME_QUALIFIED','executables':executables},indent=2)+'\n')
+          report={'source':source,'scope':'Ten original native_cell_groups_docker Container/Sandbox selections plus owning checks on an isolated ARM Linux host, unchanged from the 240d6e230/4485c26a5 qualifications. RF3 remains in-process, not independent Linux voters. Original request/maintenance/recovery deadlines, IDs, proofs and assertions unchanged. RustFS limited to 1 CPU/2 GiB. No build during timed tests.','executables':executables,'status':'RUNNING','cases':[]}
+          def save(): (root/'results.json').write_text(json.dumps(report,indent=2)+'\n')
+          clean={k:v for k,v in os.environ.items() if not k.startswith(('AWS_','CELLAR_CELL_GROUPS_RUSTFS_','CELLAR_DOCKER_BACKEND_'))}
+          clean.pop('CELLAR_PROFILE_EVENT_CONSUME',None)
+          def run(target,case,env,ignored=False):
+              i=len(report['cases']);name=case or target;portable=re.sub(r'[^A-Za-z0-9_.-]','_',name)
+              args=[executables[target]['path'],'--nocapture','--test-threads='+('6' if case is None else '1')]
+              if case:args += ['--exact',case]
+              if ignored:args.append('--ignored')
+              row={'target':target,'case':case,'argv':args,'started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'status':'RUNNING'}
+              report['cases'].append(row);save();print('START',i,name,flush=True)
+              start=time.monotonic()
+              with (root/f'{i:02}-{portable}.log').open('wb') as log:
+                  result=subprocess.run(args,env=env,stdout=log,stderr=subprocess.STDOUT)
+              text=(root/f'{i:02}-{portable}.log').read_text(errors='replace');summaries=re.findall(r'^test result:.*$',text,re.M)
+              passed=result.returncode==0 and len(summaries)==1 and re.match(r'^test result: ok\. [1-9][0-9]* passed; 0 failed;',summaries[0]) is not None
+              if case:passed=passed and summaries[0].startswith('test result: ok. 1 passed; 0 failed;')
+              row.update(exit_code=result.returncode,seconds=time.monotonic()-start,status='PASS' if passed else 'FAILED',summary=summaries)
+              save();print('END',i,name,row['status'],row['seconds'],flush=True)
+              if not passed:print(text[-6000:],flush=True)
+          for target in ('native_cell_groups_docker','cellar_container_library'):run(target,None,clean)
+          image='ghcr.io/rustfs/rustfs@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858'
+          subprocess.run(['docker','pull',image],check=True)
+          subprocess.run(['docker','pull','busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec'],check=True)
+          scaffold=json.loads(subprocess.check_output(['docker','image','inspect','busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec'],text=True))[0]
+          (root/'scaffold.json').write_text(json.dumps(scaffold,indent=2)+'\n')
+          access=secrets.token_hex(10);secret=secrets.token_hex(24)
+          print('::add-mask::'+access,flush=True);print('::add-mask::'+secret,flush=True)
+          private=pathlib.Path('/tmp/cg17-private-backend.env')
+          private.write_text('RUSTFS_ACCESS_KEY='+access+'\nRUSTFS_SECRET_KEY='+secret+'\n');private.chmod(0o600)
+          name='cg17-sandbox-main-rustfs'
+          try:
+              subprocess.run(['docker','run','-d','--name',name,'--cpus','1','--memory','2g','--memory-swap','2g','-p','127.0.0.1:9000:9000','--env-file',str(private),image,'/data'],check=True)
+              sys.path.insert(0,'tools/multi-raft');from store_probe import probe
+              endpoint='http://127.0.0.1:9000'
+              for attempt in range(120):
+                  try:
+                      ready=probe(endpoint,'cg17-ready-'+secrets.token_hex(4),access,secret)
+                      (root/'signed-readiness.json').write_text(json.dumps(ready,indent=2)+'\n');break
+                  except Exception:
+                      if attempt==119:raise
+                      time.sleep(1)
+              cases=['rustfs_native_docker_executes_and_recovers_shared_quorum','rustfs_native_sandboxes_execute_and_cleanup_through_shared_quorum','rustfs_native_docker_refuses_execution_without_source_proof','rustfs_native_sandboxes_refuse_unproved_parent_dispatch','rustfs_native_sandbox_retirement_preserves_requested_s3_minimum','rustfs_native_sandbox_deletion_preserves_input_proof','rustfs_native_sandbox_start_shares_parent_output_proof','docker_backend_joins_processes_and_retains_original_receipts','docker_backend_shutdown_fences_processes_when_journal_fails','docker_backend_seals_expired_unsubmitted_deletes_without_replay']
+              for case in cases:
+                  env=dict(clean,CELLAR_DOCKER_BACKEND_SOCKET='/var/run/docker.sock',CELLAR_DOCKER_BACKEND_IMAGE=scaffold['Id'])
+                  if case.startswith('rustfs_'):
+                      bucket='cg17-proof-'+secrets.token_hex(6);prefix='qualification/'+secrets.token_hex(16)
+                      probe(endpoint,bucket,access,secret)
+                      env.update(AWS_ACCESS_KEY_ID=access,AWS_SECRET_ACCESS_KEY=secret,AWS_EC2_METADATA_DISABLED='true',CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT=endpoint,CELLAR_CELL_GROUPS_RUSTFS_BUCKET=bucket,CELLAR_CELL_GROUPS_RUSTFS_PREFIX=prefix)
+                  run('native_cell_groups_docker',case,env,True)
+          finally:
+              # Collect only nonsecret runtime counters, never the environment.
+              r=subprocess.run(['docker','inspect','--format','{{json .State}}',name],capture_output=True,text=True)
+              (root/'rustfs-final-state.json').write_text(r.stdout)
+              subprocess.run(['docker','stop',name],check=False)
+              subprocess.run(['docker','rm',name],check=False)
+              private.unlink(missing_ok=True)
+          assert len(report['cases'])==12, 'Qualification selection missing'
+          report['status']='PASS' if all(r['status']=='PASS' for r in report['cases']) else 'FAILED';save()
+          print('SUMMARY',report['status'],sum(r['status']=='PASS' for r in report['cases']),'/',len(report['cases']),flush=True)
+          # Retain closed test-owned roots only after all timed cases have joined.
+          shutil.move(str(tmp),str(root/'retained-voters'))
+          sys.exit(0 if report['status']=='PASS' else 1)
+          PY
+      - name: Archive source, binaries, logs and closed voter roots
+        if: always()
+        run: |
+          set -o pipefail
+          tar -C "$PROOF_ROOT" --use-compress-program='gzip -1' -cf "$RUNNER_TEMP/cg17-sandbox-main-proof.tar.gz" .
+          cd "$RUNNER_TEMP"
+          sha256sum cg17-sandbox-main-proof.tar.gz > cg17-sandbox-main-proof.tar.gz.sha256
+      - name: Preserve portable qualification archive
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: cell-group-disaster-observations
-          # Only the fixed metadata report is public. Databases, synthetic
-          # object bytes, memory manifests and operator audit files stay private.
+          name: cg17-sandbox-main-25a1fa21b-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/native-failure-fixtures/**/transition-failure-observations.json
-            ${{ runner.temp }}/native-failure-fixtures/**/seal-authorization-observations.json
-          include-hidden-files: true
-          if-no-files-found: ignore
+            ${{ runner.temp }}/cg17-sandbox-main-proof.tar.gz
+            ${{ runner.temp }}/cg17-sandbox-main-proof.tar.gz.sha256
           retention-days: 7
+          compression-level: 0
