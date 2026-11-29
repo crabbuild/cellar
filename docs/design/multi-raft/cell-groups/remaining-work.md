@@ -11,21 +11,24 @@ preserve their source, scope and unresolved failures.
 Current follow-up is based on main `ad923c512` (merged #204). The
 [settlement-delivery repair](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
 adds deterministic failing finish/reconciliation controls before changing reply
-ownership. Its repaired-source qualification is in progress. The
+ownership. Both controls now pass both image modes; the combined campaign stays
+failed. The
 [HTTP/service/generated-RPC delivery](progress.md#cg-17-http-service-and-generated-rpc-adapters)
 keeps the three reproduced fixture failures and original request deadlines as
 explicit gates. Its next priorities are:
 
-1. **Close the final-source S3 deadline gate.** Runtime `4ffd01cdd` passes all
-   four requested fixture controls, 24 namespace/Fleet regressions and four
-   memory-store adapter profiles. Real RustFS passes three of four profiles;
-   extent/S3's original compound generated-RPC request (source sequence 6)
-   expires ambiguously at five seconds. Preserve its three calls, original IDs,
-   deadline, proofs and failed disks while isolating the source/target/output
-   proof budget. Earlier same-runtime passes cannot waive this failed campaign.
-   Keep the preceding full sweep's enrollment `NotReady`, extent-controller
-   `Overloaded` and terminal lease-release outcomes open. Isolated and baseline
-   TLS comparisons have mixed results; they do not close the full-sweep gate.
+1. **Close the three reproduced admission/deadline gaps.** Runtime `ac76fbbae`
+   fixes terminal SQL delivery custody with unchanged forced-wake red/green
+   controls. Its full execution target passes 298 cases and fails the extent
+   TLS-controller case with `Refused(Overloaded)`; enrollment-authority-loss and
+   fair admission now pass in that sweep. Preserve that workload while locating
+   the refusing call. Both original adapter drivers pass 3/4 profiles and fail
+   extent/S3's compound generated-RPC request at five seconds. Real RustFS returns
+   all nested calls by 4,573 ms but cannot finish parent settlement in budget.
+   EventStream's public Consume also fails its original deadline. Preserve all
+   calls, IDs, proofs, assertions and ambiguity rules. The selected Workflow,
+   alarms, named-cell, KV, SQL and Queue controls pass; these six functions do
+   not supply complete family or recovery acceptance.
 2. Complete each primitive's combined managed lifecycle and recovery contracts:
    leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
    reclamation and fenced zero-quorum recovery.

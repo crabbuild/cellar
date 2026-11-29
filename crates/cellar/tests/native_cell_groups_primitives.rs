@@ -3613,5 +3613,11 @@ async fn trace_four_profiles_http_services_and_generated_rpc() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "diagnostic only; original four-profile real RustFS proof budget"]
 async fn rustfs_trace_original_http_service_generated_rpc_budget() -> Result<()> {
-    egress_rpc::trace::qualify().await
+    egress_rpc::trace::qualify(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic only; original four-profile memory-store proof budget"]
+async fn trace_original_http_service_generated_rpc_budget() -> Result<()> {
+    egress_rpc::trace::qualify(false).await
 }

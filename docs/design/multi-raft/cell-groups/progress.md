@@ -68,16 +68,49 @@ verified normal-library SHA-256
 `62323a7d4dedaba1cab804d669ffa885f955e6009fc89eff036961b11fbe7d29`.
 Both unchanged forced-wake regressions now pass both image modes: finish in
 3.30 s and reconciliation in 3.74 s. Strict Clippy passes for the library and
-six affected integration targets. The serial execution target, namespace/Fleet
-controls and original memory and real-RustFS drivers are in progress.
+six affected integration targets. The unchanged scoped campaign currently has
+the following results:
+
+| Check on runtime `ac76fbbae` | Result |
+| --- | --- |
+| Forced-wake finish/reconciliation | **2/2 pass**, both image modes |
+| Full serial execution target | **FAILED: 298 passed, one failed, two existing ignores**, 918.58 s |
+| Namespace and ordinary Fleet regressions | **24/24 pass** |
+| Original memory-store HTTP/service/generated-RPC driver | **FAILED: 3/4 profiles pass**, 137.24 s |
+| Selected ordinary primitive functions | **FAILED: 6/7 pass** |
+| Original real-RustFS adapter driver | **FAILED: 3/4 profiles pass**, 106.52 s |
+
+The execution target's sole failure is
+`rooted_group_controller_drives_tls_apply_and_bounded_retry`, returning
+`Refused(Overloaded)`. The previously failing enrollment-authority-loss and
+terminal fair-admission cases pass in this full sweep. The memory-store adapter
+failure is extent/S3's original source sequence 6 at 5,002 ms: GetCount returns
+at 3,713 ms cumulatively, then the third forged-error call has not returned before
+the original deadline. This also reproduces without RustFS network latency.
+The real-RustFS extent/S3 request completes all three nested calls by 4,573 ms,
+then its parent expires at 5,000 ms before final settlement. The owned backend
+and VM stop successfully and join. Neither failed campaign is waived by the
+earlier passing diagnostic.
+
+Selected Workflow, alarms, named-cell bindings, KV, SQL and Queue functions pass.
+EventStream's original public Consume fails with an ambiguous deadline at source
+sequence 2. Workflow completes normally in both image modes (269.46 s); a quiet
+stream-read phase prompted a read-only process sample, but did not establish a
+stalled request. The process exited successfully before a proposed stop probe;
+no signal or external timeout was applied. These are selected public controls,
+not complete primitive-family or recovery acceptance.
+
 No request identity, call, assertion, deadline, archive
 proof or ambiguity rule is changed. The red records, verified normal-library
 hash, frozen executables, buffered trace and original failed roots remain in
 the checkout-owned `CG-17-proof-admission-20261128-02` qualification directory
-on the workspace volume.
+on the workspace volume. All nine marked failed RPC/EventStream roots remain
+present. The original extent-controller failure emits no retained-disk marker;
+its disk preservation is not claimed. Failure-only call contexts and a buffered
+memory-store diagnostic are being added for the next owning-boundary probe.
 
-Next close the original-budget gate on the repaired source, then the remaining
-startup/election and apply-admission outcomes. Full primitive API/provider and
+Next close EventStream Consume, the compound S3 RPC deadline and extent-controller
+admission, preserving their exact original operations. Full primitive API/provider and
 managed-recovery coverage, independent Linux voters, load, crash and disk loss
 remain required before default cutover and legacy removal. No full CG-17 case
 is accepted by these focused regressions.

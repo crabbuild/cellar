@@ -31,7 +31,7 @@ impl Write for Writer {
     }
 }
 
-pub(crate) async fn qualify() -> Result<()> {
+pub(crate) async fn qualify(real_rustfs: bool) -> Result<()> {
     let trace = Arc::new(Mutex::new(Trace::default()));
     let writer = Writer(trace.clone());
     tracing_subscriber::fmt()
@@ -42,7 +42,7 @@ pub(crate) async fn qualify() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("install proof diagnostic subscriber: {error}"))?;
     // The original ordered cohort, requests and five-second budgets are used.
     // Store-per-operation logging remains disabled to avoid perturbing I/O.
-    let result = super::qualify(true).await;
+    let result = super::qualify(real_rustfs).await;
     let (bytes, discarded) = {
         let mut trace = trace.lock().unwrap();
         (std::mem::take(&mut trace.bytes), trace.discarded)
