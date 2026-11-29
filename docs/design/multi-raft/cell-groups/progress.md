@@ -34,7 +34,8 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ### CG-17 selected reader authority
 
-**Qualification in progress; no acceptance case closed.** Runtime `11b613525`
+**Reader controls pass; public qualification remains in progress. No full
+acceptance case is closed.** Runtime `11b613525`
 starts from main `d20d5206b`, including merged #210/#213. Immutable SQL readers
 were using the command-authority error conversion: a selected read invalidated
 by an election became `Refused(Unavailable)`. That erased the router's distinction
@@ -54,11 +55,19 @@ The existing actual-source reader-policy unit passes, including its explicit
 fenced-`Unavailable` rejection. Corrected-source controls also require a new quorum
 read of the unchanged cell and refusal after physical SQL-pool close.
 
-The locked optimized normal build and original native qualification are in
-progress. Planned gates include the four RF3 controls, pin/deadline/cancellation
-ownership, the original EventStream/HTTP/service/generated-RPC/Cache workloads,
-and merged SQL cold-credit/alarm recovery. Corrected-source runtime and real
-RustFS passes are not yet recorded. Startup, S3 completion, complete adapter and
+All **four corrected-source owning controls pass in 11.99 s**, against the
+freshly built and frozen normal library, SHA-256
+`7f7809fb52f731cdbba5dd212ab7388f7e212af3be8b8e30380084571370b5a3`.
+The source-input hashes remain unchanged. These early controls compile the
+actual owning fixtures against that library while Cargo builds other executable
+targets; they do not replace the original public deadline qualification.
+
+The full locked optimized Cargo build and original native qualification remain
+in progress. Queued gates include the original Cargo reader controls,
+pin/deadline/cancellation ownership, the original
+EventStream/HTTP/service/generated-RPC/Cache workloads, and merged SQL
+cold-credit/alarm recovery. Original public and real RustFS passes are not yet
+recorded. Startup, S3 completion, complete adapter and
 family semantics, combined recovery and all 32 full acceptance cases remain open.
 Builds, frozen executables and raw controls are retained outside source under
 `CG-17-merged-20261129-01` and `CG-17-read-authority-20261129-01`.

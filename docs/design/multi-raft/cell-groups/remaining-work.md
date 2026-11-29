@@ -16,8 +16,10 @@ defect on that merged base; its corrected-source qualification is in progress.
 All four real RF3 old-library controls reproduce the wrong terminal refusal,
 before/after callback entry in both image modes. The repair preserves the typed
 request for fresh quorum authority, discards invalidated output and leaves
-command, cancellation, closure and retired-admission fences unchanged. This is
-not yet a current-source EventStream, startup or S3 completion pass. See the
+command, cancellation, closure and retired-admission fences unchanged. All four
+controls now pass against the corrected production library in 11.99 s. The
+original Cargo/public/RustFS qualification remains pending; this is not yet an
+EventStream, startup or S3 completion pass. See the
 [reader checkpoint](progress.md#cg-17-selected-reader-authority).
 The earlier
 [checkpoint/handoff qualification](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
