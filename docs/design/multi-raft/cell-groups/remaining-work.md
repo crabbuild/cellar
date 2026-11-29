@@ -13,30 +13,24 @@ Current follow-up is based on main `c4b47e3b1` (merged #205/#206), in
 [checkpoint/handoff checkpoint](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
 records two fresh passing original cohorts on `ce9c16137`: extent controller,
 three-second EventStream Consume and all 16 memory/real-RustFS adapter profiles.
-The broader execution suite has two recovery-readiness fixture failures
-(301 pass / 2 fail / 2 existing ignores). The earlier
+The full execution rerun passes 303 tests with zero failures and two existing
+ignores after explicit recovery-readiness fixture corrections. The 24
+namespace/Fleet controls and six selected primitive functions pass. The earlier
 [contention/cohort checkpoint](progress.md#cg-17-extent-contention-archive-cohorts-and-follower-fences)
 retains the preceding failed cohorts and their distinct source boundaries.
-The earlier [contention/cohort checkpoint](progress.md#cg-17-extent-contention-archive-cohorts-and-follower-fences)
-retains the preceding failed cohorts and their distinct source boundaries.
-The earlier
-[settlement-delivery repair](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
-adds deterministic failing finish/reconciliation controls before changing reply
-ownership. Both controls now pass both image modes; the combined campaign stays
-failed. The
-[HTTP/service/generated-RPC delivery](progress.md#cg-17-http-service-and-generated-rpc-adapters)
-keeps the three reproduced fixture failures and original request deadlines as
-explicit gates. Its next priorities are:
+Earlier
+[settlement-delivery](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
+and [HTTP/service/generated-RPC](progress.md#cg-17-http-service-and-generated-rpc-adapters)
+checkpoints retain their original failures and causal controls. The latest
+results above close the three requested failures; the remaining priorities are:
 
-1. **Finish current-source execution qualification.** The requested original
-   deadline cases pass twice with unchanged IDs, three compound calls, explicit
-   target sync, proofs, assertions and ambiguity rules. The broader retained-peer
-   fixture needs a fresh quorum commit announcement after restart; the enrollment
-   authority-loss fixture must wait for applied readiness on its new leader.
-   Preserve every original image/marker/callback assertion and timeout while
-   correcting those protocol preconditions, then rerun the affected execution
-   suite. The six selected primitive functions remain scoped gates and do not
-   supply complete family or recovery acceptance.
+1. **Complete the real-RustFS primitive-family matrix.** The requested original
+   controller, three-second Consume and all 16 memory/real-RustFS adapter profiles
+   pass in two fresh cohorts on `ce9c16137`. The corrected full execution suite
+   passes 303/0/2, with every original assertion, ID, call and timeout preserved.
+   The six selected native primitive functions remain scoped gates; extend their
+   real-RustFS/public-adapter coverage and the remaining filesystem, payload,
+   WebSocket and provider contracts before complete family acceptance.
 2. Complete each primitive's combined managed lifecycle and recovery contracts:
    leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
    reclamation and fenced zero-quorum recovery.

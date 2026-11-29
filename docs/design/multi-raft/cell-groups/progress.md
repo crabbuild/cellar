@@ -36,8 +36,8 @@ their earlier delivery, causal controls and qualification boundaries.
 
 The requested extent-controller, EventStream and adapter deadline gates now
 **pass in two fresh original cohorts** on runtime `ce9c16137`. The broader
-execution sweep still has two recovery-readiness fixture failures; no full
-CG-17 acceptance or cutover is claimed.
+execution sweep passes after two recovery-readiness fixture corrections. No
+full CG-17 acceptance or default cutover is claimed.
 
 Runtime `2bfb3a15b` overlaps S3 checkpoint verification with private-preview
 retirement. Test source `19136f2f2` uses the identical normal library (SHA-256
@@ -95,14 +95,34 @@ All 16 complete adapter profiles retain their original five-second requests,
 three compound RPC calls, explicit target sync, retained-restart assertions and
 S3 proofs. Backend and VM shutdown join after each real cohort. Artifacts are
 retained under checkout-owned `handoff-fixed-02` beside the failed cohorts above.
-The broader serial execution suite is **FAILED: 301 passed / 2 failed / 2 existing
-ignores**: `apply_prefix_never_skips_slow_cell` restores index 5 while the leader
-is at 6, and `enrollment_authority_loss_keeps_controller_alive` reads before its
-new leader is ready. Namespace/Fleet controls and all six selected primitive functions pass.
-The implemented fixture corrections explicitly obtain a fresh quorum
-commit announcement and wait for the new leader's applied readiness, preserving
-all marker/image/callback assertions and original deadlines. No full case is
-accepted; CG-17 and default cutover remain open.
+The initial broader serial run retains its **FAILED: 301 pass / 2 fail / 2 existing
+ignores** result. Its two protocol-readiness fixtures are corrected at
+`41b9de89c`, without changing production or removing any assertion. The retained
+peer has durable commit 5 and durable tail 6; it must learn commit 6 through a
+fresh leader/quorum announcement before replaying it. The fixture now additionally
+asserts retained-tail completeness and the read-quorum acknowledgement, then keeps
+all original exact marker and image comparisons. The authority-loss fixture waits
+for the new leader's applied readiness before its absence proof, retaining its
+original timeout, creation identity and exact callback count.
+
+Both focused fixtures pass. The full execution rerun at test/documentation source
+`aaa11f16f` is **PASS: 303 passed / 0 failed / 2 existing ignores**, 885.51 s.
+Its normal-library hash is byte-identical to `ce9c16137`; the source-specific
+build/verification records preserve that boundary under `fixture-qualification-02`.
+The 24 namespace/Fleet controls and all six selected Workflow, alarm, named-cell,
+KV, SQL and Queue functions also pass on this same production library. The
+original adapter executable, identities, three calls, explicit sync and request
+budgets are unchanged by the fixture corrections. Earlier failed runs remain
+retained and are not rewritten as passes.
+
+These are scoped native RF3 and real-RustFS results. Full primitive lifecycle,
+independent Linux-voter, load/crash/disk-loss and release evidence are still
+required. No complete CG-17 case is accepted; defaults and legacy removal remain
+gated. The generated implementation index still matches `tasks.json`; 44 plan
+and 15 primitive-ledger unit checks pass. Full `plan.py validate` remains blocked
+by the unavailable historical CG-01 record at
+`.cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-01-record.json`.
+That historical evidence is neither fabricated nor waived by these scoped runs.
 
 ### CG-17 extent contention, archive cohorts and follower fences
 
