@@ -106,6 +106,7 @@ async fn shared_service_routes_match_compiled_schemas_and_refuse_replacements() 
                 container_images: Vec::new(),
             };
             let generation = |id, application: Arc<Registry>| {
+                application.validate_deployment(&deployment())?;
                 Generation::build_native(
                     id,
                     DeploymentGraph {

@@ -15,7 +15,8 @@ explicit gates. Its next priorities are:
 
 1. Qualify the corrected SQL worker cuts and bounded ordinary HTTP, declared
    service Fetch/RPC and generated RPC adapters, including source-proof refusal,
-   durable replies and retained restart. Candidate checks are still pending.
+   durable replies and retained restart. The repaired fixture controls pass 4/4
+   on unchanged main; the combined adapter source is still being qualified.
 2. Complete each primitive's combined managed lifecycle and recovery contracts:
    leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
    reclamation and fenced zero-quorum recovery.

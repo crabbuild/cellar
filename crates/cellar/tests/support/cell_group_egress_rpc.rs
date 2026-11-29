@@ -254,7 +254,9 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
     declared.bindings = vec![("CELLS".into(), CLASS.into())];
     let mut deployment = configuration::deployment(declared.clone());
     deployment.services = vec![("TARGET".into(), SERVICE.into(), None)];
-    application.validate_deployment(&deployment)?;
+    application
+        .validate_deployment(&deployment)
+        .context("validate public adapter deployment")?;
     let store = if real_rustfs {
         Arc::new(catalog_fault::Store::around(rustfs::store(
             if minimum == Durability::S3 {
@@ -282,7 +284,8 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
         None,
         FirstGroupSetup::Normal,
     ))
-    .await?;
+    .await
+    .context("start public adapter voters")?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let http_calls = Arc::new(AtomicUsize::new(0));

@@ -23731,7 +23731,37 @@ registration compiles operation contracts and uses the existing child intent,
 receipt and reconciliation path. Lost arbitrary HTTP effects remain uncertain;
 provider idempotency and reconciliation are application contracts.
 
-Qualification is pending. The public driver requires both image modes and both
+The corrected fixture source passes **4/4** exact controls against unchanged
+main `1c8431a9c`: normal admission (9.00 s), queued expiry (10.68 s), materialized
+stale reconciliation (10.29 s), and extent stale reconciliation (6.76 s).
+These are whole-test durations; request/fault-cut deadlines remain unchanged.
+The `fixture-05` executable SHA-256 is
+`fed584c457ba0b81f4bf6e4ff78f1d16bbdbd9d691454b827e92a09bf493d719`.
+The final cut uses the existing `sql_queue.started` observation to prove that
+reconciliation queued while publication has not started: physical apply releases
+its queue permit but shares the retained progress lease. Original stale-outcome,
+no-resume, receipt and replica checks remain in force. Earlier setup failures are
+retained separately in `fixture-01` through `fixture-04` records.
+
+On initial runtime `7b36ccedd`, all **67 RPC owning tests pass**. Two new
+configuration tests refuse registration because a generated-only factory has no
+manually declared native operation. Runtime `a8f802d3c` now defers that declaration
+to configuration, compiles generated methods before admission, and explicitly
+refuses a factory that still has no native routes. The corresponding no-route
+negative assertion remains required.
+
+The first combined run is **invalid for integration-runtime qualification**.
+Its normal Cellar library was reused from the earlier baseline build and its
+dependency list does not contain `application/service/shared.rs`; the separate
+unit-test library does contain the candidate source. The observed 297 execution
+passes and ordinary adapter refusals cannot qualify `a8f802d3c`. The stale
+library, fingerprint, dependency list, executables and logs are retained, and
+only that checkout-owned normal-library fingerprint is invalidated for a
+verified rebuild. The routing unit also needs the same deployment compilation
+that normal node startup performs, before directly constructing its generation.
+No result is waived or attributed to the candidate from this run.
+
+Verified combined qualification is pending. The public driver requires both image modes and both
 Quorum/S3 minima, real HTTP, normal node-owned native service routing, generated
 client/server code, durable reply replay, a cold-target typed refusal, retained
 restart and S3 source-proof outage with zero external requests. Request budgets
