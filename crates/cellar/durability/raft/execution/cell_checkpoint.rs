@@ -83,7 +83,6 @@ impl CellCheckpointGrant {
                     || receipt.contract_digest != pending.request.contract_digest
                     || receipt.request_digest != pending.request.request_digest
                     || receipt.minimum_durability != pending.request.durability
-                    || receipt.retry_until_ms != pending.request.retry_until_ms
                 {
                     return Err(ExecutionError::Invalid("checkpoint captured receipt"));
                 }

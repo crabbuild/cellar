@@ -417,8 +417,7 @@ impl CellPrivateExecutor {
                         .framework(),
                     &turn.attempt.request,
                     &self.options.limits,
-                )
-                .map_err(private_failure)?
+                )?
                 .ok_or(ExecutionError::Invalid("checkpoint captured receipt"))?,
             )
         } else {
