@@ -83,8 +83,9 @@ replaced. Its open items, in order:
    [definite](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29),
    so it does not show which of its ambiguous outcomes that change settles.
    Writes that outlived their deadline after admission stay ambiguous either
-   way. Repeat the C16 and `cell` cases on the merged source; stage-refused
-   writes are item 5 under the earlier campaign below.
+   way. Repeat the C16 and `cell` cases on the merged source, which now also
+   refuses stage-refused and waiting writes definitely (item 5 under the
+   earlier campaign below).
 4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
    WebSocket and Container are not driven by the scale harness yet.
 5. **256-group namespaces start, but their C16 reads refuse.** The first
@@ -148,16 +149,17 @@ group apply. The priorities supported by that evidence are:
    lazily, retain log entries until the durable root covers them, and replay on
    restart. Archive publication, receipt reads and recovery must then distinguish
    the applied root from the durable one.
-5. **Make stage-refused writes definite.** Deadline refusals are now
-   [definite for forwarded and sealed writes](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29),
-   and the load harness [retries a definite refusal with the same write](progress.md#definite-refusals-in-the-primitive-load-harness--2026-11-28).
-   At a 1000 ms C16 deadline, 89 forwarded refusals reached their senders as
-   rejections, and 11 of 16 workers ended ambiguous instead of 16. Four of the
-   remaining ambiguous writes are SQL stage refusals that install no producer
-   and carry no capacity-wait hint; they keep the ambiguity set before staging.
-   Decide which stage failures prove that no producer exists, including
-   application errors, before restoring their earlier ambiguity. The other
-   seven outlived their callers after admission and stay ambiguous.
+5. **Make stage-refused writes definite.** Deadline refusals are
+   [definite for forwarded and sealed writes](progress.md#definite-forwarded-and-sealed-deadline-refusals--2026-11-29).
+   A SQL stage refused before enqueue, and a wait before SQL entry that the
+   estimate predicts will miss, [now refuse definitely](progress.md#definite-stage-admission-refusals-and-waits--2026-11-29).
+   That should remove the four ambiguous `Overloaded` writes of the 1000 ms C16
+   rerun; confirming it needs a rerun on a quiet host. The load harness
+   [retries a definite refusal with the same write](progress.md#definite-refusals-in-the-primitive-load-harness--2026-11-28).
+   An error that a worker returns after enqueue, including an application
+   error, stays ambiguous; making the ordinary-command case definite is a
+   contract decision. Enrollment still keeps its staging ambiguity after a
+   refusal before enqueue.
 6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);
