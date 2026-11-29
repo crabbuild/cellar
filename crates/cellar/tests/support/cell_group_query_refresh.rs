@@ -41,6 +41,12 @@ pub(crate) async fn automatic_queries_finish_catalog_refresh(rooted: bool) -> Re
         let store = Arc::new(catalog_fault::Store::default());
         let (mut fixture, route, cell, _) =
             Box::pin(registered::setup_store(rooted, &class, store.clone())).await?;
+        // Automatic Strong prefers the observed leader. Start on that leader so
+        // its local first ticket is the physical read the refresh races with.
+        assert_eq!(
+            fixture.runtimes[0].status(route.history).await?.leader,
+            Some(1)
+        );
         let controllers = controller::start_with_limits(&mut fixture, controller::limits()).await?;
         // Peers have actual TLS destinations but no query gateway. Their typed
         // refusals force the fallback into rooted discovery without another SQL.
@@ -60,7 +66,7 @@ pub(crate) async fn automatic_queries_finish_catalog_refresh(rooted: bool) -> Re
             None,
             cellar::application::consensus::verification::cell_groups::CellQueryRouting::Automatic,
         )?;
-        let call = controllers[1].query(query, fixture.cell_options_at(&cell, 1).await?)?;
+        let call = controllers[0].query(query, fixture.cell_options_at(&cell, 0).await?)?;
         let result: Result<()> = async {
             tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
             store.group_head_read.armed.store(true, Ordering::Release);
@@ -127,7 +133,7 @@ pub(crate) async fn automatic_queries_finish_catalog_refresh(rooted: bool) -> Re
                     response.context("completed query must join same-route confirmation")?;
                 assert_eq!(response.result(), 0i64.to_be_bytes());
                 assert_eq!(response.observation().version.history, cell);
-                assert_eq!(response.replica().member, MemberId::new(2)?);
+                assert_eq!(response.replica().member, MemberId::new(1)?);
             } else {
                 let error = response.err().context("catalog refusal")?;
                 anyhow::ensure!(

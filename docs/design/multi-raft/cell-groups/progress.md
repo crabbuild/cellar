@@ -23758,13 +23758,17 @@ four `Transport(Protocol)` and endpoint cases also fail on `f2a148bf1`,
   test now measures the probe separately: the probe may start at most one
   bounded discovery and no command work, and the command's own work still
   matches the original oracle exactly.
-- **`read_preferences_preserve_proof` (RO-10): open, contract conflict.** It
+- **`read_preferences_preserve_proof` (RO-10): leader-first strong reads.** It
   passes on `a60ec71aa` and fails from #201, which puts the local replica first
   for every automatic query. RO-10 and [the read-selection table](tikv-informed-optimization.md#7-read-selection-and-barrier-amortization)
-  prefer the leader for linearizable reads; #201's execution cases expect a
-  follower origin's linearizable read to be served locally, as the
-  [workflow contract](workflow-durability.md) states for automatic routing. One
-  of the two preferences must be chosen; this change does not alter either.
+  prefer the leader for linearizable reads, while #201's two execution cases
+  expected a follower origin's linearizable read to be served locally. The chosen
+  contract is leader-first for linearizable automatic reads; other consistencies
+  keep the active local replica first, and the [workflow contract](workflow-durability.md)
+  now says so. The two execution cases start on the observed leader, as the
+  existing blocked-local cuts already do, so their first held callback stays
+  local and the failover or refresh lane still reaches a peer. Their progress,
+  attempt and join oracles are unchanged.
 
 The wider run of every in-process cell-group target also found failures that
 this change does not cause or fix:

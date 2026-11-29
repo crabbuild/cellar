@@ -409,12 +409,14 @@ impl Destination<'_> {
             Err(TransportError::UnknownGroup) => Ok(vec![local]),
             result => {
                 let mut members = result.map_err(Error::Transport)?;
-                // Automatic routing prefers the active local replica. The
-                // candidate plan may lead with the current leader; a remote
-                // first ticket would spend the invocation's budget on a peer
-                // that can refuse without a query gateway.
-                if let Some(position) = members.iter().position(|member| *member == local) {
-                    members.swap(0, position);
+                // A linearizable read prefers the current leader (RO-10): the
+                // candidate plan leads with it, and trusted followers remain
+                // fallbacks within the same deadline and attempt bank. Other
+                // consistencies prefer the active local replica.
+                if !invocation.prefers_leader() {
+                    if let Some(position) = members.iter().position(|member| *member == local) {
+                        members.swap(0, position);
+                    }
                 }
                 Ok(members)
             }
