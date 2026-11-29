@@ -1575,6 +1575,16 @@ async fn rooted_strong_read_at_group_barrier() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn selected_reader_revalidates_authority_after_callback() -> Result<()> {
+    runtime_fixture::authority_during_callback(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_selected_reader_revalidates_authority_after_callback() -> Result<()> {
+    runtime_fixture::authority_during_callback(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn cell_query_pins_deadline_and_cancelled_cleanup() -> Result<()> {
     runtime_fixture::query_lifecycle(false).await
 }

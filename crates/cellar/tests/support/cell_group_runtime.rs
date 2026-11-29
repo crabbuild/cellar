@@ -1008,9 +1008,9 @@ pub(super) use sql::{
     s3_unrelated_publication_precedes_held_retirement,
 };
 pub(super) use sql::{
-    background_admission, capacity_queue_refusal, capacity_terminal_refusals,
-    capacity_wait_shutdown, command_admission_starts_before_poll, command_waits_for_apply,
-    command_waits_for_capacity, owned_command_failure, owned_commands,
+    authority_during_callback, background_admission, capacity_queue_refusal,
+    capacity_terminal_refusals, capacity_wait_shutdown, command_admission_starts_before_poll,
+    command_waits_for_apply, command_waits_for_capacity, owned_command_failure, owned_commands,
 };
 pub(super) use sql::{
     controller_apply_faults, controller_close, controller_owners, controller_replication,
