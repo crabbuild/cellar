@@ -357,6 +357,8 @@
       "family": "alarms-cron",
       "symbols": [
         "cellar::sdk::Storage::get_alarm",
+        "cellar::sdk::Storage::alarm_diagnostics",
+        "cellar::sdk::AlarmDiagnostics",
         "cellar::sdk::Storage::set_alarm",
         "cellar::sdk::Storage::delete_alarm",
         "cellar::sdk::CommandContext::set_alarm",
@@ -389,7 +391,7 @@
         "axum"
       ],
       "permission": "Current owner and exact installation",
-      "proof": "Committed schedule and occurrence settlement",
+      "proof": "Committed schedule and occurrence settlement; unstable diagnostic snapshots require current storage authority and do not prove a firing or mutate a claim",
       "ordering": "Due times, generations, cancellation and occurrence identity",
       "recovery": "Discover due work after restart or wake without client requests",
       "case": "primitives_alarms_cron_occurrence_identity",

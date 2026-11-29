@@ -292,10 +292,27 @@ pub(crate) async fn coherent(rooted: bool) -> Result<()> {
 
     let strong = self::selected(&mut fixture, 0, &a, CellReadConsistency::Linearizable).await?;
     super::reconciliation::transfer(&mut fixture, 0, 1).await?;
-    assert!(pool
+    let refused = pool
         .query(oa.clone(), strong, |_, _| panic!("old leader query"))
         .await
-        .is_err());
+        .err()
+        .context("revoked read authority must refuse before callback entry")?;
+    assert!(
+        matches!(&refused, ExecutionError::Storage(error)
+            if error.downcast_ref::<RuntimeError>() == Some(&RuntimeError::NotReady)),
+        "an immutable reader must request fresh authority after a term change: {refused:?}"
+    );
+    // A changed term does not require an unrelated application mutation. The
+    // new leader must establish a fresh quorum barrier over the same cell.
+    let fresh_pool = self::pool(&fixture, 1)?;
+    let fresh_options = fixture.cell_options_at(&a, 1).await?;
+    let fresh = self::selected(&mut fixture, 1, &a, CellReadConsistency::Linearizable).await?;
+    let observed = value(&fresh_pool, fresh_options, fresh).await?;
+    assert_eq!(observed.version(), &original_version);
+    assert_eq!(observed.observation(), &original_observation);
+    assert_eq!(observed.result(), 0_i64.to_le_bytes());
+    drop(observed);
+    fresh_pool.close().await?;
     assert!(fixture.runtimes[0]
         .read_authority(
             route.history,
@@ -316,6 +333,75 @@ pub(crate) async fn coherent(rooted: bool) -> Result<()> {
     assert_eq!(pool.usage()?.active_cells, 0);
     assert_eq!(pool.usage()?.retained_bytes, 0);
     pool.close().await?;
+    fixture.close().await
+}
+
+/// A callback can finish after the term that authorized its image is revoked.
+/// Its bytes must be discarded, without turning a new immutable read into a
+/// command retry or waiting for an unrelated cell mutation.
+pub(crate) async fn authority_during_callback(rooted: bool) -> Result<()> {
+    let (mut fixture, _, cell, _) = enrolled_sql_cells(rooted).await?;
+    fixture.cluster._root.disable_cleanup(true);
+    eprintln!(
+        "reader authority fixture: {}",
+        fixture.cluster._root.path().display()
+    );
+    let pool = pool(&fixture, 0)?;
+    let options = fixture.cell_options(&cell).await?;
+    let authority = selected(&mut fixture, 0, &cell, CellReadConsistency::Linearizable).await?;
+    let observation = authority.cell().observation();
+    let caller = pool.clone();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    let reader = fixture.cluster.domain.spawn(async move {
+        caller
+            .query(options, authority, move |database, _| {
+                let n: i64 = database.query_row("SELECT n FROM value", [], |row| row.get(0))?;
+                let _ = entered.send(());
+                wait.recv_timeout(Duration::from_secs(10))?;
+                Ok(n.to_le_bytes().to_vec())
+            })
+            .await
+    })?;
+    let started = tokio::time::timeout(Duration::from_secs(5), started).await;
+    let moved = if matches!(&started, Ok(Ok(()))) {
+        super::reconciliation::transfer(&mut fixture, 0, 1).await
+    } else {
+        Err(anyhow::anyhow!(
+            "reader did not enter before its original deadline"
+        ))
+    };
+    // Dropping the release also unblocks a late worker on a failed start. Join
+    // it before inspecting results or closing its physical owner.
+    let _ = release.send(());
+    let observed = reader.await?;
+    pool.close().await?;
+    started??;
+    moved?;
+    let error = observed
+        .err()
+        .context("old-term reader returned unproved bytes")?;
+    assert!(
+        matches!(&error, ExecutionError::Storage(cause)
+        if cause.downcast_ref::<RuntimeError>() == Some(&RuntimeError::NotReady)),
+        "entered immutable reader must request fresh authority: {error:?}"
+    );
+
+    let fresh_pool = self::pool(&fixture, 1)?;
+    let options = fixture.cell_options_at(&cell, 1).await?;
+    let fresh = selected(&mut fixture, 1, &cell, CellReadConsistency::Linearizable).await?;
+    let output = value(&fresh_pool, options.clone(), fresh).await?;
+    assert_eq!(output.observation(), &observation);
+    assert_eq!(output.result(), 0_i64.to_le_bytes());
+    drop(output);
+    let authority = selected(&mut fixture, 1, &cell, CellReadConsistency::Linearizable).await?;
+    fresh_pool.close().await?;
+    assert!(matches!(
+        fresh_pool
+            .query(options, authority, |_, _| panic!("closed reader callback"))
+            .await,
+        Err(ExecutionError::Refused(CommandFailure::Unavailable))
+    ));
     fixture.close().await
 }
 
