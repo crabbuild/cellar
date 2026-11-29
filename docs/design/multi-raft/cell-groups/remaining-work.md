@@ -8,18 +8,32 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Updated main `d20d5206b` includes #210's alarm scheduling repair, #213's initial
-range pages/read-credit fix and #212's body-reader repair. The latest frozen
-cohort below predates #210/#213; qualification of that merged production source
-is required. Runtime `11b613525` repairs a reproduced read-authority conversion
-defect on that merged base; its corrected-source qualification is in progress.
+Current base `e20e951a9` also includes merged #215's WebSocket increment 1 and
+#216/#217's definite-before-entry and ambiguous-after-checkpoint refusal changes.
+The reader qualification below has runtime inputs identical to merged #214
+(`47e1ae87f`); it does not qualify these later changes. The first new gate is a
+combined build, their owning controls, the unrun WebSocket unit/RF3 tests and the
+unchanged original native/RustFS workloads. No request budget is extended.
+
+Earlier base `d20d5206b` includes #210's alarm scheduling repair, #213's initial
+range pages/read-credit fix and #212's body-reader repair. Runtime `11b613525`
+repairs a reproduced read-authority conversion defect on that merged base.
 All four real RF3 old-library controls reproduce the wrong terminal refusal,
 before/after callback entry in both image modes. The repair preserves the typed
 request for fresh quorum authority, discards invalidated output and leaves
 command, cancellation, closure and retired-admission fences unchanged. All four
 controls now pass against the corrected production library in 11.99 s. The
-original Cargo/public/RustFS qualification remains pending; this is not yet an
-EventStream, startup or S3 completion pass. See the
+locked optimized build passes. The original Cargo/native cohort completes
+7 passed / 4 failed: all six reader/lifecycle tests and the four-profile
+Cache/body function pass; EventStream retained activation, typed RPC, extent
+SQL operator sequence 15 and all four alarm profiles fail original deadlines.
+The SQL operator fails before the cold-read assertion. This does not qualify
+the old EventStream `Read` 6 failure or close startup/S3 completion. The bounded
+RPC diagnostic also fails; the independent original RustFS gates complete
+0 passed / 3 failed. RPC and Cache each pass materialized/Quorum; S3 calls
+and extent startup remain blocked, and EventStream fails initial activation.
+The diagnostic locates an unfinished third source checkpoint after two typed
+calls consume 3,868 ms; it does not permit skipping required proof. See the
 [reader checkpoint](progress.md#cg-17-selected-reader-authority).
 The earlier
 [checkpoint/handoff qualification](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
@@ -51,7 +65,7 @@ four image/minimum configurations locally after a test-only fix; see the
 [increment 1 checkpoint](progress.md#cg-17-shared-group-websocket-sessions-increment-1).
 Ingress-owned sessions that survive leader moves,
 polled and outbound sockets, and the Axum and JavaScript paths remain required
-for case 9 under priority 1 below.
+for case 10 under priority 1 below.
 
 ## CG-17 closure priorities
 
@@ -63,8 +77,8 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
-| 0. Close current combined failures | Close managed extent/cold-S3 startup and stop ownership, EventStream read authority after retained recovery and independent S3 delivery, and the original five-second extent/S3 compound completion. Diagnose the exact `Read` 6 refusal; preserve fenced `Unavailable` classification. Retain the earlier activation/Consume failures and failed cohorts. | Fresh original native and RustFS gates on the corrected source; exact identities, all compound calls, original budgets and joined ownership. The current real RPC gate is unrun after its prerequisite failed. |
-| 1. Finish public adapters | Complete auxiliary APIs, streamed HTTP contracts and a WebSocket session owner with replicated attachments/tags and fenced sends; finish Container/provider interactive, port and volume-recovery contracts. Cache/body has passing scoped profiles, with current-source real qualification incomplete. Assets needs a shared deployment/resolver owner; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 0. Close current combined failures | Close managed startup/stop ownership, retained EventStream activation, and original typed-RPC, SQL-operator and alarm deadlines. The owning read-authority repair passes; the public cohort still fails, sometimes before the older `Read` 6/Consume and cold-credit assertions. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
+| 1. Finish public adapters | Qualify WebSocket increment 1, then complete ingress-owned sessions across leader movement, polled/outbound sockets and Axum/JavaScript paths. Complete auxiliary/streamed HTTP APIs and Container/provider interactive, port and volume-recovery contracts. Cache/body has passing scoped profiles, with current-source real qualification incomplete. Assets needs a shared deployment/resolver owner; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
 | 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
 | 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
 | 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
@@ -117,19 +131,26 @@ replaced. Its open items, in order:
    earlier campaign below).
 4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
    WebSocket and Container are not driven by the scale harness yet.
-5. **256-group namespaces start, but their C16 reads refuse.** The first
-   directory mutation now [pages its initial routes](initial-range-pages.md) up
-   to the directory's `max_groups`, and its first publication builds the range
-   tree and group index in one pass. In the
-   [256-group record](progress.md#paged-initial-range-maps-and-256-groups--2026-11-29),
-   1,024 SQL cells in groups of four initialized within 0.36–2.26 s of the 5 s
-   directory deadline and started on all three voters. Every C1 and C4 window
-   passed in all three runs that reached load, and C16 writes passed in two of
-   them. The case still fails: both C16 read windows refused five or six reads
-   with a definite `Execution(Refused(Overloaded))` that no refusal counter
-   records, and one run lost a C16 write to its deadline (item 1). Identify and
-   count that read refusal (item 2), then repeat the case. Maps much wider than
-   256 groups still share one directory deadline for their first publication.
+5. **256-group namespaces start and pass the constrained SQL case.** The first
+   directory mutation [pages its initial routes](initial-range-pages.md) up to
+   the directory's `max_groups`, and its first publication builds the range
+   tree and group index in one pass. The C16 read refusal of the
+   [256-group record](progress.md#paged-initial-range-maps-and-256-groups--2026-11-29)
+   came from a second control-metadata reservation taken by history discovery
+   inside an already admitted public read; the perf harness's 128-route cache
+   sends about half of a 256-group namespace's reads there. Discovery now runs
+   under the read's own reservation, and 1,024 SQL cells in groups of four
+   passed every window on the same voters, with about 2,600 cold discoveries
+   and no read refusal
+   ([record](progress.md#cold-route-read-refusals-at-256-groups--2026-11-29)).
+   That was one repetition on a shared host; repeat it with item 2. Queue
+   readers and source-proven reads still reserve their own discovery credit and
+   refuse at once when the control bank is full; that refusal is now counted
+   (`cell_name_discovery_admission_refusals`, zero in this run). Sizing the
+   perf route cache to the group count would stop this case from exercising
+   discovery, so it is left as a separate decision. Maps much wider than 256
+   groups still share one directory deadline for their first publication,
+   which took 2.30 s of 5 s here.
 6. **Due alarms wait for callback capacity.** The late C16 alarm was not
    backing off. A Raft alarm refused before its claim stays due, an interrupted
    claim waits for its lease, and only a returned application failure records a
@@ -188,7 +209,9 @@ group apply. The priorities supported by that evidence are:
    An error that a worker returns after enqueue, including an application
    error, stays ambiguous; making the ordinary-command case definite is a
    contract decision. Enrollment still keeps its staging ambiguity after a
-   refusal before enqueue.
+   refusal before enqueue. A sealed cell RPC is
+   [definite only when no root checkpoint](progress.md#sealed-cell-rpc-refusals-after-a-checkpoint-stay-ambiguous--2026-11-29)
+   of its invocation committed first.
 6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);

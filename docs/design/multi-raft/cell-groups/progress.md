@@ -39,7 +39,7 @@ every API before it: each entry point began with the Fleet-only turn guard. The
 [WebSocket session design](websocket-sessions.md) now defines the shared-group
 contract and three delivery increments. Increment 1 implements co-located
 sessions on the cell's leader node. **It is a component delivery, not
-acceptance of formal case 9 or of the WebSocket family.**
+acceptance of formal case 10 or of the WebSocket family.**
 
 - `RaftClass::cell_websockets` declares sessions on a `cell_fetch` class and
   binds them into the namespace schema digest.
@@ -117,7 +117,19 @@ provider volumes and fresh-history recovery remain unqualified.
 
 ### CG-17 selected reader authority
 
-**Reader controls pass; public qualification remains in progress. No full
+The repair is merged in [PR #214](https://github.com/crabbuild/cellar/pull/214)
+as `47e1ae87f`. Its production/test/tool inputs match the frozen runtime below.
+This follow-up starts from main `e20e951a9`, which also contains #215's first
+WebSocket increment and #216/#217's command-refusal changes. Those newer inputs
+are **not qualified by this bundle**. Their owning tests and the combined
+original workloads require a new build and source-pinned run.
+On the follow-up base, canonical formatting and layout pass on 2,596 Rust
+files. Native dependencies pass for 496 reachable packages; documentation
+validation passes for 138 documents and 2,857 local references. The generated
+index matches unchanged acceptance statuses. These static checks do not qualify
+the newer runtime.
+
+**Reader controls pass; the original native cohort fails. No full
 acceptance case is closed.** Runtime `11b613525`
 starts from main `d20d5206b`, including merged #210/#213. Immutable SQL readers
 were using the command-authority error conversion: a selected read invalidated
@@ -127,7 +139,8 @@ owner. The read-specific conversion now preserves typed `NotReady` at admission,
 before callback entry and after the callback joins. Invalidated output is discarded;
 the next immutable attempt still needs fresh authority and the original deadline.
 Command conversion, cancelled/closed readers and retired SQL admission retain
-their terminal `Unavailable` fences. The immutable retry policy is unchanged.
+their terminal `Unavailable` fences. The immutable retry policy and query
+consistency defaults are unchanged.
 
 The actual RF3 regression reproduces the old refusal in **all four controls**:
 before/after callback entry in materialized/extent mode. It uses the frozen normal
@@ -145,19 +158,61 @@ The source-input hashes remain unchanged. These early controls compile the
 actual owning fixtures against that library while Cargo builds other executable
 targets; they do not replace the original public deadline qualification.
 
-The full locked optimized Cargo build and original native qualification remain
-in progress. Queued gates include the original Cargo reader controls,
-pin/deadline/cancellation ownership, the original
-EventStream/HTTP/service/generated-RPC/Cache workloads, and merged SQL
-cold-credit/alarm recovery. Original public and real RustFS passes are not yet
-recorded. Startup, S3 completion, complete adapter and
-family semantics, combined recovery and all 32 full acceptance cases remain open.
+The locked optimized Cargo build passes in 4,335.08 s. Its normal library and
+both original test executables are frozen; runtime input hashes are unchanged.
+The serial native cohort completes **7 passed / 4 failed**:
+
+| Gate on runtime `11b613525` | Result |
+| --- | --- |
+| Original Cargo reader controls | **PASS**, all 4 before/after-callback image-mode controls |
+| Pin, deadline and cancellation ownership | **PASS**, both image modes |
+| Ordinary Cache/body | **PASS**, all 4 image/request-minimum profiles, two cells and six callbacks per profile |
+| Original EventStream | **FAILED**, outbox-recovery event activation on node 0 returns `DeadlineExceeded` after retained restart, before the later read/Consume checks |
+| Original HTTP/service/generated RPC | **FAILED**, typed sequence 6 fails in all 4 profiles; materialized/S3 reports nested RPC deadline expiry, the other profiles reach the outer 5 s deadline |
+| Merged SQL bindings | **FAILED**, materialized profile passes, extent operator sequence 15 expires before the cold one-free-credit read check |
+| Merged ordinary alarms | **FAILED**, all 4 profiles: materialized/Quorum Cancel, extent/Quorum Arm, and both S3 initial Read calls exceed their original deadlines |
+
+The earlier extent `Read` 6 refusal and startup failures remain retained; a
+failure in an earlier phase does not qualify those later assertions. Current
+native deadline failures are not exclusively attributed to either this host or
+the reader change.
+
+The original RustFS selections also complete **0 passed / 3 failed**. They run
+independently with fresh object prefixes, so an earlier failure cannot leave a
+different function unrun:
+
+| Original real-RustFS gate | Result |
+| --- | --- |
+| HTTP/service/generated RPC | **FAILED**, materialized/Quorum passes the full oracle; materialized/S3 increment expires, extent/Quorum fails startup, and extent/S3 service-RPC sequence 3 expires |
+| EventStream | **FAILED**, initial explicit activation on node 0 expires before the recovery and Consume assertions |
+| Cache/body | **FAILED**, materialized/Quorum passes; materialized/S3 Cancel sequence 4 expires, leaving both extent profiles unrun |
+
+Extent/Quorum RPC startup also reports controller/log/inventory `Closed` errors
+during voter cleanup. Those errors remain visible in the retained failure and
+part of the startup/stop work; clean backend/VM shutdown does not settle them.
+
+The bounded original-workload RPC diagnostic also fails, with no discarded
+trace bytes. In extent/S3, source preparation to the first target return takes
+2,246 ms; the second target returns at 3,868 ms. The third call is prepared at
+3,880 ms, but its required source checkpoint does not reach applied/continued
+before the outer five-second request expires. All three calls and the target's
+explicit `Storage.sync()` remain present. This locates unfinished work rather
+than establishing one exclusive latency cause or allowing proof bypass.
+Timeouts retain their original identities and unknown outcomes; they do not
+establish that the target mutation failed to commit.
+
+The owned RustFS container, observer and VM stop and join; all voter disks,
+backend objects and failed logs remain. Strict affected library/two-target
+Clippy passes in 703.91 s with warnings denied. The complete normal execution
+target passes **305 tests, zero failures and two existing ignores**, 2,795.35 s.
+Startup, S3 completion, complete adapter and family semantics, combined recovery
+and all 32 full acceptance cases remain open.
 Builds, frozen executables and raw controls are retained outside source under
 `CG-17-merged-20261129-01` and `CG-17-read-authority-20261129-01`.
 
 ### CG-17 ordinary Cache and response-body ownership
 
-**Latest frozen cohort: FAILED.** The fix is delivered in merged
+**Earlier frozen cohort: FAILED.** The fix is delivered in merged
 [PR #212](https://github.com/crabbuild/cellar/pull/212). This cohort uses runtime
 `21459007a` on main `2a21c4cfa`, with test-only source `296420873`. Updated main
 `d20d5206b` also includes #210 and #213, which landed during qualification. The
@@ -25212,10 +25267,11 @@ attempts 3 and 4, and no unknown mutation was retried. The failures were:
   [remaining work](remaining-work.md#wide-population-scale-campaign).
 - **Attempt 3, C16 read refusals.** Six of 4,079 reads failed with a definite
   `cell dispatch: Execution(Refused(Overloaded))` on ingress nodes 2 and 3.
-  None of the refusal counters moved; only Raft `send_refusals` rose
-  (1,200–1,500 per node). The dispatcher budget would refuse as
-  `Runtime(Overloaded)`, so another, uncounted immediate refusal site is
-  involved. It is not identified yet.
+  No read refusal counter moved. The SQL node and stage admission counters did
+  (25/8/30 per node), but they were equal on every node, so staging accounts
+  for all of them. The dispatcher budget would refuse as `Runtime(Overloaded)`,
+  so another, uncounted immediate refusal site is involved; the
+  [next record](#cold-route-read-refusals-at-256-groups--2026-11-29) identifies it.
 - **Attempt 4, the same read refusals.** Every write window verified again. The
   C16 read window refused 5 of 3,419 reads the same way, on all three ingress
   nodes. The read refusal therefore reproduces for this layout. The 128-group
@@ -25317,3 +25373,186 @@ waiting case has not yet reached its assertions locally, as noted below.
 **Overload comparison.** Not rerun. The
 [C16 comparison](#definite-forwarded-and-sealed-deadline-refusals--2026-11-29)
 needs a quiet host; its arms and image recipe are unchanged.
+
+## Sealed cell RPC refusals after a checkpoint stay ambiguous — 2026-11-29
+
+Source: branch `claude/competent-kare-8c2032` with main `02f9fd6aa` (#215)
+merged in. Its runs used main `e49c3332c` (#210) with the same change, before
+#216 made stage refusals before enqueue and predicted waits before SQL entry
+definite; the case has not run with #216.
+
+**Change.** #209 restores an invocation's ambiguity from before staging after
+any exact seal of its unsubmitted preparation. That proves the attempt cannot
+commit only when the sealed preparation is the command's only transaction. A
+cell RPC commits a root checkpoint through Raft before its final preparation
+whenever it syncs, performs owned I/O or makes an effectful child call
+(`commit_raft_work`, `confirm_raft_checkpoint_work`). A remote read that cannot
+reuse a proven base commits one too. The first checkpoint also records the
+invocation's unfinished receipt. Sealing the final preparation then excludes
+only that proposal. Reconciliation already refuses `NotCommitted` for such a
+final proposal (`rpc_prior_steps != 0`). The prepared command now carries that
+fact as `follows_checkpoint` (`execution/submission.rs`, `cell_preparation.rs`,
+`host_sql`), and `reject()` keeps the ambiguity when it is set
+(`dispatch/command/mod.rs`). Registered and system commands, and cell RPCs that
+commit nothing first, keep #209's definite refusal. Built-in KV and SQL RPCs and
+`__queueSend` are among them: they neither sync nor call another cell before
+their final preparation. The Queue operator's redrive calls its dead-letter
+queue first, so a seal after that call stays ambiguous. At a destination, a
+sealed checkpointed RPC stays `AdmittedOrUnknown` through #209's transport rule.
+
+**Regression test.** `controller_deadline_refusal_is_definite_only_after_its_seal`
+in the execution target holds one write's physical apply for 600 ms to sample
+the leader's settle time, then holds another so the group stays settling.
+
+- A `Checkpointed` cell RPC commits a root checkpoint before the hold, resumes
+  after it and is sealed. Its refusal stays ambiguous, and its cell stays at
+  the checkpoint's sequence: the checkpoint committed and the final write did
+  not.
+- An `Unsynced` cell RPC commits nothing before its final preparation. Its
+  sealed refusal is definite, and its retry executes once more and commits.
+- A registered local write sealed after preparation is definite, and so is a
+  forwarded write sealed after preparation at its destination. The sender
+  counts a rejection and no unconfirmed reply, and each retry executes once
+  more and commits.
+- A write whose deadline expires after submission stays unknown and commits.
+
+With #209's rule, which restores only the earlier ambiguity, the case fails at
+the checkpointed RPC: its refusal is `Execution(Refused(Overloaded))` with
+`ambiguous: false` (run on `e85eac2d1`). A rule that keeps every sealed cell
+RPC ambiguous was not run; the case would reject it at the `Unsynced` seal,
+which it requires to be definite.
+
+Each RPC measures its preparation budget from its dispatch. A first execution
+opens its cell's workspace lazily: in a traced run under host load, callback
+entry came about half a second after dispatch. Two earlier runs that measured
+the budget from callback entry ended in the response waiter's expiry instead of
+a seal.
+
+**Checks.** `cargo format --check`, `cargo check-layout`,
+`tools/check_native_dependencies.py` and `tools/docs/check.py` pass on this
+source. On `e49c3332c` the new case passed two consecutive runs (42.32 s,
+41.35 s). #209's `deadline_refusals_are_definite` did not reach its first
+command there: it and the unrelated managed routing cases
+`cached_leader_direct_write` and `busy_leader_keeps_placement` failed at
+fixture startup, because the fixture's first `first-group standby` CLI call
+exceeded its fixed 5 s timeout. That read goes through the fleet catalog
+(`observe_managed_standby`, `RangeDirectory::observe`) and never reaches
+`reject()`. The same timeout failed `busy_leader_keeps_placement` earlier that
+day on an earlier source of this branch, while the run's other managed cases
+passed. The host's 5- and 15-minute load averages were 11 and 15 on 12 cores.
+Before the rebase from `e85eac2d1`, which changed nothing on the seal path, the
+new case passed two further runs (48.81 s, 43.21 s). 74 of 77 tests in the
+execution target's `controller` selection passed there. The other three,
+`checkpoint_controller_*` snapshot tests, reached their deadlines under host
+load, and each passed alone (43.18 s, 15.39 s, 63.27 s). Strict Clippy for
+`cellar` (`--all-targets --all-features --locked -- -D warnings --force-warn
+dead_code`) exited 0. In the changed files it reports only force-warned
+`dead_code` for the new shared fixture, in targets that do not run it, as for
+#209's fixture. Not run: the `cellar` lib unit tests, other native targets,
+RustFS variants and `cellar_internal_tests`.
+
+**Not covered.** No case forwards a checkpointed RPC. The overload comparison
+was not repeated. The primitive load harness's `cell` methods neither sync nor
+call children, so the wide-population remeasurement (remaining-work,
+wide-population item 3) is unaffected. Since #216, every stage refusal that
+starts a writer or capacity wait comes before enqueue and restores the earlier
+ambiguity, so a preparation sealed after that wait no longer keeps the refused
+attempt's ambiguity.
+
+## Cold-route read refusals at 256 groups — 2026-11-29
+
+Scope: `a154f34a6`, the head of crabbuild/cellar#213, which was squash-merged
+into main as `9c2634f3f` with the same tree. This record identifies and counts
+the C16 read refusal that the
+[256-group record](#paged-initial-range-maps-and-256-groups--2026-11-29) left
+open, then repeats its case: SQL, Raft Quorum, 1,024 cells in 256 groups of
+four, on the same constrained topology and Colima VM, `cellar-zen-groups256`,
+which still allocates published ports from 40000–44999. Other sessions' builds
+shared the 12-core host (load average 7–11 during the run). Windows were 10 s
+with a 3 s warmup and one repetition; no release, CG-17 or throughput gate is
+accepted by this record.
+
+### Cause
+
+- **The route cache holds 128 routes.** A dispatcher caches
+  `min(max_cached_routes, route_cache_bytes / 8 KiB)` routes. The perf
+  harness sets 1,024 and 1 MiB, so it keeps 128: every route of a 128-group
+  namespace, but only about half of a 256-group one.
+- **A cache miss discovers the cell's history inside the read.** Without a
+  cached route, a public read has no applied history hint and calls
+  `locate_resource_history`. The read already holds its control-metadata
+  admission. Discovery reserved a second item from the same node bank of 16
+  and, when it was full, refused at once with
+  `Execution(Refused(Overloaded))`. The resource read retries only
+  `Runtime(NotReady | Overloaded)`, so the client saw the refusal, and no
+  counter recorded it.
+- **Evidence.** Failed reads returned in 0.7–18 ms, against a C16 median of
+  24–31 ms for successful reads, and before any SQL work: the SQL worker's
+  query timer recorded no failure on any node, and each node's SQL
+  node-admission refusals equalled its staging refusals, so all of those were
+  write staging. Ingress admission waits (0/0/7 and 2/0/13 per node) show the
+  control bank filling during those runs.
+
+### Change
+
+- Discovery inside an admitted public read runs under that read's single
+  reservation. It takes no second item, so it neither refuses an admitted read
+  nor waits while holding credit. Source-proven reads, and Queue readers, which
+  release their admission before discovery, still reserve their own; those
+  refusals now count as `cell_name_discovery_admission_refusals`.
+- New counters: `cell_resource_history_discoveries` (reads that discovered
+  their history), `sql_read_admission_refusals` and
+  `cell_read_execution_refusals`. Debug targets `cellar::raft::read_refusal`
+  and `cellar::raft::sql_admission` log failed read attempts and refused SQL
+  reservations.
+- Regression: the SQL binding scenario restarts its voters, so their route
+  caches are empty, leaves one free control item and issues a public read. It
+  passes on the native and Axum hosts, with and without extents. With
+  discovery reserving its own credit again, all four variants failed at that
+  read with `Execution(Refused(Overloaded))`, the refusal of the C16 windows.
+- Load client: a transport failure now closes its connection. A traced rerun of
+  the previous image failed in setup after a node closed an idle keep-alive
+  connection: each retry raised `CannotSendRequest` on that broken connection.
+
+### Result
+
+Image `sha256:b56163dd…` holds `a154f34a6`; its source manifest equals that
+checkout, with an empty source patch. SQL, Raft Quorum, 1,024 cells in 256
+groups of four, with the `read_refusal` and `sql_admission` debug targets
+recorded.
+
+| Run | Initial map (reserve / publish) | Writes/s (p99 ms), C1/C4/C16 | Reads/s, C1/C4/C16 | Result |
+| --- | --- | --- | --- | --- |
+| 1 | 4.75 s / 2.30 s | 8.2 (313) / 14.9 (520) / 29.0 (1,623) | 40.0 / 134.8 / 268.3 | PASS |
+
+- Every node started all 256 groups, 1,024 cells enrolled without a setup
+  retry, and group leaders stayed at 86/85/85 from before load to the end. All
+  nine windows, warmups included, verified exact readback with no error,
+  refusal or unconfirmed write.
+- Reads took the cold path. The three nodes discovered a cell's history 858,
+  870 and 899 times (`cell_resource_history_discoveries`), beside 594–624
+  applied history hints. No discovery, SQL read admission or read execution
+  refusal was counted, and the `read_refusal` target recorded no failed read
+  attempt on any node.
+- The SQL node bank refused 0/39/76 reservations, all write staging: each
+  node's node-bank refusals equal its staging refusals, and each of the 115
+  traced refusals asked for 64.1 MiB while 448–449 MiB of the bank's 512 MiB
+  were in use. No ingress admission wait was counted.
+- Rates were below attempts 3 and 4 of the previous record, writes included,
+  which this change does not touch (C1 8.2 against 10.6–12.8 writes/s). One
+  repetition on a shared host is not a throughput comparison.
+
+### Checks
+
+On `a154f34a6`: `cargo format --check`, `cargo check-layout`,
+`check_native_dependencies.py` and `tools/docs/check.py` pass, as do the 367
+perf Python tests (one skipped). Strict Clippy for `cellar` (all targets and
+features, `-D warnings --force-warn dead_code`) passes, with no warning in a
+file #213 changed. The SQL binding scenario
+(`ordinary_sql_bindings_use_managed_shared_groups` and
+`axum_sql_bindings_and_operators_use_managed_shared_groups`) passes all four
+variants. The first native run failed before its restart, when a concurrent
+`IngressRace` write outlived its deadline over three Raft target attempts
+(`DeadlineExceeded`, ambiguous) at host load ~19, with two election timeouts on
+one node and no refusal counter moved; its rerun passed. Not run: the remaining
+native targets, workspace-wide Clippy and `cellar_internal_tests`.

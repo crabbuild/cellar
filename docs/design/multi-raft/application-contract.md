@@ -195,7 +195,7 @@ Persist `retry_until`/receipt retention policy. Capacity pressure cannot silentl
 | Outcome | Meaning and retry behavior |
 | --- | --- |
 | `NotLeader` | Redirect hint; server still validates authority after reroute |
-| `Unavailable` / `Overloaded` | Availability refusal; inspect the command error's ambiguity flag before deciding whether submission may have occurred. Preserve the original ID and input. |
+| `Unavailable` / `Overloaded` | Availability refusal; inspect the command error's ambiguity flag before deciding whether submission may have occurred. A refusal that sealed an exact preparation before append is definite, locally or through a forwarding destination, unless a root checkpoint of the same cell RPC already committed. Preserve the original ID and input. |
 | `StorageFull` | Private SQLite execution ran out of storage before proposal submission; free capacity before retrying the same identity. The private image is discarded and rebuilt; a failed write cannot establish a reusable transaction. |
 | `Ambiguous(command_id)` | Proposal may have committed; reconcile using the same ID |
 | `CommandConflict` | ID reused with different content; do not retry with altered content |
@@ -225,6 +225,27 @@ authenticated remote application refusal without importing verification interfac
 A refusal does not clear the enclosing command's ambiguity. HTTP projection must
 retain both the command identity/ambiguity and the cause; it cannot infer rollback
 from an availability or archive error.
+
+Only an exact seal clears the ambiguity that SQL entry sets. A seal retires an
+unsubmitted preparation before append, for example when the leader's settle
+estimate predicts a missed deadline or the owner refuses that exact preparation
+for capacity. When that preparation is the command's only transaction, as for a
+registered or system command or a cell RPC without a root checkpoint, the seal
+proves this attempt cannot commit. The flag returns to its value from before
+that staging, so an earlier ambiguous attempt keeps it set. A cell RPC that
+committed a root checkpoint first keeps the flag set: the seal excludes only its
+final preparation, while that checkpoint stays committed and the child calls it
+authorized may have taken effect. Every refusal after submission keeps it set
+too.
+
+A forwarded attempt gets the same answer. When the destination's invocation
+fails without ambiguity, because it never entered SQL there or its exact
+preparation was sealed, the destination replies with an authenticated rejection
+rather than an unknown outcome. The sender then restores that attempt's earlier
+ambiguity and may retry the same identity within its deadline and attempt bank.
+A lost reply and the destination waiter's own expiry stay unknown. A definite
+refusal settles only its own attempt: keep an earlier unknown outcome of that
+identity unknown until its receipt resolves it.
 
 Cancellation before submission rolls back private work. Cancellation after submission cancels the waiter, not the consensus decision. Never convert a lost reply into a fresh mutation ID. Read retries retain their original deadline and consistency requirement. Cross-cell workflows remain application coordination.
 
