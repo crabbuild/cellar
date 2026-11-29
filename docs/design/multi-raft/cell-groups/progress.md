@@ -32,6 +32,56 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 settlement delivery and original-budget proof
+
+The follow-up starts from merged main `ad923c512` (#204). Runtime `ac76fbbae`
+repairs a shared SQL completion race: a finish/reconciliation reply could wake
+its caller before the sender dropped its writer lease and reserved completion
+lane. An immediate successor could therefore observe capacity still occupied
+after consuming the terminal result. Physical cleanup had already joined; the
+late refund was in reply delivery, not the durability proof.
+
+Two new public-boundary regressions pause the actual SQL sender inside its
+receiver's wake, consume the actual finish/reconciliation result, and inspect
+capacity before allowing the sender to return. Both fail on the unchanged
+merged runtime: one active cell and one completion reservation remain, although
+the dropped result's retained bytes are zero. The tests do not sleep before the
+capacity assertion or retry admission to hide the cut. They exercise both image
+modes after the repair; the red runs stop at their first, materialized failure.
+The repair releases the joined cleanup task, writer lease and completion slot
+before sending the reply. Result bytes retain their separate charge until the
+receipt is dropped. Cleanup, typed failures, authority checks and cancellation
+ownership are preserved.
+
+The independent buffered diagnostic reuses the original four-profile RustFS
+HTTP/service/generated-RPC driver and its compound three-call request under the
+original five-second deadline. On unchanged runtime `4ffd01cdd`, all four
+profiles pass (87.16 s), with 1,042,746 trace bytes and no buffer loss. The
+extent/S3 binding span is 1,569 ms, including 253/291/308-ms source-proof steps
+and no measurable writer-resume delay. This diagnostic excludes the final
+source output proof from that span. It neither identifies the prior timeout's
+cause nor waives the failed `verified-10` campaign. Whole-profile archive retry
+counts also include the intentional outage and cannot establish foreground cost.
+
+The source-frozen optimized build of `ac76fbbae` passes (914.93 s), with freshly
+verified normal-library SHA-256
+`62323a7d4dedaba1cab804d669ffa885f955e6009fc89eff036961b11fbe7d29`.
+Both unchanged forced-wake regressions now pass both image modes: finish in
+3.30 s and reconciliation in 3.74 s. Strict Clippy passes for the library and
+six affected integration targets. The serial execution target, namespace/Fleet
+controls and original memory and real-RustFS drivers are in progress.
+No request identity, call, assertion, deadline, archive
+proof or ambiguity rule is changed. The red records, verified normal-library
+hash, frozen executables, buffered trace and original failed roots remain in
+the checkout-owned `CG-17-proof-admission-20261128-02` qualification directory
+on the workspace volume.
+
+Next close the original-budget gate on the repaired source, then the remaining
+startup/election and apply-admission outcomes. Full primitive API/provider and
+managed-recovery coverage, independent Linux voters, load, crash and disk loss
+remain required before default cutover and legacy removal. No full CG-17 case
+is accepted by these focused regressions.
+
 ### CG-17 HTTP, service and generated RPC adapters
 
 On 2026-11-28 the follow-up starts from main `1c8431a9c` (#203). A frozen
@@ -52,7 +102,7 @@ known fixture blocker, leaving exactly the original one application slot/item. T
 apply cut, original deadlines, overflow refusal, command identity, callback counts,
 stale-authority observations and receipt/replica assertions remain required.
 
-The adapter candidate is published in [draft PR #204](https://github.com/crabbuild/cellar/pull/204)
+The adapter delivery is merged in [PR #204](https://github.com/crabbuild/cellar/pull/204)
 and delivers bounded `Context::fetch`, declared service Fetch
 and Worker RPC, and generated typed cell clients/routers. External calls use the
 existing invocation-owned checkpoint/proof, original deadline, parked I/O and
@@ -196,7 +246,8 @@ failed roots remain under `CG-17-http-rpc-20261128-01` on the workspace volume.
 Full CG-17 acceptance, live streams/WebSockets, the complete managed-transition
 and recovery matrix, independent Linux voters, load and disk-loss qualification,
 default cutover and legacy removal remain gated. This focused follow-up does not
-close any of the 32 formal acceptance cases. PR #204 remains draft.
+close any of the 32 formal acceptance cases. PR #204 is now merged; the
+completion-race follow-up is tracked above on its own runtime source.
 
 ### CG-17 retirement, retained endpoints and seed expiry
 

@@ -8,7 +8,10 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current follow-up is based on main `1c8431a9c` (#203). The
+Current follow-up is based on main `ad923c512` (merged #204). The
+[settlement-delivery repair](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
+adds deterministic failing finish/reconciliation controls before changing reply
+ownership. Its repaired-source qualification is in progress. The
 [HTTP/service/generated-RPC delivery](progress.md#cg-17-http-service-and-generated-rpc-adapters)
 keeps the three reproduced fixture failures and original request deadlines as
 explicit gates. Its next priorities are:

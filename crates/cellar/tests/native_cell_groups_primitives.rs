@@ -3609,3 +3609,9 @@ async fn trace_extent_s3_http_services_and_generated_rpc() -> Result<()> {
 async fn trace_four_profiles_http_services_and_generated_rpc() -> Result<()> {
     egress_rpc::trace_four_profiles().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic only; original four-profile real RustFS proof budget"]
+async fn rustfs_trace_original_http_service_generated_rpc_budget() -> Result<()> {
+    egress_rpc::trace::qualify().await
+}
