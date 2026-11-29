@@ -54,3 +54,33 @@ fn queue_and_dead_letter_identities_pass_the_production_scope_gate() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn only_unentered_binding_calls_are_definite_refusals() -> Result<()> {
+    use cellar::sdk::consensus::{ClientId, CommandId};
+    let call = |ambiguous, cause| -> Result<anyhow::Error> {
+        Ok(anyhow::Error::new(CellBindingCallError {
+            command: CommandId::new(ClientId::new([7; 16])?, 1)?,
+            target: None,
+            ambiguous,
+            cause,
+        }))
+    };
+    let overloaded = || anyhow::anyhow!("Overloaded");
+    assert_eq!(outcome(&call(false, overloaded())?), "refused");
+    assert_eq!(outcome(&call(true, overloaded())?), "unknown");
+    // Context added by the binding helpers keeps the typed call reachable.
+    assert_eq!(
+        outcome(&call(false, overloaded())?.context("SQL write")),
+        "refused"
+    );
+    assert_eq!(outcome(&anyhow::anyhow!("binding unavailable")), "unknown");
+    // An ambiguous call stays unknown even if it wraps a definite refusal.
+    let nested = call(true, call(false, overloaded())?)?;
+    assert_eq!(outcome(&nested), "unknown");
+    assert_eq!(
+        outcome(&call(false, call(false, overloaded())?)?),
+        "refused"
+    );
+    Ok(())
+}

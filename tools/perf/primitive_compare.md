@@ -108,6 +108,20 @@ not a per-message delivery latency measurement. Failed or ambiguous mutations
 stop the worker and retain their original identities; they are never replaced
 with fresh-ID retries. Empty, failed, short or incomplete windows cannot qualify.
 
+A definite refusal is the one exception. The application answers
+`{"outcome":"refused"}` only when the failure carries a public binding
+`CellBindingCallError` and every such call in it reports `ambiguous == false`:
+the call never entered SQL, so it cannot commit. The client then resends the
+same request, with the same identity and ingress node, after a bounded
+2–64 ms backoff, until it is acknowledged or the window ends. Every other
+failure, including an untyped one, stays unknown. Latency runs from the first
+try, so refusals and backoff remain in the request they delayed; each refused
+try's own latency is kept in `refusal_latency_us`. A write still refused when
+the window ends is listed in `refused_writes`; it is neither an attempt nor an
+unconfirmed write. Readback must still show the key's latest acknowledgement, or
+no value when the key has none, and a refused Queue batch must not be
+delivered. A refused read remains a failed read.
+
 SQL/KV write rows retain per-worker acknowledgement counts, the latest acknowledged
 identity and value hash for each key, and unconfirmed attempted identities before
 verification starts. Readback records retain expected/observed hashes, value
@@ -165,6 +179,13 @@ SQL worker, so it does not need more SQL workers. Unset, all three groups may
 apply at once; runs before 2026-11-28 applied one group at a time, matching
 `--max-parallel-apply 1`. The run profile records the value as
 `raft_max_parallel_apply`.
+
+`--operation-deadline-ms N` (250–5000) shortens the Raft nodes' five-second
+actor operation deadline on the same executable. It bounds each binding call's
+budget and also Queue settlement. A shorter deadline brings a group's settle
+estimate within reach, so deadline-aware write refusals can be measured under
+sustained overload. The run profile records the value as
+`raft_operation_deadline_ms`; Fleet and bucket nodes keep five seconds.
 
 For signed cell version refusals, use `--version-clock-trace` with Raft modes.
 The node log records the signed validity bounds and the verifier's wall-clock
