@@ -289,9 +289,10 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
     } else {
         Arc::new(catalog_fault::Store::default())
     };
-    store
-        .observe_group_archive_io
-        .store(TRACE_IO.load(Ordering::Acquire), Ordering::Release);
+    store.observe_group_archive_io.store(
+        rooted && minimum == Durability::S3 && TRACE_IO.load(Ordering::Acquire),
+        Ordering::Release,
+    );
     let fixture = Fixture::with_application(rooted, CLASS, application, store.clone()).await?;
     let mut fixture = fixture;
     fixture.configuration = Some(declared);
@@ -487,6 +488,12 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
         }
     }
     cluster.fixtures[0].domain.shutdown().await;
+    eprintln!(
+        "CG17_ADAPTER_JOIN extents={rooted} minimum={minimum:?} alive_tasks={}",
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    );
     result?;
     cleanup
 }
@@ -511,4 +518,12 @@ pub(super) async fn trace_extent_s3() -> Result<()> {
         .try_init();
     TRACE_IO.store(true, Ordering::Release);
     run(true, Durability::S3, false).await
+}
+
+pub(super) async fn trace_four_profiles() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("cellar::raft::binding=debug,cellar::raft::group_archive=debug")
+        .try_init();
+    TRACE_IO.store(true, Ordering::Release);
+    qualify(false).await
 }

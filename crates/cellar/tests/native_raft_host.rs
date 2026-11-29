@@ -411,16 +411,14 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
             2 => options.vars = vec![("A".into(), "x".repeat(64 * 1024))],
             3 => options.vars = (0..257).map(|n| (n.to_string(), String::new())).collect(),
             4 => options.sql_bindings.push(("DB".into(), String::new())),
-            5 => options.kv_bindings.push(("KV".into(), "Namespace".into())),
-            6 => options
-                .blob_bindings
-                .push(("BUCKET".into(), "Bucket".into())),
+            5 => options.kv_bindings.push(("KV".into(), String::new())),
+            6 => options.blob_bindings.push(("BUCKET".into(), String::new())),
             7 => options.bindings.push(("OTHER".into(), "Other".into())),
             8 => options
                 .queue_bindings
                 .push(cellar::engine_api::QueueBinding {
                     environment: "QUEUE".into(),
-                    queue: "Queue".into(),
+                    queue: String::new(),
                     delivery_delay: 0,
                 }),
             9 => options.src = "unsupported source".into(),

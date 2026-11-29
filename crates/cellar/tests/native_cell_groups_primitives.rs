@@ -3603,3 +3603,9 @@ async fn rustfs_ordinary_http_services_and_generated_rpc_use_shared_quorum() -> 
 async fn trace_extent_s3_http_services_and_generated_rpc() -> Result<()> {
     egress_rpc::trace_extent_s3().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic only; preserves the original ordered four-profile cohort"]
+async fn trace_four_profiles_http_services_and_generated_rpc() -> Result<()> {
+    egress_rpc::trace_four_profiles().await
+}
