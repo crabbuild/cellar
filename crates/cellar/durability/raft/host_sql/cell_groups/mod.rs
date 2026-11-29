@@ -719,7 +719,38 @@ impl CellGroupSqlPool {
                 queued,
             )?
         } else {
-            self.send_ordinary(cell, action)?
+            // Ordinary queued work (immutable reads) waits for a bounded worker
+            // queue slot instead of refusing a transiently full queue. Callers
+            // bound this wait by their own deadline; stage and initialization
+            // keep their immediate refusal through `send_ordinary`.
+            self.admit()?;
+            let worker = self.cell_worker(&cell)?;
+            worker.domain.mono_ms().map_err(|_| unavailable())?;
+            let permit = match worker.slots.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(tokio::sync::TryAcquireError::Closed) => return Err(unavailable()),
+                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                    worker
+                        .performance
+                        .increment(crate::raft::performance::Counter::SqlWorkerQueueWaits, 1);
+                    worker
+                        .slots
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| unavailable())?
+                }
+            };
+            let queued = worker
+                .performance
+                .timer(crate::raft::performance::Operation::SqlQueue);
+            self.enqueue(
+                worker,
+                cell,
+                action,
+                WorkerReservation::Ordinary { _permit: permit },
+                queued,
+            )?
         };
         wait.await.map_err(|_| unavailable())?
     }

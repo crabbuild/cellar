@@ -183,70 +183,101 @@ pub async fn enroll(
     timeout: Duration,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
-    tokio::time::timeout_at(deadline, async {
-        loop {
-            let mut complete = true;
-            for (group, planned) in layout.groups.iter().enumerate() {
-                if !placement.voters(group).contains(&node) {
-                    continue;
-                }
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let observed = service
-                    .group(planned.history)?
-                    .observe(remaining.min(Duration::from_secs(5)))
-                    .await?;
-                ensure!(
-                    observed.cells as usize <= planned.cells,
-                    "unexpected cell in frozen range"
-                );
-                if observed.cells as usize == planned.cells {
-                    continue;
-                }
-                complete = false;
-                // Enrollment is a local leader operation. Other voters wait for
-                // the replicated manifest; they never initialize a second copy.
-                // Only this frozen population can be admitted before HTTP opens.
-                if !observed.status.ready
-                    || observed.status.leader != Some(observed.replica.member.get())
-                {
-                    continue;
-                }
-                for &ordinal in layout.cells_in_group(group)? {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let handle = service.cell(layout.history(ordinal)?)?;
-                    match handle
-                        .enroll(
-                            layout.enrollment(ordinal)?,
-                            remaining.min(Duration::from_secs(5)),
-                        )
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(error)
-                            if !error.ambiguous
-                                && matches!(
-                                    error.cause.as_ref(),
-                                    CellDispatchError::Runtime(
-                                        RuntimeError::NotLeader | RuntimeError::NotReady
-                                    )
-                                ) =>
-                        {
-                            break
-                        }
-                        // Unknown creation remains owned and must reconcile its
-                        // original identity. Do not invent another initializer.
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-            if complete {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
+    // Groups are independent Raft histories. Wait for each one concurrently;
+    // cells within one group still enroll in canonical order on its leader.
+    // A bounded number of groups create cells at once on this node, so shared
+    // SQL, provisioning and payload banks are not flooded during setup.
+    let creators = tokio::sync::Semaphore::new(ENROLLING_GROUPS);
+    let groups = layout
+        .groups
+        .iter()
+        .enumerate()
+        .filter(|(group, _)| placement.voters(*group).contains(&node))
+        .map(|(group, planned)| enroll_group(service, layout, group, planned, deadline, &creators));
+    tokio::time::timeout_at(deadline, futures_util::future::try_join_all(groups)).await??;
     Ok(())
+}
+
+/// Groups that may create cells concurrently on one node during setup.
+const ENROLLING_GROUPS: usize = 2;
+
+/// Creations use deterministic identities derived from the frozen cell history.
+/// An overloaded, busy or ambiguous attempt can therefore be reissued with the
+/// exact same request: a committed creation returns its existing record, and an
+/// uncommitted one proposes under the same identity. Nothing else is retried.
+fn retry_creation(error: &CellEnrollmentError) -> bool {
+    error.ambiguous
+        || matches!(
+            error.cause.as_ref(),
+            CellDispatchError::Runtime(RuntimeError::Overloaded | RuntimeError::DeadlineExceeded)
+        )
+        || matches!(
+            error.cause.refusal(),
+            Some(cellar_logic::consensus::CommandFailure::Overloaded)
+        )
+}
+
+async fn enroll_group(
+    service: &RaftCells,
+    layout: &raft_groups::Layout,
+    group: usize,
+    planned: &raft_groups::Group,
+    deadline: tokio::time::Instant,
+    creators: &tokio::sync::Semaphore,
+) -> Result<()> {
+    loop {
+        let mut backoff = Duration::from_millis(20);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let observed = service
+            .group(planned.history)?
+            .observe(remaining.min(Duration::from_secs(5)))
+            .await?;
+        ensure!(
+            observed.cells as usize <= planned.cells,
+            "unexpected cell in frozen range"
+        );
+        if observed.cells as usize == planned.cells {
+            return Ok(());
+        }
+        // Enrollment is a local leader operation. Other voters wait for
+        // the replicated manifest; they never initialize a second copy.
+        // Only this frozen population can be admitted before HTTP opens.
+        if observed.status.ready && observed.status.leader == Some(observed.replica.member.get()) {
+            let _creating = creators.acquire().await?;
+            for &ordinal in layout.cells_in_group(group)? {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let handle = service.cell(layout.history(ordinal)?)?;
+                match handle
+                    .enroll(
+                        layout.enrollment(ordinal)?,
+                        remaining.min(Duration::from_secs(5)),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error)
+                        if !error.ambiguous
+                            && matches!(
+                                error.cause.as_ref(),
+                                CellDispatchError::Runtime(
+                                    RuntimeError::NotLeader | RuntimeError::NotReady
+                                )
+                            ) =>
+                    {
+                        break
+                    }
+                    // Unknown creation remains owned and reconciles under its
+                    // original identity. Never invent another initializer.
+                    Err(error) if retry_creation(&error) => {
+                        backoff = Duration::from_millis(250);
+                        break;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        tokio::time::sleep(backoff).await;
+    }
 }
 
 #[cfg(test)]

@@ -24,13 +24,37 @@ from store_probe import probe, wait_store_ready
 
 LABEL = 'io.cellar.primitive-comparison.run'
 GIB = 1024**3
-FAMILIES = ['sql', 'kv', 'queue']
+FAMILIES = ['sql', 'kv', 'queue', 'cell']
 MODES = ['raft-quorum', 'raft-s3', 'fleet', 'bucket']
 INSPECT = '''{"id":{{json .Id}},"image":{{json .Image}},"owner":{{json (index .Config.Labels "io.cellar.primitive-comparison.run")}},"cpus":{{.HostConfig.NanoCpus}},"memory":{{.HostConfig.Memory}},"swap":{{.HostConfig.MemorySwap}},"cpuset":{{json .HostConfig.CpusetCpus}},"state":{{json .State}},"restarts":{{.RestartCount}},"ports":{{json .NetworkSettings.Ports}}}'''
 CGROUP = 'for f in cpu.max memory.max memory.swap.max cpu.stat memory.current memory.peak memory.events memory.stat; do echo "$f"; cat "/sys/fs/cgroup/$f"; done'
 
 
-def validate_queue_ledger(row):
+DEFAULT_ENTITIES = 24
+MAX_ENTITIES = 1024
+MAX_CELLS_PER_GROUP = 256
+# A namespace's first directory mutation admits at most 128 initial group
+# routes (`RangeDirectory::request`); refuse wider layouts before startup.
+MAX_INITIAL_GROUPS = 128
+
+
+def population(family, args):
+    """Service identities and RF3 layout for one family; Queue adds dead letters."""
+    entities = args.entities
+    if args.cells is not None:
+        require(family != 'queue' or args.cells % 2 == 0, 'Queue cells pair each queue with its dead-letter cell')
+        entities = args.cells // (2 if family == 'queue' else 1)
+    require(1 <= entities <= (MAX_ENTITIES // 2 if family == 'queue' else MAX_ENTITIES), 'invalid service population')
+    cells = entities * (2 if family == 'queue' else 1)
+    width = args.cells_per_group if args.cells_per_group is not None else -(-cells // 3)
+    require(1 <= width <= MAX_CELLS_PER_GROUP, 'invalid cells per group')
+    groups = -(-cells // width)
+    require(groups <= MAX_INITIAL_GROUPS, f'a Raft namespace initializes at most {MAX_INITIAL_GROUPS} groups')
+    return {'entities': entities, 'cells': cells, 'cells_per_group': width, 'groups': groups,
+            'group_cells': [min(width, cells - ordinal * width) for ordinal in range(groups)]}
+
+
+def validate_queue_ledger(row, entities):
     require(all(row.get(flag) is True for flag in ('delivery_probe_complete', 'delivery_set_verified',
                 'queue_metrics_probe_complete', 'queue_settlement_verified')), 'incomplete Queue proof probes')
     batches = row.get('attempted_batches')
@@ -63,8 +87,8 @@ def validate_queue_ledger(row):
     require(observed == expected and len(observed) == row['delivered_messages']
             and deliveries - len(observed) == row.get('duplicate_deliveries'), 'Queue delivery ledger mismatch')
     metrics, observations = row.get('queue_metrics'), row.get('queue_metric_observations')
-    require(isinstance(metrics, list) and len(metrics) == 24 and isinstance(observations, dict)
-            and set(observations) == {str(entity) for entity in range(24)}, 'missing Queue metrics observer')
+    require(isinstance(metrics, list) and len(metrics) == entities and isinstance(observations, dict)
+            and set(observations) == {str(entity) for entity in range(entities)}, 'missing Queue metrics observer')
     for entity, metric in enumerate(metrics):
         observation = observations[str(entity)]
         require(isinstance(observation, dict) and type(row.get('queue_metrics_probe_round')) is int
@@ -79,7 +103,7 @@ def validate_queue_ledger(row):
                 'invalid Queue settlement counts')
 
 
-def validate_write_ledger(row):
+def validate_write_ledger(row, entities):
     require(type(row.get('concurrency')) is int, 'invalid write concurrency')
     require(isinstance(row.get('prefix'), str) and row['prefix'], 'missing write identity prefix')
     require(row.get('readback_probe_complete') is True and row.get('readback_probe_pending') is None,
@@ -95,10 +119,10 @@ def validate_write_ledger(row):
                 and producer['attempts'] == producer['acknowledged'] >= 0, 'write producer accounting mismatch')
         count = producer['acknowledged']
         total += count
-        # There are 24 entities, so the last 24 successful calls include the
-        # latest acknowledgement for every key this worker can reach.
-        for sequence in range(max(1, count - 23), count + 1):
-            entity = ((sequence - 1) * row['concurrency'] + worker) % 24
+        # Writes rotate through every entity, so the last `entities` successful
+        # calls include the latest acknowledgement for every key this worker can reach.
+        for sequence in range(max(1, count - entities + 1), count + 1):
+            entity = ((sequence - 1) * row['concurrency'] + worker) % entities
             key, identity = f"{row['prefix']}.{worker}", f"{row['prefix']}.{worker}.{sequence}"
             value = hashlib.sha256(identity.encode()).hexdigest() * 4
             expected[entity, key] = {'entity': entity, 'key': key, 'identity': identity,
@@ -156,13 +180,49 @@ def parse_cgroup(value):
     return result
 
 
-def validate_rows(rows, family, args):
+def phases(family):
+    if family == 'queue':
+        return ['warmup', 'enqueue']
+    return ['warmup', 'write', 'read'] + (['alarm'] if family == 'cell' else [])
+
+
+def validate_alarm_row(row, entities):
+    """Every cell armed exactly one labelled alarm, and each fired exactly once."""
+    require(row['verified'] and not row['errors'] and row.get('entities') == entities, 'failed/unverified alarm batch')
+    require(row['successful_requests'] == row['attempts'] == entities == len(row['attempt_latency_us'])
+            == len(row['success_latency_us']), 'alarm request accounting mismatch')
+    require(row['attempt_latency'] == latency_summary(row['attempt_latency_us'])
+            and row['success_latency'] == latency_summary(row['success_latency_us']), 'latencies differ from raw samples')
+    require(row['elapsed_seconds'] > 0 and math.isclose(row['requests_per_second'], entities / row['elapsed_seconds'], rel_tol=1e-10),
+            'alarm rate accounting mismatch')
+    labels = row.get('armed_labels')
+    require(labels == {str(entity): f"{row['prefix']}.{entity}" for entity in range(entities)}, 'alarm label ledger mismatch')
+    observations = row.get('fired_observations')
+    require(row.get('fired_probe_complete') is True and isinstance(observations, dict)
+            and set(observations) == set(labels), 'incomplete alarm firing probe')
+    for entity, observation in observations.items():
+        value = observation.get('value') if isinstance(observation, dict) else None
+        require(observation.get('round') == row['fired_probe_round'] and isinstance(value, dict)
+                and value.get('pending') is False and isinstance(value.get('fired'), dict)
+                and value['fired'].get(labels[entity]) == 1
+                and all(type(count) is int and count == 1 for count in value['fired'].values()),
+                'alarm fired zero or multiple times')
+    require(row.get('missing_alarms') == [] and row.get('duplicate_alarms') == [] and row.get('pending_alarms') == [],
+            'alarm settlement mismatch')
+    require(row['fire_complete_seconds'] >= row['elapsed_seconds'], 'alarm completion precedes arming')
+
+
+def validate_rows(rows, family, args, entities):
     expected = [(repeat, concurrency, phase)
                 for repeat in range(args.repetitions)
                 for concurrency in (args.concurrency if repeat % 2 == 0 else list(reversed(args.concurrency)))
-                for phase in (['warmup', 'enqueue'] if family == 'queue' else ['warmup', 'write', 'read'])]
+                for phase in phases(family)]
     require([(r['repeat'], r['concurrency'], r['phase']) for r in rows] == expected, 'incomplete/reordered workload matrix')
     for row in rows:
+        if row['phase'] == 'alarm':
+            require(row['family'] == family, 'failed/unverified window')
+            validate_alarm_row(row, entities)
+            continue
         duration = args.warmup if row['phase'] == 'warmup' else args.seconds
         require(row['family'] == family and row['verified'] and not row['errors'], 'failed/unverified window')
         require(row['requested_seconds'] == duration and row['elapsed_seconds'] >= duration, 'short measurement window')
@@ -172,7 +232,7 @@ def validate_rows(rows, family, args):
                 and row['success_latency'] == latency_summary(row['success_latency_us']), 'latencies differ from raw samples')
         require(math.isclose(row['requests_per_second'], row['successful_requests'] / row['elapsed_seconds'], rel_tol=1e-10), 'rate accounting mismatch')
         if family == 'queue':
-            validate_queue_ledger(row)
+            validate_queue_ledger(row, entities)
             require(row['acknowledged_messages'] == row['successful_requests'] * 8 == row['delivered_messages']
                     and not row['missing_messages'] and not row['extra_messages']
                     and all(m['backlog'] == m['dead'] == 0 for m in row['queue_metrics']), 'Queue delivery/settlement accounting mismatch')
@@ -180,7 +240,7 @@ def validate_rows(rows, family, args):
                     and math.isclose(row['enqueue_messages_per_second'], row['acknowledged_messages'] / row['elapsed_seconds'], rel_tol=1e-10)
                     and math.isclose(row['verified_messages_per_second_including_drain'], row['acknowledged_messages'] / row['enqueue_and_drain_seconds'], rel_tol=1e-10), 'Queue rate accounting mismatch')
         elif row['phase'] != 'read':
-            validate_write_ledger(row)
+            validate_write_ledger(row, entities)
 
 
 class Engine:
@@ -274,30 +334,36 @@ def record_load_evidence(case_dir, record):
     else:
         save(index, rows)
     record['windows'] = [{key:value for key,value in row.items() if key not in ('attempt_latency_us','success_latency_us','attempted_batches')} for row in rows]
+    # Unmeasured setup retries of idempotent seeding remain visible evidence.
+    record['setup'] = [json.loads(line.removeprefix('PRIMITIVE_SETUP ')) for line in log_path.read_text().splitlines()
+                       if line.startswith('PRIMITIVE_SETUP ')]
     record['load_log_sha256'] = hashlib.sha256(log_path.read_bytes()).hexdigest()
     return rows
 
 
-def serving_leaders(observations, family):
+def serving_leaders(observations, family, layout):
     """Ready grants serving leadership; healthy followers do not report ready."""
-    total = 48 if family == 'queue' else 24
-    per_group = total // 3
+    total, count = layout['cells'], layout['groups']
     require(len(observations) == 3, 'three node observations required')
-    expected_counts = {'durable_groups':3, 'attached_groups':3, 'unattached_groups':0,
+    expected_counts = {'durable_groups':count, 'attached_groups':count, 'unattached_groups':0,
                        'dormant_groups':0, 'pending_groups':0}
     for index, state in enumerate(observations):
         require(state.get('node') == index + 1, 'observation does not match its node endpoint')
         profile = state.get('profile', {})
         require(profile.get('family') == family and profile.get('logicalCells') == total
-                and profile.get('groups') == 3 and profile.get('votersPerGroup') == 3
-                and profile.get('cellsPerGroup') == per_group, 'wrong declared Raft population')
+                and profile.get('entities') == layout['entities']
+                and profile.get('groups') == count and profile.get('votersPerGroup') == 3
+                and profile.get('cellsPerGroup') == layout['cells_per_group'], 'wrong declared Raft population')
+        declared = profile.get('layout', {}).get('groups', [])
+        require([group.get('cells') for group in declared] == layout['group_cells'], 'wrong declared group partition')
         require(profile == observations[0]['profile'], 'node profiles differ')
         groups = state.get('groups', [])
-        require(len(groups) == 3 and all(g.get('cells') == per_group for g in groups), 'incomplete enrolled replica population')
+        require(len(groups) == count and [g.get('cells') for g in groups] == layout['group_cells'],
+                'incomplete enrolled replica population')
         counts = state.get('resources', {}).get('physical_counts', {})
         require(all(counts.get(key) == value for key, value in expected_counts.items()), 'incomplete physical group inventory')
     result = []
-    for ordinal in range(3):
+    for ordinal in range(count):
         groups = [state['groups'][ordinal] for state in observations]
         leaders = {group.get('leader') for group in groups}
         terms = {group.get('term') for group in groups}
@@ -312,12 +378,15 @@ def serving_leaders(observations, family):
 
 def case(args, engine, report, family, mode, config, token):
     run_id = report['run_id']
+    layout = population(family, args)
+    entities = layout['entities']
     stem = f'{family}-{mode}'
     prefix = f'cellar-pc-{run_id}-{stem}'
     owner = f'{LABEL}={run_id}'
     case_dir = args.output / stem
     case_dir.mkdir(mode=0o700)
     record = {'family': family, 'mode': mode, 'status': 'STARTING', 'resources': [], 'nodes': [], 'containers': [],
+              'population': layout if mode.startswith('raft-') else {'entities': entities},
               'acknowledgement': {'raft-quorum':'RF3 Raft quorum', 'raft-s3':'RF3 Raft quorum and shared-store publication',
                                   'fleet':'Fleet peer replication or bucket proof', 'bucket':'shared-store bucket proof'}[mode]}
     report['cases'].append(record)
@@ -353,18 +422,24 @@ def case(args, engine, report, family, mode, config, token):
         record['store_probe'] = probe(endpoint, bucket, engine.env['RUSTFS_ACCESS_KEY'], engine.env['RUSTFS_SECRET_KEY'])
         common = ['-e', 'AWS_ACCESS_KEY_ID', '-e', 'AWS_SECRET_ACCESS_KEY', '-e', 'CELLAR_PERF_TOKEN',
                   '-e', f'CELLAR_PERF_PRIMITIVE={family}', '-e', f'CELLAR_PERF_DURABILITY={mode}', '-e', f'CELLAR_PERF_BUCKET={bucket}',
-                  '-e', f'RAFT_NETWORK_PREFIX={network_prefix}', '-v', config_volume + ':/config:ro']
+                  '-e', f'RAFT_NETWORK_PREFIX={network_prefix}', '-e', f'CELLAR_PERF_ENTITIES={entities}',
+                  '-v', config_volume + ':/config:ro']
+        if mode.startswith('raft-'):
+            common += ['-e', f"CELLAR_PERF_CELLS_PER_GROUP={layout['cells_per_group']}"]
         trace = ['warn']
         if args.lease_trace:
             trace.extend(['cellar::actor::effects=info', 'store=debug'])
         if args.version_clock_trace:
             trace.append('cellar::raft::version_clock=debug')
+        trace.extend(f'{target}=debug' for target in args.trace)
         if len(trace) > 1:
             common += ['-e', 'RUST_LOG=' + ','.join(trace)]
         if args.max_callbacks is not None and mode.startswith('raft-'):
             common += ['-e', f'CELLAR_PERF_MAX_CALLBACKS={args.max_callbacks}']
         if args.max_parallel_apply is not None and mode.startswith('raft-'):
             common += ['-e', f'CELLAR_PERF_MAX_PARALLEL_APPLY={args.max_parallel_apply}']
+        if args.sql_workers is not None and mode.startswith('raft-'):
+            common += ['-e', f'CELLAR_PERF_SQL_WORKERS={args.sql_workers}']
         for i in range(1, 4):
             engine.call('volume', 'create', '--label', owner, prefix + f'-node{i}')
         if mode.startswith('raft-'):
@@ -395,18 +470,21 @@ def case(args, engine, report, family, mode, config, token):
         require(len({state['state']['Pid'] for state in states}) == 3 and all(state['state']['Running'] for state in states), 'three distinct running node processes required')
         record['topology_start'] = states
         bases = [f'http://127.0.0.1:{port(state, 8082)}' for state in states] if mode.startswith('raft-') else []
-        deadline = time.monotonic() + 240
+        # Enrollment is sequential within a group; allow one second per cell.
+        deadline = time.monotonic() + 240 + (layout['cells'] if mode.startswith('raft-') else 0)
         while True:
+            # A stopped node, store or restart fails at once, not at the deadline.
+            for node, cpu, image in owned:
+                state = engine.owned(node, run_id, cpu, image)
+                if not (state['state']['Running'] and state['restarts'] == 0):
+                    raise RuntimeError('node/store stopped during startup')
             try:
-                for node, cpu, image in owned:
-                    state = engine.owned(node, run_id, cpu, image)
-                    require(state['state']['Running'] and state['restarts'] == 0, 'node/store stopped during startup')
                 if bases:
                     observations = [request(base + '/state', token) for base in bases]
-                    leaders = serving_leaders(observations, family)
+                    leaders = serving_leaders(observations, family, layout)
                     balanced = True
                     for ordinal, leader in enumerate(leaders):
-                        if leader != ordinal + 1:
+                        if leader != ordinal % 3 + 1:
                             balanced = False
                             request(bases[leader-1] + f'/balance/{ordinal}', token, 'POST')
                     if not balanced:
@@ -417,7 +495,7 @@ def case(args, engine, report, family, mode, config, token):
                     for state in states:
                         query = urllib.request.Request(f'http://127.0.0.1:{port(state,8080)}/ready', data=b'{}', headers={'authorization':'Bearer '+token,'content-type':'application/json'})
                         with urllib.request.urlopen(query, timeout=7) as response:
-                            require(json.load(response) == {'family': family, 'entities':24}, 'readiness mismatch')
+                            require(json.load(response) == {'family': family, 'entities':entities}, 'readiness mismatch')
                 break
             except Exception as error:
                 if time.monotonic() > deadline:
@@ -430,11 +508,12 @@ def case(args, engine, report, family, mode, config, token):
                            '-v', config_volume + ':/config:ro', '--entrypoint', 'python3', args.image, '/usr/local/bin/primitive_load.py',
                            '--family', family, '--case', run_id, '--hosts', *[f'{network_prefix}.{i+10}:8080' for i in range(1,4)],
                            '--seconds', str(args.seconds), '--warmup', str(args.warmup), '--repetitions', str(args.repetitions),
-                           '--concurrency', *map(str, args.concurrency))
+                           '--concurrency', *map(str, args.concurrency), '--entities', str(entities))
         owned.append((load, 4, args.image))
         record['load'] = load
         started = time.monotonic()
-        max_seconds = 300 + args.repetitions * len(args.concurrency) * ((2 if family != 'queue' else 1) * args.seconds + args.warmup + 300)
+        max_seconds = 300 + entities + args.repetitions * len(args.concurrency) * ((2 if family != 'queue' else 1) * args.seconds + args.warmup + 300
+                                                                                    + (120 + entities if family == 'cell' else 0))
         while engine.owned(load, run_id, 4, args.image)['state']['Running']:
             require(time.monotonic() - started < max_seconds, 'bounded load controller expired')
             sample = {'elapsed_seconds':time.monotonic()-started,'containers':{},'terminal':{}}
@@ -457,7 +536,7 @@ def case(args, engine, report, family, mode, config, token):
         if bases:
             record['raft_end'] = [request(base + '/state', token) for base in bases]
         require(record['load_exit_code'] == 0 and not record['load_state']['state']['OOMKilled'], 'load process failed')
-        validate_rows(rows, family, args)
+        validate_rows(rows, family, args, entities)
         require(record['resources'] and all(cgroup['memory.events'].get('oom',0) == cgroup['memory.events'].get('oom_kill',0) == 0
                                           for sample in record['resources'] for cgroup in sample['containers'].values()), 'missing samples or cgroup OOM')
         record['status'] = 'PASSED'
@@ -508,10 +587,17 @@ def run(args):
     require(not args.output.exists(), 'provide a new output directory')
     require(1 <= args.seconds <= 120 and 1 <= args.warmup <= 30 and 1 <= args.repetitions <= 5, 'invalid timing')
     require(args.concurrency and len(set(args.concurrency)) == len(args.concurrency) and all(1 <= c <= 32 for c in args.concurrency), 'invalid concurrency')
-    require(not (args.lease_trace or args.version_clock_trace) or all(mode.startswith('raft-') for mode in args.modes),
+    require(not (args.lease_trace or args.version_clock_trace or args.trace) or all(mode.startswith('raft-') for mode in args.modes),
             'Raft tracing requires only Raft modes')
+    require(all(target.replace('::', '').replace('_', '').isalnum() for target in args.trace), 'invalid trace target')
     require(args.max_callbacks is None or 1 <= args.max_callbacks <= 7, 'invalid Raft callback slots')
-    require(args.max_parallel_apply is None or 1 <= args.max_parallel_apply <= 3, 'invalid Raft parallel apply')
+    require(args.sql_workers is None or 1 <= args.sql_workers <= 4, 'invalid Raft SQL workers')
+    require(args.entities is None or args.cells is None, 'choose --cells or --entities')
+    if args.entities is None and args.cells is None:
+        args.entities = DEFAULT_ENTITIES
+    layouts = {family: population(family, args) for family in args.families}
+    require(args.max_parallel_apply is None or all(1 <= args.max_parallel_apply <= layout['groups'] for layout in layouts.values()),
+            'invalid Raft parallel apply')
     args.output = args.output.resolve()
     args.output.mkdir(mode=0o700)
     token, access, secret = secrets.token_hex(32), secrets.token_hex(10), secrets.token_hex(32)
@@ -541,11 +627,13 @@ def run(args):
               'purpose':'measurement' if args.seconds>=30 and args.repetitions>=2 else 'smoke',
               'profile':{'node_count':3,'voters_per_raft_group':3,'resources':{'node_cpu':1,'node_memory_bytes':2*GIB,'store_cpu':1,
                           'store_memory_bytes':2*GIB,'load_cpu':1,'load_memory_bytes':2*GIB,'extra_swap_bytes':0,
-                          'cpu_sets':{'nodes':[0,1,2],'store':3,'load':4}},'entities':24,'raft_groups':3,
+                          'cpu_sets':{'nodes':[0,1,2],'store':3,'load':4}},'populations':layouts,
+                         'cells_per_group':args.cells_per_group,
                          'payload_bytes':256,'queue_batch_messages':8,'actor_operation_ms':5000,'actor_lease_ms':5000,
                          'lease_trace':args.lease_trace,'version_clock_trace':args.version_clock_trace,
                          'raft_max_callbacks':args.max_callbacks,
                          'raft_max_parallel_apply':args.max_parallel_apply,
+                         'raft_sql_workers':args.sql_workers,
                          'seconds':args.seconds,'warmup_seconds':args.warmup,'repetitions':args.repetitions,'concurrency':args.concurrency},
               'compiler':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/raft-rustc.txt'),
               'binary_digests':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/executables.sha256'),
@@ -587,8 +675,14 @@ if __name__ == '__main__':
     parser.add_argument('--concurrency',nargs='+',type=int,default=[1,4,16])
     parser.add_argument('--lease-trace',action='store_true',help='record existing Raft node-lease attempt and store-request traces')
     parser.add_argument('--version-clock-trace', action='store_true', help='record signed time bounds on Raft cell version refusals')
+    parser.add_argument('--trace', action='append', default=[], metavar='TARGET',
+                        help='also record debug events for this tracing target on Raft nodes (repeatable)')
     parser.add_argument('--max-callbacks', type=int, help='override Raft native-callback slots per node (default: the controller default of 2)')
-    parser.add_argument('--max-parallel-apply', type=int, help='override concurrent group applies per Raft node, 1-3 (default: all three)')
+    parser.add_argument('--max-parallel-apply', type=int, help='override concurrent group applies per Raft node (default: every group)')
+    parser.add_argument('--sql-workers', type=int, help='override Raft SQL worker threads per node, 1-4 (default: one)')
+    parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')
+    parser.add_argument('--cells', type=int, help='logical Raft cells per case; Queue uses half as many queues plus their dead letters')
+    parser.add_argument('--cells-per-group', type=int, help=f'RF3 group width, 1-{MAX_CELLS_PER_GROUP} (default: three groups)')
     try:
         run(parser.parse_args())
     except Exception as error:

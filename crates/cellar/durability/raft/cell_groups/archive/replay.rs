@@ -58,7 +58,7 @@ impl VerifiedCellGroupArchiveRecovery {
             .checked_add(self.root.pinned_images())
             .ok_or(CellGroupArchiveError::Limit)?;
         let bytes = cells
-            .checked_mul(1024 * 1024)
+            .checked_mul(cellar_ltx::internal::MAX_EXTENT_MANIFEST_BYTES)
             .and_then(|n| n.checked_add(base.images.reserved_bytes()))
             .and_then(|n| n.checked_add(self.root.images.reserved_bytes()))
             .and_then(|n| n.checked_add(1024 * 1024))
@@ -258,7 +258,9 @@ pub(super) fn replay(
                         .map_err(|e| super::super::ManifestError::Io(std::io::Error::other(e)))?;
                 }
                 (CellGroupApplyImages::Extents { images, .. }, CellImagePin::Extents(pin)) => {
-                    if pin.reference().encoded_length() > 1024 * 1024 {
+                    if pin.reference().encoded_length() as usize
+                        > cellar_ltx::internal::MAX_EXTENT_MANIFEST_BYTES
+                    {
                         return Err(super::super::ManifestError::Invalid(
                             "replay extent metadata limit",
                         ));

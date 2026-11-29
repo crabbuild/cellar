@@ -23859,3 +23859,312 @@ With both changes, 169 wire and cell-group library tests pass, including the
 updated origin-refusal cases. `native_cell_groups_execution` passes 294 of 297,
 leaving only the three outdated-premise cases, and strict all-target Clippy
 passes.
+
+## Wide populations on three constrained voters — 2026-11-28
+
+Scope: main `1c8431a9c` plus the uncommitted changes below, measured with the
+constrained comparison topology (three node containers at 1 vCPU / 2 GiB / no
+swap, RustFS and the load client on separate 1-vCPU / 2-GiB containers) in an
+owned 6-CPU / 12-GiB Colima VM on the internal SSD. The host was heavily
+oversubscribed by other sessions (load averages 10–47 on 12 cores, swap nearly
+full), so absolute latencies are pessimistic; only failures, correctness and
+relative shapes are meaningful. Windows were 10 s with a 3 s warmup and one
+repetition; no release, CG-17 or throughput gate is accepted by this record.
+
+### Harness
+
+`primitive_compare.py` now takes `--cells N` (1–1,024 service identities per
+family; Queue uses N/2 queues plus their dead-letter cells) and
+`--cells-per-group G` (1–256). Groups are `ceil(N / G)`; every group keeps all
+three voters and leaders are balanced round-robin. Each node sizes its group
+capacity, log/consensus group limits, directory and route cache from the derived
+layout; node-wide image, SQL, workspace and payload banks are unchanged. A new
+`cell` family drives an application-owned `PrimitiveCell` class through the
+ordinary `exported_namespace(...).rpc(...)` path (keyed Storage `Put`/`Get`,
+plus a durable-alarm batch that arms one labelled alarm per cell and requires
+each label to fire exactly once). Setup enrolls groups concurrently, retries
+overloaded or ambiguous creations only with their deterministic identities, and
+seeds idempotently; measured windows still never retry an unknown mutation.
+
+### Scale failures found and fixed
+
+1. **Deployment bounds refused 1,024 bindings.** Raft cell configurations capped
+   every binding/consumer list at 256 entries and 64 KiB in total. The admitted
+   configuration is only digested into the class schema and held in memory, so
+   the bounds are raised to 1,024 entries per list and 256 KiB in total
+   (`MAX_CONFIGURATION_ENTRIES`, `MAX_CONFIGURATION_BYTES`); variables stay at
+   256. Boundary tests cover 1,024 SQL bindings, 512 queues with consumers and
+   dead letters, and refusal one past each bound.
+2. **256-wide groups could not start.** The archive tail-replay pool reserved a
+   hard-coded 1 MiB extent manifest per cell for three coexisting roots, so a
+   256-cell group needed ~770 MiB of the fixed 512 MiB replay bank. The longest
+   canonical extent manifest for any supported image is `MAX_MANIFEST_BYTES`
+   (112 + 2,385 × 32 bytes ≈ 75 KiB) and longer root references already refuse
+   at decode, so the pool reservation, transition-source retention and replay's
+   per-cell check now use that exact bound. Groups of 64–1,024 cells fit the
+   unchanged 512 MiB bank; a bank below the worst case still refuses.
+3. **Reads refused under load.** Ordinary SQL reads took a per-worker queue slot
+   with `try_acquire` and returned `Overloaded` as soon as the 32 slots were full.
+   Reads now wait FIFO for a slot, bounded by the read's own deadline; execution
+   rechecks read authority and an expired waiter is dropped before enqueue
+   (`sql_worker_queue_waits`). This also fixes the recorded
+   `saturated_query_peer_refuses_and_expires_queued_work` failure, where a queued
+   query received `Overloaded`. Stage and initialization keep their immediate
+   refusal, and so does the per-group SQL byte bank: completed unpolled responses
+   keep their charge, and `completed_unpolled_responses_keep_their_byte_budget`
+   requires a definite `Overloaded` there. An interim wait at that bank (in the
+   matrix image below; its counter never moved) was withdrawn for that contract.
+4. **KV setup crashed every node.** With groups enrolling concurrently, KV
+   creations overflowed the two-operation payload pool and the setup helper
+   treated the ambiguous `Overloaded` creation as fatal. Creations now reissue
+   the exact request (a committed creation returns its existing record), with
+   at most two groups creating at once per node.
+
+### Matrix results
+
+Image `sha256:7ebcf420…` (fixes 1–4 above, before the read-pin and runtime-slot
+waits), Raft Quorum, 10 s windows, one repetition. `✗` marks an unqualified
+window; a case passes only when every window qualifies. Writes and enqueues show
+requests/s (or enqueued messages/s) with p99 in ms; ordinary-cell reads are
+replicated cell RPCs on the public path, so they cost about as much as writes.
+Alarm columns count labels that fired exactly once.
+
+| Case | Groups | Writes/s or msgs/s (p99 ms), C1/C4/C16 | Reads/s, C1/C4/C16 | Alarms fired once, C1/C4/C16 | Result |
+| --- | ---: | --- | --- | --- | --- |
+| sql 128×64 | 2 | 12.8 (222) / 75.2 (112) / 73.1 (655) | 604.1 / 1322.7 / 1845.3✗ | — | FAIL |
+| kv 128×64 | 2 | 36.2 (92) / 53.9 (162) / 65.7 (556) | 524.4 / 1122.5 / 1409.7✗ | — | FAIL |
+| queue 128×64 | 2 | 42 (326) / 85 (835) / 100 (2431) | — | — | PASS |
+| cell 128×64 | 2 | 9.7 (535) / 18.9 (413) / 98.1 (486) | 11.8 / 37.2 / 95.1✗ | 128/128 / 128/128 / — | FAIL |
+| sql 1024×64 | 16 | 18.0 (126) / 26.8 (329) / 32.4 (1308) | 262.0 / 717.5 / 626.3✗ | — | FAIL |
+| kv 1024×64 | 16 | 15.2 (176) / 29.5 (361) / 33.3 (1532) | 478.2 / 1180.1 / 1467.7✗ | — | FAIL |
+| queue 1024×64 | 16 | 63 (270) / 97 (1155) / 204 (1354) | — | — | PASS |
+| cell 1024×64 | 16 | 24.3 (75) / 13.1 (657) / 24.3 (1520) | 22.0 / 5.4 / 15.9 | 1024/1024 / 1024/1024 / 1015/1024✗ | FAIL |
+| sql 1024×128 | 8 | 10.1 (278) / 20.8 (430) / 36.0 (981) | 206.1 / 674.2 / 683.8✗ | — | FAIL |
+| kv 1024×128 | 8 | 9.9 (258) / 37.9 (229) / 44.4 (1033) | 354.6 / 888.9 / 1105.6✗ | — | FAIL |
+| queue 1024×128 | 8 | 64 (301) / 115 (647) / 184 (1495) | — | — | PASS |
+| cell 1024×128 | 8 | 20.1 (92) / 32.6 (296) / 19.3 (2856) | 6.6 / 30.1 / 33.3 | 1024/1024 / 1024/1024 / 1012/1024✗ | FAIL |
+| sql 1024×256 | 4 | 14.4 (179) / 23.3 (365) / 27.6 (2016) | 251.4 / 660.0 / 1175.1✗ | — | FAIL |
+| kv 1024×256 | 4 | 14.5 (111) / 21.8 (809) / — | 189.3 / 78.1 / — | — | FAIL |
+| queue 1024×256 | 4 | 48 (349) / 84 (775) / 72 (3846)✗ | — | — | FAIL |
+| cell 1024×256 | 4 | 7.6 (255) / — / — | 8.0 / — / — | 1024/1024✗ / — / — | FAIL |
+
+Every completed window verified exact readback, exact Queue delivery and
+settlement, or exact alarm firing; no acknowledged write was lost or replaced
+and no unknown mutation was retried. Failures were:
+
+- **One C16 read per window** in every SQL, KV and cell case: a definite
+  `consensus operation failed: Overloaded`. It is the query/command wire form of
+  a serving node's `Runtime(Overloaded)`, so the refusal looked like the remote
+  node handling a forwarded request; both SQL-side read waits in that image
+  reported zero waits. Candidate immediate refusals on that
+  path are the node read-pin bank, the runtime request bank, the per-group
+  pending-read bank, read cohorts and the dispatcher's invocation budget.
+- **256-wide groups at C16** (4 groups): KV and Queue writes exceeded the 5 s
+  operation deadline (ambiguous) or were refused by the deadline-aware check,
+  and KV C4 reads already degraded to 78/s. With 8 or 16 groups, C16 writes held
+  (SQL 32–36/s, KV 33–44/s, Queue 184–204 msgs/s).
+- **C16 alarm batches** lost 9–12 of 1,024 arms to deadlines or refusals;
+  every arm that succeeded fired exactly once.
+
+Narrower groups win on these one-CPU voters. Per node at 1,024 cells, apply
+preparation rose from ~25 ms (128 cells) to 60–100 ms and log syncs from 4.4 to
+8 ms, with 60–90 % CPU and node memory (including page cache) under 350 MiB.
+Each committed entry is applied separately per group with its own image,
+manifest and root syncs on every replica; more groups add parallel apply
+pipelines until the single CPU and shared virtual disk saturate.
+
+### Follow-up instrumentation and waits
+
+On the following source, cell reads also wait for a node read pin and for a
+runtime request slot within their own deadline, and each remaining immediate
+refusal site has a counter: `runtime_request_refusals`, `runtime_queue_refusals`,
+`cell_read_pin_refusals`, `cell_read_group_refusals`, `cell_read_cohort_refusals`,
+`cell_read_capacity_waits` and `cell_ingress_admission_waits`, all appended to the
+counter vocabulary after `sql_worker_queue_waits`; `raft_metrics.py` keeps the
+previous 89-counter schema as a prefix. Dispatcher
+invocation budget refusals emit a `cellar::raft::dispatch_admission` debug event,
+enabled with `primitive_compare.py --trace cellar::raft::dispatch_admission`.
+
+With that image (`sha256:45f47073…`), the single C16 refusal remained in SQL
+1,024×64 and 1,024×256 and KV 1,024×64, yet none of the new counters moved and
+no dispatcher refusal was traced. The refusal is on the ingress node, before
+dispatch: public stateless SQL, KV and cell RPC calls reserve
+`2 × max_input + 4 × max_result + 8 KiB` (≈296 KiB here) from the node's control
+metadata bank (`max_control_requests` = 16, `max_control_bytes` = 16 MiB), and
+`capture_metadata_admission` refused at once when the bank was full. A C16 burst
+plus concurrent inspections can exceed 16 calls on one node. Public ingress now
+keeps its synchronous attempt and, only on a transient refusal of a request that
+fits, waits in its future for released credit until the call's own deadline
+(`cell_ingress_admission_waits`); expiry is still a definite `Overloaded` before
+anything is routed or submitted. The SQL `prepare_read_only` path
+(`resource_read`), EventStream reads and Queue metadata reads reserve from the
+same bank and now wait the same way. Other control users keep the immediate
+refusal.
+
+With the command-ingress wait alone (image `sha256:eef47c9e…`), KV 1,024×128
+passed every window, including C16 reads at 1,167/s, while SQL 1,024×64 still
+lost one C16 read: SQL reads use `resource_read`, which was changed afterwards.
+That confirmation ran while this checkout's own native test build competed for
+the host CPU, so the deadline failures below (SQL 1,024×256 C4, KV 128×64 and cell
+1,024×128 at C16) are contention observations, not comparable throughput:
+
+| Case | Groups | Writes/s or msgs/s (p99 ms), C1/C4/C16 | Reads/s, C1/C4/C16 | Alarms fired once, C1/C4/C16 | Result |
+| --- | ---: | --- | --- | --- | --- |
+| sql 1024×64 | 16 | 15.6 (267) / 21.2 (376) / 36.8 (1021) | 220.7 / 516.2 / 946.4✗ | — | FAIL |
+| kv 1024×128 | 8 | 14.0 (124) / 15.3 (601) / 57.5 (804) | 220.0 / 903.1 / 1167.1 | — | PASS |
+| sql 1024×256 | 4 | 8.1 (694) / 0.6 (3496)✗ / — | 79.6 / — / — | — | FAIL |
+| kv 128×64 | 2 | 18.0 (209) / 24.8 (361) / 8.6 (3047)✗ | 449.0 / 307.4 / — | — | FAIL |
+| cell 1024×128 | 8 | 24.9 (82) / 20.4 (339) / 20.0 (3897)✗ | 23.8 / 24.3 / — | 1024/1024 / 1024/1024 / — | FAIL |
+
+Also found: a local deadline-predicted refusal after an exact cancellation proof
+(#202) returns `Refused(Overloaded)` with the attempt's sticky ambiguity still
+set, while the remote rejection path restores the previous ambiguity. Clients
+therefore cannot distinguish it from an unknown outcome. This is conservative,
+but it contradicts #202's description of a definite refusal and needs review.
+
+### Final confirmation
+
+Image `sha256:75be30e3…` holds the source above, after the byte-bank wait was
+withdrawn. It reran the matrix on the same topology with 10 s windows, one
+repetition and Raft Quorum durability. Other sessions' builds again loaded the
+12-core host (load average 9–66, median 17), so latencies remain pessimistic.
+Groups of 64, 128 and 256 cells cover the width reading of the layout; 16 cells
+per group gives 64 groups per namespace (the 128-group runs are below).
+
+| Case | Groups | Writes/s or msgs/s (p99 ms), C1/C4/C16 | Reads/s, C1/C4/C16 | Alarms fired once, C1/C4/C16 | Result |
+| --- | ---: | --- | --- | --- | --- |
+| sql 1024×64 | 16 | 18.0 (176) / 41.3 (268) / 62.4 (669) | 491.9 / 1008.5 / 1483.0 | — | PASS |
+| kv 1024×64 | 16 | 24.8 (104) / 43.3 (240) / 56.2 (765) | 574.9 / 1046.8 / 1345.5 | — | PASS |
+| queue 1024×64 | 16 | 98 (144) / 136 (757) / 265 (1160) | — | — | PASS |
+| cell 1024×64 | 16 | 17.4 (143) / 30.8 (424) / — | 5.9 / 22.0 / — | 1024/1024 / 1022/1024✗ / — | FAIL |
+| sql 1024×128 | 8 | 19.4 (113) / 29.8 (285) / 22.8 (2375) | 391.2 / 691.0 / 899.5 | — | PASS |
+| kv 1024×128 | 8 | 18.8 (119) / 36.0 (286) / 53.0 (842) | 432.7 / 745.5 / 1041.9 | — | PASS |
+| queue 1024×128 | 8 | 48 (367) / 77 (1044) / 221 (1350) | — | — | PASS |
+| cell 1024×128 | 8 | 21.0 (95) / 32.2 (280) / — | 17.1 / 32.1 / — | 1024/1024 / 1022/1024✗ / — | FAIL |
+| sql 1024×256 | 4 | 19.2 (118) / 40.6 (264) / 14.7 (2630) | 408.4 / 551.1 / 954.9 | — | PASS |
+| kv 1024×256 | 4 | 18.7 (138) / 29.5 (370) / 10.5 (3259)✗ | 453.1 / 580.3 / — | — | FAIL |
+| queue 1024×256 | 4 | 15 (1019) / 55 (2163) / 202 (1474) | — | — | PASS |
+| cell 1024×256 | 4 | 11.7 (386) / — / — | 15.9 / — / — | 1024/1024✗ / — / — | FAIL |
+| sql 128×64 | 2 | 11.7 (201) / 20.5 (472) / 22.1 (2001) | 254.0 / 492.4 / 630.2 | — | PASS |
+| kv 128×64 | 2 | 18.6 (378) / 33.0 (280) / 30.6 (1857) | 512.6 / 899.0 / 1598.6 | — | PASS |
+| queue 128×64 | 2 | 123 (231) / 333 (243) / 208 (2068) | — | — | PASS |
+| cell 128×64 | 2 | 48.9 (61) / — / — | 57.9 / — / — | 128/128 / — / — | FAIL |
+| sql 1024×16 | 64 | 21.9 (131) / 29.7 (318) / 52.9 (746) | 425.5 / 823.9 / 1133.4 | — | PASS |
+| kv 1024×16 | 64 | 17.9 (132) / 47.3 (200) / 67.7 (681) | 483.0 / 991.1 / 658.7 | — | PASS |
+| queue 1024×16 | 64 | 97 (156) / 151 (663) / 246 (1238) | — | — | PASS |
+
+Every SQL, KV and Queue case passed at 64 and 128 cells per group, at 64 groups
+and at the 128-cell low end, including the C16 read windows that refused one
+read under the earlier images. SQL and Queue also passed with 256-cell groups.
+No acknowledged write was lost or replaced, no alarm fired twice and no unknown
+mutation was retried. The failures were:
+
+- **KV 1,024×256 at C16.** Three of 123 writes outlived their 5 s deadline at
+  10.5 writes/s (p99 3.3 s) and stayed ambiguous; four 256-cell groups are past
+  their apply ceiling at C16 on these voters.
+- **`cell` 128×64 at C4.** One warmup write of 101 outlived its deadline on one
+  of the two groups. It stayed an unconfirmed ambiguous outcome and was not
+  retried.
+- **`cell` alarm verification.** At 1,024×64 and 1,024×128 every C4 arm
+  succeeded. In the first polling pass, 1,022 cells had fired their label
+  exactly once and one alarm was still pending. The last cell's firing probe, a
+  read-only cell RPC, was refused three times by #202's deadline predictor while
+  the groups drained 1,024 firings, and the batch stopped before a second pass.
+  At 1,024×256 the C1 confirmation round failed the same way (13 refused
+  probes). No observed firing was missing or repeated.
+
+### Group counts per namespace
+
+- **64 groups** (1,024 cells, 16 per group) start and pass for SQL, KV and Queue
+  (table above).
+- **128 groups** failed at startup on this image: one node refused with
+  `group archive binding: Archive(Busy)`. Node startup opens each group's
+  archive through the node's two-operation archive bank, while groups registered
+  earlier in the same loop already publish in the background. The open only
+  reads the binding and registry, so startup now waits for released archive
+  credit, bounded by three archive I/O deadlines; any other refusal, and a bank
+  that stays full past the bound, still fails startup. With that change every
+  family starts and passes at 128 groups (below).
+- **256 groups** cannot be initialized. A namespace's first directory mutation
+  lists every initial route in one JSON catalog record bounded at 64 KiB, and
+  `RangeDirectory::request` admits at most 128 initial routes, so 1,024 cells in
+  groups of four refuse with `Raft catalog: Limit` before any group starts. The
+  comparison runner now refuses such layouts before starting containers.
+
+### Changes from the confirmation
+
+1. **Startup archive wait.** `Pools::open_group_archive` retries only
+   `Archive(Busy)`, waking on the archive bank's release notification
+   (`CellGroupArchivePool::released`), with the deadline described above. A unit
+   test shows a released operation waking an enabled waiter.
+2. **Alarm verifier.** A refused firing probe counts as not yet observed:
+   polling passes reissue it until the polling deadline, and the confirmation
+   round reissues it within its own 60 s bound. Every cell must still be
+   confirmed in the final round, and a cell that cannot be confirmed fails the
+   window. Rows keep the exact retry count and the first 256 retry errors.
+   Harness tests cover a probe refused for a whole polling pass, refusals during
+   confirmation and a permanently unavailable probe.
+3. **Runner bound.** `primitive_compare.py` refuses more than 128 groups.
+
+Image `sha256:932c1d33…` holds the final source; its source manifest equals this
+checkout's. It ran every family at 128 groups and the `cell` family again, while
+the host stayed shared (load average 10–35; the host restarted between the
+128-group and the later `cell` runs):
+
+| Case | Groups | Writes/s or msgs/s (p99 ms), C1/C4/C16 | Reads/s, C1/C4/C16 | Alarms fired once, C1/C4/C16 | Result |
+| --- | ---: | --- | --- | --- | --- |
+| sql 1024×8 | 128 | 19.8 (167) / 34.3 (329) / 40.8 (917) | 387.9 / 849.1 / 1177.9 | — | PASS |
+| kv 1024×8 | 128 | 11.1 (156) / 17.5 (495) / 35.0 (993) | 189.1 / 458.5 / 887.8 | — | PASS |
+| queue 1024×8 | 128 | 40 (653) / 61 (1299) / 141 (1848) | — | — | PASS |
+| cell 1024×8 | 128 | 24.2 (84) / 18.7 (463) / 57.4 (694) | 18.4 / 19.0 / 40.9 | 1024/1024 / 1024/1024 / 1024/1024 | PASS |
+| cell 1024×16 | 64 | 8.7 (323) / 15.0 (1201) / 48.8 (928) | 10.5 / 7.2 / 51.9 | 1024/1024 / 1024/1024 / 1024/1024 | PASS |
+| cell 1024×64 | 16 | 20.3 (101) / 35.0 (258) / 45.1 (831) | 25.7 / 32.3 / 38.7 | 1024/1024 / 1024/1024 / 1023/1024✗ | FAIL |
+| cell 128×64 | 2 | 6.2 (896) / — / — | 1.6 / — / — | 18/128✗ / — / — | FAIL |
+
+With 128 groups (1,024 cells, 8 per group) every family started on all three
+nodes and passed every window. At 128 and 64 groups the `cell` family passed all
+twelve windows, and each C1, C4 and C16 batch fired all 1,024 labels exactly once
+with nothing pending. In the 64-group C1 batch six probes were refused once and
+served on their next attempt; no probe exhausted its attempts, so the new
+pass-level reissue was not needed in these runs.
+
+`cell` 1,024×64 still failed its C16 alarm window. 1,023 labels fired exactly
+once; cell 84's alarm was durably armed but still pending at the final
+confirmation, about 215 s after it was due. Ordinary alarms retry from
+`__sys_raft_native_work` through `cellar_logic::alarm::alarm_retry`: a firing
+shed under pressure never counts toward the six-failure ceiling, but it still
+backs off 2 s × 2^retry, capped at 128 s, and node 1 recorded 753 SQL
+stage-admission refusals in this run. The alarm was neither lost nor repeated.
+The probe does not report the alarm's next due time, so a missed wake is not yet
+excluded. `cell` 128×64 failed while other workloads held the host at load
+28–35: C1 writes ran at 6.2/s and reads at 1.6/s, against 48.9/s and 57.9/s on
+the previous image, and one alarm arm was refused (`Overloaded`, conservatively
+ambiguous). None of the final image's changes touches request handling.
+
+### Primitive families on real RustFS
+
+Each case ran alone against an owned 1-vCPU/2-GiB RustFS container with a fresh
+prefix, from the `native_cell_groups_primitives` build of the source before the
+three changes above. All 15 representative cases passed (16–274 s each): SQL and
+KV bindings, Queue load and callbacks, EventStream publication, subscriptions
+and Outbox, Workflows, scheduled Workflows, cron, alarms, Blob provider
+contracts, filesystem transactions and descriptors, JSON-RPC, Storage, named
+cell bindings and cell fetch. The native Container case failed once: in its last
+phase (extents, S3 minimum) every operation ran 3–5× slower beside a concurrent
+build, and its final `Destroy` outlived its 5 s deadline as an ambiguous
+`DeadlineExceeded`. It passed on an immediate rerun in 80 s. On the final
+source, SQL bindings, alarms and the native Container case passed again.
+
+### Checks
+
+On the final source: `cargo format --check`, `cargo check-layout`,
+`check_native_dependencies.py` and `tools/docs/check.py` pass. Strict Clippy
+(`cellar-ltx` and `cellar`, all targets and features,
+`-D warnings --force-warn dead_code`) passes. Library suites pass: `cell_groups`
+(180), `host_sql` (51), `group_client` (29), `group_host` (12), archive (17),
+performance (5) and configuration (2). The `native_cell_groups_reads` target
+(18) and the perf executable's 28 tests pass; two multi-node runner tests failed
+only when run two at a time beside the matrix, and each passed alone. The 352
+perf Python tests pass. Not run: the remaining native targets, the other
+real-RustFS cases, workspace-wide Clippy and `cellar_internal_tests`.
+

@@ -50,11 +50,12 @@ impl CellGroupArchiveTailPool {
             return Err(CellGroupArchiveError::Limit);
         }
         // Base, predecessor and successor roots can coexist while one image
-        // transition executes. Each cell may retain a <=1 MiB extent manifest.
+        // transition executes. Each cell may retain one extent manifest, whose
+        // canonical length is bounded for every supported image size.
         let metadata = ManifestPins::maximum_bytes(limits.max_cells)
             .checked_add(
                 (limits.max_cells as usize)
-                    .checked_mul(1024 * 1024)
+                    .checked_mul(cellar_ltx::internal::MAX_EXTENT_MANIFEST_BYTES)
                     .ok_or(CellGroupArchiveError::Limit)?,
             )
             .and_then(|n| n.checked_mul(3));
@@ -98,5 +99,33 @@ impl CellGroupArchiveTailPool {
 
     pub(in crate::raft::cell_groups) fn capture_capacity(&mut self, capture: capacity::Capture) {
         self.capacity = capture;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_groups_fit_the_default_replay_bank_with_exact_manifest_bounds() {
+        // 75 KiB covers the longest canonical extent manifest for any image.
+        const { assert!(cellar_ltx::internal::MAX_EXTENT_MANIFEST_BYTES < 80 * 1024) };
+        for max_cells in [64, 256, 1024] {
+            let pool = CellGroupArchiveTailPool::new(CellGroupArchiveTailLimits {
+                max_cells,
+                ..Default::default()
+            })
+            .expect("default replay bank fits wide groups");
+            assert!(pool.workspace <= pool.limits.max_retained_bytes);
+        }
+        // The reservation still refuses a bank smaller than its worst case.
+        assert!(matches!(
+            CellGroupArchiveTailPool::new(CellGroupArchiveTailLimits {
+                max_cells: 1024,
+                max_retained_bytes: 192 * 1024 * 1024,
+                ..Default::default()
+            }),
+            Err(CellGroupArchiveError::Limit)
+        ));
     }
 }

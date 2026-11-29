@@ -96,7 +96,15 @@ impl RaftCells {
                     .filter(|n| *n > 0)
                     .ok_or(RuntimeError::DeadlineExceeded)?,
             );
-            let (_, memory) = self.metadata_admission(timeout, bytes)?;
+            // Admit at once when control metadata credit is free; a transiently
+            // full bank waits in the future within this read's deadline.
+            let memory = match self.metadata_admission(timeout, bytes) {
+                Ok((_, memory)) => Some(memory),
+                Err(CommandFailure::Overloaded) if bytes <= self.control_budget().capacity().0 => {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
             let input = native_event_rpc::encode(
                 &admitted.scope,
                 admitted.name.as_deref(),
@@ -105,11 +113,15 @@ impl RaftCells {
                 &admitted.args,
                 route.max_input_bytes,
             )?;
-            Ok((route, input, admitted.reservation, memory))
+            Ok((route, input, admitted.reservation, memory, bytes))
         })();
         let owner = self.internal_observer();
         Box::pin(async move {
-            let (route, input, reservation, memory) = prepared?;
+            let (route, input, reservation, memory, bytes) = prepared?;
+            let memory = match memory {
+                Some(memory) => memory,
+                None => owner.metadata_admission_waiting(deadline, bytes).await?,
+            };
             let operation = owner.query_resource_after(route, input, deadline, false, after);
             let (result, token) = crate::runtime::cancellation::receive(
                 call_scope.parent_cancellation.as_ref(),

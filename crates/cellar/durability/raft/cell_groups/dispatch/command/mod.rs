@@ -300,10 +300,16 @@ impl CellGroupDispatcher {
             .checked_mul(2)
             .and_then(|n| n.checked_add(8192))
             .ok_or_else(|| error(CellDispatchError::Runtime(RuntimeError::Overloaded)))?;
-        let admission = self
-            .budget
-            .acquire(size)
-            .ok_or_else(|| error(CellDispatchError::Runtime(RuntimeError::Overloaded)))?;
+        let admission = self.budget.acquire(size).ok_or_else(|| {
+            tracing::debug!(
+                target: "cellar::raft::dispatch_admission",
+                operation = %request.contract.operation,
+                bytes = size,
+                usage = ?self.budget.usage(),
+                "command invocation refused by the dispatcher budget"
+            );
+            error(CellDispatchError::Runtime(RuntimeError::Overloaded))
+        })?;
         request.input = request.input.into_boxed_slice().into_vec();
         request.contract.operation = request.contract.operation.into_boxed_str().into_string();
         Ok(PendingCellCommand {

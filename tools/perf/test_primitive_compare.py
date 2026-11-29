@@ -12,8 +12,9 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from primitive_compare import Engine, GIB, parse_cgroup, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
-from primitive_load import latency_summary, value_for, window
+from primitive_compare import Engine, GIB, parse_cgroup, population, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
+from primitive_load import (MAX_RETAINED_PROBE_RETRIES, PROBE_ATTEMPTS, alarm_batch, latency_summary,
+                            value_for, window)
 
 
 def rows(family='sql'):
@@ -61,16 +62,56 @@ def rows(family='sql'):
     return result
 
 
-def topology(family='sql', leaders=(1,2,3)):
-    total = 48 if family == 'queue' else 24
-    profile = {'family':family,'logicalCells':total,'groups':3,'votersPerGroup':3,'cellsPerGroup':total//3}
+def layout(family='sql', entities=None, cells=None, cells_per_group=None):
+    return population(family, SimpleNamespace(entities=24 if entities is None and cells is None else entities,
+                                              cells=cells, cells_per_group=cells_per_group))
+
+
+def topology(family='sql', leaders=(1,2,3), shape=None):
+    shape = shape or layout(family)
+    profile = {'family':family,'entities':shape['entities'],'logicalCells':shape['cells'],'groups':shape['groups'],
+               'votersPerGroup':3,'cellsPerGroup':shape['cells_per_group'],
+               'layout':{'groups':[{'cells':cells} for cells in shape['group_cells']]}}
+    count = shape['groups']
     return [{'node':node,'profile':copy.deepcopy(profile),
-             'groups':[{'cells':total//3,'leader':leader,'term':2,'ready':node==leader} for leader in leaders],
-             'resources':{'physical_counts':{'durable_groups':3,'attached_groups':3,'unattached_groups':0,'dormant_groups':0,'pending_groups':0}}}
+             'groups':[{'cells':cells,'leader':leader,'term':2,'ready':node==leader}
+                       for cells, leader in zip(shape['group_cells'], leaders)],
+             'resources':{'physical_counts':{'durable_groups':count,'attached_groups':count,'unattached_groups':0,'dormant_groups':0,'pending_groups':0}}}
             for node in range(1,4)]
 
 
 class ComparisonEvidenceTests(unittest.TestCase):
+    def test_population_derives_rf3_groups_from_explicit_width(self):
+        self.assertEqual(layout('sql'), {'entities':24,'cells':24,'cells_per_group':8,'groups':3,'group_cells':[8,8,8]})
+        self.assertEqual(layout('queue')['cells'], 48)
+        wide = layout('sql', cells=1024, cells_per_group=256)
+        self.assertEqual((wide['entities'], wide['groups'], wide['group_cells']), (1024, 4, [256]*4))
+        narrow = layout('kv', cells=1024, cells_per_group=64)
+        self.assertEqual((narrow['groups'], sum(narrow['group_cells'])), (16, 1024))
+        queue = layout('queue', cells=1024, cells_per_group=128)
+        self.assertEqual((queue['entities'], queue['cells'], queue['groups']), (512, 1024, 8))
+        partial = layout('sql', cells=300, cells_per_group=128)
+        self.assertEqual(partial['group_cells'], [128, 128, 44])
+        # The directory admits at most 128 initial routes per namespace.
+        self.assertEqual(layout('sql', cells=1024, cells_per_group=8)['groups'], 128)
+        for invalid in [dict(cells=1025), dict(cells=1024, cells_per_group=257), dict(cells=0),
+                        dict(cells=1024, cells_per_group=0), dict(cells=1024, cells_per_group=7),
+                        dict(cells=1024, cells_per_group=4)]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                layout('sql', **invalid)
+        with self.assertRaises(ValueError):
+            layout('queue', cells=1023, cells_per_group=64)
+
+    def test_wide_population_balances_leaders_round_robin(self):
+        shape = layout('sql', cells=1024, cells_per_group=256)
+        self.assertEqual(serving_leaders(topology('sql', (1,2,3,1), shape), 'sql', shape), [1,2,3,1])
+        states = topology('sql', (1,2,3,1), shape)
+        states[2]['groups'][3]['cells'] = 255
+        with self.assertRaises(ValueError):
+            serving_leaders(states, 'sql', shape)
+        with self.assertRaises(ValueError):
+            serving_leaders(topology('sql', (1,2,3,1), shape), 'sql', layout('sql', cells=1024, cells_per_group=128))
+
     def test_read_proof_refusal_retains_ingress_and_clock_evidence(self):
         clock = [100.0]
 
@@ -87,7 +128,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
               patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]),
               patch('primitive_load.time.monotonic_ns', side_effect=[100_001_000_000, 100_003_000_000]),
               patch('primitive_load.time.time_ns', return_value=1_700_000_000_104_000_000)):
-            row = window(['a', 'b', 'c'], 'secret', 'kv', 'clock', 'read', 1, 1)
+            row = window(['a', 'b', 'c'], 'secret', 'kv', 24, 'clock', 'read', 1, 1)
         self.assertFalse(row['verified'])
         self.assertEqual(row['attempts'], 1)
         self.assertEqual(row['attempt_latency_us'], [2000])
@@ -111,10 +152,10 @@ class ComparisonEvidenceTests(unittest.TestCase):
         self.assertEqual(observe.call_count,3)
         self.assertEqual([call.args[0] for call in observe.call_args_list],['http://node1/state','http://node2/state','http://node3/state'])
         with self.assertRaises(ValueError):
-            serving_leaders(evidence['observations'],'sql')
+            serving_leaders(evidence['observations'],'sql', layout('sql'))
 
     def test_incomplete_or_manipulated_windows_cannot_qualify(self):
-        validate_rows(rows(), 'sql', self.args)
+        validate_rows(rows(), 'sql', self.args, 24)
         for mutation in ['missing','failed','errors','latency','rate','duration']:
             value = copy.deepcopy(rows())
             if mutation == 'missing':
@@ -130,15 +171,15 @@ class ComparisonEvidenceTests(unittest.TestCase):
             else:
                 value[1]['elapsed_seconds'] = 1
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                validate_rows(value, 'sql', self.args)
+                validate_rows(value, 'sql', self.args, 24)
 
     def test_queue_ack_delivery_and_drain_all_required(self):
-        validate_rows(rows('queue'), 'queue', self.args)
+        validate_rows(rows('queue'), 'queue', self.args, 24)
         duplicated=rows('queue')
         duplicated[1]['delivery_observations']['1']['messages']=copy.deepcopy(
             duplicated[1]['delivery_observations']['0']['messages'])
         duplicated[1]['duplicate_deliveries']=16
-        validate_rows(duplicated,'queue',self.args)
+        validate_rows(duplicated,'queue',self.args, 24)
         for field, replacement in [('delivered_messages',15),('acknowledged_messages',15),
                                    ('extra_messages',['unknown']),('queue_metrics',[{'backlog':1,'dead':0}]),
                                    ('enqueue_messages_per_second',99),('verified_messages_per_second_including_drain',99),
@@ -146,7 +187,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
             value=copy.deepcopy(rows('queue'))
             value[1][field]=replacement
             with self.subTest(field=field), self.assertRaises(ValueError):
-                validate_rows(value,'queue',self.args)
+                validate_rows(value,'queue',self.args, 24)
 
     def test_queue_api_float_counts_require_complete_zero_settlement(self):
         # QueueMetrics exposes f64 counts, so real JSON replies contain 0.0.
@@ -154,7 +195,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
         for row in value:
             for metric in row['queue_metrics']:
                 metric.update(backlog=0.0, dead=0.0)
-        validate_rows(value, 'queue', self.args)
+        validate_rows(value, 'queue', self.args, 24)
         for field in ['backlog', 'dead']:
             for count in [True, False, '0', None, -1, -1.0, 0.5,
                           float('nan'), float('inf'), float('-inf'), 1, 1.0]:
@@ -164,7 +205,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
                 # must fail independently of the existing observer proof.
                 invalid[1]['queue_metric_observations']['0']['metrics'][field] = count
                 with self.subTest(field=field, count=count), self.assertRaises(ValueError):
-                    validate_rows(invalid, 'queue', self.args)
+                    validate_rows(invalid, 'queue', self.args, 24)
 
     def test_queue_ledger_mismatch_or_partial_probe_cannot_qualify(self):
         for mutation in ['missing-ledger','hash','body','duplicate-id','delivery-round',
@@ -187,11 +228,11 @@ class ComparisonEvidenceTests(unittest.TestCase):
             elif mutation=='delivery-incomplete':row['delivery_probe_complete']=False
             else:row['queue_settlement_verified']=False
             with self.subTest(mutation=mutation),self.assertRaises(ValueError):
-                validate_rows(value,'queue',self.args)
+                validate_rows(value,'queue',self.args, 24)
 
     def test_sql_kv_write_ledgers_cannot_be_missing_or_manipulated(self):
         for family in ['sql', 'kv']:
-            validate_rows(rows(family), family, self.args)
+            validate_rows(rows(family), family, self.args, 24)
             for mutation in ['missing', 'worker-count', 'worker-bool', 'ack-identity', 'ack-entity',
                              'ack-hash', 'duplicate-key', 'missing-readback', 'observed-hash',
                              'observed-type', 'pending-probe', 'incomplete-probe', 'unconfirmed-write']:
@@ -211,7 +252,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
                 elif mutation == 'incomplete-probe': row['readback_probe_complete'] = False
                 else: row['unconfirmed_writes'] = [copy.deepcopy(row['acknowledged_writes'][0])]
                 with self.subTest(family=family, mutation=mutation), self.assertRaises(ValueError):
-                    validate_rows(value, family, self.args)
+                    validate_rows(value, family, self.args, 24)
 
     def test_kernel_limits_are_checked_against_requested_profile(self):
         source=f'cpu.max\n100000 100000\nmemory.max\n{2*GIB}\nmemory.swap.max\n0\ncpu.stat\nusage_usec 12\nmemory.current\n1024\nmemory.peak\n2048\nmemory.events\noom 0\noom_kill 0\nmemory.stat\nanon 512\n'
@@ -235,8 +276,8 @@ class ComparisonEvidenceTests(unittest.TestCase):
 
     def test_healthy_followers_are_enrolled_but_only_leaders_are_ready(self):
         for family in ['sql','kv','queue']:
-            self.assertEqual(serving_leaders(topology(family),family),[1,2,3])
-            self.assertEqual(serving_leaders(topology(family,(1,1,2)),family),[1,1,2])
+            self.assertEqual(serving_leaders(topology(family),family, layout(family)),[1,2,3])
+            self.assertEqual(serving_leaders(topology(family,(1,1,2)),family, layout(family)),[1,1,2])
 
     def test_sampler_accepts_only_successful_owned_load_exit_race(self):
         initial={'id':'load','owner':'mine','cpus':10**9,'memory':2*GIB,'swap':2*GIB,
@@ -298,7 +339,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
             elif mutation=='pending_group':states[1]['resources']['physical_counts']['pending_groups']=1
             else:states[1]['profile']['logicalCells']=23
             with self.subTest(mutation=mutation),self.assertRaises(ValueError):
-                serving_leaders(states,'sql')
+                serving_leaders(states,'sql', layout('sql'))
 
     def test_admin_refusal_keeps_the_typed_failure_without_retry(self):
         failure=urllib.error.HTTPError('http://owned/state',503,'unavailable',{},io.BytesIO(b'{"error":"UnsupportedCapability"}'))
@@ -330,7 +371,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
                 calls.append((node,operation,body))
                 raise TimeoutError('response lost after possible commit')
         with patch('primitive_load.Client',FailingClient):
-            result=window(['a','b','c'],'secret','kv','case','write',1,1)
+            result=window(['a','b','c'],'secret','kv', 24,'case','write',1,1)
         self.assertFalse(result['verified'])
         self.assertEqual(len(calls),1)
         self.assertEqual(result['attempts'],1)
@@ -363,7 +404,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
                                 raise TimeoutError('readback unavailable')
                             return database[body['entity'], body['key']]
                     with patch('primitive_load.Client', FailingClient), patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]):
-                        row = window(['a', 'b', 'c'], 'secret', family, 'proof', 'write', 1, 1)
+                        row = window(['a', 'b', 'c'], 'secret', family, 24, 'proof', 'write', 1, 1)
                     self.assertFalse(row['verified'])
                     count = 24 if failure == 'overwrite' else 1 if failure == 'constructor' else 2
                     self.assertEqual(len(row['acknowledged_writes']), count)
@@ -408,10 +449,10 @@ class ComparisonEvidenceTests(unittest.TestCase):
                     observed = []
                     with patch('primitive_load.Client', VerifiedClient), patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]):
                         for phase in ['warmup', 'write', 'read']:
-                            row = window(['a', 'b', 'c'], 'secret', family, 'healthy.' + phase, phase, concurrency, 1)
+                            row = window(['a', 'b', 'c'], 'secret', family, 24, 'healthy.' + phase, phase, concurrency, 1)
                             row.update(family=family, repeat=0)
                             observed.append(row)
-                    validate_rows(observed, family, SimpleNamespace(repetitions=1, concurrency=[concurrency], warmup=1, seconds=1))
+                    validate_rows(observed, family, SimpleNamespace(repetitions=1, concurrency=[concurrency], warmup=1, seconds=1), 24)
                     for row in observed[:2]:
                         self.assertTrue(row['readback_probe_complete'])
                         self.assertEqual(sum(p['acknowledged'] for p in row['producer_workers']), row['successful_requests'])
@@ -431,7 +472,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
                                 return True
                             return observed
                     with patch('primitive_load.Client', MismatchedClient), patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]):
-                        row = window(['a', 'b', 'c'], 'secret', family, 'mismatch', 'write', 1, 1)
+                        row = window(['a', 'b', 'c'], 'secret', family, 24, 'mismatch', 'write', 1, 1)
                     self.assertFalse(row['verified'])
                     self.assertEqual(row['errors'], [])
                     self.assertTrue(row['readback_probe_complete'])
@@ -469,7 +510,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
                             return {'backlog':0,'dead':0}
                         raise AssertionError(operation)
                 with patch('primitive_load.Client',FailingVerifier):
-                    result=window(['a','b','c'],'secret','queue','queue-proof','enqueue',1,1)
+                    result=window(['a','b','c'],'secret','queue', 24,'queue-proof','enqueue',1,1)
                 self.assertFalse(result['verified'])
                 self.assertEqual(len(attempted),2)
                 self.assertEqual(result['attempts'],2)
@@ -498,8 +539,10 @@ class ComparisonEvidenceTests(unittest.TestCase):
                     self.assertIn('request failures retained',result['verification_error'])
                 else:
                     self.assertTrue(result['delivery_probe_complete'])
-                    self.assertEqual(len(result['queue_metric_observations']),
-                                     3 if failure=='partial-metrics' else 0)
+                    # Probes are independent: every other entity's observation is retained.
+                    self.assertEqual(set(result['queue_metric_observations']),
+                                     {str(entity) for entity in range(24)} - {'3'}
+                                     if failure=='partial-metrics' else set())
                     self.assertEqual(result['queue_metrics_probe_round'],1)
 
     def test_queue_complete_delivery_and_settlement_still_qualifies(self):
@@ -522,10 +565,10 @@ class ComparisonEvidenceTests(unittest.TestCase):
         observed=[]
         with patch('primitive_load.Client',SettledClient),patch('primitive_load.time.monotonic',side_effect=lambda:clock[0]):
             for phase in ['warmup','enqueue']:
-                row=window(['a','b','c'],'secret','queue','settled.'+phase,phase,1,1)
+                row=window(['a','b','c'],'secret','queue', 24,'settled.'+phase,phase,1,1)
                 row.update(family='queue',repeat=0)
                 observed.append(row)
-        validate_rows(observed,'queue',SimpleNamespace(repetitions=1,concurrency=[1],warmup=1,seconds=1))
+        validate_rows(observed,'queue',SimpleNamespace(repetitions=1,concurrency=[1],warmup=1,seconds=1), 24)
         for row in observed:
             self.assertTrue(row['verified'])
             self.assertTrue(row['delivery_probe_complete'])
@@ -538,3 +581,108 @@ class ComparisonEvidenceTests(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
+
+
+class AlarmBatchTests(unittest.TestCase):
+    def batch(self, fault=None, entities=6):
+        lock = threading.Lock()
+        cells = {}
+        probes = {}
+
+        class AlarmClient:
+            def __init__(self, *_): pass
+            def close(self): pass
+            def request(self, node, operation, body):
+                entity = body['entity']
+                with lock:
+                    state = cells.setdefault(entity, {'fired': {}, 'pending': False})
+                    if operation == 'arm':
+                        if fault == 'arm' and entity == 2:
+                            raise TimeoutError('arm response lost')
+                        state['fired'][body['label']] = 0
+                        return True
+                    if operation == 'fired':
+                        probes[entity] = probes.get(entity, 0) + 1
+                        if fault == 'probe-once' and entity == 5 and probes[entity] == 1:
+                            raise TimeoutError('probe reply lost')
+                        if fault == 'probe-always' and entity == 5:
+                            raise TimeoutError('probe unavailable')
+                        # Refused for one whole polling pass, then served.
+                        if fault == 'probe-refused' and entity == 5 and probes[entity] <= PROBE_ATTEMPTS:
+                            raise TimeoutError('probe refused while firings drain')
+                        # Served while polling, then refused once per pass during confirmation.
+                        if (fault == 'confirm-refused' and entity == 5 and probes[entity] > 1
+                                and probes[entity] <= 1 + PROBE_ATTEMPTS):
+                            raise TimeoutError('confirmation refused while firings drain')
+                        fired = {label: (2 if fault == 'duplicate' and entity == 1 else
+                                         0 if fault == 'missing' and entity == 4 else 1)
+                                 for label in state['fired']}
+                        return {'fired': fired, 'pending': fault == 'pending' and entity == 3}
+                raise AssertionError(operation)
+        clock = [100.0]
+        def monotonic():
+            clock[0] += 0.001 if fault is None else 1.0
+            return clock[0]
+        with (patch('primitive_load.Client', AlarmClient), patch('primitive_load.time.monotonic', side_effect=monotonic),
+              patch('primitive_load.time.sleep')):
+            row = alarm_batch(['a', 'b', 'c'], 'secret', entities, 'alarm.case', 2)
+        row.update(family='cell', repeat=0)
+        return row
+
+    def test_every_cell_fires_its_label_exactly_once(self):
+        from primitive_compare import validate_alarm_row
+        row = self.batch()
+        self.assertTrue(row['verified'], row.get('verification_error'))
+        self.assertEqual(row['armed_labels'], {str(e): f'alarm.case.{e}' for e in range(6)})
+        validate_alarm_row(row, 6)
+        with self.assertRaises(ValueError):
+            validate_alarm_row(row, 7)
+        tampered = copy.deepcopy(row)
+        tampered['fired_observations']['0']['value']['fired']['alarm.case.0'] = 2
+        with self.assertRaises(ValueError):
+            validate_alarm_row(tampered, 6)
+
+    def test_lost_duplicate_or_pending_alarms_cannot_qualify(self):
+        from primitive_compare import validate_alarm_row
+        for fault, field in [('duplicate', 'duplicate_alarms'), ('missing', 'missing_alarms'), ('pending', 'pending_alarms')]:
+            with self.subTest(fault=fault):
+                row = self.batch(fault)
+                self.assertFalse(row['verified'])
+                self.assertTrue(row[field])
+                with self.assertRaises(ValueError):
+                    validate_alarm_row(row, 6)
+
+    def test_unknown_arm_outcome_retains_its_label_and_refuses(self):
+        from primitive_compare import validate_alarm_row
+        row = self.batch('arm')
+        self.assertFalse(row['verified'])
+        self.assertEqual([error['label'] for error in row['errors']], ['alarm.case.2'])
+        self.assertEqual(row['errors'][0]['mutation_outcome'], 'unconfirmed')
+        self.assertNotIn('2', row['armed_labels'])
+        with self.assertRaises(ValueError):
+            validate_alarm_row(row, 6)
+
+    def test_transient_probe_failures_retry_and_persistent_ones_fail(self):
+        from primitive_compare import validate_alarm_row
+        row = self.batch('probe-once')
+        self.assertTrue(row['verified'], row.get('verification_error'))
+        self.assertEqual([retry['entity'] for retry in row['fired_probe_retries']], [5])
+        validate_alarm_row(row, 6)
+        row = self.batch('probe-always')
+        self.assertFalse(row['verified'])
+        self.assertIn('probe unavailable', row['verification_error'])
+        self.assertLessEqual(len(row['fired_probe_retries']), MAX_RETAINED_PROBE_RETRIES)
+        self.assertGreater(row['fired_probe_retry_count'], len(row['fired_probe_retries']))
+        with self.assertRaises(ValueError):
+            validate_alarm_row(row, 6)
+
+    def test_refused_probes_are_reissued_in_later_passes_of_the_same_oracle(self):
+        from primitive_compare import validate_alarm_row
+        for fault in ['probe-refused', 'confirm-refused']:
+            with self.subTest(fault=fault):
+                row = self.batch(fault)
+                self.assertTrue(row['verified'], row.get('verification_error'))
+                self.assertEqual(row['fired_probe_retry_count'], PROBE_ATTEMPTS)
+                self.assertEqual({retry['entity'] for retry in row['fired_probe_retries']}, {5})
+                # Every cell, including the refused one, is confirmed in the final round.
+                validate_alarm_row(row, 6)
