@@ -301,6 +301,16 @@ pub(super) async fn setup_in(
     root: tempfile::TempDir,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    setup_in_with_callback_blocker(rooted, class, root, filesystem, false).await
+}
+
+pub(super) async fn setup_in_with_callback_blocker(
+    rooted: bool,
+    class: &RaftClass,
+    root: tempfile::TempDir,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    callback_blocker: bool,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
     let cluster = Cluster::with_store_birth(
         RaftRuntimeOptions::default(),
         root,
@@ -319,7 +329,14 @@ pub(super) async fn setup_in(
         },
     )
     .await?;
-    setup_cluster(rooted, cluster, filesystem).await
+    setup_cluster_named_with_callback_blocker(
+        rooted,
+        cluster,
+        filesystem,
+        ["registered-a", "registered-b"],
+        callback_blocker,
+    )
+    .await
 }
 
 pub(super) async fn setup_store(
@@ -378,6 +395,16 @@ pub(super) async fn setup_cluster_named(
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
     names: [&str; 2],
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    setup_cluster_named_with_callback_blocker(rooted, cluster, filesystem, names, false).await
+}
+
+async fn setup_cluster_named_with_callback_blocker(
+    rooted: bool,
+    cluster: Cluster,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    names: [&str; 2],
+    callback_blocker: bool,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
     assert_eq!(
         cluster.directory.namespace_config().image_storage,
         if rooted {
@@ -401,7 +428,9 @@ pub(super) async fn setup_cluster_named(
     let a = history(&route, names[0])?;
     let b = history(&route, names[1])?;
     for node in 0..3 {
-        apply::install(&mut fixture, &a, node).await?;
+        let pool =
+            apply::pool_with_callback_blocker(&fixture, node, node == 0 && callback_blocker)?;
+        apply::install_with_pool(&mut fixture, &a, node, pool).await?;
     }
     fixture.runtimes[0].campaign(route.history).await?;
     fixture.drive(None).await?;

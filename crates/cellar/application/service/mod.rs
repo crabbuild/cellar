@@ -9,6 +9,7 @@ use crate::worker_config::{EgressPolicy, LoaderEnvRoute, OutboundBroker};
 use cellar_native::clone::{Object, StructuredValue, Value};
 use tokio::sync::oneshot;
 mod persistent;
+mod shared;
 pub(crate) use persistent::{HttpHandler, Persistent};
 
 pub(crate) const ENV_SERVICE_MARKER: &str = "__cellar$loaderSvc";
@@ -29,6 +30,15 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
+    fn shared_route_bytes(&self) -> Result<usize> {
+        self.script
+            .len()
+            .checked_add(self.entrypoint.as_ref().map_or(0, |entry| {
+                entry.name.len().saturating_add(entry.props.len())
+            }))
+            .ok_or_else(|| consensus::CommandFailure::Overloaded.into())
+    }
+
     /// Capture only deployment route values. No event, activation or guest
     /// callback may become the authority of a later container request.
     pub(crate) fn persistent(&self, context: &Context) -> Result<Persistent> {
@@ -87,7 +97,7 @@ impl Fetcher {
     }
 
     pub(crate) fn check_context(&self, context: &Context) -> Result<()> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         anyhow::ensure!(
             self.host.upgrade().is_some_and(
                 |host| Arc::ptr_eq(&host, context.io.host_services()) && host.accepts_work()
@@ -125,9 +135,17 @@ impl Fetcher {
                 .fetch(context, request);
         }
         let prepared = (|| -> Result<_> {
-            context.check_turn()?;
+            context.check_binding_turn()?;
             request.method = super::http::normalize_method(&request.method)?;
             context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+            shared::request(
+                context,
+                &request.method,
+                &request.url,
+                &request.headers,
+                Some(&request.body),
+                self.shared_route_bytes()?,
+            )?;
             let guard = body_guard(context, Some(&request.body))?;
             Ok((
                 guard,
@@ -157,7 +175,7 @@ impl Fetcher {
         }
         let fetcher = self.clone();
         let context = context.clone();
-        Box::pin(async move {
+        shared::call(&context.clone(), move |limit| async move {
             let (_, cancel, mut cancellation) = begin_call_cancellation();
             let (reply, receive) = oneshot::channel();
             let result = crate::host_service::fetch(
@@ -179,8 +197,7 @@ impl Fetcher {
             .await
             .map_err(anyhow::Error::msg);
             cancellation.disarm();
-            context.check_turn()?;
-            result
+            shared::buffer(result?, limit).await
         })
     }
 
@@ -198,13 +215,17 @@ impl Fetcher {
                 .rpc(context, operation);
         }
         let prepared = context
-            .check_turn()
+            .check_binding_turn()
             .and_then(|_| context.io.charge_subrequest().map_err(anyhow::Error::msg))
+            .and_then(|_| shared::rpc_request(context, &operation, self.shared_route_bytes()?))
             .map(|_| egress_gate_request(&context.io, cellar_logic::Channel::Service));
+        let gate = match prepared {
+            Ok(gate) => gate,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         let fetcher = self.clone();
         let context = context.clone();
-        Box::pin(async move {
-            let gate = prepared?;
+        shared::call(&context.clone(), move |limit| async move {
             let (reply, receive) = oneshot::channel();
             let entry = fetcher.entrypoint.unwrap_or(crate::WorkerFetchEntrypoint {
                 name: "default".into(),
@@ -225,7 +246,9 @@ impl Fetcher {
             )
             .await
             .map_err(anyhow::Error::msg)?;
-            context.check_turn()?;
+            if let Some(limit) = limit {
+                anyhow::ensure!(bytes.len() <= limit, consensus::CommandFailure::Overloaded);
+            }
             Ok(bytes)
         })
     }
@@ -282,15 +305,30 @@ pub(super) fn body_guard(
 
 impl Context {
     pub fn service(&self, name: &str) -> Result<Fetcher> {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         let (_, script, entrypoint) = self
             .worker_config
             .services
             .iter()
             .find(|(binding, _, _)| binding == name)
             .ok_or_else(|| anyhow!("no service binding named {name}"))?;
+        let generation = if self.raft_storage.is_some() {
+            self.io.host_services().raft_service_generation(
+                &self.worker_config.script_name,
+                &self
+                    .identity
+                    .as_ref()
+                    .ok_or(consensus::CommandFailure::Unavailable)?
+                    .class,
+                crate::storage::capture_raft_dispatch()?
+                    .ok_or(consensus::CommandFailure::Unavailable)?
+                    .source_schema()?,
+            )?
+        } else {
+            self.generation
+        };
         Ok(Fetcher {
-            generation: self.generation,
+            generation,
             script: script.clone(),
             loaded: None,
             host: Arc::downgrade(self.io.host_services()),
@@ -373,10 +411,18 @@ impl Context {
     /// This policy does not sandbox arbitrary Rust network access.
     pub fn fetch(&self, mut request: super::http::OutboundRequest) -> HandlerFuture<HttpResponse> {
         let prepared = (|| -> Result<_> {
-            self.check_turn()?;
+            self.check_binding_turn()?;
             request.method = super::http::normalize_method(&request.method)?;
             self.io.charge_subrequest().map_err(anyhow::Error::msg)?;
             anyhow::ensure!(self.worker_config.egress != EgressPolicy::Deny, "{DENIED}");
+            shared::request(
+                self,
+                &request.method,
+                &request.url,
+                &request.headers,
+                request.body.as_ref(),
+                0,
+            )?;
             let guard = body_guard(self, request.body.as_ref())?;
             Ok((
                 guard,
@@ -402,7 +448,7 @@ impl Context {
             );
         }
         let context = self.clone();
-        Box::pin(async move {
+        shared::call(&context.clone(), move |limit| async move {
             let (_, cancel, mut cancellation) = begin_call_cancellation();
             let result = match context.worker_config.egress.clone() {
                 EgressPolicy::Broker(broker) => {
@@ -441,7 +487,6 @@ impl Context {
                     )
                     .await
                     .map_err(anyhow::Error::msg)?;
-                    context.check_turn()?;
                     head.into_http().map_err(anyhow::Error::msg)
                 }
                 EgressPolicy::Deny => {
@@ -449,8 +494,7 @@ impl Context {
                 }
             };
             cancellation.disarm();
-            context.check_turn()?;
-            result
+            shared::buffer(result?, limit).await
         })
     }
 

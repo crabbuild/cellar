@@ -393,7 +393,7 @@ fn raft_sql_binding_configuration_preserves_shared_database_contract() -> Result
 
 #[test]
 fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Result<()> {
-    for invalid in 0..17 {
+    for invalid in 0..19 {
         let app = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
             RaftClass::new("Counter", 1, [73; 32])?.json_cell_rpc("Tick", [74; 32])?,
             |_, _| bail!("invalid configuration constructed a cell"),
@@ -411,16 +411,14 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
             2 => options.vars = vec![("A".into(), "x".repeat(64 * 1024))],
             3 => options.vars = (0..257).map(|n| (n.to_string(), String::new())).collect(),
             4 => options.sql_bindings.push(("DB".into(), String::new())),
-            5 => options.kv_bindings.push(("KV".into(), "Namespace".into())),
-            6 => options
-                .blob_bindings
-                .push(("BUCKET".into(), "Bucket".into())),
+            5 => options.kv_bindings.push(("KV".into(), String::new())),
+            6 => options.blob_bindings.push(("BUCKET".into(), String::new())),
             7 => options.bindings.push(("OTHER".into(), "Other".into())),
             8 => options
                 .queue_bindings
                 .push(cellar::engine_api::QueueBinding {
                     environment: "QUEUE".into(),
-                    queue: "Queue".into(),
+                    queue: String::new(),
                     delivery_delay: 0,
                 }),
             9 => options.src = "unsupported source".into(),
@@ -433,16 +431,35 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
         match invalid {
             13 => deployment
                 .services
-                .push(("SERVICE".into(), "other".into(), None)),
+                .push(("SERVICE".into(), String::new(), None)),
             14 => deployment.loader_bindings.push("LOADER".into()),
-            15 => deployment.crons.push("* * * * *".into()),
+            15 => deployment.crons.push("not-a-cron".into()),
             16 => deployment.script_name = "different-script".into(),
+            17 => {
+                deployment.services = vec![
+                    ("SERVICE".into(), "one".into(), None),
+                    ("SERVICE".into(), "two".into(), None),
+                ]
+            }
+            18 => deployment.services.push((
+                "SERVICE".into(),
+                "other".into(),
+                Some("bad\nentrypoint".into()),
+            )),
             _ => {}
         }
-        let error = app.validate_deployment(&deployment).unwrap_err();
+        let result = app.validate_deployment(&deployment);
+        assert!(
+            result.is_err(),
+            "invalid adapter case {invalid} was admitted"
+        );
+        let error = result.unwrap_err();
         assert!(error.downcast_ref::<RegistrationError>().is_some());
         assert!(!error.to_string().contains("secret-"));
-        assert!(Arc::ptr_eq(&raw, &app.resolve_raft_class("Counter")?));
+        assert!(
+            Arc::ptr_eq(&raw, &app.resolve_raft_class("Counter")?),
+            "invalid adapter case {invalid} partially installed configuration"
+        );
         // Refusal must not partially pin configuration or poison a valid retry.
         app.validate_configuration(&configuration::options("counter-service"))?;
     }

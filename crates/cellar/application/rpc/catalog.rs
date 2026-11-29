@@ -78,6 +78,40 @@ impl Catalog {
         self.classes.keys().map(String::as_str)
     }
 
+    pub(crate) fn methods(&self, class: &str) -> impl Iterator<Item = (&str, &Arc<Contract>)> {
+        self.classes.get(class).into_iter().flat_map(|methods| {
+            methods
+                .iter()
+                .map(|(method, contract)| (method.as_str(), contract))
+        })
+    }
+
+    /// Both provider exposure and consumer codec policy belong to the immutable
+    /// namespace definition. A descriptor digest alone does not identify limits.
+    pub(crate) fn configuration_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let contracts: BTreeMap<_, _> = self
+            .contracts
+            .iter()
+            .map(|(digest, contract)| (digest, contract.limits()))
+            .collect();
+        let classes: BTreeMap<_, BTreeMap<_, _>> = self
+            .classes
+            .iter()
+            .map(|(class, methods)| {
+                (
+                    class,
+                    methods
+                        .iter()
+                        .map(|(method, contract)| (method, contract.digest()))
+                        .collect(),
+                )
+            })
+            .collect();
+        Sha256::digest(serde_json::to_vec(&(contracts, classes)).expect("bounded RPC catalog"))
+            .into()
+    }
+
     /// Validate before any business factory executes. Returned refusals carry
     /// trusted pre-handler evidence and still pass the normal host output gate.
     /// Unregistered classes retain the existing untyped/native dispatch path.

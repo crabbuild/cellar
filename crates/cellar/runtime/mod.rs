@@ -975,6 +975,37 @@ impl RuntimeManager {
             alarm_requests: Arc::new(Mutex::new(AlarmRequestRegistry::default())),
             max_cell_requests,
         };
+        let generations = Arc::downgrade(&manager.generations);
+        manager.host_services.install_service_generations(Arc::new(
+            move |script, class, schema| {
+                let generations = generations
+                    .upgrade()
+                    .ok_or(crate::application::consensus::CommandFailure::Unavailable)?;
+                let snapshots: Vec<_> = {
+                    let generations = generations.read().unwrap();
+                    std::iter::once(&generations.current)
+                        .chain(&generations.draining)
+                        .cloned()
+                        .collect()
+                };
+                // Application metadata is resolved outside the graph lock. The
+                // nonzero route cannot fall through to a replacement generation.
+                snapshots
+                    .into_iter()
+                    .find(|generation| {
+                        generation.id != 0
+                            && generation
+                                .native_applications
+                                .get(script)
+                                .and_then(|app| app.resolve_raft_class(class).ok())
+                                .is_some_and(|class| class.schema_digest() == schema)
+                    })
+                    .map(|generation| generation.id)
+                    .ok_or_else(|| {
+                        crate::application::consensus::CommandFailure::Unavailable.into()
+                    })
+            },
+        ));
         manager.watch_generation(&generation)?;
         crate::container::configure(
             manager.node.to_string(),

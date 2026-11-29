@@ -199,6 +199,7 @@ impl CellPrivateExecutor {
                 .bind_dispatch(crate::application::storage::RaftDispatchContext {
                     domain,
                     deadline,
+                    schema_digest: class.schema_digest(),
                     result_limit: self.options.limits.max_result_bytes,
                     checkpoint_limit: self.options.limits.envelope.max_payload_bytes,
                     fence: self.authority.activation_fence(),

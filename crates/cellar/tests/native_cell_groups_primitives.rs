@@ -3583,3 +3583,29 @@ async fn rooted_workspace_preparation_preserves_quorum_sql_progress() -> Result<
 async fn rooted_workspace_preparation_preserves_s3_sql_progress() -> Result<()> {
     Box::pin(private_workspace::qualify(Durability::S3)).await
 }
+
+#[path = "support/cell_group_egress_rpc.rs"]
+mod egress_rpc;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_http_services_and_generated_rpc_use_shared_quorum() -> Result<()> {
+    egress_rpc::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_ordinary_http_services_and_generated_rpc_use_shared_quorum() -> Result<()> {
+    egress_rpc::qualify(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic only; not a replacement for the original four-profile gate"]
+async fn trace_extent_s3_http_services_and_generated_rpc() -> Result<()> {
+    egress_rpc::trace_extent_s3().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic only; preserves the original ordered four-profile cohort"]
+async fn trace_four_profiles_http_services_and_generated_rpc() -> Result<()> {
+    egress_rpc::trace_four_profiles().await
+}
