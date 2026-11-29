@@ -10,9 +10,15 @@ preserve their source, scope and unresolved failures.
 
 Current follow-up is based on main `c4b47e3b1` (merged #205/#206), in
 [PR #208](https://github.com/crabbuild/cellar/pull/208). The
+[checkpoint/handoff checkpoint](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
+records two fresh passing original cohorts on `ce9c16137`: extent controller,
+three-second EventStream Consume and all 16 memory/real-RustFS adapter profiles.
+The broader execution suite has two recovery-readiness fixture failures
+(301 pass / 2 fail / 2 existing ignores). The earlier
 [contention/cohort checkpoint](progress.md#cg-17-extent-contention-archive-cohorts-and-follower-fences)
-records original extent-controller and EventStream passes at `9bbf8ba3b`, four
-passing memory adapter profiles and a failed two-of-four real-RustFS gate.
+retains the preceding failed cohorts and their distinct source boundaries.
+The earlier [contention/cohort checkpoint](progress.md#cg-17-extent-contention-archive-cohorts-and-follower-fences)
+retains the preceding failed cohorts and their distinct source boundaries.
 The earlier
 [settlement-delivery repair](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
 adds deterministic failing finish/reconciliation controls before changing reply
@@ -22,24 +28,15 @@ failed. The
 keeps the three reproduced fixture failures and original request deadlines as
 explicit gates. Its next priorities are:
 
-1. **Close current-source startup and S3 RPC deadlines.** Typed immutable-capture
-   retry fixes the observed extent-controller refusal without replay. Proof-gated
-   archive cohort renewal preserves active parents and rejects stale hints.
-   Original EventStream Consume passes both images within its unchanged request
-   budget. The real-RustFS gate still fails materialized/S3 cold startup and
-   extent/S3 source sequence 6 at five seconds. Candidate `026797716` reduces
-   follower commit-only syncs for ordinary mutations through the existing exact
-   root fence; both old-source held-sync regressions reproduce the extra barrier.
-   All seven current-source fence controls pass, but that runtime's original
-   cohort stays failed: memory materialized/S3 retained sequence 7 and both
-   real-S3 initial sequence 6 miss five seconds. All nested real calls return
-   before the final parent proof/settlement expires. Distinguish physical sync,
-   archive publication/verification, SQL handoff and transport with bounded
-   diagnostic observations, fix the measured owner, then rerun all original
-   workloads after an owning change. A retry pass cannot waive a failed cohort.
-   Preserve IDs, all three compound RPC calls, proofs, assertions and ambiguity
-   rules. The preceding six primitive-function passes remain scoped to their
-   earlier source and do not supply complete family or recovery acceptance.
+1. **Finish current-source execution qualification.** The requested original
+   deadline cases pass twice with unchanged IDs, three compound calls, explicit
+   target sync, proofs, assertions and ambiguity rules. The broader retained-peer
+   fixture needs a fresh quorum commit announcement after restart; the enrollment
+   authority-loss fixture must wait for applied readiness on its new leader.
+   Preserve every original image/marker/callback assertion and timeout while
+   correcting those protocol preconditions, then rerun the affected execution
+   suite. The six selected primitive functions remain scoped gates and do not
+   supply complete family or recovery acceptance.
 2. Complete each primitive's combined managed lifecycle and recovery contracts:
    leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
    reclamation and fenced zero-quorum recovery.
