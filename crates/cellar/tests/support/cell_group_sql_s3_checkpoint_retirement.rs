@@ -151,7 +151,9 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
         *gate.log_sync_prefix.lock().unwrap() = Some(fixture.cluster._root.path().join("node-0"));
         let append_release = gate.arm(files::HOLD_SYNC);
         let call = controllers[0].command(invocation, options.clone())?;
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .context("append sync did not enter")?;
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let (release_sql, wait_sql) = std::sync::mpsc::sync_channel::<()>(0);
         let mut holding = Box::pin(pool.query(other_options.clone(), selected, move |db, _| {
@@ -163,7 +165,9 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
                 .to_vec())
         }));
         anyhow::ensure!(futures_util::poll!(holding.as_mut()).is_pending());
-        tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .context("holding query did not enter")??;
         drop(append_release);
         tokio::time::timeout(Duration::from_secs(5), async {
             while pending::calls(
@@ -175,7 +179,8 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
             }
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
+        .await
+        .context("checkpoint proof did not complete while SQL held")??;
         let checkpoint = runtime
             .reconciliation_authority(route.history, source.clone())
             .await?;
@@ -191,7 +196,9 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
                 .domain
                 .blocking(move || checking.verify_extent(extent))?,
         );
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .context("physical reader did not enter")?;
         drop(release_sql);
         let read = holding.await?;
         drop(read);
