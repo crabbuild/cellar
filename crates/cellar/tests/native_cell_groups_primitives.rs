@@ -3597,3 +3597,9 @@ async fn ordinary_http_services_and_generated_rpc_use_shared_quorum() -> Result<
 async fn rustfs_ordinary_http_services_and_generated_rpc_use_shared_quorum() -> Result<()> {
     egress_rpc::qualify(true).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic only; not a replacement for the original four-profile gate"]
+async fn trace_extent_s3_http_services_and_generated_rpc() -> Result<()> {
+    egress_rpc::trace_extent_s3().await
+}
