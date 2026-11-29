@@ -12,6 +12,9 @@
 //! deadline below S is refused before preparation. A local write whose
 //! deadline exceeds 3S passes that check; holding its callback until the
 //! estimate reaches the deadline makes the check after preparation refuse.
+//! A write that waits for another write's cell writer has entered no SQL
+//! either, so it refuses once the estimate reaches its deadline, well before
+//! the response deadline whose expiry would report the wait as ambiguous.
 use super::*;
 use std::sync::{Condvar, Mutex};
 
@@ -129,10 +132,13 @@ pub(super) async fn run() -> Result<()> {
             held.observe();
         });
         let store = Arc::new(fault::Store::default());
-        let mut cluster = Box::pin(nodes::Cluster::start_with_callback(
+        // Three command slots: the settling S3 write, a write holding a cell's
+        // writer and the write that waits for that writer.
+        let mut cluster = Box::pin(nodes::Cluster::start_with_callback_slots(
             rooted,
             store.clone(),
             observer,
+            3,
         ))
         .await?;
         let result = Box::pin(exercise(&cluster, &callbacks, &gate)).await;
@@ -241,14 +247,14 @@ async fn exercise(cluster: &nodes::Cluster, callbacks: &AtomicUsize, gate: &Gate
     let lower = hold - Duration::from_millis(50);
     let upper = 3 * latency;
 
-    // A second held S3 write keeps the group settling while both writes below
-    // are checked.
+    // A second held S3 write keeps the group settling while the writes below
+    // are checked; its own deadline outlasts all three checks.
     pause.hold();
     let mut settling = tokio::task::JoinSet::new();
     settling.spawn(destination.cell(held.clone())?.command(
         &increment,
         one(),
-        options(214, Durability::S3, TIMEOUT),
+        options(214, Durability::S3, 4 * TIMEOUT),
     ));
     let entered = callbacks.load(Ordering::Acquire) + 1;
     tokio::time::timeout(TIMEOUT, async {
@@ -330,25 +336,71 @@ async fn exercise(cluster: &nodes::Cluster, callbacks: &AtomicUsize, gate: &Gate
     let local_refusals =
         counter(destination, "cell_command_deadline_refusals")? - deadline_refusals;
 
+    // Waiting: while one write's callback holds the writer of `two`, a second
+    // write to `two` is refused before enqueue and waits for that writer. It
+    // waits only while the estimate still fits its deadline, then refuses.
+    // The holder's own deadline stays far beyond the estimate, so it commits.
+    gate.arm();
+    let mut holding = tokio::task::JoinSet::new();
+    holding.spawn(destination.cell(local.clone())?.command(
+        &increment,
+        one(),
+        options(217, Durability::Quorum, 4 * TIMEOUT),
+    ));
+    tokio::time::timeout(TIMEOUT, async {
+        while !gate.entered() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .context("writer-holding write entered its callback")?;
+    let deadline_refusals = counter(destination, "cell_command_deadline_refusals")?;
+    let before = callbacks.load(Ordering::Acquire);
+    let waiting = upper + Duration::from_millis(600);
+    let dispatched = tokio::time::Instant::now();
+    let error = destination
+        .cell(local.clone())?
+        .command(&increment, one(), options(218, Durability::Quorum, waiting))
+        .await
+        .err()
+        .context("write waiting for a held writer")?;
+    let waited = dispatched.elapsed();
+    let (waited_definite, waited_cause) = outcome(&error);
+    let waited_refusals =
+        counter(destination, "cell_command_deadline_refusals")? - deadline_refusals;
+    ensure!(
+        callbacks.load(Ordering::Acquire) == before,
+        "the waiting write ran"
+    );
+    gate.release();
+    while let Some(receipt) = holding.join_next().await {
+        ensure!(receipt??.result == 2i64.to_be_bytes());
+    }
+
     pause.release();
     while let Some(receipt) = settling.join_next().await {
         let receipt = receipt??;
         ensure!(receipt.durability == Durability::S3 && receipt.result == 3i64.to_be_bytes());
     }
-    // Neither refused write committed: replaying each exact command executes it
-    // once, after only the warm-up write.
+    // No refused write committed: replaying each exact command executes it
+    // once, after only the warm-up and writer-holding writes.
     let before = callbacks.load(Ordering::Acquire);
     let replay = ingress
         .cell(forwarded.clone())?
         .command(&increment, one(), options(215, Durability::Quorum, TIMEOUT))
         .await?;
-    ensure!(replay.result == 2i64.to_be_bytes());
+    ensure!(replay.result == 3i64.to_be_bytes());
     let replay = destination
         .cell(local.clone())?
         .command(&increment, one(), options(216, Durability::Quorum, TIMEOUT))
         .await?;
-    ensure!(replay.result == 3i64.to_be_bytes());
-    ensure!(callbacks.load(Ordering::Acquire) == before + 2);
+    ensure!(replay.result == 4i64.to_be_bytes());
+    let replay = destination
+        .cell(local.clone())?
+        .command(&increment, one(), options(218, Durability::Quorum, TIMEOUT))
+        .await?;
+    ensure!(replay.result == 5i64.to_be_bytes());
+    ensure!(callbacks.load(Ordering::Acquire) == before + 3);
 
     ensure!(
         forwarded_definite && local_definite,
@@ -365,9 +417,21 @@ async fn exercise(cluster: &nodes::Cluster, callbacks: &AtomicUsize, gate: &Gate
         "local refusal accounting: deadline refusals {local_refusals}, \
          returned after {elapsed:?} of {timeout:?}"
     );
+    // The first check passes, so the refusal follows a real wait. It comes once
+    // the deadline is within the bound, at least 600 ms after dispatch, because
+    // the bound is at most `upper`.
+    ensure!(
+        waited_definite
+            && waited_refusals == 1
+            && waited >= Duration::from_millis(300)
+            && waited < waiting,
+        "waiting refusal: definite={waited_definite} ({waited_cause}), deadline refusals \
+         {waited_refusals}, returned after {waited:?} of {waiting:?}"
+    );
     eprintln!(
         "deadline refusals: sample bound {lower:?}..{upper:?}; forwarded {forwarded_refusals} \
-         refusals as {forwarded_rejections} rejections; local refusal after preparation in {elapsed:?}"
+         refusals as {forwarded_rejections} rejections; local refusal after preparation in \
+         {elapsed:?}; waiting refusal in {waited:?} of {waiting:?}"
     );
     Ok(())
 }

@@ -927,12 +927,13 @@ are logical entry and admission ceilings, not physical engine file byte limits.
 New SQL commands reserve their bounded encoded envelope after duplicate lookup
 and before application callbacks. Enrollment reserves before initialization.
 A command refused before enqueue, by its cell's busy writer, either bank or a
-full worker queue, has entered no callback. A foreground command waits within
-its original deadline for that writer, or for released credit when its request
-fits the refusing bank. Otherwise the refusal returns at once and restores the
-invocation's earlier ambiguity, so a first attempt receives a definite refusal.
-An error that a worker returns after enqueue may follow application entry and
-stays ambiguous, as does any outcome at the response deadline.
+full worker queue, has entered no callback, and the refusal restores the
+invocation's earlier ambiguity. A foreground command waits for that writer, or
+for released credit when its request fits the refusing bank, until the deadline
+check below ends the wait; any other such refusal returns at once. Either way a
+first attempt receives a definite refusal, unless its wait reaches the response
+deadline. An error that a worker returns after enqueue may follow application
+entry and stays ambiguous.
 Prepared commands retain that lease through submission and shrink it to actual
 encoded bytes. Raft owners reserve inbound appends and local proposals before
 mutation, including prospective election and automatic configuration entries.
@@ -940,16 +941,18 @@ Existing completion and read-index work does not consume ordinary entry admissio
 Sealed pre-append rejection or authoritative receipt reconciliation retires an
 unused preparation independently of client clones.
 
-Before preparing a command and again before submitting it, its leader compares
-the remaining deadline with a per-group settle estimate: the smoothed settle
-time of this node's recent submitted writes in that group plus four mean
-deviations, as for TCP's retransmission timer. When other writes are still
-settling there and the estimate would reach the deadline, the caller receives a
-definite `Overloaded`, instead of an outcome made ambiguous by the deadline
-expiring after submission. Before preparation nothing has entered SQL; after
-it, an exact cancellation proof seals the preparation, which restores the
-invocation's earlier ambiguity. A forwarded write's destination reports either
-refusal as an authenticated rejection.
+Before preparing a command, while it waits before SQL entry, and again before
+submitting it, its leader compares the remaining deadline with a per-group
+settle estimate: the smoothed settle time of this node's recent submitted writes
+in that group plus four mean deviations, as for TCP's retransmission timer. When
+other writes are still settling there and the estimate would reach the
+deadline, the caller receives a definite `Overloaded`, instead of an outcome
+made ambiguous by the deadline expiring during the wait or after submission. A
+waiting command wakes when the current estimate would reach its deadline.
+Before preparation nothing has entered SQL; after it, an exact cancellation
+proof seals the preparation, which restores the invocation's earlier ambiguity.
+A forwarded write's destination reports any of these refusals as an
+authenticated rejection.
 `cell_command_deadline_refusals` counts these refusals. A group with no settling
 write never refuses, so a drained backlog admits again and samples afresh. The
 estimate grants no authority and proves nothing about commit or receipts.
