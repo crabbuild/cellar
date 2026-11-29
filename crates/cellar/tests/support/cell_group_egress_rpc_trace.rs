@@ -96,7 +96,7 @@ pub(crate) async fn qualify(real_rustfs: bool) -> Result<()> {
     let writer = Writer(trace.clone());
     tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_env_filter("cellar::raft::binding=debug,cellar::raft::group_archive=debug")
+        .with_env_filter("cellar::raft::binding=debug,cellar::raft::group_archive=debug,cellar::raft::checkpoint=debug")
         .with_writer(move || writer.clone())
         .try_init()
         .map_err(|error| anyhow::anyhow!("install proof diagnostic subscriber: {error}"))?;
