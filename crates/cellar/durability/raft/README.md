@@ -26,8 +26,15 @@ vote. An atomic ticket notice wakes the existing node loop, which schedules only
 eligible histories from that batch on its fair runnable queue. Waiting groups
 sleep once their append output drains. This grants no durability proof or extra
 admission. Persistence-dependent responses, read states and selected
-group-root publication still wait for the exact synced completion. LightReady
-commit persistence keeps its existing gate.
+group-root publication still wait for the exact synced completion. Commit-only
+metadata for retained leader preparations and bounded, validated ordinary cell
+mutations on followers can join the exact applied-root sync. The log append is
+already durable; the live, engine-bound apply ticket supplies preparation only.
+Joined commit metadata and the selected root become visible after that fence.
+A deferred commit can also join an intervening ordinary persistence write;
+local checkpoint publication preserves its preceding durable cut. Serving still
+requires the selected, durably applied root. Term/vote changes, enrollment,
+configuration and topology work keep their separate persistence gates.
 The exclusive ownership lease remains with queued engine work after cancellation,
 so a replacement owner cannot start while that write is still in flight.
 
@@ -1177,6 +1184,15 @@ an observed attempt, not a failed request or missing durability proof. Response
 waiter expiry does not complete a node-owned phase; timers follow their actual
 future lifetime and distinguish returned errors from abandonment. These static
 metric names grant no authority and change no deadline, admission or proof order.
+
+Background archive coalescing uses a bounded window per group. Overlapping
+invocations share its first deadline; failures and receipt replays cannot renew
+it. A final S3 proof that advances beyond its invocation's admitted position
+permits the next invocation to start a fresh cohort, even while older response
+or cleanup owners retire. Cohort identity fences their coalescing and progress
+hints; all live parents and children retain their group accounting until drop.
+This scheduling hint never changes a request deadline or substitutes for its
+output proof.
 
 Shared committed apply separates `sql_image_prepare` (image replay or exact local
 image recheck, including its persistence), `sql_image_inspect` (opening immutable

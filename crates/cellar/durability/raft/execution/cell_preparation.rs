@@ -88,7 +88,19 @@ impl CellPrivatePreparation {
                 &self.update,
                 self.history,
             )
-            .map_err(storage)?;
+            .map_err(|error| {
+                // The captured input is immutable and has not been submitted.
+                // Keep inventory contention distinct until its physical owner
+                // can retry these exact bytes without invoking SQL again.
+                if matches!(
+                    error.downcast_ref::<cellar_ltx::internal::StoreError>(),
+                    Some(cellar_ltx::internal::StoreError::Busy)
+                ) {
+                    ExecutionError::Storage(error)
+                } else {
+                    storage(error)
+                }
+            })?;
         Ok(CellPrivatePrepared {
             input: Some(self),
             preview: Some(preview),
@@ -118,7 +130,13 @@ impl CellPrivateExecutor {
         match captured {
             CellStageCapture::Duplicate(receipt) => Ok(CellStageOutcome::Duplicate(receipt)),
             CellStageCapture::Captured(input) => {
-                self.complete_preparation(Arc::new(*input).prepare()?)
+                let prepared = Arc::new(*input).prepare().map_err(|error| match error {
+                    // Synchronous staging has no retained retry owner. Keep
+                    // its existing public capacity-refusal contract.
+                    ExecutionError::Storage(error) => storage(error),
+                    error => error,
+                })?;
+                self.complete_preparation(prepared)
             }
         }
     }

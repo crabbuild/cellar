@@ -554,9 +554,12 @@ pub(crate) async fn enrollment_authority_loss_keeps_controller_alive() -> Result
                     .transfer_leader(route.history, 2)
                     .await?;
                 wait_for(async || {
-                    for runtime in &fixture.runtimes {
+                    for (node, runtime) in fixture.runtimes.iter().enumerate() {
                         let status = runtime.status(route.history).await?;
-                        if status.term <= term || status.leader != Some(2) {
+                        if status.term <= term
+                            || status.leader != Some(2)
+                            || (node == 1 && (!status.ready || status.applied.term <= term))
+                        {
                             return Ok(false);
                         }
                     }
@@ -581,7 +584,8 @@ pub(crate) async fn enrollment_authority_loss_keeps_controller_alive() -> Result
                 ensure!(pool.usage()?.running_workers == pool.usage()?.worker_capacity);
                 ensure!(fixture.runtimes[1]
                     .enrollment_state(route.history, cell.clone())
-                    .await?
+                    .await
+                    .context("new-leader enrollment absence proof")?
                     .record()
                     .is_none());
                 // The newer applied term excludes the old private attempt. Resume

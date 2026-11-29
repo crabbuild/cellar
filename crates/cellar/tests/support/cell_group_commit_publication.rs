@@ -13,6 +13,122 @@ pub(crate) async fn with_checkpoint(rooted: bool) -> Result<()> {
     publication(rooted, true).await
 }
 
+pub(crate) async fn follower(rooted: bool) -> Result<()> {
+    let (mut fixture, route, cell, _) = enrolled_sql_cells(rooted).await?;
+    fixture.hold_apply_node = 1;
+    let work = tokio::time::timeout(Duration::from_secs(20), async {
+        let group = fixture.cluster.voters[1].log.cell_group(&route.history)?;
+        let before = group.group_manifest()?.context("selected follower root")?;
+        let mut executor = fixture.private_cell(&cell).await?;
+        let (mut executor, prepared) = fixture
+            .cluster
+            .domain
+            .blocking(move || -> Result<_> {
+                let CellStageOutcome::Prepared(prepared) =
+                    executor.stage(cell_attempt(247)?, true, |tx| {
+                        tx.execute("UPDATE value SET n=n+1", [])?;
+                        Ok(b"follower-committed".to_vec())
+                    })?
+                else {
+                    anyhow::bail!("new proposal required")
+                };
+                executor.mark_submitted(prepared.proposal())?;
+                Ok((executor, prepared))
+            })?
+            .await??;
+        let proposal = accepted_private(&fixture.runtimes[0], &prepared).await?;
+        let mut held = BTreeMap::new();
+        while !held.contains_key(&route.history) {
+            fixture.pump(&[route.history], &mut held).await?;
+            tokio::task::yield_now().await;
+        }
+        let apply = held
+            .remove(&route.history)
+            .context("committed follower apply")?;
+        anyhow::ensure!(apply.ticket.position() == proposal.position);
+        anyhow::ensure!(group.last_index()? >= proposal.position.index.get());
+        let commit_deferred =
+            group.initial_state()?.hard_state.commit == before.position().index.get();
+        let root_unpublished = group.group_manifest()?.as_ref() == Some(&before);
+        apply::install(&mut fixture, &cell, 1).await?;
+        let (pool, applier) = fixture
+            .appliers
+            .get(&(1, route.history))
+            .context("follower applier")?;
+        let next = pool.prepare_apply(applier, apply).await?;
+        anyhow::ensure!(next.manifest().position() == proposal.position);
+        let gate = fixture.cluster.voters[1].gate.clone();
+        let release = gate.arm(fault::HOLD_SYNC);
+        next.complete(&fixture.runtimes[1]).await?;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
+        // The exact physical root barrier, not submission or Raft's volatile
+        // commit observation, publishes both the commit and this follower root.
+        let held_root = group.group_manifest()?.as_ref() == Some(&before);
+        let held_commit = group.initial_state()?.hard_state.commit == before.position().index.get();
+        let held_apply = fixture.runtimes[1]
+            .status(route.history)
+            .await?
+            .applied
+            .index
+            == before.position().index;
+        drop(release);
+        fixture.drive(Some(proposal.position.index)).await?;
+        anyhow::ensure!(group.initial_state()?.hard_state.commit == proposal.position.index.get());
+        anyhow::ensure!(
+            group
+                .group_manifest()?
+                .context("published follower root")?
+                .position()
+                == proposal.position
+        );
+        anyhow::ensure!(
+            group.group_manifest()?
+                == fixture.cluster.voters[0]
+                    .log
+                    .cell_group(&route.history)?
+                    .group_manifest()?
+        );
+        let authority = fixture.runtimes[0]
+            .execution_authority(route.history, cell)
+            .await?;
+        fixture
+            .cluster
+            .domain
+            .blocking(move || -> Result<_> {
+                let receipt = executor.finish(authority)?;
+                anyhow::ensure!(receipt.receipt.result() == b"follower-committed");
+                executor.close()?;
+                Ok(())
+            })?
+            .await??;
+        // Inspect while held, assert after releasing/joining the physical
+        // owner so a failed oracle cannot strand the fixture's sync gate.
+        anyhow::ensure!(
+            commit_deferred,
+            "follower commit metadata forced a separate sync before applied-root preparation"
+        );
+        anyhow::ensure!(root_unpublished, "preparation published the follower root");
+        anyhow::ensure!(
+            held_root && held_commit && held_apply,
+            "held root sync published follower commit or apply state"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(std::convert::identity);
+    if work.is_err() {
+        let root = std::mem::replace(&mut fixture.cluster._root, tempfile::tempdir()?);
+        eprintln!(
+            "retained follower commit metadata disk: {}",
+            root.keep().display()
+        );
+    }
+    let cleanup = fixture.close().await;
+    work?;
+    cleanup
+}
+
 async fn publication(rooted: bool, checkpoint_before_apply: bool) -> Result<()> {
     let (mut fixture, route, cell, _) = enrolled_sql_cells(rooted).await?;
     let work = tokio::time::timeout(Duration::from_secs(20), async {

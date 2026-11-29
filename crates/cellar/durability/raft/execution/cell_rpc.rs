@@ -28,6 +28,18 @@ pub(crate) struct CellCheckpointRetired {
 }
 
 impl CellCheckpointRetirement {
+    /// Metadata from the exact applied checkpoint may start S3 verification.
+    /// It grants no continuation authority; only joined retirement returns that.
+    pub(crate) fn archive_receipt(&self) -> Option<CellCommittedReceipt> {
+        let receipt = &self.retired.receipt;
+        (receipt.receipt.minimum_durability() == Durability::S3).then(|| CellCommittedReceipt {
+            receipt: receipt.receipt.clone(),
+            version: receipt.version.clone(),
+            position: receipt.position,
+            witness: receipt.witness,
+        })
+    }
+
     pub(crate) fn finish(self) -> Result<CellCheckpointRetired, ExecutionError> {
         self.retirement.finish()?;
         Ok(self.retired)
@@ -393,6 +405,24 @@ impl CellPrivateExecutor {
             .database_mut()
             .checkpoint(&turn.transaction)
             .map_err(private_failure)?;
+        // Read the actual frozen row on its SQL owner, before handing immutable
+        // capture to another task. This metadata grants no continuation rights.
+        let receipt = if turn.attempt.request.durability == Durability::S3 {
+            Some(
+                receipts::lookup_rpc_identity(
+                    self.working
+                        .as_ref()
+                        .ok_or(ExecutionError::RebuildRequired)?
+                        .database()
+                        .framework(),
+                    &turn.attempt.request,
+                    &self.options.limits,
+                )?
+                .ok_or(ExecutionError::Invalid("checkpoint captured receipt"))?,
+            )
+        } else {
+            None
+        };
         use rand::RngCore as _;
         let mut rng = crate::asyncrt::rng("cell-rpc-checkpoint");
         let mut proposal = [0; 16];
@@ -415,7 +445,7 @@ impl CellPrivateExecutor {
             .capture_stage_input(attempt, preparation)?
             .checkpoint(step);
         turn.step = step;
-        let grant = self.checkpoint_grant(&captured)?;
+        let grant = self.checkpoint_grant(&captured, receipt)?;
         Ok((captured, grant))
     }
 
@@ -479,7 +509,7 @@ impl CellPrivateExecutor {
             receipts::lookup_rpc_identity(connection, &pending.request, &self.options.limits)?
                 .ok_or(ExecutionError::Uncertain)?
         };
-        if receipt.rpc_step != Some(step) {
+        if receipt.rpc_step != Some(step) || !receipt.result().is_empty() {
             return Err(ExecutionError::Invalid("RPC checkpoint receipt binding"));
         }
         let receipt = CellCommittedReceipt {

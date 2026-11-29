@@ -63,6 +63,7 @@ mod source_archives;
 pub(super) use source_archives::sealed_source_archives;
 
 struct RuntimeCluster {
+    hold_apply_node: usize,
     snapshot_sources: BTreeMap<(usize, GroupHistory), PreparedGroupManifest>,
     snapshot_transfers: usize,
     drop_snapshot_delivery: bool,
@@ -132,6 +133,7 @@ impl RuntimeCluster {
         }
         let applied = BTreeMap::from([(cluster.birth.route().history, applied)]);
         Ok(Self {
+            hold_apply_node: 0,
             snapshot_sources: BTreeMap::new(),
             snapshot_transfers: 0,
             drop_snapshot_delivery: false,
@@ -177,7 +179,7 @@ impl RuntimeCluster {
                     }
                     CellGroupEffect::Apply(_) => {
                         let work = event.retain_apply().context("retained apply")?;
-                        if n == 0 && hold.contains(&scope) {
+                        if n == self.hold_apply_node && hold.contains(&scope) {
                             assert!(held.insert(scope, work).is_none());
                         } else {
                             if let Some((pool, applier)) = self.appliers.get(&(n, scope)) {
@@ -947,12 +949,20 @@ pub(super) async fn attachment_reserves_before_owner() -> Result<()> {
 mod sql;
 pub(super) use sql::commit_metadata_checkpoint;
 pub(super) use sql::commit_metadata_publication;
+pub(super) use sql::follower_commit_metadata_publication;
 pub(super) use sql::foreign_commit_ticket;
 
 pub(super) async fn checkpoint_retirement_progress(
     store: Arc<object_store::memory::InMemory>,
 ) -> Result<()> {
     sql::checkpoint_retirement_progress(store).await
+}
+
+pub(super) async fn s3_checkpoint_retirement_progress(
+    store: Arc<object_store::memory::InMemory>,
+    stop: bool,
+) -> Result<()> {
+    sql::s3_checkpoint_retirement_progress(store, stop).await
 }
 
 pub(super) async fn preview_retirement_progress(

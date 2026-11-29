@@ -32,6 +32,170 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 checkpoint proof before SQL handoff
+
+The requested extent-controller, EventStream and adapter deadline gates now
+**pass in two fresh original cohorts** on runtime `ce9c16137`. The broader
+execution sweep passes after two recovery-readiness fixture corrections. No
+full CG-17 acceptance or default cutover is claimed.
+
+Runtime `2bfb3a15b` overlaps S3 checkpoint verification with private-preview
+retirement. Test source `19136f2f2` uses the identical normal library (SHA-256
+`31153af18e952afae54917c1c6a8c41f486f8f3c300ce52f799de72c937dfcdc`).
+All 12 physical controls and 13 scheduler module tests pass, as do the locked
+optimized six-target build, strict Clippy, canonical formatting and layout.
+The physical control fails on the prior runtime when verification waits for
+retirement; it passes after overlap while callback continuation and SQL/workspace
+charges remain withheld. SQL-owner shutdown joins retirement without resuming
+the callback. Controller close alone drains admitted commands; the new shutdown
+fixture explicitly stops SQL rather than changing that contract.
+
+The unchanged original cohort remains **FAILED**:
+
+| Original case on `2bfb3a15b` | Result |
+| --- | --- |
+| Extent TLS controller | **PASS**, 4.66 s |
+| EventStream Consume, both images, original three-second budget | **PASS**, 73.39 s |
+| Memory HTTP/service/generated-RPC | **FAILED: 2/4 profiles**, 128.62 s |
+| Real RustFS HTTP/service/generated-RPC | **FAILED: 2/4 profiles**, 118.86 s |
+
+Both Quorum profiles pass in each adapter driver. Both S3 profiles still exceed
+the original five-second source sequence-6 deadline. In real RustFS the
+materialized profile finishes all three nested calls at 4,246 ms before final
+settlement expires; the extent profile reaches GetCount at 3,178 ms and expires
+during the third call. No call is removed or treated as pure. Failed roots, exact
+executables, raw logs and hashes are retained under checkout-owned
+`CG-17-proof-admission-20261128-02/retire-parallel-fixed-03`. RustFS and its owned
+VM stop and join; the second cohort and broad sweep are not run after failure.
+Retirement overlap is verified at its owning boundary, not a closed RPC gate.
+
+A stronger control at `2b7034fb4` retains every retirement assertion and also
+requires archive progress while an unrelated query holds the actual SQL owner.
+It fails on `2bfb3a15b` at that new handoff assertion after all physical work
+joins. Candidate `ce9c16137` captures the actual receipt on SQL, binds it to the
+unique immutable producer, and queues verification only after exact applied
+proof. It consumes only the existing S3/controller capacity; contention falls
+back to the original bounded wait. SQL still adopts, rereads and retires the
+producer, checks the exact archived receipt and fresh authority, then continues.
+Its optimized locked build passes in 545.57 s with normal-library SHA-256
+`fe02226018302d9c2c3e7289bbd27bf8249da8991e16d6615f8856e6c1413f77`.
+Strict Clippy, canonical formatting, layout, all 12 physical controls and all 13
+scheduler tests pass. Existing held-S3-capacity release/deadline/cancel/close
+cases, unchanged-source verification, archive coalescing and the directed
+one-slot eviction control pass without assertion or timeout changes.
+
+| Original case on `ce9c16137` | First fresh cohort | Second fresh cohort |
+| --- | --- | --- |
+| Extent TLS controller | **PASS**, 1.02 s | **PASS**, 0.96 s |
+| EventStream Consume, both images, original three-second budget | **PASS**, 45.38 s | **PASS**, 47.74 s |
+| Memory HTTP/service/generated-RPC, four profiles | **PASS: 4/4**, 76.64 s | **PASS: 4/4**, 71.09 s |
+| Real RustFS HTTP/service/generated-RPC, four profiles | **PASS: 4/4**, 77.02 s | **PASS: 4/4**, 75.96 s |
+
+All 16 complete adapter profiles retain their original five-second requests,
+three compound RPC calls, explicit target sync, retained-restart assertions and
+S3 proofs. Backend and VM shutdown join after each real cohort. Artifacts are
+retained under checkout-owned `handoff-fixed-02` beside the failed cohorts above.
+The initial broader serial run retains its **FAILED: 301 pass / 2 fail / 2 existing
+ignores** result. Its two protocol-readiness fixtures are corrected at
+`41b9de89c`, without changing production or removing any assertion. The retained
+peer has durable commit 5 and durable tail 6; it must learn commit 6 through a
+fresh leader/quorum announcement before replaying it. The fixture now additionally
+asserts retained-tail completeness and the read-quorum acknowledgement, then keeps
+all original exact marker and image comparisons. The authority-loss fixture waits
+for the new leader's applied readiness before its absence proof, retaining its
+original timeout, creation identity and exact callback count.
+
+Both focused fixtures pass. The full execution rerun at test/documentation source
+`aaa11f16f` is **PASS: 303 passed / 0 failed / 2 existing ignores**, 885.51 s.
+Its normal-library hash is byte-identical to `ce9c16137`; the source-specific
+build/verification records preserve that boundary under `fixture-qualification-02`.
+The 24 namespace/Fleet controls and all six selected Workflow, alarm, named-cell,
+KV, SQL and Queue functions also pass on this same production library. The
+original adapter executable, identities, three calls, explicit sync and request
+budgets are unchanged by the fixture corrections. Earlier failed runs remain
+retained and are not rewritten as passes.
+
+These are scoped native RF3 and real-RustFS results. Full primitive lifecycle,
+independent Linux-voter, load/crash/disk-loss and release evidence are still
+required. No complete CG-17 case is accepted; defaults and legacy removal remain
+gated. The generated implementation index still matches `tasks.json`; 44 plan
+and 15 primitive-ledger unit checks pass. Full `plan.py validate` remains blocked
+by the unavailable historical CG-01 record at
+`.cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-01-record.json`.
+That historical evidence is neither fabricated nor waived by these scoped runs.
+
+### CG-17 extent contention, archive cohorts and follower fences
+
+The follow-up starts from main `c4b47e3b1`, including merged #205 and #206,
+and is delivered in [PR #208](https://github.com/crabbuild/cellar/pull/208).
+The changes below were made after #206 merged and are not part of that merge.
+
+Runtime `e0ce3294c` preserves typed image-inventory `Busy` through immutable
+capture so its existing retry owner can retry the same captured bytes. The
+earlier conversion to `Refused(Overloaded)` bypassed that owner. Physical work
+joins, callbacks and SQL do not replay, and expiry returns the original typed
+deadline failure. Twenty fresh original extent-controller probes pass. Runtime
+`ba8f60070` renews the archive scheduling cohort only after proven S3 progress,
+retains all active parent/child users, and rejects old-cohort hints. A new
+overlap regression fails before the repair; all 13 actual scheduler module
+tests pass, compiled standalone with the real runtime error and logic types.
+
+The integrated optimized runtime `9bbf8ba3b` has freshly verified normal-library
+SHA-256 `2298504d8602f292e71bfb6f2b7b193566e44ad0e76dc720c1d3e3737c554b97`.
+Its locked build, strict library/six-target Clippy, canonical formatting and
+layout checks pass. Original qualification on this frozen source is:
+
+| Original case | Result |
+| --- | --- |
+| Extent TLS controller | **PASS**, 2.31 s |
+| EventStream Consume, both images, unchanged three-second request budget | **PASS**, 56.76 s |
+| Memory HTTP/service/generated-RPC, four profiles | **PASS**, 117.26 s |
+| Real RustFS HTTP/service/generated-RPC | **FAILED: 2/4 profiles**, 191.12 s |
+
+Both Quorum RustFS profiles pass. Materialized/S3 fails cold startup with
+`Transport(Timeout)`; extent/S3's original source sequence 6 expires at 5,002 ms.
+A separate buffered diagnostic remains failed too and cannot replace this
+original gate. The failed voter disks, raw logs, frozen executables, hashes and
+joined backend/VM shutdown records are retained in checkout-owned
+`CG-17-proof-admission-20261128-02/merged-cohort-01` on the workspace volume.
+No second success-seeking qualification cohort was run after this failure.
+
+Candidate `026797716` lets bounded, validated ordinary follower mutations join
+commit-only metadata to the existing applied-root fence. Their log append is
+already durable. The exact live, engine-bound ticket supplies preparation only;
+terms, votes, enrollment, configuration and topology work keep their existing
+barriers. Both image-mode regressions fail on the old runtime at the extra-sync
+check, after releasing and joining the held physical fence. The fresh optimized
+build passes in 947.47 s with normal-library SHA-256
+`53ce999c3009f7f081b5ce776f9877f29bb9e3a0d581a5e16d5c303f4e98ebd3`.
+All seven current-source fence controls pass: follower and leader publication in
+both image modes, checkpoint preservation in both modes, and foreign-engine
+ticket refusal. The 13 scheduler module tests pass again against this normal
+library. Test-only canonical formatting is committed at `d639455b8`; production
+inputs are identical to `026797716`. The pre-test source identity record retains
+that formatting boundary. Strict library/six-target Clippy, canonical formatting
+and layout checks pass. The unchanged original cohort is **FAILED**:
+
+| Original case on `026797716` | Result |
+| --- | --- |
+| Extent TLS controller | **PASS**, 4.71 s |
+| EventStream Consume, both images | **PASS**, 78.22 s |
+| Memory HTTP/service/generated-RPC | **FAILED: 3/4 profiles**, 143.31 s |
+| Real RustFS HTTP/service/generated-RPC | **FAILED: 2/4 profiles**, 109.48 s |
+
+Memory extent/S3 passes, but materialized/S3 retained sequence 7 exceeds five
+seconds. Both real-S3 profiles fail initial sequence 6: their three nested calls
+finish at 3,455 ms (materialized) and 4,497 ms (extent), then the parent expires
+before final source proof/settlement. The follower optimization is causally
+verified at its sync boundary; it does **not** close the RPC deadline gate.
+The backend and VM stop successfully and join. All failed disks and artifacts
+are retained under `follower-fixed-01` beside the earlier run; the second cohort
+and broader sweep do not run after this failed first gate. A test-only diagnostic
+adds bounded public operation observations for physical I/O, archive work, SQL
+handoff and transport, without changing the normal qualification workload.
+No original call, identity, assertion, deadline, archive proof or ambiguity rule is changed.
+CG-17 and the combined release/default-cutover gates remain open.
+
 ### CG-17 settlement delivery and original-budget proof
 
 The follow-up starts from merged main `ad923c512` (#204). Runtime `ac76fbbae`
@@ -68,16 +232,49 @@ verified normal-library SHA-256
 `62323a7d4dedaba1cab804d669ffa885f955e6009fc89eff036961b11fbe7d29`.
 Both unchanged forced-wake regressions now pass both image modes: finish in
 3.30 s and reconciliation in 3.74 s. Strict Clippy passes for the library and
-six affected integration targets. The serial execution target, namespace/Fleet
-controls and original memory and real-RustFS drivers are in progress.
+six affected integration targets. The unchanged scoped campaign currently has
+the following results:
+
+| Check on runtime `ac76fbbae` | Result |
+| --- | --- |
+| Forced-wake finish/reconciliation | **2/2 pass**, both image modes |
+| Full serial execution target | **FAILED: 298 passed, one failed, two existing ignores**, 918.58 s |
+| Namespace and ordinary Fleet regressions | **24/24 pass** |
+| Original memory-store HTTP/service/generated-RPC driver | **FAILED: 3/4 profiles pass**, 137.24 s |
+| Selected ordinary primitive functions | **FAILED: 6/7 pass** |
+| Original real-RustFS adapter driver | **FAILED: 3/4 profiles pass**, 106.52 s |
+
+The execution target's sole failure is
+`rooted_group_controller_drives_tls_apply_and_bounded_retry`, returning
+`Refused(Overloaded)`. The previously failing enrollment-authority-loss and
+terminal fair-admission cases pass in this full sweep. The memory-store adapter
+failure is extent/S3's original source sequence 6 at 5,002 ms: GetCount returns
+at 3,713 ms cumulatively, then the third forged-error call has not returned before
+the original deadline. This also reproduces without RustFS network latency.
+The real-RustFS extent/S3 request completes all three nested calls by 4,573 ms,
+then its parent expires at 5,000 ms before final settlement. The owned backend
+and VM stop successfully and join. Neither failed campaign is waived by the
+earlier passing diagnostic.
+
+Selected Workflow, alarms, named-cell bindings, KV, SQL and Queue functions pass.
+EventStream's original public Consume fails with an ambiguous deadline at source
+sequence 2. Workflow completes normally in both image modes (269.46 s); a quiet
+stream-read phase prompted a read-only process sample, but did not establish a
+stalled request. The process exited successfully before a proposed stop probe;
+no signal or external timeout was applied. These are selected public controls,
+not complete primitive-family or recovery acceptance.
+
 No request identity, call, assertion, deadline, archive
 proof or ambiguity rule is changed. The red records, verified normal-library
 hash, frozen executables, buffered trace and original failed roots remain in
 the checkout-owned `CG-17-proof-admission-20261128-02` qualification directory
-on the workspace volume.
+on the workspace volume. All nine marked failed RPC/EventStream roots remain
+present. The original extent-controller failure emits no retained-disk marker;
+its disk preservation is not claimed. Failure-only call contexts and a buffered
+memory-store diagnostic are being added for the next owning-boundary probe.
 
-Next close the original-budget gate on the repaired source, then the remaining
-startup/election and apply-admission outcomes. Full primitive API/provider and
+Next close EventStream Consume, the compound S3 RPC deadline and extent-controller
+admission, preserving their exact original operations. Full primitive API/provider and
 managed-recovery coverage, independent Linux voters, load, crash and disk loss
 remain required before default cutover and legacy removal. No full CG-17 case
 is accepted by these focused regressions.

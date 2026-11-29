@@ -8,24 +8,29 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current follow-up is based on main `ad923c512` (merged #204). The
-[settlement-delivery repair](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
-adds deterministic failing finish/reconciliation controls before changing reply
-ownership. Its repaired-source qualification is in progress. The
-[HTTP/service/generated-RPC delivery](progress.md#cg-17-http-service-and-generated-rpc-adapters)
-keeps the three reproduced fixture failures and original request deadlines as
-explicit gates. Its next priorities are:
+Current follow-up is based on main `c4b47e3b1` (merged #205/#206), in
+[PR #208](https://github.com/crabbuild/cellar/pull/208). The
+[checkpoint/handoff checkpoint](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
+records two fresh passing original cohorts on `ce9c16137`: extent controller,
+three-second EventStream Consume and all 16 memory/real-RustFS adapter profiles.
+The full execution rerun passes 303 tests with zero failures and two existing
+ignores after explicit recovery-readiness fixture corrections. The 24
+namespace/Fleet controls and six selected primitive functions pass. The earlier
+[contention/cohort checkpoint](progress.md#cg-17-extent-contention-archive-cohorts-and-follower-fences)
+retains the preceding failed cohorts and their distinct source boundaries.
+Earlier
+[settlement-delivery](progress.md#cg-17-settlement-delivery-and-original-budget-proof)
+and [HTTP/service/generated-RPC](progress.md#cg-17-http-service-and-generated-rpc-adapters)
+checkpoints retain their original failures and causal controls. The latest
+results above close the three requested failures; the remaining priorities are:
 
-1. **Close the final-source S3 deadline gate.** Runtime `4ffd01cdd` passes all
-   four requested fixture controls, 24 namespace/Fleet regressions and four
-   memory-store adapter profiles. Real RustFS passes three of four profiles;
-   extent/S3's original compound generated-RPC request (source sequence 6)
-   expires ambiguously at five seconds. Preserve its three calls, original IDs,
-   deadline, proofs and failed disks while isolating the source/target/output
-   proof budget. Earlier same-runtime passes cannot waive this failed campaign.
-   Keep the preceding full sweep's enrollment `NotReady`, extent-controller
-   `Overloaded` and terminal lease-release outcomes open. Isolated and baseline
-   TLS comparisons have mixed results; they do not close the full-sweep gate.
+1. **Complete the real-RustFS primitive-family matrix.** The requested original
+   controller, three-second Consume and all 16 memory/real-RustFS adapter profiles
+   pass in two fresh cohorts on `ce9c16137`. The corrected full execution suite
+   passes 303/0/2, with every original assertion, ID, call and timeout preserved.
+   The six selected native primitive functions remain scoped gates; extend their
+   real-RustFS/public-adapter coverage and the remaining filesystem, payload,
+   WebSocket and provider contracts before complete family acceptance.
 2. Complete each primitive's combined managed lifecycle and recovery contracts:
    leader loss/replacement, split/merge, wakeup, lost settlement, archive outage,
    reclamation and fenced zero-quorum recovery.

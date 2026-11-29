@@ -532,6 +532,16 @@ mod retirement;
 #[path = "cell_group_sql_checkpoint_retirement.rs"]
 mod checkpoint_retirement;
 
+#[path = "cell_group_sql_s3_checkpoint_retirement.rs"]
+mod s3_checkpoint_retirement;
+
+pub(super) async fn s3_checkpoint_retirement_progress(
+    store: Arc<object_store::memory::InMemory>,
+    stop: bool,
+) -> Result<()> {
+    Box::pin(s3_checkpoint_retirement::progress(store, stop)).await
+}
+
 pub(super) async fn checkpoint_retirement_progress(
     store: Arc<object_store::memory::InMemory>,
 ) -> Result<()> {
@@ -592,6 +602,7 @@ pub(crate) use pipeline::unrelated_mutation as pipeline_unrelated_mutation;
 
 #[path = "cell_group_commit_publication.rs"]
 mod commit_publication;
+pub(crate) use commit_publication::follower as follower_commit_metadata_publication;
 pub(crate) use commit_publication::foreign_ticket as foreign_commit_ticket;
 pub(crate) use commit_publication::run as commit_metadata_publication;
 pub(crate) use commit_publication::with_checkpoint as commit_metadata_checkpoint;

@@ -9,18 +9,21 @@ use std::sync::Arc;
 pub(crate) struct CellCheckpointGrant {
     authority: Arc<CellExecutionAuthority>,
     stamp: Arc<()>,
+    receipt: Option<StoredReceipt>,
 }
 
 pub(crate) struct CellCheckpointPrepared {
     authority: Arc<CellExecutionAuthority>,
     stamp: Arc<()>,
     pending: PendingCell,
+    receipt: Option<StoredReceipt>,
 }
 
 impl CellPrivateExecutor {
     pub(super) fn checkpoint_grant(
         &mut self,
         input: &CellPrivatePreparation,
+        receipt: Option<StoredReceipt>,
     ) -> Result<CellCheckpointGrant, ExecutionError> {
         match &self.preparing {
             Some(PreparationOwner::Local(stamp))
@@ -32,6 +35,7 @@ impl CellPrivateExecutor {
         Ok(CellCheckpointGrant {
             authority: self.authority.clone(),
             stamp,
+            receipt,
         })
     }
 
@@ -68,16 +72,76 @@ impl CellCheckpointGrant {
             Err(ExecutionError::Invalid("checkpoint preparation producer"))
         })?;
         let mut pending = image.into_pending(&self.authority)?;
+        match &self.receipt {
+            Some(receipt) => {
+                if pending.request.durability != Durability::S3
+                    || receipt.rpc_step != pending.rpc_step
+                    || receipt.rpc_step.is_none()
+                    || !receipt.result().is_empty()
+                    || receipt.id != pending.request.id
+                    || receipt.operation != pending.request.operation
+                    || receipt.contract_digest != pending.request.contract_digest
+                    || receipt.request_digest != pending.request.request_digest
+                    || receipt.minimum_durability != pending.request.durability
+                {
+                    return Err(ExecutionError::Invalid("checkpoint captured receipt"));
+                }
+            }
+            None if pending.request.durability == Durability::S3 => {
+                return Err(ExecutionError::Invalid(
+                    "checkpoint captured receipt missing",
+                ));
+            }
+            None => (),
+        }
         pending.submitted = true;
         Ok(CellCheckpointPrepared {
             authority: self.authority,
             stamp: self.stamp,
             pending,
+            receipt: self.receipt,
         })
     }
 }
 
 impl CellCheckpointPrepared {
+    /// Only exact applied authority can queue verification of captured metadata.
+    /// The SQL owner still adopts, rereads and retires this producer itself.
+    pub(crate) fn archive_receipt(
+        &self,
+        committed: &CellExecutionAuthority,
+        reconciliation: &CellReconciliationAuthority,
+    ) -> Result<Option<CellCommittedReceipt>, ExecutionError> {
+        let Some(receipt) = &self.receipt else {
+            return Ok(None);
+        };
+        if !self.pending.submitted
+            || committed.route() != self.authority.route()
+            || committed.term() != self.authority.term()
+            || committed.cell().version != self.pending.result
+            || reconciliation.term() != committed.term()
+            || reconciliation.cell().version != self.pending.result
+        {
+            return Err(ExecutionError::Uncertain);
+        }
+        if !self.authority.accepts_reconciliation(reconciliation)
+            || !committed.accepts_reconciliation(reconciliation)
+        {
+            return Err(ExecutionError::Invalid("cell reconciliation identity"));
+        }
+        reconciliation.check().map_err(|error| match error {
+            RuntimeError::NotReady => ExecutionError::Uncertain,
+            error => authority_failure(error),
+        })?;
+        committed.check().map_err(authority_failure)?;
+        Ok(Some(CellCommittedReceipt {
+            receipt: receipt.clone(),
+            version: committed.cell().version.clone(),
+            position: committed.cell().last_mutation,
+            witness: committed.cell().witness,
+        }))
+    }
+
     pub(crate) fn command(&self) -> &CellPreparedCommand {
         &self.pending.prepared
     }
