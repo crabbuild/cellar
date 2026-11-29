@@ -1293,7 +1293,34 @@ async fn apply_prefix_never_skips_slow_cell() -> Result<()> {
             .marker(),
         &before
     );
+    // A durable tail is not a commit announcement. After restart the peer
+    // learns any deferred commit through the ordinary leader/quorum protocol.
+    let leader_index = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .status()?
+        .committed;
+    let restored_log = cluster.voters[2].log.cell_group(&route.history)?;
+    let tail = raft::Storage::last_index(&restored_log)?;
+    let durable_commit = raft::Storage::initial_state(&restored_log)?
+        .hard_state
+        .commit;
+    assert_eq!(tail, leader_index.get(), "restart lost a durable entry");
+    eprintln!(
+        "RETAINED_PREFIX durable_commit={durable_commit} tail={tail} leader={}",
+        leader_index.get()
+    );
+    let read_context = b"restarted-apply-prefix".to_vec();
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .read_index(read_context.clone())?;
     cluster.drive(false).await?;
+    assert!(cluster.reads.iter().any(|(node, _, index, context)| {
+        *node == 0 && *index == leader_index && context == &read_context
+    }));
     for voter in &cluster.voters {
         let owner = voter.owner.as_ref().unwrap();
         assert_eq!(
