@@ -34,30 +34,72 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ### CG-17 ordinary Cache and response-body ownership
 
-Follow-up on merged main `25a1fa21b` implements the ordinary always-miss Cache
-adapter and bounded streamed response-body consumption in the shared SDK. Body
-reads use the existing source-proof/dispatch owner, current-authority checks,
-original absolute deadline and result-byte bank. Dropping a reader cancels its
-external polling; its source owner still joins the task. HTTP/service buffering
-shares the same bounded collector. A body stream is not a replicated object,
-and a live returned stream or WebSocket upgrade still requires a session owner.
+Runtime `0213ad2c3`, based on merged main `25a1fa21b`, implements the ordinary
+always-miss Cache adapter and bounded streamed response-body consumption in the
+shared SDK. Reads use the existing source-proof/dispatch owner, current-authority
+checks, original absolute deadline and result-byte bound. Dropping a reader
+cancels external polling; its source owner still joins the task. HTTP/service
+responses share the bounded collector. A consumed body is ephemeral; live returned
+streams and WebSocket upgrades still require their session adapters.
 
-The existing Fleet Cache conformance assertions are extracted unchanged into a
-shared workload with an explicit stream-size profile. New RF3 cases add typed
-overflow, stale Context refusal before consumption, cancelled-reader drop,
-open-transaction refusal before I/O and retained receipt replay across two cells.
-The `ordinary-cache` RustFS runner requires all four image/minimum observations
-and rejects missing, duplicate, foreign-backend or incomplete profiles. An
-existing runner regression exposed acceptance of arbitrary interleaved stdout;
-the checker now permits that form only for its validated structured observation
-protocols. All 48 runner tests pass. Rust runtime qualification is pending; no
-full case or auxiliary-family acceptance is claimed.
+The ordinary Fleet Cache conformance assertions are reused with an explicit
+stream-size profile. The new RF3 tests add typed overflow, stale Context refusal
+before consumption, cancelled-reader drop, open-transaction refusal before I/O
+and retained receipt replay across two cells. No original assertion, command
+identity, minimum or request budget changes.
 
-The [closure priorities](remaining-work.md#cg-17-closure-priorities) distinguish
-remaining adapters, complete family semantics, combined recovery and full
-source-pinned evidence. CG-13's profile and CG-15/16 release dependencies remain
-mandatory. The inventory remains partial, with 423 listed public symbols and
-4,872 required coverage rows; these counts are not observed runtime passes.
+The frozen optimized build, strict affected Clippy, canonical formatting,
+module layout, native dependency check, 48 runner tests and 15 coverage-validator
+tests pass. The normal-library SHA-256 is
+`ea8bdc095aafcae499b5ccc8b1e0ba384d00d50a642fca4a4d4c6b253af95722`.
+Artifacts, exact executables, logs and retained disks live in the checkout-owned
+`CG-17-cache-20261128-01` qualification directory.
+
+| Gate on `0213ad2c3` | Result |
+| --- | --- |
+| New Cache/body with real RustFS | **PASS**, all four image/request-minimum profiles, original 5 s requests, two cells, six positive callbacks per profile and retained replay |
+| Native Cache/body initial cohort | **FAILED** after both materialized profiles passed; extent startup expired before Cache execution |
+| One unchanged native sampling replay | All four profiles completed; **diagnostic only**, no qualification credit and no causal startup cure |
+| Ordinary Fleet Cache/body/egress regressions | **PASS**, seven tests |
+| Original EventStream gate | **FAILED** during initial explicit event-resource activation, before Consume |
+| Original native HTTP/service/generated RPC | **FAILED**, both Quorum profiles passed; both S3 sequence-6 compound calls exceeded the original 5 s budget |
+| Original real-RustFS HTTP/service/generated RPC | **FAILED**, both Quorum profiles passed; both S3 compound calls exceeded 5 s |
+| Real-RustFS filesystem transactions/descriptors | **PASS**, both image modes, 174.05 s |
+| Real-RustFS Blob provider gate | **FAILED**, extent startup timed out; no complete family credit |
+
+A single retained pre-change `ce9c16137` binary control also failed both original
+S3 compound profiles on this host. That control neither qualifies current source
+nor establishes the timeout's exclusive cause. A host probe recorded 32 GiB RAM,
+about 23 GiB swap in use and another 12 GiB qualification VM active. The user
+selected this host for correctness-first work; all original budgets and failure
+oracles were retained. The owned RustFS backend and VM stopped and joined after the
+four-function real campaign. Logs, object data and failed voter disks remain.
+
+The combined gate is **FAILED**. No full CG-17 case, complete auxiliary-family
+support, default cutover or legacy removal is accepted. The new RustFS runner
+requires all four actual Cache observations and rejects missing, duplicate,
+foreign-backend or incomplete profiles. An existing runner regression exposed
+acceptance of arbitrary interleaved stdout; that form is now allowed only for
+validated structured observation protocols, preserving the original refusal test.
+
+Review found an additional bounded-body correctness defect: an always-ready
+producer of empty chunks could monopolize a poll and prevent the enclosing
+cancellation/deadline owner from running. The actual collector failed a
+single-poll regression using 100,000 ready empty chunks; finite-body and typed
+overflow controls passed. A bounded cooperative yield makes all three unchanged
+controls pass, including stream drop and the registered wake. These tests use
+the production collector and the real normal-library HTTP/failure types; they
+do not establish that the collector caused the S3 RPC failures.
+
+The follow-up also places the HTTP implementation and its private body owner in
+the repository's component layout and strengthens replay checks with the exact
+command ID and group witness. Public Rust paths, byte limits and original
+request deadlines are retained. Current-source component qualification is
+pending. The [closure priorities](remaining-work.md#cg-17-closure-priorities)
+retain startup/resource activation, S3 deadlines, remaining adapters, family
+semantics, combined recovery and complete source-pinned evidence. The catalog is
+still partial: 423 listed public symbols and 4,872 required rows are inventory
+counts, not observed runtime passes.
 
 ### CG-17 checkpoint proof before SQL handoff
 

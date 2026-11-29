@@ -2,10 +2,10 @@
 
 //! Bounded HTTP body reads owned by the original shared-group invocation.
 
+use super::buffer::buffer;
 use crate::application::{consensus, Context};
 use crate::engine_api::{HttpChunkStream, HttpResponse};
 use anyhow::{anyhow, Result};
-use futures_util::StreamExt;
 
 pub(super) async fn read(
     context: &Context,
@@ -38,45 +38,4 @@ pub(super) async fn read(
     let response = call.future.await??;
     context.check_binding_turn()?;
     Ok(response.body)
-}
-
-pub(in crate::application) async fn buffer(
-    mut response: HttpResponse,
-    limit: Option<usize>,
-) -> Result<HttpResponse> {
-    let Some(limit) = limit else {
-        return Ok(response);
-    };
-    anyhow::ensure!(
-        response.websocket.is_none(),
-        consensus::CommandFailure::UnsupportedCapability
-    );
-    let headers = response
-        .headers
-        .iter()
-        .try_fold(0usize, |bytes, (name, value)| {
-            bytes
-                .checked_add(name.len())
-                .and_then(|n| n.checked_add(value.len()))
-        })
-        .ok_or(consensus::CommandFailure::Overloaded)?;
-    let maximum = limit
-        .checked_sub(headers)
-        .and_then(|n| n.checked_sub(64))
-        .ok_or(consensus::CommandFailure::Overloaded)?;
-    anyhow::ensure!(
-        response.body.len() <= maximum,
-        consensus::CommandFailure::Overloaded
-    );
-    if let Some(mut stream) = response.stream.take() {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(anyhow::Error::msg)?;
-            anyhow::ensure!(
-                chunk.len() <= maximum - response.body.len(),
-                consensus::CommandFailure::Overloaded
-            );
-            response.body.extend_from_slice(&chunk);
-        }
-    }
-    Ok(response)
 }

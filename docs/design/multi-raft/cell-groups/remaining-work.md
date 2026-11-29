@@ -15,6 +15,15 @@ RPC failures in two fresh original cohorts. All 16 memory/real-RustFS adapter
 profiles and the corrected 303-test execution suite passed on its source-pinned
 runtime. These component results do not accept CG-17's complete cases.
 
+Cache/body support is delivered in merged [PR #211](https://github.com/crabbuild/cellar/pull/211).
+Its [Cache/body checkpoint](progress.md#cg-17-ordinary-cache-and-response-body-ownership)
+passes all four real-RustFS Cache configurations and both filesystem image modes,
+but the combined gate remains **FAILED**: managed extent startup, initial event
+activation and both S3 compound-RPC profiles still need closure. A retained
+pre-change binary also fails the S3 profiles on the current host; that is not an
+exclusive causal diagnosis. The user selected this host for correctness-first
+qualification, preserving every original timeout and oracle.
+
 ## CG-17 closure priorities
 
 The [32 unchanged acceptance oracles](primitive-acceptance-cases.md) remain the
@@ -25,7 +34,8 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
-| 1. Finish public adapters | Complete auxiliary APIs, streamed HTTP contracts and a WebSocket session owner with replicated attachments/tags and fenced sends; finish Container/provider interactive, port and volume-recovery contracts. The current follow-up implements ordinary Cache and bounded response-body consumption first. Assets, loaders, facets and HTML handlers still need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 0. Close current combined failures | Trace and close retained startup/preparation and stop ownership, initial EventStream resource activation and the original five-second compound S3 completion path. Do not erase failed cohorts or infer a cure from an unchanged diagnostic pass. | Fresh original native and RustFS gates on the corrected source; exact identities, all compound calls, original budgets and joined ownership. |
+| 1. Finish public adapters | Complete auxiliary APIs, streamed HTTP contracts and a WebSocket session owner with replicated attachments/tags and fenced sends; finish Container/provider interactive, port and volume-recovery contracts. The current Cache/body implementation passes its four real-RustFS profiles; the full auxiliary family remains open. Assets, loaders, facets and HTML handlers still need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
 | 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
 | 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
 | 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
