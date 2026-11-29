@@ -581,8 +581,9 @@ pub(super) async fn bounded_queued_submissions(rooted: bool) -> Result<()> {
 mod reads;
 
 pub(crate) use reads::{
-    change_reads, coherent as coherent_reads, cohort_invalidated, cohort_reads,
-    follower_linearizable, leader_read_retry, lifecycle as query_lifecycle, recent_source_reads,
+    authority_during_callback, change_reads, coherent as coherent_reads, cohort_invalidated,
+    cohort_reads, follower_linearizable, leader_read_retry, lifecycle as query_lifecycle,
+    recent_source_reads,
 };
 
 #[path = "cell_group_sql_apply.rs"]

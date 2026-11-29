@@ -8,7 +8,20 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Merged main `25a1fa21b` includes #208 and #209. The
+Updated main `d20d5206b` includes #210's alarm scheduling repair, #213's initial
+range pages/read-credit fix and #212's body-reader repair. The latest frozen
+cohort below predates #210/#213; qualification of that merged production source
+is required. Runtime `11b613525` repairs a reproduced read-authority conversion
+defect on that merged base; its corrected-source qualification is in progress.
+All four real RF3 old-library controls reproduce the wrong terminal refusal,
+before/after callback entry in both image modes. The repair preserves the typed
+request for fresh quorum authority, discards invalidated output and leaves
+command, cancellation, closure and retired-admission fences unchanged. All four
+controls now pass against the corrected production library in 11.99 s. The
+original Cargo/public/RustFS qualification remains pending; this is not yet an
+EventStream, startup or S3 completion pass. See the
+[reader checkpoint](progress.md#cg-17-selected-reader-authority).
+The earlier
 [checkpoint/handoff qualification](progress.md#cg-17-checkpoint-proof-before-sql-handoff)
 closed the extent-controller, three-second EventStream Consume and compound S3
 RPC failures in two fresh original cohorts. All 16 memory/real-RustFS adapter
@@ -16,13 +29,19 @@ profiles and the corrected 303-test execution suite passed on its source-pinned
 runtime. These component results do not accept CG-17's complete cases.
 
 Cache/body support is delivered in merged [PR #211](https://github.com/crabbuild/cellar/pull/211).
-Its [Cache/body checkpoint](progress.md#cg-17-ordinary-cache-and-response-body-ownership)
-passes all four real-RustFS Cache configurations and both filesystem image modes,
-but the combined gate remains **FAILED**: managed extent startup, initial event
-activation and both S3 compound-RPC profiles still need closure. A retained
-pre-change binary also fails the S3 profiles on the current host; that is not an
-exclusive causal diagnosis. The user selected this host for correctness-first
-qualification, preserving every original timeout and oracle.
+Follow-up [PR #212](https://github.com/crabbuild/cellar/pull/212) fixes ready-empty
+body starvation and strengthens receipt replay. Its frozen
+[checkpoint](progress.md#cg-17-ordinary-cache-and-response-body-ownership), runtime
+`21459007a` with test source `296420873`, passes four collector controls, seven
+Fleet regressions and all four native Cache profiles. Real RustFS passes both
+materialized Cache profiles before extent startup fails; its RPC rerun is
+unrun. The combined gate remains **FAILED**: native EventStream extent `Read` 6
+refuses with ambiguous `Unavailable`, materialized/S3 RPC voter startup times
+out, and extent/S3 RPC sequence 6 still exceeds five seconds. Earlier four-profile
+RustFS Cache and filesystem passes retain source `0213ad2c3`; they do not qualify
+the follow-up. A retained pre-change binary also fails the S3 profiles on this
+host; that is not an exclusive causal diagnosis. The user selected this host
+for correctness-first qualification, preserving every original timeout and oracle.
 
 ## CG-17 closure priorities
 
@@ -34,8 +53,8 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
-| 0. Close current combined failures | Trace and close retained startup/preparation and stop ownership, initial EventStream resource activation and the original five-second compound S3 completion path. Do not erase failed cohorts or infer a cure from an unchanged diagnostic pass. | Fresh original native and RustFS gates on the corrected source; exact identities, all compound calls, original budgets and joined ownership. |
-| 1. Finish public adapters | Complete auxiliary APIs, streamed HTTP contracts and a WebSocket session owner with replicated attachments/tags and fenced sends; finish Container/provider interactive, port and volume-recovery contracts. The current Cache/body implementation passes its four real-RustFS profiles; the full auxiliary family remains open. Assets, loaders, facets and HTML handlers still need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 0. Close current combined failures | Close managed extent/cold-S3 startup and stop ownership, EventStream read authority after retained recovery and independent S3 delivery, and the original five-second extent/S3 compound completion. Diagnose the exact `Read` 6 refusal; preserve fenced `Unavailable` classification. Retain the earlier activation/Consume failures and failed cohorts. | Fresh original native and RustFS gates on the corrected source; exact identities, all compound calls, original budgets and joined ownership. The current real RPC gate is unrun after its prerequisite failed. |
+| 1. Finish public adapters | Complete auxiliary APIs, streamed HTTP contracts and a WebSocket session owner with replicated attachments/tags and fenced sends; finish Container/provider interactive, port and volume-recovery contracts. Cache/body has passing scoped profiles, with current-source real qualification incomplete. Assets needs a shared deployment/resolver owner; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
 | 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
 | 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
 | 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
