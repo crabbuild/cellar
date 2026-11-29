@@ -2038,6 +2038,16 @@ async fn rooted_commit_metadata_joins_applied_root_publication() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn follower_commit_metadata_joins_applied_root_publication() -> Result<()> {
+    Box::pin(runtime_fixture::follower_commit_metadata_publication(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_follower_commit_metadata_joins_applied_root_publication() -> Result<()> {
+    Box::pin(runtime_fixture::follower_commit_metadata_publication(true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn checkpoint_preserves_deferred_commit_for_applied_root() -> Result<()> {
     Box::pin(runtime_fixture::commit_metadata_checkpoint(false)).await
 }
