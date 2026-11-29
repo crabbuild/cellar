@@ -46,6 +46,7 @@ pub mod sql;
 pub mod storage;
 pub mod streams;
 pub mod websocket;
+pub(crate) mod websocket_shared;
 pub mod workflow;
 #[doc(hidden)]
 pub use storage::AlarmDiagnostics;
@@ -903,6 +904,8 @@ pub(crate) struct EventState {
     pub(crate) incoming_abort: Mutex<Option<cellar_native::web::WeakAbortSignal>>,
     pub(crate) unrefed: Mutex<Vec<HandlerFuture<()>>>,
     pub(crate) websocket_capture: Mutex<Option<crate::ws_registry::WsBatch>>,
+    /// Shared-group session scope and staged output of this one invocation.
+    pub(crate) shared_websocket: websocket_shared::Invocation,
 }
 
 impl EventState {

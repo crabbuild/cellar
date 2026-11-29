@@ -43,6 +43,14 @@ the follow-up. A retained pre-change binary also fails the S3 profiles on this
 host; that is not an exclusive causal diagnosis. The user selected this host
 for correctness-first qualification, preserving every original timeout and oracle.
 
+[WebSocket increment 1](progress.md#cg-17-shared-group-websocket-sessions-increment-1)
+adds leader-co-located shared-group sessions under the
+[session design](websocket-sessions.md), in draft
+[PR #215](https://github.com/crabbuild/cellar/pull/215). Its new unit and RF3
+tests have not run yet. Ingress-owned sessions that survive leader moves,
+polled and outbound sockets, and the Axum and JavaScript paths remain required
+for case 9 under priority 1 below.
+
 ## CG-17 closure priorities
 
 The [32 unchanged acceptance oracles](primitive-acceptance-cases.md) remain the

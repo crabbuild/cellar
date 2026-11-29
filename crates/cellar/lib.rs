@@ -260,6 +260,8 @@ pub mod wake_format;
 pub mod ws_client;
 #[path = "transport/websocket/registry.rs"]
 pub mod ws_registry;
+#[path = "transport/websocket/shared.rs"]
+pub(crate) mod ws_shared;
 #[path = "transport/websocket/upgrades.rs"]
 pub(crate) mod ws_tunnel;
 

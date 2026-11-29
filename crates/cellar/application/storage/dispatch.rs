@@ -143,6 +143,13 @@ impl RaftDispatch {
         Ok(self.context.checkpoint_limit)
     }
 
+    /// The executing leader term's activation fence. It grants no execution or
+    /// durability authority; session owners use it to refuse later terms.
+    pub(crate) fn session_fence(&self) -> Result<CellActivationFence> {
+        self.remaining()?;
+        Ok(self.context.fence.clone())
+    }
+
     pub(crate) fn result_limit(&self) -> Result<usize> {
         self.remaining()?;
         Ok(self.context.result_limit)
