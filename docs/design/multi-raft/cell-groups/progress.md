@@ -32,6 +32,33 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 ordinary Cache and response-body ownership
+
+Follow-up on merged main `25a1fa21b` implements the ordinary always-miss Cache
+adapter and bounded streamed response-body consumption in the shared SDK. Body
+reads use the existing source-proof/dispatch owner, current-authority checks,
+original absolute deadline and result-byte bank. Dropping a reader cancels its
+external polling; its source owner still joins the task. HTTP/service buffering
+shares the same bounded collector. A body stream is not a replicated object,
+and a live returned stream or WebSocket upgrade still requires a session owner.
+
+The existing Fleet Cache conformance assertions are extracted unchanged into a
+shared workload with an explicit stream-size profile. New RF3 cases add typed
+overflow, stale Context refusal before consumption, cancelled-reader drop,
+open-transaction refusal before I/O and retained receipt replay across two cells.
+The `ordinary-cache` RustFS runner requires all four image/minimum observations
+and rejects missing, duplicate, foreign-backend or incomplete profiles. An
+existing runner regression exposed acceptance of arbitrary interleaved stdout;
+the checker now permits that form only for its validated structured observation
+protocols. All 48 runner tests pass. Rust runtime qualification is pending; no
+full case or auxiliary-family acceptance is claimed.
+
+The [closure priorities](remaining-work.md#cg-17-closure-priorities) distinguish
+remaining adapters, complete family semantics, combined recovery and full
+source-pinned evidence. CG-13's profile and CG-15/16 release dependencies remain
+mandatory. The inventory remains partial, with 423 listed public symbols and
+4,872 required coverage rows; these counts are not observed runtime passes.
+
 ### CG-17 checkpoint proof before SQL handoff
 
 The requested extent-controller, EventStream and adapter deadline gates now

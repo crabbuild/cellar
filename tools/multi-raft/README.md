@@ -157,6 +157,33 @@ Real runners still need to capture these artifacts from public applications,
 owned process/RustFS fault runs and supported providers. A synthetic report,
 configuration label or passing test name alone establishes no runtime coverage.
 
+## Cache and response-body conformance
+
+`--suite ordinary-cache` runs the existing always-miss Cache contract through
+ordinary shared-group SDK callbacks, with a declared smaller streamed-body
+profile. Its four exact image/minimum configurations use real RustFS, two cells
+sharing a group and one SQL worker per voter. The runner requires every observed
+configuration once and retains the profile ledger alongside the frozen binary.
+
+The tests also require typed overflow refusal, cancellation and stream drop,
+stale-context refusal before body consumption, rejection of I/O inside an open
+transaction, writer resumption and exact receipt replay after retained restart.
+Requests keep the existing five-second deadline. Cache misses/deletes are
+explicitly ephemeral; they do not acknowledge durable cached state. Stream reads
+retain their original source proof, owner and result-byte bound. Returning a live
+stream or WebSocket upgrade still requires its separate session adapter.
+
+```sh
+python3 tools/multi-raft/cell_groups.py --suite ordinary-cache \
+  --backend /absolute/owned/rustfs-backend \
+  --output /absolute/new/cache-evidence \
+  --target-directory "$CARGO_TARGET_DIR"
+```
+
+This is one auxiliary API component gate. It cannot accept the full CG-17
+stateless/ephemeral family or substitute for the independent-voter lifecycle
+and release matrix.
+
 ## Bounded native Docker execution
 
 Select the socket of the same owned Colima profile recorded by `--backend`,

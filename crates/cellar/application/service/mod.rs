@@ -197,7 +197,7 @@ impl Fetcher {
             .await
             .map_err(anyhow::Error::msg);
             cancellation.disarm();
-            shared::buffer(result?, limit).await
+            super::http::buffer(result?, limit).await
         })
     }
 
@@ -494,7 +494,7 @@ impl Context {
                 }
             };
             cancellation.disarm();
-            shared::buffer(result?, limit).await
+            super::http::buffer(result?, limit).await
         })
     }
 

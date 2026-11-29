@@ -49,7 +49,7 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--test") + 1], target)
                 selection = argv[argv.index("--") + 1]
                 env = kwargs["env"]
-                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives"):
+                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives"):
                     self.assertEqual(env["CARGO_PROFILE_TEST_OPT_LEVEL"], "1")
                     self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG_ASSERTIONS"], "true")
                     self.assertEqual(env["CARGO_PROFILE_TEST_OVERFLOW_CHECKS"], "true")
@@ -86,6 +86,12 @@ class SqlCampaignTests(unittest.TestCase):
                     body = "".join(
                         f"named binding configuration recovery={recovery} extents={str(mode).lower()} source={policy}: PASS\n"
                         for mode in (False, True) for policy in ("Quorum", "S3")
+                    ) + body
+                if suite == "ordinary-cache" and fault != "zero":
+                    body = "".join(
+                        f"CG17_CACHE_PROFILE extents={mode} minimum={minimum} "
+                        "real_rustfs=true callbacks=6 cells=2 PASSED\n"
+                        for mode in ("false", "true") for minimum in ("Quorum", "S3")
                     ) + body
                 return subprocess.CompletedProcess(argv, 0, prefix + body)
 
@@ -411,14 +417,28 @@ class PayloadLifecycleCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 
     def test_payload_and_filesystem_campaigns_capture_exact_cases(self):
-        for suite in ("ordinary-filesystem", "ordinary-blob", "external-payload-recovery", "filesystem-disaster"):
+        for suite in ("ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster"):
             with self.subTest(suite=suite):
                 self.campaign(suite=suite)
 
     def test_payload_and_filesystem_campaigns_refuse_empty_success(self):
-        for suite in ("ordinary-filesystem", "ordinary-blob", "external-payload-recovery", "filesystem-disaster"):
+        for suite in ("ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster"):
             with self.subTest(suite=suite):
                 self.campaign("zero", suite=suite)
+
+
+class CacheEvidenceTests(unittest.TestCase):
+    def test_requires_all_actual_profiles(self):
+        lines = [f"CG17_CACHE_PROFILE extents={mode} minimum={minimum} "
+                 "real_rustfs=true callbacks=6 cells=2 PASSED"
+                 for mode in ("false", "true") for minimum in ("Quorum", "S3")]
+        self.assertEqual(len(cell_groups.cache_observations("\n".join(lines))), 4)
+        for invalid in (lines[:-1], lines + lines[:1], list(reversed(lines)),
+                        [line.replace("real_rustfs=true", "real_rustfs=false") for line in lines],
+                        [line.replace("callbacks=6", "callbacks=5") for line in lines],
+                        [line.replace("cells=2", "cells=1") for line in lines]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                cell_groups.cache_observations("\n".join(invalid))
 
 
 class NativeDockerConfigurationTests(unittest.TestCase):
