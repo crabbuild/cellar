@@ -23,21 +23,6 @@ fn refusals(log: &ReplicaLog, name: &str) -> Result<u64> {
         .value)
 }
 
-async fn replace_pool(
-    fixture: &mut RuntimeCluster,
-    group: GroupHistory,
-    configure: impl FnOnce(&mut CellSqlLimits),
-) -> Result<CellGroupSqlPool> {
-    let (old, applier) = fixture.appliers.remove(&(0, group)).context("SQL owner")?;
-    let mut limits = old.usage()?.limits;
-    configure(&mut limits);
-    old.close().await?;
-    drop(old);
-    let pool = CellGroupSqlPool::start(&fixture.cluster.voters[0].log, limits)?;
-    fixture.appliers.insert((0, group), (pool.clone(), applier));
-    Ok(pool)
-}
-
 pub(crate) async fn run(expire: bool) -> Result<()> {
     run_mode(if expire {
         Completion::Deadline
@@ -74,7 +59,7 @@ async fn run_mode(mode: Completion) -> Result<()> {
                 },
             )?);
             let (mut fixture, route, a, b) = Box::pin(registered::setup(rooted, &class)).await?;
-            let pool = replace_pool(&mut fixture, route.history, |limits| {
+            let pool = apply::replace_pool(&mut fixture, route.history, |limits| {
                 // Isolate group bytes from the node's item ceiling. Neither
                 // production nor constrained-benchmark limits change.
                 limits.max_pending_cells = if group_limited { 2 } else { 1 };
@@ -280,7 +265,8 @@ pub(crate) async fn terminal_refusals() -> Result<()> {
             )?);
             let (mut fixture, route, _, cell) = Box::pin(registered::setup(rooted, &class)).await?;
             let pool = if oversized {
-                replace_pool(&mut fixture, route.history, |limits| limits.group_bytes = 1).await?
+                apply::replace_pool(&mut fixture, route.history, |limits| limits.group_bytes = 1)
+                    .await?
             } else {
                 fixture.appliers[&(0, route.history)].0.clone()
             };

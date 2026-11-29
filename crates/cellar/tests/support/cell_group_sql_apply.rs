@@ -122,6 +122,22 @@ pub(super) fn pool(fixture: &RuntimeCluster, node: usize) -> Result<CellGroupSql
     )?)
 }
 
+/// Restarts node 0's SQL owner for `group` with adjusted limits, keeping its applier.
+pub(super) async fn replace_pool(
+    fixture: &mut RuntimeCluster,
+    group: GroupHistory,
+    configure: impl FnOnce(&mut CellSqlLimits),
+) -> Result<CellGroupSqlPool> {
+    let (old, applier) = fixture.appliers.remove(&(0, group)).context("SQL owner")?;
+    let mut limits = old.usage()?.limits;
+    configure(&mut limits);
+    old.close().await?;
+    drop(old);
+    let pool = CellGroupSqlPool::start(&fixture.cluster.voters[0].log, limits)?;
+    fixture.appliers.insert((0, group), (pool.clone(), applier));
+    Ok(pool)
+}
+
 pub(super) async fn install(
     fixture: &mut RuntimeCluster,
     cell: &CellHistory,

@@ -560,6 +560,8 @@ pub(super) async fn bounded_queued_submissions(rooted: bool) -> Result<()> {
     submission::queued(rooted, false, 4).await
 }
 
+#[path = "cell_group_sql_held_query.rs"]
+mod held_query;
 #[path = "cell_group_sql_reads.rs"]
 mod reads;
 
