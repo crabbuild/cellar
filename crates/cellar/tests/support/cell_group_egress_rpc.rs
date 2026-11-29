@@ -118,26 +118,42 @@ impl Cell for Adapter {
                 }
                 "typed" => {
                     let client = generated::CounterClient::bind(&context, "CELLS", "target")?;
+                    let started = std::time::Instant::now();
+                    eprintln!("CG17_TYPED_STEP increment begin");
                     let response = client
                         .increment(generated::IncrementRequest {
                             delta: Some(7),
                             operation_id: "increment-once".into(),
                         })
                         .await?;
+                    eprintln!(
+                        "CG17_TYPED_STEP increment complete elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
                     let Some(generated::increment_response::Result::Count(count)) = response.result
                     else {
                         anyhow::bail!("typed response");
                     };
                     ensure!(count.value == 7);
+                    eprintln!("CG17_TYPED_STEP get-count begin");
                     let read = client.get_count(generated::GetCountRequest {}).await?;
+                    eprintln!(
+                        "CG17_TYPED_STEP get-count complete elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
                     ensure!(read.count.context("typed read")?.value == 7);
                     let forged =
                         generated::CounterClient::bind(&context, "CELLS", "forged-target")?;
+                    eprintln!("CG17_TYPED_STEP forged-refusal begin");
                     let failure = forged
                         .get_count(generated::GetCountRequest {})
                         .await
                         .err()
                         .context("entered forged refusal")?;
+                    eprintln!(
+                        "CG17_TYPED_STEP forged-refusal complete elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
                     ensure!(
                         failure.code() == rpc::Code::MethodNotFound
                             && failure.outcome() == rpc::EffectOutcome::Unknown
@@ -211,6 +227,9 @@ fn service(count: Arc<AtomicUsize>) -> Arc<dyn Application> {
 }
 
 pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) -> Result<()> {
+    eprintln!(
+        "CG17_ADAPTER_PROFILE extents={rooted} minimum={minimum:?} real_rustfs={real_rustfs}"
+    );
     let count = Arc::new(AtomicUsize::new(0));
     let factories = Arc::new(AtomicUsize::new(0));
     let counted = factories.clone();
@@ -354,9 +373,17 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                 let options = bindings::options(index as u64 + 1, minimum)?;
                 ensure!(options.timeout == Duration::from_secs(5));
                 last_request = Some((input.clone(), options.clone()));
+                let started = std::time::Instant::now();
                 let response = source
                     .command(&operation, input.clone(), options.clone())
-                    .await
+                    .await;
+                eprintln!(
+                    "CG17_ADAPTER_REQUEST sequence={} operation={kind} elapsed_ms={} ok={}",
+                    index + 1,
+                    started.elapsed().as_millis(),
+                    response.is_ok()
+                );
+                let response = response
                     .with_context(|| format!("{kind} extents={rooted} minimum={minimum:?}"))?;
                 let value = if kind == "http" { "hello" } else { kind };
                 ensure!(
@@ -392,7 +419,8 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                 )?;
                 let response = source
                     .command(&operation, input, bindings::options(sequence, minimum)?)
-                    .await?;
+                    .await
+                    .with_context(|| format!("retained {kind} sequence={sequence}"))?;
                 ensure!(response.durability >= minimum);
             }
             ensure!(http_calls.load(Ordering::Acquire) == 2 && count.load(Ordering::Acquire) == 3);

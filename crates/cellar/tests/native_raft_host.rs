@@ -393,7 +393,7 @@ fn raft_sql_binding_configuration_preserves_shared_database_contract() -> Result
 
 #[test]
 fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Result<()> {
-    for invalid in 0..17 {
+    for invalid in 0..19 {
         let app = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
             RaftClass::new("Counter", 1, [73; 32])?.json_cell_rpc("Tick", [74; 32])?,
             |_, _| bail!("invalid configuration constructed a cell"),
@@ -433,10 +433,21 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
         match invalid {
             13 => deployment
                 .services
-                .push(("SERVICE".into(), "other".into(), None)),
+                .push(("SERVICE".into(), String::new(), None)),
             14 => deployment.loader_bindings.push("LOADER".into()),
             15 => deployment.crons.push("* * * * *".into()),
             16 => deployment.script_name = "different-script".into(),
+            17 => {
+                deployment.services = vec![
+                    ("SERVICE".into(), "one".into(), None),
+                    ("SERVICE".into(), "two".into(), None),
+                ]
+            }
+            18 => deployment.services.push((
+                "SERVICE".into(),
+                "other".into(),
+                Some("bad\nentrypoint".into()),
+            )),
             _ => {}
         }
         let error = app.validate_deployment(&deployment).unwrap_err();
