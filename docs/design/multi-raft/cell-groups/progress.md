@@ -25190,10 +25190,11 @@ attempts 3 and 4, and no unknown mutation was retried. The failures were:
   [remaining work](remaining-work.md#wide-population-scale-campaign).
 - **Attempt 3, C16 read refusals.** Six of 4,079 reads failed with a definite
   `cell dispatch: Execution(Refused(Overloaded))` on ingress nodes 2 and 3.
-  None of the refusal counters moved; only Raft `send_refusals` rose
-  (1,200–1,500 per node). The dispatcher budget would refuse as
-  `Runtime(Overloaded)`, so another, uncounted immediate refusal site is
-  involved. It is not identified yet.
+  No read refusal counter moved. The SQL node and stage admission counters did
+  (25/8/30 per node), but they were equal on every node, so staging accounts
+  for all of them. The dispatcher budget would refuse as `Runtime(Overloaded)`,
+  so another, uncounted immediate refusal site is involved; the
+  [next record](#cold-route-read-refusals-at-256-groups--2026-11-29) identifies it.
 - **Attempt 4, the same read refusals.** Every write window verified again. The
   C16 read window refused 5 of 3,419 reads the same way, on all three ingress
   nodes. The read refusal therefore reproduces for this layout. The 128-group
@@ -25380,3 +25381,101 @@ wide-population item 3) is unaffected. Since #216, every stage refusal that
 starts a writer or capacity wait comes before enqueue and restores the earlier
 ambiguity, so a preparation sealed after that wait no longer keeps the refused
 attempt's ambiguity.
+
+## Cold-route read refusals at 256 groups — 2026-11-29
+
+Scope: `a154f34a6`, the head of crabbuild/cellar#213, which was squash-merged
+into main as `9c2634f3f` with the same tree. This record identifies and counts
+the C16 read refusal that the
+[256-group record](#paged-initial-range-maps-and-256-groups--2026-11-29) left
+open, then repeats its case: SQL, Raft Quorum, 1,024 cells in 256 groups of
+four, on the same constrained topology and Colima VM, `cellar-zen-groups256`,
+which still allocates published ports from 40000–44999. Other sessions' builds
+shared the 12-core host (load average 7–11 during the run). Windows were 10 s
+with a 3 s warmup and one repetition; no release, CG-17 or throughput gate is
+accepted by this record.
+
+### Cause
+
+- **The route cache holds 128 routes.** A dispatcher caches
+  `min(max_cached_routes, route_cache_bytes / 8 KiB)` routes. The perf
+  harness sets 1,024 and 1 MiB, so it keeps 128: every route of a 128-group
+  namespace, but only about half of a 256-group one.
+- **A cache miss discovers the cell's history inside the read.** Without a
+  cached route, a public read has no applied history hint and calls
+  `locate_resource_history`. The read already holds its control-metadata
+  admission. Discovery reserved a second item from the same node bank of 16
+  and, when it was full, refused at once with
+  `Execution(Refused(Overloaded))`. The resource read retries only
+  `Runtime(NotReady | Overloaded)`, so the client saw the refusal, and no
+  counter recorded it.
+- **Evidence.** Failed reads returned in 0.7–18 ms, against a C16 median of
+  24–31 ms for successful reads, and before any SQL work: the SQL worker's
+  query timer recorded no failure on any node, and each node's SQL
+  node-admission refusals equalled its staging refusals, so all of those were
+  write staging. Ingress admission waits (0/0/7 and 2/0/13 per node) show the
+  control bank filling during those runs.
+
+### Change
+
+- Discovery inside an admitted public read runs under that read's single
+  reservation. It takes no second item, so it neither refuses an admitted read
+  nor waits while holding credit. Source-proven reads, and Queue readers, which
+  release their admission before discovery, still reserve their own; those
+  refusals now count as `cell_name_discovery_admission_refusals`.
+- New counters: `cell_resource_history_discoveries` (reads that discovered
+  their history), `sql_read_admission_refusals` and
+  `cell_read_execution_refusals`. Debug targets `cellar::raft::read_refusal`
+  and `cellar::raft::sql_admission` log failed read attempts and refused SQL
+  reservations.
+- Regression: the SQL binding scenario restarts its voters, so their route
+  caches are empty, leaves one free control item and issues a public read. It
+  passes on the native and Axum hosts, with and without extents. With
+  discovery reserving its own credit again, all four variants failed at that
+  read with `Execution(Refused(Overloaded))`, the refusal of the C16 windows.
+- Load client: a transport failure now closes its connection. A traced rerun of
+  the previous image failed in setup after a node closed an idle keep-alive
+  connection: each retry raised `CannotSendRequest` on that broken connection.
+
+### Result
+
+Image `sha256:b56163dd…` holds `a154f34a6`; its source manifest equals that
+checkout, with an empty source patch. SQL, Raft Quorum, 1,024 cells in 256
+groups of four, with the `read_refusal` and `sql_admission` debug targets
+recorded.
+
+| Run | Initial map (reserve / publish) | Writes/s (p99 ms), C1/C4/C16 | Reads/s, C1/C4/C16 | Result |
+| --- | --- | --- | --- | --- |
+| 1 | 4.75 s / 2.30 s | 8.2 (313) / 14.9 (520) / 29.0 (1,623) | 40.0 / 134.8 / 268.3 | PASS |
+
+- Every node started all 256 groups, 1,024 cells enrolled without a setup
+  retry, and group leaders stayed at 86/85/85 from before load to the end. All
+  nine windows, warmups included, verified exact readback with no error,
+  refusal or unconfirmed write.
+- Reads took the cold path. The three nodes discovered a cell's history 858,
+  870 and 899 times (`cell_resource_history_discoveries`), beside 594–624
+  applied history hints. No discovery, SQL read admission or read execution
+  refusal was counted, and the `read_refusal` target recorded no failed read
+  attempt on any node.
+- The SQL node bank refused 0/39/76 reservations, all write staging: each
+  node's node-bank refusals equal its staging refusals, and each of the 115
+  traced refusals asked for 64.1 MiB while 448–449 MiB of the bank's 512 MiB
+  were in use. No ingress admission wait was counted.
+- Rates were below attempts 3 and 4 of the previous record, writes included,
+  which this change does not touch (C1 8.2 against 10.6–12.8 writes/s). One
+  repetition on a shared host is not a throughput comparison.
+
+### Checks
+
+On `a154f34a6`: `cargo format --check`, `cargo check-layout`,
+`check_native_dependencies.py` and `tools/docs/check.py` pass, as do the 367
+perf Python tests (one skipped). Strict Clippy for `cellar` (all targets and
+features, `-D warnings --force-warn dead_code`) passes, with no warning in a
+file #213 changed. The SQL binding scenario
+(`ordinary_sql_bindings_use_managed_shared_groups` and
+`axum_sql_bindings_and_operators_use_managed_shared_groups`) passes all four
+variants. The first native run failed before its restart, when a concurrent
+`IngressRace` write outlived its deadline over three Raft target attempts
+(`DeadlineExceeded`, ambiguous) at host load ~19, with two election timeouts on
+one node and no refusal counter moved; its rerun passed. Not run: the remaining
+native targets, workspace-wide Clippy and `cellar_internal_tests`.

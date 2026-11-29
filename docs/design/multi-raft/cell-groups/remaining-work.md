@@ -115,19 +115,26 @@ replaced. Its open items, in order:
    earlier campaign below).
 4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
    WebSocket and Container are not driven by the scale harness yet.
-5. **256-group namespaces start, but their C16 reads refuse.** The first
-   directory mutation now [pages its initial routes](initial-range-pages.md) up
-   to the directory's `max_groups`, and its first publication builds the range
-   tree and group index in one pass. In the
-   [256-group record](progress.md#paged-initial-range-maps-and-256-groups--2026-11-29),
-   1,024 SQL cells in groups of four initialized within 0.36–2.26 s of the 5 s
-   directory deadline and started on all three voters. Every C1 and C4 window
-   passed in all three runs that reached load, and C16 writes passed in two of
-   them. The case still fails: both C16 read windows refused five or six reads
-   with a definite `Execution(Refused(Overloaded))` that no refusal counter
-   records, and one run lost a C16 write to its deadline (item 1). Identify and
-   count that read refusal (item 2), then repeat the case. Maps much wider than
-   256 groups still share one directory deadline for their first publication.
+5. **256-group namespaces start and pass the constrained SQL case.** The first
+   directory mutation [pages its initial routes](initial-range-pages.md) up to
+   the directory's `max_groups`, and its first publication builds the range
+   tree and group index in one pass. The C16 read refusal of the
+   [256-group record](progress.md#paged-initial-range-maps-and-256-groups--2026-11-29)
+   came from a second control-metadata reservation taken by history discovery
+   inside an already admitted public read; the perf harness's 128-route cache
+   sends about half of a 256-group namespace's reads there. Discovery now runs
+   under the read's own reservation, and 1,024 SQL cells in groups of four
+   passed every window on the same voters, with about 2,600 cold discoveries
+   and no read refusal
+   ([record](progress.md#cold-route-read-refusals-at-256-groups--2026-11-29)).
+   That was one repetition on a shared host; repeat it with item 2. Queue
+   readers and source-proven reads still reserve their own discovery credit and
+   refuse at once when the control bank is full; that refusal is now counted
+   (`cell_name_discovery_admission_refusals`, zero in this run). Sizing the
+   perf route cache to the group count would stop this case from exercising
+   discovery, so it is left as a separate decision. Maps much wider than 256
+   groups still share one directory deadline for their first publication,
+   which took 2.30 s of 5 s here.
 6. **Due alarms wait for callback capacity.** The late C16 alarm was not
    backing off. A Raft alarm refused before its claim stays due, an interrupted
    claim waits for its lease, and only a returned application failure records a
