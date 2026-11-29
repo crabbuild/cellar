@@ -102,6 +102,27 @@ fn effect(error: anyhow::Error) -> Error {
     )
 }
 
+/// Whether native callback work for `cell` may proceed now. A cell whose own
+/// callback is still retained gives way to the other due cells in its group.
+/// While every node slot is held, the turn returns the cell's discovery
+/// position, so its group admits it first once a slot is released instead of
+/// passing over it until another full rotation. Skipping never adds attempts.
+pub(super) fn callback_admissible(
+    callbacks: &super::super::admission::CallbackCells,
+    cell: &CellHistory,
+    cursor: &mut Option<CellId>,
+) -> Result<bool, Error> {
+    use super::super::admission::Blocked;
+    match callbacks.blocked(cell).map_err(Error::Runtime)? {
+        None => Ok(true),
+        Some(Blocked::Cell) => Ok(false),
+        Some(Blocked::Full) => {
+            *cursor = None;
+            Ok(false)
+        }
+    }
+}
+
 fn native_callback_only(class: &RaftClass, effects: EffectSummary) -> bool {
     // KV service operations and admitted KV bindings can journal payload
     // dependencies. Their retirement is not represented in EffectSummary, so
@@ -147,15 +168,13 @@ pub(super) async fn run(
     // with foreground writers for a fresh barrier and SQL scan first.
     // This is only a scheduling omission, never execution or output authority.
     // A skipped turn marks the slots, so their next release wakes discovery
-    // instead of waiting for the effect interval.
+    // instead of waiting for the effect interval, and a cell skipped only
+    // because every slot was held keeps its place in its group's rotation.
     // Independent alarm capabilities, possible KV payload retirement and any
     // binding/outbox/inbox work keep the ordinary scan; its exact callback
     // check and atomic slot admission remain below as well.
     if native_callback_only(&registration.class, execution.cell().effects)
-        && shared
-            .callback_cells
-            .blocks(&cell)
-            .map_err(Error::Runtime)?
+        && !callback_admissible(&shared.callback_cells, &cell, cursor)?
     {
         return Ok(false);
     }
@@ -254,12 +273,7 @@ pub(super) async fn run(
         }
     }
     let native_callback = matches!(due, DueEffect::Work { .. });
-    if native_callback
-        && shared
-            .callback_cells
-            .blocks(&cell)
-            .map_err(Error::Runtime)?
-    {
+    if native_callback && !callback_admissible(&shared.callback_cells, &cell, cursor)? {
         return Ok(false);
     }
     let callback_window = registration.options.callback_timeout_ms + 1000;
@@ -297,8 +311,12 @@ pub(super) async fn run(
             )
             .await
             .map_err(|error| Error::Command(Arc::new(error)))?;
-        let call = commands::admit(shared, invocation, options)
-            .map_err(|error| Error::Command(Arc::new(error.error)))?;
+        let call = commands::admit(shared, invocation, options).map_err(|error| {
+            // Refused before the controller owned the callback, as when the
+            // last slot was taken after the check: the cell keeps its place.
+            *cursor = None;
+            Error::Command(Arc::new(error.error))
+        })?;
         drop(call);
         return Ok(true);
     }

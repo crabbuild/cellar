@@ -47,6 +47,8 @@ pub mod storage;
 pub mod streams;
 pub mod websocket;
 pub mod workflow;
+#[doc(hidden)]
+pub use storage::AlarmDiagnostics;
 pub use storage::{
     ListOptions, OutboxBlocked, OutboxLane, OutboxObservation, OutboxOptions, OutboxPage,
     OutboxRevision, Storage,

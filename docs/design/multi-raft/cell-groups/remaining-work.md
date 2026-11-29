@@ -83,13 +83,19 @@ replaced. Its open items, in order:
    in 256 groups of four refuse with `Raft catalog: Limit` before any group
    starts. Wider births need a paged or more compact initial-route record, a
    format change under the existing marker, or later growth through splits.
-6. **Shed alarm firings back off for minutes.** A firing shed under pressure never
-   reaches the six-failure ceiling but still backs off 2 s × 2^retry up to 128 s,
-   so in a 1,024-alarm C16 batch one durable alarm was still pending about 215 s
-   after it was due. Report the next due time from the scale probe, to exclude a
-   missed wake, then decide whether shed firings need a shorter bounded backoff
-   or priority over new admissions. Faster retries must not become a retry storm
-   under sustained overload.
+6. **Due alarms wait for callback capacity.** The late C16 alarm was not
+   backing off. A Raft alarm refused before its claim stays due, an interrupted
+   claim waits for its lease, and only a returned application failure records a
+   retry. Instead, while both of a node's callback slots were held, effect turns
+   skipped due cells and moved past them, so some waited several full rotations
+   of their group ([diagnosis](progress.md#late-durable-alarms-under-callback-saturation--2026-11-29)).
+   Such cells now keep their place, and the constrained C16 batch fired all
+   1,024 alarms inside its window, at most 160 s late. What remains is drain
+   throughput: one discovery turn per node, two callback slots, a node-wide
+   100 ms delay after each `NotReady` turn, follower turns on every publication
+   and an uneven leader spread. A callback refused after admission but before
+   its claim still waits for its group's next sweep. The runtime path's
+   excused-shed backoff is unchanged and was not measured at scale.
 
 ### Earlier constrained performance campaign
 

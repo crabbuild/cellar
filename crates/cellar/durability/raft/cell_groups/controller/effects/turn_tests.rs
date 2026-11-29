@@ -185,3 +185,43 @@ fn released_callback_slot_skips_the_remaining_interval() {
     manager.callback_released(1_000);
     assert_eq!(manager.next_at, 5_000);
 }
+
+#[test]
+fn saturated_callback_slots_keep_the_skipped_cells_place() {
+    use super::super::super::admission::CallbackCells;
+    use cellar_logic::consensus::{ClusterId, IncarnationId, NamespaceId};
+    let history = |name: &str| CellHistory {
+        cluster: ClusterId::new([1; 16]).unwrap(),
+        namespace: NamespaceId::new([2; 16]).unwrap(),
+        incarnation: IncarnationId::new([3; 16]).unwrap(),
+        cell: CellId::new(name).unwrap(),
+    };
+    let callbacks = std::sync::Arc::new(CallbackCells::new(2));
+    let due = history("due");
+    let admissible =
+        |cursor: &mut Option<CellId>| callback_admissible(&callbacks, &due, cursor).unwrap();
+    // With a free slot the turn proceeds past the selected cell.
+    let mut cursor = Some(due.cell.clone());
+    assert!(admissible(&mut cursor));
+    assert_eq!(cursor, Some(due.cell.clone()));
+    // The cell's own callback is still retained: its group's other due cells
+    // go first, so the turn moves past it.
+    let own = callbacks.acquire(&due).unwrap();
+    assert!(!admissible(&mut cursor));
+    assert_eq!(cursor, Some(due.cell.clone()));
+    drop(own);
+    // Every slot is held by other cells. The turn returns the cell's place, so
+    // its group selects it again before cells that became due after it.
+    let held = [
+        callbacks.acquire(&history("a")).unwrap(),
+        callbacks.acquire(&history("b")).unwrap(),
+    ];
+    assert!(!admissible(&mut cursor));
+    assert_eq!(cursor, None);
+    // The skip marked the slots, so the next release wakes discovery.
+    assert!(callbacks.take_blocked());
+    drop(held);
+    let mut cursor = Some(due.cell.clone());
+    assert!(admissible(&mut cursor));
+    assert_eq!(cursor, Some(due.cell.clone()));
+}

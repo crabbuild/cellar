@@ -194,6 +194,19 @@ struct PrimitiveCell;
 
 const CELL_METHODS: [&str; 4] = ["Put", "Get", "Arm", "Fired"];
 
+/// Unstable scheduling counters of the installed alarm, for late-firing evidence.
+fn alarm_state(alarm: Option<AlarmDiagnostics>) -> Value {
+    alarm.map_or(Value::Null, |alarm| {
+        json!({
+            "due_ms": alarm.due_ms,
+            "attempts": alarm.attempts,
+            "retry": alarm.retry,
+            "counted_retry": alarm.counted_retry,
+            "claimed": alarm.claimed,
+        })
+    })
+}
+
 impl Cell for PrimitiveCell {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
@@ -206,7 +219,17 @@ impl Cell for PrimitiveCell {
                     let count = fired[&label].as_u64().unwrap_or(0) + 1;
                     fired[&label] = json!(count);
                     storage.put_json("fired", &fired)?;
+                    // Evidence beside the oracle: the label's original deadline,
+                    // when its handler ran, and the claim that ran it.
+                    let mut firings = storage.get_json("firings")?.unwrap_or_else(|| json!({}));
+                    firings[&label] = json!({
+                        "scheduled_ms": storage.get_json("alarm_at")?,
+                        "fired_ms": cellar::asyncrt::wall_ms(),
+                        "alarm": alarm_state(storage.alarm_diagnostics()?),
+                    });
+                    storage.put_json("firings", &firings)?;
                     storage.delete("alarm")?;
+                    storage.delete("alarm_at")?;
                     Ok(Output::Done)
                 }
                 Invocation::CellRpc { method, args } => {
@@ -243,13 +266,22 @@ impl Cell for PrimitiveCell {
                                 .checked_add(after)
                                 .context("alarm deadline overflow")?;
                             storage.put_json("alarm", &json!(label))?;
+                            storage.put_json("alarm_at", &json!(at))?;
                             storage.set_alarm(at)?;
                             json!(true)
                         }
-                        "Fired" => json!({
-                            "fired": storage.get_json("fired")?.unwrap_or_else(|| json!({})),
-                            "pending": storage.get_alarm()?.is_some(),
-                        }),
+                        "Fired" => {
+                            let next_due = storage.get_alarm()?;
+                            json!({
+                                "fired": storage.get_json("fired")?.unwrap_or_else(|| json!({})),
+                                "pending": next_due.is_some(),
+                                "now_ms": cellar::asyncrt::wall_ms(),
+                                "next_due_ms": next_due,
+                                "scheduled_ms": storage.get_json("alarm_at")?,
+                                "alarm": alarm_state(storage.alarm_diagnostics()?),
+                                "firings": storage.get_json("firings")?.unwrap_or_else(|| json!({})),
+                            })
+                        }
                         _ => anyhow::bail!("unknown cell method"),
                     };
                     Ok(Output::Rpc(cellar::engine_api::RpcData::Json(

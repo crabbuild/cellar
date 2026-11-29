@@ -27,6 +27,10 @@ PROBE_ATTEMPTS = 3
 MAX_RETAINED_PROBE_RETRIES = 256
 # Durable alarms fire this long after their arm request commits.
 ALARM_DELAY_MS = 500
+# Pending-alarm samples retained per cell: the first, then each change of its
+# installed counters and a heartbeat at most this far apart. Counts stay exact.
+MAX_PENDING_SAMPLES = 32
+PENDING_HEARTBEAT_MS = 5000
 
 
 def require(condition, message):
@@ -337,12 +341,60 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
     return row
 
 
+def retain_pending(trace, sample):
+    """Keep the first sample, counter changes and heartbeats, within the bound."""
+    trace['count'] += 1
+    samples = trace['samples']
+    if samples and samples[-1]['alarm'] == sample['alarm'] \
+            and sample['offset_ms'] - samples[-1]['offset_ms'] < PENDING_HEARTBEAT_MS:
+        return
+    if len(samples) == MAX_PENDING_SAMPLES:
+        del samples[1]
+    samples.append(sample)
+
+
+def firing_of(value, label):
+    """The cell's own record of one label's firing, if the reply carries it."""
+    firings = value.get('firings') if isinstance(value, dict) else None
+    firing = firings.get(label) if isinstance(firings, dict) else None
+    return firing if isinstance(firing, dict) else None
+
+
+def firing_lateness(armed, observed):
+    """Each armed label's firing delay past its scheduled deadline, in server ms.
+
+    Both times come from the cell's own records. They may come from different
+    leaders' wall clocks, so this is evidence, not a clock-synchronized bound.
+    """
+    lateness = {}
+    for entity, label in sorted(armed.items()):
+        firing = firing_of(observed.get(entity), label)
+        if firing is not None and type(firing.get('fired_ms')) is int \
+                and type(firing.get('scheduled_ms')) is int:
+            lateness[str(entity)] = firing['fired_ms'] - firing['scheduled_ms']
+    return lateness
+
+
+def retried_firings(armed, observed):
+    """Firings that needed more than one claim or followed a failed firing."""
+    retried = []
+    for entity, label in sorted(armed.items()):
+        firing = firing_of(observed.get(entity), label)
+        alarm = firing.get('alarm') if firing is not None else None
+        if isinstance(alarm, dict) and ((alarm.get('attempts') or 0) > 1 or (alarm.get('retry') or 0) > 0):
+            retried.append({'entity': entity, 'attempts': alarm.get('attempts'),
+                            'retry': alarm.get('retry'), 'counted_retry': alarm.get('counted_retry')})
+    return retried
+
+
 def alarm_batch(hosts, token, entities, prefix, concurrency):
     """Arm exactly one durable alarm per cell, then observe every firing once.
 
     Arming is closed-loop; completion is verified independently by reading each
     cell's committed firing ledger. An unknown arm outcome stops its worker and
     keeps the window unqualified; it is never replaced with a fresh label.
+    Each probe also reports the cell's next due time and retry counters, so a
+    late alarm shows whether it waited out a backoff or a lease, or stayed due.
     """
     remaining = collections.deque(range(entities))
     lock = threading.Lock()
@@ -394,7 +446,7 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
            'attempt_latency': latency_summary(attempts), 'success_latency': latency_summary(successful),
            'armed_labels': {str(entity): label for entity, label in sorted(armed.items())},
            'fired_observations': {}, 'fired_probe_round': 0, 'fired_probe_complete': False,
-           'verified': False}
+           'pending_traces': {}, 'verified': False}
     try:
         deadline = time.monotonic() + 60 + entities * 0.05
         observed = {}
@@ -407,7 +459,10 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
             # refused probe reply may be reissued; the firing oracle is unchanged.
             for attempt in range(1, PROBE_ATTEMPTS + 1):
                 try:
-                    return probe.request(entity, 'fired', {'entity': entity})
+                    value = probe.request(entity, 'fired', {'entity': entity})
+                    # Client monotonic time since the first arm, beside the
+                    # reply's server wall clock, places it within the batch.
+                    return value, round((time.monotonic() - start) * 1000)
                 except Exception as error:
                     with retry_lock:
                         row['fired_probe_retry_count'] += 1
@@ -429,11 +484,18 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
             value = observed.get(entity)
             return value is not None and not value['pending'] and value['fired'].get(armed.get(entity, '')) == 1
 
-        def observe(entity, value):
-            if value is None:
+        def observe(entity, probe):
+            if probe is None:
                 return
+            value, offset_ms = probe
             observed[entity] = value
-            row['fired_observations'][str(entity)] = {'round': row['fired_probe_round'], 'value': value}
+            row['fired_observations'][str(entity)] = {'round': row['fired_probe_round'],
+                                                      'offset_ms': offset_ms, 'value': value}
+            if value['pending']:
+                trace = row['pending_traces'].setdefault(str(entity), {'count': 0, 'samples': []})
+                retain_pending(trace, {'round': row['fired_probe_round'], 'offset_ms': offset_ms,
+                                       'now_ms': value.get('now_ms'), 'next_due_ms': value.get('next_due_ms'),
+                                       'alarm': value.get('alarm')})
         # Probe unsettled cells until every armed label is observed, then confirm
         # every cell once more so a late duplicate or re-armed alarm still fails.
         while True:
@@ -465,6 +527,16 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
         row['duplicate_alarms'] = sorted(entity for entity, value in observed.items()
                                          if any(count != 1 for count in value['fired'].values()))
         row['pending_alarms'] = sorted(entity for entity, value in observed.items() if value['pending'])
+        # A still-pending alarm whose next due time has passed was not woken;
+        # one with a future due time is waiting out a backoff or claim lease.
+        row['pending_alarm_states'] = [
+            {'entity': entity, 'now_ms': observed[entity].get('now_ms'),
+             'next_due_ms': observed[entity].get('next_due_ms'),
+             'scheduled_ms': observed[entity].get('scheduled_ms'), 'alarm': observed[entity].get('alarm')}
+            for entity in row['pending_alarms']]
+        lateness = row['fire_lateness_ms'] = firing_lateness(armed, observed)
+        row['fire_lateness'] = latency_summary([ms * 1000 for ms in lateness.values()])
+        row['retried_firings'] = retried_firings(armed, observed)
         require(not row['missing_alarms'] and not row['duplicate_alarms'] and not row['pending_alarms'],
                 'alarm firing ledger differs from armed alarms')
         require(not errors, 'request failures retained; this window is not qualified')
@@ -511,6 +583,7 @@ def run(args):
         finally:
             print('PRIMITIVE_SETUP ' + json.dumps({'entities': args.entities, 'retries': retries},
                                                  separators=(',', ':')), flush=True)
+    failed = False
     for repeat in range(args.repetitions):
         order = args.concurrency if repeat % 2 == 0 else list(reversed(args.concurrency))
         for concurrency in order:
@@ -527,8 +600,12 @@ def run(args):
                 row.update(family=args.family, repeat=repeat)
                 print('PRIMITIVE_COMPARE ' + json.dumps(row, separators=(',', ':')), flush=True)
                 if not row['verified']:
-                    return 1
-    return 0
+                    # A diagnostic run keeps measuring the remaining windows;
+                    # the failed window still fails the whole load.
+                    if not args.continue_after_failure:
+                        return 1
+                    failed = True
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':
@@ -541,6 +618,8 @@ if __name__ == '__main__':
     parser.add_argument('--repetitions', type=int, default=2)
     parser.add_argument('--concurrency', nargs='+', type=int, default=[1, 4, 16])
     parser.add_argument('--entities', type=int, default=DEFAULT_ENTITIES)
+    parser.add_argument('--continue-after-failure', action='store_true',
+                        help='diagnostic: run every window after one fails; the load still fails')
     try:
         raise SystemExit(run(parser.parse_args()))
     except Exception as error:
