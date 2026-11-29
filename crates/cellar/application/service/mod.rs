@@ -30,6 +30,15 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
+    fn shared_route_bytes(&self) -> Result<usize> {
+        self.script
+            .len()
+            .checked_add(self.entrypoint.as_ref().map_or(0, |entry| {
+                entry.name.len().saturating_add(entry.props.len())
+            }))
+            .ok_or_else(|| consensus::CommandFailure::Overloaded.into())
+    }
+
     /// Capture only deployment route values. No event, activation or guest
     /// callback may become the authority of a later container request.
     pub(crate) fn persistent(&self, context: &Context) -> Result<Persistent> {
@@ -135,6 +144,7 @@ impl Fetcher {
                 &request.url,
                 &request.headers,
                 Some(&request.body),
+                self.shared_route_bytes()?,
             )?;
             let guard = body_guard(context, Some(&request.body))?;
             Ok((
@@ -207,6 +217,7 @@ impl Fetcher {
         let prepared = context
             .check_binding_turn()
             .and_then(|_| context.io.charge_subrequest().map_err(anyhow::Error::msg))
+            .and_then(|_| shared::rpc_request(context, &operation, self.shared_route_bytes()?))
             .map(|_| egress_gate_request(&context.io, cellar_logic::Channel::Service));
         let gate = match prepared {
             Ok(gate) => gate,
@@ -410,6 +421,7 @@ impl Context {
                 &request.url,
                 &request.headers,
                 request.body.as_ref(),
+                0,
             )?;
             let guard = body_guard(self, request.body.as_ref())?;
             Ok((

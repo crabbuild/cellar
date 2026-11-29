@@ -75,6 +75,28 @@ impl Cell for Adapter {
                     );
                     "budget".into()
                 }
+                "oversized-service-rpc" => {
+                    // The unchanged fixture has a 16-MiB checkpoint envelope.
+                    // This call is refused before source scheduling or service
+                    // entry, even though its caller's command input is small.
+                    let refused = self
+                        .service
+                        .rpc(
+                            &context,
+                            cellar::WorkerRpcOperation::Call {
+                                path: vec!["echo".into()],
+                                args: vec![0; 17 * 1024 * 1024],
+                            },
+                        )
+                        .await
+                        .err()
+                        .context("oversized service RPC must refuse")?;
+                    ensure!(matches!(
+                        refused.downcast_ref::<CommandFailure>(),
+                        Some(CommandFailure::Overloaded)
+                    ));
+                    "oversized-service-rpc".into()
+                }
                 "http" => {
                     let response = context
                         .fetch(OutboundRequest::get(args["url"].as_str().context("URL")?))
@@ -441,6 +463,30 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
                 .send()
                 .await?;
             ensure!(public.status().is_success() && public.bytes().await? == "typed-public");
+            let bounds_source = cluster.hosts[leader].cell(CellHistory {
+                cluster: group.cluster,
+                namespace: group.namespace,
+                cell: identity("bounds-source")?,
+                incarnation: IncarnationId::new([246; 16])?,
+            })?;
+            bounds_source
+                .enroll(
+                    CellEnrollmentRequest {
+                        creation: ProposalId::new([247; 16])?,
+                        durability: minimum,
+                    },
+                    TIMEOUT,
+                )
+                .await?;
+            let bounded = bounds_source
+                .command(
+                    &operation,
+                    serde_json::to_vec(&json!({"operation":"oversized-service-rpc"}))?,
+                    bindings::options(1, minimum)?,
+                )
+                .await?;
+            ensure!(bounded.result == b"\"oversized-service-rpc\"");
+            ensure!(count.load(Ordering::Acquire) == 3);
             if minimum == Durability::Quorum {
                 let mut options = bindings::options(10, minimum)?;
                 options.timeout = Duration::from_secs(1);
