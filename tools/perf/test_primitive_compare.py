@@ -678,6 +678,29 @@ class DefiniteRefusalTests(unittest.TestCase):
             replies.append(Response(200, b'true'))
             self.assertIs(client.request(0, 'write', {}), True)
 
+    def test_transport_failure_closes_the_connection_and_propagates(self):
+        events = []
+        class Response:
+            status = 200
+            def read(self, _): return b'true'
+        class Connection:
+            def __init__(self, *_, **__): pass
+            def request(self, *_):
+                events.append('request')
+                if events.count('request') == 1:
+                    raise BrokenPipeError(32, 'Broken pipe')
+            def getresponse(self): return Response()
+            def close(self): events.append('close')
+        with patch('primitive_load.http.client.HTTPConnection', Connection):
+            client = Client(['a'], 'token')
+            # The failure is never converted into a refusal or a success.
+            with self.assertRaises(BrokenPipeError):
+                client.request(0, 'setup', {})
+            self.assertEqual(events, ['request', 'close'])
+            # The closed connection reconnects on its next request.
+            self.assertIs(client.request(0, 'setup', {}), True)
+            self.assertEqual(events, ['request', 'close', 'request'])
+
     def test_refused_write_retries_its_identity_until_acknowledged(self):
         for family in REFUSAL_FAMILIES:
             with self.subTest(family=family):

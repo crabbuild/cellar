@@ -13,6 +13,25 @@ use sha2::{Digest, Sha256};
 
 type Outcome = Result<Option<CellHistory>, CellDispatchError>;
 
+/// Control metadata credit for one history discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiscoveryCredit {
+    /// Reserve the discovery's own credit; a full bank refuses at once.
+    Reserve,
+    /// The caller holds one admitted reservation for its whole request, which
+    /// also bounds this discovery. A second reservation would refuse an
+    /// admitted request, and waiting for one would hold credit while waiting.
+    Admitted,
+}
+
+/// Which locator a discovery may use. Public name discovery keeps its full
+/// cut and reserves its own credit; resource metadata may use a local locator.
+#[derive(Clone, Copy)]
+enum Lookup {
+    Name,
+    Resource(DiscoveryCredit),
+}
+
 struct Resolution {
     owner: RaftCells,
     directory: RangeDirectory,
@@ -20,7 +39,7 @@ struct Resolution {
     options: QueryOptions,
     started: u64,
     deadline: u64,
-    _memory: Permit,
+    _memory: Option<Permit>,
     local_locator: bool,
 }
 
@@ -38,7 +57,7 @@ impl RaftCells {
         options: QueryOptions,
     ) -> impl Future<Output = Result<Option<CellHistory>, Arc<CellDispatchError>>> + Send + 'static
     {
-        self.resolve_cell_history_scoped(cluster, namespace, cell, options, false, false)
+        self.resolve_cell_history_scoped(cluster, namespace, cell, options, false, Lookup::Name)
     }
 
     pub(crate) fn resolve_cell_history_direct(
@@ -49,7 +68,7 @@ impl RaftCells {
         options: QueryOptions,
     ) -> impl Future<Output = Result<Option<CellHistory>, Arc<CellDispatchError>>> + Send + 'static
     {
-        self.resolve_cell_history_scoped(cluster, namespace, cell, options, true, false)
+        self.resolve_cell_history_scoped(cluster, namespace, cell, options, true, Lookup::Name)
     }
 
     /// Internal resource metadata may use an applied local enrollment as a locator
@@ -63,9 +82,17 @@ impl RaftCells {
         cell: CellId,
         options: QueryOptions,
         source_proven: bool,
+        credit: DiscoveryCredit,
     ) -> impl Future<Output = Result<Option<CellHistory>, Arc<CellDispatchError>>> + Send + 'static
     {
-        self.resolve_cell_history_scoped(cluster, namespace, cell, options, source_proven, true)
+        self.resolve_cell_history_scoped(
+            cluster,
+            namespace,
+            cell,
+            options,
+            source_proven,
+            Lookup::Resource(credit),
+        )
     }
 
     fn resolve_cell_history_scoped(
@@ -75,9 +102,13 @@ impl RaftCells {
         cell: CellId,
         mut options: QueryOptions,
         direct: bool,
-        local_locator: bool,
+        lookup: Lookup,
     ) -> impl Future<Output = Result<Option<CellHistory>, Arc<CellDispatchError>>> + Send + 'static
     {
+        let (local_locator, credit) = match lookup {
+            Lookup::Name => (false, DiscoveryCredit::Reserve),
+            Lookup::Resource(credit) => (true, credit),
+        };
         let prepared = (|| {
             if !matches!(options.consistency, QueryConsistency::Linearizable) {
                 return Err(CellDispatchError::Execution(
@@ -121,14 +152,47 @@ impl RaftCells {
                 .checked_mul(2)
                 .and_then(|n| n.checked_add(8192))
                 .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
-            let admitted = if source.is_some() {
-                self.capture_metadata_admission(options.timeout, bytes)
-            } else {
-                self.metadata_admission(options.timeout, bytes)
-            };
-            let (deadline, memory) = admitted.map_err(|error| {
+            let refused = |error| {
                 CellDispatchError::Execution(crate::raft::execution::ExecutionError::Refused(error))
-            })?;
+            };
+            let (deadline, memory) = match credit {
+                DiscoveryCredit::Reserve => {
+                    let admitted = if source.is_some() {
+                        self.capture_metadata_admission(options.timeout, bytes)
+                    } else {
+                        self.metadata_admission(options.timeout, bytes)
+                    };
+                    let (deadline, memory) = admitted.map_err(|error| {
+                        if matches!(error, cellar_logic::consensus::CommandFailure::Overloaded) {
+                            self.handle.core.log.performance().increment(
+                                crate::raft::performance::Counter::CellNameDiscoveryRefusals,
+                                1,
+                            );
+                            tracing::debug!(
+                                target: "cellar::raft::read_refusal",
+                                site = "name-discovery",
+                                cell = %cell.as_str(),
+                                bytes,
+                                "history discovery refused by full control metadata"
+                            );
+                        }
+                        refused(error)
+                    })?;
+                    (deadline, Some(memory))
+                }
+                DiscoveryCredit::Admitted => {
+                    // `metadata_admission` refuses an unscoped callback too.
+                    if source.is_none() && crate::application::consensus::class::callback_active() {
+                        return Err(refused(
+                            cellar_logic::consensus::CommandFailure::UnsupportedCapability,
+                        ));
+                    }
+                    let deadline = self
+                        .admitted_metadata_deadline(options.timeout)
+                        .map_err(refused)?;
+                    (deadline, None)
+                }
+            };
             let resolution = Resolution {
                 owner: self.internal_observer(),
                 directory,

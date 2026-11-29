@@ -36,6 +36,10 @@ impl RaftCells {
                         ..Default::default()
                     },
                     source_proven,
+                    // Queue readers release their admission before resolving
+                    // metadata, and source-proven readers are bounded by their
+                    // source, so this discovery reserves its own credit.
+                    super::names::DiscoveryCredit::Reserve,
                 )
                 .await?;
             // Only a verified fresh absence enters schema genesis. A read has

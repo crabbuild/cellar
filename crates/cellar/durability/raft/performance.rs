@@ -332,6 +332,18 @@ pub(crate) enum Counter {
     CellReadCapacityWaits,
     /// Public stateless ingress calls that waited for control metadata credit.
     CellIngressAdmissionWaits,
+    /// Immutable reads refused by the node or group SQL byte/item bank. The
+    /// node and group counters also count these, beside staging refusals.
+    SqlReadAdmissionRefusals,
+    /// Local cell read attempts that SQL execution refused as overloaded, at
+    /// any site. A routed read may still succeed on another replica.
+    CellReadExecutionRefusals,
+    /// History discoveries that reserve their own control metadata credit and
+    /// found the bank full. Discovery inside an admitted request takes none.
+    CellNameDiscoveryRefusals,
+    /// Resource queries without an applied history hint, for example after a
+    /// route cache miss, that first discovered their cell's history.
+    CellResourceHistoryDiscoveries,
     SqlWorkerAdmissionRefusals,
     SqlStageAdmissionRefusals,
     SqlStageExecutionRefusals,
@@ -351,7 +363,7 @@ pub(crate) enum Counter {
     CellCommandDeadlineRefusals,
 }
 
-const COUNTERS: [Counter; 97] = [
+const COUNTERS: [Counter; 101] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -449,6 +461,10 @@ const COUNTERS: [Counter; 97] = [
     Counter::CellReadCohortRefusals,
     Counter::CellReadCapacityWaits,
     Counter::CellIngressAdmissionWaits,
+    Counter::SqlReadAdmissionRefusals,
+    Counter::CellReadExecutionRefusals,
+    Counter::CellNameDiscoveryRefusals,
+    Counter::CellResourceHistoryDiscoveries,
 ];
 
 impl Counter {
@@ -464,6 +480,10 @@ impl Counter {
             Self::CellReadCohortRefusals => "cell_read_cohort_refusals",
             Self::CellReadCapacityWaits => "cell_read_capacity_waits",
             Self::CellIngressAdmissionWaits => "cell_ingress_admission_waits",
+            Self::SqlReadAdmissionRefusals => "sql_read_admission_refusals",
+            Self::CellReadExecutionRefusals => "cell_read_execution_refusals",
+            Self::CellNameDiscoveryRefusals => "cell_name_discovery_admission_refusals",
+            Self::CellResourceHistoryDiscoveries => "cell_resource_history_discoveries",
             Self::SqlWorkerAdmissionRefusals => "sql_worker_admission_refusals",
             Self::SqlStageAdmissionRefusals => "sql_stage_admission_refusals",
             Self::SqlStageExecutionRefusals => "sql_stage_execution_refusals",

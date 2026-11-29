@@ -398,6 +398,13 @@ impl RaftCells {
         self.handle.core.resources.capture(&self.handle.core)
     }
 
+    /// Verification only: hold control metadata credit until the returned
+    /// value drops, so a full bank's admission paths run deterministically.
+    #[doc(hidden)]
+    pub fn hold_control_metadata(&self, bytes: usize) -> Option<impl Send + Sync + 'static> {
+        self.control_budget().acquire(bytes)
+    }
+
     pub fn performance(&self) -> super::RaftPerformanceSnapshot {
         self.handle.core.log.performance_snapshot()
     }

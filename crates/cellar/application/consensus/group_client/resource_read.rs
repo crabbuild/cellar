@@ -125,6 +125,10 @@ impl RaftCells {
         })
     }
 
+    /// Every public caller (`!source_proven`) already holds one admitted control
+    /// metadata reservation for this whole request, so a cold history discovery
+    /// runs under it. Source-proven callers are bounded by their source and
+    /// reserve the discovery's own credit.
     pub(super) fn query_resource_after(
         &self,
         route: Route,
@@ -133,6 +137,11 @@ impl RaftCells {
         source_proven: bool,
         after: Option<crate::raft::version::CellVersionToken>,
     ) -> HandlerFuture<(RpcData, crate::raft::version::CellVersionToken)> {
+        let credit = if source_proven {
+            super::names::DiscoveryCredit::Reserve
+        } else {
+            super::names::DiscoveryCredit::Admitted
+        };
         let prepared = (|| -> anyhow::Result<_> {
             self.check_open()?;
             let class = route
@@ -203,6 +212,10 @@ impl RaftCells {
                         let history = match route.history_hint.clone() {
                             Some(history) => history,
                             None => {
+                                owner.handle.core.log.performance().increment(
+                                    crate::raft::performance::Counter::CellResourceHistoryDiscoveries,
+                                    1,
+                                );
                                 let options = QueryOptions {
                                     timeout: remaining()?,
                                     ..Default::default()
@@ -214,6 +227,7 @@ impl RaftCells {
                                         route.cell.clone(),
                                         options,
                                         source_proven,
+                                        credit,
                                     )
                                     .await;
                                 found?.ok_or(RuntimeError::NotFound)?

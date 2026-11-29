@@ -274,8 +274,17 @@ impl Destination<'_> {
             response: Mutex::new(None),
             attempt: execution.attempt().clone(),
         };
-        let mut primary =
-            Box::pin(self.execute_snapshot(execution, members[0], options.clone(), permit.clone()));
+        let primary_member = members[0];
+        let (primary_options, primary_permit) = (options.clone(), permit.clone());
+        let mut primary = Box::pin(async move {
+            let result = self
+                .execute_snapshot(execution, primary_member, primary_options, primary_permit)
+                .await;
+            if let Err(error) = &result {
+                trace_failed_attempt("primary", Some(primary_member), ordinal, error);
+            }
+            result
+        });
         let first = crate::asyncrt::select! {
             result = primary.as_mut() => Some(result),
             _ = timer => None,
@@ -482,6 +491,7 @@ impl Destination<'_> {
             let ordinal = usize::from(attempt.ordinal());
             let mut exhausted_router = false;
             let mut superseded_route = false;
+            let mut tried = None;
             if previous != Some(history) {
                 next_member = 0;
                 previous = Some(history);
@@ -502,6 +512,7 @@ impl Destination<'_> {
                 if !members.is_empty() {
                     let index = next_member % members.len();
                     let member = members[index];
+                    tried = Some(member);
                     next_member += 1;
                     exhausted_router = next_member >= members.len();
                     let now = self
@@ -530,6 +541,9 @@ impl Destination<'_> {
                 }
             }
             .await;
+            if let Err(error) = &result {
+                trace_failed_attempt("fallback", tried, ordinal, error);
+            }
             match result {
                 Ok(response) => return Ok(response),
                 Err(error) if retryable(&error) && ordinal < invocation.maximum_attempts() => {
@@ -677,6 +691,24 @@ impl Destination<'_> {
             )
             .await
     }
+}
+
+/// Failed attempts are rare; tracing only them keeps an ordinary read silent.
+fn trace_failed_attempt(
+    phase: &'static str,
+    member: Option<MemberId>,
+    ordinal: usize,
+    error: &Error,
+) {
+    tracing::debug!(
+        target: "cellar::raft::read_refusal",
+        phase,
+        member = ?member,
+        ordinal,
+        retryable = retryable(error),
+        ?error,
+        "cell read attempt failed"
+    );
 }
 
 /// A stale placement without a selected successor remains the transient
