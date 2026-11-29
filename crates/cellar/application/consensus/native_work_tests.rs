@@ -162,11 +162,13 @@ fn alarm_failures_commit_backoff_and_exhaust_only_counted_failures() -> Result<(
 fn alarm_counters_report_claims_failures_and_held_leases() -> Result<()> {
     let db = Connection::open_in_memory()?;
     assert_eq!(alarm_counters(&db)?, None);
-    arm(&db, "queue", 5)?;
+    // Other callback reasons never appear as the alarm's counters.
+    arm(&db, "queue", 50_000)?;
     assert_eq!(alarm_counters(&db)?, None);
     arm(&db, "alarm", 10)?;
     assert_eq!(alarm_counters(&db)?, Some((10, 0, 0, 0, false)));
     let first = due(&db, 10)?.unwrap();
+    assert_eq!(first.reason, "alarm");
     assert!(claim(&db, &first, 10)?);
     // A held claim stays visible, unlike `visible_alarm` for its own handler.
     let leased_until = 10 + first.lease_ms;
