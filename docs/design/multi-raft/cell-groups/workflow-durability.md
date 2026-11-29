@@ -75,8 +75,9 @@ Public cold discovery uses the ordinary name resolver; a source binding uses
 the resolver protected by its source-proof permit. Typed read-only `NotReady`
 and `Overloaded` admission failures wait with bounded backoff within the original
 deadline. Fencing, terminal and untyped failures are returned.
-Automatic routing prefers an active local replica and reserves time for trusted
-peers within the same deadline and attempt bank. A voter uses its physical peer
+Automatic routing prefers an active local replica, except that a linearizable
+read prefers the current leader, and reserves time for trusted peers within the
+same deadline and attempt bank. A voter uses its physical peer
 view; ingress-only nodes use their router view. Destinations independently enforce
 linearizability, version minima and current membership. Expired physical SQL
 retains its admission until joined; explicit local reads remain local. Cached

@@ -56,6 +56,12 @@ pub(crate) async fn automatic_queries_keep_first_progress(rooted: bool) -> Resul
         },
     )?);
     let (mut fixture, route, cell, _) = Box::pin(registered::setup(rooted, &class)).await?;
+    // Automatic Strong prefers the observed leader. Start on that leader so the
+    // first held callback is local and the failover slice reaches a peer.
+    assert_eq!(
+        fixture.runtimes[0].status(route.history).await?.leader,
+        Some(1)
+    );
     let controllers = controller::start_with_limits(&mut fixture, controller::limits()).await?;
     let owners = gateways(&fixture, &controllers, class.clone()).await?;
     let dispatch = dispatcher(&fixture, class.clone(), keys(190)?)?;
@@ -74,7 +80,7 @@ pub(crate) async fn automatic_queries_keep_first_progress(rooted: bool) -> Resul
         None,
         CellQueryRouting::Automatic,
     )?;
-    let call = controllers[1].query(query, fixture.cell_options_at(&cell, 1).await?)?;
+    let call = controllers[0].query(query, fixture.cell_options_at(&cell, 0).await?)?;
     let result: Result<()> = async {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), entries.recv()).await?,
@@ -91,7 +97,7 @@ pub(crate) async fn automatic_queries_keep_first_progress(rooted: bool) -> Resul
             .await
             .context("first query progress must survive replica failover")?;
         assert_eq!(response.result(), 0i64.to_be_bytes());
-        assert_eq!(response.replica().member, MemberId::new(2)?);
+        assert_eq!(response.replica().member, MemberId::new(1)?);
         assert_eq!(response.observation().version.history, cell);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -100,7 +106,7 @@ pub(crate) async fn automatic_queries_keep_first_progress(rooted: bool) -> Resul
         );
         drop(response);
         // The losing physical callback still owns its SQL and node admission.
-        let physical = fixture.appliers[&(0, route.history)]
+        let physical = fixture.appliers[&(1, route.history)]
             .0
             .usage()?
             .retained_operations

@@ -47,11 +47,19 @@ pub(super) struct Request {
     digest: [u8; 32],
 }
 
+/// The query lane's response kind; every faulty reply here carries a body.
+#[derive(Serialize)]
+enum Kind {
+    Result,
+}
+
+/// Field order matches the production header's canonical encoding.
 #[derive(Serialize)]
 struct Response {
     route: Route,
     sequence: String,
     request: [u8; 32],
+    kind: Kind,
     digest: [u8; 32],
 }
 
@@ -186,6 +194,7 @@ impl Wire {
             },
             sequence: request.sequence,
             request: binding,
+            kind: Kind::Result,
             digest: Sha256::digest(&body).into(),
         })?;
         let mut prefix = [0; 20];

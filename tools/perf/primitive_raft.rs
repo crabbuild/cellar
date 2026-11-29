@@ -147,12 +147,8 @@ pub async fn run() -> Result<()> {
         );
         shared.controller.max_callbacks = slots;
     }
-    // Physical apply is bounded blocking work admitted by the SQL pool's apply
-    // bank, not a SQL worker thread. Let all three groups apply in parallel, so
-    // one group's syncs overlap another's and their root writes can share one
-    // persistence cohort. Matched experiments may limit this on the same
-    // executable.
-    shared.controller.max_parallel_apply = shared.controller.max_groups;
+    // The shared limits let every group apply in parallel. Matched experiments
+    // may limit this on the same executable.
     if let Ok(value) = std::env::var("CELLAR_PERF_MAX_PARALLEL_APPLY") {
         let parallel: usize = value.parse().context("CELLAR_PERF_MAX_PARALLEL_APPLY")?;
         ensure!(
@@ -161,12 +157,25 @@ pub async fn run() -> Result<()> {
         );
         shared.controller.max_parallel_apply = parallel;
     }
+    // Matched overload experiments may shorten the actor operation deadline,
+    // which bounds each public request and its binding calls.
+    let operation_ms = match std::env::var("CELLAR_PERF_OPERATION_DEADLINE_MS") {
+        Ok(value) => {
+            let deadline: u64 = value.parse().context("CELLAR_PERF_OPERATION_DEADLINE_MS")?;
+            ensure!(
+                (250..=5000).contains(&deadline),
+                "operation deadline must be 250-5000 ms"
+            );
+            deadline
+        }
+        Err(_) => 5000,
+    };
     // Record the pre-existing production harness page budget. This is a new
     // resource profile, not a repair of the separate 1,024-page fixture failure.
     let inventory = host.extents.context("primitive extent options")?.inventory;
     let profile = serde_json::json!({"family":family,"logicalCells":layout.total,"groups":3,"votersPerGroup":3,
         "cellsPerGroup":occupancy,"manifestPages":shared.manifest_pages,"manifestBytes":shared.manifest_bytes,
-        "manifestRetainedRoots":shared.retained_roots,"sqlWorkers":1,"actorOperationMs":5000,"actorLeaseMs":5000,
+        "manifestRetainedRoots":shared.retained_roots,"sqlWorkers":1,"actorOperationMs":operation_ms,"actorLeaseMs":5000,
         "callbackMs":5000,"imageBytes":host.images.max_bytes,"perCellImageBytes":host.execution.max_image_bytes,
         "imageOwnershipCopies":8,"manifestBudgetScope":"per physical group page store","images":"extents",
         "privateWorkspaceBytes":RootPrivateOptions::workspace_bounds(host.execution)?.reservation()?,
@@ -210,6 +219,7 @@ pub async fn run() -> Result<()> {
         schema,
         core.handle().clone(),
         profile,
+        operation_ms,
     )
     .await;
     tokio::task::spawn_blocking(move || core.shutdown_timeout(Duration::from_secs(30))).await?;
@@ -233,6 +243,7 @@ async fn serve(
     schema: [u8; 32],
     core: tokio::runtime::Handle,
     profile: serde_json::Value,
+    operation_ms: u64,
 ) -> Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let signer = Arc::new(PeerProbeSigner::generate());
@@ -276,7 +287,7 @@ async fn serve(
                 ownership_on_evict: OwnershipOnEvict::Release,
                 require_node_lease: true,
                 peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
-                operation_deadline_ms: Some(5000),
+                operation_deadline_ms: Some(operation_ms),
                 owner_log_recovery_backoff_ms: 1000,
                 owner_log_recovery_attempts: 240,
                 alarm_resident_ms: 3_600_000,

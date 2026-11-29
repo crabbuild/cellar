@@ -107,6 +107,20 @@ fn assert_unavailable(result: Result<QueryResult, Arc<CellDispatchError>>) {
     assert!(read_deadline(&error), "unexpected read failure: {error:?}");
 }
 
+/// An isolated replica's automatic strong read tries the leader first. Its cut
+/// link is the read's definite transport refusal; no replica serves the read.
+fn assert_strong_refused(result: Result<QueryResult, Arc<CellDispatchError>>) {
+    let error = result.expect_err("read must refuse without its required consistency proof");
+    assert!(
+        read_deadline(&error)
+            || matches!(
+                error.as_ref(),
+                CellDispatchError::Transport(TransportError::Query(CommandFailure::Unavailable))
+            ),
+        "unexpected read failure: {error:?}"
+    );
+}
+
 fn at_least(receipt: &CommandReceipt) -> QueryOptions {
     QueryOptions {
         consistency: QueryConsistency::AtLeast(receipt.version_token.clone()),
@@ -502,7 +516,7 @@ async fn minority_strong_read_refused() -> Result<()> {
         timeout: Duration::from_millis(250),
         ..Default::default()
     };
-    assert_unavailable(
+    assert_strong_refused(
         fixture.handles[follower]
             .query(query_id(), &fixture.definition.get, vec![], strong)
             .await,
@@ -528,7 +542,7 @@ async fn minority_strong_read_refused() -> Result<()> {
             .result,
         1_i64.to_be_bytes()
     );
-    assert_unavailable(
+    assert_strong_refused(
         fixture.handles[follower]
             .query(
                 query_id(),
@@ -1548,6 +1562,13 @@ async fn saturated_query_peer_refuses_and_expires_queued_work() -> Result<()> {
                 overloaded += 1
             }
             Err(error) if read_deadline(&error) => expired += 1,
+            // Requests that reach the held destination beyond its bounded SQL
+            // queue get its signed refusal before any callback runs.
+            Err(error)
+                if matches!(
+                    error.as_ref(),
+                    CellDispatchError::Transport(TransportError::Query(CommandFailure::Overloaded))
+                ) => {}
             result => anyhow::bail!("unexpected queued response: {result:?}"),
         }
     }

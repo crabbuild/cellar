@@ -152,6 +152,12 @@ preserves the original mutation's ambiguity.
 Consume each catalog attempt once. Carry its remaining duration across hosts;
 never compare unrelated monotonic clocks or replenish the original caller's
 deadline/attempt budget. Confirm relocation hints through the trusted catalog.
+When the trusted directory reports a stale placement for a read ticket's
+history, because a split, merge or move superseded it, the next ticket refreshes
+the cell's route, as mutation selection does, and continues on the successor.
+If the refreshed directory still selects that history, no successor has been
+published yet, as during a recovery or transition, and the read reports the
+transient `NotReady` it did before. Explicit replica plans keep their plan.
 Return the selected cell observation and authenticated cell token, never the
 group's newer log cut. The caller independently enforces an AtLeast minimum.
 `LinearizableAfter(token)` authenticates the exact cell history/schema and waits

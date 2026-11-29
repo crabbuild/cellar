@@ -24,7 +24,11 @@ pub fn shared(
         },
         controller: CellGroupControllerLimits {
             max_groups: capacity,
-            max_parallel_apply: host.blocking_workers.min(capacity),
+            // Physical apply is bounded blocking work admitted by the SQL
+            // pool's apply bank, not a SQL worker thread, so every group a node
+            // holds may apply in parallel. One group's syncs then overlap
+            // another's instead of waiting behind the SQL worker count.
+            max_parallel_apply: capacity,
             retry_interval_ms: host.poll_ms,
             max_commands: host.max_requests,
             max_command_bytes: host.max_pending_bytes,
