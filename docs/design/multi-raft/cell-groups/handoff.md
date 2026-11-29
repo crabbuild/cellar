@@ -4,10 +4,61 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current discovery and managed qualification checkpoint
+## Current merged-source reader and public qualification checkpoint
 
-Continue [PR #186](https://github.com/crabbuild/cellar/pull/186), branch
-`codex/cg17-event-file-read-deadlines`, including latest main `7810ead24`.
+Continue from main `e20e951a9` on branch `codex/cg17-reader-qualification`.
+Main includes #215's leader-co-located WebSocket increment and #216/#217's
+before-entry/after-checkpoint refusal classification. They are later than the
+runtime qualified below. First run their owning controls, the new WebSocket
+unit/RF3 tests and the unchanged original public workloads on a newly built
+combined source; the older frozen executable cannot qualify these changes.
+
+The reader repair is merged in [PR #214](https://github.com/crabbuild/cellar/pull/214).
+Its qualification uses runtime `11b613525`, starting from main
+`d20d5206b`, including merged #210/#213/#212. Immutable SQL readers preserve
+typed `NotReady` when their selected authority is invalidated; they discard old
+output and need fresh authority inside the original deadline. Command,
+cancellation, closed-owner and retired-admission fences remain unchanged.
+Do not add retries for genuine fenced `Unavailable` failures.
+
+The owning RF3 controls reproduce the old terminal refusal 4/4 and pass 4/4 on
+the rebuilt normal library. The original Cargo/native cohort completes
+**7 passed / 4 failed**: six reader/lifecycle tests and four-profile Cache/body
+pass; retained EventStream activation, typed RPC, extent SQL operator sequence
+15 and all four alarm profiles miss original deadlines. The original RustFS
+functions complete **0 passed / 3 failed**. RPC and Cache each pass their
+materialized/Quorum profiles; remaining S3 completion and extent startup fail,
+and EventStream fails initial activation. Later read/Consume/cold-credit checks
+that were not reached receive no credit.
+Preserve the extent startup's reported controller/log/inventory close errors;
+backend/VM shutdown succeeds separately.
+
+The next implementation boundary is checkpoint preparation/apply and startup
+ownership, using the retained original identities and phase trace. Extent/S3's
+first two typed calls consume 3,868 ms; the third source checkpoint is captured
+but not applied/continued before the outer five-second deadline. Preserve all
+three calls, explicit target sync, source/target proofs and physical joins.
+Retain `follower_commit_metadata_joins_applied_root_publication` and the
+held-work shutdown assertions when optimizing I/O.
+Then finish WebSocket ingress-owned sessions across leader movement, polled and
+outbound sockets, Axum/JavaScript paths and lifecycle recovery. Shared
+Assets/resolver and loader/facet/HTML owners, remaining provider contracts,
+complete family semantics and combined recovery coverage also remain required.
+CG-15/16, default cutover and legacy removal remain gated.
+
+The locked optimized build and strict affected library/two-target Clippy pass.
+The full normal execution target passes 305 tests with zero failures and two
+existing ignores (2,795.35 s). The owned RustFS backend/observer/VM stop and
+join; exact source, binaries, voter disks and failed logs remain in the
+checkout-owned `CG-17-read-authority-20261129-01` bundle. See the
+[current checkpoint](progress.md#cg-17-selected-reader-authority) and
+[closure priorities](remaining-work.md#cg-17-closure-priorities). No complete
+CG-17 case is accepted.
+
+## Earlier discovery and managed qualification checkpoint
+
+That checkpoint used [PR #186](https://github.com/crabbuild/cellar/pull/186),
+branch `codex/cg17-event-file-read-deadlines`, including main `7810ead24`.
 Runtime `240d6e230` repairs missing outbound node process-view discovery.
 One original inspection owns the bounded directory request and validates the
 current enrolled boot/engine/process before RPC and response acceptance. Cached

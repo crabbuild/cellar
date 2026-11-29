@@ -4,7 +4,7 @@
 
 Purpose: Define shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments.
 
-Status: design for CG17-07 and formal case 9,
+Status: design for CG17-07 and formal case 10,
 `primitives_websocket_reconnect_and_stale_owner`. Increment 1 below is the
 first implementation target. No increment qualifies the formal case or any
 complete primitive family. Ordinary Fleet WebSockets keep their existing
@@ -132,7 +132,7 @@ sessions then close with 1012 through the same fence check.
    lease rather than the leader term. A leader-to-owner frame RPC carries the
    leader term, and the owner refuses an older term. Sessions then survive leader
    moves; owner loss expires the lease and starts close callbacks with 1006.
-   This increment satisfies the case 9 requirement that attachments survive a
+   This increment satisfies the case 10 requirement that attachments survive a
    leader kill.
 3. **Polled and outbound sockets.** Event-owned server sockets and cell-dialed
    outbound sockets need an invocation-scoped owner that ends with its event.
@@ -145,4 +145,4 @@ leader kill and move, reconnect, stale-executor send refusal and reported
 transport loss, in both image modes and both durability minima. The case also
 needs the CG17-08 lifecycle matrix and a complete coverage ledger. Increment 1
 evidence covers only its listed behavior; an increment-1 pass establishes no
-case 9 acceptance.
+case 10 acceptance.

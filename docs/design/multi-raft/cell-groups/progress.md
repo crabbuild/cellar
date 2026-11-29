@@ -39,7 +39,7 @@ every API before it: each entry point began with the Fleet-only turn guard. The
 [WebSocket session design](websocket-sessions.md) now defines the shared-group
 contract and three delivery increments. Increment 1 implements co-located
 sessions on the cell's leader node. **It is a component delivery, not
-acceptance of formal case 9 or of the WebSocket family.**
+acceptance of formal case 10 or of the WebSocket family.**
 
 - `RaftClass::cell_websockets` declares sessions on a `cell_fetch` class and
   binds them into the namespace schema digest.
@@ -95,7 +95,14 @@ provider volumes and fresh-history recovery remain unqualified.
 
 ### CG-17 selected reader authority
 
-**Reader controls pass; public qualification remains in progress. No full
+The repair is merged in [PR #214](https://github.com/crabbuild/cellar/pull/214)
+as `47e1ae87f`. Its production/test/tool inputs match the frozen runtime below.
+This follow-up starts from main `e20e951a9`, which also contains #215's first
+WebSocket increment and #216/#217's command-refusal changes. Those newer inputs
+are **not qualified by this bundle**. Their owning tests and the combined
+original workloads require a new build and source-pinned run.
+
+**Reader controls pass; the original native cohort fails. No full
 acceptance case is closed.** Runtime `11b613525`
 starts from main `d20d5206b`, including merged #210/#213. Immutable SQL readers
 were using the command-authority error conversion: a selected read invalidated
@@ -105,7 +112,8 @@ owner. The read-specific conversion now preserves typed `NotReady` at admission,
 before callback entry and after the callback joins. Invalidated output is discarded;
 the next immutable attempt still needs fresh authority and the original deadline.
 Command conversion, cancelled/closed readers and retired SQL admission retain
-their terminal `Unavailable` fences. The immutable retry policy is unchanged.
+their terminal `Unavailable` fences. The immutable retry policy and query
+consistency defaults are unchanged.
 
 The actual RF3 regression reproduces the old refusal in **all four controls**:
 before/after callback entry in materialized/extent mode. It uses the frozen normal
@@ -123,19 +131,61 @@ The source-input hashes remain unchanged. These early controls compile the
 actual owning fixtures against that library while Cargo builds other executable
 targets; they do not replace the original public deadline qualification.
 
-The full locked optimized Cargo build and original native qualification remain
-in progress. Queued gates include the original Cargo reader controls,
-pin/deadline/cancellation ownership, the original
-EventStream/HTTP/service/generated-RPC/Cache workloads, and merged SQL
-cold-credit/alarm recovery. Original public and real RustFS passes are not yet
-recorded. Startup, S3 completion, complete adapter and
-family semantics, combined recovery and all 32 full acceptance cases remain open.
+The locked optimized Cargo build passes in 4,335.08 s. Its normal library and
+both original test executables are frozen; runtime input hashes are unchanged.
+The serial native cohort completes **7 passed / 4 failed**:
+
+| Gate on runtime `11b613525` | Result |
+| --- | --- |
+| Original Cargo reader controls | **PASS**, all 4 before/after-callback image-mode controls |
+| Pin, deadline and cancellation ownership | **PASS**, both image modes |
+| Ordinary Cache/body | **PASS**, all 4 image/request-minimum profiles, two cells and six callbacks per profile |
+| Original EventStream | **FAILED**, outbox-recovery event activation on node 0 returns `DeadlineExceeded` after retained restart, before the later read/Consume checks |
+| Original HTTP/service/generated RPC | **FAILED**, typed sequence 6 fails in all 4 profiles; materialized/S3 reports nested RPC deadline expiry, the other profiles reach the outer 5 s deadline |
+| Merged SQL bindings | **FAILED**, materialized profile passes, extent operator sequence 15 expires before the cold one-free-credit read check |
+| Merged ordinary alarms | **FAILED**, all 4 profiles: materialized/Quorum Cancel, extent/Quorum Arm, and both S3 initial Read calls exceed their original deadlines |
+
+The earlier extent `Read` 6 refusal and startup failures remain retained; a
+failure in an earlier phase does not qualify those later assertions. Current
+native deadline failures are not exclusively attributed to either this host or
+the reader change.
+
+The original RustFS selections also complete **0 passed / 3 failed**. They run
+independently with fresh object prefixes, so an earlier failure cannot leave a
+different function unrun:
+
+| Original real-RustFS gate | Result |
+| --- | --- |
+| HTTP/service/generated RPC | **FAILED**, materialized/Quorum passes the full oracle; materialized/S3 increment expires, extent/Quorum fails startup, and extent/S3 service-RPC sequence 3 expires |
+| EventStream | **FAILED**, initial explicit activation on node 0 expires before the recovery and Consume assertions |
+| Cache/body | **FAILED**, materialized/Quorum passes; materialized/S3 Cancel sequence 4 expires, leaving both extent profiles unrun |
+
+Extent/Quorum RPC startup also reports controller/log/inventory `Closed` errors
+during voter cleanup. Those errors remain visible in the retained failure and
+part of the startup/stop work; clean backend/VM shutdown does not settle them.
+
+The bounded original-workload RPC diagnostic also fails, with no discarded
+trace bytes. In extent/S3, source preparation to the first target return takes
+2,246 ms; the second target returns at 3,868 ms. The third call is prepared at
+3,880 ms, but its required source checkpoint does not reach applied/continued
+before the outer five-second request expires. All three calls and the target's
+explicit `Storage.sync()` remain present. This locates unfinished work rather
+than establishing one exclusive latency cause or allowing proof bypass.
+Timeouts retain their original identities and unknown outcomes; they do not
+establish that the target mutation failed to commit.
+
+The owned RustFS container, observer and VM stop and join; all voter disks,
+backend objects and failed logs remain. Strict affected library/two-target
+Clippy passes in 703.91 s with warnings denied. The complete normal execution
+target passes **305 tests, zero failures and two existing ignores**, 2,795.35 s.
+Startup, S3 completion, complete adapter and family semantics, combined recovery
+and all 32 full acceptance cases remain open.
 Builds, frozen executables and raw controls are retained outside source under
 `CG-17-merged-20261129-01` and `CG-17-read-authority-20261129-01`.
 
 ### CG-17 ordinary Cache and response-body ownership
 
-**Latest frozen cohort: FAILED.** The fix is delivered in merged
+**Earlier frozen cohort: FAILED.** The fix is delivered in merged
 [PR #212](https://github.com/crabbuild/cellar/pull/212). This cohort uses runtime
 `21459007a` on main `2a21c4cfa`, with test-only source `296420873`. Updated main
 `d20d5206b` also includes #210 and #213, which landed during qualification. The
