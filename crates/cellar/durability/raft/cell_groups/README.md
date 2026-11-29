@@ -973,8 +973,13 @@ for child commands independently of ordinary command admission. A parked
 callback can retain a private SQL workspace, so configure fewer slots than the
 workspace bank. A turn that skips callback work because its cell or every slot
 is held marks the slots, and the next release starts the following turn without
-waiting for the effect interval. Empty and future-only groups require no runtime
-probe or SQLite open.
+waiting for the effect interval. A cell whose own callback is retained gives way
+to its group's other due cells. A cell skipped only because every slot is held,
+or refused by callback admission, keeps its place in its group's rotation, so
+the group admits it first once a slot is released. Under saturation a due cell
+therefore waits for capacity, not for further full rotations behind cells that
+became due later. Empty and future-only groups require no runtime probe or
+SQLite open.
 Outbox summaries retain the minimum time among lane fronts; a blocked later
 sequence with an earlier timestamp cannot keep a sleeping lane busy. Hints remain
 advisory: the actual ready leader issues cell execution authority and a fresh
