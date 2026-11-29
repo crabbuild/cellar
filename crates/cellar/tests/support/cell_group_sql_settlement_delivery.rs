@@ -2,6 +2,7 @@
 
 //! Observe the actual reply while its sender is paused inside the receiver wake.
 use super::*;
+use anyhow::Context as _;
 use std::future::Future;
 use std::sync::{Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};

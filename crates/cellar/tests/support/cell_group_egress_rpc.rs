@@ -253,6 +253,8 @@ fn service(count: Arc<AtomicUsize>) -> Arc<dyn Application> {
 }
 
 pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) -> Result<()> {
+    tracing::debug!(target: "cellar::raft::binding", phase = "diagnostic-profile-begin",
+        rooted, ?minimum, real_rustfs);
     eprintln!(
         "CG17_ADAPTER_PROFILE extents={rooted} minimum={minimum:?} real_rustfs={real_rustfs}"
     );
@@ -537,6 +539,8 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
         }
     }
     cluster.fixtures[0].domain.shutdown().await;
+    tracing::debug!(target: "cellar::raft::binding", phase = "diagnostic-profile-joined",
+        rooted, ?minimum, real_rustfs);
     eprintln!(
         "CG17_ADAPTER_JOIN extents={rooted} minimum={minimum:?} alive_tasks={}",
         tokio::runtime::Handle::current()
