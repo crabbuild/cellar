@@ -532,6 +532,15 @@ mod retirement;
 #[path = "cell_group_sql_checkpoint_retirement.rs"]
 mod checkpoint_retirement;
 
+#[path = "cell_group_sql_s3_checkpoint_retirement.rs"]
+mod s3_checkpoint_retirement;
+
+pub(super) async fn s3_checkpoint_retirement_progress(
+    store: Arc<object_store::memory::InMemory>,
+) -> Result<()> {
+    Box::pin(s3_checkpoint_retirement::progress(store)).await
+}
+
 pub(super) async fn checkpoint_retirement_progress(
     store: Arc<object_store::memory::InMemory>,
 ) -> Result<()> {

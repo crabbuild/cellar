@@ -67,3 +67,22 @@ pub(super) async fn checkpoint_retirement() -> Result<()> {
     retained?;
     Ok(())
 }
+
+pub(super) async fn s3_checkpoint_retirement() -> Result<()> {
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let outcome = std::panic::AssertUnwindSafe(runtime_fixture::s3_checkpoint_retirement_progress(
+        store.clone(),
+    ))
+    .catch_unwind()
+    .await;
+    let retained = memory::retain(&store, "s3-checkpoint-retirement").await;
+    if let Err(error) = &retained {
+        eprintln!("S3 checkpoint-retirement memory export error: {error:#}");
+    }
+    match outcome {
+        Ok(result) => result?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+    retained?;
+    Ok(())
+}

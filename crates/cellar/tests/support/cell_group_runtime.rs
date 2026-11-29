@@ -958,6 +958,12 @@ pub(super) async fn checkpoint_retirement_progress(
     sql::checkpoint_retirement_progress(store).await
 }
 
+pub(super) async fn s3_checkpoint_retirement_progress(
+    store: Arc<object_store::memory::InMemory>,
+) -> Result<()> {
+    sql::s3_checkpoint_retirement_progress(store).await
+}
+
 pub(super) async fn preview_retirement_progress(
     reconcile: bool,
     store: Arc<object_store::memory::InMemory>,
