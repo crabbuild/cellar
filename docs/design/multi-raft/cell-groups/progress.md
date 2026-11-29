@@ -23863,23 +23863,19 @@ passes.
 ## Execution premises, read saturation and merged-route queries — 2026-11-28
 
 Source: main `1c8431a9c` (#203) with this change. The five failures left by the
-triage above are closed:
+triage above are closed. Main's #204 closed three of them with its own fixture,
+which this branch keeps after merging main:
 
 - **Expired SQL dequeue and retained pending producer (three cases):
-  rewritten.** Since #174, physical apply runs outside the SQL worker, so these
-  fixtures now hold a registered query as the unrelated SQL work. A query runs
-  inline on its cell's worker, so later requests on that worker queue behind
-  it, whether they use an ordinary slot or the progress lane. A query
-  reservation takes one item from the same node and group bank as a pending
-  producer, so each fixture restarts node 0's pool with a second pending item.
-  The expired case also adds a second ordinary queue slot for the command behind
-  the query; the controller still admits one pending command and refuses the
-  second. The same worker thread polls physical apply completions between
-  requests, so the pending case releases the query before joining B's apply.
-  Its reconciliation, queued with the old term's observation, then dequeues and
-  stays conservatively `Uncertain` without a redundant SQL resume. The SQL queue
-  timer confirms the reconciliation stays queued while the query holds the
-  worker.
+  superseded by #204.** Since #174, physical apply runs outside the SQL worker,
+  so a held apply no longer delays other SQL work. This branch first rewrote
+  the three fixtures to hold a registered query on the cell's worker instead.
+  Main's #204 then repaired the same cases with an equivalent callback-worker
+  cut: a real immutable SQL query callback holds the worker, with one extra
+  queue slot and retained-operation item reserved for it (see
+  [CG-17 HTTP, service and generated RPC adapters](#cg-17-http-service-and-generated-rpc-adapters)).
+  Merging main keeps that fixture and drops this branch's rewrite, including
+  its shared `replace_pool` move.
 - **Saturated query peer: destination refusal accepted.** The held
   destination's SQL worker queue (`queue_per_worker` 4) admits three requests
   behind the held query. Requests beyond it receive the destination's signed
@@ -23973,3 +23969,132 @@ RO-10 and the flaky follower case above failing. Full-target transition, disaste
 and managed runs fail only the load-sensitive cases above; each passes in
 isolation. Formatting, layout, native dependencies, documentation and strict
 all-target Clippy pass. No real-RustFS or Colima case ran.
+
+## Leader-first verification, real RustFS and parallel apply by default — 2026-11-28
+
+Source: PR #205 at `772f32b4c`, after leader-first strong reads (`544df24e3`).
+
+**Leader-first strong reads.** Linearizable automatic reads keep the candidate
+plan's leader first, with trusted followers as fallbacks inside the same
+deadline and attempt bank (RO-10). After the change, `native_cell_groups_reads`
+passes 18 of 18, `native_cell_groups_execution` passes 297 of 297 (2 ignored)
+and `read_preferences_preserve_proof` passes. An isolated follower's strong read
+now tries the unreachable leader first and receives the definite read-transport
+refusal `Query(Unavailable)` instead of a local quorum deadline;
+`minority_strong_read_refused` accepts either refusal, and no replica serves
+the read.
+
+**Real RustFS.** The Colima VM's retained volumes (about 33 GB) were removed and
+the owned RustFS backend restarted. Six managed suites pass on this source:
+
+| Suite | Cases | Seconds |
+| --- | --- | --- |
+| `managed-liveness` | `rustfs_managed_archive_maintenance_stop_return_and_resume`, `rustfs_managed_s3_seed_refusal_and_source_failover` | 211 |
+| `managed-joint-restart` | `rustfs_managed_joint_seed_owner_restart_settles_original_debit`, `rustfs_managed_joint_replacement_restart_settles_original_debit` | 73 |
+| `managed-ingress` | `rustfs_managed_native_axum_read_write_and_retained_restart`, `rustfs_managed_cold_router_returns_after_all_birth_voters_retire` | 145 |
+| `managed-standby` | `rustfs_managed_s3_group_replacement_and_joined_restart`, `rustfs_registered_standby_refuses_quorumless_s3_activation` | 61 |
+| `managed-lifecycle` | `rustfs_managed_group_lifecycle` | 69 |
+| `managed-shutdown-retirement` | `rustfs_shutdown_removed_member_joins_held_archive`, `rustfs_rooted_shutdown_removed_member_joins_held_archive` | 19 |
+
+`rustfs_managed_seeding_source_restarts_settle_original_debit` also passes
+alone (47 s). The two S3 movement cases that [an earlier priority list](remaining-work.md)
+names, seeding-source restarts and seed refusal with source failover, therefore
+still pass on this source, as they did in the
+[2026-11-27 scoped passes](#cg-13-managed-recovery-scoped-passes--2026-11-27).
+`managed-transition` failed twice at `rustfs_managed_split_plan`, on the managed
+CLI's invocation deadline for `transition prepare`, while host load was 18–30
+on 12 cores. It is not qualified here.
+
+**Parallel apply by default.** `raft_limits::shared` now sets
+`max_parallel_apply` to the node's group capacity, so the perf and daemon
+shared limits apply all of a node's groups in parallel. `--max-parallel-apply`
+(`CELLAR_PERF_MAX_PARALLEL_APPLY`) still restores the old one-group limit for
+matched comparisons. Deployments that copied the one-per-worker setting should
+be reviewed.
+
+**Merged with main.** After #204 merged, this branch merged main (`2307d47c1`)
+and kept #204's callback-worker fixture for the three superseded cases. On the
+merged tree, formatting, layout, native dependencies and documentation checks
+pass, as does strict Clippy for the five test targets that compile the resolved
+fixtures. `native_cell_groups_reads` passes 18 of 18 and the six routing fixture
+cases pass. `native_cell_groups_execution` passed 296 of 297 at host load 25–42:
+`shared_remote_queries_bind_cell_versions_and_gateway_owners` received a remote
+query's `Transport(Query(Overloaded))` refusal. It passes three of three
+isolated runs at load 10–15, so it is recorded as load-sensitive.
+
+## Definite refusals in the primitive load harness — 2026-11-28
+
+Source: PR #205 at `84b5a95c3`, image
+`sha256:182d07e8869eca36b541713ad5c68ae54cd5e0ef681e49c45291034b3dd11f62`,
+measured before the merge above. #204 does not change the command dispatch,
+command transport or SQL ingress paths measured here.
+
+**Harness.** The comparison load client recorded every non-200 reply as an
+unconfirmed write and stopped that worker, so a definite `Overloaded` counted as
+an ambiguous outcome. The application now answers `{"outcome":"refused"}` only
+when the failure carries a public `CellBindingCallError` and every such call in
+it reports `ambiguous == false`. A command's ambiguity is set when it enters SQL
+staging and never cleared, and a response waiter's own expiry is always
+ambiguous, so a definite call never entered SQL. The client resends the same
+request, with the same identity and ingress node, after a bounded 2–64 ms
+backoff, until it is acknowledged or the window ends. Latency still runs from
+the first try; each refused try's latency is kept. A write still refused when
+the window ends is listed as refused rather than as an attempt, and readback
+must show the key's latest acknowledgement, or no value when it has none. A
+refused Queue batch must not be delivered. `--operation-deadline-ms` shortens
+the Raft nodes' five-second operation deadline, which bounds each binding call,
+so a group's settle estimate can reach it.
+
+**Which deadline refusals are definite.** From the source:
+
+- A write whose ingress is its group's leader is refused before preparation,
+  with its ambiguity still clear, so the binding call is definite.
+- The second check, after preparation, seals the preparation with an exact
+  cancellation proof, but staging has already made the command ambiguous. The
+  call reports an unknown outcome.
+- A forwarded write's destination switches its reply disposition to
+  `AdmittedOrUnknown` as soon as its controller admits the invocation
+  (`command_cell_transport.rs`), before `run_at`'s settle check, so either
+  refusal arrives as an unconfirmed reply. Reconciliation of a public command is
+  receipt-only: it finds no receipt, holds the request until its deadline and
+  returns the original ambiguous error.
+
+**Measurement.** SQL Raft quorum at C16 on the owned Colima VM: three
+1-vCPU/2-GiB voters, three groups, real RustFS, a 5-second warmup and 30-second
+windows. Other workloads kept host load at 12–20 on 12 cores, so throughput is
+about a quarter of the quiet-host record; only outcome classes are compared. An
+earlier attempt overlapped this checkout's own merge-verification build (load
+25–42). All three nodes self-fenced when their RustFS node-lease renewals
+missed their bound, so it is discarded.
+
+| Operation deadline | Leader deadline refusals | Definite, retried and acknowledged | Unconfirmed forwarded replies | Ambiguous `Overloaded` | Ambiguous `DeadlineExceeded` | Workers ended ambiguous |
+| --- | --- | --- | --- | --- | --- | --- |
+| 5000 ms (default) | 0 | 0 | 0 | 0 | 0 | 0 of 16 |
+| 1000 ms | 14 | 8 | 6 | 6 | 10 | 16 of 16 (write window) |
+| 500 ms | 12 | 2 | 9 | 10 | 0 | 10 of 16 (warmup window) |
+
+At the default deadline the warmup and write windows verified exactly (1,390
+writes, p99 1,031 ms). The read window failed on one `Overloaded` read among
+42,034, the C16 read-admission refusal [remaining work](remaining-work.md)
+already lists. Every refusal classified as definite was retried with its
+original identity and then acknowledged; none remained refused when a window
+ended. The 500 ms warmup's readback matched all 42 acknowledged keys. The
+1000 ms write window's readback stopped when its first probe met the shortened
+deadline.
+
+The node counters match the source reading. Every leader-local refusal before
+preparation was definite. Every forwarded refusal produced an unconfirmed reply
+and an ambiguous write. In the 500 ms run one leader-local refusal after
+preparation was sealed but still reported ambiguous. With balanced leaders,
+about two-thirds of writes are forwarded. Under this overload the
+deadline-aware refusal therefore does not yet give most callers the definite
+`Overloaded` that the [runtime contract](../../../../crates/cellar/durability/raft/cell_groups/README.md)
+describes. The `DeadlineExceeded` outcomes are writes the estimate admitted
+that then outlived the deadline.
+
+Two runtime changes would make both refusals definite; neither is made here:
+the destination would report a controller-delivered non-ambiguous error as
+`RejectedBeforeAdmission`, and an exactly sealed preparation would restore the
+invocation's earlier ambiguity, as a remote rejection already does. Evidence:
+`r6-d5000`, `r6-d1000` and `r6-d500` under this checkout's ignored
+`.cellar/primitive-comparison/`.

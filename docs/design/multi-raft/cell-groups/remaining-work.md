@@ -51,8 +51,9 @@ group apply. The priorities supported by that evidence are:
 2. **Apply a node's groups in parallel by default.** Physical apply already runs
    off the SQL worker; the binding limit was `max_parallel_apply` tied to the SQL
    worker count. All three groups in parallel raised C16 writes by 28–37 % and
-   halved mean settle time. Deployments that copied the one-per-worker setting
-   should be reviewed.
+   halved mean settle time. The shared perf and daemon limits
+   [now do this](progress.md#leader-first-verification-real-rustfs-and-parallel-apply-by-default--2026-11-28).
+   Deployments that copied the one-per-worker setting should be reviewed.
 3. **Engine-level multi-entry root publication.** Prepared pairs already share
    page preparation and the directory barrier, but every entry still pays its own
    root write. `ReplicaLog` accepts only a root based on the selected root at the
@@ -66,10 +67,15 @@ group apply. The priorities supported by that evidence are:
    lazily, retain log entries until the durable root covers them, and replay on
    restart. Archive publication, receipt reads and recovery must then distinguish
    the applied root from the durable one.
-5. **Qualify the deadline refusal under overload.** The load harness treats a
-   definite `Overloaded` as an unconfirmed write and stops that worker. Record
-   refusals as definite and retry the same identity, then compare ambiguous
-   outcomes at C16 under sustained overload.
+5. **Make forwarded and sealed deadline refusals definite.** The load harness
+   now [records definite refusals and retries the same write](progress.md#definite-refusals-in-the-primitive-load-harness--2026-11-28).
+   Under sustained C16 overload, every leader-local refusal before preparation
+   was definite and its retry acknowledged. Every forwarded refusal returned as
+   an unconfirmed reply and ended ambiguous, as did one sealed refusal after
+   preparation; at a 1000 ms deadline all 16 workers ended ambiguous. Report a
+   controller-delivered non-ambiguous error as `RejectedBeforeAdmission` at the
+   destination and restore the earlier ambiguity after an exact seal, then
+   repeat the comparison.
 6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);
