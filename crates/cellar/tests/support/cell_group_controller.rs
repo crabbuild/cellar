@@ -169,7 +169,9 @@ pub(crate) async fn controller_replication(rooted: bool) -> Result<()> {
             Ok(b"committed".to_vec())
         },
     )?);
-    let (mut fixture, route, a, _) = Box::pin(registered::setup(rooted, &class)).await?;
+    let (mut fixture, route, a, _) = Box::pin(registered::setup(rooted, &class))
+        .await
+        .context("controller replication setup")?;
     let second = add_second(&mut fixture, route.history).await?;
     let controllers = start(&mut fixture).await?;
     fixture.runtimes[0].campaign(second).await?;
@@ -228,19 +230,49 @@ pub(crate) async fn controller_replication(rooted: bool) -> Result<()> {
     assert!(controllers[0].usage().pending_apply <= 2);
     assert_eq!(pool.usage()?.completion_reservations, 1);
     release.send(())?;
-    let CellSqlOutcome::Prepared(prepared) = preparation.await?? else {
+    let outcome = preparation
+        .await
+        .context("controller callback task join")?
+        .with_context(|| {
+            fixture.cluster._root.disable_cleanup(true);
+            format!(
+                "controller callback capture: rooted={rooted} calls={} disk={} sql={:?}",
+                calls.load(Ordering::SeqCst),
+                fixture.cluster._root.path().display(),
+                pool.usage()
+            )
+        })?;
+    let CellSqlOutcome::Prepared(prepared) = outcome else {
         anyhow::bail!("preparation");
     };
     for (group, receipt) in accepted {
         applied(&fixture, group, receipt.position.index).await?;
     }
-    pool.mark_submitted(a.clone(), prepared.proposal()).await?;
-    let accepted = accepted_sql(&fixture.runtimes[0], &prepared).await?;
+    pool.mark_submitted(a.clone(), prepared.proposal())
+        .await
+        .with_context(|| {
+            fixture.cluster._root.disable_cleanup(true);
+            format!(
+                "controller mark submitted: rooted={rooted} disk={} sql={:?}",
+                fixture.cluster._root.path().display(),
+                pool.usage()
+            )
+        })?;
+    let accepted = accepted_sql(&fixture.runtimes[0], &prepared)
+        .await
+        .context("controller prepared proposal submit")?;
     applied(&fixture, route.history, accepted.position.index).await?;
     let authority = fixture.runtimes[0]
         .execution_authority(route.history, a.clone())
         .await?;
-    let receipt = pool.finish(authority).await?;
+    let receipt = pool.finish(authority).await.with_context(|| {
+        fixture.cluster._root.disable_cleanup(true);
+        format!(
+            "controller receipt finish: rooted={rooted} disk={} sql={:?}",
+            fixture.cluster._root.path().display(),
+            pool.usage()
+        )
+    })?;
     assert_eq!(receipt.receipt().receipt.result(), b"committed");
     assert_eq!(receipt.receipt().version.history, a);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -250,7 +282,10 @@ pub(crate) async fn controller_replication(rooted: bool) -> Result<()> {
         wait_for(async || Ok(controller.usage().applied >= 3)).await?;
         assert_eq!(controller.usage().groups, 2);
         assert_eq!(fixture.transports[n].usage().peers, 2);
-        controller.close().await?;
+        controller
+            .close()
+            .await
+            .with_context(|| format!("controller close: rooted={rooted} node={n}"))?;
         assert_eq!(controller.usage().active_apply, 0);
         assert_eq!(controller.usage().pending_apply, 0);
         assert_eq!(
