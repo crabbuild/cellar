@@ -66,6 +66,19 @@ impl CellCommandInvocation {
         Ok(now.saturating_add(bound) >= self.session.deadline_ms())
     }
 
+    /// When a command waiting before SQL entry rechecks the estimate: the time
+    /// at which this group's current bound would reach the deadline.
+    fn estimate_wake(
+        &self,
+        runtime: &CellGroupRuntime,
+        group: &cellar_logic::cell_group::GroupHistory,
+    ) -> u64 {
+        let deadline = self.session.deadline_ms();
+        runtime
+            .settle_bound_ms(group)
+            .map_or(deadline, |bound| deadline.saturating_sub(bound))
+    }
+
     pub(super) fn expired(&self) -> Result<bool, CellDispatchError> {
         Ok(self.dispatcher.domain.mono_ms().map_err(|_| closed())? >= self.session.deadline_ms())
     }
@@ -488,11 +501,27 @@ impl CellCommandInvocation {
         roster: &crate::raft::cell_groups::controller::GroupRoster,
         progress: &mut watch::Receiver<()>,
     ) -> Result<CellCommandPreparation, CellDispatchError> {
+        let group = attempt.route().history;
         let mut observed_cut = None;
         let mut writers = sql.writer_progress();
+        let mut waited = false;
         loop {
             if self.expired()? {
                 return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+            }
+            // Nothing has entered SQL while this command waited, so a refusal
+            // is still definite. Once this group's settle estimate reaches the
+            // deadline, a later admission would most likely outlive it: refuse
+            // now instead of waiting into the response deadline, whose expiry
+            // reports the outcome as ambiguous.
+            if waited && self.settle_misses_deadline(runtime, &group)? {
+                runtime.log().performance().increment(
+                    crate::raft::performance::Counter::CellCommandDeadlineRefusals,
+                    1,
+                );
+                return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                    CommandFailure::Overloaded,
+                )));
             }
             // Subscribe before the authority request. Apply may finish while
             // that request or its subsequent read-only status reply is in flight.
@@ -538,21 +567,23 @@ impl CellCommandInvocation {
                     let _writer_wait = sql
                         .note_writer_wait(&attempt.request().cell)
                         .map_err(CellDispatchError::Execution)?;
+                    let wake = self.estimate_wake(runtime, &group);
                     if let Some(wait) = &self.capacity_wait {
-                        self.wait_for_capacity(wait, attempt, roster, progress, &mut writers)
+                        self.wait_for_capacity(wait, attempt, roster, progress, &mut writers, wake)
                             .await?;
                     } else {
                         let timer = self
                             .dispatcher
                             .domain
-                            .sleep_until(self.session.deadline_ms())
+                            .sleep_until(wake)
                             .map_err(|_| closed())?;
                         crate::asyncrt::select! {
                             result = progress.changed() => result.map_err(|_| closed())?,
                             result = writers.changed() => result.map_err(|_| closed())?,
-                            _ = timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                            _ = timer => (),
                         }
                     }
+                    waited = true;
                 }
                 Err(CellDispatchError::Runtime(RuntimeError::NotReady))
                     if (!self.ambiguous || self.writer_wait || self.capacity_wait.is_some())
@@ -595,6 +626,7 @@ impl CellCommandInvocation {
                         result = progress.changed() => result.map_err(|_| closed())?,
                         _ = timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
                     }
+                    waited = true;
                 }
                 result => return result,
             }
@@ -608,12 +640,14 @@ impl CellCommandInvocation {
         roster: &crate::raft::cell_groups::controller::GroupRoster,
         progress: &mut watch::Receiver<()>,
         writers: &mut watch::Receiver<()>,
+        wake: u64,
     ) -> Result<(), CellDispatchError> {
         let mut released = std::pin::pin!(capacity.released());
+        // The caller rechecks the deadline and the estimate at the wake time.
         let mut timer = std::pin::pin!(self
             .dispatcher
             .domain
-            .sleep_until(self.session.deadline_ms())
+            .sleep_until(wake)
             .map_err(|_| closed())?);
         loop {
             if !roster
@@ -629,7 +663,7 @@ impl CellCommandInvocation {
                 _ = &mut released => return Ok(()),
                 result = progress.changed() => result.map_err(|_| closed())?,
                 result = writers.changed() => result.map_err(|_| closed())?,
-                _ = &mut timer => return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+                _ = &mut timer => return Ok(()),
             }
         }
     }

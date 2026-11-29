@@ -18,7 +18,8 @@ pub(crate) use readiness::run as command_waits_for_apply;
 mod capacity;
 pub(crate) use capacity::run as command_waits_for_capacity;
 pub(crate) use capacity::{
-    shutdown as capacity_wait_shutdown, terminal_refusals as capacity_terminal_refusals,
+    queue_refusal as capacity_queue_refusal, shutdown as capacity_wait_shutdown,
+    terminal_refusals as capacity_terminal_refusals,
 };
 
 async fn wait_for(mut predicate: impl AsyncFnMut() -> Result<bool>) -> Result<()> {

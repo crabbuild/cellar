@@ -25150,3 +25150,87 @@ past it, standby, continuation, retry and birth cases. The
 executable's 29 tests pass, as do the 359 perf Python tests (one skipped). Not
 run: the remaining native targets, workspace-wide Clippy and
 `cellar_internal_tests`.
+
+## Definite stage admission refusals and waits — 2026-11-29
+
+Source: main `e85eac2d1` (#209) with this change, on branch
+`claude/cg17-definite-stage-refusals`.
+
+**Change.**
+
+- A SQL stage that the pool refuses before enqueue now restores the
+  invocation's ambiguity from before that staging (`dispatch/command/mod.rs`).
+  The pool marks a refusal `before_enqueue` when it refuses before handing the
+  stage to a worker: for example, the cell's writer is busy, the node or group
+  bank cannot admit the request, or the worker queue is full. No worker
+  received that stage, so no callback can have entered. A refusal that cannot
+  wait, because the request does not fit its bank or the queue is full,
+  therefore returns a definite `Overloaded`. A forwarded write's destination
+  reports it as a rejection, as #209 does for other definite errors.
+- A command that waits before SQL entry, for a busy writer, released bank
+  credit or apply, now refuses definitely once its group's settle estimate
+  would reach the deadline (`dispatch/command/owned.rs`). The wait wakes when
+  the current estimate would reach the deadline, and the refusal counts in
+  `cell_command_deadline_refusals`. Before, such a wait ran into the response
+  deadline, which reports any outcome as ambiguous.
+- The counters of the [previous rerun](#definite-forwarded-and-sealed-deadline-refusals--2026-11-29)
+  correct its diagnosis of the four ambiguous `Overloaded` writes. No queue or
+  worker refusal occurred: every stage refusal was a group bank refusal that
+  fits and waits. A write that waited out such a refusal kept the ambiguity its
+  staging set and carried it into the next preparation, and the deadline seal
+  after preparation restored it. The first change removes that carry-over.
+- Unchanged: an error that a worker returns after enqueue, including an
+  application error or a callback's own `Overloaded`, keeps the ambiguity set
+  before staging. The reply does not say whether the callback entered, and a
+  cell RPC callback can commit intermediate checkpoints before it fails. An
+  outcome that reaches the controller waiter at its deadline is still
+  ambiguous, and a group with no settling write still waits until then.
+  Enrollment keeps its own staging ambiguity.
+
+**Regression tests.**
+
+- `command_full_sql_queue_refusal_is_definite` (execution target, both image
+  modes) uses one SQL worker with one queue slot and banks that admit two
+  cells. A held verification stage owns the slot. A command to the other cell
+  is refused at once with `Execution(Refused(Overloaded))`, counted once by
+  `sql_stage_admission_refusals` and by neither bank counter, without entering
+  its callback. Once the holder releases, the same command executes once and
+  commits sequence 2.
+- `command_sql_capacity_wait_refuses_oversize_and_entered_errors` now checks
+  ambiguity. A request too large for a one-byte group bank is refused
+  definitely; a callback that returns `Overloaded` itself stays ambiguous.
+- `deadline_refusals_are_definite` (routing optimization target) adds a waiting
+  case, with three command slots per node. While a held callback owns the
+  writer of `two` and a held S3 write keeps the group settling, a second write
+  to `two` passes the first check, is refused before enqueue and waits. It must
+  refuse definitely, after a real wait and before its deadline, and its replay
+  must execute once.
+
+Before the change both execution refusals were `Execution(Refused(Overloaded))`
+with `ambiguous=true`; after it both are definite in both image modes. The
+waiting case has not yet reached its assertions locally, as noted below.
+
+**Checks.**
+
+- With the stage refusal change alone (`babd52634`),
+  `native_cell_groups_execution` passes 300 of 300 (2 ignored),
+  `native_cell_groups_reads` 18 of 18 and `native_cell_groups_effects` 11 of 11.
+  The last includes `hot_due_cell_rotates_without_hydrating_cold_cells`, which
+  failed in #209's CI. Strict Clippy on Rust 1.98.1 passes for the library, its
+  unit tests, `cellar-perf-raft`, `cellar-perf-baseline` and the ten test
+  targets that compile the changed fixtures. Format, layout, documentation and
+  native-dependency checks pass.
+- With the wait change, the 16 controller command cases pass. The execution
+  target passed 291 of 300 at host load 13–40. Eight of the nine failures pass
+  alone. The ninth, `rooted_group_controller_drives_tls_apply_and_bounded_retry`,
+  uses no command dispatch and passed two of three further runs.
+- Not established locally: other sessions held the host at 32–42 GB of swap,
+  and managed-cluster tests missed their fixed five-second deadlines.
+  `native_cell_groups_routing_optimization` failed 18 of 25 cases in parallel
+  and 21 of 25 serially, and `native_cell_groups_public` 2 of 8, all at startup
+  or command deadlines. The new waiting case never got past cluster startup.
+  These targets rely on CI until a quiet host can rerun them.
+
+**Overload comparison.** Not rerun. The
+[C16 comparison](#definite-forwarded-and-sealed-deadline-refusals--2026-11-29)
+needs a quiet host; its arms and image recipe are unchanged.

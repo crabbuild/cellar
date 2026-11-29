@@ -33,11 +33,12 @@ pub struct CellCommandRequest {
 #[derive(Debug)]
 pub struct CellCommandError {
     pub command: CommandId,
-    /// Set when the command enters SQL staging or is sent to a destination, and
-    /// kept unless an exact seal of that preparation or the destination's
-    /// authenticated rejection restores the ambiguity of earlier attempts. A
-    /// definite error therefore means this command did not commit; retry an
-    /// ambiguous one with the same identity. Commits are returned separately.
+    /// Set when the command is offered to SQL staging or sent to a destination.
+    /// It returns to the ambiguity of earlier attempts only when SQL refuses
+    /// that stage before enqueue, an exact seal retires that preparation, or
+    /// the destination's authenticated reply rejects that attempt. A definite
+    /// error therefore means this command did not commit; retry an ambiguous
+    /// one with the same identity. Commits are returned separately.
     pub ambiguous: bool,
     pub cause: Box<CellDispatchError>,
 }
@@ -750,6 +751,12 @@ impl CellCommandInvocation {
                 // installing this producer. Lost replies retain the exact origin.
                 if !failure.unresolved {
                     self.origin = None;
+                }
+                // No worker received a stage refused before enqueue, so that
+                // refusal settles the uncertainty this staging added. A received
+                // worker error may follow application entry and stays ambiguous.
+                if failure.before_enqueue {
+                    self.ambiguous = prior_ambiguity;
                 }
                 Err(CellDispatchError::Execution(failure.error))
             }

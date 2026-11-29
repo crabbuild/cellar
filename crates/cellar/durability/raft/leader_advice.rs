@@ -26,8 +26,8 @@ pub(crate) struct RoutingObservation {
 pub(crate) enum MutationDisposition {
     Applied,
     /// This attempt cannot commit at the destination: it was refused before
-    /// controller admission, or its delivered error is definite because the
-    /// command never entered SQL there or its preparation was sealed.
+    /// controller admission, or its delivered error is definite because no SQL
+    /// worker received the command there or its preparation was sealed.
     RejectedBeforeAdmission,
     AdmittedOrUnknown,
 }

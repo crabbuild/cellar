@@ -4,10 +4,10 @@
 //!
 //! A write's outcome becomes ambiguous once its entry may reach the log: a
 //! deadline that expires while it settles leaves the caller unable to tell
-//! whether it committed. These estimates let a prepared write that has not yet
-//! been submitted refuse definitely when the group's recent settle times show
-//! it would most likely miss its deadline. They grant no authority and prove
-//! nothing about commit, apply or receipts.
+//! whether it committed. These estimates let a write that waits before SQL
+//! entry, or is prepared but not yet submitted, refuse definitely when the
+//! group's recent settle times show it would most likely miss its deadline.
+//! They grant no authority and prove nothing about commit, apply or receipts.
 
 use cellar_logic::cell_group::GroupHistory;
 use std::collections::BTreeMap;
