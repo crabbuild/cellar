@@ -412,7 +412,12 @@ async fn handle(
     }.await;
     let (status, body) = match result {
         Ok(value) => (200, serde_json::to_vec(&value)?),
-        Err(error) => (503, format!("{error:#}").into_bytes()),
+        Err(error) => (
+            503,
+            serde_json::to_vec(
+                &json!({"outcome": outcome(&error), "error": format!("{error:#}")}),
+            )?,
+        ),
     };
     Ok(Output::Http(cellar::engine_api::HttpResponse {
         status,
@@ -423,6 +428,22 @@ async fn handle(
         write_position: None,
         observed_position: None,
     }))
+}
+
+/// A binding call refused before it entered SQL cannot have committed, so the
+/// load client may retry the same logical write. Every other failure, including
+/// any call that entered SQL or wraps one that may have, remains unknown.
+fn outcome(error: &anyhow::Error) -> &'static str {
+    let mut calls = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<CellBindingCallError>())
+        .peekable();
+    let refused = calls.peek().is_some() && calls.all(|call| !call.ambiguous);
+    if refused {
+        "refused"
+    } else {
+        "unknown"
+    }
 }
 
 pub fn application(raft: bool) -> Result<Arc<dyn Application>> {

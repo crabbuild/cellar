@@ -12,9 +12,9 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from primitive_compare import Engine, GIB, parse_cgroup, population, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
-from primitive_load import (MAX_RETAINED_PROBE_RETRIES, PROBE_ATTEMPTS, alarm_batch, latency_summary,
-                            value_for, window)
+from primitive_compare import Engine, FAMILIES, GIB, parse_cgroup, population, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
+from primitive_load import (MAX_RETAINED_PROBE_RETRIES, PROBE_ATTEMPTS, Client, Refused, alarm_batch,
+                            latency_summary, value_for, window)
 
 
 def rows(family='sql'):
@@ -24,7 +24,8 @@ def rows(family='sql'):
         row = {'repeat':0,'family':family,'concurrency':1,'phase':phase,'requested_seconds':3,
                'elapsed_seconds':3,'verified':True,'errors':[],'attempts':2,'successful_requests':2,
                'attempt_latency_us':samples,'success_latency_us':samples,'attempt_latency':latency_summary(samples),
-               'success_latency':latency_summary(samples),'requests_per_second':2/3}
+               'success_latency':latency_summary(samples),'requests_per_second':2/3,
+               'refusals':0,'refusal_latency_us':[],'refusal_latency':latency_summary([]),'refused_writes':[]}
         if family == 'queue':
             batches={f'fixture.{phase}.0.{sequence}':
                      [{'id':f'fixture.{phase}.0.{sequence}.{item}',
@@ -51,13 +52,14 @@ def rows(family='sql'):
                              'identity': f"{row['prefix']}.0.{sequence}",
                              'value_sha256': hashlib.sha256(value_for(f"{row['prefix']}.0.{sequence}").encode()).hexdigest()}
                             for sequence in [1, 2]]
-            row.update(producer_workers=[{'worker': 0, 'attempts': 2, 'acknowledged': 2}],
+            row.update(producer_workers=[{'worker': 0, 'attempts': 2, 'acknowledged': 2, 'refused': 0}],
                        acknowledged_writes=acknowledged, unconfirmed_writes=[], verified_keys=2,
                        readback_probe_pending=None, readback_probe_complete=True,
                        readback_observations=[{'entity': item['entity'], 'key': item['key'],
                            'expected_identity': item['identity'], 'expected_sha256': item['value_sha256'],
                            'observed_type': 'str', 'observed_sha256': item['value_sha256'],
-                           'matching_unconfirmed_identities': []} for item in acknowledged])
+                           'matching_unconfirmed_identities': [],
+                           'matching_refused_identities': []} for item in acknowledged])
         result.append(row)
     return result
 
@@ -317,6 +319,7 @@ class ComparisonEvidenceTests(unittest.TestCase):
             self.assertEqual(record['error'],'load exited during sampling')
             self.assertEqual(len(record['windows']),3)
             self.assertNotIn('attempt_latency_us',record['windows'][0])
+            self.assertNotIn('refusal_latency_us',record['windows'][0])
             self.assertEqual(record_load_evidence(folder,record),observed)
             (folder/'windows.json').write_text('[]\n')
             with self.assertRaisesRegex(ValueError,'differs from retained load log'):
@@ -577,6 +580,220 @@ class ComparisonEvidenceTests(unittest.TestCase):
             self.assertTrue(row['queue_settlement_verified'])
             self.assertEqual(row['acknowledged_messages'],8)
             self.assertEqual(len(row['queue_metric_observations']),24)
+
+
+def refusal_windows(family, refuse, commit_refused=False, read_refused=False):
+    """Runs one complete C1 window set against an in-memory store. A write try
+    for which `refuse(value, tries)` holds is refused; `commit_refused` models a
+    server whose refusal claim is false because the write committed anyway."""
+    clock, database, deliveries, tries, calls = [100.0], {}, {}, {}, []
+    lock = threading.Lock()
+    class Store:
+        def __init__(self, *_): pass
+        def close(self): pass
+        def request(self, node, operation, body):
+            with lock:
+                calls.append((node, operation, copy.deepcopy(body)))
+                if operation == 'write':
+                    tries[body['value']] = tries.get(body['value'], 0) + 1
+                    clock[0] += .2
+                    refused = refuse(body['value'], tries[body['value']])
+                    if refused and not commit_refused:
+                        raise Refused('HTTP 503: {"outcome":"refused"}')
+                    if family == 'queue':
+                        for message in body['messages']:
+                            deliveries[message['id']] = [hashlib.sha256(message['value'].encode()).hexdigest(), 1]
+                    else:
+                        database[body['entity'], body['key']] = body['value']
+                    if refused:
+                        raise Refused('HTTP 503: {"outcome":"refused"}')
+                    clock[0] += .1
+                    return True
+                if operation == 'deliveries':
+                    return {key: value for key, value in deliveries.items()
+                            if key.startswith(body['prefix'])} if node == 0 else {}
+                if operation == 'metrics':
+                    return {'backlog': 0, 'dead': 0}
+                if body['key'] == 'readseed':
+                    clock[0] += .1
+                    if read_refused:
+                        raise Refused('HTTP 503: {"outcome":"refused"}')
+                    return value_for('readseed')
+                return database.get((body['entity'], body['key']))
+    observed = []
+    with (patch('primitive_load.Client', Store),
+          patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]),
+          patch('primitive_load.time.sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds))):
+        for phase in ['warmup', 'enqueue'] if family == 'queue' else ['warmup', 'write', 'read']:
+            row = window(['a', 'b', 'c'], 'secret', family, 24, 'refusal.' + phase, phase, 1, 1)
+            row.update(family=family, repeat=0)
+            observed.append(row)
+    return observed, calls
+
+
+# Refusal tests drive complete warmup/write/read (or Queue) window matrices. The
+# `cell` family's additional alarm phase is covered by AlarmBatchTests, and an
+# incomplete matrix would otherwise satisfy their expected ValueError trivially.
+REFUSAL_FAMILIES = [family for family in FAMILIES if family != 'cell']
+
+
+class DefiniteRefusalTests(unittest.TestCase):
+    args = SimpleNamespace(repetitions=1, concurrency=[1], warmup=1, seconds=1)
+
+    @staticmethod
+    def second(family):
+        """The value of each mutating window's second write."""
+        phases = ['warmup', 'enqueue'] if family == 'queue' else ['warmup', 'write']
+        return {value_for(f'refusal.{phase}.0.2') for phase in phases}
+
+    def test_only_the_typed_application_refusal_is_definite(self):
+        replies = []
+        class Response:
+            def __init__(self, status, body): self.status, self.body = status, body
+            def read(self, _): return self.body
+        class Connection:
+            def __init__(self, *_, **__): pass
+            def request(self, *_): pass
+            def getresponse(self): return replies.pop(0)
+            def close(self): pass
+        with patch('primitive_load.http.client.HTTPConnection', Connection):
+            client = Client(['a'], 'token')
+            replies.append(Response(503, b'{"outcome":"refused","error":"Overloaded"}'))
+            with self.assertRaises(Refused):
+                client.request(0, 'write', {})
+            for status, body in [(503, b'{"outcome":"unknown","error":"Overloaded"}'), (503, b'Overloaded'),
+                                 (500, b'{"outcome":"refused"}'), (503, b'["refused"]'), (503, b'\xff')]:
+                replies.append(Response(status, body))
+                with self.subTest(status=status, body=body), self.assertRaises(ValueError) as caught:
+                    client.request(0, 'write', {})
+                self.assertNotIsInstance(caught.exception, Refused)
+            replies.append(Response(200, b'true'))
+            self.assertIs(client.request(0, 'write', {}), True)
+
+    def test_refused_write_retries_its_identity_until_acknowledged(self):
+        for family in REFUSAL_FAMILIES:
+            with self.subTest(family=family):
+                second = self.second(family)
+                observed, calls = refusal_windows(family, lambda value, tries: value in second and tries <= 2)
+                validate_rows(observed, family, self.args, 24)
+                for row in observed[:2]:
+                    self.assertTrue(row['verified'])
+                    self.assertEqual((row['attempts'], row['successful_requests'], row['errors']), (2, 2, []))
+                    self.assertEqual((row['refusals'], len(row['refusal_latency_us']), row['refused_writes']), (2, 2, []))
+                    # Latency runs from the first try, so it covers both refusals.
+                    self.assertGreaterEqual(row['success_latency_us'][1], sum(row['refusal_latency_us']))
+                    tries = [call for call in calls if call[1] == 'write'
+                             and call[2]['value'] == value_for(row['prefix'] + '.0.2')]
+                    self.assertEqual(len(tries), 3)
+                    self.assertTrue(all(call == tries[0] for call in tries))
+                    self.assertEqual(tries[0][0], 2)
+
+    def test_write_refused_until_window_end_is_definite_and_absent(self):
+        for family in REFUSAL_FAMILIES:
+            with self.subTest(family=family):
+                second = self.second(family)
+                observed, _ = refusal_windows(family, lambda value, tries: value in second)
+                validate_rows(observed, family, self.args, 24)
+                for row in observed[:2]:
+                    identity = row['prefix'] + '.0.2'
+                    self.assertTrue(row['verified'])
+                    self.assertEqual((row['attempts'], row['successful_requests'], row['errors']), (1, 1, []))
+                    self.assertEqual(row['refusals'], 4)
+                    self.assertEqual([(item['worker'], item['sequence'], item['entity'], item['identity'], item['tries'])
+                                      for item in row['refused_writes']], [(0, 2, 1, identity, 4)])
+                    if family == 'queue':
+                        self.assertNotIn(identity, row['attempted_batches'])
+                        self.assertEqual(row['delivered_messages'], 8)
+                    else:
+                        self.assertEqual(row['producer_workers'],
+                                         [{'worker': 0, 'attempts': 1, 'acknowledged': 1, 'refused': 1}])
+                        # Its key has no acknowledgement, so readback proves it was never written.
+                        self.assertEqual(row['readback_observations'][-1], {
+                            'entity': 1, 'key': row['prefix'] + '.0', 'expected_identity': None,
+                            'expected_sha256': None, 'observed_type': 'NoneType', 'observed_sha256': None,
+                            'matching_unconfirmed_identities': [], 'matching_refused_identities': []})
+
+    def test_refusal_claim_contradicted_by_the_store_cannot_qualify(self):
+        for family in REFUSAL_FAMILIES:
+            with self.subTest(family=family):
+                second = self.second(family)
+                observed, _ = refusal_windows(family, lambda value, tries: value in second, commit_refused=True)
+                row = observed[0]
+                self.assertFalse(row['verified'])
+                if family == 'queue':
+                    self.assertEqual(row['extra_messages'], [f"{row['prefix']}.0.2.{item}" for item in range(8)])
+                    self.assertIn('Queue delivery set/body differs', row['verification_error'])
+                else:
+                    self.assertEqual(row['readback_observations'][-1]['matching_refused_identities'],
+                                     [row['prefix'] + '.0.2'])
+                    self.assertIn('write readback mismatch', row['verification_error'])
+
+    def test_refused_read_is_a_failed_read_without_retry(self):
+        observed, calls = refusal_windows('kv', lambda *_: False, read_refused=True)
+        row = observed[2]
+        self.assertFalse(row['verified'])
+        self.assertEqual(len([call for call in calls if call[2].get('key') == 'readseed']), 1)
+        self.assertEqual((row['refusals'], row['errors'][0]['mutation_outcome']), (0, 'read_failed'))
+
+    def test_refusal_followed_by_unknown_outcome_stops_the_worker(self):
+        clock, database, writes = [100.0], {}, []
+        class Store:
+            def __init__(self, *_): pass
+            def close(self): pass
+            def request(self, node, operation, body):
+                if operation == 'read':
+                    return database.get((body['entity'], body['key']))
+                writes.append(copy.deepcopy(body))
+                clock[0] += .2
+                if len(writes) == 2:
+                    raise Refused('HTTP 503: {"outcome":"refused"}')
+                if len(writes) == 3:
+                    raise TimeoutError('response lost after possible commit')
+                database[body['entity'], body['key']] = body['value']
+                return True
+        with (patch('primitive_load.Client', Store),
+              patch('primitive_load.time.monotonic', side_effect=lambda: clock[0]),
+              patch('primitive_load.time.sleep')):
+            row = window(['a', 'b', 'c'], 'secret', 'sql', 24, 'mixed', 'write', 1, 1)
+        self.assertFalse(row['verified'])
+        self.assertEqual(writes[1], writes[2])
+        self.assertEqual((len(writes), row['attempts'], row['successful_requests']), (3, 2, 1))
+        self.assertEqual((row['refusals'], row['refused_writes']), (1, []))
+        self.assertEqual([(error['sequence'], error['mutation_outcome']) for error in row['errors']],
+                         [(2, 'unconfirmed')])
+        self.assertIn('request failures retained', row['verification_error'])
+
+    def test_manipulated_refusal_ledgers_cannot_qualify(self):
+        for family in REFUSAL_FAMILIES:
+            second = self.second(family)
+            valid, _ = refusal_windows(family, lambda value, tries: value in second)
+            validate_rows(valid, family, self.args, 24)
+            mutations = ['count', 'summary', 'negative', 'tries', 'identity', 'duplicate']
+            mutations += ['attempted'] if family == 'queue' else ['sequence', 'producer', 'absent-probe', 'visible', 'read']
+            for mutation in mutations:
+                value = copy.deepcopy(valid)
+                row = value[1]
+                refused = row['refused_writes'][0]
+                if mutation == 'count': row['refusals'] += 1
+                elif mutation == 'summary': row['refusal_latency']['max_ms'] = -1
+                elif mutation == 'negative':
+                    row['refusal_latency_us'][0] = -1
+                    row['refusal_latency'] = latency_summary(row['refusal_latency_us'])
+                elif mutation == 'tries': refused['tries'] = 0
+                elif mutation == 'identity': refused['identity'] = row['prefix'] + '.0.3'
+                elif mutation == 'duplicate': row['refused_writes'].append(copy.deepcopy(refused))
+                elif mutation == 'attempted': row['attempted_batches'][refused['identity']] = []
+                elif mutation == 'sequence': refused.update(sequence=3, identity=row['prefix'] + '.0.3')
+                elif mutation == 'producer': row['producer_workers'][0]['refused'] = 0
+                elif mutation == 'absent-probe': row['readback_observations'].pop()
+                elif mutation == 'visible':
+                    row['readback_observations'][-1].update(observed_type='str', observed_sha256=refused['value_sha256'],
+                                                            matching_refused_identities=[refused['identity']])
+                else:
+                    read = value[2]
+                    read.update(refusals=1, refusal_latency_us=[5], refusal_latency=latency_summary([5]))
+                with self.subTest(family=family, mutation=mutation), self.assertRaises(ValueError):
+                    validate_rows(value, family, self.args, 24)
 
 
 if __name__=='__main__':

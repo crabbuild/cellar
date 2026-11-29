@@ -54,11 +54,31 @@ def population(family, args):
             'group_cells': [min(width, cells - ordinal * width) for ordinal in range(groups)]}
 
 
+def validate_refusals(row):
+    """A definitely refused try is retried with the same identity, never counted
+    as an attempt. Only a worker's last write can remain refused at window end."""
+    samples, refused = row.get('refusal_latency_us'), row.get('refused_writes')
+    require(isinstance(samples, list) and all(type(sample) is int and sample >= 0 for sample in samples)
+            and type(row.get('refusals')) is int and row['refusals'] == len(samples)
+            and row.get('refusal_latency') == latency_summary(samples), 'refusal accounting mismatch')
+    require(isinstance(refused, list) and all(
+                isinstance(item, dict) and type(item.get('worker')) is int
+                and 0 <= item['worker'] < row['concurrency'] and type(item.get('sequence')) is int
+                and item['sequence'] >= 1 and type(item.get('tries')) is int and item['tries'] >= 1
+                and item.get('identity') == f"{row.get('prefix')}.{item['worker']}.{item['sequence']}"
+                and isinstance(item.get('error'), str) for item in refused)
+            and len({item['worker'] for item in refused}) == len(refused)
+            and sum(item['tries'] for item in refused) <= row['refusals'], 'refused write ledger mismatch')
+    require(row['phase'] != 'read' or not samples, 'a refused read is a failed read')
+
+
 def validate_queue_ledger(row, entities):
     require(all(row.get(flag) is True for flag in ('delivery_probe_complete', 'delivery_set_verified',
                 'queue_metrics_probe_complete', 'queue_settlement_verified')), 'incomplete Queue proof probes')
     batches = row.get('attempted_batches')
     require(isinstance(batches, dict) and len(batches) == row['successful_requests'], 'Queue batch ledger mismatch')
+    # The exact delivery set below also proves no refused batch was enqueued.
+    require(all(item['identity'] not in batches for item in row['refused_writes']), 'refused Queue batch was attempted')
     expected = {}
     for batch, messages in batches.items():
         require(isinstance(batch, str) and isinstance(messages, list) and len(messages) == 8,
@@ -111,23 +131,35 @@ def validate_write_ledger(row, entities):
     require(row.get('unconfirmed_writes') == [], 'unconfirmed write ledger cannot qualify')
     workers = row.get('producer_workers')
     require(isinstance(workers, list) and len(workers) == row['concurrency'], 'missing write producer')
-    expected, total = {}, 0
+    expected, refused, total = {}, {}, 0
+    def write(worker, sequence):
+        entity = ((sequence - 1) * row['concurrency'] + worker) % entities
+        key, identity = f"{row['prefix']}.{worker}", f"{row['prefix']}.{worker}.{sequence}"
+        value = hashlib.sha256(identity.encode()).hexdigest() * 4
+        return {'entity': entity, 'key': key, 'identity': identity,
+                'value_sha256': hashlib.sha256(value.encode()).hexdigest()}
     for worker, producer in enumerate(workers):
         require(isinstance(producer, dict) and type(producer.get('worker')) is int
                 and producer['worker'] == worker and type(producer.get('attempts')) is int
                 and type(producer.get('acknowledged')) is int
-                and producer['attempts'] == producer['acknowledged'] >= 0, 'write producer accounting mismatch')
+                and producer['attempts'] == producer['acknowledged'] >= 0
+                and type(producer.get('refused')) is int and producer['refused'] in (0, 1),
+                'write producer accounting mismatch')
         count = producer['acknowledged']
         total += count
         # Writes rotate through every entity, so the last `entities` successful
         # calls include the latest acknowledgement for every key this worker can reach.
         for sequence in range(max(1, count - entities + 1), count + 1):
-            entity = ((sequence - 1) * row['concurrency'] + worker) % entities
-            key, identity = f"{row['prefix']}.{worker}", f"{row['prefix']}.{worker}.{sequence}"
-            value = hashlib.sha256(identity.encode()).hexdigest() * 4
-            expected[entity, key] = {'entity': entity, 'key': key, 'identity': identity,
-                                     'value_sha256': hashlib.sha256(value.encode()).hexdigest()}
+            acknowledged_write = write(worker, sequence)
+            expected[acknowledged_write['entity'], acknowledged_write['key']] = acknowledged_write
+        if producer['refused']:
+            refused[worker] = dict(write(worker, count + 1), worker=worker, sequence=count + 1)
     require(total == row['attempts'] == row['successful_requests'], 'write totals differ from producers')
+    names = ('worker', 'sequence', 'entity', 'key', 'identity', 'value_sha256')
+    require(len(row['refused_writes']) == len(refused)
+            and all({name: item.get(name) for name in names} == refused.get(item['worker'])
+                    for item in row['refused_writes']), 'refused write identity/body mismatch')
+    absent = {(item['entity'], item['key']) for item in refused.values()} - set(expected)
     acknowledged = row.get('acknowledged_writes')
     require(isinstance(acknowledged, list) and len(acknowledged) == len(expected), 'missing acknowledged write')
     observed_keys = set()
@@ -138,7 +170,7 @@ def validate_write_ledger(row, entities):
         require(key not in observed_keys and acknowledged_write == expected.get(key), 'write identity/body mismatch')
         observed_keys.add(key)
     observations = row.get('readback_observations')
-    require(isinstance(observations, list) and len(observations) == len(expected)
+    require(isinstance(observations, list) and len(observations) == len(expected) + len(absent)
             and type(row.get('verified_keys')) is int and row['verified_keys'] == len(expected),
             'missing write readback observation')
     observed_keys = set()
@@ -147,11 +179,17 @@ def validate_write_ledger(row, entities):
                 and isinstance(observation.get('key'), str), 'invalid write readback key')
         key = observation['entity'], observation['key']
         acknowledged_write = expected.get(key)
-        require(key not in observed_keys and acknowledged_write is not None, 'duplicate/foreign readback key')
-        expected_observation = {'entity': key[0], 'key': key[1], 'expected_identity': acknowledged_write['identity'],
-                                'expected_sha256': acknowledged_write['value_sha256'], 'observed_type': 'str',
-                                'observed_sha256': acknowledged_write['value_sha256'],
-                                'matching_unconfirmed_identities': []}
+        require(key not in observed_keys and (acknowledged_write is not None or key in absent),
+                'duplicate/foreign readback key')
+        if acknowledged_write is None:
+            # The key's only write was refused, so it was never written.
+            expected_observation = {'entity': key[0], 'key': key[1], 'expected_identity': None,
+                                    'expected_sha256': None, 'observed_type': 'NoneType', 'observed_sha256': None}
+        else:
+            expected_observation = {'entity': key[0], 'key': key[1], 'expected_identity': acknowledged_write['identity'],
+                                    'expected_sha256': acknowledged_write['value_sha256'], 'observed_type': 'str',
+                                    'observed_sha256': acknowledged_write['value_sha256']}
+        expected_observation.update(matching_unconfirmed_identities=[], matching_refused_identities=[])
         require(observation == expected_observation, 'write readback identity/body mismatch')
         observed_keys.add(key)
 
@@ -231,6 +269,7 @@ def validate_rows(rows, family, args, entities):
         require(row['attempt_latency'] == latency_summary(row['attempt_latency_us'])
                 and row['success_latency'] == latency_summary(row['success_latency_us']), 'latencies differ from raw samples')
         require(math.isclose(row['requests_per_second'], row['successful_requests'] / row['elapsed_seconds'], rel_tol=1e-10), 'rate accounting mismatch')
+        validate_refusals(row)
         if family == 'queue':
             validate_queue_ledger(row, entities)
             require(row['acknowledged_messages'] == row['successful_requests'] * 8 == row['delivered_messages']
@@ -333,7 +372,7 @@ def record_load_evidence(case_dir, record):
         require(json.loads(index.read_text()) == rows, 'window index differs from retained load log')
     else:
         save(index, rows)
-    record['windows'] = [{key:value for key,value in row.items() if key not in ('attempt_latency_us','success_latency_us','attempted_batches')} for row in rows]
+    record['windows'] = [{key:value for key,value in row.items() if key not in ('attempt_latency_us','success_latency_us','refusal_latency_us','attempted_batches')} for row in rows]
     # Unmeasured setup retries of idempotent seeding remain visible evidence.
     record['setup'] = [json.loads(line.removeprefix('PRIMITIVE_SETUP ')) for line in log_path.read_text().splitlines()
                        if line.startswith('PRIMITIVE_SETUP ')]
@@ -438,6 +477,8 @@ def case(args, engine, report, family, mode, config, token):
             common += ['-e', f'CELLAR_PERF_MAX_CALLBACKS={args.max_callbacks}']
         if args.max_parallel_apply is not None and mode.startswith('raft-'):
             common += ['-e', f'CELLAR_PERF_MAX_PARALLEL_APPLY={args.max_parallel_apply}']
+        if args.operation_deadline_ms is not None and mode.startswith('raft-'):
+            common += ['-e', f'CELLAR_PERF_OPERATION_DEADLINE_MS={args.operation_deadline_ms}']
         if args.sql_workers is not None and mode.startswith('raft-'):
             common += ['-e', f'CELLAR_PERF_SQL_WORKERS={args.sql_workers}']
         for i in range(1, 4):
@@ -598,6 +639,7 @@ def run(args):
     layouts = {family: population(family, args) for family in args.families}
     require(args.max_parallel_apply is None or all(1 <= args.max_parallel_apply <= layout['groups'] for layout in layouts.values()),
             'invalid Raft parallel apply')
+    require(args.operation_deadline_ms is None or 250 <= args.operation_deadline_ms <= 5000, 'invalid Raft operation deadline')
     args.output = args.output.resolve()
     args.output.mkdir(mode=0o700)
     token, access, secret = secrets.token_hex(32), secrets.token_hex(10), secrets.token_hex(32)
@@ -633,6 +675,7 @@ def run(args):
                          'lease_trace':args.lease_trace,'version_clock_trace':args.version_clock_trace,
                          'raft_max_callbacks':args.max_callbacks,
                          'raft_max_parallel_apply':args.max_parallel_apply,
+                         'raft_operation_deadline_ms':args.operation_deadline_ms,
                          'raft_sql_workers':args.sql_workers,
                          'seconds':args.seconds,'warmup_seconds':args.warmup,'repetitions':args.repetitions,'concurrency':args.concurrency},
               'compiler':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/raft-rustc.txt'),
@@ -679,6 +722,7 @@ if __name__ == '__main__':
                         help='also record debug events for this tracing target on Raft nodes (repeatable)')
     parser.add_argument('--max-callbacks', type=int, help='override Raft native-callback slots per node (default: the controller default of 2)')
     parser.add_argument('--max-parallel-apply', type=int, help='override concurrent group applies per Raft node (default: every group)')
+    parser.add_argument('--operation-deadline-ms', type=int, help='override the Raft nodes\' actor operation deadline, 250-5000 ms (default: 5000)')
     parser.add_argument('--sql-workers', type=int, help='override Raft SQL worker threads per node, 1-4 (default: one)')
     parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')
     parser.add_argument('--cells', type=int, help='logical Raft cells per case; Queue uses half as many queues plus their dead letters')

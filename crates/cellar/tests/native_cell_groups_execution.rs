@@ -767,6 +767,22 @@ async fn rooted_shared_group_fair_admission() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn settlement_finish_returns_credit_before_delivery() -> Result<()> {
+    for rooted in [false, true] {
+        runtime_fixture::sql_settlement_delivery(rooted, false).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn settlement_reconcile_returns_credit_before_delivery() -> Result<()> {
+    for rooted in [false, true] {
+        runtime_fixture::sql_settlement_delivery(rooted, true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn sql_admission_refusal_observations_preserve_execution_boundary() -> Result<()> {
     for rooted in [false, true] {
         runtime_fixture::admission_refusal_observations(rooted).await?;

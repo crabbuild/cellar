@@ -32,6 +32,56 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 settlement delivery and original-budget proof
+
+The follow-up starts from merged main `ad923c512` (#204). Runtime `ac76fbbae`
+repairs a shared SQL completion race: a finish/reconciliation reply could wake
+its caller before the sender dropped its writer lease and reserved completion
+lane. An immediate successor could therefore observe capacity still occupied
+after consuming the terminal result. Physical cleanup had already joined; the
+late refund was in reply delivery, not the durability proof.
+
+Two new public-boundary regressions pause the actual SQL sender inside its
+receiver's wake, consume the actual finish/reconciliation result, and inspect
+capacity before allowing the sender to return. Both fail on the unchanged
+merged runtime: one active cell and one completion reservation remain, although
+the dropped result's retained bytes are zero. The tests do not sleep before the
+capacity assertion or retry admission to hide the cut. They exercise both image
+modes after the repair; the red runs stop at their first, materialized failure.
+The repair releases the joined cleanup task, writer lease and completion slot
+before sending the reply. Result bytes retain their separate charge until the
+receipt is dropped. Cleanup, typed failures, authority checks and cancellation
+ownership are preserved.
+
+The independent buffered diagnostic reuses the original four-profile RustFS
+HTTP/service/generated-RPC driver and its compound three-call request under the
+original five-second deadline. On unchanged runtime `4ffd01cdd`, all four
+profiles pass (87.16 s), with 1,042,746 trace bytes and no buffer loss. The
+extent/S3 binding span is 1,569 ms, including 253/291/308-ms source-proof steps
+and no measurable writer-resume delay. This diagnostic excludes the final
+source output proof from that span. It neither identifies the prior timeout's
+cause nor waives the failed `verified-10` campaign. Whole-profile archive retry
+counts also include the intentional outage and cannot establish foreground cost.
+
+The source-frozen optimized build of `ac76fbbae` passes (914.93 s), with freshly
+verified normal-library SHA-256
+`62323a7d4dedaba1cab804d669ffa885f955e6009fc89eff036961b11fbe7d29`.
+Both unchanged forced-wake regressions now pass both image modes: finish in
+3.30 s and reconciliation in 3.74 s. Strict Clippy passes for the library and
+six affected integration targets. The serial execution target, namespace/Fleet
+controls and original memory and real-RustFS drivers are in progress.
+No request identity, call, assertion, deadline, archive
+proof or ambiguity rule is changed. The red records, verified normal-library
+hash, frozen executables, buffered trace and original failed roots remain in
+the checkout-owned `CG-17-proof-admission-20261128-02` qualification directory
+on the workspace volume.
+
+Next close the original-budget gate on the repaired source, then the remaining
+startup/election and apply-admission outcomes. Full primitive API/provider and
+managed-recovery coverage, independent Linux voters, load, crash and disk loss
+remain required before default cutover and legacy removal. No full CG-17 case
+is accepted by these focused regressions.
+
 ### CG-17 HTTP, service and generated RPC adapters
 
 On 2026-11-28 the follow-up starts from main `1c8431a9c` (#203). A frozen
@@ -52,7 +102,7 @@ known fixture blocker, leaving exactly the original one application slot/item. T
 apply cut, original deadlines, overflow refusal, command identity, callback counts,
 stale-authority observations and receipt/replica assertions remain required.
 
-The adapter candidate is published in [draft PR #204](https://github.com/crabbuild/cellar/pull/204)
+The adapter delivery is merged in [PR #204](https://github.com/crabbuild/cellar/pull/204)
 and delivers bounded `Context::fetch`, declared service Fetch
 and Worker RPC, and generated typed cell clients/routers. External calls use the
 existing invocation-owned checkpoint/proof, original deadline, parked I/O and
@@ -196,7 +246,8 @@ failed roots remain under `CG-17-http-rpc-20261128-01` on the workspace volume.
 Full CG-17 acceptance, live streams/WebSockets, the complete managed-transition
 and recovery matrix, independent Linux voters, load and disk-loss qualification,
 default cutover and legacy removal remain gated. This focused follow-up does not
-close any of the 32 formal acceptance cases. PR #204 remains draft.
+close any of the 32 formal acceptance cases. PR #204 is now merged; the
+completion-race follow-up is tracked above on its own runtime source.
 
 ### CG-17 retirement, retained endpoints and seed expiry
 
@@ -23860,9 +23911,248 @@ updated origin-refusal cases. `native_cell_groups_execution` passes 294 of 297,
 leaving only the three outdated-premise cases, and strict all-target Clippy
 passes.
 
+## Execution premises, read saturation and merged-route queries — 2026-11-28
+
+Source: main `1c8431a9c` (#203) with this change. The five failures left by the
+triage above are closed. Main's #204 closed three of them with its own fixture,
+which this branch keeps after merging main:
+
+- **Expired SQL dequeue and retained pending producer (three cases):
+  superseded by #204.** Since #174, physical apply runs outside the SQL worker,
+  so a held apply no longer delays other SQL work. This branch first rewrote
+  the three fixtures to hold a registered query on the cell's worker instead.
+  Main's #204 then repaired the same cases with an equivalent callback-worker
+  cut: a real immutable SQL query callback holds the worker, with one extra
+  queue slot and retained-operation item reserved for it (see
+  [CG-17 HTTP, service and generated RPC adapters](#cg-17-http-service-and-generated-rpc-adapters)).
+  Merging main keeps that fixture and drops this branch's rewrite, including
+  its shared `replace_pool` move.
+- **Saturated query peer: destination refusal accepted.** The held
+  destination's SQL worker queue (`queue_per_worker` 4) admits three requests
+  behind the held query. Requests beyond it receive the destination's signed
+  `Overloaded` refusal before any callback runs. Three isolated runs observed
+  31–37 transport refusals, exactly 3 expirations and 24–30 signed destination
+  refusals. The test now accepts that definite refusal; its transport-saturation,
+  expiry and no-execution assertions are unchanged.
+- **Split/merge under writes: queries follow a superseded route.** After the
+  merge, a cached native handle's linearizable read for a former child returned
+  `NotReady` within milliseconds on every attempt until its 5-second deadline.
+  The failure reproduced alone, so it is not host contention. #167 maps the
+  trusted directory's stale placement (`Fenced` for an unselected history) to
+  `NotReady` in `refresh_managed_router`. Mutation selection refreshes its route
+  on that outcome, but query routing returned it, or retried the superseded
+  route until its attempt bank was spent. Query routing now refreshes the cell's
+  route once on a stale placement, without replenishing the deadline or attempt
+  bank, and continues on the selected successor. If the directory still selects
+  the same history, as while a recovery or transition publishes, the read reports
+  the transient `NotReady` it did before. Explicit replica plans keep their plan.
+  Other refresh errors and `NotFound` handling are unchanged. Without a stale
+  placement every query path behaves as on main.
+
+A wider in-process run then found six `native_cell_groups_routing_optimization`
+failures. All six reproduce on main `1c8431a9c` without this change, and the
+four `Transport(Protocol)` and endpoint cases also fail on `f2a148bf1`,
+`a60ec71aa` and `4ea355ce1`:
+
+- **Four advice cases: stale fixture framing.** `wire_advice_preserves_admission`,
+  `untrusted_tls_advice_cannot_grant_authority`,
+  `superseded_boot_advice_cannot_change_route` and
+  `removed_member_advice_cannot_grant_authority` answer through an independent
+  faulty TLS peer. #174 added the required `kind` field to the query lane's
+  response header; the fixture last changed in #167 without it, so the real
+  client rejected every faulty reply as `Protocol` before inspecting its advice.
+  The fixture now sends `kind` in the production field order. All four pass on
+  main; the wire case records all 60 evidence rows in isolation.
+- **Unrelated endpoint during an in-flight command: probe accounting.** #186 lets
+  an outbound node inspection start one bounded endpoint discovery. The test's
+  own `inspect_peer_node` wait, which races the released NodeView installation,
+  therefore added one endpoint demand refresh and one discovery owner to the
+  command's routing ledger (`[1, 1, 0, 0, 1, 1, 0]` on every source tested). The
+  test now measures the probe separately: the probe may start at most one
+  bounded discovery and no command work, and the command's own work still
+  matches the original oracle exactly.
+- **`read_preferences_preserve_proof` (RO-10): leader-first strong reads.** It
+  passes on `a60ec71aa` and fails from #201, which puts the local replica first
+  for every automatic query. RO-10 and [the read-selection table](tikv-informed-optimization.md#7-read-selection-and-barrier-amortization)
+  prefer the leader for linearizable reads, while #201's two execution cases
+  expected a follower origin's linearizable read to be served locally. The chosen
+  contract is leader-first for linearizable automatic reads; other consistencies
+  keep the active local replica first, and the [workflow contract](workflow-durability.md)
+  now says so. The two execution cases start on the observed leader, as the
+  existing blocked-local cuts already do, so their first held callback stays
+  local and the failover or refresh lane still reaches a peer. Their progress,
+  attempt and join oracles are unchanged.
+
+The wider run of every in-process cell-group target also found failures that
+this change does not cause or fix:
+
+- **Nine `native_cell_groups_primitives` cases that hold a group apply or private
+  preparation behind a filesystem fault hook** (`applied_rpc_checkpoint_does_not_wait_for_unrelated_group_apply`,
+  `cancelled_private_preparation_keeps_physical_custody_until_close_joins`,
+  `failed_private_image_tasks_join_and_fence_rpc_owners`,
+  `new_rpc_preparation_overlaps_unrelated_group_apply`, both
+  `one_sql_worker_prepares_during_*_group_apply` cases,
+  `private_image_preparation_releases_the_single_sql_worker`,
+  `proven_rpc_continuation_does_not_wait_for_unrelated_group_apply` and
+  `registered_image_preparation_releases_the_single_sql_worker`). All nine fail on
+  main; six also fail on `623eac80b`, and the two representatives also fail on
+  `5ae2b21f4` (#174) on this host. Five end in `deadline elapsed`; in the
+  preparation cases that is the wait for the held apply to report entry, which
+  suggests the hook no longer engages. They are not diagnosed here.
+- **Three flaky cases.** `outbox_claim_and_intent_share_the_first_source_proof`
+  (a definite `Overloaded` SQL refusal) and `filesystem_archive_outage_movement_and_park_wake`
+  (`NotReady` after park) fail intermittently on both main and this source.
+  `unrelated_follower_keeps_leader` fails one of three main runs with the same
+  `[1, 1, 0, 0, 1, 1, 0]` endpoint-work delta seen on this source: an endpoint
+  demand refresh and discovery owner land in the command's ledger after the
+  test's old-boot inspection, which also points at #186 discovery timing.
+- **Managed CLI deadline cases under load.** The bootstrap transition cases and
+  two `native_cell_groups_managed` cases failed only in full-target runs while the
+  host's load average was 17–31 on 12 cores from unrelated workloads. They pass
+  in isolation on both sources. In one failing published-disaster run on this
+  source, instrumentation showed the new stale-placement path did not run.
+
+Checks on this source: `native_cell_groups_execution` passes 297 of 297 (2
+ignored); reads 18/18, public 8/8 and the 169 wire and cell-group library tests
+pass. `split_merge_under_writes` passes in both image modes in isolation (127 and
+132 seconds). `native_cell_groups_routing_optimization` passes 22 of 24, with only
+RO-10 and the flaky follower case above failing. Full-target transition, disaster
+and managed runs fail only the load-sensitive cases above; each passes in
+isolation. Formatting, layout, native dependencies, documentation and strict
+all-target Clippy pass. No real-RustFS or Colima case ran.
+
+## Leader-first verification, real RustFS and parallel apply by default — 2026-11-28
+
+Source: PR #205 at `772f32b4c`, after leader-first strong reads (`544df24e3`).
+
+**Leader-first strong reads.** Linearizable automatic reads keep the candidate
+plan's leader first, with trusted followers as fallbacks inside the same
+deadline and attempt bank (RO-10). After the change, `native_cell_groups_reads`
+passes 18 of 18, `native_cell_groups_execution` passes 297 of 297 (2 ignored)
+and `read_preferences_preserve_proof` passes. An isolated follower's strong read
+now tries the unreachable leader first and receives the definite read-transport
+refusal `Query(Unavailable)` instead of a local quorum deadline;
+`minority_strong_read_refused` accepts either refusal, and no replica serves
+the read.
+
+**Real RustFS.** The Colima VM's retained volumes (about 33 GB) were removed and
+the owned RustFS backend restarted. Six managed suites pass on this source:
+
+| Suite | Cases | Seconds |
+| --- | --- | --- |
+| `managed-liveness` | `rustfs_managed_archive_maintenance_stop_return_and_resume`, `rustfs_managed_s3_seed_refusal_and_source_failover` | 211 |
+| `managed-joint-restart` | `rustfs_managed_joint_seed_owner_restart_settles_original_debit`, `rustfs_managed_joint_replacement_restart_settles_original_debit` | 73 |
+| `managed-ingress` | `rustfs_managed_native_axum_read_write_and_retained_restart`, `rustfs_managed_cold_router_returns_after_all_birth_voters_retire` | 145 |
+| `managed-standby` | `rustfs_managed_s3_group_replacement_and_joined_restart`, `rustfs_registered_standby_refuses_quorumless_s3_activation` | 61 |
+| `managed-lifecycle` | `rustfs_managed_group_lifecycle` | 69 |
+| `managed-shutdown-retirement` | `rustfs_shutdown_removed_member_joins_held_archive`, `rustfs_rooted_shutdown_removed_member_joins_held_archive` | 19 |
+
+`rustfs_managed_seeding_source_restarts_settle_original_debit` also passes
+alone (47 s). The two S3 movement cases that [an earlier priority list](remaining-work.md)
+names, seeding-source restarts and seed refusal with source failover, therefore
+still pass on this source, as they did in the
+[2026-11-27 scoped passes](#cg-13-managed-recovery-scoped-passes--2026-11-27).
+`managed-transition` failed twice at `rustfs_managed_split_plan`, on the managed
+CLI's invocation deadline for `transition prepare`, while host load was 18–30
+on 12 cores. It is not qualified here.
+
+**Parallel apply by default.** `raft_limits::shared` now sets
+`max_parallel_apply` to the node's group capacity, so the perf and daemon
+shared limits apply all of a node's groups in parallel. `--max-parallel-apply`
+(`CELLAR_PERF_MAX_PARALLEL_APPLY`) still restores the old one-group limit for
+matched comparisons. Deployments that copied the one-per-worker setting should
+be reviewed.
+
+**Merged with main.** After #204 merged, this branch merged main (`2307d47c1`)
+and kept #204's callback-worker fixture for the three superseded cases. On the
+merged tree, formatting, layout, native dependencies and documentation checks
+pass, as does strict Clippy for the five test targets that compile the resolved
+fixtures. `native_cell_groups_reads` passes 18 of 18 and the six routing fixture
+cases pass. `native_cell_groups_execution` passed 296 of 297 at host load 25–42:
+`shared_remote_queries_bind_cell_versions_and_gateway_owners` received a remote
+query's `Transport(Query(Overloaded))` refusal. It passes three of three
+isolated runs at load 10–15, so it is recorded as load-sensitive.
+
+## Definite refusals in the primitive load harness — 2026-11-28
+
+Source: PR #205 at `84b5a95c3`, image
+`sha256:182d07e8869eca36b541713ad5c68ae54cd5e0ef681e49c45291034b3dd11f62`,
+measured before the merge above. #204 does not change the command dispatch,
+command transport or SQL ingress paths measured here.
+
+**Harness.** The comparison load client recorded every non-200 reply as an
+unconfirmed write and stopped that worker, so a definite `Overloaded` counted as
+an ambiguous outcome. The application now answers `{"outcome":"refused"}` only
+when the failure carries a public `CellBindingCallError` and every such call in
+it reports `ambiguous == false`. A command's ambiguity is set when it enters SQL
+staging and never cleared, and a response waiter's own expiry is always
+ambiguous, so a definite call never entered SQL. The client resends the same
+request, with the same identity and ingress node, after a bounded 2–64 ms
+backoff, until it is acknowledged or the window ends. Latency still runs from
+the first try; each refused try's latency is kept. A write still refused when
+the window ends is listed as refused rather than as an attempt, and readback
+must show the key's latest acknowledgement, or no value when it has none. A
+refused Queue batch must not be delivered. `--operation-deadline-ms` shortens
+the Raft nodes' five-second operation deadline, which bounds each binding call,
+so a group's settle estimate can reach it.
+
+**Which deadline refusals are definite.** From the source:
+
+- A write whose ingress is its group's leader is refused before preparation,
+  with its ambiguity still clear, so the binding call is definite.
+- The second check, after preparation, seals the preparation with an exact
+  cancellation proof, but staging has already made the command ambiguous. The
+  call reports an unknown outcome.
+- A forwarded write's destination switches its reply disposition to
+  `AdmittedOrUnknown` as soon as its controller admits the invocation
+  (`command_cell_transport.rs`), before `run_at`'s settle check, so either
+  refusal arrives as an unconfirmed reply. Reconciliation of a public command is
+  receipt-only: it finds no receipt, holds the request until its deadline and
+  returns the original ambiguous error.
+
+**Measurement.** SQL Raft quorum at C16 on the owned Colima VM: three
+1-vCPU/2-GiB voters, three groups, real RustFS, a 5-second warmup and 30-second
+windows. Other workloads kept host load at 12–20 on 12 cores, so throughput is
+about a quarter of the quiet-host record; only outcome classes are compared. An
+earlier attempt overlapped this checkout's own merge-verification build (load
+25–42). All three nodes self-fenced when their RustFS node-lease renewals
+missed their bound, so it is discarded.
+
+| Operation deadline | Leader deadline refusals | Definite, retried and acknowledged | Unconfirmed forwarded replies | Ambiguous `Overloaded` | Ambiguous `DeadlineExceeded` | Workers ended ambiguous |
+| --- | --- | --- | --- | --- | --- | --- |
+| 5000 ms (default) | 0 | 0 | 0 | 0 | 0 | 0 of 16 |
+| 1000 ms | 14 | 8 | 6 | 6 | 10 | 16 of 16 (write window) |
+| 500 ms | 12 | 2 | 9 | 10 | 0 | 10 of 16 (warmup window) |
+
+At the default deadline the warmup and write windows verified exactly (1,390
+writes, p99 1,031 ms). The read window failed on one `Overloaded` read among
+42,034, the C16 read-admission refusal [remaining work](remaining-work.md)
+already lists. Every refusal classified as definite was retried with its
+original identity and then acknowledged; none remained refused when a window
+ended. The 500 ms warmup's readback matched all 42 acknowledged keys. The
+1000 ms write window's readback stopped when its first probe met the shortened
+deadline.
+
+The node counters match the source reading. Every leader-local refusal before
+preparation was definite. Every forwarded refusal produced an unconfirmed reply
+and an ambiguous write. In the 500 ms run one leader-local refusal after
+preparation was sealed but still reported ambiguous. With balanced leaders,
+about two-thirds of writes are forwarded. Under this overload the
+deadline-aware refusal therefore does not yet give most callers the definite
+`Overloaded` that the [runtime contract](../../../../crates/cellar/durability/raft/cell_groups/README.md)
+describes. The `DeadlineExceeded` outcomes are writes the estimate admitted
+that then outlived the deadline.
+
+Two runtime changes would make both refusals definite; neither is made here:
+the destination would report a controller-delivered non-ambiguous error as
+`RejectedBeforeAdmission`, and an exactly sealed preparation would restore the
+invocation's earlier ambiguity, as a remote rejection already does. Evidence:
+`r6-d5000`, `r6-d1000` and `r6-d500` under this checkout's ignored
+`.cellar/primitive-comparison/`.
+
 ## Wide populations on three constrained voters — 2026-11-28
 
-Scope: main `1c8431a9c` plus the uncommitted changes below, measured with the
+Scope: main `1c8431a9c` plus the changes below, measured with the
 constrained comparison topology (three node containers at 1 vCPU / 2 GiB / no
 swap, RustFS and the load client on separate 1-vCPU / 2-GiB containers) in an
 owned 6-CPU / 12-GiB Colima VM on the internal SSD. The host was heavily

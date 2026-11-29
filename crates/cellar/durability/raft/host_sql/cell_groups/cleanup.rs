@@ -166,6 +166,13 @@ impl Retiring {
             crate::raft::execution::storage(anyhow::anyhow!("private cleanup completion: {error}"))
         });
         self.timer.finish(result.is_ok());
+        // The receiver may run immediately inside send's wake. Physical
+        // cleanup is joined here; return the writer and progress-lane custody
+        // before making its settlement visible, not when this frame returns.
+        // The result keeps its independently charged output bytes until drop.
+        drop(self.task);
+        drop(self._lease);
+        drop(self._slot);
         if matches!(closure, rpc::Closure::Graceful) {
             let _ = self.reply.send(result);
         }

@@ -34,6 +34,26 @@ def require(condition, message):
         raise ValueError(message)
 
 
+class Refused(Exception):
+    """The application proved this attempt never entered SQL; it cannot commit."""
+
+
+def refusal(status, body):
+    """Only the application's typed pre-entry proof is a definite refusal."""
+    if status != 503:
+        return False
+    try:
+        reply = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(reply, dict) and reply.get('outcome') == 'refused'
+
+
+def backoff(tries):
+    """Bounded exponential spacing between retries of one refused write."""
+    return min(.002 * 2 ** min(tries - 1, 5), .064)
+
+
 class Client:
     def __init__(self, hosts, token):
         self.connections = [http.client.HTTPConnection(host, timeout=7) for host in hosts]
@@ -51,13 +71,22 @@ class Client:
         response = connection.getresponse()
         body = response.read(64 * 1024 * 1024 + 1)
         require(len(body) <= 64 * 1024 * 1024, 'response observer bound exceeded')
-        require(response.status == 200, f'HTTP {response.status}: {body[:2048].decode(errors="replace")}')
+        detail = f'HTTP {response.status}: {body[:2048].decode(errors="replace")}'
+        if refusal(response.status, body):
+            raise Refused(detail)
+        require(response.status == 200, detail)
         return json.loads(body)
 
 
 def value_for(identity):
     digest = hashlib.sha256(identity.encode()).hexdigest()
     return digest * 4  # Exactly 256 ASCII payload bytes in every durability mode.
+
+
+def matching(writes, entity, key, digest):
+    """Identities among unacknowledged writes whose value a readback observed."""
+    return [item['identity'] for item in writes
+            if item['entity'] == entity and item['key'] == key and item['value_sha256'] == digest]
 
 
 def latency_summary(micros):
@@ -114,6 +143,7 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
     def worker(worker_id):
         client = Client(hosts, token)
         attempts, successful, failures, expected, batches = [], [], [], {}, {}
+        refusals, refused = [], []
         sequence = 0
         barrier.wait()
         try:
@@ -130,34 +160,56 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
                     batches[identity] = messages
                 if phase == 'read':
                     request['key'] = 'readseed'
-                entered = time.monotonic_ns()
-                try:
-                    reply = client.request(worker_id + sequence, 'read' if phase == 'read' else 'write', request)
-                    if phase == 'read':
-                        require(reply == value_for('readseed'), f'{family} read returned an unexpected value')
-                    else:
-                        require(reply is True, 'mutation result was not acknowledged')
-                    elapsed = (time.monotonic_ns() - entered) // 1000
-                    successful.append(elapsed)
-                    if family == 'queue':
-                        for message in messages:
-                            expected[message['id']] = hashlib.sha256(message['value'].encode()).hexdigest()
-                    elif phase != 'read':
-                        expected[(entity, key)] = (identity, value)
-                except Exception as error:
-                    finished = time.monotonic_ns()
-                    elapsed = (finished - entered) // 1000
-                    failures.append({'worker': worker_id, 'sequence': sequence, 'entity': entity,
-                                     'ingress_node': (worker_id + sequence) % len(hosts) + 1,
-                                     'finished_unix_ms': time.time_ns() // 1_000_000,
-                                     'finished_window_us': (finished - started_ns) // 1000,
-                                     'identity': identity, 'error': str(error), 'mutation_outcome': 'unconfirmed' if phase != 'read' else 'read_failed'})
-                    attempts.append(elapsed)
+                # Latency runs from the first try, so refused tries and their
+                # backoff remain part of the logical request they delayed.
+                entered = tried = time.monotonic_ns()
+                tries, outcome = 0, None
+                while outcome is None:
+                    try:
+                        reply = client.request(worker_id + sequence, 'read' if phase == 'read' else 'write', request)
+                        if phase == 'read':
+                            require(reply == value_for('readseed'), f'{family} read returned an unexpected value')
+                        else:
+                            require(reply is True, 'mutation result was not acknowledged')
+                        outcome = 'acknowledged'
+                    except Exception as error:
+                        finished = time.monotonic_ns()
+                        if isinstance(error, Refused) and phase != 'read':
+                            # The refused try never entered SQL, so the same write
+                            # may be sent again to the same ingress until the window ends.
+                            refusals.append((finished - tried) // 1000)
+                            tries += 1
+                            if time.monotonic() < deadline[0]:
+                                time.sleep(backoff(tries))
+                                tried = time.monotonic_ns()
+                                continue
+                            outcome = 'refused'
+                            batches.pop(identity, None)
+                            refused.append({'worker': worker_id, 'sequence': sequence, 'entity': entity, 'key': key,
+                                            'identity': identity,
+                                            'value_sha256': hashlib.sha256(value.encode()).hexdigest(),
+                                            'tries': tries, 'error': str(error)})
+                        else:
+                            outcome = 'failed'
+                            failures.append({'worker': worker_id, 'sequence': sequence, 'entity': entity,
+                                             'ingress_node': (worker_id + sequence) % len(hosts) + 1,
+                                             'finished_unix_ms': time.time_ns() // 1_000_000,
+                                             'finished_window_us': (finished - started_ns) // 1000,
+                                             'identity': identity, 'error': str(error), 'mutation_outcome': 'unconfirmed' if phase != 'read' else 'read_failed'})
+                            attempts.append((finished - entered) // 1000)
+                if outcome != 'acknowledged':
                     break  # Never replace an unknown mutation with a fresh-ID retry.
+                elapsed = (time.monotonic_ns() - entered) // 1000
+                successful.append(elapsed)
+                if family == 'queue':
+                    for message in messages:
+                        expected[message['id']] = hashlib.sha256(message['value'].encode()).hexdigest()
+                elif phase != 'read':
+                    expected[(entity, key)] = (identity, value)
                 attempts.append(elapsed)
         finally:
             client.close()
-        return attempts, successful, failures, expected, batches
+        return attempts, successful, failures, expected, batches, refusals, refused
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = [executor.submit(worker, i) for i in range(concurrency)]
         start = time.monotonic()
@@ -171,12 +223,17 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
     errors = [error for result in results for error in result[2]]
     expected = {key: value for result in results for key, value in result[3].items()}
     batches = {key: value for result in results for key, value in result[4].items()}
+    refusals = [latency for result in results for latency in result[5]]
+    refused = [write for result in results for write in result[6]]
+    # A write still refused when the window ended is neither an attempt nor
+    # unconfirmed: it never entered SQL. Each refused try keeps its latency.
     row = {'phase': phase, 'prefix': prefix, 'concurrency': concurrency, 'requested_seconds': seconds,
            'elapsed_seconds': elapsed, 'attempts': len(attempts), 'successful_requests': len(successful),
            'errors': errors, 'requests_per_second': len(successful) / elapsed,
            'attempt_latency_us': attempts, 'success_latency_us': successful,
            'attempt_latency': latency_summary(attempts), 'success_latency': latency_summary(successful),
-           'verified': False}
+           'refusals': len(refusals), 'refusal_latency_us': refusals, 'refusal_latency': latency_summary(refusals),
+           'refused_writes': refused, 'verified': False}
     if family == 'queue':
         # Record the producer ledger before any verification I/O can fail.
         row.update(acknowledged_messages=len(expected), acknowledged_message_hashes=expected,
@@ -186,7 +243,7 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
                    queue_metrics_probe_complete=False, queue_settlement_verified=False)
     elif phase != 'read':
         row.update(producer_workers=[{'worker': worker, 'attempts': len(result[0]),
-                                      'acknowledged': len(result[1])}
+                                      'acknowledged': len(result[1]), 'refused': len(result[6])}
                                      for worker, result in enumerate(results)],
                    acknowledged_writes=[{'entity': entity, 'key': key, 'identity': identity,
                                          'value_sha256': hashlib.sha256(value.encode()).hexdigest()}
@@ -247,20 +304,25 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
             require(all(metric['backlog'] == 0 and metric['dead'] == 0 for metric in metrics), 'Queue backlog or dead-letter messages remain')
             row['queue_settlement_verified'] = True
         elif phase != 'read':
-            for index, ((entity, key), (identity, value)) in enumerate(expected.items()):
+            # Every acknowledged key must show its latest acknowledgement, which
+            # also excludes a later refused write. A key whose only write was
+            # refused must still be absent.
+            probes = [(entity, key, identity, value) for (entity, key), (identity, value) in expected.items()]
+            probes += [(item['entity'], item['key'], None, None) for item in refused
+                       if (item['entity'], item['key']) not in expected]
+            for index, (entity, key, identity, value) in enumerate(probes):
                 row['readback_probe_pending'] = {'entity': entity, 'key': key,
                                                 'expected_identity': identity}
                 observed = client.request(index + 1, 'read', {'entity': entity, 'key': key})
                 observed_hash = hashlib.sha256(observed.encode()).hexdigest() if isinstance(observed, str) else None
                 observation = {'entity': entity, 'key': key, 'expected_identity': identity,
-                               'expected_sha256': hashlib.sha256(value.encode()).hexdigest(),
+                               'expected_sha256': None if value is None else hashlib.sha256(value.encode()).hexdigest(),
                                'observed_type': type(observed).__name__, 'observed_sha256': observed_hash,
-                               'matching_unconfirmed_identities': [item['identity'] for item in row['unconfirmed_writes']
-                                   if item['entity'] == entity and item['key'] == key
-                                   and item['value_sha256'] == observed_hash]}
+                               'matching_unconfirmed_identities': matching(row['unconfirmed_writes'], entity, key, observed_hash),
+                               'matching_refused_identities': matching(refused, entity, key, observed_hash)}
                 row['readback_observations'].append(observation)
                 row['readback_probe_pending'] = None
-                row['readback_probe_complete'] = index + 1 == len(expected)
+                row['readback_probe_complete'] = index + 1 == len(probes)
                 require(observed == value, 'write readback mismatch: ' + json.dumps(observation, sort_keys=True))
             row['verified_keys'] = len(expected)
             row['readback_probe_complete'] = True
