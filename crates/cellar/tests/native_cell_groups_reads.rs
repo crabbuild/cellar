@@ -1548,6 +1548,13 @@ async fn saturated_query_peer_refuses_and_expires_queued_work() -> Result<()> {
                 overloaded += 1
             }
             Err(error) if read_deadline(&error) => expired += 1,
+            // Requests that reach the held destination beyond its bounded SQL
+            // queue get its signed refusal before any callback runs.
+            Err(error)
+                if matches!(
+                    error.as_ref(),
+                    CellDispatchError::Transport(TransportError::Query(CommandFailure::Overloaded))
+                ) => {}
             result => anyhow::bail!("unexpected queued response: {result:?}"),
         }
     }
