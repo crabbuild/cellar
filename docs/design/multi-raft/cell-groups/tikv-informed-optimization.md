@@ -225,8 +225,8 @@ reconciliation state until authoritative settlement.
    before entering SQL or proposal work.
 5. On a proven pre-admission refusal, apply the smallest typed repair and retry
    within the same invocation budget. A definite error that the destination's
-   controller delivers is such a proof: the command never entered SQL there, or
-   its preparation was sealed. Unknown leadership may use the existing bounded
+   controller delivers is such a proof: no SQL worker received the command
+   there, or its preparation was sealed. Unknown leadership may use the existing bounded
    candidate-probe path, coalesced per group/configuration.
 6. After possible admission, retain the original producer/reconciliation owner.
    Resolve its authoritative receipt or retry the same command under the existing

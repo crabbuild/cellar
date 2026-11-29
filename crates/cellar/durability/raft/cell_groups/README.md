@@ -30,8 +30,8 @@ generation changes cannot update its replacement. Advice cannot introduce a peer
 or address, grant membership or extend authority.
 
 A destination rejects an attempt it proves cannot commit: before controller
-admission, or afterwards with a definite delivered error, because the command
-never entered SQL there or its preparation was sealed. An authenticated
+admission, or afterwards with a definite delivered error, because no SQL worker
+received the command there or its preparation was sealed. An authenticated
 rejection can repair leadership and retry the same invocation within its
 original deadline and attempt bank. A lost reply retains ambiguity and the
 command's original identity. Incoming commands
@@ -926,6 +926,13 @@ are logical entry and admission ceilings, not physical engine file byte limits.
 
 New SQL commands reserve their bounded encoded envelope after duplicate lookup
 and before application callbacks. Enrollment reserves before initialization.
+A command refused before enqueue, by its cell's busy writer, either bank or a
+full worker queue, has entered no callback. A foreground command waits within
+its original deadline for that writer, or for released credit when its request
+fits the refusing bank. Otherwise the refusal returns at once and restores the
+invocation's earlier ambiguity, so a first attempt receives a definite refusal.
+An error that a worker returns after enqueue may follow application entry and
+stays ambiguous, as does any outcome at the response deadline.
 Prepared commands retain that lease through submission and shrink it to actual
 encoded bytes. Raft owners reserve inbound appends and local proposals before
 mutation, including prospective election and automatic configuration entries.
