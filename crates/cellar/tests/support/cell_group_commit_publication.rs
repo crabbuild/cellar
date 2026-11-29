@@ -47,7 +47,8 @@ pub(crate) async fn follower(rooted: bool) -> Result<()> {
             .context("committed follower apply")?;
         anyhow::ensure!(apply.ticket.position() == proposal.position);
         anyhow::ensure!(group.last_index()? >= proposal.position.index.get());
-        let commit_deferred = group.initial_state()?.hard_state.commit == before.position().index.get();
+        let commit_deferred =
+            group.initial_state()?.hard_state.commit == before.position().index.get();
         let root_unpublished = group.group_manifest()?.as_ref() == Some(&before);
         apply::install(&mut fixture, &cell, 1).await?;
         let (pool, applier) = fixture
@@ -64,13 +65,12 @@ pub(crate) async fn follower(rooted: bool) -> Result<()> {
         // commit observation, publishes both the commit and this follower root.
         let held_root = group.group_manifest()?.as_ref() == Some(&before);
         let held_commit = group.initial_state()?.hard_state.commit == before.position().index.get();
-        let held_apply =
-            fixture.runtimes[1]
-                .status(route.history)
-                .await?
-                .applied
-                .index
-                == before.position().index;
+        let held_apply = fixture.runtimes[1]
+            .status(route.history)
+            .await?
+            .applied
+            .index
+            == before.position().index;
         drop(release);
         fixture.drive(Some(proposal.position.index)).await?;
         anyhow::ensure!(group.initial_state()?.hard_state.commit == proposal.position.index.get());
@@ -103,11 +103,15 @@ pub(crate) async fn follower(rooted: bool) -> Result<()> {
             .await??;
         // Inspect while held, assert after releasing/joining the physical
         // owner so a failed oracle cannot strand the fixture's sync gate.
-        anyhow::ensure!(commit_deferred,
-            "follower commit metadata forced a separate sync before applied-root preparation");
+        anyhow::ensure!(
+            commit_deferred,
+            "follower commit metadata forced a separate sync before applied-root preparation"
+        );
         anyhow::ensure!(root_unpublished, "preparation published the follower root");
-        anyhow::ensure!(held_root && held_commit && held_apply,
-            "held root sync published follower commit or apply state");
+        anyhow::ensure!(
+            held_root && held_commit && held_apply,
+            "held root sync published follower commit or apply state"
+        );
         Ok::<_, anyhow::Error>(())
     })
     .await
