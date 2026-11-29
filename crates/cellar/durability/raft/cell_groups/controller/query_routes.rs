@@ -138,7 +138,9 @@ pub(super) async fn execute(
             .attempt(invocation, *member, options.clone(), permit.clone())
             .await;
         match result {
-            Ok(response) => return Ok(response),
+            Ok(Some(response)) => return Ok(response),
+            // An explicit plan cannot follow a successor; keep its plan.
+            Ok(None) => last = Some(superseded()),
             Err(error) if retryable(&error) => last = Some(error),
             Err(error) => return Err(error),
         }
@@ -170,34 +172,59 @@ pub(super) async fn execute(
             invocation.limit_attempt(attempt_timeout)?;
             return destination
                 .attempt(invocation, leader, options, permit)
-                .await;
+                .await?
+                .ok_or_else(superseded);
         }
     }
     Err(last.unwrap_or(Error::Invalid("empty query routing plan")))
 }
 
 impl Destination<'_> {
+    /// Refresh this group's managed router view. `Ok(false)` reports a stale
+    /// placement: a split, merge or move superseded the history, so no ticket
+    /// on its route can succeed until the invocation refreshes that route.
+    async fn refresh_router(
+        &self,
+        history: cellar_logic::cell_group::GroupHistory,
+        deadline: u64,
+    ) -> Result<bool, RuntimeError> {
+        use crate::raft::group_host::RouterRefreshOutcome;
+        match self
+            .transport
+            .refresh_cell_router(history, deadline)
+            .await?
+        {
+            RouterRefreshOutcome::Current => Ok(true),
+            RouterRefreshOutcome::StalePlacement => Ok(false),
+        }
+    }
+
+    /// `None` means the route was superseded.
     async fn router_members(
         &self,
         route: &cellar_logic::cell_group::GroupRoute,
         maximum: usize,
         deadline: u64,
         prefer_leader: bool,
-    ) -> Result<Vec<MemberId>, Error> {
+    ) -> Result<Option<Vec<MemberId>>, Error> {
         match self
             .transport
             .cell_query_candidates(route, maximum, None, None, prefer_leader)
         {
             Err(TransportError::UnknownGroup) => {
-                self.transport
-                    .refresh_managed_router(route.history, deadline)
+                if !self
+                    .refresh_router(route.history, deadline)
                     .await
-                    .map_err(Error::Runtime)?;
+                    .map_err(Error::Runtime)?
+                {
+                    return Ok(None);
+                }
                 self.transport
                     .cell_query_candidates(route, maximum, None, None, prefer_leader)
+                    .map(Some)
                     .map_err(Error::Transport)
             }
-            result => result.map_err(Error::Transport),
+            result => result.map(Some).map_err(Error::Transport),
         }
     }
 
@@ -219,7 +246,8 @@ impl Destination<'_> {
                 invocation.maximum_attempts(),
                 invocation.deadline_ms(),
             )
-            .await?;
+            .await?
+            .unwrap_or_default();
         if members.len() < 2 || ordinal >= invocation.maximum_attempts() {
             return self
                 .automatic_from(invocation, options, permit, None, 0, None)
@@ -310,13 +338,14 @@ impl Destination<'_> {
         }
     }
 
+    /// `None` means the route was superseded.
     async fn members(
         &self,
         invocation: &CellQueryInvocation,
         route: &cellar_logic::cell_group::GroupRoute,
         maximum: usize,
         deadline: u64,
-    ) -> Result<Vec<MemberId>, Error> {
+    ) -> Result<Option<Vec<MemberId>>, Error> {
         // Retained obsolete logs are physical debt, not serving replicas.
         let local = match self.runtime.log().cell_group(&route.history) {
             Ok(group)
@@ -332,7 +361,9 @@ impl Destination<'_> {
             Err(error) => return Err(Error::Runtime(RuntimeError::Storage(error))),
         };
         if let Some(local) = local {
-            self.local_members(invocation, route, local, false).await
+            self.local_members(invocation, route, local, false)
+                .await
+                .map(Some)
         } else {
             self.router_members(route, maximum, deadline, invocation.prefers_leader())
                 .await
@@ -397,7 +428,11 @@ impl Destination<'_> {
         options: CellSqlOptions,
         permit: Arc<admission::Retention>,
     ) -> Result<CellQueryResponse, Error> {
-        if self.local_destination(execution.attempt(), member).await? {
+        let is_local = self
+            .local_destination(execution.attempt(), member)
+            .await?
+            .ok_or_else(superseded)?;
+        if is_local {
             if !self
                 .shared
                 .groups
@@ -444,19 +479,24 @@ impl Destination<'_> {
             let history = route.history;
             let ordinal = usize::from(attempt.ordinal());
             let mut exhausted_router = false;
+            let mut superseded_route = false;
             if previous != Some(history) {
                 next_member = 0;
                 previous = Some(history);
             }
             let result = async {
-                let members = self
+                let Some(members) = self
                     .members(
                         invocation,
                         &route,
                         invocation.maximum_attempts(),
                         invocation.deadline_ms(),
                     )
-                    .await?;
+                    .await?
+                else {
+                    superseded_route = true;
+                    return Err(superseded());
+                };
                 if !members.is_empty() {
                     let index = next_member % members.len();
                     let member = members[index];
@@ -478,8 +518,11 @@ impl Destination<'_> {
                     invocation.limit_attempt(Duration::from_millis(
                         (remaining / tickets as u64).max(1),
                     ))?;
-                    self.attempt(invocation, member, options.clone(), permit.clone())
-                        .await
+                    let response = self
+                        .attempt(invocation, member, options.clone(), permit.clone())
+                        .await?;
+                    superseded_route = response.is_none();
+                    response.ok_or_else(superseded)
                 } else {
                     Err(Error::Runtime(RuntimeError::NotFound))
                 }
@@ -491,27 +534,38 @@ impl Destination<'_> {
                     if let Some(handoff) = handoff {
                         handoff.begin_routing();
                     }
-                    if exhausted_router {
+                    let stale = if superseded_route {
+                        true
+                    } else if exhausted_router {
                         // Try cached destinations first, including during an
                         // archive outage. Only an exhausted stale view needs
                         // fresh rooted discovery before the next read ticket.
-                        match self
-                            .transport
-                            .refresh_managed_router(history, invocation.deadline_ms())
-                            .await
-                        {
-                            Ok(()) | Err(RuntimeError::NotFound) => (),
+                        match self.refresh_router(history, invocation.deadline_ms()).await {
+                            Ok(current) => !current,
+                            Err(RuntimeError::NotFound) => false,
                             Err(error) => return Err(Error::Runtime(error)),
                         }
-                        // A selected successor can have completely different
-                        // members. Replan against a verified root without
-                        // replenishing the invocation's deadline or attempt bank.
-                        invocation.refresh().await?;
                     } else {
                         // A slow replica supplies no relocation evidence. Try
                         // the remaining trusted peers before requiring rooted
                         // discovery, including while the archive is unavailable.
                         invocation.retry().await?;
+                        invocation.validate_minimum().await?;
+                        continue;
+                    };
+                    // A selected successor can have completely different
+                    // members. Replan against a verified root without
+                    // replenishing the invocation's deadline or attempt bank.
+                    invocation.refresh().await?;
+                    // The directory no longer selects a stale history. If it
+                    // has not selected a successor either, as while a recovery
+                    // or transition publishes, its members cannot serve now.
+                    if stale
+                        && invocation
+                            .attempt()
+                            .is_some_and(|attempt| attempt.route().history == history)
+                    {
+                        return Err(superseded());
                     }
                     invocation.validate_minimum().await?;
                 }
@@ -520,32 +574,36 @@ impl Destination<'_> {
         }
     }
 
+    /// `None` means the route was superseded before this ticket was sent.
     async fn attempt(
         &self,
         invocation: &mut CellQueryInvocation,
         member: MemberId,
         options: CellSqlOptions,
         permit: Arc<admission::Retention>,
-    ) -> Result<CellQueryResponse, Error> {
+    ) -> Result<Option<CellQueryResponse>, Error> {
         let attempt = invocation
             .attempt()
             .ok_or(Error::Invalid("missing route"))?;
-        let is_local = self.local_destination(attempt, member).await?;
+        let Some(is_local) = self.local_destination(attempt, member).await? else {
+            return Ok(None);
+        };
         if is_local {
-            self.local(invocation, options, permit).await
+            self.local(invocation, options, permit).await.map(Some)
         } else {
             invocation
                 .execute_remote(self.transport, member)
                 .await
-                .map(CellQueryResponse::remote)
+                .map(|response| Some(CellQueryResponse::remote(response)))
         }
     }
 
+    /// `None` means the route was superseded.
     async fn local_destination(
         &self,
         attempt: &crate::raft::cell_groups::CellRouteAttempt,
         member: MemberId,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<bool>, Error> {
         let route = attempt.route();
         let history = route.history;
         let (is_local, router) = match self.runtime.log().cell_group(&history) {
@@ -568,12 +626,9 @@ impl Destination<'_> {
                 Ok(false) | Err(TransportError::UnknownGroup) => {
                     // Refresh only discovery, before transmitting this exact
                     // read ticket. Keep the member selector and attempt deadline.
-                    match self
-                        .transport
-                        .refresh_managed_router(history, attempt.deadline_ms())
-                        .await
-                    {
-                        Ok(()) | Err(RuntimeError::NotFound) => (),
+                    match self.refresh_router(history, attempt.deadline_ms()).await {
+                        Ok(true) | Err(RuntimeError::NotFound) => (),
+                        Ok(false) => return Ok(None),
                         Err(error) => return Err(Error::Runtime(error)),
                     }
                 }
@@ -589,7 +644,7 @@ impl Destination<'_> {
                     error => Error::Transport(error),
                 })?;
         }
-        Ok(is_local)
+        Ok(Some(is_local))
     }
 
     async fn local(
@@ -620,6 +675,12 @@ impl Destination<'_> {
             )
             .await
     }
+}
+
+/// A stale placement without a selected successor remains the transient
+/// `NotReady` it was before: a recovery or transition has not yet published.
+fn superseded() -> Error {
+    Error::Runtime(RuntimeError::NotReady)
 }
 
 fn unavailable(failure: &CommandFailure) -> bool {
