@@ -309,7 +309,8 @@ impl CellPrivatePrepared {
             input.engine,
         )
         .with_log_reservation(input.log_reservation)
-        .with_prepared_image(&image);
+        .with_prepared_image(&image)
+        .after_checkpoints(input.rpc_prior_steps);
         Ok(PendingCell {
             prepared: command,
             request: input.attempt.request,

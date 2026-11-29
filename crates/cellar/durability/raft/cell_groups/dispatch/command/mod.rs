@@ -36,8 +36,10 @@ pub struct CellCommandError {
     /// Set when the command enters SQL staging or is sent to a destination, and
     /// kept unless an exact seal of that preparation or the destination's
     /// authenticated rejection restores the ambiguity of earlier attempts. A
-    /// definite error therefore means this command did not commit; retry an
-    /// ambiguous one with the same identity. Commits are returned separately.
+    /// cell RPC sealed after committing a root checkpoint stays ambiguous,
+    /// because that checkpoint and its child calls outlive the seal. A definite
+    /// error therefore means this command did not commit; retry an ambiguous
+    /// one with the same identity. Commits are returned separately.
     pub ambiguous: bool,
     pub cause: Box<CellDispatchError>,
 }
@@ -924,9 +926,16 @@ impl CellCommandInvocation {
             Err(error) => return Err(CellDispatchError::Execution(error)),
         }
         // That proof settles only the uncertainty this preparation's staging
-        // added. Uncertainty retained from an earlier attempt stays.
+        // added. Uncertainty retained from an earlier attempt stays. So does
+        // that of a final RPC preparation staged after committed root
+        // checkpoints: the seal excludes only this proposal, never those
+        // transactions or the child calls they authorized.
         if let Some(origin) = self.origin.take() {
-            self.ambiguous = origin.prior_ambiguity;
+            let after_checkpoint = origin
+                .prepared
+                .as_ref()
+                .is_none_or(CellSqlPrepared::follows_checkpoint);
+            self.ambiguous = origin.prior_ambiguity || after_checkpoint;
         }
         Ok(CellCommandSubmission::Rejected)
     }

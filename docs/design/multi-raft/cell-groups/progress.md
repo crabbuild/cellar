@@ -25150,3 +25150,86 @@ past it, standby, continuation, retry and birth cases. The
 executable's 29 tests pass, as do the 359 perf Python tests (one skipped). Not
 run: the remaining native targets, workspace-wide Clippy and
 `cellar_internal_tests`.
+
+## Sealed cell RPC refusals after a checkpoint stay ambiguous — 2026-11-29
+
+Source: main `47e1ae87f` (#214) with this change, on branch
+`claude/competent-kare-8c2032`. Its runs used main `e49c3332c` (#210) with the
+same change. #212 to #214 changed none of its production files.
+
+**Change.** #209 restores an invocation's ambiguity from before staging after
+any exact seal of its unsubmitted preparation. That proves the attempt cannot
+commit only when the sealed preparation is the command's only transaction. A
+cell RPC commits a root checkpoint through Raft before its final preparation
+whenever it syncs, performs owned I/O or makes an effectful child call
+(`commit_raft_work`, `confirm_raft_checkpoint_work`). A remote read that cannot
+reuse a proven base commits one too. The first checkpoint also records the
+invocation's unfinished receipt. Sealing the final preparation then excludes
+only that proposal. Reconciliation already refuses `NotCommitted` for such a
+final proposal (`rpc_prior_steps != 0`). The prepared command now carries that
+fact as `follows_checkpoint` (`execution/submission.rs`, `cell_preparation.rs`,
+`host_sql`), and `reject()` keeps the ambiguity when it is set
+(`dispatch/command/mod.rs`). Registered and system commands, and cell RPCs that
+commit nothing first, keep #209's definite refusal. Built-in KV and SQL RPCs and
+`__queueSend` are among them: they neither sync nor call another cell before
+their final preparation. The Queue operator's redrive calls its dead-letter
+queue first, so a seal after that call stays ambiguous. At a destination, a
+sealed checkpointed RPC stays `AdmittedOrUnknown` through #209's transport rule.
+
+**Regression test.** `controller_deadline_refusal_is_definite_only_after_its_seal`
+in the execution target holds one write's physical apply for 600 ms to sample
+the leader's settle time, then holds another so the group stays settling.
+
+- A `Checkpointed` cell RPC commits a root checkpoint before the hold, resumes
+  after it and is sealed. Its refusal stays ambiguous, and its cell stays at
+  the checkpoint's sequence: the checkpoint committed and the final write did
+  not.
+- An `Unsynced` cell RPC commits nothing before its final preparation. Its
+  sealed refusal is definite, and its retry executes once more and commits.
+- A registered local write sealed after preparation is definite, and so is a
+  forwarded write sealed after preparation at its destination. The sender
+  counts a rejection and no unconfirmed reply, and each retry executes once
+  more and commits.
+- A write whose deadline expires after submission stays unknown and commits.
+
+With #209's rule, which restores only the earlier ambiguity, the case fails at
+the checkpointed RPC: its refusal is `Execution(Refused(Overloaded))` with
+`ambiguous: false` (run on `e85eac2d1`). A rule that keeps every sealed cell
+RPC ambiguous was not run; the case would reject it at the `Unsynced` seal,
+which it requires to be definite.
+
+Each RPC measures its preparation budget from its dispatch. A first execution
+opens its cell's workspace lazily: in a traced run under host load, callback
+entry came about half a second after dispatch. Two earlier runs that measured
+the budget from callback entry ended in the response waiter's expiry instead of
+a seal.
+
+**Checks.** `cargo format --check`, `cargo check-layout`,
+`tools/check_native_dependencies.py` and `tools/docs/check.py` pass on this
+source. On `e49c3332c` the new case passed two consecutive runs (42.32 s,
+41.35 s). #209's `deadline_refusals_are_definite` did not reach its first
+command there: it and the unrelated managed routing cases
+`cached_leader_direct_write` and `busy_leader_keeps_placement` failed at
+fixture startup, because the fixture's first `first-group standby` CLI call
+exceeded its fixed 5 s timeout. That read goes through the fleet catalog
+(`observe_managed_standby`, `RangeDirectory::observe`) and never reaches
+`reject()`. The same timeout failed `busy_leader_keeps_placement` earlier that
+day on an earlier source of this branch, while the run's other managed cases
+passed. The host's 5- and 15-minute load averages were 11 and 15 on 12 cores.
+Before the rebase from `e85eac2d1`, which changed nothing on the seal path, the
+new case passed two further runs (48.81 s, 43.21 s). 74 of 77 tests in the
+execution target's `controller` selection passed there. The other three,
+`checkpoint_controller_*` snapshot tests, reached their deadlines under host
+load, and each passed alone (43.18 s, 15.39 s, 63.27 s). Strict Clippy for
+`cellar` (`--all-targets --all-features --locked -- -D warnings --force-warn
+dead_code`) exited 0. In the changed files it reports only force-warned
+`dead_code` for the new shared fixture, in targets that do not run it, as for
+#209's fixture. Not run: the `cellar` lib unit tests, other native targets,
+RustFS variants and `cellar_internal_tests`.
+
+**Not covered.** No case forwards a checkpointed RPC. The overload comparison
+was not repeated. The primitive load harness's `cell` methods neither sync nor
+call children, so the wide-population remeasurement (remaining-work,
+wide-population item 3) is unaffected. A preparation sealed after a writer or
+capacity wait still restores the ambiguity that its refused staging attempt set
+(remaining-work, earlier constrained campaign item 5).

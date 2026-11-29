@@ -941,7 +941,10 @@ settling there and the estimate would reach the deadline, the caller receives a
 definite `Overloaded`, instead of an outcome made ambiguous by the deadline
 expiring after submission. Before preparation nothing has entered SQL; after
 it, an exact cancellation proof seals the preparation, which restores the
-invocation's earlier ambiguity. A forwarded write's destination reports either
+invocation's earlier ambiguity. A cell RPC that committed a root checkpoint
+before its final preparation stays ambiguous: the seal excludes only that
+preparation, while the checkpoint stays committed and the child calls it
+authorized may have run. A forwarded write's destination reports every definite
 refusal as an authenticated rejection.
 `cell_command_deadline_refusals` counts these refusals. A group with no settling
 write never refuses, so a drained backlog admits again and samples afresh. The

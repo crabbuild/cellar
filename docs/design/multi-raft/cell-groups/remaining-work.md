@@ -176,7 +176,11 @@ group apply. The priorities supported by that evidence are:
    and carry no capacity-wait hint; they keep the ambiguity set before staging.
    Decide which stage failures prove that no producer exists, including
    application errors, before restoring their earlier ambiguity. The other
-   seven outlived their callers after admission and stay ambiguous.
+   seven outlived their callers after admission and stay ambiguous. A sealed
+   cell RPC is definite only when no root checkpoint of its invocation
+   committed first. A preparation sealed after a writer or capacity wait still
+   restores the ambiguity that its refused staging attempt set, even when that
+   refusal installed no producer.
 6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);

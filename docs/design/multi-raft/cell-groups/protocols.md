@@ -101,7 +101,10 @@ seals every clone against later submission, even after capacity returns. A gener
 queue error, lost response or same-term receipt absence proves nothing about an
 earlier attempt. The seal settles only the uncertainty its preparation added: the
 invocation returns to its ambiguity before staging, so a refusal sealed this way is
-definite, and a destination reports it to the sender as a rejection. Remember an accepted preparation's original position/digest;
+definite, and a destination reports it to the sender as a rejection. A final RPC
+preparation staged after committed root checkpoints of its invocation stays
+ambiguous, because those checkpoints and the child calls they authorized outlive
+its seal. Remember an accepted preparation's original position/digest;
 returning that acceptance again grants no commit or current authority. Keep raw
 byte submission closed once the owner receives prepared SQL work so queued raw
 retries cannot bypass the seal. A proof for another engine, cell or replacement

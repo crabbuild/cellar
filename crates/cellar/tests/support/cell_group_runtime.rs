@@ -1010,7 +1010,7 @@ pub(super) use sql::{
 pub(super) use sql::{
     authority_during_callback, background_admission, capacity_terminal_refusals,
     capacity_wait_shutdown, command_admission_starts_before_poll, command_waits_for_apply,
-    command_waits_for_capacity, owned_command_failure, owned_commands,
+    command_waits_for_capacity, owned_command_failure, owned_commands, sealed_deadline_refusal,
 };
 pub(super) use sql::{
     controller_apply_faults, controller_close, controller_owners, controller_replication,
