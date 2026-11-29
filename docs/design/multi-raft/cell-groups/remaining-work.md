@@ -186,7 +186,9 @@ group apply. The priorities supported by that evidence are:
    An error that a worker returns after enqueue, including an application
    error, stays ambiguous; making the ordinary-command case definite is a
    contract decision. Enrollment still keeps its staging ambiguity after a
-   refusal before enqueue.
+   refusal before enqueue. A sealed cell RPC is
+   [definite only when no root checkpoint](progress.md#sealed-cell-rpc-refusals-after-a-checkpoint-stay-ambiguous--2026-11-29)
+   of its invocation committed first.
 6. **Complete formal acceptance.** CG-17's 32 cases still have no entry points.
    The native execution, read-saturation and split/merge failures recorded on
    `f2a148bf1` are [closed](progress.md#execution-premises-read-saturation-and-merged-route-queries--2026-11-28);
