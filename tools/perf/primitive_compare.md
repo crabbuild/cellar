@@ -241,6 +241,12 @@ estimate within reach, so deadline-aware write refusals can be measured under
 sustained overload. The run profile records the value as
 `raft_operation_deadline_ms`; Fleet and bucket nodes keep five seconds.
 
+`--continue-after-failure` keeps the load client running every later window
+after one fails, so a diagnostic run still reaches, for example, a `cell` alarm
+batch behind a failed write window. Each window keeps its own verification and
+the load, case and run still fail. The run is labelled `diagnostic` and records
+`continue_after_failure` in its profile; it cannot qualify a comparison.
+
 `--sql-workers N` (1–4) sets each Raft node's SQL worker threads on the same
 executable; unset keeps one. Leader command execution runs on these threads, so
 additional workers let blocking file synchronization overlap within the unchanged

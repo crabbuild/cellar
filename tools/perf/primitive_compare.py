@@ -612,7 +612,8 @@ def case(args, engine, report, family, mode, config, token):
                            '-v', config_volume + ':/config:ro', '--entrypoint', 'python3', args.image, '/usr/local/bin/primitive_load.py',
                            '--family', family, '--case', run_id, '--hosts', *[f'{network_prefix}.{i+10}:8080' for i in range(1,4)],
                            '--seconds', str(args.seconds), '--warmup', str(args.warmup), '--repetitions', str(args.repetitions),
-                           '--concurrency', *map(str, args.concurrency), '--entities', str(entities))
+                           '--concurrency', *map(str, args.concurrency), '--entities', str(entities),
+                           *(['--continue-after-failure'] if args.continue_after_failure else []))
         owned.append((load, 4, args.image))
         record['load'] = load
         started = time.monotonic()
@@ -729,7 +730,8 @@ def run(args):
     report = {'format':1, 'run_id':secrets.token_hex(6),'status':'RUNNING','context':args.context,'engine':info,
               'image':args.image,'source_revision':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
               'source_inputs_sha256':input_digest(inputs),'cases':[],
-              'purpose':'measurement' if args.seconds>=30 and args.repetitions>=2 else 'smoke',
+              'purpose':'diagnostic' if args.continue_after_failure else
+                        'measurement' if args.seconds>=30 and args.repetitions>=2 else 'smoke',
               'profile':{'node_count':3,'voters_per_raft_group':3,'resources':{'node_cpu':1,'node_memory_bytes':2*GIB,'store_cpu':1,
                           'store_memory_bytes':2*GIB,'load_cpu':1,'load_memory_bytes':2*GIB,'extra_swap_bytes':0,
                           'cpu_sets':{'nodes':[0,1,2],'store':3,'load':4}},'populations':layouts,
@@ -740,6 +742,7 @@ def run(args):
                          'raft_max_parallel_apply':args.max_parallel_apply,
                          'raft_operation_deadline_ms':args.operation_deadline_ms,
                          'raft_sql_workers':args.sql_workers,
+                         'continue_after_failure':args.continue_after_failure,
                          'seconds':args.seconds,'warmup_seconds':args.warmup,'repetitions':args.repetitions,'concurrency':args.concurrency},
               'compiler':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/raft-rustc.txt'),
               'binary_digests':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/executables.sha256'),
@@ -787,6 +790,8 @@ if __name__ == '__main__':
     parser.add_argument('--max-parallel-apply', type=int, help='override concurrent group applies per Raft node (default: every group)')
     parser.add_argument('--operation-deadline-ms', type=int, help='override the Raft nodes\' actor operation deadline, 250-5000 ms (default: 5000)')
     parser.add_argument('--sql-workers', type=int, help='override Raft SQL worker threads per node, 1-4 (default: one)')
+    parser.add_argument('--continue-after-failure', action='store_true',
+                        help='diagnostic: keep running later windows after one fails; the case still fails')
     parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')
     parser.add_argument('--cells', type=int, help='logical Raft cells per case; Queue uses half as many queues plus their dead letters')
     parser.add_argument('--cells-per-group', type=int, help=f'RF3 group width, 1-{MAX_CELLS_PER_GROUP} (default: three groups)')

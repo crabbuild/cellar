@@ -1019,5 +1019,41 @@ class AlarmBatchTests(unittest.TestCase):
                 validate_alarm_row(row, 6)
 
 
+
+class ContinueAfterFailureTests(unittest.TestCase):
+    """A diagnostic run measures every window after a failure; the load still fails."""
+    def matrix(self, continue_after_failure):
+        import primitive_load
+        calls = []
+        class Ready:
+            def __init__(self, *_): pass
+            def close(self): pass
+            def request(self, node, operation, body): return {'family': 'cell', 'entities': 4}
+        def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
+            calls.append((concurrency, phase))
+            return {'phase': phase, 'concurrency': concurrency, 'verified': (concurrency, phase) != (16, 'write')}
+        def alarms(hosts, token, entities, prefix, concurrency):
+            calls.append((concurrency, 'alarm'))
+            return {'phase': 'alarm', 'concurrency': concurrency, 'verified': True}
+        args = SimpleNamespace(family='cell', entities=4, seconds=1, warmup=1, repetitions=1, hosts=['a', 'b', 'c'],
+                               concurrency=[16, 4], case='diagnostic', continue_after_failure=continue_after_failure)
+        with (patch('primitive_load.Client', Ready), patch('primitive_load.window', window),
+              patch('primitive_load.alarm_batch', alarms), patch('primitive_load.parallel'),
+              patch('primitive_load.Path') as config, patch('builtins.print')):
+            config.return_value.read_text.return_value = 'token\n'
+            return primitive_load.run(args), calls
+
+    def test_failed_window_stops_the_qualifying_matrix(self):
+        status, calls = self.matrix(False)
+        self.assertEqual(status, 1)
+        self.assertEqual(calls, [(16, 'warmup'), (16, 'write')])
+
+    def test_diagnostic_run_keeps_measuring_but_still_fails(self):
+        status, calls = self.matrix(True)
+        self.assertEqual(status, 1)
+        self.assertEqual(calls, [(16, phase) for phase in ('warmup', 'write', 'read', 'alarm')]
+                         + [(4, phase) for phase in ('warmup', 'write', 'read', 'alarm')])
+
+
 if __name__ == '__main__':
     unittest.main()

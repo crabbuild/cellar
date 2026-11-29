@@ -583,6 +583,7 @@ def run(args):
         finally:
             print('PRIMITIVE_SETUP ' + json.dumps({'entities': args.entities, 'retries': retries},
                                                  separators=(',', ':')), flush=True)
+    failed = False
     for repeat in range(args.repetitions):
         order = args.concurrency if repeat % 2 == 0 else list(reversed(args.concurrency))
         for concurrency in order:
@@ -599,8 +600,12 @@ def run(args):
                 row.update(family=args.family, repeat=repeat)
                 print('PRIMITIVE_COMPARE ' + json.dumps(row, separators=(',', ':')), flush=True)
                 if not row['verified']:
-                    return 1
-    return 0
+                    # A diagnostic run keeps measuring the remaining windows;
+                    # the failed window still fails the whole load.
+                    if not args.continue_after_failure:
+                        return 1
+                    failed = True
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':
@@ -613,6 +618,8 @@ if __name__ == '__main__':
     parser.add_argument('--repetitions', type=int, default=2)
     parser.add_argument('--concurrency', nargs='+', type=int, default=[1, 4, 16])
     parser.add_argument('--entities', type=int, default=DEFAULT_ENTITIES)
+    parser.add_argument('--continue-after-failure', action='store_true',
+                        help='diagnostic: run every window after one fails; the load still fails')
     try:
         raise SystemExit(run(parser.parse_args()))
     except Exception as error:
