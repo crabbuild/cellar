@@ -117,7 +117,9 @@ only the relevant path and cache hints. No per-request full namespace scan, no
 monolithic million-cell map and no environment-selected alternate routing hash.
 Updates copy bounded tree paths and CAS one root, serializing namespace topology
 changes only. Independent namespaces can progress independently. The final load
-profile must measure this catalog write bottleneck.
+profile must measure this catalog write bottleneck. A first range map larger than
+one bounded request record continues across
+[chained request pages](initial-range-pages.md), up to the directory's group bound.
 
 Managed cold setup may first publish an explicit standby genesis with a namespace
 pin, immutable journal and operation index, but no selected range tree. This

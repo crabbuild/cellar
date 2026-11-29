@@ -10,6 +10,7 @@ pub(super) const PIN: u8 = 84;
 pub(super) const REQUEST: u8 = 85;
 
 // Fleet maintenance already uses 86 in the shared catalog envelope.
+pub(super) const ROUTE_PAGE: u8 = 185;
 pub(super) const GROUP_BIRTH: u8 = 186;
 pub(super) const GROUP_CLAIM: u8 = 187;
 pub(super) const GROUP_ARCHIVE: u8 = 188;
@@ -21,6 +22,9 @@ pub(super) const GROUP_RECOVERY_SEED_COMPLETE: u8 = 193;
 pub(super) const GROUP_BIRTH_RESERVATION: u8 = 194;
 pub(super) const GROUP_RECOVERY_ACTIVATED: u8 = 195;
 pub(super) const LIMIT: usize = 64 * 1024;
+/// Routes in one request record or continuation page. A replacement holds at
+/// most this many parents and children; only an initial map continues.
+pub(super) const PAGE_ROUTES: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +265,29 @@ pub(super) struct Request {
     pub expected: Option<[u8; 32]>,
     pub parents: Vec<Route>,
     pub children: Vec<Route>,
+    /// First continuation page of an initial map's children. A decoded
+    /// mutation holds every child; the request record holds the first page.
+    #[serde(deserialize_with = "required_next")]
+    pub next: Option<[u8; 32]>,
+}
+
+/// Ordered continuation of an initial map's children. Pages are built back to
+/// front, so the request record's digest commits to every route.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RoutePage {
+    pub namespace: [u8; 32],
+    pub operation: [u8; 16],
+    pub routes: Vec<Route>,
+    #[serde(deserialize_with = "required_next")]
+    pub next: Option<[u8; 32]>,
+}
+
+// A null successor ends the chain. An omitted one is corrupt, not a final page.
+fn required_next<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<[u8; 32]>, D::Error> {
+    Option::deserialize(decoder)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -333,5 +360,31 @@ mod tests {
         assert!(serde_json::from_value::<Journal>(value.clone()).is_ok());
         value.as_object_mut().unwrap().remove("tree");
         assert!(serde_json::from_value::<Journal>(value).is_err());
+    }
+
+    #[test]
+    fn missing_successor_is_not_a_final_page() {
+        let request = Request {
+            namespace: [1; 32],
+            operation: [4; 16],
+            expected: None,
+            parents: vec![],
+            children: vec![],
+            next: None,
+        };
+        let mut value = serde_json::to_value(request).unwrap();
+        assert!(serde_json::from_value::<Request>(value.clone()).is_ok());
+        value.as_object_mut().unwrap().remove("next");
+        assert!(serde_json::from_value::<Request>(value).is_err());
+        let page = RoutePage {
+            namespace: [1; 32],
+            operation: [4; 16],
+            routes: vec![],
+            next: Some([6; 32]),
+        };
+        let mut value = serde_json::to_value(page).unwrap();
+        assert!(serde_json::from_value::<RoutePage>(value.clone()).is_ok());
+        value.as_object_mut().unwrap().remove("next");
+        assert!(serde_json::from_value::<RoutePage>(value).is_err());
     }
 }

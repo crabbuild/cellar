@@ -105,6 +105,7 @@ pub async fn prepare(
         } else { catalog.existing_namespace(declaration.namespace).await? };
         let directory = RangeDirectory::new(namespace, limits.directory)?;
         if initialize {
+            let reserving = tokio::time::Instant::now();
             let mut routes = Vec::new();
             for ordinal in 0..layout.groups.len() {
                 let voters = voters(ordinal, placement, peers)?;
@@ -113,9 +114,19 @@ pub async fn prepare(
                 directory.reserve_group_birth(&request).await?;
                 routes.push(request.route().clone());
             }
+            let reserved = reserving.elapsed();
             let mutation = directory.prepare_initialization(ProposalId::new([91;16])?, &routes)?;
             persist(&domain, root.join("initialization/ranges.json"), mutation.encode().to_vec()).await?;
+            // The whole first publication shares one directory operation deadline.
+            let publishing = tokio::time::Instant::now();
             directory.publish(&mutation).await?;
+            cellar::note!(
+                "raft_perf_initial_map groups={} intent_bytes={} reservation_ms={} publication_ms={}",
+                routes.len(),
+                mutation.encode().len(),
+                reserved.as_millis(),
+                publishing.elapsed().as_millis()
+            );
         }
         let view = directory.observe().await?;
         ensure!(view.groups() as usize == layout.groups.len(), "selected physical population changed");

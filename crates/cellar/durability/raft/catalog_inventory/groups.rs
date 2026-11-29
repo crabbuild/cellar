@@ -5,6 +5,7 @@
 use super::*;
 use crate::raft::catalog::ManagedBirthOwner;
 use crate::raft::cell_groups::{CellGroupBirthRequest, RangeDirectory};
+use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 
 const CUT_KIND: u8 = 196;
@@ -87,6 +88,38 @@ pub(crate) struct ImportCellGroupStep {
 
 pub(crate) fn group_key(request: &CellGroupBirthRequest) -> String {
     hex::encode(record::digest(&request.route().history.group.bytes()))
+}
+
+impl Store<'_> {
+    /// The exact admitted intent under one observed inventory index.
+    async fn verify_intent(
+        &self,
+        index: Option<[u8; 32]>,
+        request: &CellGroupBirthRequest,
+    ) -> Result<(), CatalogError> {
+        let value = Index::new(self)
+            .lookup(index, &group_key(request))
+            .await?
+            .ok_or(CatalogError::Corrupt("untracked group birth"))?;
+        let id = pointer(&value)?;
+        let bytes = self
+            .0
+            .inner
+            .read_versioned_bounded(
+                &self.key(&format!("group-intents/{}", hex::encode(id))),
+                INDEX_PAGE_LIMIT,
+            )
+            .await?
+            .ok_or(CatalogError::Corrupt("missing group intent"))?
+            .0;
+        if id != request.route().birth_digest
+            || record::digest(&bytes) != id
+            || bytes != request.encode()
+        {
+            return Err(CatalogError::Corrupt("group intent identity"));
+        }
+        Ok(())
+    }
 }
 
 impl NamespaceCatalog {
@@ -172,29 +205,27 @@ impl NamespaceCatalog {
         &self,
         request: &CellGroupBirthRequest,
     ) -> Result<(), CatalogError> {
+        self.verify_cell_group_intents(std::slice::from_ref(request), 1)
+            .await
+    }
+
+    /// Verify admitted intents against one inventory observation, with at most
+    /// `window` index walks and intent reads in flight.
+    pub(crate) async fn verify_cell_group_intents(
+        &self,
+        requests: &[CellGroupBirthRequest],
+        window: usize,
+    ) -> Result<(), CatalogError> {
         let store = Store(self);
         let (head, _) = store.current().await?;
-        let value = Index::new(&store)
-            .lookup(head.index, &group_key(request))
-            .await?
-            .ok_or(CatalogError::Corrupt("untracked group birth"))?;
-        let id = pointer(&value)?;
-        let bytes = self
-            .inner
-            .read_versioned_bounded(
-                &store.key(&format!("group-intents/{}", hex::encode(id))),
-                INDEX_PAGE_LIMIT,
-            )
-            .await?
-            .ok_or(CatalogError::Corrupt("missing group intent"))?
-            .0;
-        if id != request.route().birth_digest
-            || record::digest(&bytes) != id
-            || bytes != request.encode()
-        {
-            return Err(CatalogError::Corrupt("group intent identity"));
-        }
-        Ok(())
+        let checks = requests
+            .iter()
+            .map(|request| store.verify_intent(head.index, request))
+            .collect::<Vec<_>>();
+        futures_util::stream::iter(checks)
+            .buffer_unordered(window.max(1))
+            .try_collect::<()>()
+            .await
     }
 
     pub(crate) async fn begin_cell_group_freeze(

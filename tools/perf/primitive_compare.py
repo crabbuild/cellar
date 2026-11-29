@@ -33,9 +33,10 @@ CGROUP = 'for f in cpu.max memory.max memory.swap.max cpu.stat memory.current me
 DEFAULT_ENTITIES = 24
 MAX_ENTITIES = 1024
 MAX_CELLS_PER_GROUP = 256
-# A namespace's first directory mutation admits at most 128 initial group
-# routes (`RangeDirectory::request`); refuse wider layouts before startup.
-MAX_INITIAL_GROUPS = 128
+# A namespace's first directory mutation pages its initial group routes up to
+# the directory's `max_groups`, which `RangeDirectory::new` caps at 1,000,000;
+# each node sizes that bound from the layout. Refuse wider layouts before startup.
+MAX_INITIAL_GROUPS = 1_000_000
 
 
 def population(family, args):
