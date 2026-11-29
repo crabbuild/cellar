@@ -65,6 +65,7 @@ pub(crate) mod outbox_control;
 #[cfg(test)]
 mod transaction_cache_tests;
 pub(crate) mod wake_record;
+pub(crate) mod websocket_sessions;
 pub(crate) mod work;
 pub(crate) use console::{sql_console, sql_console_in_transaction, sql_console_migrations};
 
@@ -456,6 +457,7 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
     sandbox_erasure::check_schema(c)?;
     sandbox_work::check_schema(c)?;
     container_maintenance::check_schema(c)?;
+    websocket_sessions::check_schema(c)?;
     event_schema::check_version(c, "__sys_stream_schema")?;
     event_schema::stream_state(c)?;
     event_schema::check_version(c, "__sys_event_catalog_schema")?;

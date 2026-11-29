@@ -1,17 +1,19 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Buffered HTTP values retained in ordinary cell command receipts. Process-local
-//! streams, upgrades and Fleet positions never cross this wire.
+//! streams, transports and Fleet positions never cross this wire. An accepted
+//! shared-group WebSocket upgrade records only its session id and headers.
 
 use super::CommandFailure;
 use crate::application::Request;
-use crate::engine_api::{HttpResponse, RequestBody};
+use crate::engine_api::{HttpResponse, HttpResponseWebSocket, RequestBody, SharedWebSocket};
 use anyhow::{ensure, Context as _, Result};
 
 pub(crate) const OPERATION: &str = "__cellar_fetch";
 const REQUEST: &[u8] = b"CHTP\x01\x01";
 const INGRESS: &[u8] = b"CHTP\x01\x03";
 const RESPONSE: &[u8] = b"CHTP\x01\x02";
+const UPGRADE: &[u8] = b"CHTP\x01\x04";
 
 pub(crate) fn encode_request(
     name: Option<&str>,
@@ -44,6 +46,19 @@ pub(crate) fn encode_request(
 
 pub(crate) fn has_ingress_nonce(input: &[u8]) -> bool {
     input.starts_with(INGRESS)
+}
+
+/// The stateless ingress nonce that names this command's original request.
+pub(crate) fn ingress_nonce(input: &[u8]) -> Option<[u8; 16]> {
+    input.strip_prefix(INGRESS)?.get(..16)?.try_into().ok()
+}
+
+/// An ordinary WebSocket opening handshake.
+pub(crate) fn is_upgrade(request: &Request) -> bool {
+    request.method.eq_ignore_ascii_case("GET")
+        && request.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
+        })
 }
 
 pub(super) fn encode_ingress_request(
@@ -97,6 +112,21 @@ pub(super) fn decode_request(input: &[u8]) -> Result<(Option<String>, Request)> 
 }
 
 pub(super) fn encode_response(response: &HttpResponse, limit: usize) -> Result<Vec<u8>> {
+    if let Some(HttpResponseWebSocket::Shared(shared)) = &response.websocket {
+        ensure!(
+            response.status == 101
+                && shared.transport.is_none()
+                && response.body.is_empty()
+                && response.stream.is_none()
+                && response.write_position.is_none()
+                && response.observed_position.is_none(),
+            CommandFailure::UnsupportedCapability
+        );
+        let mut writer = Writer::new(UPGRADE, limit)?;
+        writer.append(&shared.session.to_be_bytes())?;
+        writer.headers(&response.headers)?;
+        return Ok(writer.output);
+    }
     ensure!(
         response.stream.is_none()
             && response.websocket.is_none()
@@ -113,6 +143,24 @@ pub(super) fn encode_response(response: &HttpResponse, limit: usize) -> Result<V
 }
 
 pub(crate) fn decode_response(input: &[u8]) -> Result<HttpResponse> {
+    if input.starts_with(UPGRADE) {
+        let mut reader = Reader::new(input, UPGRADE)?;
+        let session = u64::from_be_bytes(reader.take(8)?.try_into()?);
+        ensure!(session != 0, "invalid shared WebSocket session");
+        let headers = reader.headers()?;
+        reader.finish()?;
+        return Ok(HttpResponse {
+            status: 101,
+            headers,
+            body: Vec::new(),
+            stream: None,
+            websocket: Some(HttpResponseWebSocket::Shared(Box::new(
+                SharedWebSocket::accepted(session),
+            ))),
+            write_position: None,
+            observed_position: None,
+        });
+    }
     let mut reader = Reader::new(input, RESPONSE)?;
     let status = u16::from_be_bytes(reader.take(2)?.try_into()?);
     validate_status(status)?;
@@ -361,6 +409,45 @@ mod tests {
         response.observed_position = None;
         response.stream = Some(Box::pin(futures_util::stream::empty()));
         assert!(encode_response(&response, 4096).is_err());
+    }
+
+    #[test]
+    fn shared_upgrades_retain_only_their_session_and_headers() -> Result<()> {
+        let mut upgrade = response();
+        upgrade.status = 101;
+        upgrade.body.clear();
+        upgrade.headers = vec![("sec-websocket-protocol".into(), "chat".into())];
+        upgrade.websocket = Some(HttpResponseWebSocket::Shared(Box::new(
+            SharedWebSocket::accepted(7),
+        )));
+        let encoded = encode_response(&upgrade, 4096)?;
+        let decoded = decode_response(&encoded)?;
+        assert_eq!(
+            (decoded.status, decoded.headers),
+            (101, upgrade.headers.clone())
+        );
+        assert!(matches!(
+            decoded.websocket,
+            Some(HttpResponseWebSocket::Shared(shared)) if shared.session == 7 && shared.transport.is_none()
+        ));
+        // A body, ordinary status or zero session never travels as an upgrade.
+        upgrade.body = b"x".to_vec();
+        assert!(encode_response(&upgrade, 4096).is_err());
+        let mut zero = encoded.clone();
+        zero[UPGRADE.len()..UPGRADE.len() + 8].fill(0);
+        assert!(decode_response(&zero).is_err());
+        let mut truncated = encoded;
+        truncated.pop();
+        assert!(decode_response(&truncated).is_err());
+        let mut request = request();
+        assert!(!is_upgrade(&request));
+        request.method = "GET".into();
+        request.headers.push(("Upgrade".into(), "WebSocket".into()));
+        assert!(is_upgrade(&request));
+        let ingress = encode_ingress_request(None, &request, 4096, [9; 16])?;
+        assert_eq!(ingress_nonce(&ingress), Some([9; 16]));
+        assert_eq!(ingress_nonce(&encode_request(None, &request, 4096)?), None);
+        Ok(())
     }
 
     #[test]

@@ -32,6 +32,67 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group WebSocket sessions, increment 1
+
+This follow-up starts from main `25a1fa21b`. Shared-group WebSockets refused
+every API before it: each entry point began with the Fleet-only turn guard. The
+[WebSocket session design](websocket-sessions.md) now defines the shared-group
+contract and three delivery increments. Increment 1 implements co-located
+sessions on the cell's leader node. **It is a component delivery, not
+acceptance of formal case 9 or of the WebSocket family.**
+
+- `RaftClass::cell_websockets` declares sessions on a `cell_fetch` class and
+  binds them into the namespace schema digest.
+- Session rows and the auto-response pair live in the private Raft image. Each
+  row's owner digest names the group history, leader member, process
+  generation and leader term that accepted it.
+- An upgrade runs application code only when the executing leader's node holds
+  the ingress nonce of that request. Otherwise the leader returns 503 without
+  invoking the handler. The 101 receipt carries only the session id and headers.
+- Each inbound frame or close is one `__cellar_websocket` framework command. A
+  per-session token, known only to the node's session owner, authenticates it.
+  Stale or missing rows return a typed revocation, and the transport closes with
+  1012.
+- Staged frames leave only after a framework checkpoint proves the invocation's
+  writes at the namespace minimum and its leader-term fence is current. A failed
+  proof closes the cell's local sessions with 1011; a revoked term with 1012.
+- A fence watcher closes a transport with 1012 when its leader term ends. Later
+  commands purge rows of earlier terms and current-term rows whose node-local
+  transport is gone.
+
+Local verification only; no CI runner verifies this delivery. Passed:
+
+- Library plus `native_cell_groups_primitives` type-check. After a later
+  mechanical refactor and formatting pass, the final-source check is recorded
+  in the pull request.
+- `cargo format --check` and `cargo check-layout` on 2,587 Rust files.
+- Native dependency guard, docs check on 137 documents, coverage catalog at
+  412 symbols, and the 15 coverage-validator unit tests.
+
+The new unit tests and the four-configuration RF3 test,
+`shared_group_websocket_sessions_fence_their_leader_term`, are written but
+have **not run**. The unit tests cover session storage, the node registry, the
+upgrade and event wire formats and class registration. The local test build
+was stopped under host memory pressure and must be rerun on this source.
+
+Remaining WebSocket work: ingress-owned sessions that survive leader moves
+(increment 2), polled and outbound sockets (increment 3), Axum and JavaScript
+paths, real RustFS profiles, and the CG17-08 lifecycle matrix and coverage
+ledger.
+
+### CG-17 current-main Docker and Sandbox Linux rerun
+
+[Linux run 46281881092](https://github.com/crabbuild/cellar/actions/runs/46281881092)
+reruns the bounded Container/Sandbox profile on merged main `25a1fa21b`. It
+uses the same ARM runner, RustFS image, scaffold image and test profile as the
+`240d6e230` and `4485c26a5` runs. **It passes 12 of 12 selections**: the
+non-ignored `native_cell_groups_docker` tests, the `cellar-container` library,
+and all ten real Docker and RustFS functions. These cover physical fencing,
+original receipts, source-proof refusal, retained recovery, Sandbox cleanup,
+retirement minimum custody, Delete input proof and Start output proof. RF3
+remains in-process. Independent voters, interactive and port APIs, erasure,
+provider volumes and fresh-history recovery remain unqualified.
+
 ### CG-17 selected reader authority
 
 **Reader controls pass; public qualification remains in progress. No full
@@ -25151,11 +25212,96 @@ executable's 29 tests pass, as do the 359 perf Python tests (one skipped). Not
 run: the remaining native targets, workspace-wide Clippy and
 `cellar_internal_tests`.
 
+## Definite stage admission refusals and waits — 2026-11-29
+
+Source: main `e85eac2d1` (#209) with this change, on branch
+`claude/cg17-definite-stage-refusals`.
+
+**Change.**
+
+- A SQL stage that the pool refuses before enqueue now restores the
+  invocation's ambiguity from before that staging (`dispatch/command/mod.rs`).
+  The pool marks a refusal `before_enqueue` when it refuses before handing the
+  stage to a worker: for example, the cell's writer is busy, the node or group
+  bank cannot admit the request, or the worker queue is full. No worker
+  received that stage, so no callback can have entered. A refusal that cannot
+  wait, because the request does not fit its bank or the queue is full,
+  therefore returns a definite `Overloaded`. A forwarded write's destination
+  reports it as a rejection, as #209 does for other definite errors.
+- A command that waits before SQL entry, for a busy writer, released bank
+  credit or apply, now refuses definitely once its group's settle estimate
+  would reach the deadline (`dispatch/command/owned.rs`). The wait wakes when
+  the current estimate would reach the deadline, and the refusal counts in
+  `cell_command_deadline_refusals`. Before, such a wait ran into the response
+  deadline, which reports any outcome as ambiguous.
+- The counters of the [previous rerun](#definite-forwarded-and-sealed-deadline-refusals--2026-11-29)
+  correct its diagnosis of the four ambiguous `Overloaded` writes. No queue or
+  worker refusal occurred: every stage refusal was a group bank refusal that
+  fits and waits. A write that waited out such a refusal kept the ambiguity its
+  staging set and carried it into the next preparation, and the deadline seal
+  after preparation restored it. The first change removes that carry-over.
+- Unchanged: an error that a worker returns after enqueue, including an
+  application error or a callback's own `Overloaded`, keeps the ambiguity set
+  before staging. The reply does not say whether the callback entered, and a
+  cell RPC callback can commit intermediate checkpoints before it fails. An
+  outcome that reaches the controller waiter at its deadline is still
+  ambiguous, and a group with no settling write still waits until then.
+  Enrollment keeps its own staging ambiguity.
+
+**Regression tests.**
+
+- `command_full_sql_queue_refusal_is_definite` (execution target, both image
+  modes) uses one SQL worker with one queue slot and banks that admit two
+  cells. A held verification stage owns the slot. A command to the other cell
+  is refused at once with `Execution(Refused(Overloaded))`, counted once by
+  `sql_stage_admission_refusals` and by neither bank counter, without entering
+  its callback. Once the holder releases, the same command executes once and
+  commits sequence 2.
+- `command_sql_capacity_wait_refuses_oversize_and_entered_errors` now checks
+  ambiguity. A request too large for a one-byte group bank is refused
+  definitely; a callback that returns `Overloaded` itself stays ambiguous.
+- `deadline_refusals_are_definite` (routing optimization target) adds a waiting
+  case, with three command slots per node. While a held callback owns the
+  writer of `two` and a held S3 write keeps the group settling, a second write
+  to `two` passes the first check, is refused before enqueue and waits. It must
+  refuse definitely, after a real wait and before its deadline, and its replay
+  must execute once.
+
+Before the change both execution refusals were `Execution(Refused(Overloaded))`
+with `ambiguous=true`; after it both are definite in both image modes. The
+waiting case has not yet reached its assertions locally, as noted below.
+
+**Checks.**
+
+- With the stage refusal change alone (`babd52634`),
+  `native_cell_groups_execution` passes 300 of 300 (2 ignored),
+  `native_cell_groups_reads` 18 of 18 and `native_cell_groups_effects` 11 of 11.
+  The last includes `hot_due_cell_rotates_without_hydrating_cold_cells`, which
+  failed in #209's CI. Strict Clippy on Rust 1.98.1 passes for the library, its
+  unit tests, `cellar-perf-raft`, `cellar-perf-baseline` and the ten test
+  targets that compile the changed fixtures. Format, layout, documentation and
+  native-dependency checks pass.
+- With the wait change, the 16 controller command cases pass. The execution
+  target passed 291 of 300 at host load 13–40. Eight of the nine failures pass
+  alone. The ninth, `rooted_group_controller_drives_tls_apply_and_bounded_retry`,
+  uses no command dispatch and passed two of three further runs.
+- Not established locally: other sessions held the host at 32–42 GB of swap,
+  and managed-cluster tests missed their fixed five-second deadlines.
+  `native_cell_groups_routing_optimization` failed 18 of 25 cases in parallel
+  and 21 of 25 serially, and `native_cell_groups_public` 2 of 8, all at startup
+  or command deadlines. The new waiting case never got past cluster startup.
+  These targets rely on CI until a quiet host can rerun them.
+
+**Overload comparison.** Not rerun. The
+[C16 comparison](#definite-forwarded-and-sealed-deadline-refusals--2026-11-29)
+needs a quiet host; its arms and image recipe are unchanged.
+
 ## Sealed cell RPC refusals after a checkpoint stay ambiguous — 2026-11-29
 
-Source: main `47e1ae87f` (#214) with this change, on branch
-`claude/competent-kare-8c2032`. Its runs used main `e49c3332c` (#210) with the
-same change. #212 to #214 changed none of its production files.
+Source: branch `claude/competent-kare-8c2032` with main `02f9fd6aa` (#215)
+merged in. Its runs used main `e49c3332c` (#210) with the same change, before
+#216 made stage refusals before enqueue and predicted waits before SQL entry
+definite; the case has not run with #216.
 
 **Change.** #209 restores an invocation's ambiguity from before staging after
 any exact seal of its unsubmitted preparation. That proves the attempt cannot
@@ -25230,6 +25376,7 @@ RustFS variants and `cellar_internal_tests`.
 **Not covered.** No case forwards a checkpointed RPC. The overload comparison
 was not repeated. The primitive load harness's `cell` methods neither sync nor
 call children, so the wide-population remeasurement (remaining-work,
-wide-population item 3) is unaffected. A preparation sealed after a writer or
-capacity wait still restores the ambiguity that its refused staging attempt set
-(remaining-work, earlier constrained campaign item 5).
+wide-population item 3) is unaffected. Since #216, every stage refusal that
+starts a writer or capacity wait comes before enqueue and restores the earlier
+ambiguity, so a preparation sealed after that wait no longer keeps the refused
+attempt's ambiguity.

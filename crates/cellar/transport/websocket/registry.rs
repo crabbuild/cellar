@@ -716,6 +716,14 @@ pub(crate) struct WebSocketService {
     auto_responses: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
     pull: Arc<WsPullRegistry>,
     flush: Arc<WsFlushState>,
+    shared: Arc<crate::ws_shared::SharedSessions>,
+}
+
+impl WebSocketService {
+    /// This execution domain's shared-group session owner.
+    pub(crate) fn shared(&self) -> Arc<crate::ws_shared::SharedSessions> {
+        self.shared.clone()
+    }
 }
 
 impl Default for WebSocketService {
@@ -727,6 +735,7 @@ impl Default for WebSocketService {
             auto_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pull: Arc::new(std::sync::Mutex::new(HashMap::new())),
             flush: Arc::new(WsFlushState::default()),
+            shared: Arc::new(crate::ws_shared::SharedSessions::default()),
         }
     }
 }

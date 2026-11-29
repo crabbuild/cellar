@@ -197,6 +197,24 @@ impl CellActivationFence {
         self.current_version(false)
     }
 
+    /// Stable name of this leader term's WebSocket session owner. A later term,
+    /// replacement member or restarted process always produces another owner.
+    pub(crate) fn session_owner(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        let history = &self.route.history;
+        let mut digest = sha2::Sha256::new();
+        digest.update(b"cellar-shared-websocket-owner-1\0");
+        digest.update(history.cluster.bytes());
+        digest.update(history.namespace.bytes());
+        digest.update(history.group.bytes());
+        digest.update(history.incarnation.bytes());
+        digest.update(self.identity.node.bytes());
+        digest.update(self.identity.member.get().to_be_bytes());
+        digest.update(self.identity.process.bytes());
+        digest.update(self.term.get().to_be_bytes());
+        digest.finalize().into()
+    }
+
     pub(crate) fn continuation_current(&self) -> bool {
         self.current_version(true)
     }
