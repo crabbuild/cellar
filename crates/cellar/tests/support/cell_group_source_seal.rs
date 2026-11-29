@@ -428,6 +428,7 @@ async fn reopen_voters(
         options,
     };
     Ok(RuntimeCluster {
+        hold_apply_node: 0,
         snapshot_sources: BTreeMap::new(),
         snapshot_transfers: 0,
         drop_snapshot_delivery: false,
