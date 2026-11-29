@@ -48,6 +48,11 @@ The shared effect scanner discovers the committed installation. A callback
 enters application code only after its exact generation claim satisfies quorum
 and any stronger namespace minimum. Followers apply bytes rather than invoking
 the callback. Work retains the existing node-wide callback slots and byte limit.
+A due alarm skipped because every slot is held, or refused by callback
+admission, keeps its place in its group's discovery rotation. It is admitted
+first once a slot is released, so it waits for capacity rather than for further
+full rotations. A refusal before the claim leaves the installation unchanged and
+due, and counts no failure.
 
 Inside an alarm callback, both invocation and constructor-cached Storage hide
 the active installation. A newly armed generation is visible immediately, even
@@ -179,6 +184,12 @@ processes on one development host, not independent machines or Linux cgroups.
 See the [service checkpoint](progress.md#cg-17-cron-services-through-the-daemon-and-cli).
 
 ## Qualification and remaining work
+
+The hidden, unstable `Storage::alarm_diagnostics` reads the installed alarm's
+due time and retry counters, including a claim the running handler holds: Raft
+claims, failed and counted retries and claim state, or the runtime's due time
+and retries. The scale probe uses it to explain late firings; applications
+schedule through `get_alarm`, and the counters carry no compatibility promise.
 
 The `ordinary-alarms` RustFS suite covers both image forms and Quorum/S3
 namespace minima through native/Axum ingress, transactional cancellation and

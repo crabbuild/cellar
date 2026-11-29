@@ -13,8 +13,8 @@ import urllib.error
 from unittest.mock import patch
 
 from primitive_compare import Engine, FAMILIES, GIB, MAX_INITIAL_GROUPS, parse_cgroup, population, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
-from primitive_load import (MAX_RETAINED_PROBE_RETRIES, PROBE_ATTEMPTS, Client, Refused, alarm_batch,
-                            latency_summary, value_for, window)
+from primitive_load import (MAX_PENDING_SAMPLES, MAX_RETAINED_PROBE_RETRIES, PENDING_HEARTBEAT_MS, PROBE_ATTEMPTS,
+                            Client, Refused, alarm_batch, latency_summary, retain_pending, value_for, window)
 
 
 def rows(family='sql'):
@@ -827,15 +827,23 @@ class DefiniteRefusalTests(unittest.TestCase):
                     validate_rows(value, family, self.args, 24)
 
 
-if __name__=='__main__':
-    unittest.main()
+
 
 
 class AlarmBatchTests(unittest.TestCase):
+    """A fake Raft cell: claims and firing records follow the native-work row."""
+    LEASE_MS = 6000
+
     def batch(self, fault=None, entities=6):
         lock = threading.Lock()
         cells = {}
         probes = {}
+        server = [1_000_000]
+        lease_ms = self.LEASE_MS
+
+        def installed(state):
+            return {'due_ms': state['due'], 'attempts': state['attempts'], 'retry': 0,
+                    'counted_retry': 0, 'claimed': state['claimed']}
 
         class AlarmClient:
             def __init__(self, *_): pass
@@ -843,11 +851,13 @@ class AlarmBatchTests(unittest.TestCase):
             def request(self, node, operation, body):
                 entity = body['entity']
                 with lock:
-                    state = cells.setdefault(entity, {'fired': {}, 'pending': False})
+                    server[0] += 100
+                    state = cells.setdefault(entity, {'fired': {}, 'firings': {}, 'label': None})
                     if operation == 'arm':
                         if fault == 'arm' and entity == 2:
                             raise TimeoutError('arm response lost')
-                        state['fired'][body['label']] = 0
+                        state.update(label=body['label'], scheduled=server[0] + body['after_ms'],
+                                     due=server[0] + body['after_ms'], attempts=0, claimed=False)
                         return True
                     if operation == 'fired':
                         probes[entity] = probes.get(entity, 0) + 1
@@ -862,10 +872,28 @@ class AlarmBatchTests(unittest.TestCase):
                         if (fault == 'confirm-refused' and entity == 5 and probes[entity] > 1
                                 and probes[entity] <= 1 + PROBE_ATTEMPTS):
                             raise TimeoutError('confirmation refused while firings drain')
+                        label = state['label']
+                        pending = fault == 'pending' and entity == 3
+                        if fault == 'late' and entity == 4 and label is not None and probes[entity] <= 6:
+                            # A lease loop: each second probe sees a fresh claim
+                            # whose callback never completes before its lease.
+                            pending = True
+                            if probes[entity] % 2 == 0:
+                                state.update(attempts=state['attempts'] + 1, claimed=True,
+                                             due=server[0] + lease_ms)
+                        if label is not None and not pending and label not in state['firings']:
+                            state.update(attempts=state['attempts'] + 1, claimed=True)
+                            state['firings'][label] = {'scheduled_ms': state['scheduled'], 'fired_ms': server[0],
+                                                       'alarm': installed(state)}
+                            state['label'] = None
                         fired = {label: (2 if fault == 'duplicate' and entity == 1 else
                                          0 if fault == 'missing' and entity == 4 else 1)
-                                 for label in state['fired']}
-                        return {'fired': fired, 'pending': fault == 'pending' and entity == 3}
+                                 for label in state['firings']}
+                        return {'fired': fired, 'pending': pending, 'now_ms': server[0],
+                                'next_due_ms': state['due'] if pending else None,
+                                'scheduled_ms': state['scheduled'] if pending else None,
+                                'alarm': installed(state) if pending else None,
+                                'firings': copy.deepcopy(state['firings'])}
                 raise AssertionError(operation)
         clock = [100.0]
         def monotonic():
@@ -882,6 +910,8 @@ class AlarmBatchTests(unittest.TestCase):
         row = self.batch()
         self.assertTrue(row['verified'], row.get('verification_error'))
         self.assertEqual(row['armed_labels'], {str(e): f'alarm.case.{e}' for e in range(6)})
+        self.assertEqual((row['pending_alarm_states'], row['retried_firings']), ([], []))
+        self.assertEqual(set(row['fire_lateness_ms']), {str(e) for e in range(6)})
         validate_alarm_row(row, 6)
         with self.assertRaises(ValueError):
             validate_alarm_row(row, 7)
@@ -889,6 +919,90 @@ class AlarmBatchTests(unittest.TestCase):
         tampered['fired_observations']['0']['value']['fired']['alarm.case.0'] = 2
         with self.assertRaises(ValueError):
             validate_alarm_row(tampered, 6)
+
+    def test_firing_records_and_lateness_cannot_be_manipulated(self):
+        from primitive_compare import validate_alarm_row
+        valid = self.batch()
+        validate_alarm_row(valid, 6)
+        def firing(row):
+            return row['fired_observations']['1']['value']['firings']['alarm.case.1']
+        mutations = {
+            'late': lambda row: firing(row).update(fired_ms=firing(row)['fired_ms'] + 1),
+            'summary': lambda row: row['fire_lateness'].update(max_ms=-1),
+            'record': lambda row: row['fired_observations']['1']['value']['firings'].clear(),
+            'unclaimed': lambda row: firing(row)['alarm'].update(claimed=False),
+            'retry': lambda row: firing(row)['alarm'].update(retry=1),
+            'counted': lambda row: firing(row)['alarm'].update(counted_retry=1),
+            'retried': lambda row: row['retried_firings'].append({'entity': 1}),
+            'installed': lambda row: row['fired_observations']['1']['value'].update(next_due_ms=5),
+            'pending-state': lambda row: row['pending_alarm_states'].append({'entity': 1}),
+        }
+        for name, mutate in mutations.items():
+            row = copy.deepcopy(valid)
+            mutate(row)
+            with self.subTest(mutation=name), self.assertRaises(ValueError):
+                validate_alarm_row(row, 6)
+
+    def test_a_late_alarm_keeps_its_claims_and_due_times(self):
+        from primitive_compare import validate_alarm_row
+        row = self.batch('late')
+        self.assertTrue(row['verified'], row.get('verification_error'))
+        validate_alarm_row(row, 6)
+        trace = row['pending_traces']['4']
+        self.assertEqual(set(row['pending_traces']), {'4'})
+        self.assertEqual(trace['count'], 6)
+        # Three claims each change the installed counters; repeats are dropped.
+        self.assertEqual([(sample['alarm']['attempts'], sample['alarm']['claimed']) for sample in trace['samples']],
+                         [(0, False), (1, True), (2, True), (3, True)])
+        self.assertTrue(all(sample['next_due_ms'] == sample['alarm']['due_ms'] for sample in trace['samples']))
+        self.assertEqual(row['retried_firings'], [{'entity': 4, 'attempts': 4, 'retry': 0, 'counted_retry': 0}])
+        self.assertGreater(row['fire_lateness_ms']['4'], max(row['fire_lateness_ms'][str(e)] for e in (0, 1, 2, 3, 5)))
+        tampered = copy.deepcopy(row)
+        tampered['pending_traces']['4']['samples'][1]['next_due_ms'] += 1
+        with self.assertRaises(ValueError):
+            validate_alarm_row(tampered, 6)
+
+    def test_a_still_pending_alarm_reports_its_due_time_and_counters(self):
+        row = self.batch('pending')
+        self.assertFalse(row['verified'])
+        self.assertEqual(row['pending_alarms'], [3])
+        [state] = row['pending_alarm_states']
+        self.assertEqual(state['entity'], 3)
+        self.assertEqual(state['next_due_ms'], state['alarm']['due_ms'])
+        # The fake never claims it, so its due time has passed with no wake.
+        self.assertGreater(state['now_ms'], state['next_due_ms'])
+        self.assertEqual((state['alarm']['attempts'], state['alarm']['claimed']), (0, False))
+        self.assertEqual(row['pending_traces']['3']['count'], row['fired_probe_round'])
+
+    def test_pending_samples_keep_changes_and_heartbeats_within_bound(self):
+        trace = {'count': 0, 'samples': []}
+        alarm = {'due_ms': 1, 'attempts': 0, 'retry': 0, 'counted_retry': 0, 'claimed': False}
+        for index in range(MAX_PENDING_SAMPLES * 4):
+            offset = index * (PENDING_HEARTBEAT_MS // 2)
+            retain_pending(trace, {'round': index + 1, 'offset_ms': offset, 'now_ms': offset,
+                                   'next_due_ms': 1, 'alarm': alarm})
+        self.assertEqual(trace['count'], MAX_PENDING_SAMPLES * 4)
+        self.assertEqual(len(trace['samples']), MAX_PENDING_SAMPLES)
+        # The first sample survives; later ones are one heartbeat apart.
+        self.assertEqual(trace['samples'][0]['round'], 1)
+        self.assertEqual(trace['samples'][-1]['round'], MAX_PENDING_SAMPLES * 4 - 1)
+        changed = dict(alarm, attempts=1, claimed=True)
+        retain_pending(trace, {'round': 999, 'offset_ms': trace['samples'][-1]['offset_ms'], 'now_ms': 0,
+                               'next_due_ms': 1, 'alarm': changed})
+        self.assertEqual(trace['samples'][-1]['round'], 999)
+
+    def test_alarm_state_counts_claims_only_on_raft(self):
+        from primitive_compare import valid_alarm_state
+        runtime = {'due_ms': 5, 'attempts': None, 'retry': 2, 'counted_retry': 1, 'claimed': None}
+        self.assertTrue(valid_alarm_state(runtime) and valid_alarm_state(runtime, running=True))
+        raft = {'due_ms': 5, 'attempts': 2, 'retry': 1, 'counted_retry': 1, 'claimed': True}
+        self.assertTrue(valid_alarm_state(raft, running=True))
+        for change in [{'retry': 2}, {'claimed': None}, {'attempts': None}, {'counted_retry': 2},
+                       {'due_ms': -1}, {'retry': True}, {'claimed': 1}]:
+            with self.subTest(change=change):
+                self.assertFalse(valid_alarm_state(dict(raft, **change), running=True))
+        self.assertTrue(valid_alarm_state(dict(raft, claimed=False, retry=2)))
+        self.assertFalse(valid_alarm_state(dict(raft, claimed=False), running=True))
 
     def test_lost_duplicate_or_pending_alarms_cannot_qualify(self):
         from primitive_compare import validate_alarm_row
@@ -934,3 +1048,43 @@ class AlarmBatchTests(unittest.TestCase):
                 self.assertEqual({retry['entity'] for retry in row['fired_probe_retries']}, {5})
                 # Every cell, including the refused one, is confirmed in the final round.
                 validate_alarm_row(row, 6)
+
+
+
+class ContinueAfterFailureTests(unittest.TestCase):
+    """A diagnostic run measures every window after a failure; the load still fails."""
+    def matrix(self, continue_after_failure):
+        import primitive_load
+        calls = []
+        class Ready:
+            def __init__(self, *_): pass
+            def close(self): pass
+            def request(self, node, operation, body): return {'family': 'cell', 'entities': 4}
+        def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
+            calls.append((concurrency, phase))
+            return {'phase': phase, 'concurrency': concurrency, 'verified': (concurrency, phase) != (16, 'write')}
+        def alarms(hosts, token, entities, prefix, concurrency):
+            calls.append((concurrency, 'alarm'))
+            return {'phase': 'alarm', 'concurrency': concurrency, 'verified': True}
+        args = SimpleNamespace(family='cell', entities=4, seconds=1, warmup=1, repetitions=1, hosts=['a', 'b', 'c'],
+                               concurrency=[16, 4], case='diagnostic', continue_after_failure=continue_after_failure)
+        with (patch('primitive_load.Client', Ready), patch('primitive_load.window', window),
+              patch('primitive_load.alarm_batch', alarms), patch('primitive_load.parallel'),
+              patch('primitive_load.Path') as config, patch('builtins.print')):
+            config.return_value.read_text.return_value = 'token\n'
+            return primitive_load.run(args), calls
+
+    def test_failed_window_stops_the_qualifying_matrix(self):
+        status, calls = self.matrix(False)
+        self.assertEqual(status, 1)
+        self.assertEqual(calls, [(16, 'warmup'), (16, 'write')])
+
+    def test_diagnostic_run_keeps_measuring_but_still_fails(self):
+        status, calls = self.matrix(True)
+        self.assertEqual(status, 1)
+        self.assertEqual(calls, [(16, phase) for phase in ('warmup', 'write', 'read', 'alarm')]
+                         + [(4, phase) for phase in ('warmup', 'write', 'read', 'alarm')])
+
+
+if __name__ == '__main__':
+    unittest.main()

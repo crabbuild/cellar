@@ -24,6 +24,15 @@ pub(super) struct CallbackCell {
     cell: CellHistory,
 }
 
+/// Why native callback work cannot be admitted for a cell now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Blocked {
+    /// This cell already retains a callback.
+    Cell,
+    /// Every node slot is retained by other cells.
+    Full,
+}
+
 impl CallbackCells {
     pub fn new(slots: usize) -> Self {
         Self {
@@ -43,20 +52,24 @@ impl CallbackCells {
             .any(|value| value.as_ref() == Some(cell)))
     }
 
-    /// Native callback work for `cell` cannot be admitted now: the cell already
-    /// retains a callback or every slot is held. This is a scheduling hint only;
-    /// admission still acquires a free slot atomically. The mark is set before
-    /// the check, so a release that races it still wakes the scheduler, and a
-    /// check that finds capacity clears it.
-    pub fn blocks(&self, cell: &CellHistory) -> Result<bool, RuntimeError> {
+    /// Why native callback work for `cell` cannot be admitted now, if it cannot.
+    /// This is a scheduling hint only; admission still acquires a free slot
+    /// atomically. The mark is set before the check, so a release that races
+    /// it still wakes the scheduler, and a check that finds capacity clears it.
+    pub fn blocked(&self, cell: &CellHistory) -> Result<Option<Blocked>, RuntimeError> {
         self.blocked
             .store(true, std::sync::atomic::Ordering::Release);
         let blocked = {
             let slots = self.slots.lock().map_err(|_| RuntimeError::Closed)?;
-            slots.iter().any(|value| value.as_ref() == Some(cell))
-                || slots.iter().all(Option::is_some)
+            if slots.iter().any(|value| value.as_ref() == Some(cell)) {
+                Some(Blocked::Cell)
+            } else if slots.iter().all(Option::is_some) {
+                Some(Blocked::Full)
+            } else {
+                None
+            }
         };
-        if !blocked {
+        if blocked.is_none() {
             self.blocked
                 .store(false, std::sync::atomic::Ordering::Release);
         }
@@ -300,7 +313,7 @@ mod tests {
             .collect();
         // Every configured slot is in use: a further cell refuses, and a
         // retained cell can never receive a second overlapping callback.
-        assert!(cells.blocks(&history("e")).unwrap());
+        assert_eq!(cells.blocked(&history("e")).unwrap(), Some(Blocked::Full));
         assert!(matches!(
             cells.acquire(&history("e")),
             Err(RuntimeError::Overloaded)
@@ -312,10 +325,12 @@ mod tests {
         ));
         // A free slot admits a new cell but never a second callback for a
         // retained one.
-        assert!(!cells.blocks(&history("e")).unwrap());
-        assert!(cells.blocks(&history("a")).unwrap());
+        assert_eq!(cells.blocked(&history("e")).unwrap(), None);
+        assert_eq!(cells.blocked(&history("a")).unwrap(), Some(Blocked::Cell));
         let reused = cells.acquire(&history("e")).unwrap();
-        assert!(cells.blocks(&history("f")).unwrap());
+        assert_eq!(cells.blocked(&history("f")).unwrap(), Some(Blocked::Full));
+        // A retained cell reports its own callback even while every slot is held.
+        assert_eq!(cells.blocked(&history("a")).unwrap(), Some(Blocked::Cell));
         assert!(cells.contains(&history("e")).unwrap());
         assert!(!cells.contains(&history("b")).unwrap());
         drop(reused);
@@ -336,12 +351,12 @@ mod tests {
         };
         let cells = Arc::new(CallbackCells::new(1));
         // Capacity clears the mark, so a later release does not wake.
-        assert!(!cells.blocks(&history("a")).unwrap());
+        assert_eq!(cells.blocked(&history("a")).unwrap(), None);
         let held = cells.acquire(&history("a")).unwrap();
         assert!(!cells.take_blocked());
         // A turn skips because every slot is held. The release that follows
         // completes a wait started after it and reports the skipped turn once.
-        assert!(cells.blocks(&history("b")).unwrap());
+        assert_eq!(cells.blocked(&history("b")).unwrap(), Some(Blocked::Full));
         drop(held);
         assert!(cells.released().now_or_never().is_some());
         assert!(cells.take_blocked());

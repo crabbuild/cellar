@@ -24787,6 +24787,125 @@ perf Python tests pass. Not run: the remaining native targets, the other
 real-RustFS cases, workspace-wide Clippy and `cellar_internal_tests`.
 
 
+## Late durable alarms under callback saturation — 2026-11-29
+
+The `cell` 1,024×64 C16 alarm batch run
+[after the confirmation changes](#changes-from-the-confirmation) left cell 84
+pending about 215 s after it was due. Ordinary Raft alarms do not take the runtime's excused-shed
+backoff: a callback refused before its claim leaves the installation due, and
+one interrupted after its claim proof is retried when its lease expires
+(callback budget plus one second: 6 s in this profile, 301 s by default). Only a
+returned application failure records `retry`. The investigation therefore
+first made the probe report what the alarm was waiting for.
+
+### Probe
+
+The unstable `Storage::alarm_diagnostics` reads the installed alarm's due time,
+claims, failed and counted retries and claim state, including a claim the
+running handler holds. The PrimitiveCell handler records each label's scheduled
+deadline, firing time and the counters of the claim that ran it, beside the
+unchanged firing count. `Fired` reports the cell's clock, next due time and
+counters, and the batch keeps bounded pending samples per cell. A debug trace,
+`cellar::raft::native_callbacks`, records how each native callback settled; a
+refusal before the claim leaves no other record. The exactly-once and no-pending
+oracle is unchanged.
+
+### Evidence
+
+Image `sha256:44927ae0…` (source `ec3a4fbbf`) ran `cell` raft-quorum 1,024×64,
+10 s windows and one repetition on the same three 1-vCPU/2-GiB voters, in a
+separate Colima VM. The host was shared and memory-bound (swap ~30 of 31 GiB,
+load 7–14). Firing delay is the cell's firing time minus its scheduled deadline;
+both slots means both of a node's callback slots were held between claim and
+settlement.
+
+| Batch | Fired once | Delay p50 / p99 / max | Claims per firing | Both slots held |
+| --- | --- | --- | --- | ---: |
+| C1 | 1,024/1,024 | 0.2 s / 3.5 s / 8.5 s | 1 (one firing 2) | 12–19% |
+| C4 | 1,024/1,024 | 2.1 s / 48.9 s / 92 s | 1 | 80–93% |
+| C16 | not reached | — | — | — |
+
+- No late firing waited out a backoff: every firing had `retry` 0. The one C1
+  firing with two claims failed after its claim proof with an ambiguous
+  `Refused(Overloaded)` and ran when its 6 s lease expired.
+- At C4 the delay was discovery, not execution. Due to claim took p50 1.7 s,
+  p99 48 s and at most 91 s; claim proof took p50 0.4 s and handler plus
+  settlement p50 0.3 s. No C4 callback failed or was refused.
+- Firings kept pace with arrivals, about 7 per second against 7.5, with
+  roughly a 20 s backlog, yet the delay was far from first-in-first-out. Each
+  group's claims follow the effect cursor in routing-key order. While a cell
+  waited, its group's cursor passed its key repeatedly: 278 of 1,024 cells were
+  passed at least once, and 162 of the 171 cells that waited over 10 s. Cell 529
+  waited 91 s and was passed eleven times.
+- Cause: an effect turn records its group's cursor on the selected cell before
+  checking callback slots. With both slots held, the turn skipped the due cell
+  and moved past it, so it waited another full rotation each time saturation
+  recurred. At C16 the backlog is larger and this tail reaches the observed
+  215 s.
+- During the C4 batch each node also spent 313–341 turns on `NotReady` (each a
+  node-wide 100 ms delay, about 20% of the batch) and 950–1,600 on follower
+  `NotLeader` groups, settling about 2.2 callbacks per second.
+- The C16 alarm batch was not reached. The C16 warmup, and the C16 write window
+  of a C16-only rerun, kept ambiguous `Refused(Overloaded)` writes (open item 3
+  of the wide-population campaign) and stopped the load. Node 1 also
+  self-fenced when its node lease expired, 35 s after the first of those writes.
+
+### Change
+
+A due cell skipped because every callback slot is held, or refused by callback
+admission, now keeps its place in its group's rotation and is admitted first
+once a slot is released. A cell whose own callback is retained still gives way
+to its group's other due cells. The change adds no attempt, so sustained
+overload cannot turn it into a retry storm; the retry policy in
+`cellar_logic::alarm` is unchanged on both paths. `--continue-after-failure`
+lets a diagnostic comparison measure later windows after one fails; each window
+keeps its own verification and the case still fails.
+
+### Verification
+
+Image `sha256:8fee8df5…` (source `c5c65dc79`) ran the same case with
+`--continue-after-failure` on the same shared host, whose load still varied
+(C1 writes 6.4/s, C4 warmup 1.8/s, C16 writes 40.5/s). An earlier attempt with
+this image stopped during setup when all three nodes self-fenced together on
+expired node leases while the host also ran this change's integration tests;
+it is excluded.
+
+| Batch | Armed, fired once | Delay p50 / p99 / max | Claims per firing | Both slots held | Cells passed while due |
+| --- | --- | --- | --- | ---: | ---: |
+| C1 | 1,024, 1,024 | 0.13 s / 0.6 s / 1.1 s | 1 | 7–11% | 0 |
+| C4 | 257, 257 ✗ | 1.3 s / 58.7 s / 60 s | 1 (five firings 2) | 40–77% | 5 |
+| C16 | 1,024, 1,024 | 42 s / 151 s / 160 s | 1 | 91–95% | 0 |
+
+- The C16 alarm window qualified: every label fired exactly once and none was
+  pending. No cell was passed by its group's sweep, including the 815 that
+  waited over 10 s. The latest alarms were observed due and unclaimed, with no
+  attempt, in up to eight polling rounds before their single claim.
+- The remaining delay is drain throughput. 1,024 alarms came due within 55 s
+  while firings ran at about 3–8.5 per second. Node 1 led seven of the 16 groups
+  and needed 177 s for their 448 callbacks. Callbacks stayed fast (claim proof
+  p50 0.36 s, handler and settlement p50 0.22 s), and each node spent 16–23% of
+  the batch in node-wide 100 ms `NotReady` delays.
+- The C4 window did not qualify. During a load spike all four arm workers
+  stopped on ambiguous `DeadlineExceeded` or `Refused(Overloaded)` replies, so
+  only 257 cells were armed. All 257 fired exactly once with none pending. Five
+  callbacks failed after their claim proof with ambiguous deadline or overload
+  errors and ran again after their 6 s lease without counting a failure.
+- The comparison controller's validator accepts every verified real alarm row
+  from both runs and refuses the unqualified C4 row.
+
+### Checks
+
+`cargo format --check`, `cargo check-layout`, `check_native_dependencies.py`
+and `tools/docs/check.py` pass. Strict Clippy for `cellar` (all targets and
+features, `-D warnings --force-warn dead_code`) passes. The `cell_groups` and
+native-work library tests (162) pass, including the new slot and counter tests.
+The `native_cell_groups_primitives` ordinary alarm and workflow tests (5) pass.
+`native_cell_groups_effects` passed 10 of 11 non-RustFS tests: the command-only
+`idle_cache_reopens_exact_cell_base` returned `NotReady` beside its siblings
+under host load and passed twice when run alone. The 366 perf Python tests pass.
+Not run: RustFS variants, workspace-wide Clippy, other native targets and
+`cellar_internal_tests`.
+
 ## Paged initial range maps and 256 groups — 2026-11-29
 
 Scope: `11017e904` on the wide-population branch tip `aa02fb568`

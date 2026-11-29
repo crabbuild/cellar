@@ -105,6 +105,21 @@ their firings is reissued in a later polling pass, and the final confirmation
 round reissues refused probes for up to 60 seconds; a cell that still cannot be
 confirmed fails the window. Each row keeps the exact retry count and the first
 256 retry errors.
+
+Firing probes also report late-alarm evidence without changing that oracle.
+Each reply carries the cell's wall clock, its next due time and the installed
+alarm's unstable counters from `Storage::alarm_diagnostics`: due time, claims,
+failed and counted retries, and whether a claim is held (the SQLite runtime
+counts neither claims nor claim state). Beside each label's firing count, the
+handler records its scheduled deadline, firing time and the counters of the
+claim that ran it. For a pending cell the row keeps its first sample, each
+counter change and a heartbeat at most 5 s apart, up to 32 samples with an exact
+count, each placed by the client's monotonic offset from the first arm. A still
+pending alarm is listed with its due time and counters. A past due time with no
+new claim is a missed wake; a future one is a backoff or a held claim's lease.
+The controller recomputes every firing's delay, and the firings that needed
+more than one claim or followed a failure, from the cells' own records. Both
+times can come from different leaders' clocks.
 Arm throughput and latency are closed-loop; `fire_complete_seconds` bounds the time
 from the first arm to the last observed firing, including probe intervals.
 
@@ -230,6 +245,12 @@ budget and also Queue settlement. A shorter deadline brings a group's settle
 estimate within reach, so deadline-aware write refusals can be measured under
 sustained overload. The run profile records the value as
 `raft_operation_deadline_ms`; Fleet and bucket nodes keep five seconds.
+
+`--continue-after-failure` keeps the load client running every later window
+after one fails, so a diagnostic run still reaches, for example, a `cell` alarm
+batch behind a failed write window. Each window keeps its own verification and
+the load, case and run still fail. The run is labelled `diagnostic` and records
+`continue_after_failure` in its profile; it cannot qualify a comparison.
 
 `--sql-workers N` (1–4) sets each Raft node's SQL worker threads on the same
 executable; unset keeps one. Leader command execution runs on these threads, so

@@ -320,6 +320,25 @@ pub(super) async fn drive(
         )
         .await
         .map_err(Arc::new);
+    // Discovery drops a native callback's response, so record how each settled:
+    // a refusal before its claim leaves the installed work unchanged.
+    if let Some(cell) = invocation.native_callback_cell() {
+        match &result {
+            Ok(response) => tracing::debug!(
+                target: "cellar::raft::native_callbacks",
+                cell = cell.cell.as_str(),
+                result = ?response.result(),
+                "native callback settled"
+            ),
+            Err(error) => tracing::debug!(
+                target: "cellar::raft::native_callbacks",
+                cell = cell.cell.as_str(),
+                ambiguous = error.ambiguous,
+                %error,
+                "native callback failed"
+            ),
+        }
+    }
     let error = result.as_ref().err().cloned();
     let _ = reply.send(Delivery {
         result,

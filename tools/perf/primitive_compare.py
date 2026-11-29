@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
-from primitive_load import latency_summary
+from primitive_load import MAX_PENDING_SAMPLES, latency_summary
 from raft_run import ROOT, RUSTFS, input_digest, parse_manifest, require, source_manifest
 sys.path.insert(0, str(ROOT / 'tools/multi-raft'))
 from store_probe import probe, wait_store_ready
@@ -225,6 +225,68 @@ def phases(family):
     return ['warmup', 'write', 'read'] + (['alarm'] if family == 'cell' else [])
 
 
+ALARM_STATE_FIELDS = {'due_ms', 'attempts', 'retry', 'counted_retry', 'claimed'}
+
+
+def valid_alarm_state(alarm, running=False):
+    """An installed alarm's diagnostic counters. Raft counts claims; the SQLite
+    runtime reports neither claims nor claim state. Each failed firing follows
+    its own claim, and a running Raft handler holds the current claim."""
+    if not isinstance(alarm, dict) or set(alarm) != ALARM_STATE_FIELDS or not all(
+            type(alarm[key]) is int and alarm[key] >= 0 for key in ('due_ms', 'retry', 'counted_retry')):
+        return False
+    if alarm['counted_retry'] > alarm['retry'] or (alarm['attempts'] is None) != (alarm['claimed'] is None):
+        return False
+    if alarm['attempts'] is None:
+        return True
+    return (type(alarm['attempts']) is int and type(alarm['claimed']) is bool
+            and (alarm['claimed'] or not running)
+            and alarm['retry'] <= alarm['attempts'] - int(alarm['claimed']))
+
+
+def validate_alarm_evidence(row, labels, observations):
+    """Firing records, pending traces and lateness agree with the cells' replies."""
+    lateness, retried = {}, []
+    for entity in sorted(observations, key=int):
+        observation = observations[entity]
+        value = observation['value']
+        require(type(observation.get('offset_ms')) is int and observation['offset_ms'] >= 0
+                and type(value.get('now_ms')) is int and value.get('next_due_ms') is None
+                and value.get('scheduled_ms') is None and value.get('alarm') is None,
+                'settled alarm still installed')
+        firings = value.get('firings')
+        require(isinstance(firings, dict) and set(firings) == set(value['fired']), 'alarm firing record ledger mismatch')
+        for firing in firings.values():
+            require(isinstance(firing, dict) and set(firing) == {'scheduled_ms', 'fired_ms', 'alarm'}
+                    and type(firing['scheduled_ms']) is int and type(firing['fired_ms']) is int
+                    and valid_alarm_state(firing['alarm'], running=True), 'invalid alarm firing record')
+        firing = firings[labels[entity]]
+        lateness[entity] = firing['fired_ms'] - firing['scheduled_ms']
+        alarm = firing['alarm']
+        if (alarm['attempts'] or 0) > 1 or alarm['retry'] > 0:
+            retried.append({'entity': int(entity), 'attempts': alarm['attempts'], 'retry': alarm['retry'],
+                            'counted_retry': alarm['counted_retry']})
+    require(row.get('fire_lateness_ms') == lateness
+            and row.get('fire_lateness') == latency_summary([ms * 1000 for ms in lateness.values()])
+            and row.get('retried_firings') == retried, 'alarm lateness differs from firing records')
+    require(row.get('pending_alarm_states') == [], 'alarm settlement mismatch')
+    traces = row.get('pending_traces')
+    require(isinstance(traces, dict) and set(traces) <= set(labels), 'invalid pending alarm traces')
+    for trace in traces.values():
+        samples = trace.get('samples') if isinstance(trace, dict) else None
+        require(isinstance(samples, list) and 1 <= len(samples) <= MAX_PENDING_SAMPLES
+                and type(trace.get('count')) is int and trace['count'] >= len(samples), 'invalid pending alarm trace')
+        for earlier, sample in zip([None] + samples, samples):
+            require(isinstance(sample, dict) and set(sample) == {'round', 'offset_ms', 'now_ms', 'next_due_ms', 'alarm'}
+                    and type(sample['round']) is int and 1 <= sample['round'] < row['fired_probe_round']
+                    and type(sample['offset_ms']) is int and sample['offset_ms'] >= 0
+                    and type(sample['now_ms']) is int and type(sample['next_due_ms']) is int
+                    and valid_alarm_state(sample['alarm']) and sample['alarm']['due_ms'] == sample['next_due_ms']
+                    and (earlier is None or (earlier['round'] < sample['round']
+                                             and earlier['offset_ms'] <= sample['offset_ms'])),
+                    'invalid pending alarm sample')
+
+
 def validate_alarm_row(row, entities):
     """Every cell armed exactly one labelled alarm, and each fired exactly once."""
     require(row['verified'] and not row['errors'] and row.get('entities') == entities, 'failed/unverified alarm batch')
@@ -249,6 +311,7 @@ def validate_alarm_row(row, entities):
     require(row.get('missing_alarms') == [] and row.get('duplicate_alarms') == [] and row.get('pending_alarms') == [],
             'alarm settlement mismatch')
     require(row['fire_complete_seconds'] >= row['elapsed_seconds'], 'alarm completion precedes arming')
+    validate_alarm_evidence(row, labels, observations)
 
 
 def validate_rows(rows, family, args, entities):
@@ -550,7 +613,8 @@ def case(args, engine, report, family, mode, config, token):
                            '-v', config_volume + ':/config:ro', '--entrypoint', 'python3', args.image, '/usr/local/bin/primitive_load.py',
                            '--family', family, '--case', run_id, '--hosts', *[f'{network_prefix}.{i+10}:8080' for i in range(1,4)],
                            '--seconds', str(args.seconds), '--warmup', str(args.warmup), '--repetitions', str(args.repetitions),
-                           '--concurrency', *map(str, args.concurrency), '--entities', str(entities))
+                           '--concurrency', *map(str, args.concurrency), '--entities', str(entities),
+                           *(['--continue-after-failure'] if args.continue_after_failure else []))
         owned.append((load, 4, args.image))
         record['load'] = load
         started = time.monotonic()
@@ -667,7 +731,8 @@ def run(args):
     report = {'format':1, 'run_id':secrets.token_hex(6),'status':'RUNNING','context':args.context,'engine':info,
               'image':args.image,'source_revision':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
               'source_inputs_sha256':input_digest(inputs),'cases':[],
-              'purpose':'measurement' if args.seconds>=30 and args.repetitions>=2 else 'smoke',
+              'purpose':'diagnostic' if args.continue_after_failure else
+                        'measurement' if args.seconds>=30 and args.repetitions>=2 else 'smoke',
               'profile':{'node_count':3,'voters_per_raft_group':3,'resources':{'node_cpu':1,'node_memory_bytes':2*GIB,'store_cpu':1,
                           'store_memory_bytes':2*GIB,'load_cpu':1,'load_memory_bytes':2*GIB,'extra_swap_bytes':0,
                           'cpu_sets':{'nodes':[0,1,2],'store':3,'load':4}},'populations':layouts,
@@ -678,6 +743,7 @@ def run(args):
                          'raft_max_parallel_apply':args.max_parallel_apply,
                          'raft_operation_deadline_ms':args.operation_deadline_ms,
                          'raft_sql_workers':args.sql_workers,
+                         'continue_after_failure':args.continue_after_failure,
                          'seconds':args.seconds,'warmup_seconds':args.warmup,'repetitions':args.repetitions,'concurrency':args.concurrency},
               'compiler':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/raft-rustc.txt'),
               'binary_digests':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/executables.sha256'),
@@ -725,6 +791,8 @@ if __name__ == '__main__':
     parser.add_argument('--max-parallel-apply', type=int, help='override concurrent group applies per Raft node (default: every group)')
     parser.add_argument('--operation-deadline-ms', type=int, help='override the Raft nodes\' actor operation deadline, 250-5000 ms (default: 5000)')
     parser.add_argument('--sql-workers', type=int, help='override Raft SQL worker threads per node, 1-4 (default: one)')
+    parser.add_argument('--continue-after-failure', action='store_true',
+                        help='diagnostic: keep running later windows after one fails; the case still fails')
     parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')
     parser.add_argument('--cells', type=int, help='logical Raft cells per case; Queue uses half as many queues plus their dead letters')
     parser.add_argument('--cells-per-group', type=int, help=f'RF3 group width, 1-{MAX_CELLS_PER_GROUP} (default: three groups)')
