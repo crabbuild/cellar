@@ -150,10 +150,13 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
         // its independent lane and can finish without this callback returning.
         *gate.log_sync_prefix.lock().unwrap() = Some(fixture.cluster._root.path().join("node-0"));
         let append_release = gate.arm(files::HOLD_SYNC);
-        let call = controllers[0].command(invocation, options.clone())?;
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-            .await
-            .context("append sync did not enter")?;
+        let mut call = Box::pin(controllers[0].command(invocation, options.clone())?.response());
+        tokio::select! {
+            entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()) => {
+                entered.with_context(|| format!("append sync did not enter: callbacks={}", calls.load(Ordering::Acquire)))?;
+            }
+            outcome = &mut call => anyhow::bail!("command returned before append: {}", outcome.err().map_or_else(|| "unexpected success".into(), |e| format!("{e:?}"))),
+        }
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let (release_sql, wait_sql) = std::sync::mpsc::sync_channel::<()>(0);
         let mut holding = Box::pin(pool.query(other_options.clone(), selected, move |db, _| {
@@ -229,7 +232,7 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
             .take()
             .context("physical inventory reader")?
             .await??;
-        let output = call.response().await?;
+        let output = call.await?;
         anyhow::ensure!(output.durability() == Durability::S3);
         let receipt = output.local_receipt().context("final receipt")?;
         anyhow::ensure!(
