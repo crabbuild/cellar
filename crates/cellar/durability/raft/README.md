@@ -1178,6 +1178,15 @@ waiter expiry does not complete a node-owned phase; timers follow their actual
 future lifetime and distinguish returned errors from abandonment. These static
 metric names grant no authority and change no deadline, admission or proof order.
 
+Background archive coalescing uses a bounded window per group. Overlapping
+invocations share its first deadline; failures and receipt replays cannot renew
+it. A final S3 proof that advances beyond its invocation's admitted position
+permits the next invocation to start a fresh cohort, even while older response
+or cleanup owners retire. Cohort identity fences their coalescing and progress
+hints; all live parents and children retain their group accounting until drop.
+This scheduling hint never changes a request deadline or substitutes for its
+output proof.
+
 Shared committed apply separates `sql_image_prepare` (image replay or exact local
 image recheck, including its persistence), `sql_image_inspect` (opening immutable
 SQLite and reading bounded effect summaries), and `sql_manifest_prepare` (the

@@ -10,6 +10,7 @@ use std::{
 };
 
 struct Window {
+    identity: Arc<()>,
     deadline: u64,
     users: usize,
     deferring: bool,
@@ -32,6 +33,7 @@ pub(crate) struct Invocation {
     group: GroupHistory,
     entered: LogIndex,
     identity: Arc<()>,
+    cohort: Arc<()>,
 }
 
 impl Foregrounds {
@@ -74,7 +76,22 @@ impl Foregrounds {
         }
         let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
         let registered = groups.get_mut(&group).ok_or(RuntimeError::NotReady)?;
+        if let Some(window) = registered.window.as_mut().filter(|w| w.progressed) {
+            // A final S3 proof advanced the archive. Its older invocations may
+            // still own response/cleanup work, but cannot lend their earlier
+            // deadline to a new cohort. Failed calls and receipt replays never
+            // set progressed and therefore cannot postpone background work.
+            window.identity = Arc::new(());
+            window.deadline = deadline;
+            window.deferring = true;
+            window.progressed = false;
+            window.coalesce_idle = false;
+            // A child may prove S3 while its parent is still executing. Keep
+            // all live group users across renewal; their eventual drops still
+            // release exactly their own original admission.
+        }
         let window = registered.window.get_or_insert(Window {
+            identity: Arc::new(()),
             deadline,
             users: 0,
             deferring: true,
@@ -93,6 +110,7 @@ impl Foregrounds {
             group,
             entered,
             identity: registered.identity.clone(),
+            cohort: window.identity.clone(),
         })
     }
 
@@ -144,7 +162,9 @@ impl Invocation {
             if let Some(registered) = groups.get_mut(&self.group) {
                 if Arc::ptr_eq(&registered.identity, &self.identity) {
                     if let Some(window) = &mut registered.window {
-                        window.coalesce_idle = true;
+                        if Arc::ptr_eq(&window.identity, &self.cohort) {
+                            window.coalesce_idle = true;
+                        }
                     }
                 }
             }
@@ -164,7 +184,9 @@ impl Invocation {
             if let Some(registered) = groups.get_mut(&self.group) {
                 if Arc::ptr_eq(&registered.identity, &self.identity) {
                     if let Some(window) = &mut registered.window {
-                        window.progressed = true;
+                        if Arc::ptr_eq(&window.identity, &self.cohort) {
+                            window.progressed = true;
+                        }
                     }
                 }
             }
@@ -405,5 +427,49 @@ mod tests {
         let next = owner.admit(group(3), 100, 20, index(6)).unwrap();
         assert!(owner.blocks(group(3), 60));
         next.completed(index(7));
+    }
+
+    #[test]
+    fn proven_progress_starts_a_new_cohort_before_old_invocations_retire() {
+        let owner = owner(1, &[3]);
+        let retained = owner.admit(group(3), 50, 10, index(1)).unwrap();
+        let proved = owner.admit(group(3), 50, 15, index(1)).unwrap();
+        proved.completed(index(2));
+
+        // A completed S3 proof permits a fresh deferral window. Retaining an
+        // older invocation through response delivery must not shorten this
+        // independent request to the older request's deadline.
+        let next = owner.admit(group(3), 100, 30, index(2)).unwrap();
+        assert!(owner.blocks(group(3), 60));
+        retained.coalesce_until_deadline().completed(index(4));
+        {
+            let groups = owner.groups.lock().unwrap();
+            let window = groups[&group(3)].window.as_ref().unwrap();
+            assert_eq!(window.users, 1);
+            assert!(!window.progressed, "old completion blessed the new cohort");
+            assert!(!window.coalesce_idle, "old guard coalesced the new cohort");
+        }
+        assert!(owner.blocks(group(3), 99));
+        assert!(!owner.blocks(group(3), 100));
+        next.completed(index(3));
+        assert!(owner.groups.lock().unwrap()[&group(3)].window.is_none());
+    }
+
+    #[test]
+    fn renewed_child_completion_keeps_its_active_parent_counted() {
+        let owner = owner(1, &[3]);
+        let parent = owner.admit(group(3), 100, 10, index(1)).unwrap();
+        let first = owner.admit(group(3), 100, 20, index(1)).unwrap();
+        first.completed(index(2));
+        let second = owner.admit(group(3), 100, 30, index(2)).unwrap();
+        second.completed(index(3));
+        assert!(owner.blocks(group(3), 99), "child lost its active parent");
+        {
+            let groups = owner.groups.lock().unwrap();
+            assert_eq!(groups[&group(3)].window.as_ref().unwrap().users, 1);
+        }
+        assert!(!owner.blocks(group(3), 100));
+        parent.completed(index(4));
+        assert!(owner.groups.lock().unwrap()[&group(3)].window.is_none());
     }
 }
