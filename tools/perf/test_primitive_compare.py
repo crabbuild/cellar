@@ -960,6 +960,7 @@ class AlarmBatchTests(unittest.TestCase):
         lock = threading.Lock()
         cells = {}
         probes = {}
+        arms = self.arm_calls = []
         server = [1_000_000]
         lease_ms = self.LEASE_MS
 
@@ -976,8 +977,17 @@ class AlarmBatchTests(unittest.TestCase):
                     server[0] += 100
                     state = cells.setdefault(entity, {'fired': {}, 'firings': {}, 'label': None})
                     if operation == 'arm':
+                        arms.append((node, copy.deepcopy(body)))
+                        tries = sum(1 for _, sent in arms if sent['entity'] == entity)
                         if fault == 'arm' and entity == 2:
                             raise TimeoutError('arm response lost')
+                        # A definite refusal never installs the alarm.
+                        if entity == 2 and (fault == 'arm-refused-always'
+                                            or (fault == 'arm-refused' and tries <= 2)
+                                            or (fault == 'arm-refused-then-lost' and tries == 1)):
+                            raise Refused('HTTP 503: {"outcome":"refused"}')
+                        if fault == 'arm-refused-then-lost' and entity == 2:
+                            raise TimeoutError('arm response lost after a refusal')
                         state.update(label=body['label'], scheduled=server[0] + body['after_ms'],
                                      due=server[0] + body['after_ms'], attempts=0, claimed=False)
                         return True
@@ -1145,6 +1155,70 @@ class AlarmBatchTests(unittest.TestCase):
         self.assertNotIn('2', row['armed_labels'])
         with self.assertRaises(ValueError):
             validate_alarm_row(row, 6)
+
+    def test_refused_arm_resends_its_label_until_installed(self):
+        from primitive_compare import validate_alarm_row
+        row = self.batch('arm-refused')
+        self.assertTrue(row['verified'], row.get('verification_error'))
+        validate_alarm_row(row, 6)
+        self.assertEqual((row['attempts'], row['successful_requests'], row['errors']), (6, 6, []))
+        self.assertEqual((row['refusals'], len(row['refusal_latency_us']), row['refused_arms']), (2, 2, []))
+        # Latency runs from the first try, so the arm covers both refusals.
+        self.assertGreaterEqual(max(row['success_latency_us']), sum(row['refusal_latency_us']))
+        # Every try was the same arm, sent to the same ingress.
+        tries = [call for call in self.arm_calls if call[1]['entity'] == 2]
+        self.assertEqual(len(tries), 3)
+        self.assertTrue(all(call == tries[0] for call in tries))
+        self.assertEqual(row['armed_labels']['2'], 'alarm.case.2')
+
+    def test_arm_refused_until_the_deadline_is_definite_and_unarmed(self):
+        from primitive_compare import validate_alarm_row
+        row = self.batch('arm-refused-always')
+        self.assertFalse(row['verified'])
+        self.assertIn('still refused at the arming deadline', row['verification_error'])
+        self.assertEqual(row['errors'], [])
+        [refused] = row['refused_arms']
+        self.assertEqual((refused['entity'], refused['label'], refused['tries']), (2, 'alarm.case.2', row['refusals']))
+        self.assertGreater(row['refusals'], 2)
+        # The other cells still arm and fire exactly once.
+        self.assertEqual(set(row['armed_labels']), {'0', '1', '3', '4', '5'})
+        self.assertEqual((row['missing_alarms'], row['duplicate_alarms'], row['pending_alarms']), ([], [], []))
+        with self.assertRaises(ValueError):
+            validate_alarm_row(row, 6)
+
+    def test_refused_arm_followed_by_an_unknown_outcome_stops_its_worker(self):
+        row = self.batch('arm-refused-then-lost')
+        self.assertFalse(row['verified'])
+        self.assertEqual((row['refusals'], row['refused_arms']), (1, []))
+        self.assertEqual([(error['label'], error['mutation_outcome']) for error in row['errors']],
+                         [('alarm.case.2', 'unconfirmed')])
+        tries = [call for call in self.arm_calls if call[1]['entity'] == 2]
+        self.assertEqual(len(tries), 2)
+        self.assertEqual(tries[0], tries[1])
+        self.assertIn('request failures retained', row['verification_error'])
+
+    def test_alarm_refusal_ledgers_cannot_be_manipulated(self):
+        from primitive_compare import validate_alarm_row
+        valid = self.batch('arm-refused')
+        validate_alarm_row(valid, 6)
+
+        def negative(row):
+            row['refusal_latency_us'][0] = -1
+            row['refusal_latency'] = latency_summary(row['refusal_latency_us'])
+        mutations = {
+            'count': lambda row: row.update(refusals=row['refusals'] + 1),
+            'summary': lambda row: row['refusal_latency'].update(max_ms=-1),
+            'negative': negative,
+            'samples': lambda row: row.pop('refusal_latency_us'),
+            'refused': lambda row: row['refused_arms'].append(
+                {'worker': 0, 'entity': 2, 'label': 'alarm.case.2', 'tries': 1, 'error': 'refused'}),
+            'ledger': lambda row: row.pop('refused_arms'),
+        }
+        for name, mutate in mutations.items():
+            row = copy.deepcopy(valid)
+            mutate(row)
+            with self.subTest(mutation=name), self.assertRaises(ValueError):
+                validate_alarm_row(row, 6)
 
     def test_transient_probe_failures_retry_and_persistent_ones_fail(self):
         from primitive_compare import validate_alarm_row
