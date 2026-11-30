@@ -10,6 +10,7 @@ import http.client
 import json
 import math
 from pathlib import Path
+import re
 import threading
 import time
 
@@ -18,7 +19,7 @@ MAX_ENTITIES = 1024
 BATCH = 8
 # Setup and settlement probes fan out over this many connections per host set.
 PROBE_WORKERS = 8
-FAMILIES = ('sql', 'kv', 'queue', 'cell')
+FAMILIES = ('sql', 'kv', 'queue', 'cell', 'fs', 'blob', 'fetch', 'workflow')
 # Bounded attempts for idempotent, unmeasured setup of each entity.
 SETUP_ATTEMPTS = 4
 # Bounded attempts for one read-only verification probe.
@@ -554,6 +555,170 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
     return row
 
 
+WORKFLOW_TERMINAL = ('complete', 'errored', 'terminated')
+
+
+def workflow_id(prefix, entity):
+    """A Workflow instance id: only letters, digits, hyphens and underscores."""
+    return re.sub(r'[^A-Za-z0-9_-]', '_', f'{prefix}.{entity}')
+
+
+def workflow_batch(hosts, token, entities, prefix, concurrency):
+    """Create one fresh Workflow instance per identity, then observe every
+    acknowledged instance complete with exactly its own echoed value.
+
+    Creation is closed-loop. A definitely refused create cannot have
+    committed, so it is reissued with the same instance id until the batch's
+    creation deadline. Any other failure stops its worker and keeps the batch
+    unqualified; it is never replaced with a fresh id. Completion is verified
+    independently from each instance's committed status. Each new instance is
+    a new cell that its group admits on first use.
+    """
+    remaining = collections.deque(range(entities))
+    lock = threading.Lock()
+    barrier = threading.Barrier(concurrency + 1)
+    create_deadline = [0.0]
+
+    def worker(worker_id):
+        client = Client(hosts, token)
+        attempts, successful, failures, created, refusals, refused = [], [], [], {}, [], []
+        barrier.wait()
+        try:
+            while True:
+                with lock:
+                    if not remaining:
+                        break
+                    entity = remaining.popleft()
+                instance = workflow_id(prefix, entity)
+                request = {'entity': entity, 'id': instance, 'value': value_for(instance)}
+                entered = tried = time.monotonic_ns()
+                tries, outcome = 0, None
+                while outcome is None:
+                    try:
+                        require(client.request(worker_id + entity, 'create', request) is True,
+                                'workflow create was not acknowledged')
+                        outcome = 'acknowledged'
+                    except Exception as error:
+                        finished = time.monotonic_ns()
+                        if isinstance(error, Refused) and time.monotonic() < create_deadline[0]:
+                            refusals.append((finished - tried) // 1000)
+                            tries += 1
+                            time.sleep(backoff(tries))
+                            tried = time.monotonic_ns()
+                            continue
+                        attempts.append((finished - entered) // 1000)
+                        if isinstance(error, Refused):
+                            outcome = 'refused'
+                            refused.append({'worker': worker_id, 'entity': entity, 'id': instance,
+                                            'tries': tries + 1, 'error': str(error)})
+                        else:
+                            outcome = 'failed'
+                            failures.append({'worker': worker_id, 'entity': entity, 'id': instance,
+                                             'error': str(error), 'mutation_outcome': 'unconfirmed'})
+                if outcome != 'acknowledged':
+                    break  # Never replace an unknown or refused create with a fresh id.
+                elapsed = (time.monotonic_ns() - entered) // 1000
+                successful.append(elapsed)
+                attempts.append(elapsed)
+                created[entity] = instance
+        finally:
+            client.close()
+        return attempts, successful, failures, created, refusals, refused
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+        futures = [executor.submit(worker, i) for i in range(concurrency)]
+        start = time.monotonic()
+        create_deadline[0] = start + 60 + entities * 0.05
+        barrier.wait()
+        results = [future.result() for future in futures]
+    created_seconds = time.monotonic() - start
+    attempts = [latency for result in results for latency in result[0]]
+    successful = [latency for result in results for latency in result[1]]
+    errors = [error for result in results for error in result[2]]
+    created = {entity: instance for result in results for entity, instance in result[3].items()}
+    refusals = [latency for result in results for latency in result[4]]
+    refused = [item for result in results for item in result[5]]
+    row = {'phase': 'workflow', 'prefix': prefix, 'concurrency': concurrency, 'entities': entities,
+           'attempts': len(attempts), 'successful_requests': len(successful), 'errors': errors,
+           'elapsed_seconds': created_seconds,
+           'requests_per_second': len(successful) / created_seconds if created_seconds > 0 else 0.0,
+           'attempt_latency_us': attempts, 'success_latency_us': successful,
+           'attempt_latency': latency_summary(attempts), 'success_latency': latency_summary(successful),
+           'refusals': len(refusals), 'refusal_latency_us': refusals, 'refusal_latency': latency_summary(refusals),
+           'refused_creates': refused,
+           'created_instances': {str(entity): instance for entity, instance in sorted(created.items())},
+           'status_observations': {}, 'status_probe_round': 0, 'status_probe_complete': False,
+           'verified': False}
+    try:
+        settle_deadline = time.monotonic() + 60 + entities * 0.1
+        observed = {}
+        probe_retries = row['status_probe_retries'] = []
+        row['status_probe_retry_count'] = 0
+        retry_lock = threading.Lock()
+
+        def status(probe, entity):
+            # Status only reads committed instance state, so a lost or refused
+            # probe reply may be reissued; the completion oracle is unchanged.
+            for attempt in range(1, PROBE_ATTEMPTS + 1):
+                try:
+                    value = probe.request(entity, 'status', {'entity': entity, 'id': created[entity]})
+                    return value, round((time.monotonic() - start) * 1000)
+                except Exception as error:
+                    with retry_lock:
+                        row['status_probe_retry_count'] += 1
+                        if len(probe_retries) < MAX_RETAINED_PROBE_RETRIES:
+                            probe_retries.append({'entity': entity, 'attempt': attempt, 'error': str(error)[:512]})
+                    if attempt == PROBE_ATTEMPTS:
+                        raise
+                    time.sleep(0.2 * attempt)
+
+        def polled(probe, entity):
+            try:
+                return status(probe, entity)
+            except Exception:
+                return None
+
+        def settled(entity):
+            value = observed.get(entity)
+            return isinstance(value, dict) and value.get('state') in WORKFLOW_TERMINAL
+
+        def observe(entity, probe):
+            if probe is None:
+                return
+            value, offset_ms = probe
+            observed[entity] = value
+            row['status_observations'][str(entity)] = {'round': row['status_probe_round'],
+                                                       'offset_ms': offset_ms, 'value': value}
+        while True:
+            row['status_probe_round'] += 1
+            row['status_probe_complete'] = False
+            pending = [entity for entity in sorted(created) if not settled(entity)]
+            parallel(hosts, token, pending, status if time.monotonic() >= settle_deadline else polled, observe)
+            if all(settled(entity) for entity in created) or time.monotonic() >= settle_deadline:
+                break
+            time.sleep(.2)
+        row['status_probe_complete'] = True
+        row['complete_seconds'] = time.monotonic() - start
+        outputs = {entity: (observed.get(entity) or {}).get('output') for entity in created}
+        row['incomplete_instances'] = sorted(entity for entity in created if not settled(entity))
+        row['failed_instances'] = sorted(entity for entity in created
+                                         if settled(entity) and observed[entity]['state'] != 'complete')
+        row['mismatched_outputs'] = sorted(
+            entity for entity in created if settled(entity) and observed[entity]['state'] == 'complete'
+            and not (isinstance(outputs[entity], dict) and outputs[entity].get('value') == value_for(created[entity])))
+        # A step that ran more than once is allowed by the step contract but
+        # shows a turn lost after the step's effect; record it as evidence.
+        row['retried_steps'] = sorted(entity for entity in created
+                                      if isinstance(outputs[entity], dict) and (outputs[entity].get('attempt') or 1) > 1)
+        require(not row['incomplete_instances'] and not row['failed_instances'] and not row['mismatched_outputs'],
+                'workflow outcomes differ from acknowledged creations')
+        require(not errors and not refused, 'request failures or refusals retained; this batch is not qualified')
+        require(len(created) == entities, 'not every identity created its instance')
+        row['verified'] = True
+    except Exception as error:
+        row['verification_error'] = str(error)
+    return row
+
+
 def run(args):
     require(args.family in FAMILIES, 'invalid family')
     require(1 <= args.entities <= MAX_ENTITIES, 'invalid service population')
@@ -577,6 +742,15 @@ def run(args):
                 try:
                     if args.family == 'sql':
                         require(probe.request(entity, 'setup', {'entity': entity}) is True, 'SQL setup failed')
+                    if args.family == 'workflow':
+                        # Creation skips an existing seed; its echo must complete.
+                        require(probe.request(entity, 'seed', {'entity': entity,
+                                                               'value': value_for('readseed')}) is True, 'workflow seed failed')
+                        settle = time.monotonic() + 120
+                        while probe.request(entity, 'read', {'entity': entity}) != value_for('readseed'):
+                            require(time.monotonic() < settle, 'workflow seed did not complete')
+                            time.sleep(0.25)
+                        return
                     require(probe.request(entity, 'write', {'entity': entity, 'key': 'readseed',
                                                             'value': value_for('readseed')}) is True, 'read seed failed')
                     return
@@ -597,10 +771,15 @@ def run(args):
             phases = ['warmup', 'enqueue'] if args.family == 'queue' else ['warmup', 'write', 'read']
             if args.family == 'cell':
                 phases.append('alarm')
+            if args.family == 'workflow':
+                # Seeds already completed in setup; each batch creates fresh instances.
+                phases = ['read', 'workflow']
             for phase in phases:
                 prefix = f'{args.case}.{repeat}.{concurrency}.{phase}'
                 if phase == 'alarm':
                     row = alarm_batch(args.hosts, token, args.entities, prefix, concurrency)
+                elif phase == 'workflow':
+                    row = workflow_batch(args.hosts, token, args.entities, prefix, concurrency)
                 else:
                     row = window(args.hosts, token, args.family, args.entities, prefix, phase, concurrency,
                                  args.warmup if phase == 'warmup' else args.seconds)

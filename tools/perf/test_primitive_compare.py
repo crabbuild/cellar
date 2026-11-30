@@ -12,9 +12,10 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from primitive_compare import Engine, FAMILIES, GIB, MAX_INITIAL_GROUPS, parse_cgroup, population, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
+from primitive_compare import DEFAULT_FAMILIES, Engine, FAMILIES, GIB, MAX_INITIAL_GROUPS, RAFT_ONLY_FAMILIES, parse_cgroup, population, require_family_modes, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
 from primitive_load import (MAX_PENDING_SAMPLES, MAX_RETAINED_PROBE_RETRIES, PENDING_HEARTBEAT_MS, PROBE_ATTEMPTS,
-                            Client, Refused, alarm_batch, latency_summary, retain_pending, value_for, window)
+                            Client, Refused, alarm_batch, latency_summary, retain_pending, value_for, window,
+                            workflow_batch)
 
 
 def rows(family='sql'):
@@ -640,9 +641,23 @@ def refusal_windows(family, refuse, commit_refused=False, read_refused=False):
 
 
 # Refusal tests drive complete warmup/write/read (or Queue) window matrices. The
-# `cell` family's additional alarm phase is covered by AlarmBatchTests, and an
+# `cell` family's additional alarm phase is covered by AlarmBatchTests and the
+# Workflow batch, which has no write window, by WorkflowBatchTests; an
 # incomplete matrix would otherwise satisfy their expected ValueError trivially.
-REFUSAL_FAMILIES = [family for family in FAMILIES if family != 'cell']
+REFUSAL_FAMILIES = [family for family in FAMILIES if family not in ('cell', 'workflow')]
+
+
+class FamilyModeTests(unittest.TestCase):
+    def test_filesystem_blob_and_fetch_families_run_only_in_raft_modes(self):
+        self.assertEqual(DEFAULT_FAMILIES, ['sql', 'kv', 'queue', 'cell'])
+        self.assertEqual(sorted(set(FAMILIES) - set(DEFAULT_FAMILIES)), sorted(RAFT_ONLY_FAMILIES))
+        require_family_modes(FAMILIES, ['raft-quorum', 'raft-s3'])
+        require_family_modes(DEFAULT_FAMILIES, ['raft-quorum', 'fleet', 'bucket'])
+        for family in RAFT_ONLY_FAMILIES:
+            for mode in ['fleet', 'bucket']:
+                with self.subTest(family=family, mode=mode):
+                    with self.assertRaisesRegex(ValueError, 'run only in Raft modes'):
+                        require_family_modes(['sql', family], ['raft-quorum', mode])
 
 
 class DefiniteRefusalTests(unittest.TestCase):
@@ -828,6 +843,102 @@ class DefiniteRefusalTests(unittest.TestCase):
 
 
 
+
+
+class WorkflowBatchTests(unittest.TestCase):
+    """A fake Workflow binding: each create starts one instance whose echo completes."""
+
+    def batch(self, fault=None, entities=6):
+        lock = threading.Lock()
+        instances, statuses = {}, {}
+
+        class WorkflowClient:
+            def __init__(self, *_): pass
+            def close(self): pass
+            def request(self, node, operation, body):
+                entity = body['entity']
+                with lock:
+                    if operation == 'create':
+                        if fault == 'create-lost' and entity == 2:
+                            raise TimeoutError('create response lost')
+                        if fault == 'refused-once' and entity == 3 and body['id'] not in instances:
+                            instances[body['id']] = None
+                            raise Refused('definite refusal')
+                        instances[body['id']] = body['value']
+                        return True
+                    if operation == 'status':
+                        statuses[entity] = statuses.get(entity, 0) + 1
+                        value = instances[body['id']]
+                        # Each instance runs for two status reads, then completes.
+                        if statuses[entity] < 3 or (fault == 'stuck' and entity == 4):
+                            return {'state': 'running', 'output': None, 'error': None}
+                        if fault == 'errored' and entity == 5:
+                            return {'state': 'errored', 'output': None, 'error': 'echo failed'}
+                        echoed = value_for('another instance') if fault == 'mismatch' and entity == 1 else value
+                        return {'state': 'complete', 'error': None,
+                                'output': {'value': echoed, 'attempt': 2 if fault == 'retried' and entity == 0 else 1}}
+                raise AssertionError(operation)
+        clock = [100.0]
+        def monotonic():
+            clock[0] += 0.001 if fault is None else 1.0
+            return clock[0]
+        with (patch('primitive_load.Client', WorkflowClient), patch('primitive_load.time.monotonic', side_effect=monotonic),
+              patch('primitive_load.time.sleep')):
+            row = workflow_batch(['a', 'b', 'c'], 'secret', entities, 'case.0.4.workflow', 2)
+        row.update(family='workflow', repeat=0)
+        return row, instances
+
+    def test_every_identity_creates_one_instance_that_echoes_exactly(self):
+        from primitive_compare import validate_workflow_row
+        row, instances = self.batch()
+        self.assertTrue(row['verified'], row.get('verification_error'))
+        self.assertEqual(row['created_instances'], {str(e): f'case_0_4_workflow_{e}' for e in range(6)})
+        self.assertEqual(len(instances), 6)
+        self.assertEqual((row['incomplete_instances'], row['failed_instances'], row['mismatched_outputs'],
+                          row['retried_steps']), ([], [], [], []))
+        validate_workflow_row(row, 6)
+        with self.assertRaises(ValueError):
+            validate_workflow_row(row, 7)
+
+    def test_a_definite_refusal_reissues_the_same_instance(self):
+        from primitive_compare import validate_workflow_row
+        row, instances = self.batch('refused-once')
+        self.assertTrue(row['verified'], row.get('verification_error'))
+        self.assertEqual((row['refusals'], row['refused_creates']), (1, []))
+        self.assertEqual(len(instances), 6)
+        validate_workflow_row(row, 6)
+
+    def test_lost_failed_or_mismatched_instances_cannot_qualify(self):
+        from primitive_compare import validate_workflow_row
+        for fault, field in [('create-lost', 'errors'), ('stuck', 'incomplete_instances'),
+                             ('errored', 'failed_instances'), ('mismatch', 'mismatched_outputs')]:
+            with self.subTest(fault=fault):
+                row, _ = self.batch(fault)
+                self.assertFalse(row['verified'])
+                self.assertTrue(row[field], row)
+                with self.assertRaises(ValueError):
+                    validate_workflow_row(row, 6)
+        # A re-executed step is evidence, not a failure.
+        row, _ = self.batch('retried')
+        self.assertTrue(row['verified'], row.get('verification_error'))
+        self.assertEqual(row['retried_steps'], [0])
+
+    def test_workflow_ledgers_cannot_be_manipulated(self):
+        from primitive_compare import validate_workflow_row
+        valid, _ = self.batch()
+        mutations = {
+            'output': lambda row: row['status_observations']['1']['value']['output'].update(value='x'),
+            'state': lambda row: row['status_observations']['1']['value'].update(state='running'),
+            'missing': lambda row: row['status_observations'].pop('2'),
+            'duplicate': lambda row: row['created_instances'].update({'3': row['created_instances']['4']}),
+            'refused': lambda row: row['refused_creates'].append({'entity': 1}),
+            'rate': lambda row: row.update(requests_per_second=row['requests_per_second'] * 2),
+        }
+        for name, mutate in mutations.items():
+            row = copy.deepcopy(valid)
+            mutate(row)
+            with self.subTest(mutation=name), self.assertRaises(ValueError):
+                validate_workflow_row(row, 6)
 
 
 class AlarmBatchTests(unittest.TestCase):

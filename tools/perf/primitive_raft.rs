@@ -35,6 +35,44 @@ fn namespace(layout: &raft_groups::Layout, schema: [u8; 32]) -> Result<RaftNames
     Ok(result)
 }
 
+/// The dispatcher's route cache admits at most this many entries.
+const MAX_CACHED_ROUTES: usize = 4096;
+
+/// Route hints for twice the frozen cells and planned creations, never fewer
+/// than configured and never more than the route cache admits.
+fn route_hints(configured: usize, cells: usize, created: usize) -> usize {
+    configured.max(2 * (cells + created)).min(MAX_CACHED_ROUTES)
+}
+
+/// Workflow instances a run creates beyond its frozen seeds. Unset is none.
+fn planned_creations(family: &str) -> Result<usize> {
+    let created = match std::env::var("CELLAR_PERF_WORKFLOW_INSTANCES") {
+        Ok(value) => value.parse().context("CELLAR_PERF_WORKFLOW_INSTANCES")?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(error) => return Err(error).context("CELLAR_PERF_WORKFLOW_INSTANCES"),
+    };
+    ensure!(
+        created == 0 || family == "workflow",
+        "only the workflow family creates cells during a run"
+    );
+    ensure!(created <= 64 * 1024, "planned Workflow creations bound");
+    Ok(created)
+}
+
+/// Cells one group may hold: its frozen cells plus room for creations that
+/// route to it by key. Seed keys set uneven range widths, so allow four times
+/// the mean share plus a constant, but never more than every creation.
+fn group_capacity(occupancy: usize, groups: usize, created: usize) -> Result<usize> {
+    ensure!(groups > 0, "group capacity needs a group");
+    let headroom = created
+        .div_ceil(groups)
+        .checked_mul(4)
+        .and_then(|share| share.checked_add(64))
+        .context("group capacity headroom")?
+        .min(created);
+    occupancy.checked_add(headroom).context("group capacity")
+}
+
 /// Explicit group width. Unset keeps the historical three-group layout.
 fn cells_per_group(cells: usize) -> Result<usize> {
     let occupancy = match std::env::var("CELLAR_PERF_CELLS_PER_GROUP") {
@@ -162,10 +200,16 @@ pub async fn run() -> Result<()> {
     host.archive.max_producers = 1;
     host.archive.max_blocking_jobs = 1;
     host.archive.max_batch_groups = 1;
-    let mut shared = raft_limits::shared(&host, groups, occupancy)?;
+    // Workflow batches create fresh instances that route to these frozen
+    // groups by key, so each group admits them beside its frozen cells.
+    let created = planned_creations(&family)?;
+    let capacity = group_capacity(occupancy, groups, created)?;
+    let mut shared = raft_limits::shared(&host, groups, capacity)?;
     // Route hints cover the complete frozen population, including Queue's
-    // dead-letter cells, rather than evicting during the measured window.
-    shared.dispatch.max_cached_routes = shared.dispatch.max_cached_routes.max(2 * layout.total);
+    // dead-letter cells, and every planned creation, rather than evicting
+    // during the measured window, up to the route cache's own maximum.
+    shared.dispatch.max_cached_routes =
+        route_hints(shared.dispatch.max_cached_routes, layout.total, created);
     if family == "kv" {
         shared.payloads = Some(CellGroupPayloadLimits {
             max_operations: 2,
@@ -211,7 +255,7 @@ pub async fn run() -> Result<()> {
     // resource profile, not a repair of the separate 1,024-page fixture failure.
     let inventory = host.extents.context("primitive extent options")?.inventory;
     let profile = serde_json::json!({"family":family,"entities":entities,"logicalCells":layout.total,"groups":groups,"votersPerGroup":3,
-        "cellsPerGroup":occupancy,"manifestPages":shared.manifest_pages,"manifestBytes":shared.manifest_bytes,
+        "cellsPerGroup":occupancy,"groupCellCapacity":capacity,"plannedCreations":created,"manifestPages":shared.manifest_pages,"manifestBytes":shared.manifest_bytes,
         "manifestRetainedRoots":shared.retained_roots,"sqlWorkers":host.blocking_workers,"actorOperationMs":operation_ms,"actorLeaseMs":5000,
         "callbackMs":5000,"imageBytes":host.images.max_bytes,"perCellImageBytes":host.execution.max_image_bytes,
         "imageOwnershipCopies":8,"manifestBudgetScope":"per physical group page store","images":"extents",
