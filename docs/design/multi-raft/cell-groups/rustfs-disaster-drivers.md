@@ -193,6 +193,26 @@ the campaign stays incomplete.
 - **Managed voter.** The fixture limits rise to four groups plus a split and
   64-cell recovery images. SDK bounds are unchanged. The stable recovery steps
   already exist in the operator.
+- **Split execution.** `unpublished` needs only the directory steps through
+  `authorize_transition_seal`. `published` needs the whole split in the voter
+  processes, as the native
+  [source-archives fixture](../../../../crates/cellar/tests/support/cell_group_source_archives.rs)
+  runs it in one process: `seal_source`, `install_transfer_voter`,
+  `observe_transfer_install_quorum`, `publish_transfer`, `retire_source` and
+  `release_retired_parent_holds`.
+
+## Open decisions
+
+- **Reclaimed index.** No public API reports how far a group's Raft log was
+  reclaimed. `CellGroupStatus` has only the term, leader, applied and committed
+  positions and readiness. The segment inventory is per engine, not per group.
+  A `reclaimed` scenario needs a read-only accessor for a group's first
+  retained log index. It also needs the unmanaged voter to enable checkpoints,
+  so its log compacts. That accessor is an SDK change, outside the campaign and
+  disaster tooling.
+- **Run capacity.** No Docker run fits on the shared Mac while other
+  sessions' VMs hold their memory. Managed scenarios need more than the 20-GiB
+  headroom; see [Resources](#resources).
 
 ## Resources
 
