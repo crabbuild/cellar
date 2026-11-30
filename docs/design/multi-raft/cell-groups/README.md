@@ -323,6 +323,7 @@ deliverable, not those implementation or deployment gates.
 | `initial-range-pages.md` | Paged initial range maps up to the directory's group bound, and their one-pass first publication |
 | `websocket-sessions.md` | Shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments |
 | `stable-managed-recovery.md` | Proposed zero-quorum recovery for stable managed groups, which have no managed recovery entry point today |
+| `auxiliary-apis.md` | Shared-group critical sections, HTML rewriting, abort timers, streams, Worker Loader, TCP sockets and facets, with delivery increments |
 
 The complete scope includes managed fleet integration, effect identity preservation
 through split/merge, disaster recovery while a transfer is incomplete, and full

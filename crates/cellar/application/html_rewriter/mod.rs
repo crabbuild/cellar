@@ -116,7 +116,7 @@ impl TokenState {
         if !self.live.load(Ordering::Acquire) {
             return Err(type_error(DEAD));
         }
-        self.context.check_turn()
+        self.context.check_binding_turn()
     }
 
     fn command(&self, command: Value) -> Result<Value> {
@@ -540,8 +540,10 @@ impl HtmlRewriter {
         self
     }
 
+    /// On a shared group the pump is joined invocation work. Read the rewritten
+    /// body inside the invocation; a streamed shared response still refuses.
     pub fn transform(&self, context: &Context, response: Response) -> Result<Response> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         let config = host::RewriterConfig {
             encoding: charset(&response.headers()),
             selectors: self
@@ -590,7 +592,7 @@ impl HtmlRewriter {
         let rewriter = self.clone();
         let context = context.clone();
         let worker = context.clone();
-        context.wait_until(async move {
+        let pump = async move {
             let result = std::panic::AssertUnwindSafe(
                 rewriter.pump(worker, source, &writer, cancelled, guard),
             )
@@ -610,8 +612,13 @@ impl HtmlRewriter {
                 let _ = writer.send(Err(error.to_string())).await;
             }
             completed.store(true, Ordering::Release);
-            Ok(())
-        })?;
+            Ok::<(), anyhow::Error>(())
+        };
+        if context.raft_storage.is_some() {
+            crate::application::concurrency_shared::schedule_joined(&context, Box::pin(pump))?;
+        } else {
+            context.wait_until(pump)?;
+        }
         let mut response = Response::from_http(head);
         if let Some(headers) = headers {
             response.set_header_list(headers);
@@ -792,7 +799,7 @@ impl HtmlRewriter {
                 Content::Stream(mut stream) => {
                     let mut bytes = Vec::new();
                     while let Some(chunk) = stream.next().await {
-                        context.check_turn()?;
+                        context.check_binding_turn()?;
                         bytes.extend(chunk.map_err(anyhow::Error::msg)?);
                     }
                     bytes
@@ -838,8 +845,11 @@ impl HtmlRewriter {
         let mut pending_read = false;
         let mut end_tags = HashMap::new();
         let mut next_end_tag = 1;
+        // A shared response leaves only inside its invocation's proven
+        // receipt; the Fleet response channel gate applies to Fleet alone.
+        let shared = context.raft_storage.is_some();
         loop {
-            context.check_turn()?;
+            context.check_binding_turn()?;
             if ack.is_none() && !buffered.is_empty() {
                 let count = buffered.len().min(64 << 10);
                 ack = Some(
@@ -889,7 +899,9 @@ impl HtmlRewriter {
                                 let sent = crate::asyncrt::select_biased! {"a cancelled destination cannot release a held response chunk";
                                     _ = &mut cancelled => false,
                                     result = async {
-                                        crate::native_worker::channel_gate(&context,cellar_logic::Channel::Response).await?;
+                                        if !shared {
+                                            crate::native_worker::channel_gate(&context,cellar_logic::Channel::Response).await?;
+                                        }
                                         writer.send(Ok(bytes)).await.map_err(|_| anyhow!("HTMLRewriter destination cancelled"))
                                     } => { result?; true },
                                 };

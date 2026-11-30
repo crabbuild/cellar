@@ -41,10 +41,18 @@ impl Instance {
 impl Factory {
     fn create(&self, context: Context, identity: &CellIdentity) -> Result<Instance> {
         Ok(match self {
-            Self::Application(factory) => Instance {
-                cell: factory(context, identity)?,
-                expiry: None,
-            },
+            Self::Application(factory) => {
+                // Critical sections a constructor starts gate its invocations,
+                // as Fleet's initialization blocks gate the first event.
+                let blocks = context.state.clone();
+                blocks.shared_blocks.begin_initialization();
+                let cell = factory(context, identity);
+                let pending = blocks.shared_blocks.finish_initialization();
+                Instance {
+                    cell: crate::application::concurrency_shared::Initialized::wrap(cell?, pending),
+                    expiry: None,
+                }
+            }
             Self::Kv => {
                 let (cell, expiry) = crate::application::kv::raft_expiry::create(&context)?;
                 Instance {
