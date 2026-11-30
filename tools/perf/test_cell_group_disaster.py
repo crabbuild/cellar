@@ -1,0 +1,500 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+"""rustfs_disaster contract tests; synthetic evidence never counts as a measured run."""
+import copy
+import importlib.util
+import itertools
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import cell_group_campaign as campaign
+import cell_group_disaster as disaster
+from raft_run import read_json
+
+ROOT = Path(__file__).resolve().parents[2]
+CATALOG = ROOT / 'docs/design/multi-raft/cell-groups/profiles.json'
+EXECUTABLE = 'e' * 64
+REVISION = 'a' * 40
+RUN = '4f1d9a52-8d0c-4f52-9a3e-2b6f6f8d7c11'
+
+
+def frozen():
+    return copy.deepcopy(next(row for row in read_json(CATALOG)['profiles'] if row['id'] == disaster.PROFILE))
+
+
+def settings(cidr='10.246.0.0/18', profiles=CATALOG):
+    return {'run_id': RUN, 'network_cidr': cidr, 'workload': {'seed': 7}, 'profiles_file': str(profiles),
+            'profiles_sha256': campaign.digest(profiles), 'source_revision': REVISION, 'engine_id': 'engine',
+            'image': 'sha256:' + 'c' * 64, 'rustfs_image': campaign.RUSTFS}
+
+
+def small():
+    """A structurally valid reduced profile for focused oracle cases."""
+    profile = frozen()
+    profile.update(cells=8, occupancies=[4], gate_occupancies=[4], duration_seconds=6,
+                   offered_requests_per_second=10, repetitions=1)
+    return profile
+
+
+class Driver:
+    """Deterministic stand-in for a correct scenario driver's raw evidence."""
+
+    def __init__(self, cohort, scenario):
+        self.cohort, self.scenario = cohort, scenario
+        self.cells = disaster.cell_names(cohort['cells'])
+        self.clock = itertools.count(10**9, 10**6)
+        self.ledger, self.authority, self.state, self.tokens, self.last = [], [], {}, {}, {}
+
+    def event(self, **row):
+        row.update(order=len(self.ledger) + 1, monotonic_ns=next(self.clock))
+        self.ledger.append(row)
+        return row
+
+    def witness(self, **row):
+        row['monotonic_ns'] = next(self.clock)
+        self.authority.append(row)
+
+    def build(self):
+        cohort, scenario, cells = self.cohort, self.scenario, self.cells
+        occupancy, nodes = cohort['occupancy'], cohort['nodes']
+        groups = [{'history': f'source-{index}', 'cells': cells[index * occupancy:(index + 1) * occupancy],
+                   'voters': [1 + (index + k) % nodes for k in range(3)]} for index in range(len(cells) // occupancy)]
+        transition, sources = None, list(groups)
+        if scenario['publication'] != 'none':
+            parent = groups[cohort['split']['group']]
+            middle = parent['cells'].index(cohort['split']['pivot'])
+            children = [{'history': f'child-{index}', 'cells': part, 'voters': [1 + (index + k + 2) % nodes for k in range(3)]}
+                        for index, part in enumerate((parent['cells'][:middle], parent['cells'][middle:]))]
+            transition = {'parent': parent['history'], 'pivot': cohort['split']['pivot'], 'children': children,
+                          'published': scenario['publication'] == 'published'}
+            if transition['published']:
+                sources = [row for row in groups if row is not parent] + children
+        owner = {cell: row['history'] for row in groups for cell in row['cells']}
+        for cell in cells:
+            self.event(event='enroll', cell=cell, outcome='acknowledged', value=0)
+            self.state[cell] = 0
+        for index in range(1, nodes + 1):
+            self.witness(event='launch', generation=0, container=f'old-{index}', volume=f'old-disk-{index}', node=index)
+        self.event(event='window', edge='start')
+        for index, (cell, operation) in enumerate(disaster.trace(scenario['seed'], scenario['name'], scenario['arrivals'], cells)):
+            identifier = f'load-{index}'
+            if operation == 'write':
+                self.event(event='invoke', id=identifier, cell=cell, phase='load', operation='write', index=index,
+                           identity=f'{cell}/session/{index}', delta=1)
+                self.state[cell] += 1
+                token = f'token-{cell}-{self.state[cell]}'
+                self.event(event='complete', id=identifier, outcome='acknowledged', value=self.state[cell],
+                           version=self.state[cell] + 1, durability='s3', history=owner[cell], token=token)
+                self.tokens[cell], self.last[cell] = token, (identifier, f'{cell}/session/{index}')
+            else:
+                self.event(event='invoke', id=identifier, cell=cell, phase='load', operation='read', index=index,
+                           consistency='linearizable')
+                self.event(event='complete', id=identifier, outcome='acknowledged', value=self.state[cell],
+                           version=self.state[cell] + 1, history=owner[cell])
+        self.clock = itertools.count(self.ledger[-1]['monotonic_ns'] + scenario['load_seconds'] * 10**9, 10**6)
+        self.event(event='window', edge='stop')
+        self.witness(event='inventory', generation=0,
+                     containers=[{'container': f'old-{n}', 'volume': f'old-disk-{n}'} for n in range(1, nodes + 1)])
+        for index in range(1, nodes + 1):
+            self.witness(event='fenced', container=f'old-{index}', volume=f'old-disk-{index}',
+                         container_absent=True, disk_absent=True)
+        for index in range(1, nodes + 1):
+            self.witness(event='restart_probe', container=f'old-{index}', accepted=False)
+        for index in range(1, nodes + 1):
+            self.witness(event='launch', generation=1, container=f'new-{index}', volume=f'new-disk-{index}', node=index)
+        histories = [{'history': 'restored-' + row['history'], 'source': row['history'], 'cells': row['cells'],
+                      'voters': row['voters']} for row in sources]
+        restored = {cell: row for row in histories for cell in row['cells']}
+        replicas = self.replicas(restored)
+        for cell, (identifier, command) in self.last.items():
+            replay = self.event(event='invoke', id=f'replay-{cell}', cell=cell, phase='restored', operation='replay',
+                                identity=command, of=identifier)
+            original = next(row for row in self.ledger if row['event'] == 'complete' and row['id'] == identifier)
+            self.event(event='complete', id=replay['id'], outcome='acknowledged', value=original['value'],
+                       durability='s3', history=restored[cell]['history'])
+        for row in histories:
+            cell = row['cells'][0]
+            self.event(event='invoke', id=f'fresh-{cell}', cell=cell, phase='restored', operation='write',
+                       identity=f'{cell}/fresh', delta=1)
+            self.state[cell] += 1
+            self.event(event='complete', id=f'fresh-{cell}', outcome='acknowledged', value=self.state[cell],
+                       version=self.state[cell] + 1, durability='s3', history=row['history'], token=f'fresh-{cell}')
+            self.event(event='invoke', id=f'read-{cell}', cell=cell, phase='restored', operation='read',
+                       consistency='linearizable')
+            self.event(event='complete', id=f'read-{cell}', outcome='acknowledged', value=self.state[cell],
+                       version=self.state[cell] + 1, history=row['history'])
+        for index in range(1, nodes + 1):
+            self.witness(event='restart', container=f'new-{index}')
+        new = [f'new-{n}' for n in range(1, nodes + 1)]
+        record = {
+            'format': 1, 'scenario': scenario['name'], 'namespace': scenario['namespace'],
+            'publication': scenario['publication'], 'image_mode': cohort['image_mode'], 'owner': scenario['owner'],
+            'network': scenario['subnet'], 'executable_sha256': EXECUTABLE, 'groups': groups, 'transition': transition,
+            'archive': [{'history': row['history'], 'acknowledged_index': 40, 'archived_index': 41,
+                         'reclaimed_index': 12 if scenario['reclaimed'] else 0} for row in sources],
+            'authority': self.authority,
+            'restore': {'histories': histories, 'replicas': replicas, 'retained': self.replicas(restored),
+                        'old_tokens': [{'cell': cell, 'token': token, 'accepted': False}
+                                       for cell, token in self.tokens.items()],
+                        'callbacks': dict.fromkeys(new, 0), 'peer_seed_bytes': dict.fromkeys(new, 0)},
+            'resources': {name: {'memory_peak': 1024**3, 'memory_max': 3 * 1024**3}
+                          for name in [f'old-{n}' for n in range(1, nodes + 1)] + new},
+            'stops': [{'container': name, 'joined': True, 'exit_code': 0, 'oom_killed': False}
+                      for name in new + new],
+            'errors': []}
+        return record, self.ledger
+
+    def replicas(self, restored):
+        return [{'cell': cell, 'node': node, 'history': row['history'], 'value': self.state[cell],
+                 'version': self.state[cell] + 1} for cell, row in restored.items() for node in row['voters']]
+
+
+def write(directory, record, ledger):
+    directory.mkdir(parents=True)
+    (directory / 'evidence.json').write_text(json.dumps(record))
+    (directory / 'ledger.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in ledger))
+
+
+class Plan(unittest.TestCase):
+    def test_frozen_profile_plans_six_fenced_scenarios_per_cohort(self):
+        rows = disaster.plan(settings(), frozen())
+        self.assertEqual([(row['repetition'], row['image_mode']) for row in rows],
+                         [(rep, mode) for rep in (1, 2, 3) for mode in ('materialized', 'extents')])
+        scenarios = [spec for row in rows for spec in row['scenarios']]
+        self.assertEqual(len(scenarios), 36)
+        self.assertEqual({spec['name'] for spec in scenarios}, {spec['name'] for spec in disaster.SCENARIOS})
+        self.assertEqual({(spec['load_seconds'], spec['arrivals']) for spec in scenarios}, {(150, 3000)})
+        self.assertEqual(len({spec['owner'] for spec in scenarios}), 36)
+        self.assertEqual(len({spec['subnet'] for spec in scenarios}), 36)
+        self.assertEqual({row['split']['pivot'] for row in rows}, {'Counter:c00032'})
+        self.assertEqual(sum(spec['reclaimed'] for spec in rows[0]['scenarios']), 2)
+
+    def test_unfinished_drivers_refuse_after_planning_without_any_engine_call(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'profiles.json'
+            path.write_text(json.dumps({'format': 1, 'profiles': [frozen()]}))
+            engine = Mock()
+            with self.assertRaisesRegex(ValueError, 'unfinished'):
+                campaign.preflight(settings(profiles=path), disaster.PROFILE, engine)
+            with self.assertRaisesRegex(ValueError, 'every fresh scenario'):
+                campaign.preflight(settings('10.246.0.0/19', path), disaster.PROFILE, engine)
+            self.assertEqual(engine.mock_calls, [])
+
+    def test_structural_profile_changes_refuse_before_planning(self):
+        for change in ({'occupancies': [32, 64], 'gate_occupancies': [32, 64]}, {'cells': 250},
+                       {'duration_seconds': 901}, {'historical_control': True},
+                       {'ratios': {'restored_cells': {'numerator': 'a', 'denominator': 'b'}}},
+                       {'checks': {'restored_cells': {'min': 1, 'max': 256}}}, {'voters': 5}):
+            profile = frozen()
+            profile.update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                disaster.plan(settings(), profile)
+
+    def test_arrival_trace_is_frozen_and_mixed(self):
+        cells = disaster.cell_names(256)
+        first = disaster.trace(8, 'managed-reclaimed', 3000, cells)
+        self.assertEqual(first, disaster.trace(8, 'managed-reclaimed', 3000, cells))
+        self.assertNotEqual(first, disaster.trace(8, 'managed-published', 3000, cells))
+        writes = sum(operation == 'write' for _, operation in first)
+        self.assertTrue(2300 < writes < 2500 and len({cell for cell, _ in first}) == 256)
+
+
+class Scenario(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.cohort = disaster.plan(settings('10.246.0.0/20'), small())[0]
+
+    def scenario(self, publication='none'):
+        return next(spec for spec in self.cohort['scenarios'] if spec['publication'] == publication)
+
+    def verify(self, change=None, publication='none'):
+        scenario = self.scenario(publication)
+        record, ledger = Driver(self.cohort, scenario).build()
+        if change:
+            change(record, ledger)
+        directory = self.root / f'case-{len(list(self.root.iterdir()))}'
+        write(directory, record, ledger)
+        return disaster.verify_scenario(directory, self.cohort, scenario, EXECUTABLE)
+
+    def test_correct_recovery_passes_every_safety_gate_in_each_publication_state(self):
+        for publication in ('none', 'unpublished', 'published'):
+            with self.subTest(publication=publication):
+                metrics = self.verify(publication=publication)
+                self.assertEqual({name: metrics[name] for name in disaster.SUMMED}, dict.fromkeys(disaster.SUMMED, 0))
+                self.assertEqual((metrics['restored_cells'], metrics['erased_voter_disks']), (8, 5))
+                self.assertEqual(metrics['peak_rss_limit_ratio'], 1 / 3)
+                self.assertGreaterEqual(metrics['measured_seconds'], 1)
+
+    def acknowledged(self, ledger, operation='write', phase='load'):
+        invoked = {row['id']: row for row in ledger if row['event'] == 'invoke'}
+        return [row for row in ledger if row['event'] == 'complete' and row['outcome'] == 'acknowledged'
+                and invoked[row['id']]['operation'] == operation and invoked[row['id']]['phase'] == phase]
+
+    def replica_rows(self, record, cell, kind='replicas'):
+        return [row for row in record['restore'][kind] if row['cell'] == cell]
+
+    def cell_of(self, ledger, completion):
+        return next(row['cell'] for row in ledger if row['event'] == 'invoke' and row['id'] == completion['id'])
+
+    def refuse(self, completion):
+        for key in [key for key in completion if key not in ('order', 'monotonic_ns', 'event', 'id', 'outcome')]:
+            del completion[key]
+        completion['outcome'] = 'refused'
+
+    def test_oracle_counts_lost_duplicate_stale_and_changed_receipts(self):
+        def shift(cell, delta, kinds=('replicas', 'retained')):
+            def change(record, ledger):
+                name = cell(record, ledger)
+                for kind in kinds:
+                    for row in self.replica_rows(record, name, kind):
+                        row['value'] += delta
+            return change
+
+        last = lambda record, ledger: self.cell_of(ledger, self.acknowledged(ledger)[-1])
+        first = lambda record, ledger: self.cell_of(ledger, self.acknowledged(ledger)[0])
+
+        def unwritten(record, ledger):
+            # A restored cell with acknowledged load writes and no fresh write.
+            fresh = {self.cell_of(ledger, row) for row in self.acknowledged(ledger, 'write', 'restored')}
+            return next(self.cell_of(ledger, row) for row in self.acknowledged(ledger)
+                        if self.cell_of(ledger, row) not in fresh)
+
+        def stale(record, ledger):
+            # The read follows an acknowledged fresh write on the restored history.
+            self.acknowledged(ledger, 'read', 'restored')[0]['value'] = 0
+
+        def phantom(record, ledger):
+            self.acknowledged(ledger, 'read', 'restored')[0]['value'] += 10
+
+        def receipt(record, ledger):
+            self.acknowledged(ledger, 'replay', 'restored')[0]['value'] += 1
+
+        def refused(record, ledger):
+            self.refuse(self.acknowledged(ledger, 'replay', 'restored')[0])
+
+        cases = [(shift(last, -1), 'lost_acknowledged_effects'), (shift(first, 1), 'duplicate_mutations'),
+                 (shift(unwritten, -1, ('retained',)), 'lost_acknowledged_effects'),
+                 (stale, 'stale_strong_reads'), (phantom, 'duplicate_mutations'),
+                 (receipt, 'duplicate_mutations'), (refused, 'lost_acknowledged_effects')]
+        for change, metric in cases:
+            with self.subTest(change=getattr(change, '__qualname__', change)):
+                self.assertGreaterEqual(self.verify(change)[metric], 1)
+
+    def test_retried_refusals_and_published_children_are_not_violations(self):
+        def retried(record, ledger):
+            # A refused replay attempt, then the same identity returns its receipt.
+            index = next(index for index, row in enumerate(ledger)
+                         if row['event'] == 'invoke' and row['operation'] == 'replay')
+            attempt = dict(ledger[index], id=ledger[index]['id'] + '-refused')
+            refusal = {'event': 'complete', 'id': attempt['id'], 'outcome': 'refused',
+                       'monotonic_ns': attempt['monotonic_ns']}
+            ledger[index:index] = [attempt, refusal]
+            for order, row in enumerate(ledger, 1):
+                row['order'] = order
+
+        def child(record, ledger):
+            row = next(row for row in self.acknowledged(ledger)
+                       if self.cell_of(ledger, row) in record['transition']['children'][0]['cells'])
+            row['history'] = record['transition']['children'][0]['history']
+
+        metrics = self.verify(retried)
+        self.assertEqual({name: metrics[name] for name in disaster.SUMMED}, dict.fromkeys(disaster.SUMMED, 0))
+        self.assertEqual(self.verify(child, 'published')['double_writers'], 0)
+        self.assertEqual(self.verify(child, 'unpublished')['double_writers'], 1)
+
+    def test_authority_probe_and_restore_violations_are_counted(self):
+        def token(record, ledger):
+            record['restore']['old_tokens'][0]['accepted'] = True
+
+        def restart(record, ledger):
+            next(row for row in record['authority'] if row['event'] == 'restart_probe')['accepted'] = True
+
+        def early(record, ledger):
+            # Move the first new launch before the last fence; keep clocks ordered.
+            rows = record['authority']
+            launch = next(index for index, row in enumerate(rows) if row['event'] == 'launch' and row['generation'] == 1)
+            last = max(index for index, row in enumerate(rows) if row['event'] == 'fenced')
+            moved = rows.pop(launch)
+            rows.insert(last, moved)
+            clocks = sorted(row['monotonic_ns'] for row in rows)
+            for row, clock in zip(rows, clocks):
+                row['monotonic_ns'] = clock
+
+        def old_history(record, ledger):
+            self.acknowledged(ledger, 'write', 'restored')[0]['history'] = 'source-1'
+
+        def peer(record, ledger):
+            record['restore']['peer_seed_bytes']['new-2'] = 4096
+
+        def callback(record, ledger):
+            record['restore']['callbacks']['new-1'] = 1
+
+        def disagree(record, ledger):
+            record['restore']['replicas'][0]['value'] += 7
+
+        def unjoined(record, ledger):
+            record['stops'][0]['joined'] = False
+
+        def downgraded(record, ledger):
+            self.acknowledged(ledger)[0]['durability'] = 'quorum'
+
+        def kept_disk(record, ledger):
+            next(row for row in record['authority'] if row['event'] == 'fenced')['disk_absent'] = False
+
+        def escaped(record, ledger):
+            # An old-generation launch after the inventory escapes the fence.
+            rows = record['authority']
+            index = next(index for index, row in enumerate(rows) if row['event'] == 'inventory') + 1
+            rows.insert(index, {'event': 'launch', 'monotonic_ns': rows[index - 1]['monotonic_ns'],
+                                'generation': 0, 'container': 'old-late', 'volume': 'old-disk-late', 'node': 1})
+            record['resources']['old-late'] = {'memory_peak': 1, 'memory_max': 2}
+
+        cases = [(token, 'old_token_acceptances'), (restart, 'old_host_restart_acceptances'),
+                 (early, 'double_writers'), (old_history, 'double_writers'), (peer, 'peer_seed_bytes'),
+                 (callback, 'restored_receipt_callbacks'), (unjoined, 'unjoined_owners'),
+                 (downgraded, 'unexpected_errors'), (kept_disk, 'double_writers'), (escaped, 'double_writers')]
+        for change, metric in cases:
+            with self.subTest(change=change.__name__):
+                self.assertGreaterEqual(self.verify(change)[metric], 1)
+        self.assertEqual(self.verify(disagree)['restored_cells'], 7)
+        self.assertEqual(self.verify(kept_disk)['erased_voter_disks'], 4)
+
+    def test_missing_or_fabricated_evidence_refuses_instead_of_counting_zero(self):
+        def drop(key, index=0):
+            return lambda record, ledger: record['restore'][key].pop(index)
+
+        def unmeasured(key):
+            return lambda record, ledger: record['restore'][key].pop('new-3')
+
+        def trace(record, ledger):
+            row = next(row for row in ledger if row.get('index') == 0)
+            row['cell'] = next(cell for cell in disaster.cell_names(8) if cell != row['cell'])
+
+        def short(record, ledger):
+            stop = next(row for row in ledger if row.get('edge') == 'stop')
+            start = next(row for row in ledger if row.get('edge') == 'start')
+            stop['monotonic_ns'] = start['monotonic_ns'] + 10**6
+
+        def archive(record, ledger):
+            record['archive'][0]['archived_index'] = 39
+
+        def reclaim(record, ledger):
+            record['archive'][0]['reclaimed_index'] = 0
+
+        def inventory(record, ledger):
+            row = next(row for row in record['authority'] if row['event'] == 'inventory')
+            row['containers'].pop()
+
+        def gap(record, ledger):
+            ledger.pop(3)
+
+        def reused(record, ledger):
+            record['restore']['histories'][0]['history'] = 'source-1'
+
+        def omitted(record, ledger):
+            record['restore']['histories'].pop()
+
+        def executable(record, ledger):
+            record['executable_sha256'] = 'f' * 64
+
+        def replay(record, ledger):
+            invoked = next(row for row in ledger if row['event'] == 'invoke' and row['operation'] == 'replay')
+            completion = next(row for row in ledger if row['event'] == 'complete' and row['id'] == invoked['id'])
+            ledger.remove(invoked)
+            ledger.remove(completion)
+            for order, row in enumerate(ledger, 1):
+                row['order'] = order
+
+        cases = [drop('old_tokens'), unmeasured('callbacks'), unmeasured('peer_seed_bytes'), trace, short,
+                 archive, reclaim, inventory, gap, reused, omitted, executable, replay]
+        for change in cases:
+            with self.subTest(change=getattr(change, '__name__', change)), self.assertRaises(ValueError):
+                self.verify(change)
+
+
+class Report(unittest.TestCase):
+    """Full-size synthetic run through export and the actual acceptance checker."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('cell_group_plan', ROOT / 'docs/design/multi-raft/cell-groups/plan.py')
+        cls.plan = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.plan)
+        cls.temporary = tempfile.TemporaryDirectory()
+        frozen_settings = settings()
+        cls.profile = campaign.selected_profile(frozen_settings, disaster.PROFILE)
+        planned = disaster.plan(frozen_settings, cls.profile)
+        cls.base = Path(cls.temporary.name).resolve() / 'base' / RUN
+        for cohort in planned:
+            for scenario in cohort['scenarios']:
+                write(cls.base / f"cohort-{cohort['ordinal']:03}/scenario-{scenario['name']}",
+                      *Driver(cohort, scenario).build())
+        campaign.save(cls.base / 'campaign.json', {
+            'format': 1, 'settings': frozen_settings, 'profile': disaster.PROFILE, 'completed': True,
+            'preflight': {'profile': cls.profile, 'cohorts': planned, 'build': {'binary_sha256': EXECUTABLE},
+                          'vm': {'os': 'linux', 'cpus': 8, 'memory': 32 * 1024**3},
+                          'source_manifest': {'fixture': 'source'}},
+            'cohorts': [{'plan': cohort, 'completed': True} for cohort in planned]})
+        campaign.save(cls.base / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(cls.base)})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve()
+        for target in (campaign.source_manifest, campaign.committed_manifest):
+            patcher = patch.object(campaign, target.__name__, return_value={'fixture': 'source'})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_qualified_run_exports_a_report_accepted_by_the_plan_checker(self):
+        item = disaster.export(self.base, self.root / '.cellar/evidence/rustfs-disaster', self.root)
+        report = read_json(self.root / item['path'])
+        self.assertEqual(report['metrics']['restored_cells'], 256)
+        self.assertEqual(report['metrics']['scenarios_completed'], 6)
+        digest = campaign.digest(CATALOG)
+        self.plan.check_profile(report, self.profile, digest, REVISION, self.root, EXECUTABLE)
+        tampered = copy.deepcopy(report)
+        tampered['metrics']['lost_acknowledged_effects'] = 1
+        for changed, executable in ((tampered, EXECUTABLE), (report, 'd' * 64)):
+            with self.assertRaises(self.plan.PlanError):
+                self.plan.check_profile(changed, self.profile, digest, REVISION, self.root, executable)
+        with self.assertRaisesRegex(ValueError, 'fresh directory inside'):
+            disaster.export(self.base, self.root / '.cellar/evidence/rustfs-disaster', self.root)
+
+    def test_a_single_lost_effect_keeps_the_run_retained_but_unexported(self):
+        run = self.root / 'data' / RUN
+        shutil.copytree(self.base, run)
+        scenario = run / 'cohort-005/scenario-unmanaged-published/evidence.json'
+        record = read_json(scenario)
+        for kind in ('replicas', 'retained'):
+            for row in record['restore'][kind]:
+                if row['cell'] == 'Counter:c00200':
+                    row['value'] -= 1
+        scenario.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, 'drifted'):
+            campaign.verify(run)
+        campaign.save(run / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(run)})
+        # This cell has no fresh write, so one lost increment implies no duplicate.
+        with self.assertRaisesRegex(ValueError, 'not qualified: lost_acknowledged_effects$'):
+            disaster.export(run, self.root / '.cellar/evidence/rustfs-disaster', self.root)
+        self.assertFalse((self.root / '.cellar/evidence/rustfs-disaster').exists())
+
+    def test_campaign_verify_routes_lifecycle_runs_to_the_disaster_verifier(self):
+        (self.root / 'campaign.json').write_text(json.dumps({'profile': disaster.PROFILE}))
+        with patch.object(disaster, 'verify', return_value={'verified': True}) as verify:
+            self.assertEqual(campaign.verify(self.root), {'verified': True})
+        verify.assert_called_once_with(self.root)
+
+
+if __name__ == '__main__':
+    unittest.main()

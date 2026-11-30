@@ -224,6 +224,9 @@ impl RaftTransport {
                 Ok((reply, body, received.tag))
             })
             .await?;
+        state
+            .performance
+            .increment(Counter::RecoveryPeerReceivedBytes, body.len() as u64);
         let barrier = LogIndex::new(frame::decimal(&reply.barrier)?);
         let snapshot = ::raft::prelude::Snapshot::parse_from_bytes(&body)
             .map_err(|_| TransportError::Protocol)?;

@@ -84,10 +84,19 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 | 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
 
 CG-13 is still an acceptance dependency: its six formal cases passed at their
-recorded source, but the required 256-cell `rustfs_disaster` profile still needs
-its executable adapter and current-source evidence. Historical DONE-task
-evidence custody must also be restored or the unchanged gates rerun; full plan
-validation currently refuses the unavailable historical CG-01 record.
+recorded source, but the required 256-cell `rustfs_disaster` profile has no run.
+Its [plan, verifier and report exporter](../../../../tools/perf/cell_groups.md#disaster-profile-adapter)
+now exist; the managed and unmanaged scenario drivers at 256 cells, four groups
+and five nodes do not. The unmanaged Docker node serves three fixed cells in one
+group, and the managed drill covers three cells in up to two groups. Managed
+disaster recovery also needs SDK work first: it resolves only an interrupted
+split or merge, so a stable managed group has no recovery entry point. The
+[stable managed-group recovery design](stable-managed-recovery.md) defines that
+work. Historical
+DONE-task evidence custody must also be restored or the unchanged gates rerun.
+Full plan validation refuses the unavailable CG-01 record first, but none of the
+13 recorded DONE-task evidence paths is present in the development machine's
+current checkouts.
 
 After those gates, CG-15 repeats the combined primitive matrix with the crash,
 load, disk-loss, 24-hour and independent-domain profiles. CG-16 then qualifies
@@ -2683,7 +2692,7 @@ inspection. See [progress](progress.md) for exact artifacts and limits.
 | --- | --- | --- |
 | CG-11 | **Accepted: 5/5 cases and ten commands at `ddb545e4`.** Six focused regressions and the full 64-cell/seven-group native/RustFS workflow pass in both image modes. | Functional acceptance is closed. Release-scale profiles remain CG-15/16. |
 | CG-12 | **Accepted: 5/5 native cases and ten commands at `2cd71d32`.** Five cases cover both image modes; seven additional protocol/routing regressions pass. Includes all-voter eligibility, interrupted delivery, first read/write wake, retained restart and leader loss. | Functional acceptance is closed. RustFS, physical/load and wake-latency profiles remain CG-15/16. |
-| CG-13 | At `b85c609c`, three native RF3 suites pass real RustFS closure selection, recovery-seeded SDK retries and uncertain outbox recovery in both image modes. Seven archive safety cases pass with unchanged budgets. Earlier Docker permanent-fence/disk-erasure results retain `320a40ce`. | Implement stable managed-group recovery admission, then close the three missing lifecycle/fence/all-cells entry points, all six exact case gates and the full 256-cell `rustfs_disaster` profile. Scoped native or Docker drills do not accept the complete recovery gate. |
+| CG-13 | All six formal cases have entry points in `native_cell_groups_disaster` and pass in memory and against real RustFS ([record](progress.md#all-six-formal-cg-13-cases-wired-and-passing--2026-11-28)). The `rustfs_disaster` plan, independent verifier and `plan.py` report exporter exist; no run does. Earlier Docker permanent-fence/disk-erasure results retain `320a40ce`. | Stable managed-group recovery admission and selection in the SDK, without a staged transition; managed and unmanaged scenario drivers at 256 cells/four groups/five nodes; the six-cohort run; and one evidence record with the six exact gates and the exported report at one source. Scoped native or Docker drills do not accept the complete recovery gate. |
 | CG-14 | **Accepted: 5/5 cases at `23414b47`.** Owned, source-pinned serial campaigns now enforce disk bounds and retain operation, replica, archive-lag, file/engine, kernel and joined native-close evidence. The five-process Quorum matrix passes both modes at occupancies 1/2. | Harness implementation is closed. CG-15 must qualify full profiles, complete historical controls and authority/lifecycle adapters, and resolve the retained S3 deadline miss; a passing reduced reproduction does not waive it. |
 | CG-17 | In progress. Candidate `8e3dafe0a`: 18 owning tests pass; real RustFS is FAILED, 4/10 whole functions. Physical Container/Sandbox has a separate failed 3/6-function source boundary. | Close original S3 completion deadlines and the deterministic public handoff gate; qualify integrated physical Container/Sandbox; finish public drivers, GC/WebSockets and the full 32-case matrix. See the [current checkpoint](progress.md#cg-17-cooperative-inspection-handoff-candidate). |
 | CG-15 | Checkpoints cover individual public faults and archive recovery. | Run the history oracle, full crash and transition matrix, archive reclamation under load, wake profiles, soak and independent-domain loss. |
