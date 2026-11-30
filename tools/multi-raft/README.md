@@ -127,7 +127,41 @@ python3 -m unittest discover -s tools/multi-raft -p test_primitive_coverage.py
 These commands validate the contract and synthetic refusal fixtures. They do
 not run public primitives, start voters, or qualify an SDK configuration. An
 acceptance report requires a reviewed catalog; the current partial catalog
-refuses it. Complete the compiled export audit before changing that status.
+refuses it.
+
+### Compiled export audit
+
+`audit-exports` compares the catalog with the public API the compiler builds.
+For each feature mode it runs one `cargo doc` of `cellar`, `cellar-container`
+and the workspace crates they re-export: `native` with default features,
+`native-no-default` with `--no-default-features` and `mixed` with
+`--all-features`. Rustdoc emits JSON, including hidden items, from the pinned
+toolchain. Only a temporary rustdoc wrapper sets `RUSTC_BOOTSTRAP`; rustc,
+build scripts and the shared compiler cache keep their normal inputs.
+
+```sh
+python3 tools/multi-raft/primitive_coverage.py audit-exports
+```
+
+Every public name under `cellar::sdk` and `cellar_container` is a symbol. This
+includes renamed and glob re-exports, hidden items and macro- or
+derive-generated items, because rustdoc reports the expanded crate. A module is
+expanded once under its canonical path, so a module alias adds only its own
+name. Each type's inherent associated items and each trait's items are listed
+once, under the type's canonical path. Canonical paths prefer visible names,
+`cellar::sdk` over `cellar_container`, original names, fewer segments and then
+lexical order. Trait implementations are covered by their traits. Fields and
+variants are optional, but naming one variant requires the rest of that enum.
+Feature modes must compile identical symbols, because format-1 entries have no
+feature conditions.
+
+The audit fails on inventory symbols the compiler no longer exports. It also
+fails on exports that neither an entry nor the inventory's `unclassified` list
+names, and on list entries that are classified or absent. The list only records
+exports that predate the audit; classify a new export into its entry. A
+`reviewed` inventory must have an empty list. To audit the same source again
+without rebuilding, keep the JSON with `--save-rustdoc DIR` and pass
+`--rustdoc DIR`.
 
 The [format-1 schema](../../docs/design/multi-raft/cell-groups/primitive-coverage.schema.json)
 defines the report envelope. `plan.py` reads the three contracts from the tested

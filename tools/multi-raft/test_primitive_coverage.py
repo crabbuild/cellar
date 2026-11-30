@@ -3,10 +3,14 @@
 """Synthetic report fixtures exercise refusal, never qualify the runtime."""
 
 import copy
+import itertools
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import primitive_coverage as coverage
 
@@ -26,6 +30,7 @@ class CoverageTests(unittest.TestCase):
         # partial inventory must refuse even this otherwise complete report.
         cls.inventory = json.loads(cls.contracts["primitive-inventory.json"])
         cls.inventory["status"] = "reviewed"
+        cls.inventory["unclassified"] = []
         cls.contracts["primitive-inventory.json"] = cls.encode(cls.inventory)
         cls.inputs = [{"path": path, "sha256": digest} for path, digest in cls.inventory["sdk_roots"].items()]
         cls.expected = dict(coverage.cells(cls.inventory))
@@ -261,6 +266,24 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(coverage.CoverageError, expected):
                 coverage.load_contracts(contracts, self.cases)
 
+    def test_unclassified_exports_keep_the_inventory_partial(self):
+        source = json.loads((coverage.ROOT / coverage.PACKAGE / "primitive-inventory.json").read_bytes())
+        symbol = next(entry["symbols"][0] for entry in self.inventory["entries"])
+        for change, expected in (
+                (lambda value: value.update(status="reviewed", unclassified=["cellar::sdk::Unreviewed"]),
+                 "Reviewed inventory retains unclassified"),
+                (lambda value: value.update(unclassified=[symbol]), "also classified"),
+                (lambda value: value.update(unclassified=["cellar::sdk::b", "cellar::sdk::a"]), "unclassified export"),
+                (lambda value: value.update(unclassified=["cellar::sdk::a", "cellar::sdk::a"]), "unclassified export"),
+                (lambda value: value.update(unclassified=["unrelated::Api"]), "unclassified export"),
+                (lambda value: value.pop("unclassified"), "inventory fields")):
+            contracts = dict(self.contracts)
+            value = copy.deepcopy(source)
+            change(value)
+            contracts["primitive-inventory.json"] = self.encode(value)
+            with self.assertRaisesRegex(coverage.CoverageError, expected):
+                coverage.load_contracts(contracts, self.cases)
+
     def test_component_owner_catalog_remains_bounded(self):
         for count in (64, 65):
             contracts = dict(self.contracts)
@@ -295,6 +318,321 @@ class CoverageTests(unittest.TestCase):
         self.put("source/crates/cellar/sdk.rs", b"pub use existing::Api;\npub use new::Api;\n")
         with self.assertRaisesRegex(coverage.CoverageError, "SDK root changed"):
             coverage.check_catalog(root)
+
+
+class Rustdoc:
+    """A small crate in the pinned rustdoc JSON format; fields the audit ignores are omitted."""
+
+    def __init__(self, crate, triple="x86_64-unknown-linux-gnu"):
+        self.crate, self.triple = crate, triple
+        self.index, self.paths, self.external = {}, {}, {}
+        self.ids = itertools.count(1)
+        self.root = self.add(None, crate, {"module": {"is_crate": True, "items": [], "is_stripped": False}}, [crate])
+
+    def add(self, parent, name, inner, path=None, visibility="public", hidden=False):
+        ident = next(self.ids)
+        self.index[str(ident)] = {"id": ident, "crate_id": 0, "name": name, "visibility": visibility,
+                                  "attrs": [{"other": "#[doc(hidden)]"}] if hidden else [], "inner": inner}
+        if parent is not None:
+            self.index[str(parent)]["inner"]["module"]["items"].append(ident)
+        if path is not None:
+            self.paths[str(ident)] = {"crate_id": 0, "path": path, "kind": next(iter(inner))}
+        return ident
+
+    def path(self, ident):
+        return self.paths[str(ident)]["path"]
+
+    def module(self, parent, name, **options):
+        inner = {"module": {"is_crate": False, "items": [], "is_stripped": False}}
+        return self.add(parent, name, inner, self.path(parent) + [name], **options)
+
+    def function(self, parent, name, **options):
+        return self.add(parent, name, {"function": {}}, self.path(parent) + [name], **options)
+
+    def implementation(self, owner, methods, trait=None):
+        items = [self.add(None, method, {"function": {}}) for method in methods]
+        block = self.add(None, None, {"impl": {"trait": trait, "blanket_impl": None, "is_synthetic": False,
+                                                "is_negative": False, "items": items}}, visibility="default")
+        self.index[str(owner)]["inner"][next(iter(self.index[str(owner)]["inner"]))]["impls"].append(block)
+        return items
+
+    def struct(self, parent, name, methods=(), fields=(), **options):
+        fields = [self.add(None, field, {"struct_field": {}}) for field in fields]
+        inner = {"struct": {"kind": {"plain": {"fields": fields, "has_stripped_fields": False}}, "impls": []}}
+        ident = self.add(parent, name, inner, self.path(parent) + [name], **options)
+        self.implementation(ident, methods)
+        return ident
+
+    def enum(self, parent, name, variants):
+        variants = [self.add(None, variant, {"variant": {"kind": "plain", "discriminant": None}})
+                    for variant in variants]
+        return self.add(parent, name, {"enum": {"variants": variants, "impls": []}}, self.path(parent) + [name])
+
+    def trait(self, parent, name, methods):
+        items = [self.add(None, method, {"function": {}}, visibility="default") for method in methods]
+        return self.add(parent, name, {"trait": {"items": items, "implementations": []}}, self.path(parent) + [name])
+
+    def use(self, parent, source, name, target, glob=False, **options):
+        inner = {"use": {"source": source, "name": name, "id": target, "is_glob": glob}}
+        return self.add(parent, None, inner, **options)
+
+    def foreign(self, other, ident):
+        """Reference another crate's item as rustdoc does: a `paths` summary only."""
+        crate_id = next((key for key, value in self.external.items() if value["name"] == other.crate),
+                        str(len(self.external) + 1))
+        self.external[crate_id] = {"name": other.crate, "html_root_url": None}
+        local = next(self.ids)
+        self.paths[str(local)] = {"crate_id": int(crate_id), "path": other.path(ident),
+                                  "kind": other.paths[str(ident)]["kind"]}
+        return local
+
+    def json(self):
+        return {"format_version": coverage.RUSTDOC_FORMAT, "root": self.root, "crate_version": "0.1.0",
+                "includes_private": False, "index": copy.deepcopy(self.index), "paths": copy.deepcopy(self.paths),
+                "external_crates": copy.deepcopy(self.external),
+                "target": {"triple": self.triple, "target_features": []}}
+
+
+class ExportAuditTests(unittest.TestCase):
+    """Synthetic rustdoc fixtures exercise the export walker; CI audits the real build."""
+
+    SYMBOLS = {
+        "storage": ["cellar::sdk::Storage", "cellar::sdk::Storage::get", "cellar::sdk::Storage::put",
+                    "cellar::sdk::Cell", "cellar::sdk::Cell::invoke", "cellar::sdk::Invocation",
+                    "cellar::sdk::queue", "cellar::sdk::queue::Producer", "cellar::sdk::queue::Producer::send",
+                    "cellar::sdk::install_hook"],
+        "codecs": ["cellar::sdk::primitives", "cellar::sdk::primitives::web", "cellar::sdk::web",
+                   "cellar::sdk::web::Request", "cellar::sdk::web::Request::new", "cellar::sdk::web::Request::url"],
+        "container": ["cellar_container::ControllerProvider", "cellar_container::ControllerProvider::new",
+                      "cellar_container::controller", "cellar_container::controller::Reply"],
+    }
+
+    def setUp(self):
+        self.native = Rustdoc("cellar_native")
+        web = self.native.module(self.native.root, "web")
+        self.request = self.native.struct(web, "Request", methods=("new", "url"))
+        self.cellar = Rustdoc("cellar")
+        application = self.cellar.module(self.cellar.root, "application")
+        self.storage = self.cellar.struct(application, "Storage", methods=("get", "put"), fields=("limit",))
+        self.cellar.implementation(self.storage, ("fmt",), trait={"path": "Debug", "id": 0, "args": None})
+        self.invocation = self.cellar.enum(application, "Invocation", ("Fetch", "Queue"))
+        self.cellar.trait(application, "Cell", ("invoke",))
+        self.cellar.function(application, "install_hook", hidden=True)
+        self.cellar.function(application, "private_helper", visibility="crate")
+        self.queue = self.cellar.module(application, "queue")
+        self.cellar.struct(self.queue, "Producer", methods=("send",))
+        self.sdk = self.cellar.module(self.cellar.root, "sdk")
+        self.application = application
+        self.cellar.use(self.sdk, "crate::application", "application", application, glob=True)
+        self.cellar.use(self.sdk, "cellar_native", "primitives", self.cellar.foreign(self.native, self.native.root))
+        self.cellar.use(self.sdk, "cellar_native::web", "web", self.cellar.foreign(self.native, web))
+        self.container = Rustdoc("cellar_container")
+        provider = self.container.struct(self.container.root, "ControllerProvider", methods=("new",))
+        controller = self.container.module(self.container.root, "controller")
+        reply = self.container.struct(controller, "Reply")
+        self.container.use(self.container.root, "controller::Reply", "Reply", reply, visibility="crate")
+        self.provider = provider
+        self.logic, self.ltx = Rustdoc("cellar_logic"), Rustdoc("cellar_ltx")
+        self.inventory = {"entries": [{"id": key, "symbols": list(symbols)} for key, symbols in self.SYMBOLS.items()],
+                          "unclassified": []}
+
+    def docs(self):
+        return {doc.crate: doc.json() for doc in (self.cellar, self.container, self.native, self.logic, self.ltx)}
+
+    def audit(self, inventory=None, modes=None):
+        docs = self.docs()
+        modes = modes or {}
+        return coverage.audit_exports(inventory or self.inventory, lambda mode: modes.get(mode, docs))
+
+    def classify(self, *symbols):
+        inventory = copy.deepcopy(self.inventory)
+        inventory["entries"][0]["symbols"].extend(symbols)
+        return inventory
+
+    def test_compiled_exports_match_the_classified_inventory(self):
+        result = self.audit()
+        self.assertEqual(result["unclassified_exports"], 0)
+        self.assertEqual(result["classified_required_symbols"], sum(map(len, self.SYMBOLS.values())))
+        self.assertEqual(set(result["modes"]), set(coverage.EXPORT_MODES))
+        exports = coverage.ExportGraph(self.docs()).exports()
+        # Private items and trait impls add no names; fields and variants are optional.
+        self.assertNotIn("cellar::sdk::private_helper", exports)
+        self.assertNotIn("cellar::sdk::Storage::fmt", exports)
+        self.assertFalse(exports["cellar::sdk::Storage::limit"]["required"])
+        self.assertFalse(exports["cellar::sdk::Invocation::Fetch"]["required"])
+        self.assertTrue(exports["cellar::sdk::install_hook"]["hidden"])
+
+    def test_added_export_refuses(self):
+        for add in (lambda: self.cellar.implementation(self.storage, ("delete",)),
+                    lambda: self.cellar.struct(self.application, "Alarm"),
+                    lambda: self.native.function(self.native.root, "digest")):
+            with self.subTest(add=add):
+                self.setUp()
+                add()
+                with self.assertRaisesRegex(coverage.CoverageError, r"Unclassified compiled exports \(1\)"):
+                    self.audit()
+
+    def test_removed_export_refuses(self):
+        block = self.cellar.index[str(self.storage)]["inner"]["struct"]["impls"][0]
+        self.cellar.index[str(block)]["inner"]["impl"]["items"].pop()
+        with self.assertRaisesRegex(coverage.CoverageError,
+                                    r"absent from the compiled exports \(1\):\n  cellar::sdk::Storage::put"):
+            self.audit()
+
+    def test_renamed_export_refuses_both_names(self):
+        method = self.cellar.index[str(self.storage)]["inner"]["struct"]["impls"][0]
+        put = self.cellar.index[str(method)]["inner"]["impl"]["items"][1]
+        self.cellar.index[str(put)]["name"] = "insert"
+        with self.assertRaises(coverage.CoverageError) as refused:
+            self.audit()
+        self.assertIn("absent from the compiled exports (1):\n  cellar::sdk::Storage::put", str(refused.exception))
+        self.assertIn("Unclassified compiled exports (1):\n  cellar::sdk::Storage::insert", str(refused.exception))
+
+    def test_aliased_export_refuses_until_classified(self):
+        self.cellar.use(self.sdk, "crate::application::Storage", "Store", self.storage)
+        with self.assertRaisesRegex(coverage.CoverageError, r"exports \(1\):\n  cellar::sdk::Store$"):
+            self.audit()
+        # Members stay under the type's own name, so the alias adds one symbol.
+        self.assertEqual(self.audit(self.classify("cellar::sdk::Store"))["unclassified_exports"], 0)
+        self.setUp()
+        self.cellar.use(self.sdk, "crate::application::queue", "jobs", self.queue)
+        with self.assertRaisesRegex(coverage.CoverageError, r"Unclassified compiled exports \(1\):\n  cellar::sdk::jobs$"):
+            self.audit()
+        self.setUp()
+        self.container.use(self.container.root, "cellar_native::web::Request", "Request",
+                           self.container.foreign(self.native, self.request))
+        with self.assertRaisesRegex(coverage.CoverageError, r"\(1\):\n  cellar_container::Request$"):
+            self.audit()
+
+    def test_explicit_names_shadow_glob_imports(self):
+        producer = self.cellar.index[str(self.queue)]["inner"]["module"]["items"][0]
+        self.cellar.use(self.sdk, "crate::application::queue::Producer", "Storage", producer)
+        with self.assertRaises(coverage.CoverageError) as refused:
+            self.audit()
+        self.assertIn("cellar::sdk::Storage::get\n  cellar::sdk::Storage::put", str(refused.exception))
+
+    def test_hidden_glob_and_module_exports_are_compiled_names(self):
+        for add, symbol in ((lambda: self.cellar.function(self.application, "reset_for_tests", hidden=True),
+                             "cellar::sdk::reset_for_tests"),
+                            (lambda: self.cellar.module(self.queue, "internal", hidden=True), "cellar::sdk::queue::internal"),
+                            (lambda: self.cellar.function(self.cellar.root, "unrelated"), None)):
+            with self.subTest(symbol=symbol):
+                self.setUp()
+                add()
+                if symbol is None:
+                    self.audit()
+                    continue
+                with self.assertRaisesRegex(coverage.CoverageError, f"exports \\(1\\):\n  {symbol}$"):
+                    self.audit()
+
+    def test_members_use_the_canonical_public_path(self):
+        inventory = copy.deepcopy(self.inventory)
+        codecs = inventory["entries"][1]["symbols"]
+        codecs[codecs.index("cellar::sdk::web::Request::new")] = "cellar::sdk::primitives::web::Request::new"
+        with self.assertRaises(coverage.CoverageError) as refused:
+            self.audit(inventory)
+        self.assertIn("absent from the compiled exports (1):\n  cellar::sdk::primitives::web::Request::new",
+                      str(refused.exception))
+        self.assertIn("Unclassified compiled exports (1):\n  cellar::sdk::web::Request::new", str(refused.exception))
+
+    def test_naming_one_variant_requires_the_whole_enum(self):
+        with self.assertRaisesRegex(coverage.CoverageError, r"\(1\):\n  cellar::sdk::Invocation::Queue$"):
+            self.audit(self.classify("cellar::sdk::Invocation::Fetch"))
+        self.audit(self.classify("cellar::sdk::Invocation::Fetch", "cellar::sdk::Invocation::Queue",
+                                 "cellar::sdk::Storage::limit"))
+
+    def test_feature_modes_must_compile_the_same_exports(self):
+        docs = self.docs()
+        self.cellar.implementation(self.storage, ("debug_dump",))
+        mixed = self.docs()
+        with self.assertRaisesRegex(coverage.CoverageError, r"differ in mixed.*\n  cellar::sdk::Storage::debug_dump"):
+            coverage.audit_exports(self.inventory, lambda mode: mixed if mode == "mixed" else docs)
+
+    def test_unclassified_list_must_equal_the_audit(self):
+        self.cellar.implementation(self.storage, ("delete",))
+        inventory = copy.deepcopy(self.inventory)
+        inventory["unclassified"] = ["cellar::sdk::Storage::delete"]
+        self.assertEqual(self.audit(inventory)["unclassified_exports"], 1)
+        for pending, expected in ((["cellar::sdk::Storage::delete", "cellar::sdk::Storage::gone"], "absent exports \\(1\\)"),
+                                  (["cellar::sdk::Storage::delete", "cellar::sdk::Storage::limit"], "optional"),
+                                  ([], r"Unclassified compiled exports \(1\)")):
+            with self.subTest(pending=pending):
+                inventory["unclassified"] = pending
+                with self.assertRaisesRegex(coverage.CoverageError, expected):
+                    self.audit(inventory)
+        inventory = self.classify("cellar::sdk::Storage::delete")
+        inventory["unclassified"] = ["cellar::sdk::Storage::delete"]
+        with self.assertRaisesRegex(coverage.CoverageError, "names classified"):
+            self.audit(inventory)
+
+    def test_rustdoc_inputs_are_compiler_output_for_every_crate_and_mode(self):
+        data = self.docs()
+        encoded = json.dumps(data["cellar"]).encode()
+        self.assertEqual(coverage.read_rustdoc(encoded, "cellar")["root"], self.cellar.root)
+        for change, expected in ((lambda doc: doc.update(format_version=coverage.RUSTDOC_FORMAT - 1), "Unreviewed"),
+                                 (lambda doc: doc.update(includes_private=True), "private items"),
+                                 (lambda doc: doc.pop("target"), "tables"),
+                                 (lambda doc: doc.update(root=self.sdk), "does not document crate")):
+            with self.subTest(expected=expected):
+                doc = copy.deepcopy(data["cellar"])
+                change(doc)
+                with self.assertRaisesRegex(coverage.CoverageError, expected):
+                    coverage.read_rustdoc(json.dumps(doc).encode(), "cellar")
+        with self.assertRaisesRegex(coverage.CoverageError, "Incomplete native rustdoc crates"):
+            coverage.audit_exports(self.inventory, lambda mode: {k: v for k, v in data.items() if k != "cellar_ltx"})
+        macos = Rustdoc("cellar_ltx", "aarch64-apple-darwin").json()
+        with self.assertRaisesRegex(coverage.CoverageError, "Mixed rustdoc targets"):
+            coverage.audit_exports(self.inventory, lambda mode: {**data, "cellar_ltx": macos})
+        egress = Rustdoc("cellar_egress")
+        self.cellar.use(self.sdk, "cellar_egress::Helper", "Helper",
+                        self.cellar.foreign(egress, egress.function(egress.root, "Helper")))
+        with self.assertRaisesRegex(coverage.CoverageError, "Cellar crate lacks rustdoc JSON: cellar_egress"):
+            self.audit()
+
+    def test_generation_exposes_unstable_options_only_to_rustdoc(self):
+        with tempfile.TemporaryDirectory(prefix="cellar-export-generation-") as scratch:
+            scratch = Path(scratch)
+            sysroot, tools, target = scratch / "sysroot", scratch / "bin", scratch / "target"
+            (sysroot / "bin").mkdir(parents=True)
+            tools.mkdir()
+            log = scratch / "calls.jsonl"
+            docs = self.docs()
+            (scratch / "docs.json").write_text(json.dumps(docs))
+            stub = f"#!{sys.executable}\nimport json, os, sys\n"
+            (sysroot / "bin" / "rustdoc").write_text(
+                stub + f"open({str(log)!r}, 'a').write(json.dumps({{'tool': 'rustdoc', 'bootstrap': "
+                       f"os.environ.get('RUSTC_BOOTSTRAP'), 'args': sys.argv[1:]}}) + '\\n')\n")
+            (tools / "rustc").write_text(stub + f"print({str(sysroot)!r})\n")
+            (tools / "cargo").write_text(stub + f"""
+from pathlib import Path
+import subprocess
+if sys.argv[1] == "metadata":
+    print(json.dumps({{"target_directory": {str(target)!r}}}))
+    sys.exit(0)
+open({str(log)!r}, "a").write(json.dumps({{"tool": "cargo", "args": sys.argv[1:],
+    "bootstrap": os.environ.get("RUSTC_BOOTSTRAP"), "flags": os.environ.get("RUSTDOCFLAGS"),
+    "encoded": os.environ.get("CARGO_ENCODED_RUSTDOCFLAGS")}}) + "\\n")
+subprocess.run([os.environ["RUSTDOC"], "-vV"], check=True)
+docs = json.loads(Path({str(scratch / "docs.json")!r}).read_text())
+(Path({str(target)!r}) / "doc").mkdir(parents=True, exist_ok=True)
+for crate, doc in docs.items():
+    (Path({str(target)!r}) / "doc" / (crate + ".json")).write_text(json.dumps(doc))
+""")
+            for tool in (sysroot / "bin" / "rustdoc", tools / "rustc", tools / "cargo"):
+                tool.chmod(0o755)
+            environment = {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUSTC_BOOTSTRAP": "1",
+                           "CARGO_ENCODED_RUSTDOCFLAGS": "-Dwarnings"}
+            with unittest.mock.patch.dict(os.environ, environment):
+                coverage.generate_rustdoc(scratch, scratch / "out")
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            cargo = [call for call in calls if call["tool"] == "cargo"]
+            self.assertEqual([call["args"] for call in cargo],
+                             [coverage.rustdoc_command(flags)[1:] for flags in coverage.EXPORT_MODES.values()])
+            self.assertEqual({(call["bootstrap"], call["flags"], call["encoded"]) for call in cargo},
+                             {(None, " ".join(coverage.RUSTDOC_FLAGS), None)})
+            self.assertEqual({call["bootstrap"] for call in calls if call["tool"] == "rustdoc"}, {"1"})
+            for mode in coverage.EXPORT_MODES:
+                self.assertEqual(coverage.rustdoc_loader(scratch / "out")(mode)["cellar"]["root"], self.cellar.root)
 
 
 if __name__ == "__main__":
