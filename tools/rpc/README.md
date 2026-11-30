@@ -308,12 +308,12 @@ export PYO3_PYTHON=/path/to/python3.14t
 export CELLAR_RPC_PYTHON_SITE=/path/to/venv/site-packages
 cargo build --locked -p cellar-rpc-qualification --features full
 
-"$CARGO_TARGET_DIR/debug/cellar-rpc-qualification" \
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-rpc-qualification" \
   --suite all --python-mode free-threaded --report .cellar/rpc/all-ft.json
 python3 tools/rpc/check_python_mode.py --expected free-threaded .cellar/rpc/all-ft.json
 
 # The portable profile needs a separate process, as Python initializes once.
-"$CARGO_TARGET_DIR/debug/cellar-rpc-qualification" \
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-rpc-qualification" \
   --suite profile --python-mode free-threaded --report .cellar/rpc/profile-ft.json
 python3 tools/rpc/check_profile.py .cellar/rpc/profile-ft.json
 python3 tools/rpc/check_python_mode.py --expected free-threaded .cellar/rpc/profile-ft.json

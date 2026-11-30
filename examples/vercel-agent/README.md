@@ -17,7 +17,6 @@ response storage disabled. Vercel hosting and the Workflow SDK are not required.
 Use Node 24+ on macOS or Linux and the repository Rust toolchain. From the root:
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-<checkout-name>"
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/vercel-agent --ignore-scripts
 npm ci --prefix examples/vercel-agent/ui --ignore-scripts
@@ -25,7 +24,7 @@ npm run --prefix examples/vercel-agent build
 npm run --prefix examples/vercel-agent/ui build
 cargo build --locked -p cellar-javascript --no-default-features --features node --bin cellar-vercel-agent-example
 
-CELLAR_AI_HOST="$CARGO_TARGET_DIR/debug/cellar-vercel-agent-example" \
+CELLAR_AI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-vercel-agent-example" \
   node --env-file="$HOME/.openai.env" examples/vercel-agent/script/launch.mjs
 ```
 
@@ -121,7 +120,7 @@ set -a
 set +a
 aws --endpoint-url="$S3_ENDPOINT" s3api create-bucket --bucket "$CELLAR_BUCKET"
 
-CELLAR_AI_HOST="$CARGO_TARGET_DIR/debug/cellar-vercel-agent-example" \
+CELLAR_AI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-vercel-agent-example" \
 CELLAR_AI_DEMO_DATA=.cellar/vercel-rustfs-chat \
   node --env-file="$HOME/.openai.env" examples/vercel-agent/script/launch.mjs
 
@@ -138,11 +137,11 @@ service's database; it is not worker state or a Cellar recovery source.
 With the same S3 environment exported, run the recovery suites:
 
 ```sh
-CELLAR_AI_HOST="$CARGO_TARGET_DIR/debug/cellar-vercel-agent-example" \
+CELLAR_AI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-vercel-agent-example" \
 CELLAR_AI_TEST_REPORT=/tmp/vercel-rustfs-recovery.json \
   npm run --prefix examples/vercel-agent test:e2e
 
-CELLAR_AI_HOST="$CARGO_TARGET_DIR/debug/cellar-vercel-agent-example" \
+CELLAR_AI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-vercel-agent-example" \
 CELLAR_AI_PROVIDER=openai CELLAR_AI_MODEL=gpt-6-luna CELLAR_AI_TEST_LIVE=1 \
 CELLAR_AI_TEST_REPORT=/tmp/vercel-rustfs-tools.json \
   node --env-file="$HOME/.openai.env" examples/vercel-agent/test/tool-process.mjs
@@ -263,9 +262,9 @@ npm test --prefix examples/vercel-agent
 npm exec --prefix examples/vercel-agent/ui -- playwright install chromium
 npm run --prefix examples/vercel-agent/ui test:ui
 
-CELLAR_AI_HOST="$CARGO_TARGET_DIR/debug/cellar-vercel-agent-example" \
+CELLAR_AI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-vercel-agent-example" \
   npm run --prefix examples/vercel-agent test:e2e
-CELLAR_AI_HOST="$CARGO_TARGET_DIR/debug/cellar-vercel-agent-example" \
+CELLAR_AI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-vercel-agent-example" \
   npm run --prefix examples/vercel-agent test:tools
 ```
 
@@ -293,12 +292,12 @@ nine unchanged receipts. These cases do not call a paid provider.
 To repeat the **paid live GPT-6 Luna** qualification:
 
 ```sh
-CELLAR_AI_HOST="$CARGO_TARGET_DIR/debug/cellar-vercel-agent-example" \
+CELLAR_AI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-vercel-agent-example" \
 CELLAR_AI_PROVIDER=openai CELLAR_AI_MODEL=gpt-6-luna \
 CELLAR_AI_TEST_LIVE=1 CELLAR_AI_TEST_ALL_BOUNDARIES=1 \
   node --env-file="$HOME/.openai.env" examples/vercel-agent/test/process.mjs
 
-CELLAR_AI_HOST="$CARGO_TARGET_DIR/debug/cellar-vercel-agent-example" \
+CELLAR_AI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-vercel-agent-example" \
 CELLAR_AI_PROVIDER=openai CELLAR_AI_MODEL=gpt-6-luna CELLAR_AI_TEST_LIVE=1 \
   node --env-file="$HOME/.openai.env" examples/vercel-agent/test/tool-process.mjs
 ```

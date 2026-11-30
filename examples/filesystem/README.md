@@ -70,7 +70,7 @@ domains. Production deployment uses the normal Cellar durability configuration.
 
 ```sh
 cargo build --locked -p cellar --bin cellar --bin cellar-native-examples
-python3 examples/focused_smoke.py --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+python3 examples/focused_smoke.py --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --example filesystem
 ```
 
@@ -80,7 +80,7 @@ isolation, retained state/receipts after restart and a new post-restart append.
 It owns temporary local state and requires both host processes to stop cleanly.
 
 To exercise the optimized CLI and application, build both with `--release`, use
-`$CARGO_TARGET_DIR/release/cellar`, and pass `--profile release` to the smoke
+`${CARGO_TARGET_DIR:-$PWD/target}/release/cellar`, and pass `--profile release` to the smoke
 test. The profile flag changes the staged application's build configuration as
 well as selecting the corresponding artifact. Using a release CLI alone would
 leave the example on its default development profile.

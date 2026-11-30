@@ -56,8 +56,9 @@ When running from source, prefix commands with:
 cargo run -p cellar --bin cellar --locked --
 ```
 
-Use a private `CARGO_TARGET_DIR` per repository guidance. Native package builds
-select locked dependencies and reject JavaScript-engine dependency graphs.
+Follow the [repository build rules](../AGENTS.md#build-and-validation). Native
+package builds select locked dependencies and reject JavaScript-engine dependency
+graphs.
 
 On Unix, `supervise` owns a child process group and probes its runtime-dispatched
 health endpoint. The handler must echo `CELLAR_SUPERVISOR_INSTANCE` in the

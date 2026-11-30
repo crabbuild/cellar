@@ -186,7 +186,7 @@ them, and checks recovered counts and clean shutdown:
 ```sh
 cargo build --locked -p cellar --bin cellar
 python3 examples/streaming/smoke.py \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --backend rust --backend node-js --backend node-ts --backend v8 --backend python
 ```
 

@@ -306,8 +306,8 @@ the owning adapter; see its guide for that additional error contract.
 | [failure.rs](failure.rs) | Bounded reply encoding, error classification, and failure-provenance tests. |
 | [values_tests.rs](values_tests.rs) | Exact body/header boundaries and response-stream cleanup tests. |
 
-Run the shared boundary tests from the repository root, using a checkout-specific
-`CARGO_TARGET_DIR` as described in [AGENTS.md](../../AGENTS.md):
+Run the shared boundary tests from the repository root under the build rules in
+[AGENTS.md](../../AGENTS.md#build-and-validation):
 
 ```sh
 cargo test --locked -p cellar-guest

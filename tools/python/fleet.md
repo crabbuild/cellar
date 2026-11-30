@@ -47,14 +47,14 @@ cargo build --locked -p cellar --bin cellar-perf-cells --bin cellar-perf-load
 cargo build --locked -p cellar-python --example python-fleet --features embed
 docker pull rustfs/rustfs:1.0.0-beta.8-glibc
 python3 tools/python/fleet_smoke.py \
-  --runtime python --host "$CARGO_TARGET_DIR/debug/examples/python-fleet" \
-  --load "$CARGO_TARGET_DIR/debug/cellar-perf-load" \
+  --runtime python --host "${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/python-fleet" \
+  --load "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-perf-load" \
   --rustfs-image rustfs/rustfs:1.0.0-beta.8-glibc \
-  --output "$CARGO_TARGET_DIR/python-fleet-recovery"
+  --output "${CARGO_TARGET_DIR:-$PWD/target}/python-fleet-recovery"
 ```
 
 Run the native control with `--runtime native` and
-`--host "$CARGO_TARGET_DIR/debug/cellar-perf-cells"`, using a new output
+`--host "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-perf-cells"`, using a new output
 directory. Copy binaries to separate paths before rebuilding for another ABI;
 never replace a binary while a campaign is running. An OS loader must be able
 to find the selected libpython, as in the other embedded Python examples.
@@ -162,7 +162,7 @@ throughput. Check the compiled client's method, accounting, failure and percenti
 behavior independently with:
 
 ```sh
-python3 tools/perf/check_load.py --load "$CARGO_TARGET_DIR/lab/cellar-perf-load"
+python3 tools/perf/check_load.py --load "${CARGO_TARGET_DIR:-$PWD/target}/lab/cellar-perf-load"
 ```
 
 These closed-loop measurements expose saturation; they do not account for

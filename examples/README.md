@@ -143,7 +143,7 @@ The stream primitive has its own standalone smoke test:
 ```sh
 cargo build -p cellar --bin cellar-example-streams --locked
 python3 examples/durable-streams/smoke.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams"
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams"
 ```
 
 Build the Rust hosts, then exercise fresh temporary project state:
