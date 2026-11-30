@@ -12,8 +12,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Host registration for Context.container on a shared-group class.
-/// Interactive execution, port sessions and interception require their own
-/// remote resource owners and remain refused by this bounded adapter.
+/// Interactive execution, port sessions and interception require
+/// provider-owned sessions and remain refused by this bounded adapter; see
+/// `docs/design/multi-raft/cell-groups/container-sessions.md`.
 pub struct NativeContainerAdapter {
     provider: Arc<ControllerProvider>,
     limits: Limits,
@@ -303,6 +304,64 @@ mod tests {
         ensure!(adapter.container_adapter(Arc::new(Metadata(4096))).is_err());
         ensure!(bare()?.container_adapter(Arc::new(Metadata(0))).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn shared_profiles_advertise_and_classify_only_bounded_operations() {
+        // Interactive, port and egress sessions need provider-owned custody
+        // (docs/design/multi-raft/cell-groups/container-sessions.md). Until a
+        // provider implements it, no shared profile may advertise a session
+        // operation or journal it as a controller receipt.
+        const BOUNDED: &[Operation] = &[
+            Operation::Start,
+            Operation::Destroy,
+            Operation::Reconcile,
+            Operation::Running,
+            Operation::Monitor,
+            Operation::Signal,
+            Operation::SetInactivityTimeout,
+            Operation::ExecOutput,
+            Operation::ReadFile,
+            Operation::WriteFile,
+            Operation::StatFile,
+            Operation::ListFiles,
+        ];
+        let sessions = Operation::ALL
+            .iter()
+            .copied()
+            .filter(|operation| !BOUNDED.contains(operation))
+            .collect::<Vec<_>>();
+        assert!(
+            [
+                Operation::Exec,
+                Operation::WriteStdin,
+                Operation::Connect,
+                Operation::Fetch,
+                Operation::InterceptOutboundHttp,
+                Operation::InterceptOutboundHttps,
+            ]
+            .iter()
+            .all(|operation| sessions.contains(operation)),
+            "session vocabulary changed"
+        );
+        for operation in sessions {
+            assert!(!super::super::OPERATIONS.contains(&operation), "{operation:?}");
+            assert!(
+                !super::super::docker::OPERATIONS.contains(&operation),
+                "{operation:?}"
+            );
+            assert!(
+                super::super::protocol::kind(operation).is_err(),
+                "{operation:?}"
+            );
+            let refused = super::super::docker::validate_parameters(operation, &json!({}))
+                .expect_err("Docker profile admitted a session operation");
+            assert_eq!(
+                refused.downcast_ref::<cellar::sdk::consensus::CommandFailure>(),
+                Some(&cellar::sdk::consensus::CommandFailure::UnsupportedCapability),
+                "{operation:?}"
+            );
+        }
     }
 
     #[test]

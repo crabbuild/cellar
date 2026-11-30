@@ -55,6 +55,20 @@ async fn rustfs_native_docker_refuses_execution_without_source_proof() -> anyhow
     docker_execution::qualify(true).await
 }
 
+#[path = "support/cell_group_docker_sessions.rs"]
+mod docker_sessions;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_container_sessions_refuse_before_provider_effects() -> anyhow::Result<()> {
+    docker_sessions::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker and a pinned local scaffold image"]
+async fn docker_container_sessions_refuse_before_physical_execution() -> anyhow::Result<()> {
+    docker_sessions::qualify(true).await
+}
+
 #[path = "support/cell_group_sandbox_execution.rs"]
 mod sandbox_execution;
 

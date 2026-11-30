@@ -134,7 +134,12 @@ enum Owner {
 #[derive(Clone)]
 pub struct Container(Owner);
 
-fn unsupported<T: Send + 'static>() -> HandlerFuture<T> {
+/// No shared-group provider owns a fenced process, port or egress session yet;
+/// see `docs/design/multi-raft/cell-groups/container-sessions.md`. Callers run
+/// the handle's ownership check first. The typed refusal then precedes every
+/// source proof, lifecycle admission, adapter preparation, route capture and
+/// provider I/O. It never consults a Fleet engine or a local network.
+fn unowned_session<T: Send + 'static>() -> HandlerFuture<T> {
     Box::pin(async { Err(CommandFailure::UnsupportedCapability.into()) })
 }
 
@@ -297,6 +302,9 @@ impl Container {
         }
     }
 
+    /// Start an interactive process owned by this activation and run.
+    /// Shared-group cells refuse with `UnsupportedCapability` before any effect:
+    /// no provider owns fenced process streams yet. Use `exec_output` there.
     pub fn exec(&self, context: &Context, options: ExecOptions) -> HandlerFuture<Exec> {
         match &self.0 {
             Owner::Native(native) => {
@@ -307,7 +315,7 @@ impl Container {
                 if let Err(error) = shared.check(context) {
                     return Box::pin(async move { Err(error) });
                 }
-                unsupported()
+                unowned_session()
             }
         }
     }
@@ -337,6 +345,9 @@ impl Container {
         }
     }
 
+    /// Obtain a capability for one container port. Shared-group cells refuse
+    /// with `UnsupportedCapability` before any effect: no provider owns a fenced
+    /// port session yet.
     pub fn port(&self, context: &Context, port: u16) -> Result<Port> {
         match &self.0 {
             Owner::Native(native) => Ok(Port(native.port(context, port)?)),
@@ -347,6 +358,8 @@ impl Container {
         }
     }
 
+    /// Whether this activation can intercept container HTTP egress. Shared-group
+    /// cells report `false`: no provider owns a fenced egress route yet.
     pub fn supports_outbound_http(&self, context: &Context) -> Result<bool> {
         match &self.0 {
             Owner::Native(native) => native.supports_outbound_http(context),
@@ -357,6 +370,8 @@ impl Container {
         }
     }
 
+    /// Whether this activation can intercept container HTTPS egress.
+    /// Shared-group cells report `false`, as for HTTP.
     pub fn supports_outbound_https(&self, context: &Context) -> Result<bool> {
         match &self.0 {
             Owner::Native(native) => native.supports_outbound_https(context),
@@ -367,6 +382,9 @@ impl Container {
         }
     }
 
+    /// Route container HTTP to `target` through a declared service or export.
+    /// Shared-group cells refuse with `UnsupportedCapability` before parsing the
+    /// target or capturing the route, as for the other interception methods.
     pub fn intercept_outbound_http(
         &self,
         context: &Context,
@@ -379,7 +397,7 @@ impl Container {
                 if let Err(error) = shared.check(context) {
                     return Box::pin(async move { Err(error) });
                 }
-                unsupported()
+                unowned_session()
             }
         }
     }
@@ -395,7 +413,7 @@ impl Container {
                 if let Err(error) = shared.check(context) {
                     return Box::pin(async move { Err(error) });
                 }
-                unsupported()
+                unowned_session()
             }
         }
     }
@@ -412,13 +430,14 @@ impl Container {
                 if let Err(error) = shared.check(context) {
                     return Box::pin(async move { Err(error) });
                 }
-                unsupported()
+                unowned_session()
             }
         }
     }
 }
 
-/// Native port capability. Shared transport sessions require a separate owner.
+/// Native port capability. Shared-group cells cannot obtain one; their port
+/// sessions need the provider owner described for `Container::port`.
 #[derive(Clone)]
 pub struct Port(native::Port);
 
@@ -463,6 +482,7 @@ impl Port {
 }
 
 /// Native process streams retain the activation and run that allocated them.
+/// Shared-group cells cannot obtain one; see `Container::exec`.
 pub struct Exec(native::Exec);
 
 impl Exec {

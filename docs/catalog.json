@@ -998,6 +998,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/container-sessions.md",
+      "title": "Container sessions on shared groups",
+      "summary": "Define provider-owned process, port and egress sessions for shared-group containers, and why admission refuses them today.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/stable-managed-recovery.md",
       "title": "Stable managed-group recovery",
       "summary": "Define zero-quorum recovery of stable managed groups, which today have no managed recovery entry point.",
