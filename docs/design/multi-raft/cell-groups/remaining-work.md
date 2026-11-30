@@ -8,12 +8,19 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current base `e20e951a9` also includes merged #215's WebSocket increment 1 and
-#216/#217's definite-before-entry and ambiguous-after-checkpoint refusal changes.
-The reader qualification below has runtime inputs identical to merged #214
-(`47e1ae87f`); it does not qualify these later changes. The first new gate is a
-combined build, their owning controls, the unrun WebSocket unit/RF3 tests and the
-unchanged original native/RustFS workloads. No request budget is extended.
+Current main `b61c9c84f` includes shared Assets (#220), the shared-build and
+toolchain instructions (#222), and the WebSocket fixture/qualification update
+(#221). The [Assets checkpoint](progress.md#cg-17-deployment-owned-assets) on
+runtime `16d93a907` passes all four real RustFS profiles, an unchanged four-profile
+native rerun and the Fleet regressions. Its first native materialized/S3 Post4
+miss remains retained. Original real Cache passes all four profiles, while
+materialized/S3 HTTP1, both extent compound RPC6 deadlines and EventStream's
+initial activation remain failed. That combined campaign is FAILED, with two
+of four complete functions passing. The next critical gates are the new Assets
+ownership units and current-main original workload qualification, then the
+startup/S3 completion fixes and remaining adapters. Preserve #221's stronger
+durable-close fixture and its separately scoped verification. No request budget
+is extended; default cutover and legacy removal remain gated.
 
 Earlier base `d20d5206b` includes #210's alarm scheduling repair, #213's initial
 range pages/read-credit fix and #212's body-reader repair. Runtime `11b613525`
@@ -78,7 +85,7 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
 | 0. Close current combined failures | Close managed startup/stop ownership, retained EventStream activation, and original typed-RPC, SQL-operator and alarm deadlines. The owning read-authority repair passes; the public cohort still fails, sometimes before the older `Read` 6/Consume and cold-credit assertions. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
-| 1. Finish public adapters | Qualify WebSocket increment 1, then complete ingress-owned sessions across leader movement, polled/outbound sockets and Axum/JavaScript paths. Complete auxiliary/streamed HTTP APIs and Container/provider interactive, port and volume-recovery contracts. Cache/body has passing scoped profiles, with current-source real qualification incomplete. The [Assets owner](progress.md#cg-17-deployment-owned-assets) is implemented and awaiting its owning/RF3/RustFS gates; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 1. Finish public adapters | Qualify WebSocket increment 1, then complete ingress-owned sessions across leader movement, polled/outbound sockets and Axum/JavaScript paths. Complete auxiliary/streamed HTTP APIs and Container/provider interactive, port and volume-recovery contracts. Cache/body has passing scoped profiles, with current-source real qualification incomplete. The [Assets owner](progress.md#cg-17-deployment-owned-assets) passes four real RustFS profiles and an unchanged four-profile native rerun; the first native Post4 miss is retained and owning/full-ingress coverage remains pending; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
 | 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
 | 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
 | 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
