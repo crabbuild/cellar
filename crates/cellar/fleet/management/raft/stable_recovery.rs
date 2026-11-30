@@ -282,6 +282,7 @@ impl RaftFleetControl {
 
     /// Acquire or reconcile the caller's original persisted intent. A lost
     /// response is an unknown allocation outcome; never release on timeout.
+    /// An expired intent refuses with `Conflict`: prepare a new one.
     pub async fn acquire_stable_recovery_hold(
         &self,
         principal: &str,
@@ -302,8 +303,7 @@ impl RaftFleetControl {
             .await
             .map_err(|_| FleetCatalogError::Closed)?
             .map_err(|_| FleetCatalogError::Unconfirmed)?
-            .map_err(FleetCatalogError::from)
-            .map_err(Into::into)
+            .map_err(super::recovery_sources::hold_acquisition_failure)
     }
 
     /// Replay the caller's retained hold for every admitted source, in

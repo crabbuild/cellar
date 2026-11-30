@@ -26278,25 +26278,98 @@ of this change.
 
 ### Checks
 
-- `cargo check -p cellar --all-features --lib --locked` passes, with no new
-  warnings.
-- `cargo format` is applied, and `python3 tools/docs/check.py` passes.
-- Clippy with `-D warnings` was still running at PR time. It covers the
-  library, `cellar-perf-cell-group`, and the `native_cell_groups_disaster`,
+These ran on the shared 12-core development Mac with Rust 1.98.1 and the
+in-memory store, at load 4–21 from other sessions.
+
+- **Build:** `cargo check -p cellar --all-features --lib --locked` passes.
+  `cargo format`, `cargo check-layout` and `python3 tools/docs/check.py`
+  pass.
+- **Clippy:** passes with `-D warnings` for the `cellar` library, the
+  `cellar-perf-cell-group` binary, and the `native_cell_groups_disaster`,
   `native_cell_groups_transitions` and `native_cell_groups_split_merge`
-  targets.
+  targets. One lint was allowed, `clippy::chunks_exact_to_as_chunks`. Main
+  already fails it in `session_transport.rs` (from #228), which this change
+  doesn't touch.
+- **Unit test:** `stable_recovery_slot_refuses_generic_writers_and_competing_disruptions`
+  passes. It ran on a non-incremental build, because the incremental build
+  hit a rustc `verify_ich` crash.
+- **`native_cell_groups_disaster`**, each case run serially:
 
-Not yet run:
-- `cargo check-layout`;
-- the new unit test
-  `stable_recovery_slot_refuses_generic_writers_and_competing_disruptions`;
-- the new native case `managed_stable_disaster_restores_all_cells`, in both
-  image modes;
-- the existing transition disaster cases, to check for regressions from the
-  owner generalization;
-- any RustFS, Docker or campaign run.
+  | Case | Result |
+  | --- | --- |
+  | `managed_stable_disaster_restores_all_cells` (new, both image modes) | PASS, 37.2 s |
+  | `transition_disaster_selects_complete_closure` | PASS, 357.8 s |
+  | `disaster_retry_and_old_token_refusal` | PASS, 131.9 s at load ~8 |
+  | `disaster_outbox_ambiguity_refuses` | PASS, 119.0 s |
+  | `all_disks_deleted_restore_all_cells` | PASS, 21.9 s |
+  | `fence_all_possible_old_writers` | PASS, 1.8 s |
+  | `managed_disaster_blocks_old_lifecycle` | PASS, 1.9 s |
 
-No CG-13 acceptance is claimed.
+  `disaster_retry_and_old_token_refusal` first failed three times, at load
+  12–21. Each time, its 5 s deadline on a `cellar` CLI call for
+  `transition basis` elapsed during transition admission, before any
+  recovery stage ran.
+- **Stable case:** it exercises admission, a stale-root refusal, a lost
+  admission response, an exact retry and a changed-retry refusal, and a
+  competing admission refused as `Blocked`. It then exercises holds and a
+  foreign-principal refusal, archive verification, intent staging, and the
+  shared driver from barrier to retirement. Finally it checks SQL values,
+  receipts, old-token refusal, fresh writes and retained restart.
+
+Not run:
+- the RustFS variants;
+- `native_cell_groups_transitions` and `native_cell_groups_split_merge`
+  beyond Clippy;
+- Linux CI, which was still queued;
+- any Docker or campaign run.
+
+No CG-13 acceptance is claimed: the `rustfs_disaster` profile still needs
+the unmanaged sealed-split restore, the scenario drivers and the run.
+
+### Expired hold intents — 2026-11-30
+
+Repeated runs of the stable case on the same Mac failed 6 times in 30, all
+before intent staging. Five failed at hold acquisition with `Unavailable`.
+Four retries of the same persisted intent failed alike, so the refusal was
+permanent, not a lost reply. The old voters keep archiving until the fence,
+so a registry publication can consume the revision a prepared acquire intent
+claims, or move the selected root. The registry then refuses that intent as
+`Expired`, permanently. The SDK grouped `Expired` with timeouts as
+`Unavailable` with an unknown outcome, so a caller that reconciled the same
+intent, as the contract says, could never succeed. The logs don't name the
+registry error; this cause is inferred from the permanence and the code. The
+sixth failure was a stale-basis `Conflict` at the same step.
+
+- **SDK.** `acquire_stable_recovery_hold` and
+  `acquire_transition_recovery_hold` refuse an expired intent with `Conflict`
+  and `NotSubmitted`: prepare a new intent. The registry decides `Expired`
+  from a fresh read and dispatches no write. Other registry failures keep
+  their mapping.
+- **Stable case.** It reconciles an unknown outcome with the same inputs and
+  observes the basis again after `Conflict`. Each round also prepares two
+  intents for one registry revision, acquires the second, and requires the
+  first to refuse with `Conflict` and `NotSubmitted`. The case keeps node
+  disks only when it fails.
+- **Operator guide.** `tools/multi-raft/README.md` states the rule.
+
+Checks, on the same Mac at load 5–10:
+
+- **Clippy:** passes with `-D warnings` for the same targets, with the same
+  allowed lint. `cargo format`, `cargo check-layout` and
+  `python3 tools/docs/check.py` pass.
+- **Stable case:** ten back-to-back runs passed, in 32.5–44.9 s. Each run
+  passed the deterministic expired-intent check. The case doesn't log whether
+  the archiver race recurred. At the earlier failure rate, ten straight passes
+  would still happen about one time in nine, so these runs alone don't prove
+  the race is handled.
+- **Build note:** an incremental rustc `verify_ich` crash in the `cellar`
+  library stopped one batch before any test ran. Deleting this checkout's
+  `cellar` incremental cache cleared it.
+
+No native case calls `acquire_transition_recovery_hold`. Its only caller is
+the Docker operator's `hold_acquire` step, whose drivers stop on any operator
+failure. Not run: that operator path, the RustFS variants, and any Docker or
+campaign run.
 
 ## Shared-group critical sections and HTML rewriting — 2026-11-29
 

@@ -1360,7 +1360,9 @@ The standalone controller adds `fleet_status`, transition basis/admission/status
 archive preparation/capture, recovery basis, hold preparation/acquisition,
 intent staging/reopening, challenge and fence commands. A prepared hold intent
 must be persisted before acquisition; an uncertain allocation keeps that exact
-intent. `RaftFleetControl` checks the principal, complete current recovery basis,
+intent. A newer registry revision expires an unacquired intent, so acquisition
+refuses it with `Conflict` and the caller prepares a new one.
+`RaftFleetControl` checks the principal, complete current recovery basis,
 selected source and namespace-owned registry. Serialized holds still require
 independent complete-closure verification before intent staging. None of these
 values grant startup, quorum or serving authority.
