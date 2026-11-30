@@ -139,12 +139,15 @@ it is full the verification continues and retains only what was staged.
 Committing releases the group's previous closure before charging the new one.
 Closures live in memory only, so a controller restart, group retirement or
 shutdown releases them. Setting `max_reused_bytes` or `max_object_reuses` to
-zero disables reuse and restores full downloads.
+zero disables reuse and restores full downloads. The perf runner's
+[`--archive-reuse-bytes`](../../../../tools/perf/primitive_compare.md) sizes or
+disables the bank on the same image.
 
-The defaults are 128 MiB and 16 reuses. The bank must hold the archived state
-of every group the node verifies for reuse to cover all of them: about 115 MiB
-for CG-17's 1,024 Workflow cells in 16 or 256 groups. With a smaller bank, the
-groups that commit first keep their closures and the rest download as before.
+The defaults are 128 MiB and 16 reuses. For every adoption to use copies, the
+bank must hold the archived state of the groups the node follows, about two
+thirds of its groups. That state grows with the cells: the Workflow case adds
+1,024 cells in each of its three batches. With a smaller bank, the groups that
+commit first keep their closures and the rest download as before.
 
 ## Safety argument
 
@@ -251,4 +254,25 @@ The controller integration targets exercise the job paths with reuse enabled.
 
 ## Measurement
 
-Pending.
+Workflow, Raft Quorum, 1,024 cells in 16 groups of 64, on the constrained
+topology of the
+[Workflow record](progress.md#workflow-at-1024-cells-archive-verification-saturates-the-store--2026-11-30):
+three 1-vCPU / 2-GiB nodes and one 1-vCPU RustFS. Every run used the same image
+(`af23982dd`); `--archive-reuse-bytes 0` turns reuse off. The full record is
+[in progress](progress.md#archive-adoption-reuses-verified-objects--2026-11-30).
+
+| Run | Bank | Outcome | GETs per committed entry, by node | GET bytes per entry | Slowest renewal |
+| --- | --- | --- | --- | --- | --- |
+| A | off | Node 2 fenced in the C1 batch | 9.3 / — / 8.7 | 157 / — / 151 KiB | 1,667 ms |
+| B | off | A C1 create outlived its deadline | 10.1 / 9.5 / 9.6 | 171 / 169 / 171 KiB | 640 ms |
+| C | 128 MiB | C1 and C4 passed; C16 failed on deadlines, no fence | 10.9 / 6.8 / 7.4 | 96 / 89 / 89 KiB | 830 ms |
+
+Runs that stop in different phases are not directly comparable: later batches
+hold up to four times as many cells, so each checkpoint is larger. Within run
+C, every copy that stood in for a download is a GET the previous design made.
+Reuse avoided 19–28% of each node's GETs and 42–45% of its GET bytes; without
+it, the same work would have cost 9.4–13.5 GETs per committed entry.
+Adoptions used copies for about three quarters of their objects through C4,
+and for about half during C16, when followed groups outgrew the 128 MiB bank.
+The remaining reads are publications, which still read every object, upload
+confirmation reads, and registry, ownership and directory reads.

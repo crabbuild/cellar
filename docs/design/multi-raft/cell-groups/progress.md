@@ -26541,3 +26541,107 @@ wfroots1 ended with at most 3,775 of 16,384 objects.
   `tools/check_native_dependencies.py` and `tools/docs/check.py` pass.
 - The object-call sample was a local diagnostic patch, not part of this change.
   Not run: Clippy, the native test targets and `cellar_internal_tests`.
+
+## Archive adoption reuses verified objects — 2026-11-30
+
+Scope: main `1e5737c83` plus `af23982dd`, which lets a node's background
+archive adoption use copies of objects that its previous verification of the
+group read, under the [archive verification reuse](archive-verification-reuse.md)
+rules. Publications and S3 proofs still read every object. One owned 6-CPU /
+12-GiB Colima VM, `cellar-multi-raft-cgscale`, with the constrained topology of
+the [Workflow record](#workflow-at-1024-cells-archive-verification-saturates-the-store--2026-11-30):
+three node containers at 1 vCPU / 2 GiB / no swap, RustFS and the load client in
+separate 1-vCPU / 2-GiB containers. Raft Quorum, Workflow, 1,024 cells in 16
+groups of 64, 10 s read windows after a 3 s warmup, one batch per level at C1,
+C4 and C16, one repetition, `--lease-trace` and the
+`cellar::raft::group_archive` debug trace. Every run used image
+`sha256:60e69383…`; `--archive-reuse-bytes 0` disables reuse on that same
+image. Other sessions' builds and VMs shared the host (load averages 2–8 at
+case start). No release, CG-17 or throughput gate is accepted by this record.
+
+### Runs
+
+| Run | Bank | Batches, creates/s (p99 ms) at C1 / C4 / C16 | Result |
+| --- | --- | --- | --- |
+| A `b2a63c59ac76` | off | fenced / — / — | Node 2 self-fenced during the C1 batch |
+| B `32672bbfa6bb` | off | ✗ 2.95 (1,233) / — / — | Create 469 outlived its 5 s deadline |
+| C `7e517b9e7f7b` | 128 MiB | 3.47 (590) / 4.32 (1,953) / 5.69 (3,570) ✗ | C16 batch failed, no fence |
+
+- **A.** Setup and the C1 read window passed. All three nodes' renewals reached
+  their 1,666 ms bound within 2 s of each other (18:42:30–32Z); node 2's
+  watchdog fenced it 3 s later. RustFS used 13–36% of its CPU for most of the
+  run but rose to 41%, gained about 105 MB of anonymous memory and showed
+  rising I/O pressure in the seconds before the stall.
+- **B.** The single C1 worker stopped when one create ended with an unknown
+  outcome (`DeadlineExceeded`). No renewal exceeded 640 ms.
+- **C.** Every read window and the C1 and C4 batches passed, each with every
+  instance complete and correct. In the C16 batch, 10 creates outlived their
+  deadline with unknown outcomes, 9 of them during the new cell's enrollment,
+  and 132 acknowledged instances had not completed by the settle deadline.
+  Across about 1,400 renewals per node, none exceeded 830 ms, and no node
+  fenced.
+
+In B and C, no instance completed with a wrong value and no step ran twice.
+No run replaced a create with an unknown outcome.
+
+### Store reads
+
+| Run | GETs per committed entry, by node | GET bytes per entry | Slowest renewal |
+| --- | --- | --- | --- |
+| A | 9.3 / — / 8.7 | 157 / — / 151 KiB | 1,667 / 1,667 / 1,666 ms |
+| B | 10.1 / 9.5 / 9.6 | 171 / 169 / 171 KiB | 640 / 466 / 519 ms |
+| C | 10.9 / 6.8 / 7.4 | 96 / 89 / 89 KiB | 830 / 609 / 297 ms |
+
+The ratios cover each run's load phase, from readiness to the end of the case
+or its failure, so A and B cover setup and part of C1, while C covers every
+level. Later batches hold up to four times as many cells, so each checkpoint
+is larger, and the runs are not directly comparable. Within run C, every copy
+that stood in for a download is a GET the previous design made:
+
+| Node | Copies used (objects, bytes) | Adoption downloads | GETs avoided | GET bytes avoided | GETs per entry without reuse |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 68,692, 1.91 GB | 32,510, 0.51 GB | 19% | 42% | 13.5 |
+| 2 | 71,456, 1.99 GB | 35,022, 0.56 GB | 28% | 45% | 9.4 |
+| 3 | 70,742, 1.98 GB | 35,444, 0.56 GB | 26% | 45% | 10.0 |
+
+Through C4, adoptions used copies for about three quarters of the objects they
+needed. During C16 that fell to about half: a followed group's closure reached
+about 22 MB, so the followed groups needed about 245 MB, beyond the 128 MiB
+bank. Node 1 led six of the 16 groups and the others five, so it published and
+uploaded most. Archive throughput was the same with and without reuse: about
+400–420 coverage events per node in each run's first 420 s.
+
+### Findings
+
+1. **Adoption no longer re-downloads its base.** Reuse removed a fifth to a
+   quarter of all object GETs and more than two fifths of GET bytes, with the
+   unchanged node work of receiving and replaying every closure.
+2. **The remaining reads are publications, uploads and metadata.** A leader
+   still reads every object of each cut it publishes, by design, so a damaged
+   dependency stops the next publication and S3 proofs stay exact. Upload
+   confirmation reads, and registry, ownership and directory reads, are the
+   rest. The registry reads its immutable identity object on every load, and
+   followers adopt every published cut; both are candidates for the next cut
+   in requests.
+3. **No fence in the run with reuse.** The run without reuse that reached the
+   C1 batch fenced as in the earlier records, and the run with reuse reached
+   C16 with no renewal above 830 ms. With one repetition each on a shared
+   host, this is consistent with lower store load, not proof of it.
+4. **C16 still fails on throughput.** Its creates and settle-phase completions
+   miss their deadlines as in wfdiag1, without a fence.
+
+### Verification
+
+- Archive-module unit tests in `archive/object_reuse_tests.rs` (11) and the
+  controller's eligibility tests: 40 targeted library tests pass.
+- `native_cell_groups_archive_controller` and `native_cell_groups_archive`:
+  103 of 104 pass. `archive_cut_upload_survives_quorum_progress` failed once
+  and then 1 of 8 isolated reruns; it tests the upload path, which this change
+  does not touch.
+- `cargo format --check`, `cargo check-layout`,
+  `tools/check_native_dependencies.py`, `tools/docs/check.py` and the 52
+  `test_primitive_compare.py` tests pass. Clippy with `-D warnings` passes for
+  the `cellar` library and `cellar-perf-raft`, apart from two existing
+  `chunks_exact_to_as_chunks` findings in `session_transport.rs`.
+- Not run: the RustFS-only archive tests, `cellar_internal_tests`, and Clippy
+  over every target.
