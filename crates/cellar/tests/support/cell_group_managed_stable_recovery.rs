@@ -9,7 +9,9 @@ use cellar::sdk::fleet_operations::{
     RaftFleetStableRecoveryRequest, RaftFleetTransitionGroup as Group,
 };
 
-const PRINCIPAL: &str = "stable-recovery-operator";
+// The shared recovery driver attaches replacement voters as the managed
+// fixture principal, so the stable admission uses the same principal.
+const PRINCIPAL: &str = "managed-test";
 
 /// Erase every voter of a stable managed group after an S3 tail, then restore
 /// every cell with its receipts on fresh identities through the stable path.
@@ -46,6 +48,23 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
     let history = cluster.history;
     let voters = &cluster.hosts[..3];
     let host = &voters[leader(voters, history).await?];
+    // The shared recovery driver replays each original receipt as `Add(1)`
+    // and the S3 tail as `Add(0)`, so record exactly those commands.
+    let mut routed = Vec::with_capacity(seeded.cells.len());
+    let mut receipts = Vec::with_capacity(seeded.cells.len());
+    for (cell, seed) in seeded.cells.iter().zip([7i64, 11]) {
+        let handle = host.cell(cell.clone())?;
+        let receipt = handle
+            .command(
+                &handle.contract("Add")?,
+                1i64.to_be_bytes().to_vec(),
+                CommandOptions::new(CommandId::new(ClientId::new([202; 16])?, 1)?, seeded.retry),
+            )
+            .await?;
+        ensure!(receipt.result == (seed + 1).to_be_bytes());
+        routed.push((cell.clone(), seed + 1));
+        receipts.push(receipt);
+    }
     let handle = host.cell(seeded.cells[0].clone())?;
     let tail = handle
         .command(
@@ -58,7 +77,7 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
         )
         .await
         .context("acknowledge an S3 tail before the disaster")?;
-    ensure!(tail.result == 7i64.to_be_bytes() && tail.durability == Durability::S3);
+    ensure!(tail.result == 8i64.to_be_bytes() && tail.durability == Durability::S3);
 
     let fixture = &cluster.fixtures[0];
     let domain = &fixture.domain;
@@ -225,7 +244,6 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
     );
     drop(recovery_control);
     domain.blocking(move || workspace.close())?.await??;
-    let routed = seeded.cells.iter().cloned().zip([7i64, 11]).collect();
     Box::pin(recover_selected(
         cluster,
         &directory,
@@ -233,7 +251,7 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
             intent,
             principal: PRINCIPAL.into(),
             routed,
-            receipts: seeded.receipts,
+            receipts,
             value_delta: 0,
             tail: Some(tail),
             publication: None,

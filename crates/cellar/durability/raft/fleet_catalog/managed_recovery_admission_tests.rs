@@ -90,7 +90,10 @@ async fn stable_recovery_slot_refuses_generic_writers_and_competing_disruptions(
             "managed stable recovery operation authority"
         ))
     ));
+    // A refused attempt still journals its request bytes, so it needs its own
+    // request ID; the admission below then commits under the record's ID.
     let mut slot_only = mutation.clone();
+    slot_only.id = [13; 16];
     slot_only
         .changes
         .retain(|change| change.table == FleetTable::Policy);
