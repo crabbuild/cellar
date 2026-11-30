@@ -26305,10 +26305,11 @@ increment 1 of the [auxiliary API design](auxiliary-apis.md):
 `Context::block_concurrency_while` and `HtmlRewriter::transform` on shared
 groups. It merged before its runtime tests ran. The build below is branch commit
 `242421006`, main `ade1e2b0b` with #229's change. Its runtime and fixture match
-the merged change. Current main also carries #226, #223, #228, #230 and #231.
-#228 changes `consensus/native_cell.rs`, which #229 also edits, so these results
-do not cover current main. **This is a component delivery, not acceptance of
-formal case 12 or of any family.**
+the merged change. Main at `e4abaa676`, where the fix was written, also carries
+#226, #223, #228, #230 and #231. #228 changes `consensus/native_cell.rs`, which
+#229 also edits, so these results cover neither that main nor any later one.
+**This is a component delivery, not acceptance of formal case 12 or of any
+family.**
 
 **The new RF3 test failed after its last product assertion.** In all four
 image/minimum configurations, every check through the failed critical section
