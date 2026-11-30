@@ -11,7 +11,8 @@ mod activation;
 mod seed;
 pub(crate) use activation::{
     activate_quorum, all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with,
-    filesystem_disaster, registered_receipts, sealed_split_restores_parent,
+    filesystem_disaster, registered_receipts, sealed_split_activation,
+    sealed_split_restores_parent,
 };
 pub(super) use seed::seed_engine;
 
@@ -82,9 +83,10 @@ struct Scenario {
     original_head: [u8; 32],
 }
 
-/// Plan, prepare and authorize the seal of a split of the cluster's group,
-/// leaving the transition owning topology where it can no longer be cancelled.
-async fn authorized_split(cluster: &Cluster) -> Result<DirectoryMutation> {
+/// Reserve two children that split the cluster's group, on members and nodes
+/// numbered from `first`, and plan the split. It owns the topology and can
+/// still be cancelled.
+async fn planned_split(cluster: &Cluster, first: u8) -> Result<DirectoryMutation> {
     let directory = &cluster.directory;
     let domain = &cluster.domain;
     let route = cluster.birth.route().clone();
@@ -104,11 +106,11 @@ async fn authorized_split(cluster: &Cluster) -> Result<DirectoryMutation> {
             range,
             epoch: RouteEpoch::new(2)?,
             creation: ProposalId::new([id + 20; 16])?,
-            voters: (1..=3)
+            voters: (first..first + 3)
                 .map(|n| {
                     Ok(InitialMember {
-                        member: MemberId::new(n)?,
-                        node: NodeId::new([n as u8; 16])?,
+                        member: MemberId::new(n.into())?,
+                        node: NodeId::new([n; 16])?,
                     })
                 })
                 .collect::<Result<_>>()?,
@@ -124,6 +126,14 @@ async fn authorized_split(cluster: &Cluster) -> Result<DirectoryMutation> {
         &children,
     )?;
     domain.run(directory.plan_transition(&plan)).await??;
+    Ok(plan)
+}
+
+/// Plan, prepare and authorize the seal of a split of the cluster's group,
+/// leaving the transition owning topology where it can no longer be cancelled.
+async fn authorized_split(cluster: &Cluster) -> Result<DirectoryMutation> {
+    let plan = Box::pin(planned_split(cluster, 1)).await?;
+    let (directory, domain) = (&cluster.directory, &cluster.domain);
     domain
         .run(directory.prepare_transition(&plan, [15; 32]))
         .await??;
@@ -428,6 +438,46 @@ impl Scenario {
         assert_eq!(self.tails.usage().operations, 0);
         self.destination.store.close();
         self.cluster.close().await
+    }
+
+    /// While the recovery lock exists, the split it binds still owns the
+    /// topology but cannot advance.
+    async fn split_locked(&self, plan: &DirectoryMutation) -> Result<()> {
+        let directory = &self.cluster.directory;
+        let domain = &self.cluster.domain;
+        let (active, _) = domain
+            .run(directory.active_transition())
+            .await??
+            .context("the locked split must still own topology")?;
+        assert_eq!(active.encode(), plan.encode());
+        for refused in [
+            domain.run(directory.cancel_transition(plan)).await?.err(),
+            domain
+                .run(directory.authorize_transition_seal(plan))
+                .await?
+                .err(),
+        ] {
+            assert!(matches!(refused, Some(CatalogError::Fenced)));
+        }
+        Ok(())
+    }
+
+    /// Completion superseded the split in the same CAS that released the
+    /// lock: it no longer owns topology and refuses every advance.
+    async fn split_superseded(&self, plan: &DirectoryMutation) -> Result<()> {
+        let directory = &self.cluster.directory;
+        let domain = &self.cluster.domain;
+        assert!(domain.run(directory.active_transition()).await??.is_none());
+        for refused in [
+            domain.run(directory.cancel_transition(plan)).await?.err(),
+            domain
+                .run(directory.authorize_transition_seal(plan))
+                .await?
+                .err(),
+        ] {
+            assert!(matches!(refused, Some(CatalogError::Fenced)));
+        }
+        Ok(())
     }
 }
 
@@ -827,5 +877,175 @@ pub(crate) async fn topology_wins(
     assert!(!s.authority.permanently_stopped.load(Ordering::Acquire));
     assert!(s.fence(&s.cluster.directory, &s.request).await.is_err());
     assert_eq!(s.authority.fences.load(Ordering::Acquire), 0);
+    s.finish().await
+}
+
+/// Bind `plan` to a recovery of the scenario's source onto `replacement`,
+/// against the current directory root.
+async fn bind_split(
+    s: &Scenario,
+    plan: &DirectoryMutation,
+    operation: u8,
+    replacement: &CellGroupBirthRequest,
+) -> Result<std::result::Result<CellGroupRecoveryRequest, CatalogError>> {
+    let view = s
+        .cluster
+        .domain
+        .run(s.cluster.directory.observe())
+        .await??;
+    Ok(s.cluster.directory.prepare_transition_group_recovery(
+        &view,
+        ProposalId::new([operation; 16])?,
+        plan,
+        &s.cluster.birth,
+        replacement,
+        s.request.hold().clone(),
+    ))
+}
+
+/// The fence refuses with `reason` before it claims the namespace, reserves
+/// the replacement or calls the authority.
+async fn refuses(s: &Scenario, request: &CellGroupRecoveryRequest, reason: &str) -> Result<()> {
+    let directory = &s.cluster.directory;
+    let before = s.cluster.domain.run(directory.observe()).await??.digest();
+    let refused = s.fence(directory, request).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(CellGroupRecoveryError::Catalog(CatalogError::Conflict(found))) if *found == reason
+        ),
+        "{reason}: {:?}",
+        refused.err()
+    );
+    assert_eq!(s.authority.fences.load(Ordering::Acquire), 0);
+    assert_eq!(
+        s.cluster.domain.run(directory.observe()).await??.digest(),
+        before
+    );
+    Ok(())
+}
+
+/// Recovery binds only the single parent of a split whose seal was
+/// authorized. A planned or prepared split can still be cancelled instead.
+/// Fresh replacement members exclude the children's as well as the parent's.
+pub(crate) async fn sealed_split_refusals(
+    rooted: bool,
+    store: Arc<dyn object_store::ObjectStore>,
+) -> Result<()> {
+    let s = Box::pin(Scenario::new(rooted, store)).await?;
+    let directory = &s.cluster.directory;
+    let domain = &s.cluster.domain;
+    let replacement = s.request.replacement();
+    let route = s.cluster.birth.route();
+    let birth = |group: u8,
+                 range: CellRange,
+                 epoch: u64,
+                 voters: Vec<InitialMember>|
+     -> Result<CellGroupBirthRequest> {
+        Ok(directory.prepare_group_birth(CellGroupBirthSpec {
+            history: GroupHistory {
+                group: GroupId::new([group; 16])?,
+                incarnation: IncarnationId::new([group + 1; 16])?,
+                ..route.history
+            },
+            range,
+            epoch: RouteEpoch::new(epoch)?,
+            creation: ProposalId::new([group + 2; 16])?,
+            voters,
+            learners: vec![],
+        })?)
+    };
+    // A one-to-one replacement has no transition shape, and a merge has more
+    // than one parent to restore.
+    assert!(matches!(
+        bind_split(&s, &s.competing, 90, replacement).await?,
+        Err(CatalogError::Invalid("transition split or merge shape"))
+    ));
+    let (left, right) = route.range.split(cell_routing_key(
+        route.history.namespace,
+        &CellId::new("pivot")?,
+    ))?;
+    let voters = replacement.voters().to_vec();
+    let merge = directory.prepare_merge(
+        &domain.run(directory.observe()).await??,
+        ProposalId::new([100; 16])?,
+        &[
+            birth(101, left, 2, voters.clone())?.route().clone(),
+            birth(104, right, 2, voters.clone())?.route().clone(),
+        ],
+        birth(107, route.range.clone(), 3, voters.clone())?.route(),
+    )?;
+    // The children run on members and nodes of their own, so a replacement can
+    // reuse a child's identity without reusing the parent's.
+    let plan = Box::pin(planned_split(&s.cluster, 121)).await?;
+    let only_parent = "transition recovery requires the split's only parent";
+    let child_group = directory.prepare_group_birth(CellGroupBirthSpec {
+        history: GroupHistory {
+            group: GroupId::new([41; 16])?,
+            ..replacement.route().history
+        },
+        range: replacement.route().range.clone(),
+        epoch: RouteEpoch::new(2)?,
+        creation: ProposalId::new([110; 16])?,
+        voters: voters.clone(),
+        learners: vec![],
+    })?;
+    for refused in [
+        bind_split(&s, &merge, 90, replacement).await?,
+        bind_split(&s, &plan, 43, replacement).await?,
+        bind_split(&s, &plan, 90, &child_group).await?,
+    ] {
+        assert!(matches!(refused, Err(CatalogError::Conflict(reason)) if reason == only_parent));
+    }
+    let unsealed = "transition recovery requires a sealed, unpublished split";
+    refuses(
+        &s,
+        &bind_split(&s, &plan, 90, replacement).await??,
+        unsealed,
+    )
+    .await?;
+    domain
+        .run(directory.prepare_transition(&plan, [15; 32]))
+        .await??;
+    refuses(
+        &s,
+        &bind_split(&s, &plan, 90, replacement).await??,
+        unsealed,
+    )
+    .await?;
+    domain
+        .run(directory.authorize_transition_seal(&plan))
+        .await??;
+    // Child members 121..=123 run on nodes [121..=123; 16]. Reuse one node,
+    // then one member.
+    for (index, (members, nodes)) in [
+        ([31, 32, 33], [121, 132, 133]),
+        ([121, 34, 35], [134, 135, 136]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reused = birth(
+            111 + 3 * index as u8,
+            replacement.route().range.clone(),
+            2,
+            members
+                .into_iter()
+                .zip(nodes)
+                .map(|(member, node)| {
+                    Ok(InitialMember {
+                        member: MemberId::new(member)?,
+                        node: NodeId::new([node; 16])?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        )?;
+        refuses(
+            &s,
+            &bind_split(&s, &plan, 90, &reused).await??,
+            "reused transition child member or node",
+        )
+        .await?;
+    }
     s.finish().await
 }

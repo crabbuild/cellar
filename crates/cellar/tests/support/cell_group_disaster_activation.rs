@@ -105,10 +105,47 @@ struct FreshQuorum {
 }
 
 pub(crate) async fn activate_quorum(rooted: bool, store: Arc<dyn ObjectStore>) -> Result<()> {
-    let mut s = Box::new(Scenario::new(rooted, store).await?);
+    Box::pin(activate(rooted, store, false)).await
+}
+
+/// Restore the only parent of a sealed, unpublished split through the same
+/// lost publication and completion replies. An exact fence retry resumes the
+/// lock that binds the split, and completion supersedes the split.
+pub(crate) async fn sealed_split_activation(
+    rooted: bool,
+    store: Arc<dyn ObjectStore>,
+) -> Result<()> {
+    Box::pin(activate(rooted, store, true)).await
+}
+
+async fn activate(rooted: bool, store: Arc<dyn ObjectStore>, split: bool) -> Result<()> {
+    let mut plan = None;
+    let mut s = Box::new(
+        Box::pin(Scenario::with_options(
+            rooted,
+            store,
+            None,
+            split.then_some(&mut plan),
+        ))
+        .await?,
+    );
+    assert_eq!(plan.is_some(), split);
     let seeds = seed_voters(&mut s, rooted).await?;
+    if let Some(plan) = &plan {
+        let resumed = s.fence(&s.cluster.directory, &s.request).await?;
+        assert_eq!(resumed.request().encode(), s.request.encode());
+        drop(resumed);
+        assert_eq!(s.receivers.usage().sources, 0);
+        s.split_locked(plan).await?;
+    }
     let mut quorum = publish_voters(&mut s, seeds).await?;
+    if let Some(plan) = &plan {
+        s.split_locked(plan).await?;
+    }
     activate_voters(&s, &mut quorum).await?;
+    if let Some(plan) = &plan {
+        s.split_superseded(plan).await?;
+    }
     mutate_voters(&mut s, &mut quorum, rooted).await?;
     restart_voters(&s, &mut quorum, rooted).await?;
     for voter in quorum.voters {

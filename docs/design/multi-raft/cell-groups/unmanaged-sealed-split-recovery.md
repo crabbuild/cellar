@@ -93,22 +93,39 @@ launches.
 
 ## Tests
 
-Native unmanaged fixtures in both image modes cover:
+Native unmanaged fixtures in `native_cell_groups_disaster` run in both image
+modes:
 
-- a split sealed, then all voters erased, then the parent restored with every
-  cell and its receipts, no callbacks, and fresh S3 writes after quorum;
-- refusal for `Planned`, `Prepared`, published and merge transitions, and for
-  a replacement that reuses a child node;
-- the superseded transition refusing every further advance, and children
-  refusing startup;
-- an exact retry after lost fence, publication and completion replies.
+- **`unmanaged_sealed_split_disaster_restores_parent`.** The split is sealed,
+  every voter is erased, and the parent is restored with every cell and its
+  receipts, no callbacks, and fresh S3 writes after quorum. While the split
+  owns the topology, cancellation and the static recovery of the same parent
+  refuse. While the lock exists, after the fence and after publication, the
+  split still owns the topology and every advance refuses. After completion
+  it owns nothing and every advance refuses.
+- **`unmanaged_sealed_split_recovery_refusals`.** Binding refuses a one-to-one
+  replacement, a merge, the split's own operation and a replacement that
+  reuses a child group. The fence refuses a `Planned` and a `Prepared` split,
+  and a replacement that reuses a child's member or node. Each refusal leaves
+  the directory head unchanged and calls no fence authority.
+- **`unmanaged_sealed_split_recovery_survives_lost_replies`.** An exact fence
+  retry resumes the bound lock. Publication and completion each lose their
+  head CAS reply and immediate reads, then exact retries return the same
+  journal. Completion supersedes the split.
 
-The `rustfs_disaster` profile's `unmanaged-unpublished` scenario then drives
-the same path through the Docker drivers.
+Not covered:
+
+- a published split, whose refusal needs a fully published unmanaged split;
+- child startup and installation under the lock. An unpublished child is
+  never selected, and installation checks the same transition guard, but no
+  case starts a child;
+- the Docker operator steps and the `rustfs_disaster` profile's
+  `unmanaged-unpublished` scenario, which still need this path's driver.
 
 ## Affected owners
 
 - `cell_groups/directory/recovery/request.rs`, `mod.rs`, `publication.rs` and
   `activation.rs`
 - `cell_groups/directory/mod.rs` (`publish_inner`) and `transition.rs`
-- `tools/multi-raft/node/recovery.rs` for the operator steps
+- `tools/multi-raft/node/recovery.rs` for the operator steps, not yet
+  implemented

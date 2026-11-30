@@ -468,6 +468,7 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
         ))
         .await?,
     );
+    assert_eq!(plan.is_some(), split);
     if let Some(plan) = &plan {
         // The sealed split owns topology and can no longer be cancelled, so
         // the static recovery of the same parent still refuses.
@@ -494,6 +495,9 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
     }
     drop(logs);
     drop(reopen);
+    if let Some(plan) = &plan {
+        s.split_locked(plan).await?;
+    }
     s.cluster
         .domain
         .run(
@@ -502,6 +506,9 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
                 .publish_group_recovery(&s.request, &s.authority),
         )
         .await??;
+    if let Some(plan) = &plan {
+        s.split_locked(plan).await?;
+    }
     let birth = s
         .cluster
         .domain
@@ -704,32 +711,7 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: b
         stopped(nodes, hosts).await?;
     }
     if let Some(plan) = &plan {
-        // Completion superseded the split in the same CAS that released the
-        // lock: it no longer owns topology and refuses every advance.
-        let directory = &s.cluster.directory;
-        assert!(s
-            .cluster
-            .domain
-            .run(directory.active_transition())
-            .await??
-            .is_none());
-        for refused in [
-            s.cluster
-                .domain
-                .run(directory.cancel_transition(plan))
-                .await?
-                .err(),
-            s.cluster
-                .domain
-                .run(directory.authorize_transition_seal(plan))
-                .await?
-                .err(),
-        ] {
-            assert!(matches!(
-                refused,
-                Some(cellar::application::consensus::CatalogError::Fenced)
-            ));
-        }
+        s.split_superseded(plan).await?;
     }
     s.cluster.close().await
 }
