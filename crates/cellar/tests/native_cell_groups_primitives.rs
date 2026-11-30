@@ -195,6 +195,17 @@ async fn rustfs_shared_group_websocket_sessions_survive_leader_moves() -> Result
     websocket_sessions::qualify(websocket_sessions::Ingress::Native, true).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic only: shared WebSocket session and delivery tracing"]
+async fn trace_shared_group_websocket_sessions() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("cellar::websocket::shared=debug,warn")
+        .with_ansi(false)
+        .with_test_writer()
+        .try_init();
+    websocket_sessions::qualify(websocket_sessions::Ingress::Native, false).await
+}
+
 #[path = "support/cell_group_fetch.rs"]
 mod fetch_bindings;
 

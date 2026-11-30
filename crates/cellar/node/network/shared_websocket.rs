@@ -21,8 +21,7 @@ use std::time::Duration;
 /// How quickly an idle transport notices that its owner lease lapsed.
 const LEASE_POLL: Duration = Duration::from_secs(1);
 
-type DialedSocket =
-    fastwebsockets::WebSocket<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
+type DialedSocket = fastwebsockets::WebSocket<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
 
 /// A connection this process dialed for a shared-group cell, held unread until
 /// the session's open is released. Dropping it closes the connection.
@@ -165,10 +164,7 @@ async fn run<S>(
                 }
                 // An unadmitted open has no session to report to.
                 let _ = socket
-                    .write_frame(fastwebsockets::Frame::close(
-                        1012,
-                        b"service restart",
-                    ))
+                    .write_frame(fastwebsockets::Frame::close(1012, b"service restart"))
                     .await;
                 return;
             }
@@ -190,11 +186,17 @@ async fn run<S>(
                         return Ok(());
                     }
                 }
-                match events.submit(Event::Message(data)).await? {
-                    DELIVERED => Ok(()),
-                    _ => {
+                match events.submit(Event::Message(data)).await {
+                    Ok(DELIVERED) => Ok(()),
+                    Ok(_) => {
                         revoked.store(true, Ordering::Release);
                         Err(CommandFailure::Unavailable.into())
+                    }
+                    Err(error) => {
+                        // The outcome may be unknown; the transport closes
+                        // rather than resubmitting the frame.
+                        tracing::warn!(target: "cellar::websocket::shared", %error, session = key.id, "shared WebSocket event dispatch failed");
+                        Err(error)
                     }
                 }
             }

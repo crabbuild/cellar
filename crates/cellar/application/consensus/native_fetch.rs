@@ -523,9 +523,25 @@ mod tests {
         assert_eq!(name.as_deref(), Some("room"));
         assert_eq!(decoded.headers, request.headers);
         assert!(
-            encode_ingress_request(None, &request, wire.len() - 1, [9; 16], Some(&descriptor))
-                .is_err(),
+            encode_ingress_request(
+                Some("room"),
+                &request,
+                wire.len() - 1,
+                [9; 16],
+                Some(&descriptor)
+            )
+            .is_err(),
             "the descriptor counts against the input bound"
+        );
+        assert_eq!(
+            encode_ingress_request(
+                Some("room"),
+                &request,
+                wire.len(),
+                [9; 16],
+                Some(&descriptor)
+            )?,
+            wire
         );
         for end in 0..wire.len() {
             assert!(decode_request(&wire[..end]).is_err());

@@ -890,11 +890,8 @@ pub(crate) async fn outbound_websocket_task(
     }
     if let Some(app) = dialer {
         // A shared-group session starts only after its open is released.
-        let dialed = super::shared_websocket::Dialed::new(
-            app,
-            socket,
-            protocol.clone().unwrap_or_default(),
-        );
+        let dialed =
+            super::shared_websocket::Dialed::new(app, socket, protocol.clone().unwrap_or_default());
         let _ = reply.send(Ok(crate::ws_registry::OutboundWsOpen {
             protocol,
             headers: Some(headers),

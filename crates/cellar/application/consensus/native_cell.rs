@@ -914,11 +914,15 @@ impl NativeCellFactory {
         };
         let session_cell = crate::raft::cell_groups::cell_image_history_digest(cell);
         // Sessions this cell dials submit their events to its own address.
-        let route = self.configuration.map(|configuration| crate::ws_shared::Route {
-            scope: cell.cell.as_str().into(),
-            name: context.identity().and_then(|identity| identity.name.clone()),
-            configuration,
-        });
+        let route = self
+            .configuration
+            .map(|configuration| crate::ws_shared::Route {
+                scope: cell.cell.as_str().into(),
+                name: context
+                    .identity()
+                    .and_then(|identity| identity.name.clone()),
+                configuration,
+            });
         let instance = activation
             .as_ref()
             .ok_or(CommandFailure::Unavailable)?

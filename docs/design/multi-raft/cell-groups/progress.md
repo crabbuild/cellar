@@ -32,6 +32,70 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group WebSocket sessions, increment 3
+
+This follow-up builds on
+[increment 2](#cg-17-shared-group-websocket-sessions-increment-2). The
+[session design](websocket-sessions.md) now covers cell-dialed sessions, polled
+endpoints and the node-level prober. **It is a component delivery, not
+acceptance of formal case 10 or of the WebSocket family.**
+
+- `Context::connect_websocket` and `Context::upgrade_websocket` work in
+  shared-group cells. The executing leader's process dials under the class's
+  egress policy, after a framework checkpoint proves the invocation's writes.
+  That process owns the session; its row names the dialing process and the
+  hash of a fresh event token.
+- The node's outbound connector hands a shared dial's connection back unread.
+  Releasing the open claims it and starts its session task, which submits an
+  `Open` event (`Invocation::WebSocketOpen`) before any frame the peer already
+  sent. A failed invocation drops the connection.
+- `WebSocket::accept`, `WebSocket::accept_polled`, `WebSocket::next`,
+  `WebSocket::closed` and `Context::accept_websocket` refuse with
+  `UnsupportedCapability` on shared groups.
+- A draining node closes the shared transports it owns. Failed event
+  dispatches, failed leader-to-owner exchanges and each aborted release log a
+  warning with their cause.
+
+Local verification only; no CI runner verifies this delivery. Results on the
+branch that contains increments 2 and 3, merged with main `9aa2c45b2`:
+
+| Check | Result |
+| --- | --- |
+| `cellar` library and all test targets type-check | **PASS**, no new warnings |
+| WebSocket unit tests (rows, owner state machine and dial handoff, session lane, event and fetch codecs) | **PASS: 34/34** after one test fix |
+| RF3 `shared_group_websocket_sessions_survive_leader_moves` (native ingress) | **PASS: 4/4** (both image modes, Quorum and S3) |
+| RF3 `axum_shared_group_websocket_sessions_survive_leader_moves` (Axum ingress) | **PASS: 4/4** |
+| `rustfs_shared_group_websocket_sessions_survive_leader_moves` | **Not run**: needs an isolated RustFS environment |
+| Native dependency guard, docs check, coverage catalog (427 symbols) | **PASS** |
+
+The RF3 scenario upgrades through a follower and through the leader, broadcasts
+to a remote and a local owner and checks owner auto-responses. A cell dials a
+local echo server: `WebSocketOpen` precedes the peer's earlier greeting. One
+leader move then keeps every session, attachment and the dialed connection,
+and later output reaches them under the new term. Polled endpoints refuse.
+Stopping the follower that owns a session ends its transport. Three refused
+lease probes later, the session's close callback runs with 1006, and a
+reconnect lists only live sessions.
+
+Failures preserved from the runs before the passing ones:
+
+- The first unit run failed one test: its input-bound check encoded the
+  upgrade without the cell name, so the shorter wire fit. Only the test
+  changed.
+- The first RF3 runs failed in the harness and under S3. The fixture's leader
+  lookup assumes host index `i` is member `i + 1`, which no longer holds once a
+  stopped voter leaves the host list; the scenario now passes member ids. Under
+  S3, the dialed session's last event had committed but still awaited its
+  archive proof when the test moved leadership. The old leader's reply became
+  an ambiguous `NotLeader`, which closes a session by design. The scenario now
+  writes a durable `/sync` before the move; the
+  [design](websocket-sessions.md#contract) records the limit.
+- rustc 1.98.1 repeatedly hit an internal compiler error in incremental builds
+  of `cellar` (`evaluate_obligation` during `verify_ich`), even from a cleared
+  cache. These results use non-incremental builds.
+
+Stale-term refusal is covered only by the owner state machine's unit tests.
+
 ### CG-17 shared-group WebSocket sessions, increment 2
 
 This follow-up builds on
@@ -63,26 +127,14 @@ delivery, not acceptance of formal case 10 or of the WebSocket family.**
 - `RaftClass::cell_websockets` now requires `durable_callbacks`, whose
   scheduler runs the lease. One invocation stages at most 512 KiB of frames.
 
-Verification status: **unverified beyond a library type-check.** Local
-verification only; no CI runner verifies this delivery.
+Verification of increment 2 ran together with increment 3 on the branch
+that contains both; see
+[increment 3](#cg-17-shared-group-websocket-sessions-increment-3). Local
+verification only; no CI runner verifies these deliveries.
 
-| Check | Result |
-| --- | --- |
-| `cellar` library type-check | **PASS**, no new warnings |
-| Native dependency guard, docs check, coverage catalog (426 symbols) | **PASS** |
-| Session row, owner state machine, exchange codec and event codec unit tests | **Not run**: the test build did not finish on the shared host |
-| RF3 `shared_group_websocket_sessions_survive_leader_moves`, four configurations | **Not run** |
-| Clippy on the pinned toolchain, format and layout checks | **Not run** |
-
-The RF3 scenario upgrades through a follower, broadcasts to a remote and a
-local owner, checks owner auto-responses, moves leadership while both sessions
-stay open with their attachment, then stops the follower and waits for the
-1006 close callback. Stale-term refusal is covered only by the owner state
-machine's unit tests.
-
-Remaining WebSocket work: polled and outbound sockets (increment 3), Axum and
-JavaScript paths, real RustFS profiles, a node-level lease prober, the CG17-08
-lifecycle matrix and the coverage ledger.
+Remaining WebSocket work after increment 3: the node-level lease prober, the
+JavaScript path, real RustFS runs, reconciling ambiguous event outcomes, the
+CG17-08 lifecycle matrix and the coverage ledger.
 
 ### CG-17 deployment-owned Assets
 

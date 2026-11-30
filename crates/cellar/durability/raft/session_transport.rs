@@ -293,11 +293,8 @@ fn decode_action(head: Head, mut body: &[u8]) -> Result<Action, TransportError> 
                 crate::storage::websocket_sessions::validate_auto_response(request, response)
                     .map_err(|_| TransportError::Protocol)?;
             }
-            let ids = body
-                .chunks_exact(8)
-                .map(|id| u64::from_be_bytes(id.try_into().expect("eight bytes")))
-                .collect();
-            Action::Probe(ids, pair)
+            let (ids, _) = body.as_chunks::<8>();
+            Action::Probe(ids.iter().map(|id| u64::from_be_bytes(*id)).collect(), pair)
         }
         Head::Release { .. } | Head::Abort { .. } => return Err(TransportError::Protocol),
     })
@@ -325,11 +322,14 @@ fn decode_held(body: &[u8]) -> Result<Vec<(u64, Option<f64>)>, TransportError> {
     if !body.len().is_multiple_of(17) || body.len() / 17 > crate::ws_shared::MAX_BATCH_IDS {
         return Err(TransportError::Protocol);
     }
-    body.chunks_exact(17)
+    let (entries, _) = body.as_chunks::<17>();
+    entries
+        .iter()
         .map(|entry| {
-            let id = u64::from_be_bytes(entry[..8].try_into().expect("eight bytes"));
+            let (id, rest) = entry.split_at(8);
+            let id = u64::from_be_bytes(id.try_into().expect("eight bytes"));
             let at = f64::from_bits(u64::from_be_bytes(
-                entry[9..].try_into().expect("eight bytes"),
+                rest[1..].try_into().expect("eight bytes"),
             ));
             match entry[8] {
                 0 => Ok((id, None)),

@@ -323,11 +323,11 @@ async fn exchange(scope: &Scope, owner: &Owner, action: Action, deadline: u64) -
         Ok(Ok(outcome)) => Delivery::Outcome(outcome),
         Ok(Err(crate::raft::transport::TransportError::StalePeer)) => Delivery::Gone,
         Ok(Err(error)) => {
-            tracing::debug!(target: "cellar::websocket::shared", ?error, "session exchange failed");
+            tracing::warn!(target: "cellar::websocket::shared", ?error, "session exchange failed");
             Delivery::Failed
         }
         Err(error) => {
-            tracing::debug!(target: "cellar::websocket::shared", %error, "session exchange unavailable");
+            tracing::warn!(target: "cellar::websocket::shared", %error, "session exchange unavailable");
             Delivery::Failed
         }
     }
@@ -445,6 +445,7 @@ pub(crate) async fn release(context: &Context) -> Result<()> {
     }
     if stale {
         // A newer leader already reached an owner; this term cannot commit.
+        tracing::warn!(target: "cellar::websocket::shared", term = scope.leader.term.term, "an owner accepted a newer leader term; output aborted");
         abort(&scope, &prepared, None).await;
         return Err(CommandFailure::Unavailable.into());
     }
@@ -455,10 +456,12 @@ pub(crate) async fn release(context: &Context) -> Result<()> {
         arm_lease(crate::asyncrt::wall_ms())?;
     }
     if let Err(error) = context.storage()?.confirm_checkpoint().await {
+        tracing::warn!(target: "cellar::websocket::shared", %error, "output durability proof failed; prepared output closes with 1011");
         abort(&scope, &prepared, Some(1011)).await;
         return Err(error);
     }
     if !scope.leader.fence.term_current() {
+        tracing::warn!(target: "cellar::websocket::shared", term = scope.leader.term.term, "leader term ended before release; prepared output closes with 1012");
         abort(&scope, &prepared, Some(1012)).await;
         return Err(CommandFailure::Unavailable.into());
     }
@@ -489,7 +492,10 @@ pub(crate) async fn connect(
         .clone()
         .ok_or(CommandFailure::UnsupportedCapability)?;
     // The dial is an effect: prove the invocation's writes before it leaves.
-    context.storage()?.confirm_checkpoint().await?;
+    if let Err(error) = context.storage()?.confirm_checkpoint().await {
+        tracing::warn!(target: "cellar::websocket::shared", %error, "dial durability proof failed");
+        return Err(error);
+    }
     ensure!(
         scope.leader.fence.term_current(),
         CommandFailure::Unavailable

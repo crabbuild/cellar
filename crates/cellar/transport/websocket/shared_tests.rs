@@ -367,7 +367,10 @@ fn batches_name_each_target_once_and_count_frame_bytes() {
 }
 
 /// Records the transport a released dial starts with.
-struct Recorder(Arc<Mutex<Option<Transport>>>, Arc<std::sync::atomic::AtomicBool>);
+struct Recorder(
+    Arc<Mutex<Option<Transport>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 impl Drop for Recorder {
     fn drop(&mut self) {
@@ -407,13 +410,20 @@ async fn a_released_dial_starts_its_claimed_session_with_the_cell_route() -> Res
             auto_response: None,
         };
         assert_eq!(sessions.prepare(CELL, term(1), 1, batch), Outcome::Prepared);
-        assert!(started.lock().unwrap().is_none(), "a pending open starts nothing");
+        assert!(
+            started.lock().unwrap().is_none(),
+            "a pending open starts nothing"
+        );
         assert_eq!(sessions.release(CELL, term(1), 1), Outcome::Released);
         let mut transport = started.lock().unwrap().take().expect("started");
         assert_eq!(transport.claimed.key, KEY);
         assert_eq!(token_hash(&transport.claimed.token), hash);
         assert_eq!(
-            (transport.scope.as_str(), transport.name.as_deref(), transport.configuration),
+            (
+                transport.scope.as_str(),
+                transport.name.as_deref(),
+                transport.configuration
+            ),
             ("SocketCell:room", Some("room"), [8; 32])
         );
         assert!(
@@ -449,7 +459,10 @@ async fn an_unreleased_dial_closes_with_its_invocation() -> Result<()> {
             ..Batch::default()
         };
         assert_eq!(sessions.prepare(CELL, term(1), 1, batch), Outcome::Prepared);
-        assert_eq!(sessions.abort(CELL, term(1), 1, Some(1011)), Outcome::Aborted);
+        assert_eq!(
+            sessions.abort(CELL, term(1), 1, Some(1011)),
+            Outcome::Aborted
+        );
         drop(reservation);
         assert!(started.lock().unwrap().is_none());
         assert!(

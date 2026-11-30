@@ -36,7 +36,10 @@ enter a command receipt, replicated image or archive.
 Inbound frames are delivered in order per socket and at most once. An
 ambiguous command outcome closes the transport instead of resubmitting the
 frame under a new identity. A same-identity retry still returns the original
-receipt. Outbound frames reach a client in staged order or its session closes;
+receipt. A leader move while an event awaits its reply makes that outcome
+ambiguous, so the event's session closes; under an S3 minimum an event waits
+longer for its archive proof, which widens that window. Reconciling such
+outcomes by command identity, so the session survives, is not implemented. Outbound frames reach a client in staged order or its session closes;
 a client never observes a gap. Durable replay of frames is not promised,
 matching the Fleet API.
 
