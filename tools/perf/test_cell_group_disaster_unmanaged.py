@@ -93,10 +93,10 @@ class Identities(unittest.TestCase):
         self.assertEqual(unmanaged.source_history(2), '32' * 16 + ':' + '42' * 16)
         self.assertEqual(unmanaged.restored_history(0), '60' * 16 + ':' + '68' * 16)
 
-    def test_the_unmanaged_reclaimed_driver_is_registered(self):
+    def test_the_unmanaged_stable_and_unpublished_drivers_are_registered(self):
         with patch.dict(disaster.DRIVERS, clear=True):
             disaster.register_drivers()
-            self.assertIn('unmanaged-reclaimed', disaster.DRIVERS)
+            self.assertEqual({'unmanaged-reclaimed', 'unmanaged-unpublished'} - set(disaster.DRIVERS), set())
 
 
 if __name__ == '__main__':

@@ -47,7 +47,8 @@ def register_drivers():
     """Delivered drivers, imported lazily because they import this module."""
     import cell_group_disaster_unmanaged as unmanaged
     from cell_group_disaster_docker import DockerPlatform
-    DRIVERS['unmanaged-reclaimed'] = unmanaged.drive(DockerPlatform)
+    for name in ('unmanaged-reclaimed', 'unmanaged-unpublished'):
+        DRIVERS[name] = unmanaged.drive(DockerPlatform)
 WRITE_FRACTION = 0.8
 OUTCOMES = {'acknowledged', 'refused', 'ambiguous', 'failed'}
 SUMMED = ('lost_acknowledged_effects', 'duplicate_mutations', 'stale_strong_reads', 'double_writers',
