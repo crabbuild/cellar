@@ -25766,3 +25766,50 @@ range directory. The `managed-reclaimed` scenario therefore needs explicit
 stable managed-group recovery admission and selection first. It must not stage
 an artificial transition or weaken the Fleet, directory, fence or
 fresh-incarnation checks.
+
+## Held-apply fixtures on canonical node paths — 2026-11-29
+
+Source: main `e6a44842d` with this change. The nine
+`native_cell_groups_primitives` cases recorded as undiagnosed in the
+[2026-11-28 premises triage](#execution-premises-read-saturation-and-merged-route-queries--2026-11-28)
+share one fixture, `cell_group_rpc_progress.rs`. On this macOS host all nine
+fail on unchanged main, in 5.5–12.1 s: seven report `deadline elapsed`, and two
+fail earlier because the work they meant to hold was never held.
+`failed_private_image_tasks_join_and_fence_rpc_owners` reports
+`capture task failure acknowledged`, and
+`cancelled_private_preparation_keeps_physical_custody_until_close_joins` reports
+`private command escaped persistence barrier` with a committed Quorum receipt.
+
+**Cause: the fixture's hooks compare non-canonical paths.** The hooks fire only
+when a synced directory equals `Faults::directory`, which the fixture derives
+from `tempfile::tempdir()`. `NodeDirectory::acquire` canonicalizes the node's
+data directory when it takes ownership, so on macOS the node syncs
+`/private/var/folders/…/raft-cells/…` while the hooks wait for
+`/var/folders/…/raft-cells/…`. No hook ever engaged on this host. On Linux,
+temporary directories have no such symlink, so the paths match. That explains
+why the same representatives also failed at `5ae2b21f4` (#174) here. The
+retained disk of the cancelled run shows images and manifest packs written
+under the node's directories during the commands, with no hook entry.
+`cell_group_managed_transition_fence.rs` already canonicalizes its root for this
+reason.
+
+**Fix.** The fixture derives its page, image and extent-inventory paths from the
+canonicalized root. That includes the checkpoint mode's reopen guard, which
+also never engaged here before. Production code, assertions, deadlines,
+workloads and worker profiles are unchanged; on Linux the canonical path is the
+same path.
+
+**Results.** The test-profile build used Rust 1.98.1 with CI's test settings
+(opt-level 1, debug assertions and overflow checks). Host load varied between
+roughly 23 and 90 from unrelated work.
+
+| Run | Executable SHA-256 | Result |
+| --- | --- | --- |
+| Unchanged main, each case alone | `8ae0130830c9…` | **0 of 9 pass**: seven `deadline elapsed`, `capture task failure acknowledged`, `private command escaped persistence barrier` |
+| This change, each case alone | `abb0a983315c…` | **9 of 9 pass**, 5.6–20.5 s each, at load 29–77 |
+| This change, all nine in one process | `abb0a983315c…` | **9 passed, 0 failed**, 6 RustFS variants ignored, 143.09 s |
+
+Each case keeps its original image-mode and checkpoint configurations; the
+one-worker apply case is split by image mode. The RustFS variants need an isolated
+backend and did not run. The full target, the other cell-group targets and Linux
+did not run with this change.
