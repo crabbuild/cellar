@@ -14,6 +14,18 @@ const REQUEST: &[u8] = b"CHTP\x01\x01";
 const INGRESS: &[u8] = b"CHTP\x01\x03";
 const RESPONSE: &[u8] = b"CHTP\x01\x02";
 const UPGRADE: &[u8] = b"CHTP\x01\x04";
+/// An ingress upgrade: the nonce, then the session owner's process and the hash
+/// of its event token. Only framework code reads this descriptor.
+const SESSION: &[u8] = b"CHTP\x01\x05";
+const DESCRIPTOR_BYTES: usize = 48 + 32;
+
+/// The ingress process that will hold an upgrade's transport, and the hash of
+/// the token that authenticates its inbound events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UpgradeDescriptor {
+    pub owner: [u8; 48],
+    pub token: [u8; 32],
+}
 
 pub(crate) fn encode_request(
     name: Option<&str>,
@@ -45,12 +57,28 @@ pub(crate) fn encode_request(
 }
 
 pub(crate) fn has_ingress_nonce(input: &[u8]) -> bool {
-    input.starts_with(INGRESS)
+    input.starts_with(INGRESS) || input.starts_with(SESSION)
 }
 
 /// The stateless ingress nonce that names this command's original request.
 pub(crate) fn ingress_nonce(input: &[u8]) -> Option<[u8; 16]> {
-    input.strip_prefix(INGRESS)?.get(..16)?.try_into().ok()
+    input
+        .strip_prefix(INGRESS)
+        .or_else(|| input.strip_prefix(SESSION))?
+        .get(..16)?
+        .try_into()
+        .ok()
+}
+
+/// The upgrade descriptor of an ingress WebSocket upgrade, if any.
+pub(crate) fn upgrade_descriptor(input: &[u8]) -> Option<UpgradeDescriptor> {
+    let descriptor = input
+        .strip_prefix(SESSION)?
+        .get(16..16 + DESCRIPTOR_BYTES)?;
+    Some(UpgradeDescriptor {
+        owner: descriptor[..48].try_into().ok()?,
+        token: descriptor[48..].try_into().ok()?,
+    })
 }
 
 /// An ordinary WebSocket opening handshake.
@@ -66,18 +94,43 @@ pub(super) fn encode_ingress_request(
     request: &Request,
     limit: usize,
     nonce: [u8; 16],
+    upgrade: Option<&UpgradeDescriptor>,
 ) -> Result<Vec<u8>> {
-    let limit = limit.checked_sub(16).ok_or(CommandFailure::Overloaded)?;
+    let extra = 16
+        + if upgrade.is_some() {
+            DESCRIPTOR_BYTES
+        } else {
+            0
+        };
+    let limit = limit.checked_sub(extra).ok_or(CommandFailure::Overloaded)?;
+    ensure!(
+        upgrade.is_none() || is_upgrade(request),
+        CommandFailure::UnsupportedCapability
+    );
     let request = encode_request(name, request, limit)?;
-    let mut output = Vec::with_capacity(request.len() + 16);
-    output.extend_from_slice(INGRESS);
-    output.extend_from_slice(&nonce);
+    let mut output = Vec::with_capacity(request.len() + extra);
+    match upgrade {
+        Some(upgrade) => {
+            output.extend_from_slice(SESSION);
+            output.extend_from_slice(&nonce);
+            output.extend_from_slice(&upgrade.owner);
+            output.extend_from_slice(&upgrade.token);
+        }
+        None => {
+            output.extend_from_slice(INGRESS);
+            output.extend_from_slice(&nonce);
+        }
+    }
     output.extend_from_slice(&request[REQUEST.len()..]);
     Ok(output)
 }
 
 pub(super) fn decode_request(input: &[u8]) -> Result<(Option<String>, Request)> {
-    let mut reader = if has_ingress_nonce(input) {
+    let mut reader = if input.starts_with(SESSION) {
+        let mut reader = Reader::new(input, SESSION)?;
+        reader.take(16 + DESCRIPTOR_BYTES)?;
+        reader
+    } else if has_ingress_nonce(input) {
         let mut reader = Reader::new(input, INGRESS)?;
         reader.take(16)?;
         reader
@@ -322,16 +375,17 @@ mod tests {
     #[test]
     fn ingress_nonce_distinguishes_identical_calls_and_stays_bounded() -> Result<()> {
         let request = request();
-        let first = encode_ingress_request(Some("target"), &request, 4096, [1; 16])?;
-        let second = encode_ingress_request(Some("target"), &request, 4096, [2; 16])?;
+        let first = encode_ingress_request(Some("target"), &request, 4096, [1; 16], None)?;
+        let second = encode_ingress_request(Some("target"), &request, 4096, [2; 16], None)?;
         assert_ne!(first, second);
         assert!(has_ingress_nonce(&first));
         assert!(!has_ingress_nonce(&encode_request(None, &request, 4096)?));
         assert!(
-            encode_ingress_request(Some("target"), &request, first.len() - 1, [1; 16]).is_err()
+            encode_ingress_request(Some("target"), &request, first.len() - 1, [1; 16], None)
+                .is_err()
         );
         assert_eq!(
-            encode_ingress_request(Some("target"), &request, first.len(), [1; 16])?,
+            encode_ingress_request(Some("target"), &request, first.len(), [1; 16], None)?,
             first
         );
         let (name, decoded) = decode_request(&first)?;
@@ -444,9 +498,43 @@ mod tests {
         request.method = "GET".into();
         request.headers.push(("Upgrade".into(), "WebSocket".into()));
         assert!(is_upgrade(&request));
-        let ingress = encode_ingress_request(None, &request, 4096, [9; 16])?;
+        let ingress = encode_ingress_request(None, &request, 4096, [9; 16], None)?;
         assert_eq!(ingress_nonce(&ingress), Some([9; 16]));
+        assert_eq!(upgrade_descriptor(&ingress), None);
         assert_eq!(ingress_nonce(&encode_request(None, &request, 4096)?), None);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_descriptors_travel_only_with_upgrades() -> Result<()> {
+        let mut request = request();
+        request.method = "GET".into();
+        request.headers.push(("upgrade".into(), "websocket".into()));
+        let descriptor = UpgradeDescriptor {
+            owner: [3; 48],
+            token: [4; 32],
+        };
+        let wire =
+            encode_ingress_request(Some("room"), &request, 4096, [9; 16], Some(&descriptor))?;
+        assert!(has_ingress_nonce(&wire));
+        assert_eq!(ingress_nonce(&wire), Some([9; 16]));
+        assert_eq!(upgrade_descriptor(&wire), Some(descriptor));
+        let (name, decoded) = decode_request(&wire)?;
+        assert_eq!(name.as_deref(), Some("room"));
+        assert_eq!(decoded.headers, request.headers);
+        assert!(
+            encode_ingress_request(None, &request, wire.len() - 1, [9; 16], Some(&descriptor))
+                .is_err(),
+            "the descriptor counts against the input bound"
+        );
+        for end in 0..wire.len() {
+            assert!(decode_request(&wire[..end]).is_err());
+        }
+        let plain = self::request();
+        assert!(
+            encode_ingress_request(None, &plain, 4096, [9; 16], Some(&descriptor)).is_err(),
+            "only an opening handshake carries a session descriptor"
+        );
         Ok(())
     }
 

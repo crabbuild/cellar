@@ -87,7 +87,10 @@ mod metrics;
 pub(crate) mod node_inspections;
 #[path = "park_transport.rs"]
 mod parks;
+#[path = "session_transport.rs"]
+mod sessions;
 pub(crate) use parks::ParkDeliveryReceipt;
+pub(crate) use sessions::SessionSource;
 #[path = "query_transport.rs"]
 mod queries;
 pub(crate) use cell_queries::CellQueryContext;
@@ -452,6 +455,8 @@ struct State {
         Mutex<BTreeMap<(ClusterId, NamespaceId), std::sync::Weak<cell_queries::Gateway>>>,
     fleet_gateway:
         Mutex<Option<std::sync::Weak<crate::application::consensus::group_client::Handle>>>,
+    /// The process-local owner of shared-group WebSocket transports.
+    session_owner: Mutex<Option<std::sync::Weak<crate::ws_shared::SharedSessions>>>,
     registry: Mutex<Registry>,
     leader_probes: leader_probe::Probes,
     outgoing: Banks,
@@ -610,6 +615,7 @@ impl RaftTransport {
             local_data,
             local_query,
             fleet_gateway: Mutex::new(None),
+            session_owner: Mutex::new(None),
             cell_command_gateways: Mutex::new(BTreeMap::new()),
             cell_query_gateways: Mutex::new(BTreeMap::new()),
             registry: Mutex::new(Registry {
@@ -1531,6 +1537,19 @@ impl State {
                     .map_err(|error| TransportError::Tls(error.to_string()))?;
                 return self
                     .receive_fleet_action(&mut stream, &exporter, prefix, connected_at)
+                    .await;
+            }
+            if &prefix[..4] == sessions::REQUEST_MAGIC {
+                if lane != Lane::Control || sequence != 0 {
+                    return Err(TransportError::Protocol);
+                }
+                let exporter = stream
+                    .get_ref()
+                    .1
+                    .export_keying_material([0; 32], sessions::EXPORT_LABEL, None)
+                    .map_err(|error| TransportError::Tls(error.to_string()))?;
+                return self
+                    .receive_session(&mut stream, &exporter, prefix, connected_at)
                     .await;
             }
             if &prefix[..4] == parks::REQUEST_MAGIC {

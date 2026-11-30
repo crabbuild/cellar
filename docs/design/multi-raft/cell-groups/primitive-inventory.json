@@ -682,10 +682,11 @@
         "crates/cellar/storage/sqlite/websocket_sessions.rs",
         "crates/cellar/transport/websocket/shared.rs",
         "crates/cellar/application/consensus/native_websocket.rs",
-        "crates/cellar/node/network/shared_websocket.rs"
+        "crates/cellar/node/network/shared_websocket.rs",
+        "crates/cellar/durability/raft/session_transport.rs"
       ],
       "schemas": [
-        "Replicated shared-group session rows and auto-response pair in the private Raft image; transports remain node-local"
+        "Replicated shared-group session rows naming the owner process and token hash, per-owner probe failures and the auto-response pair in the private Raft image; transports remain with the owner process"
       ],
       "bindings": [
         "WebSocket ingress and current connection owner"
@@ -698,9 +699,9 @@
         "axum"
       ],
       "permission": "Socket and activation ownership",
-      "proof": "Outbound frames wait for a framework checkpoint of the invocation's writes at the namespace minimum and a current leader-term fence",
-      "ordering": "Connection callbacks, tags, attachments and auto-responses",
-      "recovery": "Increment 1 closes leader-local sessions with 1012 on ownership change; clients reconnect and the new term purges stale rows",
+      "proof": "Owners prepare each output batch before a framework checkpoint proves the invocation's writes at the namespace minimum; release follows only under a current leader-term fence",
+      "ordering": "Connection callbacks, tags, attachments and auto-responses; output in staged order or the session closes",
+      "recovery": "Sessions survive leader moves; owners refuse older terms and close sessions whose batch outcome is unknowable; lease probes mark a lost owner's rows and the current leader runs their 1006 close callbacks",
       "case": "primitives_websocket_reconnect_and_stale_owner",
       "refusals": {}
     },

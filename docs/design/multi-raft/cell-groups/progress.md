@@ -32,6 +32,58 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group WebSocket sessions, increment 2
+
+This follow-up builds on
+[increment 1](#cg-17-shared-group-websocket-sessions-increment-1) and its
+verification branch. The [session design](websocket-sessions.md) now specifies
+ingress-owned sessions that survive leader moves. **It is a component
+delivery, not acceptance of formal case 10 or of the WebSocket family.**
+
+- A session row names the ingress process that holds its transport (node id,
+  disk lineage and process generation), the hash of its event token and a lost
+  flag. A leader move changes no row.
+- Any node accepts an upgrade. The fetch input carries a framework upgrade
+  descriptor with the owner process and token hash; application code never
+  sees it.
+- Output uses two-phase delivery. The leader prepares each owner's batch before
+  its final checkpoint, then releases it after the proof under a current
+  fence. Owners refuse older terms. A pending batch whose outcome becomes
+  unknowable closes its targeted sessions with 1012. A failed prepare marks its
+  targeted rows lost in the same transaction.
+- A new Raft control-lane exchange (`CLWQ`/`CLWR`) carries prepare, release,
+  abort and probe. The owner accepts it only for its own process and only from
+  a replica that its routing view lists for the group.
+- Framework work `websocket-lease` probes each owner every 10 seconds. Rows a
+  reachable owner does not hold, rows of a replaced process and rows of an
+  owner that fails three consecutive probes become lost. One lost session per
+  command then receives its close callback with 1006. An owner closes a cell's
+  sessions after 45 seconds without leader contact, and a draining node closes
+  the transports it owns.
+- `RaftClass::cell_websockets` now requires `durable_callbacks`, whose
+  scheduler runs the lease. One invocation stages at most 512 KiB of frames.
+
+Verification status: **unverified beyond a library type-check.** Local
+verification only; no CI runner verifies this delivery.
+
+| Check | Result |
+| --- | --- |
+| `cellar` library type-check | **PASS**, no new warnings |
+| Native dependency guard, docs check, coverage catalog (426 symbols) | **PASS** |
+| Session row, owner state machine, exchange codec and event codec unit tests | **Not run**: the test build did not finish on the shared host |
+| RF3 `shared_group_websocket_sessions_survive_leader_moves`, four configurations | **Not run** |
+| Clippy on the pinned toolchain, format and layout checks | **Not run** |
+
+The RF3 scenario upgrades through a follower, broadcasts to a remote and a
+local owner, checks owner auto-responses, moves leadership while both sessions
+stay open with their attachment, then stops the follower and waits for the
+1006 close callback. Stale-term refusal is covered only by the owner state
+machine's unit tests.
+
+Remaining WebSocket work: polled and outbound sockets (increment 3), Axum and
+JavaScript paths, real RustFS profiles, a node-level lease prober, the CG17-08
+lifecycle matrix and the coverage ledger.
+
 ### CG-17 deployment-owned Assets
 
 This implementation starts from merged main `e6a44842d` (#219). Assets no
