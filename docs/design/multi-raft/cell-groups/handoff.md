@@ -44,8 +44,9 @@ three calls, explicit target sync, source/target proofs and physical joins.
 Retain `follower_commit_metadata_joins_applied_root_publication` and the
 held-work shutdown assertions when optimizing I/O.
 Then finish WebSocket ingress-owned sessions across leader movement, polled and
-outbound sockets, Axum/JavaScript paths and lifecycle recovery. The [shared Assets owner](progress.md#cg-17-deployment-owned-assets) is implemented
-and awaiting qualification. Loader/facet/HTML owners, remaining provider contracts,
+outbound sockets, Axum/JavaScript paths and lifecycle recovery. The [shared Assets owner](progress.md#cg-17-deployment-owned-assets) passes four real RustFS profiles and the unchanged four-profile
+native rerun; an earlier native Post4 miss remains retained. Its ownership units
+and full ingress/combined lifecycle qualification remain pending. Loader/facet/HTML owners, remaining provider contracts,
 complete family semantics and combined recovery coverage also remain required.
 CG-15/16, default cutover and legacy removal remain gated.
 

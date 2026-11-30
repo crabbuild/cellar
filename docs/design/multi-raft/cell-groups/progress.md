@@ -52,17 +52,53 @@ an asset stream cannot escape that lifetime. Request bodies are ignored and
 an owned producer claim is dropped without pulling it. External asset contents
 remain deployment resources; this does not turn them into replicated cell data.
 
-Qualification is pending. New owning controls cover configuration/schema
-admission and resolver generation/host shutdown. The public RF3 workload covers
-GET, HEAD, ranges, 405/404, nested-transaction refusal, stale contexts and host
-capabilities, retained receipt replay, fresh reads after restart and S3-source
-proof refusal with a backend-read trap retained through joined shutdown.
-Both image modes and Quorum/S3 keep the existing five-second request cap.
-The real backend selection requires explicit RustFS and cannot use an in-memory
-fallback. These are scoped adapter controls, not full case 19/32 acceptance;
-combined leader-loss, replacement, split/merge, park/wake, reclamation and
-fenced all-disk-loss coverage remain required.
+Frozen runtime `16d93a907` passes the locked optimized public build in
+5,138.882 s; the normal library is rebuilt and its dependency list includes both
+Assets modules and the real generation/host owners. Its SHA-256 is
+`ea6816256de3bbb9960470cb4c4c256a2266435df9a10fb965f731fde92b2e6b`.
+Strict affected library/public-target Clippy, canonical formatting, layout,
+documentation, native dependency and partial inventory checks pass. The
+inventory remains partial: 18 entries, 427 listed symbols and 4,872 required
+cells for those entries.
 
+The new public workload passes all four actual RustFS image/minimum profiles
+in 143.84 s. The unchanged native rerun passes all four profiles in 105.55 s.
+It covers GET, HEAD, ranges, 405/404, nested-transaction refusal, stale contexts
+and host capabilities, retained receipt replay, fresh reads after restart,
+ignored-body cancellation and S3-source proof refusal. The backend-read trap
+stays armed through archive restoration and joined shutdown, and the refusal
+control requires entry into its public callback. All requests retain the
+original five-second cap. The first native cohort remains a retained failure:
+3/4 profiles pass; materialized/S3 `Post` sequence 4 exceeds five seconds.
+The subsequent native and real passes do not establish an exclusive cause or
+erase that deadline miss.
+
+Ordinary Fleet assets/cache, asset-host and byte-stream regressions pass:
+six top-level tests, including the asset-host subprocess control. The original
+real Cache function also passes all four profiles. The combined real campaign
+is **FAILED**, with two of four complete functions passing. Original RPC passes
+materialized/Quorum, but materialized/S3 HTTP sequence 1 and both extent compound
+RPC sequence 6 requests exceed five seconds. EventStream fails initial explicit
+activation at node 0 before its later read/Consume assertions. No unreached
+assertion receives credit. Backend, observer and owned VM shutdown all join;
+failed voter disks, exact binaries, source hashes and logs are retained.
+
+The newly executed WebSocket increment-1 function fails all four configurations
+on this source: its callback-entry counter becomes one before the close write
+commits, and an immediately concurrent linearizable query returns
+`{"count":2,"closed":null}`. Test-only `a41bb362f` replaces that race with a
+bounded observation of the exact committed value within the existing
+five-second budget, retaining the exactly-once count, expected value and strong
+read. Its corrected runtime qualification is pending. The paused ownership-unit
+build was stopped and joined before this fixture edit; no unit pass is claimed.
+
+Evidence is under the checkout-owned target's
+`qualification/CG-17-assets-20261129-01`; the test-only rebuild uses
+`CG-17-assets-20261129-02` and must verify a byte-identical normal library.
+These are scoped native RF3 adapter controls, not full case 19/32 acceptance.
+Direct native/Axum Assets ingress, remaining auxiliary adapters and the complete
+family/recovery matrix remain required. Independent Linux voters, load/crash,
+reclamation and fenced all-voter-disk loss have not been qualified by this run.
 
 ### CG-17 shared-group WebSocket sessions, increment 1
 
