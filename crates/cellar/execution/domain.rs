@@ -805,6 +805,30 @@ where
     }
 }
 
+/// Schedule work on a dedicated application-supplied executor from inside the
+/// current domain, as [`ExecutionDomain::spawn_on`] does from outside it.
+///
+/// Unlike [`try_spawn_on`], the work runs on `executor`, not on the domain's
+/// host runtime. The domain still owns it and joins it at shutdown, so the
+/// executor must keep running until that shutdown finishes. Standalone callers
+/// without an installed domain run the work directly on `executor`.
+pub(crate) fn try_spawn_on_executor<T, F>(
+    executor: &tokio::runtime::Handle,
+    future: F,
+) -> Result<TaskHandle<T>, DomainClosed>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    match installed_domain() {
+        Some(domain) => domain.owner.spawn_inner(executor, future, false),
+        None => Ok(TaskHandle {
+            inner: TaskInner::Async(executor.spawn(future)),
+            cancelled: false,
+        }),
+    }
+}
+
 pub fn blocking<T, F>(operation: F) -> TaskHandle<T>
 where
     T: Send + 'static,

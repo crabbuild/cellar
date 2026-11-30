@@ -606,6 +606,20 @@ impl Node {
             .configure_shutdown(command.clone());
         let owner = domain.clone();
         let executor = services.host_executor.clone();
+        // A node that holds a fleet lease renews it from its own thread, so a
+        // saturated host or core cannot delay authority. The thread outlives
+        // the domain's shutdown, which joins its requests.
+        let lease_runtime = if services.fleet.is_some() {
+            Some(
+                crate::lease_runtime::LeaseRuntime::start()
+                    .context("start the node lease thread")?,
+            )
+        } else {
+            None
+        };
+        let lease_executor = lease_runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone());
         let task_guard = CloseOnDrop(Some(domain.clone()));
         let supervisor = executor.spawn(async move {
             let _guard = task_guard;
@@ -614,7 +628,14 @@ impl Node {
                 let startup_timeout = config.startup.bootstrap_timeout;
                 let (prepared, info) = tokio::time::timeout(
                     startup_timeout,
-                    prepare(&owner, config, services, graph, applications),
+                    prepare(
+                        &owner,
+                        config,
+                        services,
+                        graph,
+                        applications,
+                        lease_executor,
+                    ),
                 )
                 .await
                 .context("node bootstrap deadline elapsed")??;
@@ -639,6 +660,8 @@ impl Node {
             // The entered root is gone before joining; joining inside it would
             // wait for the supervisor's own root and never complete.
             owner.shutdown().await;
+            // Shutdown joined every lease request; only now stop their thread.
+            drop(lease_runtime);
             let outcome = match boot {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Ok(NodeOutcome::Cancelled),
@@ -962,6 +985,7 @@ async fn prepare(
     services: StartupServices,
     graph: DeploymentGraph,
     applications: CompiledApplications,
+    lease_executor: Option<tokio::runtime::Handle>,
 ) -> anyhow::Result<(driver::PreparedDriver, NodeInfo)> {
     let StartupServices {
         core_executor,
@@ -1001,16 +1025,18 @@ async fn prepare(
                 anyhow::bail!("fleet storage contract is violated: {reason}")
             }
         }
-        let ownership = Arc::new(
-            BucketOwnership::new(
-                fleet.bucket.clone(),
-                fleet.lease_bucket.clone(),
-                node.clone(),
-                probe_signer.public_key_hex(),
-            )
-            .with_lease_ttl_ms(config.actor.lease_ttl_ms)
-            .with_fleet_sample_ms(fleet_sample_ms),
-        );
+        let mut ownership = BucketOwnership::new(
+            fleet.bucket.clone(),
+            fleet.lease_bucket.clone(),
+            node.clone(),
+            probe_signer.public_key_hex(),
+        )
+        .with_lease_ttl_ms(config.actor.lease_ttl_ms)
+        .with_fleet_sample_ms(fleet_sample_ms);
+        if let Some(executor) = lease_executor {
+            ownership = ownership.with_lease_executor(executor);
+        }
+        let ownership = Arc::new(ownership);
         let wake = Arc::new(crate::wake::WakeFlusher::new());
         crate::wake_entry::set_arm_gate(ArmGate {
             bucket: fleet.bucket.clone(),
