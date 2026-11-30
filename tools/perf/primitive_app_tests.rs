@@ -9,6 +9,11 @@ fn all_public_bindings_validate_against_the_actual_raft_definitions() -> Result<
     }) {
         let options = options_for(family, entities)?;
         for raft in [false, true] {
+            if !raft && matches!(family, "fs" | "blob" | "fetch" | "workflow") {
+                // These classes are measured only on cell groups.
+                assert!(application_for(family, entities, "test-token".into(), raft).is_err());
+                continue;
+            }
             let application = application_for(family, entities, "test-token".into(), raft)?;
             application.validate_configuration(&options)?;
             if raft {
@@ -18,6 +23,31 @@ fn all_public_bindings_validate_against_the_actual_raft_definitions() -> Result<
                 );
             }
         }
+        assert_eq!(options.do_classes, [class(family)]);
+        assert_eq!(
+            options
+                .workflow_bindings
+                .iter()
+                .map(|binding| (
+                    binding.environment.as_str(),
+                    binding.workflow.as_str(),
+                    binding.class.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            if family == "workflow" {
+                vec![(WORKFLOW_BINDING, WORKFLOW_NAME, WORKFLOW_DEFINITION)]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(
+            options.blob_bindings,
+            if family == "blob" {
+                vec![(BLOB_BINDING.to_owned(), BLOB_BUCKET.to_owned())]
+            } else {
+                vec![]
+            }
+        );
         assert_eq!(
             options.sql_bindings.len(),
             if family == "sql" { entities } else { 0 }
@@ -98,9 +128,55 @@ fn only_unentered_binding_calls_are_definite_refusals() -> Result<()> {
 
 #[test]
 fn ordinary_cell_identities_match_the_exported_namespace_scope() -> Result<()> {
-    let first = identity("cell", 0, false);
-    assert_eq!(first, cell_namespace().id_from_name("c0").scope());
-    assert_ne!(first, identity("cell", 1, false));
+    let mut seen = std::collections::BTreeSet::new();
+    for family in ["cell", "fs", "blob", "fetch"] {
+        assert!(ordinary(family));
+        let first = identity(family, 0, false);
+        assert_eq!(
+            first,
+            cell_namespace(class(family)).id_from_name("c0").scope()
+        );
+        assert_ne!(first, identity(family, 1, false));
+        assert!(cellar_logic::cell::valid_cell_scope(&first));
+        // Each class owns its own cells, so no two families share one.
+        assert!(seen.insert(first));
+    }
+    assert!(!ordinary("sql") && !ordinary("kv") && !ordinary("queue"));
+    Ok(())
+}
+
+#[test]
+fn ordinary_classes_declare_only_their_own_store() -> Result<()> {
+    let mut schemas = std::collections::BTreeSet::new();
+    for family in ["cell", "fs", "blob", "fetch"] {
+        let application = application_for(family, 2, "test-token".into(), true)?;
+        let declared = application.resolve_raft_class(class(family))?;
+        assert!(schemas.insert(declared.schema_digest()));
+    }
+    assert!(primitive_class("sql").is_err());
+    Ok(())
+}
+
+#[test]
+fn workflow_seeds_are_cells_of_the_scripts_workflow_class() -> Result<()> {
+    assert_eq!(class("workflow"), cellar::deploy::workflow_class(SCRIPT));
+    let first = identity("workflow", 0, false);
+    assert_eq!(
+        first,
+        cellar::engine_api::workflow_cell_scope(SCRIPT, WORKFLOW_NAME, "seed-0")
+    );
+    assert!(first.starts_with(&format!("{}:", class("workflow"))));
+    assert_ne!(first, identity("workflow", 1, false));
     assert!(cellar_logic::cell::valid_cell_scope(&first));
+    Ok(())
+}
+
+#[test]
+fn file_keys_stay_directly_under_the_root() -> Result<()> {
+    assert_eq!(file_path("run.0.16.write.3")?, "/run.0.16.write.3");
+    assert_eq!(file_path("readseed")?, "/readseed");
+    for key in ["", ".", "..", "a/b", "/etc", "nul\0byte"] {
+        assert!(file_path(key).is_err(), "admitted {key:?}");
+    }
     Ok(())
 }

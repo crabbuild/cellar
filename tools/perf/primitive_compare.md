@@ -123,6 +123,38 @@ times can come from different leaders' clocks.
 Arm throughput and latency are closed-loop; `fire_complete_seconds` bounds the time
 from the first arm to the last observed firing, including probe intervals.
 
+The `fs`, `blob` and `fetch` families keep the same keyed contract, windows and
+exact readback through their own application-owned classes, without the alarm batch.
+`PrimitiveFiles` enables the transactional cell filesystem and writes one file per
+key directly under its root; a missing file reads as absent. `PrimitiveBlobs`
+writes one object per key through the `DATA` Blob binding, into the provider
+each node installs at startup: the run's RustFS bucket, beside the cell groups'
+Raft state. A binding is one bucket shared by every cell, so each object key is
+prefixed with its cell's name; without it, cells writing the same harness key
+would replace each other's object and fail the per-cell readback. The ordinary Raft cell state stays in the cell group. `PrimitiveFetch`
+declares `cell_fetch` and keeps Storage values behind buffered HTTP: the handler
+sends `PUT /k/{key}` with the value as its body (204) and `GET /k/{key}` (200 with
+the value, or 404 when absent) through `exported_namespace(...).get_by_name(...).fetch(...)`.
+Each request is a cell command, so its response is retained in the command receipt.
+The `workflow` family drives the Raft Workflow API through the `WF` binding. Its
+frozen population is one seed instance per identity, `seed-N`, each a cell of the
+script's Workflow class. Setup creates every seed (creation skips an existing one)
+and waits until its one durable step has echoed its value, so the `read` window
+reads seed status. Each concurrency level then runs one `workflow` batch instead
+of write windows: it creates one fresh instance per identity, closed-loop. A
+definitely refused create is reissued with the same instance id until the batch's
+creation deadline; any other failure stops its worker and is never replaced. The
+batch then reads every acknowledged instance's committed status until it is
+terminal. It qualifies only if every identity created its instance and each
+completed with exactly its own value; a step that ran more than once is kept as
+evidence. Every fresh instance is a new cell that its group admits on first use,
+so the runner passes the planned creations to each node, which sizes every group
+for its frozen cells plus four times the mean share of them and 64 more.
+
+None of these families runs in the Fleet or bucket modes, so `--families` defaults
+to the other four and refuses `fs`, `blob`, `fetch` or `workflow` beside a non-Raft
+mode before any container starts.
+
 ## Run
 
 Build using Rust 1.98.1 and locked dependencies, in a checkout-owned Docker cache:

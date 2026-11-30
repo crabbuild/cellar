@@ -58,3 +58,27 @@ fn writer_disk_bank_admits_bounded_overlap_and_releases_physical_ownership() -> 
     assert!(!store.usage()?.quarantined);
     Ok(())
 }
+
+#[test]
+fn workflow_groups_admit_planned_creations_beside_frozen_cells() -> Result<()> {
+    // Without creations a group holds exactly its frozen cells.
+    assert_eq!(group_capacity(64, 16, 0)?, 64);
+    // 1,024 seeds in 16 groups with three batches of 1,024 creations: four
+    // times the mean share of 192 plus 64.
+    assert_eq!(group_capacity(64, 16, 3 * 1024)?, 64 + 4 * 192 + 64);
+    // 256 groups of four: the headroom far exceeds the mean of 12.
+    assert_eq!(group_capacity(4, 256, 3 * 1024)?, 4 + 4 * 12 + 64);
+    // Headroom never exceeds every creation landing in one group.
+    assert_eq!(group_capacity(8, 3, 24)?, 8 + 24);
+    assert!(group_capacity(8, 0, 24).is_err());
+    Ok(())
+}
+
+#[test]
+fn route_hints_stay_within_the_route_cache() {
+    assert_eq!(route_hints(1024, 24, 0), 1024);
+    assert_eq!(route_hints(1024, 1024, 0), 2048);
+    // 1,024 Workflow seeds and 3,072 creations reach the cache's maximum.
+    assert_eq!(route_hints(1024, 1024, 3 * 1024), MAX_CACHED_ROUTES);
+    assert_eq!(route_hints(1024, 4096, 4096), MAX_CACHED_ROUTES);
+}

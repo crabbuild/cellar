@@ -145,8 +145,17 @@ replaced. Its open items, in order:
    way. Repeat the C16 and `cell` cases on the merged source, which now also
    refuses stage-refused and waiting writes definitely (item 5 under the
    earlier campaign below).
-4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
-   WebSocket and Container are not driven by the scale harness yet.
+4. **Remaining families at scale.** The harness now drives the transactional
+   filesystem, Blob objects, cell fetch and Raft Workflows on the same voters
+   ([record](progress.md#filesystem-blob-fetch-and-workflow-families-at-scale--2026-11-29)).
+   `fs`, `blob` and `fetch` passed every window at 1,024 cells in 16 groups of
+   64 and in 256 groups of four; Workflow passed at 24 cells. Its 1,024-cell setup
+   failed in both layouts: at 16 groups all three nodes' lease renewals failed
+   within the same second and every node self-fenced; at 256 groups seed creations
+   outlived their deadlines four times. Diagnose that stall and repeat Workflow at
+   1,024 cells. EventStream, cron, WebSocket and Container are still not driven:
+   EventStream and cron need classes in further namespaces, and the harness's
+   static layout holds one namespace.
 5. **256-group namespaces start and pass the constrained SQL case.** The first
    directory mutation [pages its initial routes](initial-range-pages.md) up to
    the directory's `max_groups`, and its first publication builds the range
