@@ -142,14 +142,21 @@ def parse_manifest(text):
 
 def verify_image(image, docker, expected=None, *, binary_name='cellar-perf-raft'):
     require(re.fullmatch(r'(sha256:[0-9a-f]{64}|[^\s]+@sha256:[0-9a-f]{64})', image), 'provide an immutable image digest, not a tag')
-    require(binary_name in ('cellar-perf-raft', 'cellar-perf-baseline'), 'unsupported benchmark executable')
+    profiles = {'cellar-perf-raft': 'lab', 'cellar-perf-baseline': 'lab', 'cellar-perf-cell-group': None}
+    require(binary_name in profiles, 'unsupported benchmark executable')
     identifier = docker('image', 'inspect', image, '--format', '{{.Id}}')
     actual = parse_manifest(docker('run', '--rm', '--network', 'none', '--entrypoint', 'cat', image, '/usr/local/bin/raft-source.sha256'))
     require(actual == (source_manifest() if expected is None else expected), 'stale image: compiled source manifest differs from this checkout')
     binary = docker('run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', image, '/usr/local/bin/' + binary_name).split()[0]
     require(re.fullmatch('[0-9a-f]{64}', binary), 'invalid executable digest')
+    profile = profiles[binary_name]
+    if profile is None:
+        # The cell-group image records its exact Cargo command; derive the profile from it.
+        command = docker('run', '--rm', '--network', 'none', '--entrypoint', 'cat', image,
+                         '/usr/local/bin/raft-build-command.txt')
+        profile = 'lab' if ' --profile lab ' in f' {command} ' else 'dev-debug0'
     return {'image_id': identifier, 'binary_sha256': binary,
-            'source_manifest_sha256': input_digest(actual), 'build_profile': 'lab'}
+            'source_manifest_sha256': input_digest(actual), 'build_profile': profile}
 
 
 def matched_comparison(left, right):

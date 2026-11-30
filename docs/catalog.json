@@ -1022,6 +1022,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/rustfs-disaster-drivers.md",
+      "title": "rustfs_disaster scenario drivers",
+      "summary": "Define the six CG-13 scenario drivers, their Docker steps and the campaign run that produces the rustfs_disaster profile evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/unmanaged-sealed-split-recovery.md",
       "title": "Unmanaged sealed-split recovery",
       "summary": "Define zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split.",

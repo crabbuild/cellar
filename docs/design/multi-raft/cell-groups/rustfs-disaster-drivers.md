@@ -1,0 +1,224 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# `rustfs_disaster` scenario drivers
+
+Purpose: Define the six CG-13 scenario drivers, their Docker steps and the
+campaign run that produces the `rustfs_disaster` profile evidence.
+
+Status: design for CG-13, delivered in the increments listed under
+[Delivery](#delivery). The profile, plan, verifier and exporter already exist in
+[`cell_group_disaster.py`](../../../../tools/perf/cell_group_disaster.py). This
+document covers only what produces the evidence they consume.
+
+## Contract
+
+The profile in [`profiles.json`](profiles.json) is fixed. Drivers never change
+its targets, budgets or oracles:
+
+- 256 cells, `Counter:c00000` through `Counter:c00255`, in four groups of 64.
+- Five node slots and three voters per group (RF3).
+- Three repetitions in each of the `materialized` and `extents` image modes:
+  six cohorts.
+- Each cohort runs six scenarios, every one on a fresh deployment, so a full
+  campaign is 36 deployments. The scenarios are `{managed, unmanaged}` crossed
+  with `{reclaimed, unpublished, published}`.
+- Each scenario offers its frozen trace of 3,000 arrivals at 20 per second, a
+  150-second measured window. 80% of the arrivals are S3-durable unit writes;
+  the rest are linearizable reads.
+- Group 0 splits at `Counter:c00032` in the `unpublished` and `published`
+  scenarios.
+
+Each scenario directory holds `evidence.json` and `ledger.jsonl`, the shapes
+that `verify_scenario` checks:
+
+- **Ledger.** Every cell is enrolled at value 0 first. Then come one load
+  window, the load invocations and their completions, and the restored-phase
+  invocations after the first new voter launch. Every event has a
+  one-based `order` and a non-decreasing `monotonic_ns`, both assigned under
+  one lock.
+- **Layout.** The source groups, and the split and its publication state.
+- **Archive boundary.** For each fenced source: its acknowledged index,
+  archived index and reclaimed index. A `reclaimed` scenario needs a reclaimed
+  index of at least 1.
+- **Authority witness.** The launch, inventory, fence, old-host restart probe
+  and retained-restart events.
+- **Restore.** The restored histories, the replica observations after
+  restoration and after the retained restart, old-token probes, restored
+  receipt callbacks and peer-seed bytes per new voter.
+- **Resources and stops.** The cgroup memory peak and limit of every voter
+  container, and a joined stop of every new voter.
+
+The verifier recomputes every gate from those raw observations. A missing
+observation refuses rather than counting as zero.
+
+## Layout
+
+Group `g` owns cells `64g` through `64g + 63`. Its three voters occupy node
+slots `g+1`, `g+2` and `g+3`, wrapping around after slot 5:
+
+| Group | Cells | Slots |
+| --- | --- | --- |
+| 0 | `c00000`–`c00063` | 1, 2, 3 |
+| 1 | `c00064`–`c00127` | 2, 3, 4 |
+| 2 | `c00128`–`c00191` | 3, 4, 5 |
+| 3 | `c00192`–`c00255` | 4, 5, 1 |
+
+A split of group 0 creates children `[c00000, c00032)` and `[c00032, c00064)`.
+Both children keep slots 1, 2 and 3, with fresh member identities. Each
+restored history keeps its source's slots on the new generation's voters.
+
+## Deployment
+
+Every scenario owns one Docker network on its planned `/24`, one RustFS
+container on a fresh object volume, five old-generation voters and five
+new-generation voters. Every container, volume and network carries the
+scenario owner's label. The controller is the sole launcher
+(`group_fence.Launcher` or `managed_group_fence.ManagedLauncher`). Its ledger
+and Ed25519 signing key never enter a container.
+
+**Unmanaged.** All containers run on one Docker engine. A fenced old voter's
+disk is deleted before any new voter launches, which is the order that
+`authority` checks. The `cellar-perf-cell-group` voter hosts every group whose
+voter roster includes its slot.
+
+**Managed.** The SDK derives a voter's physical host from its Docker daemon
+(`docker-daemon/<ID>`) and refuses a replacement on a fenced old host.
+Inventing a host identity is forbidden. Replacement voters therefore run on a
+second engine, as in the existing
+[managed transition drill](../../../../tools/multi-raft/README.md#managed-transition-disaster-driver).
+RustFS stays reachable through the existing S3 relay. The campaign
+configuration gains an explicit replacement context and engine ID for these
+scenarios. The source engine's voters are fenced and erased before the
+replacement engine launches any voter.
+
+## Scenario flow
+
+1. **Provision.** Create the network and RustFS, then launch the five old
+   voters through the launcher. Record a `launch` event for each.
+2. **Enroll.** Create the four groups and enroll every cell with S3
+   durability at value 0.
+3. **Topology.** For `unpublished`, plan, prepare and authorize the seal of
+   the group 0 split. Then seal, install and archive the children, and stop
+   before publication. For `published`, publish the split before the load
+   window. Then let it retire, so the parent's archive holds are released
+   before the fence.
+4. **Load.** Open the window, offer the frozen trace open-loop at the planned
+   rate, drain every invocation, then close the window. It must stay open for
+   at least the planned 150 seconds.
+5. **Archive drain.** Wait until each source's archive coverage reaches its
+   acknowledged index. For `reclaimed`, also wait until its Raft log is
+   reclaimed past index 1. Record the boundary.
+6. **Fence.** Record each old voter's memory peak. Revoke the old generation,
+   delete every old container and disk, confirm their absence and sign the
+   recovery request. Probe a restart of every old container; each probe must
+   fail.
+7. **Restore.** Restore each fenced source onto the new generation:
+   - **Unmanaged:** the static recovery for a stable group, and the bound
+     sealed-split recovery for the `unpublished` parent.
+   - **Managed:** the stable recovery for a stable group, and the transition
+     recovery for the `unpublished` parent or the `published` children.
+
+   One recovery runs at a time.
+8. **Restored phase.**
+   - Observe every restored voter's cell values. Every acknowledged cell then
+     replays one acknowledged load write under its original identity, and its
+     last load token is presented to the new history.
+   - Read the receipt-callback count of every new voter.
+   - Then acknowledge one fresh S3 write on every cell.
+9. **Retained restart.** Stop and restart every new voter on its retained disk
+   with a new process identity. Observe the replicas again.
+10. **Joined stop.** Record each new voter's memory peak, then stop it with
+    the joined-shutdown checks.
+
+The driver records an unexpected failure in `errors` and keeps the scenario
+directory. The campaign keeps every failed cohort.
+
+## Ledger protocol
+
+The load generator schedules arrival `i` at `start + i / rate`. Each arrival
+runs on a bounded worker pool. A saturated pool records `reject` for that
+arrival instead of delaying it, so the offered rate cannot drift. Each write
+uses a fresh client identity with sequence 1. Concurrent writes to one cell
+therefore never create a sequence gap, and its identity names exactly one
+command for the replay.
+
+Outcomes:
+
+| Observation | Outcome |
+| --- | --- |
+| Success reply | `acknowledged` |
+| Definite SDK refusal (`NotSubmitted`) | `refused` |
+| Lost reply, timeout or unknown SDK outcome | `ambiguous` |
+| Anything else | `failed` |
+
+Write acknowledgements report the counter value, cell version, durability,
+serving group history and version token. A write acknowledged with any
+durability other than S3 counts as an unexpected error.
+
+## Campaign integration
+
+`cell_group_campaign.preflight` delegates lifecycle profiles to
+`cell_group_disaster.preflight`. It now performs the same checks as an
+occupancy campaign before any resource exists:
+
+- the plan and every driver;
+- an engine bound to its context and ID;
+- Linux CPU and memory limits, at least `vm_requirements(5)`;
+- no other active run, and no network overlapping the planned pool;
+- the committed source manifest;
+- the image's embedded manifest, its `cellar-perf-cell-group` digest and its
+  pinned compiler.
+
+The record keeps `build`, `vm` and `source_manifest`, as `verify` and `export`
+read them. `run` creates `cohort-NNN/scenario-NAME` for every planned scenario,
+calls its driver and stops at the first failure. That failed cohort is kept and
+the campaign stays incomplete.
+
+## Node changes
+
+- **Unmanaged voter.** `cellar-perf-cell-group` hosts one group on three fixed
+  nodes today. It must:
+  - host every group of its slot from a layout file;
+  - run the split's directory steps;
+  - accept a client identity per command;
+  - report the serving group history and the archive, applied and reclaimed
+    indexes;
+  - count receipt callbacks;
+  - report peer-seed bytes.
+- **Unmanaged operator.** `seed`, `publish` and the recovery plan run per
+  group. A new step prepares the bound sealed-split recovery
+  (`prepare_transition_group_recovery`), which
+  [unmanaged sealed-split recovery](unmanaged-sealed-split-recovery.md) left
+  without a Docker step.
+- **Managed voter.** The fixture limits rise to four groups plus a split and
+  64-cell recovery images. SDK bounds are unchanged. The stable recovery steps
+  already exist in the operator.
+
+## Resources
+
+`vm_requirements(5)` asks for eight CPUs and 20 GiB: five voters at one CPU
+and 3 GiB each, RustFS and a spare. Unmanaged scenarios use one such engine.
+Managed scenarios also need the replacement engine, sized for five more voters,
+while RustFS stays up. On the shared 32-GiB development Mac that needs about
+28 GiB of guest memory at once, more than the 20 GiB of headroom the user set
+for these runs. A full campaign is 36 deployments. Each needs setup, 256
+enrollments, the 150-second window, the drain, fence and restores, 512 replays
+and probes, and a retained restart. The estimate is 6–9 hours, plus the managed
+engine switches.
+
+## Limits
+
+Containers on one Docker host do not establish independent hosts, zones or
+Amazon S3 behavior. Recovery time is not a service-level claim. The managed
+replacement engine is a second VM on the same physical machine.
+
+## Delivery
+
+1. Campaign preflight and run loop for lifecycle profiles, with the shared
+   ledger, load and evidence library. Tests run without Docker.
+2. Multi-group unmanaged voter and operator steps, and the three unmanaged
+   drivers.
+3. Managed fixture limits, the replacement engine and the three managed
+   drivers.
+4. Development runs on a reduced catalog in both image modes, then the
+   campaign, its verification and export, and the CG-13 evidence record.

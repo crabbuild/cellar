@@ -19,8 +19,10 @@ import json
 import math
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
 
 import cell_group_campaign as campaign
+from cell_group_resources import Engine, save
 from raft_run import decode_json, read_json, require
 
 PROFILE = 'rustfs_disaster'
@@ -32,9 +34,13 @@ SCENARIOS = (
     {'name': 'unmanaged-unpublished', 'namespace': 'unmanaged', 'publication': 'unpublished'},
     {'name': 'unmanaged-published', 'namespace': 'unmanaged', 'publication': 'published'},
 )
-# Scenario drivers own provisioning, fencing and erasure. None is delivered
-# yet, so preflight refuses after validating the frozen plan.
+# Scenario drivers own provisioning, fencing and erasure. Each takes the
+# scenario context and writes evidence.json and ledger.jsonl into its
+# directory. Preflight refuses, after validating the frozen plan, until every
+# scenario has one.
 DRIVERS = {}
+# Every driver-owned container carries this label; an active one refuses preflight.
+DRIVER_LABEL = 'io.cellar.dr.run'
 WRITE_FRACTION = 0.8
 OUTCOMES = {'acknowledged', 'refused', 'ambiguous', 'failed'}
 SUMMED = ('lost_acknowledged_effects', 'duplicate_mutations', 'stale_strong_reads', 'double_writers',
@@ -118,13 +124,59 @@ def plan(settings, profile):
     return result
 
 
-def preflight(settings, profile):
-    """Validate the complete plan, then refuse until every driver exists."""
+def preflight(settings, profile, engine=None):
+    """Validate the plan and every driver, then the engine, the source and the image.
+
+    Nothing is created. The result keeps what `verify` and `export` read.
+    """
     planned = plan(settings, profile)
     missing = [spec['name'] for spec in SCENARIOS if spec['name'] not in DRIVERS]
     require(not missing, 'rustfs_disaster scenario drivers are unfinished (' + ', '.join(missing)
             + '); the plan is valid and no resources were created')
-    return planned
+    engine = engine or Engine(settings['context'], settings['engine_id'])
+    vm = campaign.engine_info(engine, profile['nodes'], settings['network_cidr'],
+                              labels=('io.cellar.mr14.run', DRIVER_LABEL))
+    build = campaign.image_build(settings, engine, 'cellar-perf-cell-group')
+    return {'profile': profile, 'cohorts': planned, 'build': build, 'vm': vm,
+            'source_manifest': campaign.source_manifest(), 'profiles_sha256': settings['profiles_sha256']}
+
+
+def run(settings, checked, output, record):
+    """Run every planned scenario on its own fresh deployment; stop at the first failure.
+
+    A failed scenario keeps its directory and its cohort stays in the record,
+    which remains incomplete. `verify` refuses such a run; nothing is deleted.
+    """
+    def persist():
+        save(output / 'campaign.json', record)
+
+    try:
+        for cohort in checked['cohorts']:
+            require(checked['source_manifest'] == campaign.source_manifest(), 'source changed between cohorts')
+            directory = output / f"cohort-{cohort['ordinal']:03}"
+            directory.mkdir(mode=0o700)
+            row = {'plan': cohort, 'completed': False, 'scenarios': {}}
+            record['cohorts'].append(row)
+            persist()
+            for spec in cohort['scenarios']:
+                target = directory / f"scenario-{spec['name']}"
+                target.mkdir(mode=0o700)
+                row['scenarios'][spec['name']] = 'started'
+                persist()
+                DRIVERS[spec['name']](SimpleNamespace(settings=settings, preflight=checked, cohort=cohort,
+                                                      scenario=spec, directory=target))
+                row['scenarios'][spec['name']] = 'completed'
+                persist()
+            row['completed'] = True
+            persist()
+        record['completed'] = True
+    except BaseException as error:
+        record['failure_type'] = type(error).__name__
+        raise
+    finally:
+        persist()
+        save(output / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(output)})
+    return verify(output)
 
 
 def trace(seed, name, arrivals, cells):
