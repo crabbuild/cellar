@@ -13,8 +13,9 @@ cargo check-layout    # Check component and test file placement without writing
 These Cargo aliases run `cargo xtask fmt`, `cargo xtask fmt --check`, and
 `cargo xtask layout`.
 They need Rust, the rustfmt component (`rustup component add rustfmt`) and Git.
-Use the checkout-specific `CARGO_TARGET_DIR` required by [AGENTS.md](../../AGENTS.md)
-on the development machine. No nightly toolchain is needed.
+They run on the toolchain pinned in [rust-toolchain.toml](../../rust-toolchain.toml)
+under the build rules in [AGENTS.md](../../AGENTS.md#build-and-validation); no
+nightly toolchain is needed.
 
 The formatter lists tracked and unignored new `.rs` files with Git, including
 example modules. It skips deleted files and Git-ignored files. Each file passes

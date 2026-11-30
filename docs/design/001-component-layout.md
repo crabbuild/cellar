@@ -274,7 +274,7 @@ Reasons for less obvious placements:
 - `runtime/generation.rs` owns the full deployment graph, service bindings,
   asset resolvers, cron schedule, and pools; it is broader than worker loading.
 - `runtime/assets/mod.rs` implements generation-scoped serving and caching.
-  The SDK binding remains `application/assets.rs`.
+  The SDK binding remains `application/assets/mod.rs`.
 - KV large-value helpers and Queue policy/batching stay near their built-in
   cells under `application/kv/` and `application/queue/`. Queue's producer and
   fleet-log timing remain one captured policy; do not decouple them.

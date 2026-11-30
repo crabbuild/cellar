@@ -84,6 +84,38 @@ Remaining WebSocket work: polled and outbound sockets (increment 3), Axum and
 JavaScript paths, real RustFS profiles, a node-level lease prober, the CG17-08
 lifecycle matrix and the coverage ledger.
 
+### CG-17 deployment-owned Assets
+
+This implementation starts from merged main `e6a44842d` (#219). Assets no
+longer needs a Fleet call channel when invoked by a shared-group cell. The
+admitted binding name participates in the namespace schema; the daemon's
+namespace configuration carries that name independently from Worker options.
+A host-owned resolver matches its installation identity and the exact nonzero
+deployment generation, script,
+compiled class schema and binding. A retained capability cannot fall through
+to a replacement generation or another host. Current and draining generations
+remain distinct, and host shutdown refuses new resolution.
+
+The ordinary `Context::assets` and `Fetcher::fetch` APIs use the existing
+source-checkpoint scheduler for Quorum/S3 proof before asset I/O, with the
+original command deadline and cancellation owner. A complete response is
+collected under the original result bound before it returns to the callback;
+an asset stream cannot escape that lifetime. Request bodies are ignored and
+an owned producer claim is dropped without pulling it. External asset contents
+remain deployment resources; this does not turn them into replicated cell data.
+
+Qualification is pending. New owning controls cover configuration/schema
+admission and resolver generation/host shutdown. The public RF3 workload covers
+GET, HEAD, ranges, 405/404, nested-transaction refusal, stale contexts and host
+capabilities, retained receipt replay, fresh reads after restart and S3-source
+proof refusal with a backend-read trap retained through joined shutdown.
+Both image modes and Quorum/S3 keep the existing five-second request cap.
+The real backend selection requires explicit RustFS and cannot use an in-memory
+fallback. These are scoped adapter controls, not full case 19/32 acceptance;
+combined leader-loss, replacement, split/merge, park/wake, reclamation and
+fenced all-disk-loss coverage remain required.
+
+
 ### CG-17 shared-group WebSocket sessions, increment 1
 
 This follow-up starts from main `25a1fa21b`. Shared-group WebSockets refused

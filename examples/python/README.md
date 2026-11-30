@@ -20,7 +20,6 @@ From the repository root:
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-my-checkout"
 export PYO3_PYTHON="$(command -v python3.14)"
 "$PYO3_PYTHON" -m venv examples/python/.venv
 examples/python/.venv/bin/python -m pip install --require-hashes --only-binary :all: -r examples/python/requirements.lock
@@ -119,7 +118,7 @@ Keep the environment above and run:
 ```sh
 cargo test -p cellar-python --features embed --locked
 cargo build -p cellar --bin cellar --locked
-python3 examples/python/smoke.py --cellar "$CARGO_TARGET_DIR/debug/cellar" --with-cron
+python3 examples/python/smoke.py --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" --with-cron
 cargo run -p cellar --bin cellar --locked -- \
   build examples/python/project.json --output /tmp/cellar-python-package
 ```

@@ -657,7 +657,7 @@ Follow the [runnable setup](../../examples/python/README.md#install-and-run) for
 the complete local environment.
 
 ```sh
-# From the repository root, with a checkout-specific CARGO_TARGET_DIR:
+# From the repository root:
 export PYO3_PYTHON="$(command -v python3.14)"
 cargo build --locked -p cellar-python --features embed --bin cellar-python-example
 ```
@@ -794,8 +794,8 @@ native threads or the process-wide heap.
 
 ## Validate changes and find the code
 
-Use the repository Rust toolchain, selected CPython, and a checkout-specific
-`CARGO_TARGET_DIR` from [AGENTS.md](../../AGENTS.md). After preparing the example's
+Use the repository Rust toolchain, selected CPython, and the shared build rules in
+[AGENTS.md](../../AGENTS.md#build-and-validation). After preparing the example's
 dependencies, the focused checks are:
 
 ```sh

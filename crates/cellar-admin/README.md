@@ -37,7 +37,6 @@ environment variable named by each user's `token_env`. The configuration stores
 only that variable name. The browser holds its access token in memory.
 
 ```sh
-# Follow AGENTS.md for a checkout-specific CARGO_TARGET_DIR first.
 cargo run -p cellar-admin --bin cellar-dashboard --locked -- \
   --config /path/to/console.json
 ```

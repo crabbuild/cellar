@@ -393,9 +393,9 @@ Node.js
                   Node remains a serving dependency.
 ```
 
-From the repository root, use the repository Rust toolchain and a writable,
-checkout-specific `CARGO_TARGET_DIR` as required by [AGENTS.md](../../AGENTS.md).
-Build the existing examples before running their tests:
+From the repository root, use the repository Rust toolchain and the shared build
+rules in [AGENTS.md](../../AGENTS.md#build-and-validation). Build the existing
+examples before running their tests:
 
 ```sh
 npm ci --prefix tools/javascript --ignore-scripts

@@ -34,6 +34,7 @@ pub struct Fixture {
     /// One deployed application declaration, independent of each voter label.
     pub configuration: Option<cellar::engine_api::WorkerConfigOptions>,
     pub services: Vec<(String, String, Option<String>)>,
+    pub assets: Option<cellar::assets::AssetResolver>,
     pub crons: Vec<String>,
     pub event_streams: Vec<cellar::sdk::event_stream::Definition>,
     pub cohosted: Vec<(
@@ -226,6 +227,7 @@ impl Fixture {
             application,
             configuration: None,
             services: Vec::new(),
+            assets: None,
             crons: Vec::new(),
             event_streams: Vec::new(),
             cohosted: Vec::new(),
@@ -260,6 +262,7 @@ impl Fixture {
             Frontend {
                 options: self.configuration.clone(),
                 services: self.services.clone(),
+                assets: self.assets.clone(),
                 crons: self.crons.clone(),
                 event_streams: self.event_streams.clone(),
                 external_http: self.external_http.clone(),
@@ -572,6 +575,7 @@ pub async fn start_node_with_filesystem(
 
 #[derive(Default)]
 struct Frontend {
+    assets: Option<cellar::assets::AssetResolver>,
     services: Vec<(String, String, Option<String>)>,
     options: Option<cellar::engine_api::WorkerConfigOptions>,
     crons: Vec<String>,
@@ -594,6 +598,7 @@ async fn start_configured_node(
 ) -> Result<Node> {
     let Frontend {
         services: service_bindings,
+        assets,
         options,
         crons,
         event_streams,
@@ -660,6 +665,8 @@ async fn start_configured_node(
         .as_ref()
         .map_or(label, |options| &options.script_name);
     let mut graph = graph::graph(script, "", classes);
+    graph.primary.asset_binding = assets.as_ref().map(|_| "ASSETS".into());
+    graph.primary.assets = assets;
     graph.primary.services = service_bindings;
     graph.primary.crons = crons;
     graph.primary.event_streams = event_streams;

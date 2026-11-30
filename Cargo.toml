@@ -29,6 +29,15 @@ incremental = true
 # the shipped release profile stays stripped.
 strip = false
 debug = "line-tables-only"
+
+# Development and test builds keep file:line backtraces for workspace code
+# without full DWARF, and dependencies carry no debuginfo. This keeps checkout
+# build directories small. For a debugger session, pass
+# `--config profile.dev.debug=true`; it leaves dependency builds shared.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.rsa]

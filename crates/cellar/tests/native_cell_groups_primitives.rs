@@ -3645,3 +3645,19 @@ async fn ordinary_cache_and_response_bodies_use_shared_quorum() -> Result<()> {
 async fn rustfs_ordinary_cache_and_response_bodies_use_shared_quorum() -> Result<()> {
     cache_primitives::qualify(true).await
 }
+
+#[path = "support/assets.rs"]
+mod asset_fixture;
+#[path = "support/cell_group_assets.rs"]
+mod shared_assets;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_assets_use_shared_quorum_and_retained_receipts() -> Result<()> {
+    shared_assets::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_ordinary_assets_use_shared_quorum_and_retained_receipts() -> Result<()> {
+    shared_assets::qualify(true).await
+}

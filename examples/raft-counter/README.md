@@ -153,7 +153,7 @@ directory (the script retains replica disks and logs and never prints its token)
 
 ```sh
 python3 examples/raft-counter/smoke.py \
-  "$CARGO_TARGET_DIR/debug/cellar-raft-counter" /tmp/cellar-counter-drill
+  "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-raft-counter" /tmp/cellar-counter-drill
 ```
 
 The drill first occupies the final Axum listener to force a late startup failure,

@@ -323,6 +323,7 @@ pub struct Generation {
     pub(crate) cell_isolates: HashMap<String, Arc<crate::pool::Pool>>,
     pub(crate) default_do_class: Option<Arc<str>>,
     pub(crate) assets: HashMap<String, AssetResolver>,
+    pub(crate) asset_bindings: HashMap<String, String>,
     /// Every container class of every script in the graph.
     pub(crate) containers: Vec<crate::container::ContainerSpec>,
     /// See `Manifest::fence_image`; the first script's, they are all the
@@ -780,6 +781,7 @@ impl Generation {
         let mut cell_configs: HashMap<String, Arc<WorkerConfig>> = HashMap::new();
         let mut service_pools = HashMap::new();
         let mut assets = HashMap::new();
+        let mut asset_bindings = HashMap::new();
         // Primary first: shared reserved classes retain the first script's
         // config. Only this script owns ingress and the node's cron schedule;
         // bindings and runtime construction follow the same path for all scripts.
@@ -801,6 +803,9 @@ impl Generation {
             all_containers.extend(containers.iter().cloned());
             all_container_images.extend(container_images);
             fence_image = fence_image.or(fence);
+            if let Some(binding) = &asset_binding {
+                asset_bindings.insert(script.clone(), binding.clone());
+            }
             if let Some(resolver) = resolver {
                 assets.insert(script.clone(), resolver);
             }
@@ -911,6 +916,7 @@ impl Generation {
             cell_isolates,
             default_do_class,
             assets,
+            asset_bindings,
             containers: all_containers,
             container_images: all_container_images,
             fence_image,

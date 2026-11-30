@@ -107,7 +107,7 @@ or ignored-only results cannot pass.
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite provider-journals \
   --backend /private/run/rustfs --output /private/run/provider-evidence \
-  --target-directory "$CARGO_TARGET_DIR" --keep-going
+  --target-directory "${CARGO_TARGET_DIR:-$PWD/target}" --keep-going
 ```
 
 These are provider-journal and identity-checking maintenance fixtures on three
@@ -177,7 +177,7 @@ stream or WebSocket upgrade still requires its separate session adapter.
 python3 tools/multi-raft/cell_groups.py --suite ordinary-cache \
   --backend /absolute/owned/rustfs-backend \
   --output /absolute/new/cache-evidence \
-  --target-directory "$CARGO_TARGET_DIR"
+  --target-directory "${CARGO_TARGET_DIR:-$PWD/target}"
 ```
 
 This is one auxiliary API component gate. It cannot accept the full CG-17
