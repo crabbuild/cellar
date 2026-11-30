@@ -25534,3 +25534,141 @@ variants. The first native run failed before its restart, when a concurrent
 (`DeadlineExceeded`, ambiguous) at host load ~19, with two election timeouts on
 one node and no refusal counter moved; its rerun passed. Not run: the remaining
 native targets, workspace-wide Clippy and `cellar_internal_tests`.
+
+## Filesystem, Blob, fetch and Workflow families at scale — 2026-11-29
+
+Scope: main `47e1ae87f` (#214) plus harness commit `9ede45a86`, on the
+constrained topology of the
+[wide-population record](#wide-populations-on-three-constrained-voters--2026-11-28):
+three node containers at 1 vCPU / 2 GiB / no swap, with RustFS and the load
+client in separate 1-vCPU / 2-GiB containers, in an owned 6-CPU / 12-GiB Colima
+VM with real RustFS. Raft Quorum, 10 s windows after a 3 s warmup at C1, C4 and
+C16, one repetition. Other sessions' builds and VMs shared the host throughout
+(load averages 7–30 on 12 cores, about 14 GiB of memory compressed), so
+latencies are pessimistic and only failures, correctness and relative shapes
+are meaningful. No release, CG-17 or throughput gate is accepted by this record.
+
+### Harness
+
+Four Raft-only families join `sql`, `kv`, `queue` and `cell`; the
+[comparison guide](../../../../tools/perf/primitive_compare.md#wide-populations-and-group-width)
+describes each oracle. `--families` still defaults to the original four and
+refuses the new ones beside the Fleet or bucket modes before any container
+starts.
+
+- `fs`: `PrimitiveFiles` enables the transactional cell filesystem, with one
+  file per key under its root.
+- `blob`: `PrimitiveBlobs` writes one object per key through the `DATA` Blob
+  binding into the provider each node installs at startup, the run's RustFS
+  bucket.
+- `fetch`: `PrimitiveFetch` declares `cell_fetch` and answers `PUT` and `GET
+  /k/{key}` over buffered HTTP. Each request is a cell command.
+- `workflow`: the compiled Raft Workflow `PerfFlow`, bound as `WF`, echoes its
+  value and step attempt in one durable step. Setup completes one seed instance
+  per identity, so the `read` window reads seed status. Each concurrency level
+  then runs a batch that creates one fresh instance per identity and qualifies
+  only if each completes with exactly its own value. A definitely refused create
+  is reissued under the same id; any other failure is never replaced. Fresh
+  instances are new cells, so each node sizes every group for its frozen cells
+  plus four times its mean share of the planned creations and 64 more, and its
+  route cache up to the cache's 4,096-entry maximum.
+
+### Harness defects found while measuring
+
+1. **A second Blob provider.** The first `blob` cases stopped at startup: the
+   runner installed an explicit provider, but node startup already installs the
+   fleet bucket, and a second install is refused. The explicit install was
+   removed.
+2. **Per-cell Blob keys.** The next `blob` case failed readback. A cell's read
+   returned the window's last write, made by another cell under the same harness
+   key: one binding is one bucket shared by every cell, so that later write
+   correctly replaced the object. Each object key is now prefixed with its cell's
+   name.
+3. **Route hints above the cache.** The first 1,024-cell Workflow cases stopped
+   every node at startup with `Invalid("route cache limits")`: the runner asked
+   for 2 × (1,024 + 3,072) route hints, above the cache's maximum. The request is
+   now capped there.
+
+Each failed case is retained, and no defect changed a family's oracle.
+
+### Results
+
+Images: 1 `26249de5…` (`fs`, and `blob` with defect 1), 2 `2b7f57f6…` (adds
+`fetch` and Workflow and fixes defect 1), 3 `5d2267d9…` (fixes defect 2) and 4
+`6bda5505…` (fixes defect 3, the source of `9ede45a86`). Later fixes do not touch
+an earlier image's measured family: Workflow creations are zero elsewhere, and
+no other family reached the route cache's maximum. `✗` marks an unqualified
+window. Workflow rows show creates/s in place of writes.
+
+| Case | Groups | Image | Writes/s (p99 ms), C1/C4/C16 | Reads/s (p99 ms), C1/C4/C16 | Result |
+| --- | ---: | ---: | --- | --- | --- |
+| fs 24×8 | 3 | 1 | 19.1 (192) / 20.2 (699) / 30.9 (1529) | 25.5 (135) / 38.6 (358) / 26.8 (1497) | PASS |
+| fs 128×64 | 2 | 1 | 16.5 (547) / 33.4 (466) / 44.3 (685) | 28.9 (96) / 36.0 (321) / 37.9 (1011) | PASS |
+| fs 1024×64 | 16 | 1 | 6.7 (456) / 10.1 (1128) / 25.7 (1994) | 3.9 (627) / 17.1 (625) / 11.9 (4050) | PASS |
+| fs 1024×4 | 256 | 1 | 9.0 (188) / 22.4 (331) / 38.4 (1022) | 9.9 (231) / 21.3 (332) / 39.7 (1018) | PASS |
+| blob 24×8 | 3 | 3 | 18.5 (194) / 9.5 (757) / 2.9 (6464)✗ | 22.7 (170) / 10.1 (848) / — | FAIL |
+| blob 24×8 | 3 | 4 | 25.5 (116) / 39.8 (414) / 28.0 (1279) | 34.0 (159) / 67.4 (219) / 71.0 (718) | PASS |
+| blob 1024×64 | 16 | 3 | 1.6 (1110) / 3.4 (2223) / 9.0 (3428) | 2.0 (797) / 10.0 (774) / 20.0 (1730) | PASS |
+| blob 1024×4 | 256 | 3 | 1.6 (1525) / 3.2 (3677) / 6.7 (4611) | 3.9 (650) / 8.4 (1310) / 12.9 (3864) | PASS |
+| fetch 24×8 | 3 | 2 | 62.7 (37) / 76.9 (180) / 53.4 (1028) | 62.6 (60) / 72.4 (149) / 69.4 (694) | PASS |
+| fetch 1024×64 | 16 | 3 | 7.6 (456) / 5.5 (1289) / 9.0 (3284) | 3.1 (1778) / 5.5 (1594) / 7.3 (4579)✗ | FAIL |
+| fetch 1024×64 | 16 | 4 | 4.3 (463) / 3.2 (3507) / 16.5 (2250) | 2.1 (1470) / 14.8 (1093) / 35.5 (1108) | PASS |
+| fetch 1024×4 | 256 | 3 | 5.6 (900) / 11.4 (936) / 0.6 (4981)✗ | 6.2 (1262) / 5.0 (3290) / — | FAIL |
+| fetch 1024×4 | 256 | 4 | 10.2 (293) / 19.4 (727) / 24.7 (1878) | 12.5 (265) / 4.9 (1677) / 17.9 (3364) | PASS |
+| workflow 24×8 | 3 | 2 | 5.4 (437) / 12.7 (490) / 18.7 (1086) | 91.2 (32) / 234.7 (56) / 413.6 (182) | PASS |
+| workflow 1024×64 | 16 | 4 | — | — | FAIL: setup |
+| workflow 1024×4 | 256 | 4 | — | — | FAIL: setup |
+
+The image-3 failures ran at a 15-minute load average near 24 and passed when
+rerun:
+
+- **`blob` 24×8.** Eleven C16 writes outlived their deadline (ambiguous). The
+  readback found one of them committed: it matched that write's unconfirmed
+  identity, which an unknown outcome allows.
+- **`fetch` 1024×64.** One C16 read was definitely refused
+  (`Execution(Refused(Overloaded))`). A fetch `GET` is a cell command, and the
+  harness never retries a refused read.
+- **`fetch` 1024×4.** All 16 C16 writers outlived their deadline (ambiguous,
+  never acknowledged).
+
+### Findings
+
+1. **Correctness held.** Every acknowledged write in every case read back at its
+   latest acknowledgement, every Workflow instance that completed echoed its own
+   value, and every unknown outcome stayed unknown and was never replaced.
+2. **Blob is the costliest family.** Each `Put` or `Get` makes a RustFS object
+   request inside a cell RPC command: 1.6–9 writes/s at 1,024 cells, against
+   6.7–38 for `fs`. `fs` and `fetch` stay within the range of the `cell` family's
+   earlier runs, and `fs` is faster in 256 groups of four than in 16 groups of 64
+   at C16, as the per-group apply ceiling predicts.
+3. **Workflow status reads are cheap.** Seed status reads reached 414/s at C16
+   with 24 cells, far above the command-path reads of the other ordinary
+   families.
+4. **Workflow setup fails at 1,024 cells.** In 16 groups, all three nodes' lease
+   renewals failed within the same second (00:23:10 UTC) and every node
+   self-fenced (`NodeLeaseExpired`), the required response to an unproven lease.
+   A stall shared by all three points at the RustFS lease store or the VM
+   rather than at Workflow, but this run does not separate them. In 256 groups,
+   seed creations outlived their deadlines (`DeadlineExceeded`, ambiguous); one
+   exhausted its four idempotent setup attempts, and setup stopped. No measured
+   Workflow window ran at 1,024 cells.
+
+### Verification
+
+On `9ede45a86`, before the merge with main:
+
+- The perf executable's application and primitive-node unit tests pass (10 and
+  7 in the two binaries), including the new class, identity, file-key,
+  Workflow-capacity and route-hint tests. All 372 perf Python tests pass (one
+  skipped), including new Workflow batch and ledger-manipulation tests.
+- `cargo format --check`, `cargo check-layout`, `tools/check_native_dependencies.py`
+  and `tools/docs/check.py` pass. Strict Clippy for both perf binaries and all
+  test targets (`--all-features -- -D warnings --force-warn dead_code`) reports
+  nothing in the changed files; its forced `dead_code` warnings are all in
+  existing test-support and library code.
+- `shared_runner_rooted128_enrollment_diagnostics` failed twice at host load
+  20–30: its enrollment deadline elapsed with 98 cells enrolled in group 0. It
+  exercises the runner and counter workload, which this change does not touch;
+  it has not been rerun on a quieter host.
+- Not run: the native test targets, workspace-wide Clippy and
+  `cellar_internal_tests`.
