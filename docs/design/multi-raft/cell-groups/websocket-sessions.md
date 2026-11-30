@@ -139,7 +139,7 @@ sessions then close with 1012 through the same fence check.
 
 ## Qualification
 
-Case 9 needs ordinary native and Axum ingress, upgrades, message and close
+Case 10 needs ordinary native and Axum ingress, upgrades, message and close
 callbacks, attachments, tags, auto-responses and hibernation through actual RF3
 leader kill and move, reconnect, stale-executor send refusal and reported
 transport loss, in both image modes and both durability minima. The case also

@@ -59,9 +59,11 @@ for correctness-first qualification, preserving every original timeout and oracl
 
 [WebSocket increment 1](progress.md#cg-17-shared-group-websocket-sessions-increment-1)
 adds leader-co-located shared-group sessions under the
-[session design](websocket-sessions.md), in merged
-[PR #215](https://github.com/crabbuild/cellar/pull/215). Its new unit and RF3
-tests have not run yet. Ingress-owned sessions that survive leader moves,
+[session design](websocket-sessions.md), merged in
+[PR #215](https://github.com/crabbuild/cellar/pull/215). Its RF3 test passes all
+four image/minimum configurations locally after a test-only fix; see the
+[increment 1 checkpoint](progress.md#cg-17-shared-group-websocket-sessions-increment-1).
+Ingress-owned sessions that survive leader moves,
 polled and outbound sockets, and the Axum and JavaScript paths remain required
 for case 10 under priority 1 below.
 
