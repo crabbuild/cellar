@@ -236,29 +236,26 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
                 TIMEOUT,
             )
             .await?;
-            let options = (1..=12)
-                .map(|sequence| interleaving::command(223, sequence, minimum))
-                .collect::<Result<Vec<_>>>()?;
-            // Capture references, so concurrent callers can share this closure.
-            let (handle, options) = (&cell, &options);
-            let call = move |method: &'static str, sequence: usize| {
+            // Capture a reference, so concurrent callers can share this closure.
+            let handle = &cell;
+            let call = move |method: &'static str, client: u8, sequence: u64| {
                 let contract = handle.contract(method);
-                let options = options[sequence - 1].clone();
+                let options = interleaving::command(client, sequence, minimum);
                 async move {
                     handle
-                        .command(&contract?, b"{}".to_vec(), options)
+                        .command(&contract?, b"{}".to_vec(), options?)
                         .await
                         .with_context(|| format!("auxiliary {method}"))
                 }
             };
-            call("Initialized", 1).await?;
+            call("Initialized", 223, 1).await?;
             ensure!(read(&cell, "initialized", 231).await? == json!(true));
 
             // Control: an ordinary pending invocation parks its writer, so a
             // probe of the same cell enters while it waits.
-            let (waited, parked) = tokio::join!(call("Wait", 2), async {
+            let (waited, parked) = tokio::join!(call("Wait", 223, 2), async {
                 cellar::asyncrt::timeout(TIMEOUT, control.entered.notified()).await?;
-                let mut probed = Box::pin(call("Probe", 3));
+                let mut probed = Box::pin(call("Probe", 223, 3));
                 let early = cellar::asyncrt::timeout(Duration::from_secs(2), &mut probed).await;
                 control.release.notify_one();
                 match early {
@@ -271,9 +268,9 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
             ensure!(control.probes.load(Ordering::Acquire) == 1);
 
             // A critical section keeps the writer: the probe waits for it.
-            let (held, probed) = tokio::join!(call("Hold", 4), async {
+            let (held, probed) = tokio::join!(call("Hold", 223, 4), async {
                 cellar::asyncrt::timeout(TIMEOUT, control.entered.notified()).await?;
-                let mut probed = Box::pin(call("Probe", 5));
+                let mut probed = Box::pin(call("Probe", 223, 5));
                 let early =
                     cellar::asyncrt::timeout(Duration::from_millis(500), &mut probed).await;
                 let entered = control.probes.load(Ordering::Acquire);
@@ -289,24 +286,26 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
             ensure!(control.probes.load(Ordering::Acquire) == 2);
             ensure!(read(&cell, "held", 232).await? == json!(true));
 
-            call("Dropped", 6).await?;
+            call("Dropped", 223, 6).await?;
             ensure!(read(&cell, "dropped", 233).await? == json!(true));
-            call("Nested", 7).await?;
+            call("Nested", 223, 7).await?;
             ensure!(read(&cell, "child", 234).await? == json!(true));
 
             let constructions = control.constructions.load(Ordering::Acquire);
             ensure!(
-                call("Fail", 8).await.is_err(),
+                call("Fail", 223, 8).await.is_err(),
                 "a failed critical section committed its invocation"
             );
             ensure!(read(&cell, "failed", 235).await? == json!(null));
-            call("Probe", 9).await?;
+            // The failed invocation recorded no receipt, so sequence 8 is still
+            // this client's next one. Later calls use a fresh client.
+            call("Probe", 224, 1).await?;
             ensure!(
                 control.constructions.load(Ordering::Acquire) == constructions + 1,
                 "a reset instance was reused"
             );
 
-            call("Rewrite", 10).await?;
+            call("Rewrite", 224, 2).await?;
             ensure!(read(&cell, "rewritten", 236).await? == json!(1));
             eprintln!(
                 "CG17_AUXILIARY_PROFILE extents={rooted} minimum={minimum:?} constructions={} PASSED",
