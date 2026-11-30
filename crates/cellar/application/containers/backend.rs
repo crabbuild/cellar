@@ -73,6 +73,9 @@ pub type PreparedContainerCall<'a> = Box<dyn FnOnce() -> ContainerFuture<'a> + S
 /// before constructing the returned call. The adapter must additionally enforce
 /// actual execution fencing and preserve original uncertain-operation identities.
 /// Identity and body limits are immutable and participate in the class schema.
+/// Interactive processes, ports and egress interception have no request here:
+/// they need provider-owned sessions, which shared groups refuse until a
+/// provider implements `docs/design/multi-raft/cell-groups/container-sessions.md`.
 pub trait ContainerAdapter: Send + Sync {
     fn identity(&self) -> BackendIdentity;
 

@@ -322,6 +322,7 @@ deliverable, not those implementation or deployment gates.
 | `manifest-page-packs.md` | Candidate immutable manifest packing, publication barriers, physical accounting and bounded compaction |
 | `initial-range-pages.md` | Paged initial range maps up to the directory's group bound, and their one-pass first publication |
 | `websocket-sessions.md` | Shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments |
+| `container-sessions.md` | Provider-owned process, port and egress sessions for shared-group containers, and their current admission refusal |
 | `stable-managed-recovery.md` | Proposed zero-quorum recovery for stable managed groups, which have no managed recovery entry point today |
 
 The complete scope includes managed fleet integration, effect identity preservation
