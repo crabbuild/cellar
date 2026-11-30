@@ -8,12 +8,19 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current base `e20e951a9` also includes merged #215's WebSocket increment 1 and
-#216/#217's definite-before-entry and ambiguous-after-checkpoint refusal changes.
-The reader qualification below has runtime inputs identical to merged #214
-(`47e1ae87f`); it does not qualify these later changes. The first new gate is a
-combined build, their owning controls, the unrun WebSocket unit/RF3 tests and the
-unchanged original native/RustFS workloads. No request budget is extended.
+Current main `b61c9c84f` includes shared Assets (#220), the shared-build and
+toolchain instructions (#222), and the WebSocket fixture/qualification update
+(#221). The [Assets checkpoint](progress.md#cg-17-deployment-owned-assets) on
+runtime `16d93a907` passes all four real RustFS profiles, an unchanged four-profile
+native rerun and the Fleet regressions. Its first native materialized/S3 Post4
+miss remains retained. Original real Cache passes all four profiles, while
+materialized/S3 HTTP1, both extent compound RPC6 deadlines and EventStream's
+initial activation remain failed. That combined campaign is FAILED, with two
+of four complete functions passing. The next critical gates are the new Assets
+ownership units and current-main original workload qualification, then the
+startup/S3 completion fixes and remaining adapters. Preserve #221's stronger
+durable-close fixture and its separately scoped verification. No request budget
+is extended; default cutover and legacy removal remain gated.
 
 Earlier base `d20d5206b` includes #210's alarm scheduling repair, #213's initial
 range pages/read-credit fix and #212's body-reader repair. Runtime `11b613525`

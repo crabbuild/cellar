@@ -83,18 +83,24 @@ activation at node 0 before its later read/Consume assertions. No unreached
 assertion receives credit. Backend, observer and owned VM shutdown all join;
 failed voter disks, exact binaries, source hashes and logs are retained.
 
-The newly executed WebSocket increment-1 function fails all four configurations
-on this source: its callback-entry counter becomes one before the close write
-commits, and an immediately concurrent linearizable query returns
-`{"count":2,"closed":null}`. Test-only `a41bb362f` replaces that race with a
-bounded observation of the exact committed value within the existing
-five-second budget, retaining the exactly-once count, expected value and strong
-read. Its corrected runtime qualification is pending. The paused ownership-unit
-build was stopped and joined before this fixture edit; no unit pass is claimed.
+The newly executed WebSocket increment-1 function also fails all four
+configurations on this source at the callback-entry/commit race: an immediate
+linearizable query returns `{"count":2,"closed":null}`. Local test-only
+`a41bb362f` was superseded by merged [PR #221](https://github.com/crabbuild/cellar/pull/221),
+which independently fixes that race, adds a durable check for the final close
+and repairs the registry unit-test execution domains. Preserve that stronger
+main fixture. Its separately recorded 4/4 RF3 and 19/19 unit passes retain their
+own source and do not retroactively qualify this failed cohort. The redundant
+local fixture rebuild was stopped before execution; no pass is credited to it.
+The paused Assets ownership-unit build was also stopped and joined; those two
+new units still need execution on updated main.
 
 Evidence is under the checkout-owned target's
-`qualification/CG-17-assets-20261129-01`; the test-only rebuild uses
-`CG-17-assets-20261129-02` and must verify a byte-identical normal library.
+`qualification/CG-17-assets-20261129-01`. The abandoned local fixture candidate
+is recorded as aborted in `CG-17-assets-20261129-02`. Updated main `b61c9c84f`
+contains the Assets implementation through #220, the shared-build/toolchain
+instructions from #222 and WebSocket qualification from #221. This checkpoint
+retains runtime `16d93a907`; it does not claim a new combined main qualification.
 These are scoped native RF3 adapter controls, not full case 19/32 acceptance.
 Direct native/Axum Assets ingress, remaining auxiliary adapters and the complete
 family/recovery matrix remain required. Independent Linux voters, load/crash,
