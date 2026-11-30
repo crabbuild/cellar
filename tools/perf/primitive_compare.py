@@ -31,7 +31,12 @@ RAFT_ONLY_FAMILIES = ['fs', 'blob', 'fetch', 'workflow']
 DEFAULT_FAMILIES = [family for family in FAMILIES if family not in RAFT_ONLY_FAMILIES]
 MODES = ['raft-quorum', 'raft-s3', 'fleet', 'bucket']
 INSPECT = '''{"id":{{json .Id}},"image":{{json .Image}},"owner":{{json (index .Config.Labels "io.cellar.primitive-comparison.run")}},"cpus":{{.HostConfig.NanoCpus}},"memory":{{.HostConfig.Memory}},"swap":{{.HostConfig.MemorySwap}},"cpuset":{{json .HostConfig.CpusetCpus}},"state":{{json .State}},"restarts":{{.RestartCount}},"ports":{{json .NetworkSettings.Ports}}}'''
-CGROUP = 'for f in cpu.max memory.max memory.swap.max cpu.stat memory.current memory.peak memory.events memory.stat; do echo "$f"; cat "/sys/fs/cgroup/$f"; done'
+# Pressure stall and I/O counters are optional kernel features, so a missing
+# file is skipped rather than failing the sample.
+CGROUP = ('for f in cpu.max memory.max memory.swap.max cpu.stat memory.current memory.peak memory.events memory.stat; '
+          'do echo "$f"; cat "/sys/fs/cgroup/$f"; done; '
+          'for f in cpu.pressure io.pressure memory.pressure io.stat; '
+          'do if [ -r "/sys/fs/cgroup/$f" ]; then echo "$f"; cat "/sys/fs/cgroup/$f"; fi; done')
 
 
 DEFAULT_ENTITIES = 24
@@ -220,6 +225,15 @@ def parse_cgroup(value):
             result[name] = {}
         elif name in ('cpu.max', 'memory.max', 'memory.swap.max', 'memory.current', 'memory.peak'):
             result[name] = line
+        elif name.endswith('.pressure'):
+            # `some avg10=0.00 avg60=0.00 avg300=0.00 total=123`: total stall in µs.
+            kind, *fields = line.split()
+            result[name][kind] = {key: int(value) if key == 'total' else float(value)
+                                  for key, value in (field.split('=', 1) for field in fields)}
+        elif name == 'io.stat':
+            # `254:0 rbytes=1 wbytes=2 rios=3 wios=4 dbytes=0 dios=0` per device.
+            device, *fields = line.split()
+            result[name][device] = {key: int(value) for key, value in (field.split('=', 1) for field in fields)}
         else:
             key, number = line.split()
             result[name][key] = int(number)

@@ -268,6 +268,17 @@ class ComparisonEvidenceTests(unittest.TestCase):
     def test_kernel_limits_are_checked_against_requested_profile(self):
         source=f'cpu.max\n100000 100000\nmemory.max\n{2*GIB}\nmemory.swap.max\n0\ncpu.stat\nusage_usec 12\nmemory.current\n1024\nmemory.peak\n2048\nmemory.events\noom 0\noom_kill 0\nmemory.stat\nanon 512\n'
         self.assertEqual(parse_cgroup(source)['cpu.stat']['usage_usec'],12)
+        pressure = source + ('cpu.pressure\nsome avg10=1.50 avg60=0.25 avg300=0.00 total=4321\n'
+                             'full avg10=0.00 avg60=0.00 avg300=0.00 total=7\n'
+                             'io.pressure\nsome avg10=0.00 avg60=0.00 avg300=0.00 total=99\n'
+                             'io.stat\n254:0 rbytes=10 wbytes=20 rios=1 wios=2 dbytes=0 dios=0\n')
+        parsed = parse_cgroup(pressure)
+        self.assertEqual(parsed['cpu.pressure']['some'], {'avg10': 1.5, 'avg60': 0.25, 'avg300': 0.0, 'total': 4321})
+        self.assertEqual(parsed['cpu.pressure']['full']['total'], 7)
+        self.assertEqual(parsed['io.pressure']['some']['total'], 99)
+        self.assertEqual(parsed['io.stat']['254:0']['wbytes'], 20)
+        # A kernel without the optional files still yields a complete sample.
+        self.assertNotIn('io.pressure', parse_cgroup(source))
         for bad in [source.replace('100000 100000','200000 100000'),source.replace('100000 100000','max 100000'),
                     source.replace(str(2*GIB),str(3*GIB)),source.replace('memory.swap.max\n0','memory.swap.max\n1')]:
             with self.assertRaises(ValueError):
