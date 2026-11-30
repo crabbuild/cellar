@@ -19,6 +19,7 @@ pub mod cache;
 pub(crate) mod cell_bindings;
 pub mod cells;
 pub(crate) mod concurrency;
+pub(crate) mod concurrency_shared;
 pub mod consensus;
 mod container_bindings;
 pub(crate) mod container_controller;
@@ -903,6 +904,8 @@ pub(crate) struct EventState {
     pub(crate) raft_ingress_cursor: std::sync::OnceLock<Arc<consensus::ingress_cursor::Cursor>>,
     pub background: Mutex<Vec<HandlerFuture<()>>>,
     pub(crate) blocks: concurrency::Blocks,
+    /// Shared-group critical sections of this invocation or constructor.
+    pub(crate) shared_blocks: concurrency_shared::Blocks,
     // Keep framework cleanup behind the requesting event and its reply proof.
     pub(crate) erasure_gate: Mutex<Option<Arc<crate::native_worker::InputGate>>>,
     pub(crate) retired: std::sync::atomic::AtomicBool,

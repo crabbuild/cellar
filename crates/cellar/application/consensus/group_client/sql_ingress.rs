@@ -39,8 +39,8 @@ struct Submission {
     name: Option<String>,
     method: String,
     input: Input,
-    /// An upgrade fetch reserved in this node's session owner. Its nonce
-    /// names the command, so only this node's leader runs the handler.
+    /// An upgrade fetch reserved in this process's session owner. Its nonce
+    /// names the command and its descriptor names this process as owner.
     upgrade: Option<crate::ws_shared::Reservation>,
 }
 
@@ -505,11 +505,20 @@ impl RaftCells {
                         method == super::super::native_fetch::OPERATION,
                         super::super::CommandFailure::UnsupportedCapability
                     );
+                    // An upgrade names this process as its session owner
+                    // and carries only the hash of the reserved event token.
+                    let descriptor = upgrade.as_ref().map(|upgrade| {
+                        super::super::native_fetch::UpgradeDescriptor {
+                            owner: self.transport().session_owner(),
+                            token: upgrade.token_hash(),
+                        }
+                    });
                     super::super::native_fetch::encode_ingress_request(
                         name.as_deref(),
                         request,
                         route.max_input_bytes,
                         nonce,
+                        descriptor.as_ref(),
                     )?
                 }
                 (Input::Fetch(_), _) => {
@@ -520,13 +529,7 @@ impl RaftCells {
                         method == super::super::native_websocket::OPERATION,
                         super::super::CommandFailure::UnsupportedCapability
                     );
-                    super::super::native_websocket::encode(
-                        nonce,
-                        event.session,
-                        &event.token,
-                        &event.event,
-                        route.max_input_bytes,
-                    )?
+                    super::super::native_websocket::encode(nonce, event, route.max_input_bytes)?
                 }
                 (Input::WebSocket(_), _) => {
                     anyhow::bail!(super::super::CommandFailure::UnsupportedCapability)
@@ -943,8 +946,8 @@ impl RaftCells {
                     if let Some(crate::engine_api::HttpResponseWebSocket::Shared(shared)) =
                         &mut response.websocket
                     {
-                        // The leader ran this handler only for this node's
-                        // reservation and installed the transport after proof.
+                        // The leader released this upgrade's open to this
+                        // process after its proof; only then is it claimable.
                         let key = crate::ws_shared::SessionKey {
                             cell: crate::raft::cell_groups::cell_image_history_digest(&history),
                             id: shared.session,
@@ -959,9 +962,9 @@ impl RaftCells {
                                     configuration: *configuration,
                                 });
                             }
-                            // An expired reservation leaves a transportless row
-                            // that listing skips and the cell's next command purges.
-                            _ => response = super::super::native_websocket::leader_required(),
+                            // An open that was never released leaves a row
+                            // that the cell's lease reports lost.
+                            _ => response = super::super::native_websocket::upgrade_unavailable(),
                         }
                     }
                     remaining()?;

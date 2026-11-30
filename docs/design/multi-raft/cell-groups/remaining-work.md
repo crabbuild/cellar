@@ -70,9 +70,11 @@ adds leader-co-located shared-group sessions under the
 [PR #215](https://github.com/crabbuild/cellar/pull/215). Its RF3 test passes all
 four image/minimum configurations locally after a test-only fix; see the
 [increment 1 checkpoint](progress.md#cg-17-shared-group-websocket-sessions-increment-1).
-Ingress-owned sessions that survive leader moves,
-polled and outbound sockets, and the Axum and JavaScript paths remain required
-for case 10 under priority 1 below.
+[Increment 2](progress.md#cg-17-shared-group-websocket-sessions-increment-2)
+implements ingress-owned sessions that survive leader moves, with two-phase
+delivery and owner leases. Only its library type-check has run; its unit tests,
+RF3 test and Clippy remain the first gate. Polled and outbound sockets, and the
+Axum and JavaScript paths, remain required for case 10 under priority 1 below.
 
 ## CG-17 closure priorities
 
@@ -86,6 +88,7 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 | --- | --- | --- |
 | 0. Close current combined failures | Close managed startup/stop ownership, retained EventStream activation, and original typed-RPC, SQL-operator and alarm deadlines. The owning read-authority repair passes; the public cohort still fails, sometimes before the older `Read` 6/Consume and cold-credit assertions. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
 | 1. Finish public adapters | Qualify WebSocket increment 1, then complete ingress-owned sessions across leader movement, polled/outbound sockets and Axum/JavaScript paths. Complete auxiliary/streamed HTTP APIs and Container/provider interactive, port and volume-recovery contracts; the [container session design](container-sessions.md) defines the provider-owned process, port and egress sessions that still refuse. Cache/body has passing scoped profiles, with current-source real qualification incomplete. The [Assets owner](progress.md#cg-17-deployment-owned-assets) passes four real RustFS profiles and an unchanged four-profile native rerun; the first native Post4 miss is retained and owning/full-ingress coverage remains pending; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 1. Finish public adapters | Qualify WebSocket increment 2's ingress-owned sessions across leader movement, then complete polled/outbound sockets and Axum/JavaScript paths. Complete auxiliary/streamed HTTP APIs and Container/provider interactive, port and volume-recovery contracts. Cache/body has passing scoped profiles, with current-source real qualification incomplete. The [Assets owner](progress.md#cg-17-deployment-owned-assets) passes four real RustFS profiles and an unchanged four-profile native rerun; the first native Post4 miss is retained and owning/full-ingress coverage remains pending; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
 | 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
 | 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
 | 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
@@ -145,8 +148,17 @@ replaced. Its open items, in order:
    way. Repeat the C16 and `cell` cases on the merged source, which now also
    refuses stage-refused and waiting writes definitely (item 5 under the
    earlier campaign below).
-4. **Remaining families at scale.** EventStream, Workflow, cron, Blob, filesystem,
-   WebSocket and Container are not driven by the scale harness yet.
+4. **Remaining families at scale.** The harness now drives the transactional
+   filesystem, Blob objects, cell fetch and Raft Workflows on the same voters
+   ([record](progress.md#filesystem-blob-fetch-and-workflow-families-at-scale--2026-11-29)).
+   `fs`, `blob` and `fetch` passed every window at 1,024 cells in 16 groups of
+   64 and in 256 groups of four; Workflow passed at 24 cells. Its 1,024-cell setup
+   failed in both layouts: at 16 groups all three nodes' lease renewals failed
+   within the same second and every node self-fenced; at 256 groups seed creations
+   outlived their deadlines four times. Diagnose that stall and repeat Workflow at
+   1,024 cells. EventStream, cron, WebSocket and Container are still not driven:
+   EventStream and cron need classes in further namespaces, and the harness's
+   static layout holds one namespace.
 5. **256-group namespaces start and pass the constrained SQL case.** The first
    directory mutation [pages its initial routes](initial-range-pages.md) up to
    the directory's `max_groups`, and its first publication builds the range
@@ -174,12 +186,22 @@ replaced. Its open items, in order:
    skipped due cells and moved past them, so some waited several full rotations
    of their group ([diagnosis](progress.md#late-durable-alarms-under-callback-saturation--2026-11-29)).
    Such cells now keep their place, and the constrained C16 batch fired all
-   1,024 alarms inside its window, at most 160 s late. What remains is drain
-   throughput: one discovery turn per node, two callback slots, a node-wide
-   100 ms delay after each `NotReady` turn, follower turns on every publication
-   and an uneven leader spread. A callback refused after admission but before
-   its claim still waits for its group's next sweep. The runtime path's
-   excused-shed backoff is unchanged and was not measured at scale.
+   1,024 alarms inside its window, at most 160 s late. A `NotReady` group now
+   waits alone rather than delaying its node by 100 ms. A callback refused
+   before its claim now pauses discovery for one effect interval rather than
+   being readmitted at once ([drain follow-up](progress.md#not-ready-groups-wait-alone-in-effect-discovery--2026-11-29)).
+   On an overloaded host, two of three back-to-back C4 pairs settled callbacks
+   13–60% faster with the change; the third was most likely limited by slow
+   arms. No run has yet qualified lower C4 or C16 lateness: most attempts
+   self-fenced in the node-lease stall that #227 has since fixed. Repeat the
+   comparison on a base that includes #227, with and without
+   `--max-callbacks 4`. Follower rediscovery costs about 0.1 ms per turn and is
+   unchanged. The remaining limit is each node's two callback slots: both stay
+   held while nodes use under half their CPU, so a node drains at about two
+   callbacks per callback time, and an uneven leader spread leaves one node
+   finishing last. A callback refused after admission but before its claim
+   still waits for its group's next sweep. The runtime path's excused-shed
+   backoff is unchanged and was not measured at scale.
 
 ### Earlier constrained performance campaign
 

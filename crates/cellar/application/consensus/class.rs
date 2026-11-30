@@ -1260,7 +1260,8 @@ impl RaftClass {
 
     /// Accept shared-group WebSocket sessions from this class's buffered fetch
     /// handler. Inbound frames and closes run as framework commands on the
-    /// cell's leader; output leaves only after its durability proof. See
+    /// cell's leader; output leaves only after its durability proof. Declare
+    /// `durable_callbacks` first: session leases use its scheduler. See
     /// `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
     pub fn cell_websockets(mut self) -> Result<Self, RegistrationError> {
         if !self
@@ -1270,6 +1271,12 @@ impl RaftClass {
         {
             return Err(RegistrationError::Invalid(
                 "WebSocket sessions require cell_fetch",
+            ));
+        }
+        if !self.has_native_callbacks() {
+            // Session leases run on the durable callback scheduler.
+            return Err(RegistrationError::Invalid(
+                "WebSocket sessions require durable_callbacks",
             ));
         }
         let operation = super::native_websocket::OPERATION;

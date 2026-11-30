@@ -32,6 +32,58 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group WebSocket sessions, increment 2
+
+This follow-up builds on
+[increment 1](#cg-17-shared-group-websocket-sessions-increment-1) and its
+verification branch. The [session design](websocket-sessions.md) now specifies
+ingress-owned sessions that survive leader moves. **It is a component
+delivery, not acceptance of formal case 10 or of the WebSocket family.**
+
+- A session row names the ingress process that holds its transport (node id,
+  disk lineage and process generation), the hash of its event token and a lost
+  flag. A leader move changes no row.
+- Any node accepts an upgrade. The fetch input carries a framework upgrade
+  descriptor with the owner process and token hash; application code never
+  sees it.
+- Output uses two-phase delivery. The leader prepares each owner's batch before
+  its final checkpoint, then releases it after the proof under a current
+  fence. Owners refuse older terms. A pending batch whose outcome becomes
+  unknowable closes its targeted sessions with 1012. A failed prepare marks its
+  targeted rows lost in the same transaction.
+- A new Raft control-lane exchange (`CLWQ`/`CLWR`) carries prepare, release,
+  abort and probe. The owner accepts it only for its own process and only from
+  a replica that its routing view lists for the group.
+- Framework work `websocket-lease` probes each owner every 10 seconds. Rows a
+  reachable owner does not hold, rows of a replaced process and rows of an
+  owner that fails three consecutive probes become lost. One lost session per
+  command then receives its close callback with 1006. An owner closes a cell's
+  sessions after 45 seconds without leader contact, and a draining node closes
+  the transports it owns.
+- `RaftClass::cell_websockets` now requires `durable_callbacks`, whose
+  scheduler runs the lease. One invocation stages at most 512 KiB of frames.
+
+Verification status: **unverified beyond a library type-check.** Local
+verification only; no CI runner verifies this delivery.
+
+| Check | Result |
+| --- | --- |
+| `cellar` library type-check | **PASS**, no new warnings |
+| Native dependency guard, docs check, coverage catalog (426 symbols) | **PASS** |
+| Session row, owner state machine, exchange codec and event codec unit tests | **Not run**: the test build did not finish on the shared host |
+| RF3 `shared_group_websocket_sessions_survive_leader_moves`, four configurations | **Not run** |
+| Clippy on the pinned toolchain, format and layout checks | **Not run** |
+
+The RF3 scenario upgrades through a follower, broadcasts to a remote and a
+local owner, checks owner auto-responses, moves leadership while both sessions
+stay open with their attachment, then stops the follower and waits for the
+1006 close callback. Stale-term refusal is covered only by the owner state
+machine's unit tests.
+
+Remaining WebSocket work: polled and outbound sockets (increment 3), Axum and
+JavaScript paths, real RustFS profiles, a node-level lease prober, the CG17-08
+lifecycle matrix and the coverage ledger.
+
 ### CG-17 deployment-owned Assets
 
 This implementation starts from merged main `e6a44842d` (#219). Assets no
@@ -25855,3 +25907,290 @@ sample. #205's probe accounting for the in-flight sibling counts work
 synchronously, so it would not cover a discovery that lands later. That fix
 needs the discovery's completion to be observable before sampling, with a
 quiet host to confirm it.
+
+## Filesystem, Blob, fetch and Workflow families at scale — 2026-11-29
+
+Scope: main `47e1ae87f` (#214) plus harness commit `9ede45a86`, on the
+constrained topology of the
+[wide-population record](#wide-populations-on-three-constrained-voters--2026-11-28):
+three node containers at 1 vCPU / 2 GiB / no swap, with RustFS and the load
+client in separate 1-vCPU / 2-GiB containers, in an owned 6-CPU / 12-GiB Colima
+VM with real RustFS. Raft Quorum, 10 s windows after a 3 s warmup at C1, C4 and
+C16, one repetition. Other sessions' builds and VMs shared the host throughout
+(load averages 7–30 on 12 cores, about 14 GiB of memory compressed), so
+latencies are pessimistic and only failures, correctness and relative shapes
+are meaningful. No release, CG-17 or throughput gate is accepted by this record.
+
+### Harness
+
+Four Raft-only families join `sql`, `kv`, `queue` and `cell`; the
+[comparison guide](../../../../tools/perf/primitive_compare.md#wide-populations-and-group-width)
+describes each oracle. `--families` still defaults to the original four and
+refuses the new ones beside the Fleet or bucket modes before any container
+starts.
+
+- `fs`: `PrimitiveFiles` enables the transactional cell filesystem, with one
+  file per key under its root.
+- `blob`: `PrimitiveBlobs` writes one object per key through the `DATA` Blob
+  binding into the provider each node installs at startup, the run's RustFS
+  bucket.
+- `fetch`: `PrimitiveFetch` declares `cell_fetch` and answers `PUT` and `GET
+  /k/{key}` over buffered HTTP. Each request is a cell command.
+- `workflow`: the compiled Raft Workflow `PerfFlow`, bound as `WF`, echoes its
+  value and step attempt in one durable step. Setup completes one seed instance
+  per identity, so the `read` window reads seed status. Each concurrency level
+  then runs a batch that creates one fresh instance per identity and qualifies
+  only if each completes with exactly its own value. A definitely refused create
+  is reissued under the same id; any other failure is never replaced. Fresh
+  instances are new cells, so each node sizes every group for its frozen cells
+  plus four times its mean share of the planned creations and 64 more, and its
+  route cache up to the cache's 4,096-entry maximum.
+
+### Harness defects found while measuring
+
+1. **A second Blob provider.** The first `blob` cases stopped at startup: the
+   runner installed an explicit provider, but node startup already installs the
+   fleet bucket, and a second install is refused. The explicit install was
+   removed.
+2. **Per-cell Blob keys.** The next `blob` case failed readback. A cell's read
+   returned the window's last write, made by another cell under the same harness
+   key: one binding is one bucket shared by every cell, so that later write
+   correctly replaced the object. Each object key is now prefixed with its cell's
+   name.
+3. **Route hints above the cache.** The first 1,024-cell Workflow cases stopped
+   every node at startup with `Invalid("route cache limits")`: the runner asked
+   for 2 × (1,024 + 3,072) route hints, above the cache's maximum. The request is
+   now capped there.
+
+Each failed case is retained, and no defect changed a family's oracle.
+
+### Results
+
+Images: 1 `26249de5…` (`fs`, and `blob` with defect 1), 2 `2b7f57f6…` (adds
+`fetch` and Workflow and fixes defect 1), 3 `5d2267d9…` (fixes defect 2) and 4
+`6bda5505…` (fixes defect 3, the source of `9ede45a86`). Later fixes do not touch
+an earlier image's measured family: Workflow creations are zero elsewhere, and
+no other family reached the route cache's maximum. `✗` marks an unqualified
+window. Workflow rows show creates/s in place of writes.
+
+| Case | Groups | Image | Writes/s (p99 ms), C1/C4/C16 | Reads/s (p99 ms), C1/C4/C16 | Result |
+| --- | ---: | ---: | --- | --- | --- |
+| fs 24×8 | 3 | 1 | 19.1 (192) / 20.2 (699) / 30.9 (1529) | 25.5 (135) / 38.6 (358) / 26.8 (1497) | PASS |
+| fs 128×64 | 2 | 1 | 16.5 (547) / 33.4 (466) / 44.3 (685) | 28.9 (96) / 36.0 (321) / 37.9 (1011) | PASS |
+| fs 1024×64 | 16 | 1 | 6.7 (456) / 10.1 (1128) / 25.7 (1994) | 3.9 (627) / 17.1 (625) / 11.9 (4050) | PASS |
+| fs 1024×4 | 256 | 1 | 9.0 (188) / 22.4 (331) / 38.4 (1022) | 9.9 (231) / 21.3 (332) / 39.7 (1018) | PASS |
+| blob 24×8 | 3 | 3 | 18.5 (194) / 9.5 (757) / 2.9 (6464)✗ | 22.7 (170) / 10.1 (848) / — | FAIL |
+| blob 24×8 | 3 | 4 | 25.5 (116) / 39.8 (414) / 28.0 (1279) | 34.0 (159) / 67.4 (219) / 71.0 (718) | PASS |
+| blob 1024×64 | 16 | 3 | 1.6 (1110) / 3.4 (2223) / 9.0 (3428) | 2.0 (797) / 10.0 (774) / 20.0 (1730) | PASS |
+| blob 1024×4 | 256 | 3 | 1.6 (1525) / 3.2 (3677) / 6.7 (4611) | 3.9 (650) / 8.4 (1310) / 12.9 (3864) | PASS |
+| fetch 24×8 | 3 | 2 | 62.7 (37) / 76.9 (180) / 53.4 (1028) | 62.6 (60) / 72.4 (149) / 69.4 (694) | PASS |
+| fetch 1024×64 | 16 | 3 | 7.6 (456) / 5.5 (1289) / 9.0 (3284) | 3.1 (1778) / 5.5 (1594) / 7.3 (4579)✗ | FAIL |
+| fetch 1024×64 | 16 | 4 | 4.3 (463) / 3.2 (3507) / 16.5 (2250) | 2.1 (1470) / 14.8 (1093) / 35.5 (1108) | PASS |
+| fetch 1024×4 | 256 | 3 | 5.6 (900) / 11.4 (936) / 0.6 (4981)✗ | 6.2 (1262) / 5.0 (3290) / — | FAIL |
+| fetch 1024×4 | 256 | 4 | 10.2 (293) / 19.4 (727) / 24.7 (1878) | 12.5 (265) / 4.9 (1677) / 17.9 (3364) | PASS |
+| workflow 24×8 | 3 | 2 | 5.4 (437) / 12.7 (490) / 18.7 (1086) | 91.2 (32) / 234.7 (56) / 413.6 (182) | PASS |
+| workflow 1024×64 | 16 | 4 | — | — | FAIL: setup |
+| workflow 1024×4 | 256 | 4 | — | — | FAIL: setup |
+
+The image-3 failures ran at a 15-minute load average near 24 and passed when
+rerun:
+
+- **`blob` 24×8.** Eleven C16 writes outlived their deadline (ambiguous). The
+  readback found one of them committed: it matched that write's unconfirmed
+  identity, which an unknown outcome allows.
+- **`fetch` 1024×64.** One C16 read was definitely refused
+  (`Execution(Refused(Overloaded))`). A fetch `GET` is a cell command, and the
+  harness never retries a refused read.
+- **`fetch` 1024×4.** All 16 C16 writers outlived their deadline (ambiguous,
+  never acknowledged).
+
+### Findings
+
+1. **Correctness held.** Every acknowledged write in every case read back at its
+   latest acknowledgement, every Workflow instance that completed echoed its own
+   value, and every unknown outcome stayed unknown and was never replaced.
+2. **Blob is the costliest family.** Each `Put` or `Get` makes a RustFS object
+   request inside a cell RPC command: 1.6–9 writes/s at 1,024 cells, against
+   6.7–38 for `fs`. `fs` and `fetch` stay within the range of the `cell` family's
+   earlier runs, and `fs` is faster in 256 groups of four than in 16 groups of 64
+   at C16, as the per-group apply ceiling predicts.
+3. **Workflow status reads are cheap.** Seed status reads reached 414/s at C16
+   with 24 cells, far above the command-path reads of the other ordinary
+   families.
+4. **Workflow setup fails at 1,024 cells.** In 16 groups, all three nodes' lease
+   renewals failed within the same second (00:23:10 UTC) and every node
+   self-fenced (`NodeLeaseExpired`), the required response to an unproven lease.
+   A stall shared by all three points at the RustFS lease store or the VM
+   rather than at Workflow, but this run does not separate them. In 256 groups,
+   seed creations outlived their deadlines (`DeadlineExceeded`, ambiguous); one
+   exhausted its four idempotent setup attempts, and setup stopped. No measured
+   Workflow window ran at 1,024 cells.
+
+### Verification
+
+On `9ede45a86`, before the merge with main:
+
+- The perf executable's application and primitive-node unit tests pass (10 and
+  7 in the two binaries), including the new class, identity, file-key,
+  Workflow-capacity and route-hint tests. All 372 perf Python tests pass (one
+  skipped), including new Workflow batch and ledger-manipulation tests.
+- `cargo format --check`, `cargo check-layout`, `tools/check_native_dependencies.py`
+  and `tools/docs/check.py` pass. Strict Clippy for both perf binaries and all
+  test targets (`--all-features -- -D warnings --force-warn dead_code`) reports
+  nothing in the changed files; its forced `dead_code` warnings are all in
+  existing test-support and library code.
+- `shared_runner_rooted128_enrollment_diagnostics` failed twice at host load
+  20–30: its enrollment deadline elapsed with 98 cells enrolled in group 0. It
+  exercises the runner and counter workload, which this change does not touch;
+  it has not been rerun on a quieter host.
+- Not run: the native test targets, workspace-wide Clippy and
+  `cellar_internal_tests`.
+
+## Not-ready groups wait alone in effect discovery — 2026-11-29
+
+After [the late-alarm change](#late-durable-alarms-under-callback-saturation--2026-11-29)
+every C16 alarm fired inside its window, but at most 160 s late: the remaining
+limit was how fast one node drained a backlog of due native callbacks. One
+discovery turn runs per node at a time. It rotates ready groups and, within a
+group, cells in routing-key order, admitting at most two callbacks per node.
+
+### Where the drain time went
+
+The earlier verification run's C16 batch (image `sha256:8fee8df5…`) gives, per
+node, from its traces and cgroup samples:
+
+| Node | Callbacks | Drain rate | Both slots held | CPU | `NotReady` turns (delay share) | Follower turns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 446 | 2.54/s | 94% | 44% | 415 (21%) | 1,144 |
+| 2 | 256 | 2.70/s | 91% | 39% | 297 (15%) | 3,357 |
+| 3 | 320 | 2.64/s | 95% | 40% | 280 (14%) | 2,895 |
+
+- Each node used under half of its one vCPU and was never throttled, yet both
+  callback slots stayed held. A callback mostly waits for its claim proof and
+  settlement (p50 0.36 s and 0.22 s), so a node drains at roughly its slot
+  count divided by the callback time. Node 1 led seven of the 16 groups and
+  finished last.
+- A `NotReady` turn means a led group still has committed entries applying. It
+  says nothing about the node's other groups, yet it delayed all of them by the
+  100 ms effect interval. On node 1, 77 of these turns began within 5 ms of a
+  callback settling, so the freed slot idled; the node's next turn after them
+  waited 13.6 s in total.
+- Follower turns are cheap. Back-to-back `NotLeader` completions are about
+  0.1 ms apart and never delay the node, so even 3,357 cost well under a second.
+  A publication in the same term cannot make this node the leader, so
+  term-gated rediscovery would be correct. It would, however, have to use the
+  term seen when the turn launched, or it could suppress a newly elected
+  leader's own publications, and it would save no measurable time. Follower
+  rediscovery is unchanged.
+
+### Scheduling change
+
+A `NotReady` turn now defers only its own group. The group returns after the
+effect interval or at its next publication, whichever comes first, and the
+node's next turn starts at once. Its cell cursor stays where the turn found it,
+so the cell it selected keeps its place. A same-position re-registration does
+not cancel the deferral; a group with nothing due waits for its next
+publication; dequeue and removal clear it. If every due group is deferred,
+nothing is ready and the node waits the controller retry interval, so the
+scheduler cannot spin. Every other outcome keeps its earlier scheduling. A
+deferral only changes when a group is examined, so it adds no attempt; claims,
+leases and the retry policy are unchanged.
+
+The first constrained candidate run exposed a loop that the node-wide delay had
+hidden. Near the end of its C4 drain, node 1 admitted callbacks that SQL
+admission then refused as `Overloaded` before their claims: 2,207 refusals on
+18 cells, 1,581 of them for one cell, about 1.3 ms apart. A refusal leaves the
+work due, and its release wakes discovery, so a group whose last due cell is
+refused readmits it at once. The old delay after `NotReady` turns had only
+throttled this by accident. Now, when discovery's native callback is refused
+before its claim, no turn starts for the effect interval of the cell's
+namespace, whatever releases occur meanwhile. Each refused cell is readmitted at
+most once per interval. Refusals are rare outside overload (one to three per
+earlier run), so the pause costs a healthy drain almost nothing.
+
+### Constrained comparison
+
+Each run used this session's own Colima VM (6 vCPU, 12 GiB) and `cell`
+raft-quorum 1,024×64 with 10 s windows, `--continue-after-failure`, callback
+and effect-turn traces, and only C4 and C16, to shorten each attempt. The
+baseline image `sha256:4a202018…` is the late-alarm source `50e98a627`.
+Candidate 1, `sha256:ba67043b…`, is `640e0652c` (the deferral). Candidate 2,
+`sha256:c2c406ea…`, is `7063c83c1`, which adds the refusal pause. Both
+candidates were built with `cargo build -j 4` in their frozen snapshot's
+Dockerfile instead of `-j 1`; the build profile and sources are those commits.
+
+The host was badly overloaded throughout: load 7–57 from other sessions'
+builds, swap up to 42 GB, and every VM disk on one shared USB SSD. Most attempts
+ended when all three nodes self-fenced together, because node-lease renewals to
+the local RustFS exceeded their 1.67 s bound. Others ended when setup
+enrollments were refused as `Overloaded`. Both failures hit baseline and
+candidate attempts alike.
+
+Every recorded alarm batch fired each armed alarm exactly once, with none
+missing, duplicated or pending. ✗ marks a window kept but not qualified, because
+some arm requests ended ambiguous:
+
+| Run | Image | Batch | Armed | Late p50 / p95 / p99 / max | Drain |
+| --- | --- | --- | ---: | --- | ---: |
+| va1 | baseline | C4 | 1,023 ✗ | 1.0 / 11.9 / 18.0 / 26.3 s | 146 s |
+| va2-r2 | baseline | C4 | 1,024 | 2.8 / 31.4 / 55.0 / 106.0 s | 234 s |
+| va2-r2 | baseline | C16 | 1,015 ✗ | 53.5 / 129.9 / 151.2 / 169.3 s | 219 s |
+| vd1 | baseline | C4 | 1,021 ✗ | 0.2 / 2.6 / 6.9 / 23.3 s | 329 s |
+| vc1-r2 | candidate 2 | C4 | 914 ✗ | 1.0 / 6.0 / 11.9 / 17.8 s | 201 s |
+
+Back-to-back C4 pairs, settles per node in the first 60 s of the batch:
+
+| Pair | Baseline | Candidate | Candidate outcome |
+| --- | --- | --- | --- |
+| va1, then vb1 (candidate 1) | 2.10–2.32/s | 2.42–2.62/s | refusal loop, fenced at 928 settles |
+| va2-r2, then vb2 (candidate 1) | 1.92–2.23/s | 3.30–3.48/s | all 1,024 settled in 175 s (baseline 234 s), fenced before the lateness probe |
+| vd1-r2, then vc2 (candidate 2) | 0.90–1.27/s | 0.83–1.07/s | both fenced in the batch |
+
+- The deferral works as intended. After a `NotReady` turn, the next turn
+  started within 50 ms 19–48% of the time on the candidates (vb1, vb2, vc1-r2),
+  against 2–8% on every baseline run (the earlier run3, va1, va2-r2, vd1),
+  where only a callback-release wake could start one.
+- In the first two pairs the candidate settled callbacks faster in the first
+  minute, by about 13% and 60%. In the third, both sides settled about one
+  callback per node per second, as vd1 did when it recorded its batch with
+  both slots held only 15–23% of the time. Those batches were most likely
+  limited by slow arms rather than by draining, so they show no difference.
+- Lateness is not yet qualified. vb2 fenced before the load client read each
+  alarm's firing record, and vc1-r2 armed only 914 C4 and 42 C16 alarms. vd1's
+  arms trickled in at about three per second, so no backlog formed: both slots
+  were held only 15–23% of its batch. The lateness rows above therefore do not
+  compare like with like.
+- More callback slots remain unmeasured at saturation. The baseline 4-slot
+  attempt fenced in its first alarm batch. Three candidate 4-slot attempts
+  failed setup with `Overloaded` enrollments, as baseline 2-slot attempts did
+  at the same time. A later one (vc4) reached its C4 batch and settled
+  1.43–1.58 callbacks per node per second in the first minute, against
+  1.53–1.70 for the 2-slot run just before it. Its retry (vc4-r2) completed a
+  C4 batch of 1,022 alarms at 1.29–1.57 per node per second, but a refused arm
+  ended verification before lateness was recorded. These rates are in the
+  likely arm-limited range of the third pair. Nodes stayed at 35–55% CPU with
+  both slots held, so more slots should raise a saturated drain rate if SQL
+  admission keeps up.
+
+These fences match the failure that #227 later fixed. Each failed renewal
+started with normal headroom, waited out its whole bound for storage, and all
+three nodes failed within the same second. The lease pool's connection was
+driven by the saturated host runtime, and #227 now renews node leases on a
+dedicated thread. Every image here predates that fix. Outputs stay in the
+session VM's run directories, not in this tree. Repeat the comparison,
+including `--max-callbacks 4`, on a base that includes #227, and preferably on
+an unshared host, before claiming lower C4 or C16 lateness.
+
+### Checks for this change
+
+The change was developed on #210's head `50e98a627` and rebased onto main
+without conflicts in code; the rebased code is identical to `7063c83c1`.
+`cargo format --check`, `cargo check-layout`, `check_native_dependencies.py`
+and `tools/docs/check.py` pass on the rebased branch. On `7063c83c1`, the
+effect-scheduler unit tests pass (14, seven of them new and one rewritten), as
+do the `cell_groups` (188) and native-work, Raft-effect and consensus (137)
+library tests. Strict Clippy (`-D warnings --force-warn dead_code`) passes for
+`cellar` with all targets and features on `640e0652c`, and for its library and
+library tests on `7063c83c1`. On `640e0652c`, `native_cell_groups_effects`
+passed all 11 non-RustFS tests. Not run: RustFS variants, workspace-wide
+Clippy and `cellar_internal_tests`.

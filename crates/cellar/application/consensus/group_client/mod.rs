@@ -310,6 +310,12 @@ impl RaftCells {
             .transport
             .install_group_fleet_gateway(&service)
             .map_err(|_| CellGroupControllerError::Invalid("fleet metadata gateway"))?;
+        // Leader-to-owner session exchanges reach this process's transports.
+        service
+            .handle
+            .core
+            .transport
+            .install_session_owner(&crate::asyncrt::services().websockets().shared());
         Ok(service)
     }
 
@@ -318,6 +324,11 @@ impl RaftCells {
             handle,
             lifetime: None,
         }
+    }
+
+    /// The Raft transport this service routes through.
+    pub(crate) fn transport(&self) -> &crate::raft::transport::RaftTransport {
+        &self.handle.core.transport
     }
 
     pub(crate) fn uses_transport(&self, transport: &crate::raft::transport::RaftTransport) -> bool {

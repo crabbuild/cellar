@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "9685b5153b15258bccb04bd47b466a68545e2d178e25f93feade7d3c083b3ecb",
-    "crates/cellar/application/mod.rs": "6dc6902588bd31cd28ae9cb7906cbbba45354b4613fdba24c3d3bcfbc98ad061"
+    "crates/cellar/application/mod.rs": "2a307f0734be983637404402ef042c7029f0bf24a3d19ff5d6ab95fc43338e4b"
   },
   "entries": [
     {
@@ -682,10 +682,11 @@
         "crates/cellar/storage/sqlite/websocket_sessions.rs",
         "crates/cellar/transport/websocket/shared.rs",
         "crates/cellar/application/consensus/native_websocket.rs",
-        "crates/cellar/node/network/shared_websocket.rs"
+        "crates/cellar/node/network/shared_websocket.rs",
+        "crates/cellar/durability/raft/session_transport.rs"
       ],
       "schemas": [
-        "Replicated shared-group session rows and auto-response pair in the private Raft image; transports remain node-local"
+        "Replicated shared-group session rows naming the owner process and token hash, per-owner probe failures and the auto-response pair in the private Raft image; transports remain with the owner process"
       ],
       "bindings": [
         "WebSocket ingress and current connection owner"
@@ -698,9 +699,9 @@
         "axum"
       ],
       "permission": "Socket and activation ownership",
-      "proof": "Outbound frames wait for a framework checkpoint of the invocation's writes at the namespace minimum and a current leader-term fence",
-      "ordering": "Connection callbacks, tags, attachments and auto-responses",
-      "recovery": "Increment 1 closes leader-local sessions with 1012 on ownership change; clients reconnect and the new term purges stale rows",
+      "proof": "Owners prepare each output batch before a framework checkpoint proves the invocation's writes at the namespace minimum; release follows only under a current leader-term fence",
+      "ordering": "Connection callbacks, tags, attachments and auto-responses; output in staged order or the session closes",
+      "recovery": "Sessions survive leader moves; owners refuse older terms and close sessions whose batch outcome is unknowable; lease probes mark a lost owner's rows and the current leader runs their 1006 close callbacks",
       "case": "primitives_websocket_reconnect_and_stale_owner",
       "refusals": {}
     },
@@ -1034,7 +1035,9 @@
         "cellar::sdk::loader::Worker::dispose",
         "cellar::sdk::sockets::Socket",
         "cellar::sdk::streams::http_byte_stream",
-        "cellar::sdk::html_rewriter::HtmlRewriter"
+        "cellar::sdk::html_rewriter::HtmlRewriter",
+        "cellar::sdk::html_rewriter::HtmlRewriter::transform",
+        "cellar::sdk::Context::block_concurrency_while"
       ],
       "owners": [
         "crates/cellar/application/mod.rs",
@@ -1048,7 +1051,9 @@
         "crates/cellar/application/facets.rs",
         "crates/cellar/application/sockets.rs",
         "crates/cellar/application/streams.rs",
-        "crates/cellar/application/html_rewriter/mod.rs"
+        "crates/cellar/application/html_rewriter/mod.rs",
+        "crates/cellar/application/concurrency.rs",
+        "crates/cellar/application/concurrency_shared.rs"
       ],
       "schemas": [],
       "bindings": [
@@ -1063,7 +1068,7 @@
       ],
       "permission": "Invocation, loader and resource policy",
       "proof": "Disposable resources do not imply durability",
-      "ordering": "Streaming, cancellation and ownership",
+      "ordering": "Streaming, cancellation and ownership; critical sections hold the cell writer as joined invocation work",
       "recovery": "Recreate disposable resources and join old owners",
       "case": "primitives_stateless_bindings_and_ephemeral_resources",
       "refusals": {}

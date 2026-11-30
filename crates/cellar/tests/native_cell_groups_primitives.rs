@@ -180,7 +180,7 @@ async fn rustfs_axum_stateless_enrollment_timeout_retains_creation_identity() ->
 mod websocket_sessions;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shared_group_websocket_sessions_fence_their_leader_term() -> Result<()> {
+async fn shared_group_websocket_sessions_survive_leader_moves() -> Result<()> {
     websocket_sessions::qualify().await
 }
 
@@ -3660,4 +3660,18 @@ async fn ordinary_assets_use_shared_quorum_and_retained_receipts() -> Result<()>
 #[ignore = "requires isolated real RustFS"]
 async fn rustfs_ordinary_assets_use_shared_quorum_and_retained_receipts() -> Result<()> {
     shared_assets::qualify(true).await
+}
+
+#[path = "support/cell_group_auxiliary.rs"]
+mod auxiliary;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_critical_sections_and_html_rewriting_hold_the_cell_writer() -> Result<()> {
+    auxiliary::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_shared_critical_sections_and_html_rewriting_hold_the_cell_writer() -> Result<()> {
+    auxiliary::qualify(true).await
 }

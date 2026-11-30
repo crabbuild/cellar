@@ -1,32 +1,73 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Shared-group WebSocket sessions: replicated rows, staged frames and the
-//! release gate. Rows live in the private Raft image; transports stay with the
-//! node-local session owner. A frame leaves only after a framework checkpoint
-//! proves the invocation's preceding writes and its leader term is current.
-//! See `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
+//! Shared-group WebSocket sessions: replicated rows, staged output, two-phase
+//! delivery and lease probes. Rows live in the private Raft image; transports
+//! stay with the ingress process that owns them. A frame reaches a client only
+//! after its owner prepared it, a framework checkpoint proved the invocation's
+//! writes, and the executing leader term is still current. See
+//! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
 use super::{consensus::CommandFailure, Context};
+use crate::raft::cell_groups::CellActivationFence;
 use crate::storage::websocket_sessions::{self as rows, SessionRow};
 use crate::ws_registry::WsOut;
-use crate::ws_shared::{SessionFence, SessionKey};
+use crate::ws_shared::{Action, Batch, Outcome, Owner, SessionKey, Term};
 use anyhow::{ensure, Result};
 use rand::RngCore as _;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+/// How often the cell's current leader probes each session owner.
+pub(crate) const PROBE_INTERVAL_MS: i64 = 10_000;
+/// Consecutive failed probes after which an owner's sessions are lost.
+pub(crate) const LOST_AFTER_FAILURES: u32 = 3;
+/// The framework work reason that runs session leases.
+pub(crate) const LEASE_REASON: &str = "websocket-lease";
+/// The longest one leader-to-owner exchange may take.
+const EXCHANGE_MS: u64 = 5_000;
+
+/// The leader replica executing this invocation.
+#[derive(Clone)]
+pub(crate) struct Leader {
+    pub fence: Arc<CellActivationFence>,
+    pub term: Term,
+}
+
+impl Leader {
+    pub(crate) fn new(fence: CellActivationFence) -> Self {
+        let term = Term {
+            group: crate::ws_shared::group_digest(&fence.replica().scope),
+            term: fence.leader_term(),
+        };
+        Self {
+            fence: Arc::new(fence),
+            term,
+        }
+    }
+}
+
+/// An upgrade fetch's reservation nonce and descriptor.
+#[derive(Clone, Copy)]
+pub(crate) struct Upgrade {
+    pub nonce: [u8; 16],
+    pub owner: Owner,
+    pub token: [u8; 32],
+}
 
 /// The executing invocation's session scope, installed by the shared-group
 /// command before application code runs.
 #[derive(Clone)]
 pub(crate) struct Scope {
     pub cell: [u8; 32],
-    pub owner: [u8; 32],
-    pub fence: Arc<dyn SessionFence>,
-    /// The ingress nonce of an upgrade fetch reserved on this node.
-    pub upgrade: Option<[u8; 16]>,
+    pub leader: Leader,
+    /// This process as a session owner.
+    pub local: Owner,
+    pub upgrade: Option<Upgrade>,
 }
 
 #[derive(Default)]
 struct Staged {
     frames: Vec<(u64, WsOut)>,
+    bytes: usize,
     opened: Option<u64>,
     auto_response: Option<Option<(String, String)>>,
 }
@@ -36,6 +77,14 @@ struct Staged {
 pub(crate) struct Invocation {
     scope: Mutex<Option<Scope>>,
     staged: Mutex<Staged>,
+}
+
+/// One exchange's result, distinguishing an owner whose process is gone.
+enum Delivery {
+    Outcome(Outcome),
+    /// Another process now holds the owner's node: its transports are gone.
+    Gone,
+    Failed,
 }
 
 pub(crate) fn install(context: &Context, scope: Scope) {
@@ -65,11 +114,17 @@ fn key(scope: &Scope, id: u64) -> SessionKey {
     }
 }
 
-fn opened(context: &Context) -> Option<u64> {
-    context.state.shared_websocket.staged.lock().unwrap().opened
+fn shared() -> Arc<crate::ws_shared::SharedSessions> {
+    crate::asyncrt::services().websockets().shared()
 }
 
-/// Allocate a server id that no live session of this cell uses.
+fn arm_lease(due: i64) -> Result<()> {
+    crate::storage::raft_native_work(|db| {
+        crate::application::consensus::native_work::arm_maintenance(db, LEASE_REASON, due)
+    })
+}
+
+/// Allocate a server id that no session row of this cell uses.
 pub(crate) fn new_id(context: &Context) -> Result<u64> {
     scope(context)?;
     let mut rng = crate::asyncrt::rng("shared-websocket-id");
@@ -82,31 +137,19 @@ pub(crate) fn new_id(context: &Context) -> Result<u64> {
     Err(CommandFailure::Overloaded.into())
 }
 
-/// A row is live for this invocation when its owner is the executing leader
-/// term and the node still holds its transport, or this upgrade is opening it.
-fn live(context: &Context, scope: &Scope, row: &SessionRow) -> bool {
-    row.owner == scope.owner
-        && (opened(context) == Some(row.id)
-            || crate::asyncrt::services()
-                .websockets()
-                .shared()
-                .owns(&key(scope, row.id), &scope.owner))
-}
-
+/// A live row of this cell, wherever its owner is.
 pub(crate) fn load(context: &Context, id: u64) -> Result<Option<SessionRow>> {
-    let scope = scope(context)?;
-    Ok(rows::load(id)?.filter(|row| live(context, &scope, row)))
+    scope(context)?;
+    Ok(rows::load(id)?.filter(|row| !row.lost))
 }
 
 pub(crate) fn list(context: &Context, tag: Option<&str>) -> Result<Vec<SessionRow>> {
-    let scope = scope(context)?;
-    Ok(rows::list(&scope.owner, tag)?
-        .into_iter()
-        .filter(|row| live(context, &scope, row))
-        .collect())
+    scope(context)?;
+    rows::list(tag)
 }
 
-/// Accept the one hibernatable server socket of an upgrade fetch.
+/// Accept the one hibernatable server socket of an upgrade fetch. The row
+/// names the ingress process that will hold the transport.
 pub(crate) fn accept(
     context: &Context,
     id: u64,
@@ -114,10 +157,9 @@ pub(crate) fn accept(
     attachment: Option<Vec<u8>>,
 ) -> Result<()> {
     let scope = scope(context)?;
-    ensure!(
-        scope.upgrade.is_some(),
-        "shared-group WebSockets are accepted only by an upgrade fetch"
-    );
+    let upgrade = scope.upgrade.ok_or_else(|| {
+        anyhow::anyhow!("shared-group WebSockets are accepted only by an upgrade fetch")
+    })?;
     let mut staged = context.state.shared_websocket.staged.lock().unwrap();
     ensure!(
         staged.opened.is_none_or(|opened| opened == id),
@@ -128,51 +170,52 @@ pub(crate) fn accept(
     }
     rows::open(&SessionRow {
         id,
-        owner: scope.owner,
+        owner: upgrade.owner,
+        token: upgrade.token,
         protocol: String::new(),
         tags,
         attachment,
         opened_ms: crate::asyncrt::wall_ms(),
+        lost: false,
     })?;
+    arm_lease(crate::asyncrt::wall_ms().saturating_add(PROBE_INTERVAL_MS))?;
     staged.opened = Some(id);
     Ok(())
 }
 
-/// Stage one outbound frame behind this invocation's release gate.
+/// Stage one outbound frame behind this invocation's delivery gate.
 pub(crate) fn stage(context: &Context, id: u64, frame: WsOut) -> Result<()> {
-    let scope = scope(context)?;
+    scope(context)?;
     ensure!(
-        rows::load(id)?.is_some_and(|row| live(context, &scope, &row)),
-        "WebSocket is not open in this leader term"
+        rows::load(id)?.is_some_and(|row| !row.lost),
+        "WebSocket is not open"
     );
-    context
-        .state
-        .shared_websocket
-        .staged
-        .lock()
-        .unwrap()
-        .frames
-        .push((id, frame));
+    let mut staged = context.state.shared_websocket.staged.lock().unwrap();
+    let bytes = staged
+        .bytes
+        .saturating_add(crate::ws_shared::frame_bytes(&frame));
+    ensure!(
+        bytes <= crate::ws_shared::MAX_BATCH_BYTES,
+        CommandFailure::Overloaded
+    );
+    staged.bytes = bytes;
+    staged.frames.push((id, frame));
     Ok(())
 }
 
 pub(crate) fn set_attachment(context: &Context, id: u64, attachment: &[u8]) -> Result<()> {
-    let scope = scope(context)?;
-    ensure!(
-        rows::load(id)?.is_some_and(|row| live(context, &scope, &row)),
-        "WebSocket is not open in this leader term"
-    );
-    rows::set_attachment(id, &scope.owner, Some(attachment))
+    scope(context)?;
+    rows::set_attachment(id, Some(attachment))
 }
 
 /// Record the subprotocol the upgrade response negotiated.
 pub(crate) fn set_protocol(context: &Context, id: u64, protocol: &str) -> Result<()> {
-    let scope = scope(context)?;
+    scope(context)?;
     ensure!(
-        opened(context) == Some(id),
+        context.state.shared_websocket.staged.lock().unwrap().opened == Some(id),
         "only the opening upgrade negotiates a WebSocket protocol"
     );
-    rows::set_protocol(id, &scope.owner, protocol)
+    rows::set_protocol(id, protocol)
 }
 
 pub(crate) fn auto_response(context: &Context) -> Result<Option<(String, String)>> {
@@ -206,46 +249,147 @@ pub(crate) fn set_auto_response(context: &Context, pair: Option<(String, String)
     Ok(())
 }
 
+/// The owner's latest reported auto-response time for a session.
 pub(crate) fn auto_response_timestamp(context: &Context, id: u64) -> Result<Option<f64>> {
     let scope = scope(context)?;
-    Ok(crate::asyncrt::services()
-        .websockets()
-        .shared()
-        .auto_response_timestamp(&key(&scope, id)))
+    let Some(row) = rows::load(id)?.filter(|row| !row.lost) else {
+        return Ok(None);
+    };
+    let sessions = shared();
+    Ok(if row.owner == scope.local {
+        sessions.auto_response_at(&key(&scope, id))
+    } else {
+        sessions.observed(&key(&scope, id))
+    })
 }
 
-/// Delete rows that an earlier leader term accepted, and rows of this term
-/// whose transports this node no longer holds. Either transport is gone; the
-/// deletion commits with this invocation through consensus.
-pub(crate) fn purge_stale(context: &Context) -> Result<()> {
+/// Whether an inbound event may enter the handler: the row is live and the
+/// event presents the token whose hash the row stores.
+pub(crate) fn admit_event(
+    context: &Context,
+    session: u64,
+    token: &[u8; 32],
+    auto_response_at: Option<f64>,
+) -> Result<bool> {
     let scope = scope(context)?;
-    rows::purge_stale(&scope.owner)?;
-    let live = crate::asyncrt::services()
-        .websockets()
-        .shared()
-        .live_ids(&scope.cell, &scope.owner);
-    rows::purge_lost(&scope.owner, &live)?;
-    Ok(())
-}
-
-/// Whether an inbound event may enter the handler: the row is owned by this
-/// leader term and this node's transport presented the session's token.
-pub(crate) fn admit_event(context: &Context, id: u64, token: &[u8; 32]) -> Result<bool> {
-    let scope = scope(context)?;
-    let sessions = crate::asyncrt::services().websockets().shared();
-    Ok(rows::load(id)?.is_some_and(|row| row.owner == scope.owner)
-        && sessions.authenticates(&key(&scope, id), &scope.owner, token))
+    let admitted = rows::load(session)?
+        .is_some_and(|row| !row.lost && row.token == crate::ws_shared::token_hash(token));
+    if admitted {
+        shared().observe(key(&scope, session), auto_response_at);
+    }
+    Ok(admitted)
 }
 
 /// Remove a closed session's row after its close callback returned.
 pub(crate) fn remove(context: &Context, id: u64) -> Result<()> {
-    scope(context)?;
+    let scope = scope(context)?;
     rows::remove(id)?;
+    shared().forget(&key(&scope, id));
     Ok(())
 }
 
-/// Release staged frames after the handler returned successfully. A failed
-/// proof closes the cell's local sessions with 1011; a revoked term with 1012.
+async fn exchange(scope: &Scope, owner: &Owner, action: Action, deadline: u64) -> Delivery {
+    if owner == &scope.local {
+        return Delivery::Outcome(shared().apply(scope.cell, scope.leader.term, action));
+    }
+    let attempt = async {
+        let identity = crate::ws_shared::owner_identity(owner)?;
+        let cells = crate::asyncrt::services()
+            .raft_lifecycle()
+            .application_service()?;
+        let replica = scope.leader.fence.replica().clone();
+        Ok::<_, anyhow::Error>(
+            cells
+                .transport()
+                .session_exchange(
+                    crate::raft::transport::SessionSource {
+                        leader: &replica,
+                        schema: scope.leader.fence.schema_digest(),
+                        term: scope.leader.term.term,
+                        cell: scope.cell,
+                    },
+                    &identity,
+                    action,
+                    deadline,
+                )
+                .await,
+        )
+    };
+    match attempt.await {
+        Ok(Ok(outcome)) => Delivery::Outcome(outcome),
+        Ok(Err(crate::raft::transport::TransportError::StalePeer)) => Delivery::Gone,
+        Ok(Err(error)) => {
+            tracing::debug!(target: "cellar::websocket::shared", ?error, "session exchange failed");
+            Delivery::Failed
+        }
+        Err(error) => {
+            tracing::debug!(target: "cellar::websocket::shared", %error, "session exchange unavailable");
+            Delivery::Failed
+        }
+    }
+}
+
+fn exchange_deadline() -> u64 {
+    crate::asyncrt::mono_ms().saturating_add(EXCHANGE_MS)
+}
+
+fn batch_id() -> u64 {
+    let mut rng = crate::asyncrt::rng("shared-websocket-batch");
+    loop {
+        let id = rng.next_u64();
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Abort prepared batches, best effort. A lost abort leaves its batch pending,
+/// and the owner closes its targets when it cannot learn the outcome.
+async fn abort(scope: &Scope, prepared: &[(Owner, u64)], close: Option<u16>) {
+    let deadline = exchange_deadline();
+    futures_util::future::join_all(
+        prepared
+            .iter()
+            .map(|(owner, id)| exchange(scope, owner, Action::Abort(*id, close), deadline)),
+    )
+    .await;
+}
+
+/// Group staged output per owner, in staged order.
+fn batches(scope: &Scope, staged: Staged) -> Result<BTreeMap<Owner, Batch>> {
+    let mut batches: BTreeMap<Owner, Batch> = BTreeMap::new();
+    if let (Some(id), Some(upgrade)) = (staged.opened, scope.upgrade) {
+        batches
+            .entry(upgrade.owner)
+            .or_default()
+            .opens
+            .push((id, upgrade.nonce));
+    }
+    let mut owners: HashMap<u64, Option<Owner>> = HashMap::new();
+    for (id, frame) in staged.frames {
+        let owner = match owners.get(&id) {
+            Some(owner) => *owner,
+            None => {
+                let owner = rows::load(id)?.filter(|row| !row.lost).map(|row| row.owner);
+                owners.insert(id, owner);
+                owner
+            }
+        };
+        // A session closed later in this invocation drops its output.
+        if let Some(owner) = owner {
+            batches.entry(owner).or_default().frames.push((id, frame));
+        }
+    }
+    if let Some(pair) = staged.auto_response {
+        for (owner, _) in rows::owners()? {
+            batches.entry(owner).or_default().auto_response = Some(pair.clone());
+        }
+    }
+    Ok(batches)
+}
+
+/// Deliver staged output after the handler returned successfully. Owners
+/// prepare it before the proof and deliver it after; see the module docs.
 pub(crate) async fn release(context: &Context) -> Result<()> {
     let Some(scope) = context.state.shared_websocket.scope.lock().unwrap().clone() else {
         return Ok(());
@@ -254,33 +398,122 @@ pub(crate) async fn release(context: &Context) -> Result<()> {
     if staged.frames.is_empty() && staged.opened.is_none() && staged.auto_response.is_none() {
         return Ok(());
     }
-    let sessions = crate::asyncrt::services().websockets().shared();
-    if let Err(error) = context.storage()?.confirm_checkpoint().await {
-        sessions.close_cell(&scope.cell, 1011, "durability unproven");
-        return Err(error);
-    }
-    if !scope.fence.current() {
-        sessions.close_cell(&scope.cell, 1012, "service restart");
-        return Err(CommandFailure::Unavailable.into());
-    }
-    if let (Some(id), Some(nonce)) = (staged.opened, scope.upgrade) {
-        sessions.install(nonce, key(&scope, id), scope.owner, scope.fence.clone())?;
-        // A new transport starts from the replicated pair this term observes.
-        sessions.set_auto_response(scope.cell, rows::auto_response()?);
-    }
-    if let Some(pair) = staged.auto_response {
-        sessions.set_auto_response(scope.cell, pair);
-    }
-    let mut batches: Vec<(u64, Vec<WsOut>)> = Vec::new();
-    for (id, frame) in staged.frames {
-        match batches.iter_mut().find(|(batch, _)| *batch == id) {
-            Some((_, frames)) => frames.push(frame),
-            None => batches.push((id, vec![frame])),
+    let deadline = exchange_deadline();
+    let prepares = batches(&scope, staged)?
+        .into_iter()
+        .filter(|(_, batch)| !batch.is_empty())
+        .map(|(owner, batch)| {
+            let id = batch_id();
+            let targets = batch.targets();
+            let scope = &scope;
+            async move {
+                let delivery = exchange(scope, &owner, Action::Prepare(id, batch), deadline).await;
+                (owner, id, targets, delivery)
+            }
+        });
+    let mut prepared = Vec::new();
+    let mut lost = Vec::new();
+    let mut stale = false;
+    for (owner, id, targets, delivery) in futures_util::future::join_all(prepares).await {
+        match delivery {
+            Delivery::Outcome(Outcome::Prepared | Outcome::Released) => prepared.push((owner, id)),
+            Delivery::Outcome(Outcome::Stale) => stale = true,
+            _ => lost.extend(targets),
         }
     }
-    for (id, frames) in batches {
-        // A session that closed meanwhile simply drops its released frames.
-        let _ = sessions.deliver(&key(&scope, id), &scope.owner, frames);
+    if stale {
+        // A newer leader already reached an owner; this term cannot commit.
+        abort(&scope, &prepared, None).await;
+        return Err(CommandFailure::Unavailable.into());
     }
+    if !lost.is_empty() {
+        // The committed state never lists a session that may have missed
+        // committed output; the lease runs its close callback.
+        rows::mark_lost(&lost)?;
+        arm_lease(crate::asyncrt::wall_ms())?;
+    }
+    if let Err(error) = context.storage()?.confirm_checkpoint().await {
+        abort(&scope, &prepared, Some(1011)).await;
+        return Err(error);
+    }
+    if !scope.leader.fence.term_current() {
+        abort(&scope, &prepared, Some(1012)).await;
+        return Err(CommandFailure::Unavailable.into());
+    }
+    let deadline = exchange_deadline();
+    futures_util::future::join_all(
+        prepared
+            .iter()
+            .map(|(owner, id)| exchange(&scope, owner, Action::Release(*id), deadline)),
+    )
+    .await;
     Ok(())
+}
+
+/// Probe every owner with its live rows. Rows a reachable owner does not hold,
+/// rows of a replaced process and rows of an owner that failed too many
+/// probes become lost. Returns the lowest lost session awaiting its callback.
+pub(crate) async fn lease(context: &Context) -> Result<Option<u64>> {
+    let scope = scope(context)?;
+    let owners = rows::owners()?;
+    let pair = rows::auto_response()?;
+    let deadline = exchange_deadline();
+    let probes = owners.iter().map(|(owner, ids)| {
+        exchange(
+            &scope,
+            owner,
+            Action::Probe(ids.clone(), pair.clone()),
+            deadline,
+        )
+    });
+    let sessions = shared();
+    for ((owner, ids), delivery) in owners
+        .iter()
+        .zip(futures_util::future::join_all(probes).await)
+    {
+        match delivery {
+            Delivery::Outcome(Outcome::Held(held)) => {
+                rows::record_probe(owner, true)?;
+                let held: HashSet<u64> = held
+                    .into_iter()
+                    .map(|(id, at)| {
+                        sessions.observe(key(&scope, id), at);
+                        id
+                    })
+                    .collect();
+                let missing: Vec<u64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !held.contains(id))
+                    .collect();
+                rows::mark_lost(&missing)?;
+            }
+            Delivery::Outcome(Outcome::Stale) => {
+                // A newer leader already reached this owner.
+                return Err(CommandFailure::Unavailable.into());
+            }
+            Delivery::Gone => {
+                rows::mark_owner_lost(owner)?;
+            }
+            Delivery::Outcome(_) | Delivery::Failed => {
+                if rows::record_probe(owner, false)? >= LOST_AFTER_FAILURES {
+                    rows::mark_owner_lost(owner)?;
+                }
+            }
+        }
+    }
+    rows::next_lost()
+}
+
+/// Re-arm the lease after one lease command: at once while a lost session
+/// awaits its callback, after the probe interval while sessions remain.
+pub(crate) fn rearm_lease() -> Result<()> {
+    let now = crate::asyncrt::wall_ms();
+    if rows::next_lost()?.is_some() {
+        arm_lease(now)
+    } else if rows::any()? {
+        arm_lease(now.saturating_add(PROBE_INTERVAL_MS))
+    } else {
+        Ok(())
+    }
 }

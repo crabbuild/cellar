@@ -11,76 +11,96 @@ fn database() -> Result<Connection> {
 fn row(id: u64, owner: u8, tags: &[&str]) -> SessionRow {
     SessionRow {
         id,
-        owner: [owner; 32],
+        owner: [owner; 48],
+        token: [id as u8; 32],
         protocol: "chat".into(),
         tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
         attachment: None,
         opened_ms: 7,
+        lost: false,
     }
 }
 
+fn ids(rows: &[SessionRow]) -> Vec<u64> {
+    rows.iter().map(|row| row.id).collect()
+}
+
 #[test]
-fn sessions_are_owned_by_their_leader_term_and_listed_by_tag() -> Result<()> {
+fn sessions_of_every_owner_are_listed_by_tag() -> Result<()> {
     let db = database()?;
     assert!(load_in(&db, 1)?.is_none());
-    assert!(list_in(&db, &[1; 32], None)?.is_empty());
+    assert!(list_in(&db, None)?.is_empty());
     open_in(&db, &row(5, 1, &["room", "a"]))?;
     open_in(&db, &row(3, 1, &["room"]))?;
     open_in(&db, &row(9, 2, &["room"]))?;
     assert!(open_in(&db, &row(5, 1, &[])).is_err(), "duplicate id");
-    let live: Vec<u64> = list_in(&db, &[1; 32], None)?.iter().map(|r| r.id).collect();
-    assert_eq!(live, [3, 5], "other terms are skipped and ids are ordered");
-    let tagged: Vec<u64> = list_in(&db, &[1; 32], Some("a"))?
-        .iter()
-        .map(|r| r.id)
-        .collect();
-    assert_eq!(tagged, [5]);
-    assert_eq!(load_in(&db, 9)?.unwrap().owner, [2; 32]);
+    assert_eq!(
+        ids(&list_in(&db, None)?),
+        [3, 5, 9],
+        "a leader lists sessions of every owner in id order"
+    );
+    assert_eq!(ids(&list_in(&db, Some("a"))?), [5]);
+    let loaded = load_in(&db, 9)?.unwrap();
+    assert_eq!((loaded.owner, loaded.token), ([2; 48], [9; 32]));
+    assert_eq!(
+        owners_in(&db)?,
+        [([1; 48], vec![3, 5]), ([2; 48], vec![9])],
+        "lease probes group live ids by owner"
+    );
     check_schema(&db)?;
     Ok(())
 }
 
 #[test]
-fn attachments_require_the_current_owner_and_stale_rows_purge() -> Result<()> {
+fn lost_sessions_leave_listings_and_refuse_updates() -> Result<()> {
     let db = database()?;
     open_in(&db, &row(5, 1, &[]))?;
     open_in(&db, &row(6, 2, &[]))?;
-    set_attachment_in(&db, 5, &[1; 32], Some(b"state"))?;
+    open_in(&db, &row(7, 2, &[]))?;
+    set_attachment_in(&db, 5, Some(b"state"))?;
     assert_eq!(
         load_in(&db, 5)?.unwrap().attachment.as_deref(),
         Some(&b"state"[..])
     );
-    assert!(
-        set_attachment_in(&db, 6, &[1; 32], Some(b"x")).is_err(),
-        "a newer term cannot adopt a stale session"
-    );
     let oversized = vec![0; MAX_ATTACHMENT_BYTES + 1];
-    assert!(set_attachment_in(&db, 5, &[1; 32], Some(&oversized)).is_err());
-    assert!(stale_in(&db, &[1; 32])?);
-    assert_eq!(purge_stale_in(&db, &[1; 32])?, 1);
-    assert!(!stale_in(&db, &[1; 32])?);
-    assert!(load_in(&db, 6)?.is_none());
+    assert!(set_attachment_in(&db, 5, Some(&oversized)).is_err());
+    assert_eq!(mark_lost_in(&db, &[6, 6, 99])?, 1, "each live row once");
+    assert!(load_in(&db, 6)?.unwrap().lost);
+    assert!(
+        set_attachment_in(&db, 6, Some(b"x")).is_err(),
+        "a lost session cannot be updated"
+    );
+    assert!(set_protocol_in(&db, 6, "chat").is_err());
+    assert_eq!(ids(&list_in(&db, None)?), [5, 7]);
+    assert_eq!(mark_owner_lost_in(&db, &[2; 48])?, 1);
+    assert_eq!(owners_in(&db)?, [([1; 48], vec![5])]);
+    assert_eq!(next_lost_in(&db)?, Some(6));
+    assert!(remove_in(&db, 6)?);
+    assert_eq!(next_lost_in(&db)?, Some(7));
+    assert!(remove_in(&db, 7)?);
+    assert_eq!(next_lost_in(&db)?, None);
+    assert!(any_in(&db)?);
     assert!(remove_in(&db, 5)?);
     assert!(!remove_in(&db, 5)?);
+    assert!(!any_in(&db)?);
     Ok(())
 }
 
 #[test]
-fn rows_without_a_live_transport_are_purged() -> Result<()> {
+fn probe_failures_count_until_a_success_or_the_last_session() -> Result<()> {
     let db = database()?;
-    for id in [1, 2, 3] {
-        open_in(&db, &row(id, 1, &[]))?;
-    }
-    open_in(&db, &row(4, 2, &[]))?;
-    let live: std::collections::HashSet<u64> = [2].into();
-    assert!(lost_in(&db, &[1; 32], &live)?);
-    assert_eq!(purge_lost_in(&db, &[1; 32], &live)?, 2);
-    assert!(!lost_in(&db, &[1; 32], &live)?);
-    let remaining: Vec<u64> = list_in(&db, &[1; 32], None)?.iter().map(|r| r.id).collect();
-    assert_eq!(remaining, [2]);
+    open_in(&db, &row(1, 1, &[]))?;
+    assert!(!failing_in(&db, &[1; 48])?);
+    assert_eq!(record_probe_in(&db, &[1; 48], false)?, 1);
+    assert_eq!(record_probe_in(&db, &[1; 48], false)?, 2);
+    assert!(failing_in(&db, &[1; 48])?);
+    assert_eq!(record_probe_in(&db, &[1; 48], true)?, 0);
+    assert!(!failing_in(&db, &[1; 48])?);
+    assert_eq!(record_probe_in(&db, &[1; 48], false)?, 1);
+    assert!(remove_in(&db, 1)?);
     assert!(
-        load_in(&db, 4)?.is_some(),
-        "another owner's rows are not this purge's"
+        !failing_in(&db, &[1; 48])?,
+        "an owner without sessions keeps no probe history"
     );
     Ok(())
 }
@@ -98,6 +118,9 @@ fn bounds_refuse_before_any_write() -> Result<()> {
     let mut empty_tag = row(1, 1, &[]);
     empty_tag.tags = vec![String::new()];
     assert!(open_in(&db, &empty_tag).is_err());
+    let mut lost = row(1, 1, &[]);
+    lost.lost = true;
+    assert!(open_in(&db, &lost).is_err(), "a new session is live");
     assert!(
         open_in(&db, &row(0, 1, &[])).is_err(),
         "zero is not a session id"
@@ -141,7 +164,7 @@ fn auto_response_pairs_are_replicated_and_bounded() -> Result<()> {
 fn incomplete_or_corrupt_inventories_refuse_activation() -> Result<()> {
     let db = database()?;
     open_in(&db, &row(5, 1, &[]))?;
-    db.execute_batch("DROP TABLE __sys_raft_ws_auto_response")?;
+    db.execute_batch("DROP TABLE __sys_raft_ws_owners")?;
     assert!(check_schema(&db).is_err(), "a partial schema refuses");
     let db = database()?;
     open_in(&db, &row(5, 1, &[]))?;
@@ -150,5 +173,10 @@ fn incomplete_or_corrupt_inventories_refuse_activation() -> Result<()> {
         [],
     );
     assert!(corrupt.is_err(), "column checks reject a short owner");
+    let corrupt = db.execute("UPDATE __sys_raft_ws_sessions SET lost=2 WHERE id=5", []);
+    assert!(
+        corrupt.is_err(),
+        "column checks reject an invalid lost flag"
+    );
     Ok(())
 }

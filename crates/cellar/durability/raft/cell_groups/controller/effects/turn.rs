@@ -42,35 +42,37 @@ impl std::fmt::Display for Error {
     }
 }
 
-/// Node scheduling after one completed turn.
+/// Scheduling after one completed turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct AfterTurn {
+pub(super) enum AfterTurn {
+    /// The turn executed work: start the next turn at once.
+    Continue,
+    /// Drop the group from discovery until its next synced publication; the
+    /// node's next turn starts at once.
+    Dequeue,
+    /// Only this group waits the effect interval, or less if it publishes
+    /// again first, and its cell cursor stays put; the node's next turn starts
+    /// at once.
+    Defer,
     /// Wait the effect interval before the node's next turn.
-    pub delay: bool,
-    /// Drop the group from discovery until its next synced publication.
-    pub dequeue: bool,
+    Delay,
 }
 
 /// Only a group's leader executes effects. A follower turn proves only that
 /// nothing is runnable on this replica, so it must not delay the groups this
 /// node leads or keep rediscovering the same group. Followers apply every
 /// committed entry, and a new leader applies its own term entry, so the next
-/// synced publication observes the group again. Other failures keep the
-/// node-wide backoff; productive turns continue immediately.
+/// synced publication observes the group again. A led group that is not ready,
+/// usually because committed entries are still applying, proves nothing about
+/// the node's other groups, so it waits alone. Its cell cursor stays where the
+/// turn found it, so the cell it selected keeps its place. Other failures keep
+/// the node-wide backoff; productive turns continue immediately.
 pub(super) fn after_turn(result: &Result<bool, Error>) -> AfterTurn {
     match result {
-        Ok(true) => AfterTurn {
-            delay: false,
-            dequeue: false,
-        },
-        Err(Error::Runtime(RuntimeError::NotLeader)) => AfterTurn {
-            delay: false,
-            dequeue: true,
-        },
-        Ok(false) | Err(_) => AfterTurn {
-            delay: true,
-            dequeue: false,
-        },
+        Ok(true) => AfterTurn::Continue,
+        Err(Error::Runtime(RuntimeError::NotLeader)) => AfterTurn::Dequeue,
+        Err(Error::Runtime(RuntimeError::NotReady)) => AfterTurn::Defer,
+        Ok(false) | Err(_) => AfterTurn::Delay,
     }
 }
 

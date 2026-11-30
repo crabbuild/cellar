@@ -52,7 +52,10 @@ A due alarm skipped because every slot is held, or refused by callback
 admission, keeps its place in its group's discovery rotation. It is admitted
 first once a slot is released, so it waits for capacity rather than for further
 full rotations. A refusal before the claim leaves the installation unchanged and
-due, and counts no failure.
+due, and counts no failure. A led group that is not ready for discovery, usually
+because committed entries are still applying, waits alone: it returns after the
+effect interval or at its next publication, whichever comes first, and its
+selected alarm keeps its place. The node's other groups continue meanwhile.
 
 Inside an alarm callback, both invocation and constructor-cached Storage hide
 the active installation. A newly armed generation is visible immediately, even

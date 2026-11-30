@@ -197,22 +197,19 @@ impl CellActivationFence {
         self.current_version(false)
     }
 
-    /// Stable name of this leader term's WebSocket session owner. A later term,
-    /// replacement member or restarted process always produces another owner.
-    pub(crate) fn session_owner(&self) -> [u8; 32] {
-        use sha2::Digest as _;
-        let history = &self.route.history;
-        let mut digest = sha2::Sha256::new();
-        digest.update(b"cellar-shared-websocket-owner-1\0");
-        digest.update(history.cluster.bytes());
-        digest.update(history.namespace.bytes());
-        digest.update(history.group.bytes());
-        digest.update(history.incarnation.bytes());
-        digest.update(self.identity.node.bytes());
-        digest.update(self.identity.member.get().to_be_bytes());
-        digest.update(self.identity.process.bytes());
-        digest.update(self.term.get().to_be_bytes());
-        digest.finalize().into()
+    /// The leader replica that executes under this fence.
+    pub(crate) fn replica(&self) -> &cellar_logic::consensus::ReplicaIdentity<GroupHistory> {
+        &self.identity
+    }
+
+    /// The leader term this fence admits.
+    pub(crate) fn leader_term(&self) -> u64 {
+        self.term.get()
+    }
+
+    /// The group's schema digest, as its routing views record it.
+    pub(crate) fn schema_digest(&self) -> [u8; 32] {
+        self.route.schema_digest
     }
 
     pub(crate) fn continuation_current(&self) -> bool {

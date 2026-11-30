@@ -910,6 +910,13 @@ where
         if shutdown_mode == ShutdownMode::Preserve {
             let _ = connection_drain_tx.send(true);
         }
+        // Shared-group sessions do not follow cells: this process owns their
+        // transports, so draining ends them and each cell's leader reports
+        // the loss through its close callback.
+        crate::asyncrt::services()
+            .websockets()
+            .shared()
+            .close_all(1012, "service restart");
         (admitted_drained, ingress_drained)
     };
     // Progress extends the stall deadline, but never the complete process
