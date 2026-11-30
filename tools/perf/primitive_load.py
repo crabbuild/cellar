@@ -238,7 +238,8 @@ def window(hosts, token, family, entities, prefix, phase, concurrency, seconds):
     refusals = [latency for result in results for latency in result[5]]
     refused = [write for result in results for write in result[6]]
     # A write still refused when the window ended is neither an attempt nor
-    # unconfirmed: it never entered SQL. Each refused try keeps its latency.
+    # unconfirmed: no SQL worker received it, or its preparation was sealed.
+    # Each refused try keeps its latency.
     row = {'phase': phase, 'prefix': prefix, 'concurrency': concurrency, 'requested_seconds': seconds,
            'elapsed_seconds': elapsed, 'attempts': len(attempts), 'successful_requests': len(successful),
            'errors': errors, 'requests_per_second': len(successful) / elapsed,

@@ -430,6 +430,7 @@ enum CommandHandler {
     NativeWork,
     NativeEventRpc,
     NativeFetch,
+    NativeWebSocket,
 }
 
 /// Framework provenance is supplied by admission, never by application input.
@@ -1257,6 +1258,40 @@ impl RaftClass {
         Ok(self)
     }
 
+    /// Accept shared-group WebSocket sessions from this class's buffered fetch
+    /// handler. Inbound frames and closes run as framework commands on the
+    /// cell's leader; output leaves only after its durability proof. See
+    /// `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
+    pub fn cell_websockets(mut self) -> Result<Self, RegistrationError> {
+        if !self
+            .commands
+            .get(super::native_fetch::OPERATION)
+            .is_some_and(|command| matches!(command.handler, CommandHandler::NativeFetch))
+        {
+            return Err(RegistrationError::Invalid(
+                "WebSocket sessions require cell_fetch",
+            ));
+        }
+        let operation = super::native_websocket::OPERATION;
+        let digest = super::native_websocket::digest();
+        self.validate_new(operation, digest)?;
+        self.commands.insert(
+            operation.into(),
+            Command {
+                digest,
+                handler: CommandHandler::NativeWebSocket,
+            },
+        );
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
+    pub(crate) fn has_websockets(&self) -> bool {
+        self.commands
+            .get(super::native_websocket::OPERATION)
+            .is_some_and(|command| matches!(command.handler, CommandHandler::NativeWebSocket))
+    }
+
     pub(crate) fn binding_contract(&self, operation: &str) -> Option<OperationContract> {
         if (self.name == crate::deploy::SQL_CLASS
             && operation == crate::application::sql::operator::METHOD)
@@ -1274,9 +1309,9 @@ impl RaftClass {
                 .get_key_value(&super::native_rpc::binding_operation(operation))
         })?;
         match &command.handler {
-            CommandHandler::NativeCellRpc { .. } | CommandHandler::NativeFetch => {
-                self.contract(operation)
-            }
+            CommandHandler::NativeCellRpc { .. }
+            | CommandHandler::NativeFetch
+            | CommandHandler::NativeWebSocket => self.contract(operation),
             CommandHandler::JsonCellRpc => {
                 self.contract(&super::native_rpc::binding_operation(operation))
             }
@@ -1330,7 +1365,7 @@ impl RaftClass {
         match &command.handler {
             CommandHandler::JsonCellRpc => Some(true),
             CommandHandler::NativeCellRpc { json_only, .. } => Some(*json_only),
-            CommandHandler::NativeFetch => Some(false),
+            CommandHandler::NativeFetch | CommandHandler::NativeWebSocket => Some(false),
             CommandHandler::Registered(_)
             | CommandHandler::NativeWork
             | CommandHandler::NativeEventRpc => None,
@@ -1625,6 +1660,7 @@ impl RaftClass {
                         | CommandHandler::NativeWork
                         | CommandHandler::NativeEventRpc
                         | CommandHandler::NativeFetch
+                        | CommandHandler::NativeWebSocket
                 )
             })
     }
@@ -1641,6 +1677,7 @@ impl RaftClass {
                         | CommandHandler::NativeWork
                         | CommandHandler::NativeEventRpc
                         | CommandHandler::NativeFetch
+                        | CommandHandler::NativeWebSocket
                 )
             })
     }
@@ -1687,6 +1724,7 @@ impl RaftClass {
             CommandHandler::NativeWork => CellRpcMethod::Work,
             CommandHandler::NativeEventRpc => CellRpcMethod::Event,
             CommandHandler::NativeFetch => CellRpcMethod::Fetch,
+            CommandHandler::NativeWebSocket => CellRpcMethod::WebSocket,
             CommandHandler::Registered(_) => return Err(RegistrationError::KindMismatch.into()),
         };
         if self.filesystem.is_some() {
@@ -1757,6 +1795,10 @@ impl RaftClass {
             .resources()
             .sandbox_execution
             .store(self.sandbox_execution, std::sync::atomic::Ordering::Release);
+        storage
+            .resources()
+            .websockets
+            .store(self.has_websockets(), std::sync::atomic::Ordering::Release);
         match &self.container_adapter {
             Some(binding) => {
                 let installed = storage
@@ -1855,10 +1897,16 @@ impl RaftClass {
             .commands
             .get(&contract.operation)
             .is_some_and(|command| matches!(command.handler, CommandHandler::NativeFetch));
+        let websocket = self
+            .commands
+            .get(&contract.operation)
+            .is_some_and(|command| matches!(command.handler, CommandHandler::NativeWebSocket));
         let nonce = if event {
             super::native_event_rpc::has_ingress_nonce(input)
         } else if fetch {
             super::native_fetch::has_ingress_nonce(input)
+        } else if websocket {
+            super::native_websocket::decode(input).is_ok()
         } else {
             super::native_rpc::has_ingress_nonce(input)
         };
@@ -1883,6 +1931,8 @@ impl RaftClass {
                 super::native_event_rpc::decode(scope.cell.as_str(), input)?;
             } else if fetch {
                 super::native_fetch::decode_request(input)?;
+            } else if websocket {
+                super::native_websocket::decode(input)?;
             } else {
                 super::native_rpc::decode_request(input)?;
             }
@@ -2508,6 +2558,9 @@ impl RaftClass {
             .any(|c| matches!(c.handler, CommandHandler::NativeFetch))
         {
             hash.update(b"native-cell-buffered-http-ingress-1");
+        }
+        if self.has_websockets() {
+            hash.update(b"native-cell-shared-websocket-sessions-1");
         }
         if self.has_binding_maintenance() {
             hash.update(b"binding-sequence-seal-1");

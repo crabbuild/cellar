@@ -138,6 +138,24 @@ pub struct WsTarget {
 pub enum HttpResponseWebSocket {
     Cell(WsTarget),
     Worker(WorkerWebSocket),
+    /// A shared-group session accepted by the cell's leader.
+    Shared(Box<SharedWebSocket>),
+}
+
+/// A shared-group WebSocket session. The executing leader names the accepted
+/// session; the ingress then attaches the transport its session owner claimed.
+pub struct SharedWebSocket {
+    pub(crate) session: u64,
+    pub(crate) transport: Option<crate::ws_shared::Transport>,
+}
+
+impl SharedWebSocket {
+    pub(crate) fn accepted(session: u64) -> Self {
+        Self {
+            session,
+            transport: None,
+        }
+    }
 }
 
 pub struct HttpResponse {

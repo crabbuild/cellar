@@ -201,8 +201,8 @@ with fresh-ID retries. Empty, failed, short or incomplete windows cannot qualify
 A definite refusal is the one exception. The application answers
 `{"outcome":"refused"}` only when the failure carries a public binding
 `CellBindingCallError` and every such call in it reports `ambiguous == false`:
-the call never entered SQL, or the runtime sealed its preparation, so it cannot
-commit. The client then resends the
+no SQL worker received the call, or the runtime sealed its preparation, so it
+cannot commit. The client then resends the
 same request, with the same identity and ingress node, after a bounded
 2–64 ms backoff, until it is acknowledged or the window ends. Every other
 failure, including an untyped one, stays unknown. Latency runs from the first

@@ -73,6 +73,7 @@ pub(super) enum CellRpcMethod<'a> {
     Work,
     Event,
     Fetch,
+    WebSocket,
     Owned { method: &'a str, json_only: bool },
 }
 
@@ -566,6 +567,38 @@ impl NativeCellFactory {
         } else {
             None
         };
+        let websocket_event = if matches!(method, CellRpcMethod::WebSocket) {
+            Some(super::native_websocket::decode(input)?)
+        } else {
+            None
+        };
+        let websockets = transaction
+            .storage()?
+            .resources()
+            .websockets
+            .load(std::sync::atomic::Ordering::Acquire);
+        // An upgrade runs application code only when this node's ingress
+        // reserved it; otherwise its transport would live on another node.
+        let upgrade = match &fetch {
+            Some((_, request, limit)) if websockets && super::native_fetch::is_upgrade(request) => {
+                match super::native_fetch::ingress_nonce(input).filter(|nonce| {
+                    crate::asyncrt::services()
+                        .websockets()
+                        .shared()
+                        .reserved(nonce)
+                }) {
+                    Some(nonce) => Some(nonce),
+                    None => {
+                        let bytes = super::native_fetch::encode_response(
+                            &super::native_websocket::leader_required(),
+                            *limit,
+                        )?;
+                        return Ok(Box::pin(async move { Ok(bytes) }));
+                    }
+                }
+            }
+            _ => None,
+        };
         let owned_wire = matches!(method, CellRpcMethod::Owned { .. } | CellRpcMethod::Event);
         let work = if matches!(method, CellRpcMethod::Work) {
             let supervised = transaction
@@ -653,7 +686,9 @@ impl NativeCellFactory {
                 fetch.as_ref().and_then(|(name, _, _)| name.clone()),
                 None,
             ),
-            CellRpcMethod::Work => (String::new(), RpcData::Json("null".into()), None, None),
+            CellRpcMethod::Work | CellRpcMethod::WebSocket => {
+                (String::new(), RpcData::Json("null".into()), None, None)
+            }
             CellRpcMethod::Json(operation) => {
                 let json = std::str::from_utf8(input)?;
                 serde_json::from_str::<serde::de::IgnoredAny>(json)?;
@@ -839,16 +874,40 @@ impl NativeCellFactory {
             authority.install(&mut context);
         }
         let fetch_limit = fetch.as_ref().map(|(_, _, limit)| *limit);
-        let invocation = match (&work, fetch) {
-            (None, Some((_, request, _))) => Invocation::Fetch(request),
-            (Some((work, _)), _) => Invocation::Alarm {
+        let event = websocket_event.as_ref().map(|request| {
+            (
+                request.session,
+                request.token,
+                matches!(request.event, super::native_websocket::Event::Close { .. }),
+            )
+        });
+        let invocation = match (&work, fetch, websocket_event) {
+            (None, Some((_, request, _)), _) => Invocation::Fetch(request),
+            (Some((work, _)), _, _) => Invocation::Alarm {
                 scheduled_ms: i64::try_from(work.due)?,
             },
-            (None, None) => Invocation::CellRpc {
+            (None, None, Some(request)) => match request.event {
+                super::native_websocket::Event::Message(data) => Invocation::WebSocketMessage {
+                    id: request.session,
+                    data,
+                },
+                super::native_websocket::Event::Close {
+                    code,
+                    reason,
+                    clean,
+                } => Invocation::WebSocketClose {
+                    id: request.session,
+                    code,
+                    reason,
+                    was_clean: clean,
+                },
+            },
+            (None, None, None) => Invocation::CellRpc {
                 method: operation.to_owned(),
                 args,
             },
         };
+        let session_cell = crate::raft::cell_groups::cell_image_history_digest(cell);
         let instance = activation
             .as_ref()
             .ok_or(CommandFailure::Unavailable)?
@@ -862,6 +921,36 @@ impl NativeCellFactory {
         let future: HandlerFuture<Vec<u8>> = Box::pin(async move {
             if context.container_supervision.is_some() {
                 crate::application::container_supervision::recover(&context)?;
+            }
+            let sessions = if websockets {
+                let fence = crate::storage::capture_raft_dispatch()?
+                    .ok_or(CommandFailure::UnsupportedCapability)?
+                    .session_fence()?;
+                crate::application::websocket_shared::install(
+                    &context,
+                    crate::application::websocket_shared::Scope {
+                        cell: session_cell,
+                        owner: fence.session_owner(),
+                        fence: Arc::new(fence),
+                        upgrade,
+                    },
+                );
+                crate::application::websocket_shared::purge_stale(&context)?;
+                Some(context.clone())
+            } else {
+                None
+            };
+            if let Some((session, token, _)) = event {
+                let admitted = match &sessions {
+                    Some(context) => {
+                        crate::application::websocket_shared::admit_event(context, session, &token)?
+                    }
+                    None => false,
+                };
+                if !admitted {
+                    // Nothing ran; the session owner closes its transport.
+                    return Ok(vec![super::native_websocket::REVOKED]);
+                }
             }
             if let Some((work, leased_until)) = work {
                 // The sealed KV constructor supplies this synchronous hook.
@@ -983,6 +1072,9 @@ impl NativeCellFactory {
                     }
                     return Err(cause);
                 }
+                if let Some(context) = &sessions {
+                    crate::application::websocket_shared::release(context).await?;
+                }
                 crate::storage::raft_native_work(|db| {
                     super::native_work::complete(db, &work, leased_until)
                 })?;
@@ -995,6 +1087,15 @@ impl NativeCellFactory {
                 future.await?
             };
             let output = entered.finish(output)?;
+            if let Some(context) = &sessions {
+                if let Some((session, _, true)) = event {
+                    crate::application::websocket_shared::remove(context, session)?;
+                }
+                crate::application::websocket_shared::release(context).await?;
+            }
+            if event.is_some() {
+                return Ok(vec![super::native_websocket::DELIVERED]);
+            }
             if let Some(limit) = fetch_limit {
                 let Output::Http(response) = output else {
                     anyhow::bail!(CommandFailure::UnsupportedCapability);

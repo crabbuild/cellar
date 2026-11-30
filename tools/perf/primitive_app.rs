@@ -763,8 +763,8 @@ async fn handle(
     }))
 }
 
-/// A definite binding call cannot have committed: it never entered SQL, or the
-/// runtime sealed its preparation. The load client may retry the same logical
+/// A definite binding call cannot have committed: no SQL worker received it, or
+/// the runtime sealed its preparation. The load client may retry the same logical
 /// write. Every other failure, including one that wraps an ambiguous call,
 /// remains unknown.
 fn outcome(error: &anyhow::Error) -> &'static str {

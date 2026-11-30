@@ -17,9 +17,13 @@ pub(crate) use readiness::run as command_waits_for_apply;
 #[path = "cell_group_command_capacity.rs"]
 mod capacity;
 pub(crate) use capacity::run as command_waits_for_capacity;
+#[path = "cell_group_deadline_refusal.rs"]
+mod deadline_refusal;
 pub(crate) use capacity::{
-    shutdown as capacity_wait_shutdown, terminal_refusals as capacity_terminal_refusals,
+    queue_refusal as capacity_queue_refusal, shutdown as capacity_wait_shutdown,
+    terminal_refusals as capacity_terminal_refusals,
 };
+pub(crate) use deadline_refusal::run as sealed_deadline_refusal;
 
 async fn wait_for(mut predicate: impl AsyncFnMut() -> Result<bool>) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(15), async {

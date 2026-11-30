@@ -36,7 +36,13 @@ fn read_definition(
 impl Cluster {
     pub async fn start(rooted: bool, store: Arc<fault::Store>) -> Result<Self> {
         Box::pin(Self::start_configured(
-            rooted, store, None, true, None, None, None,
+            rooted,
+            store,
+            None,
+            true,
+            None,
+            None,
+            |_| {},
         ))
         .await
     }
@@ -55,7 +61,7 @@ impl Cluster {
             true,
             Some(filesystem),
             Some(on_query),
-            None,
+            |_| {},
         ))
         .await
     }
@@ -68,6 +74,7 @@ impl Cluster {
         on_query: QueryObserver,
         source_age: Duration,
     ) -> Result<Self> {
+        let source_age = u64::try_from(source_age.as_millis())?;
         Box::pin(Self::start_configured(
             rooted,
             store,
@@ -75,7 +82,7 @@ impl Cluster {
             true,
             Some(filesystem),
             Some(on_query),
-            Some(u64::try_from(source_age.as_millis())?),
+            move |first| first.stale_source_timeout_ms = Some(source_age),
         ))
         .await
     }
@@ -92,7 +99,27 @@ impl Cluster {
             true,
             None,
             None,
+            |_| {},
+        ))
+        .await
+    }
+
+    /// Like `start_with_callback`, with `commands` ordinary command slots on
+    /// every node instead of the fixture's two.
+    pub async fn start_with_callback_slots(
+        rooted: bool,
+        store: Arc<fault::Store>,
+        on_command: Arc<dyn Fn() + Send + Sync>,
+        commands: usize,
+    ) -> Result<Self> {
+        Box::pin(Self::start_configured(
+            rooted,
+            store,
+            Some(on_command),
+            true,
             None,
+            None,
+            move |first| first.ordinary_admission = Some((commands, 64 * 1024)),
         ))
         .await
     }
@@ -109,7 +136,7 @@ impl Cluster {
             false,
             None,
             None,
-            None,
+            |_| {},
         ))
         .await
     }
@@ -121,11 +148,11 @@ impl Cluster {
         install_router: bool,
         first_filesystem: Option<Arc<dyn cellar_ltx::FileSystem>>,
         on_query: Option<QueryObserver>,
-        stale_source_timeout_ms: Option<u64>,
+        configure: impl FnOnce(&mut Fixture),
     ) -> Result<Self> {
         let class = read_definition(on_command.clone(), on_query.clone())?;
         let mut first = Fixture::with_store(rooted, class, store).await?;
-        first.stale_source_timeout_ms = stale_source_timeout_ms;
+        configure(&mut first);
         if let Some(filesystem) = first_filesystem {
             first.filesystem = filesystem;
             first.host_store = Some(Arc::new(fault::Store::around(first.store.clone())));

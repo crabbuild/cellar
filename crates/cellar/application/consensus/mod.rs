@@ -30,6 +30,7 @@ pub(crate) mod native_ingress;
 pub(crate) mod native_queue_metrics;
 pub(crate) mod native_queue_query;
 mod native_services;
+pub(crate) mod native_websocket;
 mod native_workflow;
 pub(in crate::application) use native_workflow::workflow_service;
 pub(crate) mod native_work;

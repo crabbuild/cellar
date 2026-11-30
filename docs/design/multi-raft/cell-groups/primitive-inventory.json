@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "9685b5153b15258bccb04bd47b466a68545e2d178e25f93feade7d3c083b3ecb",
-    "crates/cellar/application/mod.rs": "b20cb223199bbcb7af600e9b7d3fab5b71ebdd6a34339bc32e41a65be306fc08"
+    "crates/cellar/application/mod.rs": "2633767727df25651f3dfe3454b4e9a5f2051f91393d7d6dae3157a1a501f4aa"
   },
   "entries": [
     {
@@ -673,12 +673,20 @@
         "cellar::sdk::websocket::WebSocket::deserialize_attachment",
         "cellar::sdk::Invocation::WebSocketOpen",
         "cellar::sdk::Invocation::WebSocketMessage",
-        "cellar::sdk::Invocation::WebSocketClose"
+        "cellar::sdk::Invocation::WebSocketClose",
+        "cellar::sdk::RaftClass::cell_websockets"
       ],
       "owners": [
-        "crates/cellar/application/websocket.rs"
+        "crates/cellar/application/websocket.rs",
+        "crates/cellar/application/websocket_shared.rs",
+        "crates/cellar/storage/sqlite/websocket_sessions.rs",
+        "crates/cellar/transport/websocket/shared.rs",
+        "crates/cellar/application/consensus/native_websocket.rs",
+        "crates/cellar/node/network/shared_websocket.rs"
       ],
-      "schemas": [],
+      "schemas": [
+        "Replicated shared-group session rows and auto-response pair in the private Raft image; transports remain node-local"
+      ],
       "bindings": [
         "WebSocket ingress and current connection owner"
       ],
@@ -690,9 +698,9 @@
         "axum"
       ],
       "permission": "Socket and activation ownership",
-      "proof": "Network send is separate from cell mutation proof",
+      "proof": "Outbound frames wait for a framework checkpoint of the invocation's writes at the namespace minimum and a current leader-term fence",
       "ordering": "Connection callbacks, tags, attachments and auto-responses",
-      "recovery": "Reconnect after fenced owner loss",
+      "recovery": "Increment 1 closes leader-local sessions with 1012 on ownership change; clients reconnect and the new term purges stale rows",
       "case": "primitives_websocket_reconnect_and_stale_owner",
       "refusals": {}
     },
@@ -975,18 +983,18 @@
         "cellar::sdk::assets::Fetcher::fetch",
         "cellar::sdk::cache::Cache::put",
         "cellar::sdk::cache::Cache::match_request",
-      "cellar::sdk::cache::CacheStorage",
-      "cellar::sdk::cache::CacheStorage::default",
-      "cellar::sdk::cache::CacheStorage::open",
-      "cellar::sdk::cache::CacheStorage::open_utf16",
-      "cellar::sdk::cache::Cache::delete",
-      "cellar::sdk::http::Response::bytes",
-      "cellar::sdk::http::Response::array_buffer",
-      "cellar::sdk::http::Response::text",
-      "cellar::sdk::http::Response::json",
-      "cellar::sdk::http::Response::blob",
-      "cellar::sdk::http::Response::form_data",
-      "cellar::sdk::http::Response::into_http",
+        "cellar::sdk::cache::CacheStorage",
+        "cellar::sdk::cache::CacheStorage::default",
+        "cellar::sdk::cache::CacheStorage::open",
+        "cellar::sdk::cache::CacheStorage::open_utf16",
+        "cellar::sdk::cache::Cache::delete",
+        "cellar::sdk::http::Response::bytes",
+        "cellar::sdk::http::Response::array_buffer",
+        "cellar::sdk::http::Response::text",
+        "cellar::sdk::http::Response::json",
+        "cellar::sdk::http::Response::blob",
+        "cellar::sdk::http::Response::form_data",
+        "cellar::sdk::http::Response::into_http",
         "cellar::sdk::loader::Loader::load",
         "cellar::sdk::loader::Worker::dispose",
         "cellar::sdk::sockets::Socket",
@@ -997,9 +1005,9 @@
         "crates/cellar/application/mod.rs",
         "crates/cellar/application/assets.rs",
         "crates/cellar/application/cache.rs",
-      "crates/cellar/application/http/mod.rs",
-      "crates/cellar/application/http/body.rs",
-      "crates/cellar/application/http/buffer.rs",
+        "crates/cellar/application/http/mod.rs",
+        "crates/cellar/application/http/body.rs",
+        "crates/cellar/application/http/buffer.rs",
         "crates/cellar/application/loader.rs",
         "crates/cellar/application/facets.rs",
         "crates/cellar/application/sockets.rs",

@@ -53,6 +53,8 @@ pub struct WebSocket {
 enum Owner {
     Activation(Weak<Activation>),
     Event(Weak<EventState>),
+    /// A shared-group session handle; valid only inside its own invocation.
+    Shared(Weak<EventState>),
 }
 
 #[derive(Default)]
@@ -69,6 +71,7 @@ pub(crate) struct SocketState {
     pull: Option<ws::WsPullQueue>,
     transferred: bool,
     attachment: Option<Vec<u8>>,
+    shared: bool,
 }
 
 impl SocketState {
@@ -87,6 +90,9 @@ impl SocketState {
 
 impl Owner {
     fn new(context: &Context) -> Self {
+        if super::websocket_shared::is_shared(context) {
+            return Self::Shared(Arc::downgrade(&context.state));
+        }
         match &context.io.native_activation {
             Some(activation) => Self::Activation(Arc::downgrade(activation)),
             None => Self::Event(Arc::downgrade(&context.state)),
@@ -94,6 +100,16 @@ impl Owner {
     }
 
     fn check(&self, context: &Context) -> Result<()> {
+        if let Self::Shared(original) = self {
+            context.check_binding_turn()?;
+            anyhow::ensure!(
+                original
+                    .upgrade()
+                    .is_some_and(|original| Arc::ptr_eq(&original, &context.state)),
+                "shared-group WebSocket handles are valid only in their own invocation"
+            );
+            return Ok(());
+        }
         context.check_turn()?;
         let matches = match self {
             Self::Activation(original) => original.upgrade().is_some_and(|original| {
@@ -106,6 +122,7 @@ impl Owner {
             Self::Event(original) => original
                 .upgrade()
                 .is_some_and(|original| Arc::ptr_eq(&original, &context.state)),
+            Self::Shared(_) => false,
         };
         anyhow::ensure!(
             matches,
@@ -117,6 +134,20 @@ impl Owner {
 
 impl WebSocketPair {
     pub fn new(context: &Context) -> Result<Self> {
+        if super::websocket_shared::is_shared(context) {
+            let server = WebSocket {
+                id: super::websocket_shared::new_id(context)?,
+                owner: Owner::new(context),
+                state: Arc::new(Mutex::new(SocketState {
+                    shared: true,
+                    ..SocketState::default()
+                })),
+            };
+            return Ok(Self {
+                client: Upgrade(server.clone()),
+                server,
+            });
+        }
         context.check_turn()?;
         let server = WebSocket {
             id: ws::ws_next_id(),
@@ -218,10 +249,42 @@ impl WebSocket {
         self.id
     }
 
+    fn is_shared(&self) -> bool {
+        self.state.lock().unwrap().shared
+    }
+
+    /// Activation-pinned and event-polled sockets need a session owner that
+    /// shared-group cells do not have yet; refuse instead of degrading.
+    fn refuse_shared(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.is_shared(),
+            super::consensus::CommandFailure::UnsupportedCapability
+        );
+        Ok(())
+    }
+
+    fn restored_shared(
+        context: &Context,
+        row: crate::storage::websocket_sessions::SessionRow,
+    ) -> Self {
+        Self {
+            id: row.id,
+            owner: Owner::new(context),
+            state: Arc::new(Mutex::new(SocketState {
+                accepted: true,
+                protocol: row.protocol,
+                attachment: row.attachment,
+                shared: true,
+                ..SocketState::default()
+            })),
+        }
+    }
+
     /// Regular cell sockets retain residency. Stateless sockets receive their
     /// inbound events through `next` and remain owned by the opening request.
     pub fn accept(&self, context: &Context) -> Result<()> {
         self.check(context)?;
+        self.refuse_shared()?;
         let mut state = self.state.lock().unwrap();
         if state.accepted {
             return Ok(());
@@ -251,6 +314,7 @@ impl WebSocket {
     /// still passes through that driver's native durability and ownership gates.
     pub fn accept_polled(&self, context: &Context) -> Result<()> {
         self.check(context)?;
+        self.refuse_shared()?;
         let mut state = self.state.lock().unwrap();
         if state.accepted {
             anyhow::ensure!(state.polled, "WebSocket already uses invocation delivery");
@@ -268,6 +332,12 @@ impl WebSocket {
     /// cell instance. Facet routes retain their original opening proof.
     pub fn accept_hibernating(&self, context: &Context, tags: Vec<String>) -> Result<()> {
         self.check(context)?;
+        if self.is_shared() {
+            let mut state = self.state.lock().unwrap();
+            super::websocket_shared::accept(context, self.id, tags, state.attachment.clone())?;
+            state.accepted = true;
+            return Ok(());
+        }
         let identity = context
             .identity
             .as_ref()
@@ -310,6 +380,9 @@ impl WebSocket {
             state.accepted && !state.closed && !state.closing && !state.connecting,
             "WebSocket is not open"
         );
+        if state.shared {
+            return super::websocket_shared::stage(context, self.id, frame);
+        }
         emit(context, self.id, frame);
         Ok(())
     }
@@ -328,6 +401,11 @@ impl WebSocket {
         );
         let mut state = self.state.lock().unwrap();
         anyhow::ensure!(state.accepted, "WebSocket is not accepted");
+        if state.shared {
+            super::websocket_shared::stage(context, self.id, ws::WsOut::Close(code, reason))?;
+            state.closing = true;
+            return Ok(());
+        }
         // Inbound sockets may answer a peer close after their close event.
         state.closing = true;
         emit(context, self.id, ws::WsOut::Close(code, reason));
@@ -338,7 +416,12 @@ impl WebSocket {
         self.check(context)?;
         let bytes = cellar_native::clone::encode(value)?;
         let mut state = self.state.lock().unwrap();
-        if state.accepted {
+        if state.shared {
+            crate::storage::websocket_sessions::validate_attachment(&bytes)?;
+            if state.accepted {
+                super::websocket_shared::set_attachment(context, self.id, &bytes)?;
+            }
+        } else if state.accepted {
             host::attachment_set(self.id, bytes.clone());
         }
         state.attachment = Some(bytes);
@@ -358,6 +441,11 @@ impl WebSocket {
 
     pub fn tags(&self, context: &Context) -> Result<Vec<String>> {
         self.check(context)?;
+        if self.is_shared() {
+            return super::websocket_shared::load(context, self.id)?
+                .map(|row| row.tags)
+                .ok_or_else(|| anyhow!("socket is not registered"));
+        }
         let registry = ws::ws_registry();
         let registry = registry.lock().unwrap();
         let meta = registry
@@ -370,29 +458,35 @@ impl WebSocket {
 
     pub fn auto_response_timestamp(&self, context: &Context) -> Result<Option<f64>> {
         self.check(context)?;
+        if self.is_shared() {
+            return super::websocket_shared::auto_response_timestamp(context, self.id);
+        }
         Ok(host::auto_response_timestamp(self.id))
     }
 
     /// Observe transport retirement independently of a blocked frame consumer.
     /// Only an endpoint using event-owned pull delivery supports this wait.
     pub fn closed(&self, context: &Context) -> HandlerFuture<SocketEvent> {
-        let prepared = self.check(context).and_then(|()| {
-            anyhow::ensure!(
-                context.identity.is_none() || self.state.lock().unwrap().polled,
-                "cell sockets receive WebSocket invocations"
-            );
-            anyhow::ensure!(
-                self.state.lock().unwrap().accepted,
-                "WebSocket is not accepted"
-            );
-            Ok(self
-                .state
-                .lock()
-                .unwrap()
-                .pull
-                .clone()
-                .or_else(|| ws::ws_pull().lock().unwrap().get(&self.id).cloned()))
-        });
+        let prepared = self
+            .check(context)
+            .and_then(|()| self.refuse_shared())
+            .and_then(|()| {
+                anyhow::ensure!(
+                    context.identity.is_none() || self.state.lock().unwrap().polled,
+                    "cell sockets receive WebSocket invocations"
+                );
+                anyhow::ensure!(
+                    self.state.lock().unwrap().accepted,
+                    "WebSocket is not accepted"
+                );
+                Ok(self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pull
+                    .clone()
+                    .or_else(|| ws::ws_pull().lock().unwrap().get(&self.id).cloned()))
+            });
         let context = context.clone();
         let owner = self.owner.clone();
         let state = self.state.clone();
@@ -413,23 +507,26 @@ impl WebSocket {
     /// Stateless and explicitly polled server sockets receive frames through
     /// their opening event; ordinary cell sockets use WebSocket invocations.
     pub fn next(&self, context: &Context) -> HandlerFuture<SocketEvent> {
-        let prepared = self.check(context).and_then(|()| {
-            anyhow::ensure!(
-                context.identity.is_none() || self.state.lock().unwrap().polled,
-                "cell sockets receive WebSocket invocations"
-            );
-            anyhow::ensure!(
-                self.state.lock().unwrap().accepted,
-                "WebSocket is not accepted"
-            );
-            Ok(self
-                .state
-                .lock()
-                .unwrap()
-                .pull
-                .clone()
-                .or_else(|| ws::ws_pull().lock().unwrap().get(&self.id).cloned()))
-        });
+        let prepared = self
+            .check(context)
+            .and_then(|()| self.refuse_shared())
+            .and_then(|()| {
+                anyhow::ensure!(
+                    context.identity.is_none() || self.state.lock().unwrap().polled,
+                    "cell sockets receive WebSocket invocations"
+                );
+                anyhow::ensure!(
+                    self.state.lock().unwrap().accepted,
+                    "WebSocket is not accepted"
+                );
+                Ok(self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pull
+                    .clone()
+                    .or_else(|| ws::ws_pull().lock().unwrap().get(&self.id).cloned()))
+            });
         let context = context.clone();
         let owner = self.owner.clone();
         let state = self.state.clone();
@@ -469,6 +566,27 @@ impl Upgrade {
             "WebSocket must be accepted before returning an upgrade"
         );
         anyhow::ensure!(!state.transferred, "WebSocket upgrade already transferred");
+        if state.shared {
+            if let Some((_, protocol)) = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
+            {
+                super::websocket_shared::set_protocol(context, socket.id, protocol)?;
+                state.protocol = protocol.clone();
+            }
+            state.transferred = true;
+            return Ok(HttpResponse {
+                status: 101,
+                body: Vec::new(),
+                stream: None,
+                headers,
+                websocket: Some(HttpResponseWebSocket::Shared(Box::new(
+                    crate::engine_api::SharedWebSocket::accepted(socket.id),
+                ))),
+                write_position: None,
+                observed_position: None,
+            });
+        }
         let websocket = match &context.identity {
             _ if state.polled => HttpResponseWebSocket::Worker(
                 host::transfer_worker_handoff(&context.io, socket.id, true)
@@ -783,6 +901,12 @@ impl Context {
     }
 
     pub fn websockets(&self, tag: Option<&str>) -> Result<Vec<WebSocket>> {
+        if super::websocket_shared::is_shared(self) {
+            return Ok(super::websocket_shared::list(self, tag)?
+                .into_iter()
+                .map(|row| WebSocket::restored_shared(self, row))
+                .collect());
+        }
         self.check_turn()?;
         let identity = self
             .identity
@@ -797,6 +921,11 @@ impl Context {
     /// Resolve an incoming socket only within the current cell. An application
     /// cannot turn a numeric id from another cell into a socket capability.
     pub fn websocket(&self, id: u64) -> Result<WebSocket> {
+        if super::websocket_shared::is_shared(self) {
+            return super::websocket_shared::load(self, id)?
+                .map(|row| WebSocket::restored_shared(self, row))
+                .ok_or_else(|| anyhow!("socket is not registered"));
+        }
         self.check_turn()?;
         let identity = self
             .identity
@@ -824,6 +953,9 @@ impl Context {
     }
 
     pub fn set_websocket_auto_response(&self, pair: Option<(String, String)>) -> Result<()> {
+        if super::websocket_shared::is_shared(self) {
+            return super::websocket_shared::set_auto_response(self, pair);
+        }
         self.check_turn()?;
         let identity = self
             .identity
@@ -846,6 +978,9 @@ impl Context {
     }
 
     pub fn websocket_auto_response(&self) -> Result<Option<(String, String)>> {
+        if super::websocket_shared::is_shared(self) {
+            return super::websocket_shared::auto_response(self);
+        }
         self.check_turn()?;
         let identity = self
             .identity

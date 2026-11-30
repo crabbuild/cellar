@@ -110,6 +110,11 @@ async fn command_sql_capacity_wait_refuses_oversize_and_entered_errors() -> Resu
     Box::pin(runtime_fixture::capacity_terminal_refusals()).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn command_full_sql_queue_refusal_is_definite() -> Result<()> {
+    Box::pin(runtime_fixture::capacity_queue_refusal()).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_sql_admits_one_pending_command() -> Result<()> {
     Box::pin(runtime_fixture::background_admission(false)).await
@@ -536,6 +541,11 @@ async fn controller_owned_commands_join_cancelled_shutdown() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn controller_owned_commands_join_accepted_shutdown() -> Result<()> {
     runtime_fixture::owned_commands(1, 2).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn controller_deadline_refusal_is_definite_only_after_its_seal() -> Result<()> {
+    runtime_fixture::sealed_deadline_refusal().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
