@@ -32,6 +32,9 @@ FILES = ('config.json', 'step.json')
 
 
 class DockerPlatform:
+    # The only platform whose runs can qualify (cell_group_disaster.PLATFORM).
+    name = 'docker'
+
     def __init__(self, context):
         settings = context.settings
         self.engine = Engine(settings['context'], settings['engine_id'])

@@ -177,6 +177,7 @@ class Model:
 class Platform:
     """A deterministic stand-in for Docker; the scenario cannot tell the difference."""
 
+    name = 'docker'
     endpoint = 'http://rustfs:9000'
 
     def __init__(self, model, scenario):

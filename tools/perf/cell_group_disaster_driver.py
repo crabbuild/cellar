@@ -57,13 +57,18 @@ def layout(cohort):
 
 
 class Ledger:
-    """Append-only scenario ledger; order and clock are assigned under one lock."""
+    """Append-only scenario ledger; order and clock are assigned under one lock.
 
-    def __init__(self, path):
+    Its first event declares the deployment platform, so a development run's
+    ledger can never pass as campaign evidence.
+    """
+
+    def __init__(self, path, platform):
         self.path = Path(path)
         self._lock = threading.Lock()
         self._order = 0
         self._stream = open(self.path, 'x', encoding='utf-8')
+        self.append('platform', platform=platform)
 
     def append(self, event, **fields):
         with self._lock:
@@ -235,9 +240,10 @@ class Restored:
 class Evidence:
     """The scenario's evidence record, saved after every recorded stage."""
 
-    def __init__(self, directory, cohort, scenario, executable):
+    def __init__(self, directory, cohort, scenario, executable, platform):
         self.path = Path(directory) / 'evidence.json'
-        self.record = {'format': 1, 'scenario': scenario['name'], 'namespace': scenario['namespace'],
+        self.record = {'format': 1, 'platform': platform, 'scenario': scenario['name'],
+                       'namespace': scenario['namespace'],
                        'publication': scenario['publication'], 'image_mode': cohort['image_mode'],
                        'owner': scenario['owner'], 'network': scenario['subnet'], 'executable_sha256': executable,
                        'groups': None, 'transition': None, 'archive': None, 'authority': [], 'restore': None,

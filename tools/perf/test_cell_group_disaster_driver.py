@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cell_group_campaign as campaign
 import cell_group_disaster as disaster
@@ -64,12 +64,12 @@ def scenario_run(directory, cohort, scenario, backend=Memory, workers=64):
     published = scenario['publication'] == 'published'
     sources = source[1:] + lineage if published else source
     owners = {cell: row['history'] for row in sources for cell in row['cells']}
-    evidence = driver.Evidence(directory, cohort, scenario, EXECUTABLE)
+    evidence = driver.Evidence(directory, cohort, scenario, EXECUTABLE, 'docker')
     evidence.record['groups'] = source
     if scenario['publication'] != 'none':
         evidence.record['transition'] = {'parent': 'g0', 'pivot': cohort['split']['pivot'],
                                          'children': lineage, 'published': published}
-    witness, ledger = driver.Witness(), driver.Ledger(directory / 'ledger.jsonl')
+    witness, ledger = driver.Witness(), driver.Ledger(directory / 'ledger.jsonl', 'docker')
     memory = backend(owners)
     operations = driver.Operations(ledger, memory, evidence.record['errors'])
     nodes = range(1, cohort['nodes'] + 1)
@@ -160,7 +160,7 @@ class Machinery(unittest.TestCase):
         self.assertEqual(metrics['unexpected_errors'], len(record['errors']) * 2)
 
     def test_refusals_and_ambiguity_are_recorded_with_their_outcomes(self):
-        ledger = driver.Ledger(self.root / 'classified.jsonl')
+        ledger = driver.Ledger(self.root / 'classified.jsonl', 'docker')
 
         class Backend:
             def write(self, cell, identity):
@@ -173,7 +173,8 @@ class Machinery(unittest.TestCase):
         ledger.close()
         rows = [json.loads(line) for line in (self.root / 'classified.jsonl').read_text().splitlines()]
         self.assertEqual([row['outcome'] for row in rows if row['event'] == 'complete'], ['refused', 'ambiguous'])
-        self.assertEqual([row['order'] for row in rows], list(range(1, 5)))
+        self.assertEqual([row['order'] for row in rows], list(range(1, 6)))
+        self.assertEqual(rows[0], {**rows[0], 'event': 'platform', 'platform': 'docker'})
         self.assertEqual(errors, [])
         self.assertEqual(operations.latest, {})
 
@@ -186,7 +187,7 @@ class Machinery(unittest.TestCase):
                 return super().write(cell, identity)
 
         cells = ['Counter:c00000']
-        ledger = driver.Ledger(self.root / 'saturated.jsonl')
+        ledger = driver.Ledger(self.root / 'saturated.jsonl', 'docker')
         operations = driver.Operations(ledger, Slow({cells[0]: 'g0'}), [])
         threading.Timer(0.6, release.set).start()
         stop = driver.Load(operations, rate=20, workers=2).run([(cells[0], 'write')] * 10, 0.5)
@@ -197,7 +198,8 @@ class Machinery(unittest.TestCase):
         self.assertEqual(sorted(row['index'] for row in rows if row['event'] in ('invoke', 'reject')), list(range(10)))
         offered = [row['monotonic_ns'] for row in rows if row['event'] in ('invoke', 'reject')]
         self.assertLess(offered[-1] - offered[0], 0.5e9 + 0.2e9)
-        self.assertGreaterEqual(stop['monotonic_ns'] - rows[0]['monotonic_ns'], 0.5e9)
+        start = next(row for row in rows if row['event'] == 'window')
+        self.assertGreaterEqual(stop['monotonic_ns'] - start['monotonic_ns'], 0.5e9)
 
     def test_replay_and_probe_use_the_latest_write_in_invocation_order(self):
         gate = threading.Event()
@@ -212,7 +214,7 @@ class Machinery(unittest.TestCase):
                 return reply
 
         cell = 'Counter:c00000'
-        ledger = driver.Ledger(self.root / 'ordered.jsonl')
+        ledger = driver.Ledger(self.root / 'ordered.jsonl', 'docker')
         memory = Reordered({cell: 'g0'})
         operations = driver.Operations(ledger, memory, [])
         first = operations.invoke('load-0', cell, 'load', 'write', '0' * 32 + ':1', {'index': 0})
@@ -225,6 +227,38 @@ class Machinery(unittest.TestCase):
         # The earlier invocation completed last; the verifier still selects load-1's token.
         self.assertEqual(operations.latest[cell][1], 'load-1')
         self.assertEqual(operations.latest[cell][3], 'g0/' + cell + '/1')
+
+
+class Provenance(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.cohort = disaster.plan(settings('10.246.0.0/20'), small())[0]
+        self.spec = next(row for row in self.cohort['scenarios'] if row['publication'] == 'none')
+
+    def run_on(self, platform, ledger_platform=None):
+        record, ledger = Driver(self.cohort, self.spec).build()
+        record['platform'] = platform
+        ledger[0]['platform'] = ledger_platform or platform
+        directory = self.root / f'{platform}-{ledger_platform}'
+        write(directory, record, ledger)
+        return directory
+
+    def test_campaign_verification_refuses_development_platform_evidence(self):
+        directory = self.run_on('native-development')
+        with self.assertRaisesRegex(ValueError, 'never campaign evidence'):
+            disaster.verify_scenario(directory, self.cohort, self.spec, EXECUTABLE)
+        report = disaster.measure_development(directory, self.cohort, self.spec, EXECUTABLE)
+        self.assertTrue(report['development_only'])
+        self.assertEqual(report['platform'], 'native-development')
+        self.assertEqual(report['metrics']['restored_cells'], self.cohort['cells'])
+
+    def test_a_ledger_must_declare_the_platform_of_its_evidence(self):
+        with self.assertRaisesRegex(ValueError, 'ledger platform differs'):
+            disaster.verify_scenario(self.run_on('docker', 'native-development'), self.cohort, self.spec, EXECUTABLE)
+        with self.assertRaisesRegex(ValueError, 'not a development platform'):
+            disaster.measure_development(self.run_on('docker'), self.cohort, self.spec, EXECUTABLE)
 
 
 class Campaign(unittest.TestCase):
@@ -243,7 +277,7 @@ class Campaign(unittest.TestCase):
                 'build': {'binary_sha256': EXECUTABLE}, 'vm': {'os': 'linux', 'cpus': 8, 'memory': 21 * 2**30},
                 'source_manifest': {'Cargo.toml': '0' * 64}, 'profiles_sha256': self.settings['profiles_sha256']}
 
-    def drivers(self, fail=None):
+    def drivers(self, fail=None, platform='docker'):
         def make(name):
             def run(context):
                 if name == fail:
@@ -252,6 +286,7 @@ class Campaign(unittest.TestCase):
                 record, ledger = Driver(context.cohort, context.scenario).build()
                 context.directory.rmdir()
                 write(context.directory, record, ledger)
+            run.platform = platform
             return run
         return {spec['name']: make(spec['name']) for spec in disaster.SCENARIOS}
 
@@ -321,6 +356,13 @@ class Campaign(unittest.TestCase):
         self.assertEqual(checked['vm']['cpus'], 8)
         self.assertEqual(checked['cohorts'], disaster.plan(self.settings, small()))
         self.assertIn(('ps', '-q', '--filter', 'label=' + disaster.DRIVER_LABEL), calls)
+
+    def test_preflight_refuses_drivers_that_do_not_deploy_on_docker(self):
+        engine = Mock()
+        with patch.dict(disaster.DRIVERS, self.drivers(platform='native-development'), clear=True), \
+                self.assertRaisesRegex(ValueError, 'Docker platform'):
+            disaster.preflight(self.settings, small(), engine)
+        self.assertEqual(engine.mock_calls, [])
 
     def test_preflight_refuses_an_active_driver_run(self):
         class Engine:

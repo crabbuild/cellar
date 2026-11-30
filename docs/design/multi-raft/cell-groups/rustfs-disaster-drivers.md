@@ -253,6 +253,21 @@ same driver code and a process platform instead of Docker. Such runs check the
 flow and the evidence shape only. They measure no cgroup memory and erase
 directories rather than containers, so they are never campaign evidence.
 
+Provenance makes that refusal mechanical:
+
+- Every evidence record names its `platform`, and the ledger's first event
+  declares the same platform.
+- `verify_scenario`, which the campaign uses, accepts only `docker`.
+- Campaign preflight refuses any driver that does not deploy on the Docker
+  platform.
+- `measure_development` runs the same oracle over a development run and marks
+  its report development-only.
+
+A managed development run also simulates the replacement host and declares
+capacity budgets, following the managed fixture's pattern: distinct declared
+host identities and `fixture-only/` attestation references. The SDK still
+enforces the distinct-host rule for replacements.
+
 ## Resources
 
 `vm_requirements(5)` asks for eight CPUs and 20 GiB: five voters at one CPU

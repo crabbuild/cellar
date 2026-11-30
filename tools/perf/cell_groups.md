@@ -208,6 +208,9 @@ Each `cohort-NNN/scenario-NAME/` directory holds `ledger.jsonl` and
 `evidence.json`. Ledger events carry a gapless `order` and a nondecreasing
 `monotonic_ns`, stamped under the ledger lock on the driver's single clock:
 
+- `platform` comes first and names the deployment platform, as the evidence
+  record's `platform` field does. Only `docker` qualifies; the verifier refuses
+  a development platform's run.
 - `enroll` acknowledges each planned cell at value zero before any load.
 - One `window` start and one stop bound the measured load. Every load operation
   completes before the stop.

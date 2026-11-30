@@ -58,8 +58,12 @@ MINIMUM = ('erased_voter_disks', 'restored_cells')
 MAXIMUM = ('peak_rss_limit_ratio',)
 SCOPE = ('Local containers on one Docker host. Containers do not establish independent hosts, '
          'zones or Amazon S3 behavior; recovery time is not a service-level claim.')
-EVIDENCE = ('format scenario namespace publication image_mode owner network executable_sha256 groups '
+EVIDENCE = ('format platform scenario namespace publication image_mode owner network executable_sha256 groups '
             'transition archive authority restore resources stops errors')
+# Only Docker deployments qualify. Development platforms simulate hosts and
+# declare budgets, so their runs are never campaign evidence.
+PLATFORM = 'docker'
+DEVELOPMENT_PLATFORMS = ('native-development',)
 
 
 def fields(value, names, label):
@@ -160,6 +164,8 @@ def preflight(settings, profile, engine=None):
     missing = [spec['name'] for spec in SCENARIOS if spec['name'] not in DRIVERS]
     require(not missing, 'rustfs_disaster scenario drivers are unfinished (' + ', '.join(missing)
             + '); the plan is valid and no resources were created')
+    require(all(getattr(DRIVERS[spec['name']], 'platform', None) == PLATFORM for spec in SCENARIOS),
+            'every campaign driver must deploy on the Docker platform; development platforms never qualify')
     engine = engine or Engine(settings['context'], settings['engine_id'])
     vm = campaign.engine_info(engine, profile['nodes'], settings['network_cidr'],
                               labels=('io.cellar.mr14.run', DRIVER_LABEL))
@@ -347,14 +353,19 @@ def authority(events, cohort):
             'old_host_restart_acceptances': sum(probes.values())}
 
 
-def ledger_history(events, cohort, scenario, first_new):
+def ledger_history(events, cohort, scenario, first_new, platform):
     """Validate the offered history and return its invocations and completions."""
     cells = cell_names(cohort['cells'])
     known, enrolled, invoked, completed = set(cells), set(), {}, {}
     windows, offered, unexpected = [], {}, 0
+    require(events and events[0].get('event') == 'platform', 'ledger does not declare its platform')
     for event in events:
         kind = event.get('event')
-        if kind == 'enroll':
+        if kind == 'platform':
+            fields(event, 'order monotonic_ns event platform', 'ledger platform')
+            require(event['order'] == 1 and event['platform'] == platform,
+                    'ledger platform differs from its evidence')
+        elif kind == 'enroll':
             fields(event, 'order monotonic_ns event cell outcome value', 'enrollment')
             require(event['cell'] in known and event['cell'] not in enrolled and not invoked,
                     'enrollment outside setup')
@@ -535,8 +546,27 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
 
 
 def verify_scenario(directory, cohort, scenario, executable):
+    """Campaign verification: only a Docker deployment's evidence qualifies."""
+    return measure(directory, cohort, scenario, executable, PLATFORM)
+
+
+def measure_development(directory, cohort, scenario, executable):
+    """The same oracle over a development platform's run, marked development-only.
+
+    The campaign never calls this; `verify_scenario` refuses such evidence.
+    """
+    platform = read_json(Path(directory) / 'evidence.json').get('platform')
+    require(platform in DEVELOPMENT_PLATFORMS, 'not a development platform run')
+    metrics = measure(directory, cohort, scenario, executable, platform)
+    return {'development_only': True, 'platform': platform, 'metrics': metrics}
+
+
+def measure(directory, cohort, scenario, executable, platform):
     directory = Path(directory)
     record = fields(read_json(directory / 'evidence.json'), EVIDENCE, 'scenario evidence')
+    require(record['platform'] == platform,
+            'scenario evidence comes from a development platform; it is never campaign evidence'
+            if platform == PLATFORM else 'scenario evidence names another platform')
     require(record['format'] == 1 and record['scenario'] == scenario['name']
             and all(record[key] == scenario[key] for key in ('namespace', 'publication'))
             and record['image_mode'] == cohort['image_mode'], 'scenario evidence names another scenario or image mode')
@@ -557,7 +587,7 @@ def verify_scenario(directory, cohort, scenario, executable):
     witness = authority(record['authority'], cohort)
     restored, data, tokens = restoration(record['restore'], sources, old_histories, witness['new'])
     invoked, completed, seconds, failed = ledger_history(read_ledger(directory / 'ledger.jsonl'),
-                                                         cohort, scenario, witness['first_new'])
+                                                         cohort, scenario, witness['first_new'], platform)
     first = replicas(data['replicas'], restored, 'restored')
     final = replicas(data['retained'], restored, 'retained')
     totals = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded'), 0)

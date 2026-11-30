@@ -32,6 +32,9 @@ DECLARED_LIMIT = 3 * 1024**3  # Development budget, not an enforced cgroup limit
 
 
 class NativePlatform:
+    # Development only: refused by campaign preflight and verify_scenario.
+    name = 'native-development'
+
     def __init__(self, root, binary, rustfs='rustfs', store_port=19300, checkpoint_entries=4):
         # Development loads are small, so groups checkpoint more often.
         self.checkpoint_entries = checkpoint_entries
@@ -195,8 +198,11 @@ def main():
     platform = NativePlatform(args.output / 'native', args.binary)
     started = time.monotonic()
     unmanaged.Scenario(context, platform).run()
-    metrics = disaster.verify_scenario(directory, cohort, spec, executable)
-    print(json.dumps({'seconds': round(time.monotonic() - started, 1), 'metrics': metrics}, indent=2))
+    report = disaster.measure_development(directory, cohort, spec, executable)
+    report.update(seconds=round(time.monotonic() - started, 1), scenario=spec['name'],
+                  note='Development platform run: never campaign or qualification evidence.')
+    (args.output / 'development-report.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == '__main__':

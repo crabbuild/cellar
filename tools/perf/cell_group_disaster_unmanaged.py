@@ -226,9 +226,9 @@ class Scenario:
         self.private = self.directory / 'config'
         self.private.mkdir(mode=0o700)
         executable = context.preflight['build']['binary_sha256']
-        self.evidence = driver.Evidence(self.directory, self.cohort, self.scenario, executable)
+        self.evidence = driver.Evidence(self.directory, self.cohort, self.scenario, executable, platform.name)
         self.witness = driver.Witness()
-        self.ledger = driver.Ledger(self.directory / 'ledger.jsonl')
+        self.ledger = driver.Ledger(self.directory / 'ledger.jsonl', platform.name)
         self.groups, self.children = driver.layout(self.cohort)
         self.cells = [cell for row in self.groups for cell in row['cells']]
         # Fenced sources by layout index; a published split replaces group 0
@@ -635,4 +635,6 @@ class Scenario:
 def drive(platform_factory):
     def run(context):
         Scenario(context, platform_factory(context)).run()
+    # Campaign preflight refuses any driver not deploying on Docker.
+    run.platform = platform_factory.name
     return run

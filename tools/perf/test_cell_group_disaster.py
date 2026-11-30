@@ -75,6 +75,7 @@ class Driver:
             if transition['published']:
                 sources = [row for row in groups if row is not parent] + children
         owner = {cell: row['history'] for row in groups for cell in row['cells']}
+        self.event(event='platform', platform='docker')
         for cell in cells:
             self.event(event='enroll', cell=cell, outcome='acknowledged', value=0)
             self.state[cell] = 0
@@ -132,7 +133,7 @@ class Driver:
             self.witness(event='restart', container=f'new-{index}')
         new = [f'new-{n}' for n in range(1, nodes + 1)]
         record = {
-            'format': 1, 'scenario': scenario['name'], 'namespace': scenario['namespace'],
+            'format': 1, 'platform': 'docker', 'scenario': scenario['name'], 'namespace': scenario['namespace'],
             'publication': scenario['publication'], 'image_mode': cohort['image_mode'], 'owner': scenario['owner'],
             'network': scenario['subnet'], 'executable_sha256': EXECUTABLE, 'groups': groups, 'transition': transition,
             'archive': [{'history': row['history'], 'acknowledged_index': 40, 'archived_index': 41,
