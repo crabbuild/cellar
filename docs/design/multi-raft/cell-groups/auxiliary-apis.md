@@ -5,9 +5,11 @@
 Purpose: Define shared-group behavior and delivery increments for the auxiliary APIs that still refuse through the Fleet-only turn guard.
 
 Status: design for CG17-07 and formal case 12,
-`primitives_stateless_bindings_and_ephemeral_resources`. Increment 1 below is
-the first implementation target. No increment qualifies the formal case or any
-complete primitive family. Ordinary Fleet behavior is unchanged.
+`primitives_stateless_bindings_and_ephemeral_resources`. Increment 1 is delivered
+in [#229](https://github.com/crabbuild/cellar/pull/229); see its
+[checkpoint](progress.md#shared-group-critical-sections-and-html-rewriting--2026-11-29).
+No increment qualifies the formal case or any complete primitive family.
+Ordinary Fleet behavior is unchanged.
 
 ## Shared execution facts
 

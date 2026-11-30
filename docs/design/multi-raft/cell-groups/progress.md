@@ -26301,6 +26301,55 @@ Not yet run:
 
 No CG-13 acceptance is claimed.
 
+## Shared-group critical sections and HTML rewriting — 2026-11-29
+
+Source: #229 as merged (`928e1bee7`), plus this fixture fix. #229 delivers
+increment 1 of the [auxiliary API design](auxiliary-apis.md):
+`Context::block_concurrency_while` and `HtmlRewriter::transform` on shared
+groups. It merged before its runtime tests ran. The build below is branch commit
+`242421006`, main `ade1e2b0b` with #229's change. Its runtime and fixture match
+the merged change. Main at `e4abaa676`, where the fix was written, also carries
+#226, #223, #228, #230 and #231. #228 changes `consensus/native_cell.rs`, which
+#229 also edits, so these results cover neither that main nor any later one.
+**This is a component delivery, not acceptance of formal case 12 or of any
+family.**
+
+**The new RF3 test failed after its last product assertion.** In all four
+image/minimum configurations, every check through the failed critical section
+passed:
+
+- A pending ordinary call parks its writer, so a probe enters.
+- A held critical section keeps the writer, so the probe waits.
+- A dropped block still joins, and a nested block finishes before its parent.
+- A constructor block gates the first handler.
+- A failed block discards its invocation's write.
+
+Each configuration then failed at its next call, a `Probe` with sequence 9,
+refused with `SequenceGap { next: 8 }`. A failed ordinary RPC is rolled back
+without a receipt (`finish_rpc` settles the turn's error), so the failed `Fail`
+call left sequence 8 as its client's next sequence. The fixture had numbered
+every call from one client. It now sends the two calls after the expected
+failure from a fresh client. Product code, assertions, deadlines and workloads
+are unchanged.
+
+**Results.** Test-profile build, Rust 1.98.1, with CI's test settings
+(opt-level 1, debug assertions and overflow checks). Host load from unrelated
+work was 12–19 for the first runs and 32–39 for the fixed runs.
+
+| Run | Executable SHA-256 | Result |
+| --- | --- | --- |
+| `shared_critical_sections_and_html_rewriting_hold_the_cell_writer`, as merged | `8cc4a2716c9b…` | **FAILED** in all four configurations at the post-failure `Probe`, 27.2 s |
+| The same test with this fix, three runs | `db26cc71526c…` | **passed** in all four configurations each time, 30.5–31.9 s |
+| `ordinary_cache_and_response_bodies_use_shared_quorum` | `8cc4a2716c9b…` | passed, 38.0 s |
+| `ordinary_cell_fetch_retains_http_response_and_child_identity` | `8cc4a2716c9b…` | passed, 36.5 s |
+| `ordinary_assets_use_shared_quorum_and_retained_receipts` | `8cc4a2716c9b…` | passed, 49.3 s |
+| `native_concurrency` (Fleet) | `1f114d84285d…` | passed, 30.5 s |
+| `native_html_rewriter` (Fleet) | `06a414b87f99…` | passed, 0.3 s |
+
+The RustFS variant, the library unit tests, the full primitives target and
+Linux did not run. Abort timers, streamed bodies, Worker Loader, TCP sockets
+and facets still refuse on shared groups.
+
 ## Workflow at 1,024 cells: archive verification saturates the store — 2026-11-30
 
 The [families record](#filesystem-blob-fetch-and-workflow-families-at-scale--2026-11-29)
