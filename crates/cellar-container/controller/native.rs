@@ -345,7 +345,10 @@ mod tests {
             "session vocabulary changed"
         );
         for operation in sessions {
-            assert!(!super::super::OPERATIONS.contains(&operation), "{operation:?}");
+            assert!(
+                !super::super::OPERATIONS.contains(&operation),
+                "{operation:?}"
+            );
             assert!(
                 !super::super::docker::OPERATIONS.contains(&operation),
                 "{operation:?}"

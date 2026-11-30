@@ -143,9 +143,7 @@ impl ExecutionControllerBackend for Observed {
         successor: Option<ExecutionClaim>,
         unresolved: Vec<ExecutionPendingOperation>,
     ) -> HandlerFuture<()> {
-        self.backend
-            .clone()
-            .revoke(previous, successor, unresolved)
+        self.backend.clone().revoke(previous, successor, unresolved)
     }
 
     fn revoke_history(
@@ -241,9 +239,9 @@ impl DockerProfile {
                 domain.shutdown().await;
                 return Err(match stopped {
                     Ok(()) => error,
-                    Err(stopped) => error.context(format!(
-                        "Docker backend shutdown also failed: {stopped:#}"
-                    )),
+                    Err(stopped) => {
+                        error.context(format!("Docker backend shutdown also failed: {stopped:#}"))
+                    }
                 });
             }
         };
