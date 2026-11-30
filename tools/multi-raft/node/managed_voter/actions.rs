@@ -186,8 +186,20 @@ impl State {
             Action::Observe => {
                 let view = self.cells.observe_node(turn.remaining()?).await?;
                 let revision = self.catalog.read(turn.remaining()?).await?.revision();
+                let performance = self.cells.performance();
+                let metric = |name: &str| {
+                    performance
+                        .counters
+                        .iter()
+                        .find(|row| row.name == name)
+                        .map(|row| row.value)
+                        .with_context(|| format!("missing performance counter {name}"))
+                };
                 Ok(
                     json!({"node":self.config.node, "process":self.config.process,
+                    "callbacks":callbacks(),
+                    "recovery_peer_received_bytes":metric("recovery_peer_received_bytes")?,
+                    "snapshot_seed_encoded_bytes":metric("snapshot_seed_encoded_bytes")?,
                     "boot":view.fleet_boot, "groups":view.node.groups,
                     "catalog_id":self.control.catalog_id(),
                     "namespace_digest":hex::encode(self.control.namespace_digest(&self.config.namespace().namespace_id)?),

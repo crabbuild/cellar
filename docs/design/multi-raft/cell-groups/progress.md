@@ -25534,3 +25534,139 @@ variants. The first native run failed before its restart, when a concurrent
 (`DeadlineExceeded`, ambiguous) at host load ~19, with two election timeouts on
 one node and no refusal counter moved; its rerun passed. Not run: the remaining
 native targets, workspace-wide Clippy and `cellar_internal_tests`.
+
+## CG-13 disaster profile plan, verifier and report — 2026-11-29
+
+Scope: the change adding `tools/perf/cell_group_disaster.py`, based on main
+`e6a44842d`. It delivers the evidence half of the `rustfs_disaster` profile
+adapter: the frozen plan, an independent verifier and the `plan.py` report
+exporter. No scenario driver, Docker resource or real RustFS run is part of this
+record, and no CG-13 acceptance or profile pass is claimed.
+
+### Delivered
+
+- **Plan.** Each of the six image-mode repetitions runs six fresh deployments:
+  managed and unmanaged groups after log reclamation, before split publication
+  and after it. The frozen 256-cell, five-node profile gives four groups of 64.
+  Each scenario has 150 seconds of offered load, 3,000 seeded arrivals, with
+  80% S3 unit-counter writes and 20% linearizable reads. The 36 deployments need
+  a /18 network pool.
+- **Refusal.** `cell_groups.py preflight --profile rustfs_disaster` validates the
+  complete plan, then refuses because no scenario driver exists. It makes no
+  Engine call. `run` inherits that refusal.
+- **Verifier.** A per-cell counter oracle replays each scenario's ledger, fence
+  witness and restore observations into the profile's 14 gates. Lost or
+  duplicate effects, stale or impossible strong reads, early new launches,
+  acknowledgements from an unpublished child or old history, accepted old
+  tokens or old-host restarts, peer seeding, restore callbacks and unjoined
+  stops are counted. Missing coverage, changed traces, short windows, fencing
+  before archive coverage and reused histories refuse. `cell_groups.py verify`
+  routes this profile's runs to it.
+- **Report.** `cell_groups.py export` re-verifies a run and refuses unless it
+  qualifies under the canonical catalog. It then writes the report and its five
+  repository-relative artifacts, with one-based cohort rows and worst-cohort
+  metrics.
+
+The [campaign guide](../../../../tools/perf/cell_groups.md#disaster-profile-adapter)
+defines the evidence format and each gate's derivation.
+
+### Checks
+
+- `python3 -m unittest discover -s tools/perf -p 'test_*.py'`: 379 tests pass,
+  one skipped. Twelve are new. Their corruption cases cover every counted gate
+  and each refusal above. Refused replays retried under the same identity, and
+  published children acknowledging their cells, do not count as violations.
+- A full-size synthetic run (36 scenarios, 256 cells each) exports a report that
+  `plan.py check_profile` accepts. The same check rejects a tampered metric and a
+  different executable digest. One lowered restored value keeps that run retained
+  but unexported, failing only `lost_acknowledged_effects`. The fixture is a
+  contract test, not a measurement.
+- The shared lifecycle refusal test now gives the disaster profile a /18 pool.
+  It still requires the unfinished-adapter refusal with no Engine call.
+- The 44 plan validator tests pass, as does `tools/docs/check.py`.
+
+Not run: any Rust build or test target, Docker, RustFS or a campaign. This change
+adds no Rust code.
+
+### Remaining for CG-13
+
+1. Scenario drivers producing this evidence at 256 cells, four groups and five
+   nodes. The unmanaged Docker node serves three fixed cells in one group; the
+   managed drill covers three cells in up to two groups. The authority witness,
+   callback counts and peer-seed bytes must be bound to the sole launcher's
+   journal and to node counters.
+2. The six-cohort run on a host with enough CPU and memory. The managed
+   five-voter drill alone requires eight CPUs and 21 GiB, and this Mac is
+   shared.
+3. A CG-13 evidence record at one source revision: the six exact case gates and
+   the exported report. Full validation also needs the 13 DONE-task evidence
+   records, none of which is present in this machine's current checkouts.
+
+## Peer seed and checkpoint byte counters — 2026-11-29
+
+Scope: the same uncommitted change, based on main `e6a44842d`. The
+`rustfs_disaster` gates `peer_seed_bytes` and `restored_receipt_callbacks`
+need node counters. Investigating them found a metrics regression.
+
+### Regression
+
+Six performance counters are declared in the fixed vocabulary but are never
+incremented: `recovery_peer_received_bytes`, `recovery_peer_appended_bytes`,
+`snapshot_seed_encoded_bytes`, `snapshot_checkpoint_encoded_bytes`,
+`snapshot_transfer_encoded_bytes` and `snapshot_prepared_reused_bytes`. The
+`RecoveryPeerFetch` timer is also unused. PR #136 counted them in the per-cell
+runtime. PR #160 replaced that runtime with the shared-group transport and did
+not carry the counts forward, so every node has reported zero since.
+
+### Change
+
+- The shared-group transport counts completed payload bytes, not wire headers:
+  - `snapshot_checkpoint_encoded_bytes`: checkpoint start body and chunks sent;
+  - `snapshot_seed_encoded_bytes`: seed reply bodies and chunks served,
+    including the metadata-only reply of an archive-backed seed;
+  - `recovery_peer_received_bytes`: seed reply bodies and peer-streamed chunks
+    received.
+- Checkpoint catch-up receives stay uncounted. A new voter catching up from a new
+  leader is not a peer seed. The other dead counters keep their current
+  behavior.
+- The managed voter's `observe` reports `callbacks`, its process's initializer
+  and `Add` callback count, together with `recovery_peer_received_bytes` and
+  `snapshot_seed_encoded_bytes`. A missing counter name refuses instead of
+  reporting zero.
+- The real peer-seed case (`cell_group_seed_install.rs`) records both counters
+  before its final exchange. Once the receiver holds its storage fence, it
+  requires the receiver's count to grow and waits a bounded time for the
+  source's count to grow too.
+
+### Checks
+
+- `cargo check` of `cellar` (library) and `cellar-perf-cell-group` passes with
+  no warnings in either crate.
+- `seed_install_materialized_replaces_deleted_voter_and_resumes` passes in
+  4.48 s, and `seed_install_extents_replaces_deleted_voter_and_resumes` in
+  5.79 s. Both ran individually with `--exact --test-threads=1` on the 12-core
+  development Mac with other sessions active. Without the increments both
+  counters stay at zero and the strict-increase assertions fail. That red
+  control was not run separately.
+- `cargo format --check` passes after formatting the new test lines, and
+  `cargo check-layout` passes for 2,596 Rust files.
+- Strict Clippy (`-D warnings --force-warn dead_code`) passes for the `cellar`
+  library, `cellar-perf-cell-group`, `native_cell_groups_execution` and
+  `native_cell_groups_snapshot`. Its forced `dead_code` reports are all in
+  existing shared support files; none is in a changed file.
+
+Not run: the rest of `native_cell_groups_execution` and
+`native_cell_groups_snapshot`, workspace-wide Clippy, and any Docker or
+RustFS campaign. The managed voter's new fields are compiled but not exercised
+by a running voter.
+
+### Remaining SDK gap for the profile
+
+Managed disaster recovery is scoped to an interrupted topology transition:
+`RaftFleetControl::transition_recovery_basis` resolves an admitted split or
+merge. A stable managed group has no recovery entry point. The formal stable
+case, `all_disks_deleted_restore_all_cells`, restores through the unmanaged
+range directory. The `managed-reclaimed` scenario therefore needs explicit
+stable managed-group recovery admission and selection first. It must not stage
+an artificial transition or weaken the Fleet, directory, fence or
+fresh-incarnation checks.

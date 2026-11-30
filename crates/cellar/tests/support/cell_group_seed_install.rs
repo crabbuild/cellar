@@ -125,6 +125,15 @@ async fn prepare(
     unreachable!("bounded retries always return")
 }
 
+fn counter(log: &ReplicaLog, name: &str) -> Result<u64> {
+    log.performance_snapshot()
+        .counters
+        .iter()
+        .find(|row| row.name == name)
+        .map(|row| row.value)
+        .with_context(|| format!("missing performance counter {name}"))
+}
+
 pub(crate) async fn seed_install(rooted: bool) -> Result<()> {
     let class = RaftClass::new("Counter", 1, [81; 32])?;
     let (fixture, route, a, b) = Box::pin(registered::setup(rooted, &class)).await?;
@@ -438,6 +447,12 @@ async fn replace(
             .is_err(),
         "generic snapshot must not mint local seed receipt"
     );
+    // Earlier exchanges in this case already moved both counters.
+    let received = counter(&log, "recovery_peer_received_bytes")?;
+    let served = counter(
+        &fixture.cluster.voters[0].log,
+        "snapshot_seed_encoded_bytes",
+    )?;
     let session = Box::pin(prepare(&fixture, &transport, source))
         .await
         .context("retry same staged engine")?;
@@ -454,6 +469,19 @@ async fn replace(
         .domain
         .spawn(async move { session.install(installer).await })?;
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
+    // The held fence follows the explicit End, so every peer chunk has arrived.
+    assert!(
+        counter(&log, "recovery_peer_received_bytes")? > received,
+        "peer seed payload bytes are counted by the receiver"
+    );
+    controller::wait_for(async || {
+        Ok(counter(
+            &fixture.cluster.voters[0].log,
+            "snapshot_seed_encoded_bytes",
+        )? > served)
+    })
+    .await
+    .context("peer seed payload bytes are counted by the source")?;
     assert!(
         fixture
             .cluster
