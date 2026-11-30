@@ -6,6 +6,8 @@ use super::*;
 use crate::raft::cell_groups::{
     CellGroupApplier, CellGroupCheckpointError, CellGroupCheckpointPool,
 };
+// Seed and checkpoint transfers count completed payload bytes, not wire headers.
+use crate::raft::performance::Counter;
 use std::sync::Weak;
 mod codec;
 mod receive;

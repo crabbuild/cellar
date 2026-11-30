@@ -4,7 +4,28 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current merged-source reader and public qualification checkpoint
+## Current Assets delivery and qualification
+
+Start from updated main `b61c9c84f`: #220 contains shared Assets; #221 contains
+the stronger WebSocket durability oracle and its separately scoped passes;
+#222 supplies the compiler pin and shared-build instructions. Preserve their
+changes instead of reapplying the superseded local WebSocket candidate.
+
+Runtime `16d93a907` passes four actual RustFS Assets configurations and the
+unchanged four-profile native rerun. Fleet asset/cache/host/stream regressions
+and all four original real Cache profiles pass. Preserve the first native
+Post4 miss and the failed original real RPC and EventStream cases. The new
+Assets installation/generation and configuration unit tests remain unrun.
+The combined real campaign is FAILED; no complete CG-17 case is accepted.
+See the [source-specific checkpoint](progress.md#cg-17-deployment-owned-assets).
+
+Next close current-main startup and original S3 completion with exact requests,
+all compound calls and unchanged deadlines. Then finish auxiliary/streamed
+adapters and full family/lifecycle contracts. Independent Linux-voter, combined
+load/crash/reclamation/disk-loss and the required coverage ledger still precede
+CG-15/16, default cutover and legacy removal.
+
+## Earlier merged-source reader and public qualification checkpoint
 
 Results and next steps are tracked in
 [PR #219](https://github.com/crabbuild/cellar/pull/219), based on main
@@ -44,8 +65,9 @@ three calls, explicit target sync, source/target proofs and physical joins.
 Retain `follower_commit_metadata_joins_applied_root_publication` and the
 held-work shutdown assertions when optimizing I/O.
 Then finish WebSocket ingress-owned sessions across leader movement, polled and
-outbound sockets, Axum/JavaScript paths and lifecycle recovery. The [shared Assets owner](progress.md#cg-17-deployment-owned-assets) is implemented
-and awaiting qualification. Loader/facet/HTML owners, remaining provider contracts,
+outbound sockets, Axum/JavaScript paths and lifecycle recovery. The [shared Assets owner](progress.md#cg-17-deployment-owned-assets) passes four real RustFS profiles and the unchanged four-profile
+native rerun; an earlier native Post4 miss remains retained. Its ownership units
+and full ingress/combined lifecycle qualification remain pending. Loader/facet/HTML owners, remaining provider contracts,
 complete family semantics and combined recovery coverage also remain required.
 CG-15/16, default cutover and legacy removal remain gated.
 

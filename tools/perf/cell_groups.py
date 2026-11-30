@@ -23,6 +23,10 @@ def main():
     run.add_argument('--output', type=Path, required=True)
     for action in ('verify', 'stop'):
         commands.add_parser(action).add_argument('--run', type=Path, required=True)
+    export = commands.add_parser('export', help='write the plan.py report for a qualified lifecycle run')
+    export.add_argument('--run', type=Path, required=True)
+    export.add_argument('--evidence', type=Path, required=True,
+                        help='fresh directory inside the repository, for example under .cellar/')
     arguments = parser.parse_args()
     if arguments.action == 'preflight':
         result = campaign.preflight(campaign.config(arguments.config), arguments.profile)
@@ -32,6 +36,9 @@ def main():
         result = campaign.run(campaign.config(arguments.config), arguments.profile, arguments.output)
     elif arguments.action == 'verify':
         result = campaign.verify(arguments.run)
+    elif arguments.action == 'export':
+        import cell_group_disaster
+        result = {'report': cell_group_disaster.export(arguments.run, arguments.evidence)}
     else:
         record = read_json(arguments.run / 'campaign.json')
         require(arguments.run.resolve() == Path(record['settings']['data_root']) / record['settings']['run_id'],

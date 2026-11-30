@@ -8,12 +8,19 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current base `e20e951a9` also includes merged #215's WebSocket increment 1 and
-#216/#217's definite-before-entry and ambiguous-after-checkpoint refusal changes.
-The reader qualification below has runtime inputs identical to merged #214
-(`47e1ae87f`); it does not qualify these later changes. The first new gate is a
-combined build, their owning controls, the unrun WebSocket unit/RF3 tests and the
-unchanged original native/RustFS workloads. No request budget is extended.
+Current main `b61c9c84f` includes shared Assets (#220), the shared-build and
+toolchain instructions (#222), and the WebSocket fixture/qualification update
+(#221). The [Assets checkpoint](progress.md#cg-17-deployment-owned-assets) on
+runtime `16d93a907` passes all four real RustFS profiles, an unchanged four-profile
+native rerun and the Fleet regressions. Its first native materialized/S3 Post4
+miss remains retained. Original real Cache passes all four profiles, while
+materialized/S3 HTTP1, both extent compound RPC6 deadlines and EventStream's
+initial activation remain failed. That combined campaign is FAILED, with two
+of four complete functions passing. The next critical gates are the new Assets
+ownership units and current-main original workload qualification, then the
+startup/S3 completion fixes and remaining adapters. Preserve #221's stronger
+durable-close fixture and its separately scoped verification. No request budget
+is extended; default cutover and legacy removal remain gated.
 
 Earlier base `d20d5206b` includes #210's alarm scheduling repair, #213's initial
 range pages/read-credit fix and #212's body-reader repair. Runtime `11b613525`
@@ -80,16 +87,25 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
 | 0. Close current combined failures | Close managed startup/stop ownership, retained EventStream activation, and original typed-RPC, SQL-operator and alarm deadlines. The owning read-authority repair passes; the public cohort still fails, sometimes before the older `Read` 6/Consume and cold-credit assertions. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
-| 1. Finish public adapters | Qualify WebSocket increment 2's ingress-owned sessions across leader movement, then complete polled/outbound sockets and Axum/JavaScript paths. Complete auxiliary/streamed HTTP APIs and Container/provider interactive, port and volume-recovery contracts. Cache/body has passing scoped profiles, with current-source real qualification incomplete. The [Assets owner](progress.md#cg-17-deployment-owned-assets) is implemented and awaiting its owning/RF3/RustFS gates; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
+| 1. Finish public adapters | Qualify WebSocket increment 2's ingress-owned sessions across leader movement, then complete polled/outbound sockets and Axum/JavaScript paths. Complete auxiliary/streamed HTTP APIs and Container/provider interactive, port and volume-recovery contracts. Cache/body has passing scoped profiles, with current-source real qualification incomplete. The [Assets owner](progress.md#cg-17-deployment-owned-assets) passes four real RustFS profiles and an unchanged four-profile native rerun; the first native Post4 miss is retained and owning/full-ingress coverage remains pending; loaders, facets and HTML handlers also need shared-group owners. | Reuse each existing public conformance workload through shared groups and preserve ordinary Fleet/bucket behavior; qualify actual provider execution and original deadlines. Cases 9–13, 19, 23, 32. |
 | 2. Complete family semantics | Close the full SQL/session/KV TTL/revision, filesystem/descriptor/payload GC, Queue batch/DLQ/lease, EventStream replay/pruning and Workflow cancellation/compensation/deployment contracts. Ordinary function passes cover only their recorded subsets. | Normal public APIs, exact results/receipts and restored bytes, including horizons and generation changes. Cases 2–8, 21–30. |
 | 3. Run combined recovery | Exercise every stateful family through actual leader death, quorum loss, voter replacement, split/merge, park/wake, archive outage/reclamation and fenced zero-quorum restoration. Preserve pending work and unknown external outcomes. | Independent responder/effect ledgers and actual process/disk/provider observations, not metadata-only or SQL-counter substitution. Cases 14–18, 22–25, 28–30. |
 | 4. Admit complete evidence | Finish the compiled export/feature audit, real acceptance drivers and source-pinned public-path/provider/configuration reports. The independent validator must reject missing or fabricated cells. | All 32 complete cases and the full reviewed inventory/required-cell matrix pass on one source, with no ignored or zero-selected substitutes. Cases 1, 12–13, 19–20, 31–32. |
 
 CG-13 is still an acceptance dependency: its six formal cases passed at their
-recorded source, but the required 256-cell `rustfs_disaster` profile still needs
-its executable adapter and current-source evidence. Historical DONE-task
-evidence custody must also be restored or the unchanged gates rerun; full plan
-validation currently refuses the unavailable historical CG-01 record.
+recorded source, but the required 256-cell `rustfs_disaster` profile has no run.
+Its [plan, verifier and report exporter](../../../../tools/perf/cell_groups.md#disaster-profile-adapter)
+now exist; the managed and unmanaged scenario drivers at 256 cells, four groups
+and five nodes do not. The unmanaged Docker node serves three fixed cells in one
+group, and the managed drill covers three cells in up to two groups. Managed
+disaster recovery also needs SDK work first: it resolves only an interrupted
+split or merge, so a stable managed group has no recovery entry point. The
+[stable managed-group recovery design](stable-managed-recovery.md) defines that
+work. Historical
+DONE-task evidence custody must also be restored or the unchanged gates rerun.
+Full plan validation refuses the unavailable CG-01 record first, but none of the
+13 recorded DONE-task evidence paths is present in the development machine's
+current checkouts.
 
 After those gates, CG-15 repeats the combined primitive matrix with the crash,
 load, disk-loss, 24-hour and independent-domain profiles. CG-16 then qualifies
@@ -2685,7 +2701,7 @@ inspection. See [progress](progress.md) for exact artifacts and limits.
 | --- | --- | --- |
 | CG-11 | **Accepted: 5/5 cases and ten commands at `ddb545e4`.** Six focused regressions and the full 64-cell/seven-group native/RustFS workflow pass in both image modes. | Functional acceptance is closed. Release-scale profiles remain CG-15/16. |
 | CG-12 | **Accepted: 5/5 native cases and ten commands at `2cd71d32`.** Five cases cover both image modes; seven additional protocol/routing regressions pass. Includes all-voter eligibility, interrupted delivery, first read/write wake, retained restart and leader loss. | Functional acceptance is closed. RustFS, physical/load and wake-latency profiles remain CG-15/16. |
-| CG-13 | At `b85c609c`, three native RF3 suites pass real RustFS closure selection, recovery-seeded SDK retries and uncertain outbox recovery in both image modes. Seven archive safety cases pass with unchanged budgets. Earlier Docker permanent-fence/disk-erasure results retain `320a40ce`. | Implement stable managed-group recovery admission, then close the three missing lifecycle/fence/all-cells entry points, all six exact case gates and the full 256-cell `rustfs_disaster` profile. Scoped native or Docker drills do not accept the complete recovery gate. |
+| CG-13 | All six formal cases have entry points in `native_cell_groups_disaster` and pass in memory and against real RustFS ([record](progress.md#all-six-formal-cg-13-cases-wired-and-passing--2026-11-28)). The `rustfs_disaster` plan, independent verifier and `plan.py` report exporter exist; no run does. Earlier Docker permanent-fence/disk-erasure results retain `320a40ce`. | Stable managed-group recovery admission and selection in the SDK, without a staged transition; managed and unmanaged scenario drivers at 256 cells/four groups/five nodes; the six-cohort run; and one evidence record with the six exact gates and the exported report at one source. Scoped native or Docker drills do not accept the complete recovery gate. |
 | CG-14 | **Accepted: 5/5 cases at `23414b47`.** Owned, source-pinned serial campaigns now enforce disk bounds and retain operation, replica, archive-lag, file/engine, kernel and joined native-close evidence. The five-process Quorum matrix passes both modes at occupancies 1/2. | Harness implementation is closed. CG-15 must qualify full profiles, complete historical controls and authority/lifecycle adapters, and resolve the retained S3 deadline miss; a passing reduced reproduction does not waive it. |
 | CG-17 | In progress. Candidate `8e3dafe0a`: 18 owning tests pass; real RustFS is FAILED, 4/10 whole functions. Physical Container/Sandbox has a separate failed 3/6-function source boundary. | Close original S3 completion deadlines and the deterministic public handoff gate; qualify integrated physical Container/Sandbox; finish public drivers, GC/WebSockets and the full 32-case matrix. See the [current checkpoint](progress.md#cg-17-cooperative-inspection-handoff-candidate). |
 | CG-15 | Checkpoints cover individual public faults and archive recovery. | Run the history oracle, full crash and transition matrix, archive reclamation under load, wake profiles, soak and independent-domain loss. |

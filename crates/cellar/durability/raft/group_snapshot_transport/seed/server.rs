@@ -141,6 +141,9 @@ impl State {
                 Ok(())
             })
             .await?;
+            // Archive seeds send only snapshot metadata; image bytes come from S3.
+            self.performance
+                .increment(Counter::SnapshotSeedEncodedBytes, body.len() as u64);
             for sequence in [0, 1] {
                 let ready = self
                     .seed_until(
@@ -221,6 +224,8 @@ impl State {
             Ok(())
         })
         .await?;
+        self.performance
+            .increment(Counter::SnapshotSeedEncodedBytes, body.len() as u64);
         drop(body);
         // The destination may need catalog I/O and store creation before it can
         // accept bytes. Wait within the original total deadline, not one I/O tick.
@@ -285,6 +290,8 @@ impl State {
                 Ok(())
             })
             .await?;
+            self.performance
+                .increment(Counter::SnapshotSeedEncodedBytes, bytes.len() as u64);
             if let Some(source) = final_source {
                 source.check()?;
                 return Ok(());

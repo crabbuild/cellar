@@ -92,7 +92,11 @@ python3 tools/perf/cell_groups.py preflight --config /private/config.json --prof
 python3 tools/perf/cell_groups.py run --profile mixed_quorum --config /private/config.json --output /dedicated/root/RUN_UUID
 python3 tools/perf/cell_groups.py verify --run /dedicated/root/RUN_UUID
 python3 tools/perf/cell_groups.py stop --run /dedicated/root/RUN_UUID
+python3 tools/perf/cell_groups.py export --run /dedicated/root/RUN_UUID --evidence .cellar/cell-groups-evidence/NAME
 ```
+
+`export` applies only to a verified, fully qualified lifecycle run; see the
+[disaster profile adapter](#disaster-profile-adapter).
 
 The output must be exactly the fresh `data_root/run_id` directory. Campaign
 networks use the explicit CIDR pool; preflight refuses overlaps with retained
@@ -155,14 +159,119 @@ frozen release matrix requires both modes, so its historical control gate
 remains open for CG-15 to resolve. Missing controls and missing
 historical safety measurements cannot qualify a release profile.
 
-Hot-cell adaptation, movement, hibernation, managed disaster recovery,
-independent-host loss and soak profiles refuse until their lifecycle/deployment
-adapters exist. This allows CG-14 infrastructure development alongside CG-11/12/13
-without claiming their unfinished features pass. Full profile execution and
-release acceptance remain separate gates.
+Hot-cell adaptation, movement, hibernation, independent-host loss and soak
+profiles refuse until their lifecycle/deployment adapters exist. The managed
+disaster profile has its plan, verifier and report below, but still refuses until
+its scenario drivers exist. This allows CG-14 infrastructure development alongside
+CG-11/12/13 without claiming their unfinished features pass. Full profile
+execution and release acceptance remain separate gates.
 
 The five named CG-14 cases live in `native_cell_groups_harness`. The physical count
 case reuses the actual RF3/SQLite fixture in both image modes. The other cases run
 the independent Python ownership, offered-load, evidence and numeric-profile
 oracles, including deliberately corrupted evidence. Run them individually with
 `--exact --test-threads=1`; zero selected cases do not establish acceptance.
+
+## Disaster profile adapter
+
+`cell_group_disaster.py` owns CG-13's `rustfs_disaster` profile: its frozen plan,
+an independent verifier for retained scenario evidence and the profile report
+that `plan.py` accepts. It never provisions, signals or deletes anything. Its
+scenario drivers are not delivered yet, so `preflight` validates the complete
+plan and then refuses before any Engine call. No run of this profile exists.
+
+### Plan
+
+Each image-mode repetition is one cohort. A cohort runs six scenarios, each on a
+fresh deployment with its own owner, run label and /24 network:
+
+| Scenario | Namespace | Topology when fenced |
+| --- | --- | --- |
+| `managed-reclaimed`, `unmanaged-reclaimed` | managed / unmanaged | Stable groups after log reclamation |
+| `managed-unpublished`, `unmanaged-unpublished` | managed / unmanaged | Split admitted and sealed, not published |
+| `managed-published`, `unmanaged-published` | managed / unmanaged | Split published, with child S3 tails |
+
+The frozen profile gives 256 cells (`Counter:c00000` onward) in four contiguous
+groups of 64 on five nodes, RF3 per group. Group 0 splits at its middle cell.
+Each scenario receives one sixth of the measured duration: 150 seconds at
+20 offered requests per second, which is 3,000 arrivals. The cohort's measured
+time is the sum, at least the profile's 900 seconds. A seeded hash fixes every
+arrival's cell and operation: 80% unit-counter writes requesting S3 durability
+and 20% linearizable reads. `network_cidr` must hold 36 /24 networks, so use a
+/18 or larger pool. Repetitions are one-based, matching the acceptance report.
+
+### Scenario evidence
+
+Each `cohort-NNN/scenario-NAME/` directory holds `ledger.jsonl` and
+`evidence.json`. Ledger events carry a gapless `order` and a nondecreasing
+`monotonic_ns`, stamped under the ledger lock on the driver's single clock:
+
+- `enroll` acknowledges each planned cell at value zero before any load.
+- One `window` start and one stop bound the measured load. Every load operation
+  completes before the stop.
+- `invoke` or `reject` records each load arrival with its trace `index`.
+  Restored-phase writes, linearizable reads and receipt `replay`s use the same
+  ledger after the first new-generation launch.
+- `complete` records `acknowledged`, `refused`, `ambiguous` or `failed`. An
+  acknowledgement carries the counter value, version, history and, for writes,
+  durability and version token.
+
+`evidence.json` binds the scenario, image mode, owner, network and deployed
+executable digest, and records:
+
+- the source `groups`, plus the split `transition` when one exists;
+- the `archive` boundary for every fenced source;
+- the ordered `authority` witness: every old launch, the exact old inventory,
+  each fence with container and disk absence, an old-host restart probe per old
+  writer, every new launch and each new voter's retained restart;
+- `restore`: restored histories and their sources, replica observations after
+  restore and after the retained restart, an old-token probe per cell, and each
+  new voter's application callback count and peer-seed byte count;
+- cgroup memory peaks for every voter, every new voter's joined stops and any
+  unexpected errors the driver recorded.
+
+### Oracle
+
+The verifier replays a unit-counter model per cell. It refuses missing coverage
+instead of counting zero. Every gate is derived from raw evidence:
+
+| Gate | Derivation |
+| --- | --- |
+| `lost_acknowledged_effects` | Acknowledged results above the restored or retained value; fresh writes not built on the restored value; restored receipts no attempt returned; verified restored state lost by the retained restart |
+| `duplicate_mutations` | Repeated acknowledged results, restored values above acknowledged plus ambiguous attempts, strong reads above every possible commit, replayed receipts with a different value |
+| `stale_strong_reads` | Linearizable reads below a write acknowledged before the read began, or below the verified restored value |
+| `double_writers` | Old writers not absent before the first new launch, old launches after the inventory, and acknowledgements from a history that may not serve the cell, including an unpublished child |
+| `old_token_acceptances`, `old_host_restart_acceptances` | Accepted probes; every acknowledged cell and every old writer needs a probe |
+| `erased_voter_disks`, `restored_cells` | Old disks proven absent; cells whose restored voters all agree after restore and after retained restart |
+| `peer_seed_bytes`, `restored_receipt_callbacks` | Sums over every new voter |
+| `unexpected_errors`, `unjoined_owners` | `failed` outcomes, S3 downgrades and recorded errors; stops that did not join cleanly |
+
+The verifier also refuses changed arrival traces, a short load window, fencing
+before archive coverage, stable scenarios without reclaimed history, restored
+histories that reuse an old identity, or sources restored zero or two times.
+Cohort sums keep every scenario's violations. The two minimum gates keep the
+worst scenario, and the memory ratio keeps the highest peak.
+
+### Report export
+
+`export` re-verifies the retained run and refuses unless every cohort passes
+every gate under the canonical release catalog. It then writes a fresh directory
+inside the repository. That directory holds the copied scenario ledgers and
+their index, measurements with one row per cohort, topology, the frozen
+scenario schedule and a verification record bound to the ledger and
+measurement digests. Every artifact path is repository-relative, as `plan.py`
+requires. A failed run stays retained and is not exported. A test replays a
+full-size synthetic run through `plan.py`'s profile check; it is a contract
+fixture, not a measurement.
+
+The authority witness, callback counts and peer-seed bytes are recorded by the
+driver. Managed voters report the last two in `observe`: `callbacks` counts the
+voter process's initializer and `Add` callbacks, and `recovery_peer_received_bytes`
+counts seed payload bytes received from a peer. That includes the snapshot
+metadata of an archive-backed seed through a live peer. `peer_seed_bytes` sums
+it over every new voter; a zero-quorum restore has no peer source, so it must
+stay zero. The driver increment must still bind the authority witness to the
+sole launcher's durable journal before any run can count. Remaining CG-13 work:
+managed and unmanaged scenario drivers at this scale, then the six-cohort run on
+a host with enough CPU and memory. The CG-13 evidence record needs the six exact
+case gates and this report at one source revision.

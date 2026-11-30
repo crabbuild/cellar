@@ -176,6 +176,8 @@ impl State {
             Ok(())
         })
         .await?;
+        self.performance
+            .increment(Counter::SnapshotCheckpointEncodedBytes, body.len() as u64);
         drop(body);
         let mut sequence = 0_u64;
         loop {
@@ -217,6 +219,8 @@ impl State {
                 Ok(())
             })
             .await?;
+            self.performance
+                .increment(Counter::SnapshotCheckpointEncodedBytes, bytes.len() as u64);
             if ending {
                 break;
             }

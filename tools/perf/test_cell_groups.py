@@ -530,7 +530,8 @@ class Profiles(unittest.TestCase):
     def test_lifecycle_and_false_independent_topologies_refuse_before_docker(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            settings = self.settings(root)
+            # The disaster plan reserves one /24 for each of its 36 fresh deployments.
+            settings = {**self.settings(root), 'network_cidr': '10.246.0.0/18'}
             for identifier in ('split_merge', 'hibernate_wake', 'rustfs_disaster', 'independent_domain_loss', 'soak_24h'):
                 save(root / 'profiles.json', {'format': 1, 'profiles': [self.frozen(identifier)]})
                 engine = Mock()
