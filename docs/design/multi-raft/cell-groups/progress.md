@@ -68,6 +68,13 @@ branch that contains increments 2 and 3, merged with main `9aa2c45b2`:
 | `rustfs_shared_group_websocket_sessions_survive_leader_moves` | **Not run**: needs an isolated RustFS environment |
 | Native dependency guard, docs check, coverage catalog (427 symbols) | **PASS** |
 
+After merging main `e4a5d6c05`, which holds increment 2 as squashed in #228,
+the unit tests passed 34/34 and both RF3 tests passed 4/4 again. Clippy found
+nothing in the changed files; `cellar` (lib test) failed only on two lints
+already on main in untouched files, #220's `needless_update` and #239's unused
+`NamespaceId` import. The coverage catalog fails on that main itself: #237
+changed `crates/cellar/sdk.rs` without updating the inventory's digest.
+
 The RF3 scenario upgrades through a follower and through the leader, broadcasts
 to a remote and a local owner and checks owner auto-responses. A cell dials a
 local echo server: `WebSocketOpen` precedes the peer's earlier greeting. One
