@@ -30,7 +30,9 @@ from raft_faults import preflight_pause, validate_scenario
 from raft_docker import BoundContainer, discover
 
 SUPPORTED = {'idle_density', 'mixed_quorum', 'mixed_s3'}
-FIELDS = {'format', 'run_id', 'source_revision', 'context', 'engine_id', 'image',
+# Lifecycle profiles have their own plan, evidence verifier and drivers.
+LIFECYCLE = {'rustfs_disaster'}
+FIELDS ={'format', 'run_id', 'source_revision', 'context', 'engine_id', 'image',
           'rustfs_image', 'storage', 'data_root', 'port_base', 'network_cidr', 'profiles_file', 'profiles_sha256', 'workload'}
 
 
@@ -101,7 +103,7 @@ def selected_profile(settings, identifier):
     matches = [row for row in catalog['profiles'] if row['id'] == identifier]
     require(len(matches) == 1, 'unknown or duplicate profile')
     profile = matches[0]
-    require(identifier in SUPPORTED, 'profile needs an unfinished lifecycle or independent-host adapter')
+    require(identifier in SUPPORTED | LIFECYCLE, 'profile needs an unfinished lifecycle or independent-host adapter')
     require(profile['topology'] == 'local_containers' and type(profile['nodes']) is int
             and 3 <= profile['nodes'] <= 5 and profile['voters'] == 3,
             'local adapter cannot claim independent failure domains')
@@ -160,6 +162,9 @@ def cohorts(settings, profile):
 
 def preflight(settings, identifier, engine=None):
     profile = selected_profile(settings, identifier)
+    if identifier in LIFECYCLE:
+        import cell_group_disaster
+        return {'profile': profile, 'cohorts': cell_group_disaster.preflight(settings, profile)}
     planned = cohorts(settings, profile)  # Refuse unsupported capability before any external call.
     schedule = settings.get('fault_schedule', {'scenario': 'healthy', 'config': None})
     require(isinstance(schedule, dict) and set(schedule) == {'scenario', 'config'}, 'invalid fault schedule')
@@ -315,6 +320,9 @@ def ratios(profile, row, rows):
 
 def verify(root):
     root = Path(root).resolve()
+    if read_json(root / 'campaign.json').get('profile') in LIFECYCLE:
+        import cell_group_disaster
+        return cell_group_disaster.verify(root)
     receipt = read_json(root / 'receipt.json')
     record = read_json(root / 'campaign.json')
     require(receipt['format'] == 1 and receipt['artifacts'] == artifacts(root), 'missing or drifted evidence artifact')

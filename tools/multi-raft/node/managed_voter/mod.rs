@@ -182,15 +182,25 @@ async fn terminate() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Application callbacks this voter process executed: initializers and `Add`.
+/// Restored receipts are returned without callbacks, so recovery must not move it.
+static CALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn callbacks() -> u64 {
+    CALLBACKS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub(super) fn counter() -> Result<RaftClass> {
     Ok(RaftClass::new("Counter", 1, [81; 32])?
         .initializer([82; 32], |_, sql| {
+            CALLBACKS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             sql.execute_batch(
                 "CREATE TABLE counter(value INTEGER NOT NULL); INSERT INTO counter VALUES(0)",
             )?;
             Ok(())
         })?
         .command("Add", [83; 32], |context, input| {
+            CALLBACKS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let delta = i64::from_be_bytes(input.try_into()?);
             let current: i64 = context
                 .sql()

@@ -70,6 +70,9 @@ impl Exchange {
                             Ok(())
                         })
                         .await?;
+                    state
+                        .performance
+                        .increment(Counter::RecoveryPeerReceivedBytes, bytes.len() as u64);
                     if digest(&bytes) != packet.digest {
                         return Err(TransportError::Authentication.into());
                     }

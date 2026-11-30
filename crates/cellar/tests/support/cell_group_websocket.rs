@@ -197,6 +197,26 @@ async fn eventually(what: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
     .with_context(|| format!("timed out waiting for {what}"))
 }
 
+/// A callback's in-memory side effect precedes its command's commit. Wait for
+/// the durable state itself, which a failed or rolled-back command never reaches.
+async fn durable(cluster: &ManagedCluster, expected: serde_json::Value) -> Result<()> {
+    let mut last = serde_json::Value::Null;
+    let reached = cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            last = state(cluster).await?;
+            if last == expected {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    match reached {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("durable WebSocket state: {last}"),
+    }
+}
+
 async fn sessions(cluster: &ManagedCluster, track: &Track) -> Result<()> {
     let group = cluster.history;
     let leader = managed_fixture::leader(&cluster.hosts, group).await?;
@@ -248,11 +268,7 @@ async fn sessions(cluster: &ManagedCluster, track: &Track) -> Result<()> {
         track.closes.load(Ordering::Acquire) == 1
     })
     .await?;
-    let observed = state(cluster).await?;
-    ensure!(
-        observed == json!({"count": 2, "closed": 1000}),
-        "durable WebSocket state: {observed}"
-    );
+    durable(cluster, json!({"count": 2, "closed": 1000})).await?;
 
     // Moving leadership ends the term that owns session A.
     let status = cluster.hosts[leader]
@@ -304,6 +320,7 @@ async fn sessions(cluster: &ManagedCluster, track: &Track) -> Result<()> {
         track.closes.load(Ordering::Acquire) == 2
     })
     .await?;
+    durable(cluster, json!({"count": 3, "closed": 1000})).await?;
     ensure!(
         track.upgrades.load(Ordering::Acquire) == 3,
         "upgrades ran more than once per accepted session"

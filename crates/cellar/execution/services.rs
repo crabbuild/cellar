@@ -20,6 +20,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) type ServiceGenerationResolver =
     dyn Fn(&str, &str, [u8; 32]) -> anyhow::Result<crate::generation::GenerationId> + Send + Sync;
 
+pub(crate) type AssetResolver = dyn Fn(
+        crate::generation::GenerationId,
+        &str,
+        &str,
+        [u8; 32],
+        &str,
+    ) -> anyhow::Result<crate::assets::AssetResolver>
+    + Send
+    + Sync;
+
 /// Complete application event lifetimes, including post-response background
 /// work. Maintenance tasks and idle resident cells do not hold these counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,6 +103,7 @@ pub struct HostServices {
     facets: Arc<dyn crate::host_facets::FacetService>,
     containers: Arc<crate::container::ContainerService>,
     service_generations: Mutex<Option<Arc<ServiceGenerationResolver>>>,
+    asset_resolver: Mutex<Option<Arc<AssetResolver>>>,
     node_load: OnceLock<Arc<LiveLoad>>,
     node_operations: OnceLock<Arc<crate::daemon::operations::NodeOperations>>,
     raft_lifecycle: Arc<crate::raft::operations::NodeLifecycle>,
@@ -138,6 +149,41 @@ impl HostServices {
         resolver(script, class, schema)
     }
 
+    pub(crate) fn install_asset_resolver(&self, resolver: Arc<AssetResolver>) {
+        *self.asset_resolver.lock().unwrap() = Some(resolver);
+    }
+
+    pub(crate) fn asset_resolver(&self) -> anyhow::Result<Arc<AssetResolver>> {
+        anyhow::ensure!(
+            self.accepts_work(),
+            crate::application::consensus::CommandFailure::Unavailable
+        );
+        self.asset_resolver
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| crate::application::consensus::CommandFailure::Unavailable.into())
+    }
+
+    pub(crate) fn raft_assets(
+        &self,
+        authority: &Arc<AssetResolver>,
+        generation: crate::generation::GenerationId,
+        script: &str,
+        class: &str,
+        schema: [u8; 32],
+        binding: &str,
+    ) -> anyhow::Result<crate::assets::AssetResolver> {
+        let resolver = self.asset_resolver()?;
+        // Generation counters belong to one runtime graph. Reinstalling a
+        // manager in this domain must not reinterpret a saved graph capability.
+        anyhow::ensure!(
+            Arc::ptr_eq(&resolver, authority),
+            crate::application::consensus::CommandFailure::Unavailable
+        );
+        resolver(generation, script, class, schema, binding)
+    }
+
     pub(crate) fn production() -> Self {
         Self {
             domain: OnceLock::new(),
@@ -149,6 +195,7 @@ impl HostServices {
             facets: Arc::new(crate::host_facets::FacetRegistry::default()),
             containers: Arc::new(crate::container::ContainerService::default()),
             service_generations: Mutex::new(None),
+            asset_resolver: Mutex::new(None),
             node_load: OnceLock::new(),
             node_operations: OnceLock::new(),
             raft_lifecycle: Arc::new(crate::raft::operations::NodeLifecycle::default()),
@@ -187,6 +234,7 @@ impl HostServices {
             facets: Arc::new(crate::host_facets::FacetRegistry::default()),
             containers: Arc::new(crate::container::ContainerService::default()),
             service_generations: Mutex::new(None),
+            asset_resolver: Mutex::new(None),
             node_load: OnceLock::new(),
             node_operations: OnceLock::new(),
             raft_lifecycle: Arc::new(crate::raft::operations::NodeLifecycle::default()),

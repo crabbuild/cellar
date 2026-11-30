@@ -58,6 +58,7 @@ pub(crate) struct NativeCellConfiguration {
     pub(crate) queue_consumers: Vec<crate::protocol::QueueConsumerConfig>,
     pub(crate) stream_bindings: Vec<crate::application::event_stream::BindingConfig>,
     pub(crate) services: Vec<(String, String, Option<String>)>,
+    pub(crate) asset_binding: Option<String>,
     pub(crate) crons: Vec<String>,
     pub(crate) cron_history: Option<crate::application::cron::HistoryConfiguration>,
 }
@@ -104,6 +105,7 @@ impl NativeCellConfiguration {
 #[derive(Clone)]
 pub(in crate::application) struct AdmittedCellConfiguration {
     pub(in crate::application) services: Vec<(String, String, Option<String>)>,
+    pub(in crate::application) asset_binding: Option<String>,
     pub(in crate::application) rpc: Arc<crate::application::rpc::Catalog>,
     pub(in crate::application) workflow_bindings: Arc<BTreeMap<String, NativeWorkflowBinding>>,
     pub(in crate::application) script: String,
@@ -390,6 +392,7 @@ impl AdmittedCellConfiguration {
         }
         Ok(Self {
             services: Vec::new(),
+            asset_binding: None,
             rpc: Arc::new(crate::application::rpc::Catalog::new()),
             workflow_bindings: Arc::new(workflow_bindings),
             script: options.script_name.clone(),
@@ -444,12 +447,41 @@ impl AdmittedCellConfiguration {
         Ok(self)
     }
 
+    pub(in crate::application) fn with_assets(
+        mut self,
+        binding: Option<&str>,
+    ) -> Result<Self, RegistrationError> {
+        if let Some(name) = binding {
+            if name.is_empty()
+                || name.len() > 256
+                || name.chars().any(char::is_control)
+                || self.vars.contains_key(name)
+                || self.bindings.contains_key(name)
+                || self.sql_bindings.contains_key(name)
+                || self.kv_bindings.contains_key(name)
+                || self.blob_bindings.contains_key(name)
+                || self.queue_bindings.contains_key(name)
+                || self.workflow_bindings.contains_key(name)
+                || self.stream_bindings.contains_key(name)
+                || self.services.iter().any(|(binding, _, _)| binding == name)
+            {
+                return Err(RegistrationError::Invalid("Raft assets binding"));
+            }
+        }
+        self.asset_binding = binding.map(str::to_owned);
+        Ok(self)
+    }
+
     pub(in crate::application) fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"cellar-raft-cell-configuration-1");
         hash.update(b"bounded-native-http-services-typed-rpc-1");
         hash.update(serde_json::to_vec(&self.services).expect("bounded service configuration"));
         hash.update(self.rpc.configuration_digest());
+        if let Some(binding) = &self.asset_binding {
+            hash.update(b"generation-owned-bounded-assets-1");
+            hash.update(serde_json::to_vec(binding).expect("bounded assets binding"));
+        }
         // BTree order and all compatibility switches participate, independent
         // of declaration order. Serialization of these bounded values is total.
         hash.update(
@@ -551,6 +583,7 @@ impl AdmittedCellConfiguration {
             queue_consumers: self.queue_consumers.values().cloned().collect(),
             stream_bindings: self.stream_bindings.values().cloned().collect(),
             services: self.services.clone(),
+            asset_binding: self.asset_binding.clone(),
             crons: Vec::new(),
             cron_history: None,
             sql_bindings: self

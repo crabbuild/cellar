@@ -11,8 +11,9 @@ workload and failure evidence.
 
 ## Repository checks
 
-Run from the repository root with the private workspace-volume target directory
-required by [AGENTS.md](../AGENTS.md). SDK CI selects Rust 1.98.1 at this baseline.
+Run from the repository root with the [shared local build](#shared-local-builds)
+settings. [rust-toolchain.toml](../rust-toolchain.toml) selects Rust 1.98.1, the
+toolchain that SDK CI installs.
 
 ```sh
 cargo format --check
@@ -70,6 +71,88 @@ storage/transactions, domains, cells, call ordering, Queue/Workflow, sockets,
 loaders, packages, nodes, logs and replication. `cellar_internal_tests` requires
 external simulation/conformance sources. Do not enable it without those
 sources or claim those tests ran in an ordinary build.
+
+### Shared local builds
+
+Concurrent agents build separate checkouts on one development machine. They
+share dependency builds through one compiler cache and keep all other build
+state per checkout. The repository keeps those builds identical:
+[rust-toolchain.toml](../rust-toolchain.toml) pins the compiler, and the dev
+profile keeps line tables for workspace code and no debuginfo for dependencies.
+
+Configure each development machine once, outside the repository. In
+`~/.cargo/config.toml`:
+
+```toml
+[build]
+rustc-wrapper = "/opt/homebrew/bin/sccache"
+# One build directory per checkout, on the workspace volume.
+build-dir = "/Volumes/Workspace/crabbuild-target/build/{workspace-path-hash}"
+# sccache cannot cache incremental crates, and incremental state dominates disk.
+incremental = false
+# Per Cargo process: about cores divided by concurrent agents.
+jobs = 4
+```
+
+The sccache configuration file sets the cache location and size. It is
+`~/Library/Application Support/Mozilla.sccache/config` on macOS and
+`~/.config/sccache/config` on Linux:
+
+```toml
+[cache.disk]
+dir = "/Volumes/Workspace/sccache"
+size = 32212254720 # 30 GiB
+```
+
+sccache keys each crate by compiler, arguments, source and dependency files,
+working directory and `CARGO_*` environment variables, apart from a few such as
+`CARGO_BUILD_JOBS`. Registry crates can therefore compile once for all
+checkouts, while workspace and vendored crates compile in each checkout because
+their paths differ. sccache never caches build scripts or procedural macros. On
+macOS a procedural macro's dylib records its build directory, and some crates
+compile files from their build script's `OUT_DIR`; crates built on either one
+then miss in every checkout.
+
+The shared development machine sets `rustc-wrapper` to `~/.cargo/sccache-rustc`,
+a filter in front of sccache. It rewrites those build-directory paths and drops
+Cargo variables that steer only directories, profiles and terminal output, so
+nearly all registry crates are shared. Plain sccache keeps separate entries for a
+checkout-specific `CARGO_TARGET_DIR` or a `CARGO_PROFILE_*` override, and
+sccache 0.16 rejects `CARGO_INCREMENTAL`. In either setup, other `RUSTFLAGS`,
+another toolchain or another feature selection creates separate entries. Make
+one-off changes with command-line options:
+
+| Need | Option |
+| --- | --- |
+| Another target directory | `--target-dir DIR` |
+| Faster edit loops in a large workspace crate such as `crates/cellar` | `--config build.incremental=true` |
+| Full debuginfo for a debugger session | `--config profile.dev.debug=true` |
+| Fewer parallel jobs | `-j N` or `CARGO_BUILD_JOBS=N` |
+
+`sccache --show-stats` reports hit rates. With a separate build directory, a
+checkout's `target/` receives only final libraries, binaries and examples. Test
+executables and intermediate files stay in the build directory that
+`cargo metadata --format-version 1 --no-deps` reports as `build_directory`.
+Runners that look for binaries beside a test executable, such as the
+[multi-raft runner](../tools/multi-raft/cell_groups.py), need Cargo's default
+layout; export `CARGO_BUILD_BUILD_DIR` with the same path as their target
+directory.
+
+`cargo clean` removes both directories. The hashed build-directory names do not
+identify their checkout, so run `cargo clean` before removing one. Build
+directories are caches. This lists those without a fingerprint written in the
+last week; they can be deleted and rebuilt from the shared cache:
+
+```sh
+for dir in /Volumes/Workspace/crabbuild-target/build/*/*/; do
+  find "$dir" -path '*/.fingerprint/*' -mtime -7 -print -quit | grep -q . ||
+    echo "$dir"
+done
+```
+
+Run rust-analyzer only in the checkout you edit; each instance indexes the
+workspace and runs its own checks. macOS links with the platform linker and
+x86-64 Linux uses `rust-lld` by default, so the repository sets no linker.
 
 ### Native event recovery investigation
 

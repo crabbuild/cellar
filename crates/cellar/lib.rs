@@ -152,6 +152,9 @@ pub mod http_streams;
 pub mod kv_blob;
 #[path = "cli/kv_cli.rs"]
 pub mod kv_cli;
+#[cfg(not(cellar_internal_tests))]
+#[path = "fleet/lease_runtime.rs"]
+pub(crate) mod lease_runtime;
 #[path = "runtime/workers/loader_policy.rs"]
 pub mod loader_policy;
 #[path = "storage/object/local_store.rs"]

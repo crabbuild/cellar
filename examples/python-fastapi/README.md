@@ -32,7 +32,6 @@ and `otool`. Follow the [native prerequisite contract](../../tools/python/README
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export RUSTUP_TOOLCHAIN=1.98.1
 export PYTHONDONTWRITEBYTECODE=1
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-your-checkout"
 mkdir -p "$HOME/Workspace"
 export CELLAR_FASTAPI_ROOT="$(mktemp -d "$HOME/Workspace/cellar-fastapi-XXXXXX")"
 
@@ -63,7 +62,7 @@ Python. Its wheels, compiled host and environment use the distinct `cp314t` ABI.
 ## Run and call the API
 
 ```sh
-"$CARGO_TARGET_DIR/debug/cellar" dev "$CELLAR_FASTAPI_ROOT/env-v1/project.json" \
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" dev "$CELLAR_FASTAPI_ROOT/env-v1/project.json" \
   --no-watch --port 8080
 ```
 
@@ -151,7 +150,7 @@ complete shutdown. It leaves the original project and deployment unchanged:
 
 ```sh
 python3 -B examples/python-fastapi/test_ingress.py \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --project "$CELLAR_FASTAPI_ROOT/env-v1/project.json" \
   --output "$CELLAR_FASTAPI_ROOT/ingress-failure"
 ```
@@ -163,7 +162,7 @@ Add `--expect-free-threaded` for a `3.14.5t` project.
 Configure the normal bucket credentials/endpoint, then publish:
 
 ```sh
-"$CARGO_TARGET_DIR/debug/cellar" deploy "$CELLAR_FASTAPI_ROOT/package-v1" \
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" deploy "$CELLAR_FASTAPI_ROOT/package-v1" \
   --bucket YOUR_BUCKET
 ```
 
@@ -213,7 +212,7 @@ python3 examples/python-fastapi/package.py --profile lab \
   --prefix "$CELLAR_FASTAPI_ROOT/perf-environment" \
   --output "$CELLAR_FASTAPI_ROOT/perf-package"
 python3 -B examples/python-fastapi/perf.py \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --project "$CELLAR_FASTAPI_ROOT/perf-environment/project.json" \
   --output "$CELLAR_FASTAPI_ROOT/perf-results" \
   --concurrency 1 8 32 --repetitions 2 --read-seconds 8 --writes 512
@@ -254,10 +253,10 @@ same prepared optimized project:
 ```sh
 cargo build -p cellar-python --example python-offered-load --profile lab \
   --no-default-features --locked
-python3 -B tools/python/test_offered.py "$CARGO_TARGET_DIR/lab/examples/python-offered-load"
+python3 -B tools/python/test_offered.py "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-offered-load"
 python3 -B examples/python-fastapi/offered_perf.py \
-  --client "$CARGO_TARGET_DIR/lab/examples/python-offered-load" --client-profile lab \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --client "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-offered-load" --client-profile lab \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --project "gil=$CELLAR_FASTAPI_ROOT/perf-environment/project.json" \
   --output "$CELLAR_FASTAPI_ROOT/offered-results" \
   --rates 1000 4000 8000 --duration-ms 5000 --repetitions 2
@@ -306,8 +305,8 @@ rates and a fresh output directory:
 ```sh
 CELLAR_MAX_REQUESTS=64 CELLAR_ADMISSION_WAIT_MS=10 \
 python3 -B examples/python-fastapi/offered_perf.py \
-  --client "$CARGO_TARGET_DIR/lab/examples/python-offered-load" --client-profile lab \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --client "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-offered-load" --client-profile lab \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --project "gil=$CELLAR_FASTAPI_ROOT/perf-environment/project.json" \
   --output "$CELLAR_FASTAPI_ROOT/offered-bounded-results" \
   --rates 1000 4000 8000 --duration-ms 5000 --repetitions 2
@@ -355,8 +354,8 @@ Use the same native arrival client and packaged project with `--operation update
 ```sh
 python3 -B examples/python-fastapi/offered_perf.py \
   --operation update \
-  --client "$CARGO_TARGET_DIR/lab/examples/python-offered-load" --client-profile lab \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --client "${CARGO_TARGET_DIR:-$PWD/target}/lab/examples/python-offered-load" --client-profile lab \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --project "python=$CELLAR_FASTAPI_ROOT/perf-environment/project.json" \
   --output "$CELLAR_FASTAPI_ROOT/offered-updates" \
   --rates 100 500 1000 --duration-ms 5000 --warmup-ms 500 --repetitions 3
