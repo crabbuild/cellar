@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+"""Development platform for the CG-13 drivers: native processes on loopback.
+
+Voters and operators run the locally built cellar-perf-cell-group, against the
+native `rustfs` server. This checks the scenario flow and the evidence shape
+only. It measures sampled process RSS, not cgroup peaks, and erases
+directories rather than containers, so its output is never campaign evidence.
+"""
+import argparse
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import cell_group_disaster as disaster
+import cell_group_disaster_unmanaged as unmanaged
+from raft_run import read_json, require
+from run import create_bucket
+
+ROOT = Path(__file__).resolve().parents[2]
+DECLARED_LIMIT = 3 * 1024**3  # Development budget, not an enforced cgroup limit.
+
+
+class NativePlatform:
+    def __init__(self, root, binary, rustfs='rustfs', store_port=19300, checkpoint_entries=4):
+        # Development loads are small, so groups checkpoint more often.
+        self.checkpoint_entries = checkpoint_entries
+        self.root, self.binary, self.rustfs = Path(root), Path(binary), rustfs
+        self.endpoint = f'http://127.0.0.1:{store_port}'
+        self.store_port = store_port
+        self.processes, self.volumes, self.peaks, self.store = {}, set(), {}, None
+        (self.root / 'volumes').mkdir(parents=True, exist_ok=True)
+
+    # -- addressing ------------------------------------------------------
+    def host(self, generation, slot):
+        return '127.0.0.1'
+
+    def url(self, slot):
+        return f'http://127.0.0.1:{8080 + slot}'
+
+    # -- storage ---------------------------------------------------------
+    def start_store(self, config):
+        data = self.root / 'rustfs'
+        data.mkdir()
+        env = {**os.environ, 'RUSTFS_ACCESS_KEY': config['access'], 'RUSTFS_SECRET_KEY': config['secret']}
+        log = open(self.root / 'rustfs.log', 'w')
+        self.store = subprocess.Popen([self.rustfs, 'server', '--address', f'127.0.0.1:{self.store_port}', str(data)],
+                                      env=env, stdout=log, stderr=subprocess.STDOUT)
+        unmanaged.wait(lambda: create_bucket(self.endpoint, config['bucket'], config['access'], config['secret']) == 200,
+                       90, 'native RustFS bucket')
+
+    def volume(self, name):
+        path = self.root / 'volumes' / name
+        path.mkdir()
+        self.volumes.add(name)
+        return name
+
+    # -- processes -------------------------------------------------------
+    def stage(self, name, config, step):
+        directory = self.root / 'config' / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'config.json').write_text(json.dumps(config))
+        (directory / 'step.json').write_text(json.dumps(step))
+        return directory
+
+    def spawn(self, name, action, volume, config, step):
+        directory = self.stage(name, config, step)
+        env = {**os.environ, 'CELLAR_GROUP_ACTION': action, 'CELLAR_GROUP_CONFIG': str(directory / 'config.json'),
+               'CELLAR_CG13_STEP': str(directory / 'step.json'),
+               'CELLAR_GROUP_DATA': str(self.root / 'volumes' / volume)}
+        log = open(self.root / f'{name}.log', 'a')
+        return subprocess.Popen([str(self.binary)], env=env, stdout=log, stderr=subprocess.STDOUT)
+
+    def launch(self, name, volume, config, step):
+        container = hashlib.sha256((name + secrets.token_hex(8)).encode()).hexdigest()
+        self.processes[container] = {'name': name, 'volume': volume, 'process': None, 'exit': None}
+        self.start(container, config, step)
+        return container
+
+    def start(self, container, config, step):
+        row = self.processes[container]
+        require(row['volume'] in self.volumes, 'fenced native disk cannot restart')
+        require(row['process'] is None or row['process'].poll() is not None, 'native voter already running')
+        row['process'] = self.spawn(row['name'], 'cg13-node', row['volume'], config, step)
+
+    def sample(self, container):
+        process = self.processes[container]['process']
+        if process is not None and process.poll() is None:
+            result = subprocess.run(['ps', '-o', 'rss=', '-p', str(process.pid)], capture_output=True, text=True)
+            if result.returncode == 0 and result.stdout.strip():
+                self.peaks[container] = max(self.peaks.get(container, 0), int(result.stdout) * 1024)
+
+    def stop(self, container, timeout=60):
+        self.sample(container)
+        process = self.processes[container]['process']
+        if process is None or process.poll() is not None:
+            return process.returncode if process else None
+        process.send_signal(signal.SIGTERM)
+        try:
+            return process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(10)
+            return None
+
+    def operator(self, config, step, volume=None):
+        name = f"operator-{secrets.token_hex(4)}"
+        if volume is None:
+            volume = self.volume(name)
+        process = self.spawn(name, 'cg13-operator', volume, config, step)
+        code = process.wait(600)
+        text = (self.root / f'{name}.log').read_text()
+        require(code == 0, f"native operator {step['input'].get('step')} failed: {text[-600:]}")
+        return json.loads(text.strip().splitlines()[-1])
+
+    def memory(self, container):
+        self.sample(container)
+        require(container in self.peaks, 'no native RSS sample')
+        return {'memory_peak': self.peaks[container], 'memory_max': DECLARED_LIMIT}
+
+    def fence(self, owner, inventory):
+        proofs = []
+        for container, volume in inventory:
+            self.stop(container, timeout=5)
+            shutil.rmtree(self.root / 'volumes' / volume)
+            self.volumes.discard(volume)
+            self.processes.pop(container)
+            proofs.append({'container_id': container, 'volume': volume,
+                           'container_absent': container not in self.processes,
+                           'disk_absent': not (self.root / 'volumes' / volume).exists()})
+        return proofs
+
+    def restart_probe(self, container):
+        return container in self.processes
+
+    def joined_stop(self, container):
+        code = self.stop(container)
+        return {'joined': code is not None, 'exit_code': -1 if code is None else code, 'oom_killed': False}
+
+    def docker(self, *args):
+        """Answer the launcher's absence reads from this platform's registry."""
+        if args[:3] == ('ps', '-aq', '--no-trunc'):
+            return '\n'.join(self.processes)
+        if args[:2] == ('volume', 'ls'):
+            return '\n'.join(sorted(self.volumes))
+        raise ValueError('unsupported native platform read')
+
+    def close(self, directory):
+        for container in list(self.processes):
+            self.stop(container, timeout=10)
+        if self.store is not None:
+            self.store.terminate()
+            self.store.wait(30)
+
+
+def development_cohort(scenario, cells, occupancy, seconds, rate, mode):
+    catalog = read_json(ROOT / 'docs/design/multi-raft/cell-groups/profiles.json')
+    profile = copy.deepcopy(next(row for row in catalog['profiles'] if row['id'] == disaster.PROFILE))
+    profile.update(cells=cells, occupancies=[occupancy], gate_occupancies=[occupancy],
+                   duration_seconds=seconds * len(disaster.SCENARIOS), offered_requests_per_second=rate,
+                   repetitions=1, image_modes=[mode])
+    settings = {'run_id': secrets.token_hex(8), 'network_cidr': '10.250.0.0/18', 'workload': {'seed': 7}}
+    cohort = disaster.plan(settings, profile)[0]
+    return cohort, next(spec for spec in cohort['scenarios'] if spec['name'] == scenario)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, default=ROOT / 'target/debug/cellar-perf-cell-group')
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--scenario', default='unmanaged-reclaimed')
+    parser.add_argument('--mode', choices=['materialized', 'extents'], default='materialized')
+    parser.add_argument('--cells', type=int, default=32)
+    parser.add_argument('--occupancy', type=int, default=8)
+    parser.add_argument('--seconds', type=int, default=10)
+    parser.add_argument('--rate', type=float, default=10)
+    args = parser.parse_args()
+    require(not args.output.exists(), 'output must be fresh')
+    cohort, spec = development_cohort(args.scenario, args.cells, args.occupancy, args.seconds, args.rate, args.mode)
+    executable = hashlib.sha256(args.binary.read_bytes()).hexdigest()
+    directory = args.output / f"scenario-{spec['name']}"
+    directory.mkdir(parents=True, mode=0o700)
+    context = SimpleNamespace(cohort=cohort, scenario=spec, directory=directory, settings={},
+                              preflight={'build': {'binary_sha256': executable}})
+    platform = NativePlatform(args.output / 'native', args.binary)
+    started = time.monotonic()
+    unmanaged.Scenario(context, platform).run()
+    metrics = disaster.verify_scenario(directory, cohort, spec, executable)
+    print(json.dumps({'seconds': round(time.monotonic() - started, 1), 'metrics': metrics}, indent=2))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

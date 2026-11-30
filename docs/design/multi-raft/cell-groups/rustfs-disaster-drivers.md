@@ -228,6 +228,23 @@ the campaign stays incomplete.
   sessions' VMs hold their memory. Managed scenarios need more than the 20-GiB
   headroom; see [Resources](#resources).
 
+## Restore rounds
+
+The directory holds one recovery lock, and a recovery completes only when its
+replacement quorum activates. Unmanaged restores therefore run in rounds, one
+per fenced source:
+
+1. Plan the recovery from the source's archive hold, captured from a live old
+   voter before the fence.
+2. Sign the certificate and enter the fence.
+3. Stop every running replacement voter, then seed the source onto each of its
+   three slots' disks. The first seed on a disk creates its log; later seeds
+   resume it.
+4. Publish, then restart every seeded slot with a new process identity, so
+   each voter installs the same roster.
+5. Activate on the replacement's leader, which completes the recovery, then
+   bind its archive.
+
 ## Development platform
 
 The voter binds each slot to its own ports. Development runs can therefore use
@@ -259,7 +276,8 @@ replacement engine is a second VM on the same physical machine.
 1. Campaign preflight and run loop for lifecycle profiles, with the shared
    ledger, load and evidence library. Tests run without Docker.
 2. Multi-group unmanaged voter and operator steps, and the three unmanaged
-   drivers.
+   drivers. The voter, operator and `reclaimed` and `unpublished` flows come
+   first. `published` follows, once the voters can execute the split.
 3. Managed fixture limits, the replacement engine and the three managed
    drivers.
 4. Development runs on a reduced catalog in both image modes, then the

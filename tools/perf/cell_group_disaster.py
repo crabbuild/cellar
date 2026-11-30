@@ -41,6 +41,13 @@ SCENARIOS = (
 DRIVERS = {}
 # Every driver-owned container carries this label; an active one refuses preflight.
 DRIVER_LABEL = 'io.cellar.dr.run'
+
+
+def register_drivers():
+    """Delivered drivers, imported lazily because they import this module."""
+    import cell_group_disaster_unmanaged as unmanaged
+    from cell_group_disaster_docker import DockerPlatform
+    DRIVERS['unmanaged-reclaimed'] = unmanaged.drive(DockerPlatform)
 WRITE_FRACTION = 0.8
 OUTCOMES = {'acknowledged', 'refused', 'ambiguous', 'failed'}
 SUMMED = ('lost_acknowledged_effects', 'duplicate_mutations', 'stale_strong_reads', 'double_writers',
@@ -147,6 +154,8 @@ def preflight(settings, profile, engine=None):
     Nothing is created. The result keeps what `verify` and `export` read.
     """
     planned = plan(settings, profile)
+    if not DRIVERS:
+        register_drivers()
     missing = [spec['name'] for spec in SCENARIOS if spec['name'] not in DRIVERS]
     require(not missing, 'rustfs_disaster scenario drivers are unfinished (' + ', '.join(missing)
             + '); the plan is valid and no resources were created')

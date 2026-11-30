@@ -15,8 +15,8 @@ use tokio::net::TcpListener;
 
 pub(super) struct Application {
     pub class: Arc<RaftClass>,
-    commands: Arc<AtomicUsize>,
-    initialized: Arc<AtomicUsize>,
+    pub(super) commands: Arc<AtomicUsize>,
+    pub(super) initialized: Arc<AtomicUsize>,
 }
 
 pub(super) fn application() -> Result<Application> {
