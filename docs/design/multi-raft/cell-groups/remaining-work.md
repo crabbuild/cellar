@@ -185,12 +185,22 @@ replaced. Its open items, in order:
    skipped due cells and moved past them, so some waited several full rotations
    of their group ([diagnosis](progress.md#late-durable-alarms-under-callback-saturation--2026-11-29)).
    Such cells now keep their place, and the constrained C16 batch fired all
-   1,024 alarms inside its window, at most 160 s late. What remains is drain
-   throughput: one discovery turn per node, two callback slots, a node-wide
-   100 ms delay after each `NotReady` turn, follower turns on every publication
-   and an uneven leader spread. A callback refused after admission but before
-   its claim still waits for its group's next sweep. The runtime path's
-   excused-shed backoff is unchanged and was not measured at scale.
+   1,024 alarms inside its window, at most 160 s late. A `NotReady` group now
+   waits alone rather than delaying its node by 100 ms. A callback refused
+   before its claim now pauses discovery for one effect interval rather than
+   being readmitted at once ([drain follow-up](progress.md#not-ready-groups-wait-alone-in-effect-discovery--2026-11-29)).
+   On an overloaded host, two of three back-to-back C4 pairs settled callbacks
+   13–60% faster with the change; the third was most likely limited by slow
+   arms. No run has yet qualified lower C4 or C16 lateness: most attempts
+   self-fenced in the node-lease stall that #227 has since fixed. Repeat the
+   comparison on a base that includes #227, with and without
+   `--max-callbacks 4`. Follower rediscovery costs about 0.1 ms per turn and is
+   unchanged. The remaining limit is each node's two callback slots: both stay
+   held while nodes use under half their CPU, so a node drains at about two
+   callbacks per callback time, and an uneven leader spread leaves one node
+   finishing last. A callback refused after admission but before its claim
+   still waits for its group's next sweep. The runtime path's excused-shed
+   backoff is unchanged and was not measured at scale.
 
 ### Earlier constrained performance campaign
 

@@ -26045,3 +26045,152 @@ On `9ede45a86`, before the merge with main:
   it has not been rerun on a quieter host.
 - Not run: the native test targets, workspace-wide Clippy and
   `cellar_internal_tests`.
+
+## Not-ready groups wait alone in effect discovery — 2026-11-29
+
+After [the late-alarm change](#late-durable-alarms-under-callback-saturation--2026-11-29)
+every C16 alarm fired inside its window, but at most 160 s late: the remaining
+limit was how fast one node drained a backlog of due native callbacks. One
+discovery turn runs per node at a time. It rotates ready groups and, within a
+group, cells in routing-key order, admitting at most two callbacks per node.
+
+### Where the drain time went
+
+The earlier verification run's C16 batch (image `sha256:8fee8df5…`) gives, per
+node, from its traces and cgroup samples:
+
+| Node | Callbacks | Drain rate | Both slots held | CPU | `NotReady` turns (delay share) | Follower turns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 446 | 2.54/s | 94% | 44% | 415 (21%) | 1,144 |
+| 2 | 256 | 2.70/s | 91% | 39% | 297 (15%) | 3,357 |
+| 3 | 320 | 2.64/s | 95% | 40% | 280 (14%) | 2,895 |
+
+- Each node used under half of its one vCPU and was never throttled, yet both
+  callback slots stayed held. A callback mostly waits for its claim proof and
+  settlement (p50 0.36 s and 0.22 s), so a node drains at roughly its slot
+  count divided by the callback time. Node 1 led seven of the 16 groups and
+  finished last.
+- A `NotReady` turn means a led group still has committed entries applying. It
+  says nothing about the node's other groups, yet it delayed all of them by the
+  100 ms effect interval. On node 1, 77 of these turns began within 5 ms of a
+  callback settling, so the freed slot idled; the node's next turn after them
+  waited 13.6 s in total.
+- Follower turns are cheap. Back-to-back `NotLeader` completions are about
+  0.1 ms apart and never delay the node, so even 3,357 cost well under a second.
+  A publication in the same term cannot make this node the leader, so
+  term-gated rediscovery would be correct. It would, however, have to use the
+  term seen when the turn launched, or it could suppress a newly elected
+  leader's own publications, and it would save no measurable time. Follower
+  rediscovery is unchanged.
+
+### Scheduling change
+
+A `NotReady` turn now defers only its own group. The group returns after the
+effect interval or at its next publication, whichever comes first, and the
+node's next turn starts at once. Its cell cursor stays where the turn found it,
+so the cell it selected keeps its place. A same-position re-registration does
+not cancel the deferral; a group with nothing due waits for its next
+publication; dequeue and removal clear it. If every due group is deferred,
+nothing is ready and the node waits the controller retry interval, so the
+scheduler cannot spin. Every other outcome keeps its earlier scheduling. A
+deferral only changes when a group is examined, so it adds no attempt; claims,
+leases and the retry policy are unchanged.
+
+The first constrained candidate run exposed a loop that the node-wide delay had
+hidden. Near the end of its C4 drain, node 1 admitted callbacks that SQL
+admission then refused as `Overloaded` before their claims: 2,207 refusals on
+18 cells, 1,581 of them for one cell, about 1.3 ms apart. A refusal leaves the
+work due, and its release wakes discovery, so a group whose last due cell is
+refused readmits it at once. The old delay after `NotReady` turns had only
+throttled this by accident. Now, when discovery's native callback is refused
+before its claim, no turn starts for the effect interval of the cell's
+namespace, whatever releases occur meanwhile. Each refused cell is readmitted at
+most once per interval. Refusals are rare outside overload (one to three per
+earlier run), so the pause costs a healthy drain almost nothing.
+
+### Constrained comparison
+
+Each run used this session's own Colima VM (6 vCPU, 12 GiB) and `cell`
+raft-quorum 1,024×64 with 10 s windows, `--continue-after-failure`, callback
+and effect-turn traces, and only C4 and C16, to shorten each attempt. The
+baseline image `sha256:4a202018…` is the late-alarm source `50e98a627`.
+Candidate 1, `sha256:ba67043b…`, is `640e0652c` (the deferral). Candidate 2,
+`sha256:c2c406ea…`, is `7063c83c1`, which adds the refusal pause. Both
+candidates were built with `cargo build -j 4` in their frozen snapshot's
+Dockerfile instead of `-j 1`; the build profile and sources are those commits.
+
+The host was badly overloaded throughout: load 7–57 from other sessions'
+builds, swap up to 42 GB, and every VM disk on one shared USB SSD. Most attempts
+ended when all three nodes self-fenced together, because node-lease renewals to
+the local RustFS exceeded their 1.67 s bound. Others ended when setup
+enrollments were refused as `Overloaded`. Both failures hit baseline and
+candidate attempts alike.
+
+Every recorded alarm batch fired each armed alarm exactly once, with none
+missing, duplicated or pending. ✗ marks a window kept but not qualified, because
+some arm requests ended ambiguous:
+
+| Run | Image | Batch | Armed | Late p50 / p95 / p99 / max | Drain |
+| --- | --- | --- | ---: | --- | ---: |
+| va1 | baseline | C4 | 1,023 ✗ | 1.0 / 11.9 / 18.0 / 26.3 s | 146 s |
+| va2-r2 | baseline | C4 | 1,024 | 2.8 / 31.4 / 55.0 / 106.0 s | 234 s |
+| va2-r2 | baseline | C16 | 1,015 ✗ | 53.5 / 129.9 / 151.2 / 169.3 s | 219 s |
+| vd1 | baseline | C4 | 1,021 ✗ | 0.2 / 2.6 / 6.9 / 23.3 s | 329 s |
+| vc1-r2 | candidate 2 | C4 | 914 ✗ | 1.0 / 6.0 / 11.9 / 17.8 s | 201 s |
+
+Back-to-back C4 pairs, settles per node in the first 60 s of the batch:
+
+| Pair | Baseline | Candidate | Candidate outcome |
+| --- | --- | --- | --- |
+| va1, then vb1 (candidate 1) | 2.10–2.32/s | 2.42–2.62/s | refusal loop, fenced at 928 settles |
+| va2-r2, then vb2 (candidate 1) | 1.92–2.23/s | 3.30–3.48/s | all 1,024 settled in 175 s (baseline 234 s), fenced before the lateness probe |
+| vd1-r2, then vc2 (candidate 2) | 0.90–1.27/s | 0.83–1.07/s | both fenced in the batch |
+
+- The deferral works as intended. After a `NotReady` turn, the next turn
+  started within 50 ms 19–48% of the time on the candidates (vb1, vb2, vc1-r2),
+  against 2–8% on every baseline run (the earlier run3, va1, va2-r2, vd1),
+  where only a callback-release wake could start one.
+- In the first two pairs the candidate settled callbacks faster in the first
+  minute, by about 13% and 60%. In the third, both sides settled about one
+  callback per node per second, as vd1 did when it recorded its batch with
+  both slots held only 15–23% of the time. Those batches were most likely
+  limited by slow arms rather than by draining, so they show no difference.
+- Lateness is not yet qualified. vb2 fenced before the load client read each
+  alarm's firing record, and vc1-r2 armed only 914 C4 and 42 C16 alarms. vd1's
+  arms trickled in at about three per second, so no backlog formed: both slots
+  were held only 15–23% of its batch. The lateness rows above therefore do not
+  compare like with like.
+- More callback slots remain unmeasured at saturation. The baseline 4-slot
+  attempt fenced in its first alarm batch. Three candidate 4-slot attempts
+  failed setup with `Overloaded` enrollments, as baseline 2-slot attempts did
+  at the same time. A later one (vc4) reached its C4 batch and settled
+  1.43–1.58 callbacks per node per second in the first minute, against
+  1.53–1.70 for the 2-slot run just before it. Its retry (vc4-r2) completed a
+  C4 batch of 1,022 alarms at 1.29–1.57 per node per second, but a refused arm
+  ended verification before lateness was recorded. These rates are in the
+  likely arm-limited range of the third pair. Nodes stayed at 35–55% CPU with
+  both slots held, so more slots should raise a saturated drain rate if SQL
+  admission keeps up.
+
+These fences match the failure that #227 later fixed. Each failed renewal
+started with normal headroom, waited out its whole bound for storage, and all
+three nodes failed within the same second. The lease pool's connection was
+driven by the saturated host runtime, and #227 now renews node leases on a
+dedicated thread. Every image here predates that fix. Outputs stay in the
+session VM's run directories, not in this tree. Repeat the comparison,
+including `--max-callbacks 4`, on a base that includes #227, and preferably on
+an unshared host, before claiming lower C4 or C16 lateness.
+
+### Checks for this change
+
+The change was developed on #210's head `50e98a627` and rebased onto main
+without conflicts in code; the rebased code is identical to `7063c83c1`.
+`cargo format --check`, `cargo check-layout`, `check_native_dependencies.py`
+and `tools/docs/check.py` pass on the rebased branch. On `7063c83c1`, the
+effect-scheduler unit tests pass (14, seven of them new and one rewritten), as
+do the `cell_groups` (188) and native-work, Raft-effect and consensus (137)
+library tests. Strict Clippy (`-D warnings --force-warn dead_code`) passes for
+`cellar` with all targets and features on `640e0652c`, and for its library and
+library tests on `7063c83c1`. On `640e0652c`, `native_cell_groups_effects`
+passed all 11 non-RustFS tests. Not run: RustFS variants, workspace-wide
+Clippy and `cellar_internal_tests`.
