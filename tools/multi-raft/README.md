@@ -127,7 +127,54 @@ python3 -m unittest discover -s tools/multi-raft -p test_primitive_coverage.py
 These commands validate the contract and synthetic refusal fixtures. They do
 not run public primitives, start voters, or qualify an SDK configuration. An
 acceptance report requires a reviewed catalog; the current partial catalog
-refuses it. Complete the compiled export audit before changing that status.
+refuses it, and a reviewed catalog cannot leave compiled exports pending.
+
+### Compiled export audit
+
+`primitive_exports.py` compares the inventory with the compiled `cellar::sdk`
+surface that rustdoc resolves. Generate JSON for the SDK crate and the three
+workspace crates whose types it re-exports, including `#[doc(hidden)]` items,
+which still compile into the public API. `RUSTC_BOOTSTRAP` names only the
+documented crate, so its dependencies build as ordinary stable crates. Keep
+these builds in their own target and build directories:
+
+```sh
+out=target/rustdoc-json
+for pair in cellar:cellar cellar-native:cellar_native cellar-logic:cellar_logic cellar-ltx:cellar_ltx; do
+  RUSTC_BOOTSTRAP="${pair#*:}" cargo rustdoc --locked -p "${pair%%:*}" --lib \
+    --target-dir "$out" --config "build.build-dir=\"$out/build\"" -- \
+    -Z unstable-options --output-format json --document-hidden-items
+done
+python3 tools/multi-raft/primitive_exports.py check --rustdoc "$out/doc"
+python3 -m unittest discover -s tools/multi-raft -p test_primitive_exports.py
+```
+
+The walk follows public re-exports, renames and glob imports, with explicit
+names shadowing glob imports. It records modules, items, enum variants, public
+fields as `Type.field`, inherent associated items and trait items. Every path
+names an item, so aliases share one classification. A whole module that
+another crate re-exports, and any third-party item, is an opaque leaf.
+
+Each compiled item must be exactly one of:
+
+- an operation: one of its paths is an inventory entry symbol;
+- a member of a classified owner: a field, variant or method inherits its
+  type's class;
+- listed in `surface.classes` under one of the closed classes, which are
+  `codec`, `configuration`, `definition`, `host`, `namespace`, `observability`,
+  `operator`, `value` and `verification`;
+- inside the `verification` subtree, when it has no path outside it;
+- listed in `surface.pending`.
+
+A handle cannot hide an operation. A handle is an inventoried type or trait, or
+one with an inventoried member. Its callable members never inherit a class:
+each must be inventoried or listed. The check refuses an inventory symbol
+missing from the compiled surface, a stale or conflicting class, an
+inventoried item that is also classified, a module outside `namespace`, and any
+unlisted, unclassified export. The pending list only shrinks: a pending item
+that is now classified, or no longer compiled, refuses until it is removed.
+`check-catalog` validates the lists' structure without rustdoc; the compiled
+comparison runs only with the generated JSON, and CI does not generate it yet.
 
 The [format-1 schema](../../docs/design/multi-raft/cell-groups/primitive-coverage.schema.json)
 defines the report envelope. `plan.py` reads the three contracts from the tested

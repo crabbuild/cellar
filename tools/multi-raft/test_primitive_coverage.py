@@ -26,6 +26,7 @@ class CoverageTests(unittest.TestCase):
         # partial inventory must refuse even this otherwise complete report.
         cls.inventory = json.loads(cls.contracts["primitive-inventory.json"])
         cls.inventory["status"] = "reviewed"
+        cls.inventory["surface"]["pending"] = []
         cls.contracts["primitive-inventory.json"] = cls.encode(cls.inventory)
         cls.inputs = [{"path": path, "sha256": digest} for path, digest in cls.inventory["sdk_roots"].items()]
         cls.expected = dict(coverage.cells(cls.inventory))

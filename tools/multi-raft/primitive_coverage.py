@@ -44,6 +44,11 @@ SHA = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
 MAX_JSON = 32 * 1024 * 1024
 MAX_CELLS = 32768
+MAX_EXPORTS = 65536
+# Classes for compiled SDK exports that are not inventoried operations;
+# primitive_exports.py defines their rules. Only `verification` names a subtree.
+EXPORT_CLASSES = ("codec", "configuration", "definition", "host", "namespace", "observability",
+                  "operator", "value", "verification")
 
 
 class CoverageError(ValueError):
@@ -152,7 +157,7 @@ def same_config(actual, expected):
 def load_contracts(contract_bytes, cases):
     require(set(contract_bytes) == set(CONTRACTS), "Incomplete primitive contracts")
     inventory, requirements, schema = (read_json(contract_bytes[name]) for name in CONTRACTS)
-    fields(inventory, "format status sdk_roots entries", "primitive inventory")
+    fields(inventory, "format status sdk_roots surface entries", "primitive inventory")
     require(format_one(inventory["format"]) and inventory["status"] in ("partial", "reviewed"),
             "Invalid primitive inventory version/status")
     require(isinstance(inventory["sdk_roots"], dict) and set(inventory["sdk_roots"]) == SDK_ROOTS
@@ -193,6 +198,7 @@ def load_contracts(contract_bytes, cases):
         require(all(text(entry[key]) for key in ("permission", "proof", "ordering", "recovery")),
                 "Missing primitive contract")
         require(matches(entry["case"], CASE) and entry["case"] in cases, "Unknown primitive case")
+    check_surface(inventory)
     require({entry["family"] for entry in entries} == FAMILIES, "Missing required primitive family")
     require(all(refusals.get(symbol) == code for symbol, code in DOCUMENTED_REFUSALS.items()),
             "Missing documented SDK refusal")
@@ -217,6 +223,30 @@ def load_contracts(contract_bytes, cases):
             "Invalid primitive coverage schema")
     require(sum(1 for _ in cells(inventory)) <= MAX_CELLS, "Primitive coverage matrix exceeds report bound")
     return inventory
+
+
+def check_surface(inventory):
+    """The compiled-export classification, checked here without rustdoc.
+
+    `primitive_exports.py check` compares it with the compiled surface. A
+    reviewed inventory has no pending export.
+    """
+    surface = inventory["surface"]
+    fields(surface, "classes pending", "SDK export surface")
+    classes = surface["classes"]
+    require(isinstance(classes, dict) and set(classes) <= set(EXPORT_CLASSES), "Unknown SDK export class")
+    seen = set()
+    for name, paths in [*classes.items(), ("pending", surface["pending"])]:
+        require(isinstance(paths, list) and len(paths) <= MAX_EXPORTS and paths == sorted(paths)
+                and all(text(path) and (path == "cellar::sdk" or path.startswith("cellar::sdk::")) for path in paths),
+                f"Invalid SDK export list: {name}")
+        listed = unique(paths, "SDK export path")
+        require(not listed & seen, f"SDK export listed twice: {sorted(listed & seen)[:3]}")
+        seen |= listed
+    symbols = {symbol for entry in inventory["entries"] for symbol in entry["symbols"]}
+    require(not seen & symbols, f"Inventoried operation also classified: {sorted(seen & symbols)[:3]}")
+    require(inventory["status"] != "reviewed" or not surface["pending"],
+            "A reviewed inventory cannot leave SDK exports pending")
 
 
 def cells(inventory):
@@ -444,12 +474,16 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
+def cg17_cases(root):
+    tasks = read_json((root / PACKAGE / "tasks.json").read_bytes())["tasks"]
+    task = next(task for task in tasks if task["id"] == "CG-17")
+    return {case["name"] for case in task["test_cases"]}
+
+
 def check_catalog(root):
     package = root / PACKAGE
     contracts = {name: (package / name).read_bytes() for name in CONTRACTS}
-    tasks = read_json((package / "tasks.json").read_bytes())["tasks"]
-    task = next(task for task in tasks if task["id"] == "CG-17")
-    inventory = load_contracts(contracts, {case["name"] for case in task["test_cases"]})
+    inventory = load_contracts(contracts, cg17_cases(root))
     for path, digest in inventory["sdk_roots"].items():
         require(sha((root / path).read_bytes()) == digest, f"SDK root changed; update primitive inventory: {path}")
     for entry in inventory["entries"]:

@@ -27,8 +27,9 @@ mod dispatch_reply;
 #[path = "support/cell_group_primitive_acceptance.rs"]
 mod acceptance;
 
-/// The validator's negative suite. Lowering it requires reviewing case 31.
+/// The validators' negative suites. Lowering either requires reviewing case 31.
 const COVERAGE_REJECTION_TESTS: usize = 15;
+const EXPORT_REJECTION_TESTS: usize = 10;
 
 /// CG-17 case 31. The reviewed inventory, required coverage cells and report
 /// schema are checked by the independent validator that `plan.py` runs for
@@ -36,7 +37,10 @@ const COVERAGE_REJECTION_TESTS: usize = 15;
 /// family, scenario, image mode, namespace, durability, feature, provider or
 /// public path; substitute an ordinary backend; mark ignored or zero-selected
 /// cases; duplicate cells; corrupt artifact hashes; or mix revisions. Each
-/// refuses even when every named test prints success.
+/// refuses even when every named test prints success. The compiled-export
+/// audit's fixtures refuse fabricated symbols, unclassified exports, stale or
+/// conflicting classes, a handle hiding an operation, and pending exports in a
+/// reviewed inventory.
 #[test]
 fn primitives_coverage_manifest_and_rejection() -> Result<()> {
     let catalog: serde_json::Value = serde_json::from_str(&acceptance::python(&[
@@ -54,6 +58,11 @@ fn primitives_coverage_manifest_and_rejection() -> Result<()> {
     ensure!(
         rejections >= COVERAGE_REJECTION_TESTS,
         "coverage rejection suite shrank to {rejections} tests"
+    );
+    let exports = acceptance::python_tests("tools/multi-raft", &["test_primitive_exports"])?;
+    ensure!(
+        exports >= EXPORT_REJECTION_TESTS,
+        "export audit suite shrank to {exports} tests"
     );
     // plan.py refuses every CG-17, CG-15 and CG-16 record without a verified
     // report, reads the contracts at the record's source and refuses a
