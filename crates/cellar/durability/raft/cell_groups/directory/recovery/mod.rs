@@ -84,6 +84,20 @@ pub(in crate::raft::catalog::range_directory) struct RecoveryLock {
     base: [u8; 32],
     source: wire::Route,
     phase: RecoveryPhase,
+    /// The sealed, unpublished split an unmanaged recovery supersedes.
+    transition: Option<LockedTransition>,
+}
+
+/// An unmanaged recovery of a split's only parent owns that transition while
+/// the lock exists: the transition cannot advance, and neither the parent nor
+/// any child can start.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockedTransition {
+    operation: [u8; 16],
+    plan: [u8; 32],
+    /// Every parent and child history, sorted.
+    groups: Vec<([u8; 16], [u8; 16])>,
 }
 
 /// The rooted Fleet owner of one managed recovery lock. An interrupted split
@@ -181,6 +195,7 @@ impl RecoveryLock {
                 owner: basis.owner,
                 groups,
             },
+            transition: None,
         };
         lock.check(directory)?;
         Ok(lock)
@@ -203,6 +218,10 @@ impl RecoveryLock {
         self.managed_owner()
             .and_then(ManagedRecoveryOwner::transition)
             .is_some_and(|(transition, _)| transition == operation.bytes())
+            || self
+                .transition
+                .as_ref()
+                .is_some_and(|locked| locked.operation == operation.bytes())
     }
 
     /// True when this managed lock belongs to the owner operation: the
@@ -233,7 +252,20 @@ impl RecoveryLock {
                         ))
                         .is_ok()
             }
-            _ => source == *route,
+            _ => {
+                source == *route
+                    || self.transition.as_ref().is_some_and(|locked| {
+                        route.history.cluster == source.history.cluster
+                            && route.history.namespace == source.history.namespace
+                            && locked
+                                .groups
+                                .binary_search(&(
+                                    route.history.group.bytes(),
+                                    route.history.incarnation.bytes(),
+                                ))
+                                .is_ok()
+                    })
+            }
         })
     }
 
@@ -278,6 +310,23 @@ impl RecoveryLock {
             }
             _ => None,
         };
+        if let Some(locked) = &self.transition {
+            if managed.is_some()
+                || locked.operation == [0; 16]
+                || locked.plan == [0; 32]
+                || !(3..=65).contains(&locked.groups.len())
+                || locked.groups.windows(2).any(|pair| pair[0] >= pair[1])
+                || locked
+                    .groups
+                    .binary_search(&(
+                        source.history.group.bytes(),
+                        source.history.incarnation.bytes(),
+                    ))
+                    .is_err()
+            {
+                return Err(CatalogError::Corrupt("transition recovery lock"));
+            }
+        }
         if let Some((owner, groups, limits)) = managed {
             if !owner.is_valid()
                 || !limits.contains(&groups.len())
@@ -379,6 +428,33 @@ impl RangeDirectory {
         })
     }
 
+    /// The transition binding a lock for this request carries.
+    fn locked_transition(
+        &self,
+        request: &CellGroupRecoveryRequest,
+    ) -> Result<Option<LockedTransition>, CatalogError> {
+        let Some(plan) = request.transition() else {
+            return Ok(None);
+        };
+        let (parents, children) = self.transition_routes(plan)?;
+        let mut groups: Vec<_> = parents
+            .iter()
+            .chain(&children)
+            .map(|route| {
+                (
+                    route.history.group.bytes(),
+                    route.history.incarnation.bytes(),
+                )
+            })
+            .collect();
+        groups.sort_unstable();
+        Ok(Some(LockedTransition {
+            operation: plan.operation().bytes(),
+            plan: plan.digest(),
+            groups,
+        }))
+    }
+
     fn check_recovery_view(
         &self,
         view: &DirectoryView,
@@ -389,7 +465,8 @@ impl RangeDirectory {
                 if lock.phase == RecoveryPhase::Source
                     && lock.request == request.digest()
                     && Some(lock.base) == request.mutation().request.expected
-                    && lock.source_route(self)? == *request.source().route() =>
+                    && lock.source_route(self)? == *request.source().route()
+                    && lock.transition == self.locked_transition(request)? =>
             {
                 Ok(())
             }
@@ -404,8 +481,17 @@ impl RangeDirectory {
     async fn lock_recovery(&self, request: &CellGroupRecoveryRequest) -> Result<(), CatalogError> {
         self.bounded(async {
             let (mut view, version) = self.current().await?;
-            if self.transition_active(&view.head).await?.is_some() {
-                return Err(CatalogError::Fenced);
+            match request.transition() {
+                // A static recovery never competes with an owning transition.
+                None if self.transition_active(&view.head).await?.is_some() => {
+                    return Err(CatalogError::Fenced);
+                }
+                None => {}
+                Some(plan) if view.head.recovery.is_none() => {
+                    self.check_unpublished_transition_recovery(&view.head, plan)
+                        .await?;
+                }
+                Some(_) => {}
             }
             self.check_recovery_view(&view, request)?;
             if view.head.recovery.is_some() {
@@ -418,6 +504,7 @@ impl RangeDirectory {
                 base: view.digest,
                 source: wire::Route::encode(request.source().route(), self)?,
                 phase: RecoveryPhase::Source,
+                transition: self.locked_transition(request)?,
             }));
             let bytes = record::encode(wire::HEAD, &view.head, wire::LIMIT)?;
             // A lost response can follow a committed CAS. Observe the exact
@@ -445,6 +532,67 @@ impl RangeDirectory {
         .await
     }
 
+    /// A static recovery refuses while any transition owns the topology. A
+    /// transition recovery requires its own sealed, unpublished split. Its
+    /// existing lock lets an exact retry resume.
+    async fn check_recovery_transition(
+        &self,
+        request: &CellGroupRecoveryRequest,
+    ) -> Result<(), CatalogError> {
+        let (view, _) = self.current().await?;
+        if view
+            .head
+            .recovery
+            .as_deref()
+            .is_some_and(|lock| lock.request == request.digest())
+        {
+            return Ok(());
+        }
+        match request.transition() {
+            None if self.transition_active(&view.head).await?.is_some() => {
+                Err(CatalogError::Fenced)
+            }
+            None => Ok(()),
+            Some(plan) => {
+                self.check_unpublished_transition_recovery(&view.head, plan)
+                    .await
+            }
+        }
+    }
+
+    /// Fresh replacement members exclude every child's reserved members and
+    /// nodes, as they already exclude the parent's.
+    async fn check_transition_recovery_target(
+        &self,
+        request: &CellGroupRecoveryRequest,
+    ) -> Result<(), CatalogError> {
+        let Some(plan) = request.transition() else {
+            return Ok(());
+        };
+        let (_, children) = self.transition_routes(plan)?;
+        for child in &children {
+            let (birth, _) = self.birth_reservation(child).await?;
+            for member in request
+                .replacement()
+                .voters()
+                .iter()
+                .chain(request.replacement().learners())
+            {
+                if birth
+                    .voters()
+                    .iter()
+                    .chain(birth.learners())
+                    .any(|old| old.node == member.node || old.member == member.member)
+                {
+                    return Err(CatalogError::Conflict(
+                        "reused transition child member or node",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verify the exact held closure, serialize recovery with fleet import and
     /// topology, then permanently fence every possible old writer. Persist
     /// `request.encode()` before calling. A failed/unknown outcome is resumable
@@ -469,6 +617,10 @@ impl RangeDirectory {
             .run(async {
                 let request = self.decode_group_recovery(request.encode())?;
                 let birth = self.bounded(self.recovery_source(&request)).await?;
+                // Refuse an owning transition before claiming the namespace or
+                // reserving the replacement. The lock CAS checks it again.
+                self.bounded(self.check_recovery_transition(&request))
+                    .await?;
                 let registry = self.open_recovery_archive(domain, archives, &birth).await?;
                 // No inventory claim, topology lock or infrastructure action until
                 // every cell/base/control dependency has been physically verified.
@@ -478,6 +630,8 @@ impl RangeDirectory {
                 coverage
                     .recovery()
                     .check_disaster_target(request.replacement())?;
+                self.bounded(self.check_transition_recovery_target(&request))
+                    .await?;
                 self.namespace.claim_disaster_namespace().await?;
                 self.reserve_recovery_birth(&request).await?;
                 self.bounded(async {

@@ -4,7 +4,7 @@
 
 Purpose: Define zero-quorum recovery of the parent of an interrupted, sealed and unpublished split in an unmanaged namespace.
 
-Status: design for CG-13; not implemented. It extends the static unmanaged
+Status: implemented for CG-13; see [Implementation](#implementation). It extends the static unmanaged
 recovery boundary in the
 [zero-quorum recovery protocol](protocols.md#zero-quorum-recovery-and-transition-closure).
 Managed namespaces use the managed transition recovery instead.
@@ -69,6 +69,27 @@ Every zero-quorum rule still applies. A sealed-split recovery also:
 The external fence authority receives the request digest. The request now
 binds the plan, so the authority's inventory must include the children's
 launches.
+
+## Implementation
+
+- **Request.** `RangeDirectory::prepare_transition_group_recovery` builds the
+  binding. `CellGroupRecoveryRequest::transition` exposes it.
+- **Lock.** `RecoveryLock` carries an optional `transition` binding: the
+  operation, the plan digest and the sorted parent and child histories.
+  Managed recovery locks never carry it.
+- **Early refusal.** `fence_group_recovery` checks the transition state
+  before it claims the namespace or reserves the replacement:
+  - a static request refuses with `Fenced` while any transition owns the
+    topology;
+  - a bound request refuses unless its split is sealed and unpublished.
+
+  Before this change, a refused static request had already reserved the
+  replacement birth under its own digest. The lock CAS still checks the
+  same conditions atomically.
+- **Completion.** The activation receipt's digest becomes the split's
+  `recovery_settlement` in the CAS that removes the lock. Later
+  `cancel_transition` and `authorize_transition_seal` calls on the plan
+  refuse with `Fenced`.
 
 ## Tests
 

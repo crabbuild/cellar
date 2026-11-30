@@ -11,7 +11,7 @@ mod activation;
 mod seed;
 pub(crate) use activation::{
     activate_quorum, all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with,
-    filesystem_disaster, registered_receipts,
+    filesystem_disaster, registered_receipts, sealed_split_restores_parent,
 };
 pub(super) use seed::seed_engine;
 
@@ -82,6 +82,57 @@ struct Scenario {
     original_head: [u8; 32],
 }
 
+/// Plan, prepare and authorize the seal of a split of the cluster's group,
+/// leaving the transition owning topology where it can no longer be cancelled.
+async fn authorized_split(cluster: &Cluster) -> Result<DirectoryMutation> {
+    let directory = &cluster.directory;
+    let domain = &cluster.domain;
+    let route = cluster.birth.route().clone();
+    let view = domain.run(directory.observe()).await??;
+    let (left, right) = route.range.split(cell_routing_key(
+        route.history.namespace,
+        &CellId::new("pivot")?,
+    ))?;
+    let mut children = Vec::new();
+    for (id, range) in [(41u8, left), (42, right)] {
+        let child = directory.prepare_group_birth(CellGroupBirthSpec {
+            history: GroupHistory {
+                group: GroupId::new([id; 16])?,
+                incarnation: IncarnationId::new([id + 10; 16])?,
+                ..route.history
+            },
+            range,
+            epoch: RouteEpoch::new(2)?,
+            creation: ProposalId::new([id + 20; 16])?,
+            voters: (1..=3)
+                .map(|n| {
+                    Ok(InitialMember {
+                        member: MemberId::new(n)?,
+                        node: NodeId::new([n as u8; 16])?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            learners: vec![],
+        })?;
+        domain.run(directory.reserve_group_birth(&child)).await??;
+        children.push(child.route().clone());
+    }
+    let plan = directory.prepare_replacement(
+        &view,
+        ProposalId::new([43; 16])?,
+        std::slice::from_ref(&route),
+        &children,
+    )?;
+    domain.run(directory.plan_transition(&plan)).await??;
+    domain
+        .run(directory.prepare_transition(&plan, [15; 32]))
+        .await??;
+    domain
+        .run(directory.authorize_transition_seal(&plan))
+        .await??;
+    Ok(plan)
+}
+
 impl Scenario {
     async fn new(rooted: bool, store: Arc<dyn object_store::ObjectStore>) -> Result<Self> {
         Box::pin(Self::with_workload(rooted, store, None)).await
@@ -90,7 +141,18 @@ impl Scenario {
     async fn with_workload(
         rooted: bool,
         store: Arc<dyn object_store::ObjectStore>,
+        workload: Option<&mut activation::ReceiptWorkload>,
+    ) -> Result<Self> {
+        Box::pin(Self::with_options(rooted, store, workload, None)).await
+    }
+
+    /// With `split`, the source is the only parent of a split whose seal was
+    /// authorized and never published. The request then binds that plan.
+    async fn with_options(
+        rooted: bool,
+        store: Arc<dyn object_store::ObjectStore>,
         mut workload: Option<&mut activation::ReceiptWorkload>,
+        split: Option<&mut Option<DirectoryMutation>>,
     ) -> Result<Self> {
         let remote = archive_store::Store::around(store);
         let mut cluster = Cluster::with_store_birth(
@@ -183,14 +245,32 @@ impl Scenario {
                 .collect(),
             learners: vec![],
         })?;
+        let transition = match split {
+            Some(slot) => {
+                let plan = Box::pin(authorized_split(&cluster)).await?;
+                *slot = Some(cluster.directory.decode_mutation(plan.encode())?);
+                Some(plan)
+            }
+            None => None,
+        };
         let view = cluster.domain.run(cluster.directory.observe()).await??;
-        let request = cluster.directory.prepare_group_recovery(
-            &view,
-            ProposalId::new([73; 16])?,
-            &cluster.birth,
-            &target,
-            hold.clone(),
-        )?;
+        let request = match &transition {
+            Some(plan) => cluster.directory.prepare_transition_group_recovery(
+                &view,
+                ProposalId::new([73; 16])?,
+                plan,
+                &cluster.birth,
+                &target,
+                hold.clone(),
+            )?,
+            None => cluster.directory.prepare_group_recovery(
+                &view,
+                ProposalId::new([73; 16])?,
+                &cluster.birth,
+                &target,
+                hold.clone(),
+            )?,
+        };
         let alternate = cluster.directory.prepare_group_recovery(
             &view,
             ProposalId::new([74; 16])?,

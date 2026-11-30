@@ -87,6 +87,19 @@ async fn all_disks_deleted_restore_all_cells() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmanaged_sealed_split_disaster_restores_parent() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(formal::sealed_split_restores_parent(
+            rooted,
+            formal::backend("sealed-split-parent", rooted)?,
+        ))
+        .await
+        .with_context(|| format!("unmanaged sealed split disaster, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_stable_disaster_restores_all_cells() -> Result<()> {
     for rooted in [false, true] {
         Box::pin(bootstrap::transition::merge::stable::qualify(

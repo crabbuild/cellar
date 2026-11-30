@@ -33,7 +33,7 @@ pub(crate) use archive_recovery::*;
 mod disaster_fixture;
 pub(super) use disaster_fixture::{
     all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with, cancel_import, import,
-    resume, topology_wins,
+    resume, sealed_split_restores_parent, topology_wins,
 };
 
 pub(super) fn backend(case: &str, rooted: bool) -> Result<Arc<dyn object_store::ObjectStore>> {

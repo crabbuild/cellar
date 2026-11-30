@@ -405,6 +405,7 @@ async fn sdk_recovery_owns_activation_after_erasing_voters() -> Result<()> {
         Box::pin(drill(
             rooted,
             Arc::new(object_store::memory::InMemory::new()),
+            false,
         ))
         .await?;
     }
@@ -415,7 +416,7 @@ async fn sdk_recovery_owns_activation_after_erasing_voters() -> Result<()> {
 #[ignore = "requires isolated local RustFS"]
 async fn rustfs_sdk_recovery_owns_activation_after_erasing_voters() -> Result<()> {
     for rooted in [false, true] {
-        Box::pin(drill(rooted, rustfs::store("sdk-recovery", rooted)?)).await?;
+        Box::pin(drill(rooted, rustfs::store("sdk-recovery", rooted)?, false)).await?;
     }
     Ok(())
 }
@@ -428,7 +429,7 @@ pub(crate) async fn all_disks_deleted_with(
     store: Arc<dyn object_store::ObjectStore>,
 ) -> Result<()> {
     for rooted in [false, true] {
-        Box::pin(drill(rooted, store.clone())).await?;
+        Box::pin(drill(rooted, store.clone(), false)).await?;
     }
     Ok(())
 }
@@ -437,17 +438,55 @@ pub(crate) async fn all_disks_deleted_rooted(
     rooted: bool,
     store: Arc<dyn object_store::ObjectStore>,
 ) -> Result<()> {
-    Box::pin(drill(rooted, store)).await
+    Box::pin(drill(rooted, store, false)).await
 }
 
-async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>) -> Result<()> {
+/// Restore the only parent of a split whose seal was authorized and never
+/// published, after erasing every voter. The recovery owns and then
+/// supersedes the split, so it can never advance or publish its children.
+pub(crate) async fn sealed_split_restores_parent(
+    rooted: bool,
+    store: Arc<dyn object_store::ObjectStore>,
+) -> Result<()> {
+    Box::pin(drill(rooted, store, true)).await
+}
+
+async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>, split: bool) -> Result<()> {
     let mut w = ReceiptWorkload::new()?;
     let class = Arc::try_unwrap(w.class).map_err(|_| anyhow::anyhow!("unshared workload"))?;
     w.class = Arc::new(class.query("Get", [86; 32], |context, _| {
         let n: i64 = context.query_row("SELECT n FROM value", [], |row| row.get(0))?;
         Ok(n.to_be_bytes().to_vec())
     })?);
-    let mut s = Box::new(Box::pin(Scenario::with_workload(rooted, store, Some(&mut w))).await?);
+    let mut plan = None;
+    let mut s = Box::new(
+        Box::pin(Scenario::with_options(
+            rooted,
+            store,
+            Some(&mut w),
+            split.then_some(&mut plan),
+        ))
+        .await?,
+    );
+    if let Some(plan) = &plan {
+        // The sealed split owns topology and can no longer be cancelled, so
+        // the static recovery of the same parent still refuses.
+        assert!(s.request.transition().map(DirectoryMutation::encode) == Some(plan.encode()));
+        assert!(matches!(
+            s.cluster
+                .domain
+                .run(s.cluster.directory.cancel_transition(plan))
+                .await?,
+            Err(cellar::application::consensus::CatalogError::Conflict(_))
+        ));
+        assert!(s.alternate.transition().is_none());
+        assert!(matches!(
+            s.fence(&s.cluster.directory, &s.alternate).await,
+            Err(CellGroupRecoveryError::Catalog(
+                cellar::application::consensus::CatalogError::Fenced
+            ))
+        ));
+    }
     let (seeds, logs, reopen) = super::super::seed_voters(&mut s, rooted).await?;
     drop(seeds);
     for log in &logs {
@@ -663,6 +702,34 @@ async fn drill(rooted: bool, store: Arc<dyn object_store::ObjectStore>) -> Resul
         }
         Box::pin(serving(&s, &hosts, &w, generation)).await?;
         stopped(nodes, hosts).await?;
+    }
+    if let Some(plan) = &plan {
+        // Completion superseded the split in the same CAS that released the
+        // lock: it no longer owns topology and refuses every advance.
+        let directory = &s.cluster.directory;
+        assert!(s
+            .cluster
+            .domain
+            .run(directory.active_transition())
+            .await??
+            .is_none());
+        for refused in [
+            s.cluster
+                .domain
+                .run(directory.cancel_transition(plan))
+                .await?
+                .err(),
+            s.cluster
+                .domain
+                .run(directory.authorize_transition_seal(plan))
+                .await?
+                .err(),
+        ] {
+            assert!(matches!(
+                refused,
+                Some(cellar::application::consensus::CatalogError::Fenced)
+            ));
+        }
     }
     s.cluster.close().await
 }

@@ -790,7 +790,12 @@ impl RangeDirectory {
                     return Err(CatalogError::Conflict("transition operation reused"));
                 }
             } else {
-                if self.transition_active(&view.head).await?.is_some() {
+                // A sealed-split recovery replaces the parent while its lock
+                // owns that transition. No other publication may then proceed.
+                let active = self.transition_active(&view.head).await?;
+                if active.is_some()
+                    && !recovery.is_some_and(|recovery| recovery.owns_transition(active))
+                {
                     return Err(CatalogError::Fenced);
                 }
                 if self
@@ -917,7 +922,11 @@ impl RangeDirectory {
                 Some(grant) => Some(
                     grant.published_lock(&current.as_ref().ok_or(CatalogError::Fenced)?.0, id)?,
                 ),
-                None => recovery.map(|grant| grant.published_lock(id)).transpose()?,
+                None => recovery
+                    .map(|grant| {
+                        grant.published_lock(&current.as_ref().ok_or(CatalogError::Fenced)?.0, id)
+                    })
+                    .transpose()?,
             },
             import: None,
         };

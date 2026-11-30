@@ -7,7 +7,10 @@ use super::*;
 #[path = "cell_group_disaster_receipts.rs"]
 mod receipts;
 pub(super) use receipts::ReceiptWorkload;
-pub(crate) use receipts::{all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with};
+pub(crate) use receipts::{
+    all_disks_deleted, all_disks_deleted_rooted, all_disks_deleted_with,
+    sealed_split_restores_parent,
+};
 pub(crate) use receipts::{filesystem_disaster, registered_receipts};
 
 struct FreshVoter {
