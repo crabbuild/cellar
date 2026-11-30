@@ -25813,3 +25813,45 @@ Each case keeps its original image-mode and checkpoint configurations; the
 one-worker apply case is split by image mode. The RustFS variants need an isolated
 backend and did not run. The full target, the other cell-group targets and Linux
 did not run with this change.
+
+**Outbox source-proof flake: a definite refusal of the receipt replay.** The
+2026-11-28 triage also lists `outbox_claim_and_intent_share_the_first_source_proof` as
+intermittent with a definite `Overloaded` SQL refusal. On this source it failed
+1 of 1 runs, in its S3 configuration. The refused call is the test's final
+replay of the original `Emit` identity, made to read its receipt after the
+outbox recovers: `Refused(Overloaded)` with `ambiguous=false`. Deadline-aware
+admission (#202) refuses a write definitely when the group's recent settle
+times predict a miss, but only while another write of the group is settling
+(`Estimates::bound_ms`). The S3 configuration cuts archive publication on
+purpose, so its samples are long, and the replay can arrive while the
+recovering outbox work still settles. A wrapper around only the first `Emit`
+did not help: two of four runs still failed at the replay.
+
+The fixture now resends one command identity while admission refuses it
+definitely, with 10–500 ms backoff inside the original five-second budget, for
+both the first `Emit` and the replay. A definite refusal never entered SQL, so
+this is the documented client contract, as the primitive load harness already
+does. Ambiguous outcomes, other refusals and every assertion are unchanged.
+
+| Outbox run | Load | Result |
+| --- | --- | --- |
+| Unchanged fixture | 23 | 0 of 1 pass: S3 replay refused definitely |
+| Resend around the first `Emit` only | 19–36 | 2 of 4 pass: both failures at the replay |
+| Resend around both calls (this change) | 9–18 | 10 of 10 pass |
+
+The last four of those runs print a marker for every resend, and none
+resent: the refusal did not recur at that load. These passes therefore do not
+show the resend path itself. Its correctness rests on the definite-refusal
+contract, and the marker leaves evidence when a loaded run exercises it.
+
+**Not changed here.** `filesystem_archive_outage_movement_and_park_wake`
+passed its single run on this source in 101.57 s at load 22. Its recorded
+intermittent failure is a definite `NotReady` from the first read after park,
+before the wake completes within that read's own deadline.
+`unrelated_follower_keeps_leader`, in the routing target, did not run. Its
+recorded `[1, 1, 0, 0, 1, 1, 0]` delta matches an endpoint discovery that the
+test's old-boot inspection starts and that completes after the `before`
+sample. #205's probe accounting for the in-flight sibling counts work
+synchronously, so it would not cover a discovery that lands later. That fix
+needs the discovery's completion to be observable before sampling, with a
+quiet host to confirm it.
