@@ -620,7 +620,7 @@ impl RangeDirectory {
         Ok(journal)
     }
 
-    async fn matching_transition_journal(
+    pub(super) async fn matching_transition_journal(
         &self,
         head: &wire::Head,
         mutation: &DirectoryMutation,
@@ -1005,6 +1005,42 @@ impl RangeDirectory {
             })
         })
         .await
+    }
+
+    /// A transition recovery may own only the bound split, after its seal was
+    /// authorized and before any publication. An unsealed transition must be
+    /// cancelled instead; a published one has child acknowledgements that a
+    /// parent cut cannot cover.
+    pub(super) async fn check_unpublished_transition_recovery(
+        &self,
+        head: &wire::Head,
+        plan: &DirectoryMutation,
+    ) -> Result<(), CatalogError> {
+        if self.transition_active(head).await? != Some(plan.operation()) {
+            return Err(CatalogError::Conflict(
+                "transition recovery requires its transition to own topology",
+            ));
+        }
+        let journal = self
+            .matching_transition_journal(head, plan)
+            .await?
+            .filter(TransitionJournal::owns_topology)
+            .ok_or(CatalogError::Fenced)?;
+        if journal.publication.is_some()
+            || self.confirmed(head, plan).await?.is_some()
+            || !matches!(
+                journal.phase(),
+                TransitionPhase::SealAuthorized
+                    | TransitionPhase::Sealed
+                    | TransitionPhase::Installed
+                    | TransitionPhase::Archived
+            )
+        {
+            return Err(CatalogError::Conflict(
+                "transition recovery requires a sealed, unpublished split",
+            ));
+        }
+        Ok(())
     }
 
     /// Resolve stable recovery sources against one rooted view, in range

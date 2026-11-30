@@ -26542,6 +26542,75 @@ wfroots1 ended with at most 3,775 of 16,384 objects.
 - The object-call sample was a local diagnostic patch, not part of this change.
   Not run: Clippy, the native test targets and `cellar_internal_tests`.
 
+## Unmanaged sealed-split recovery — 2026-11-30
+
+Scope: the change implementing
+[unmanaged sealed-split recovery](unmanaged-sealed-split-recovery.md#implementation),
+stacked on the stable recovery fixes in #239. CG-13's `unmanaged-unpublished`
+scenario needs this restore path. The Docker operator steps and the
+`rustfs_disaster` scenario drivers are not part of this change.
+
+### Delivered
+
+- **Bound request.** `prepare_transition_group_recovery` binds a recovery to
+  the plan of the split whose only parent it restores. Decoding refuses any
+  other shape, the split's own operation, and a replacement that reuses a
+  child group or incarnation.
+- **Fence.** Before it claims the namespace or reserves the replacement, the
+  fence requires the bound split to own the topology with its seal authorized
+  and no publication. It refuses a replacement that reuses a child's member
+  or node. A static recovery now refuses an owning transition at the same
+  point; before, it had already reserved the replacement birth.
+- **Lock.** The recovery lock records the split's operation, plan digest and
+  every parent and child history. While it exists, the split can't advance
+  and none of those histories can start.
+- **Publication and completion.** The recovery's topology mutation may
+  replace the parent while the owned split is active. Completion records the
+  activation receipt as the split's recovery settlement in the CAS that
+  removes the lock, so the children can never publish.
+
+### Checks
+
+These ran on the shared 12-core development Mac with Rust 1.98.1 and the
+in-memory store, at load 2–6.
+
+- **Build:** Clippy passes with `-D warnings` for the `cellar` library, the
+  `cellar-perf-cell-group` binary, and the `native_cell_groups_disaster`,
+  `native_cell_groups_archive`, `native_cell_groups_transitions` and
+  `native_cell_groups_split_merge` targets, with the same allowed lint.
+  `cargo format`, `cargo check-layout` and `python3 tools/docs/check.py`
+  pass.
+- **`native_cell_groups_disaster`**, the whole binary run serially as CI runs
+  it: 21 of 22 cases passed, in 812 s.
+
+  | Case | Result |
+  | --- | --- |
+  | `unmanaged_sealed_split_disaster_restores_parent` | PASS, 15.0 s |
+  | `unmanaged_sealed_split_recovery_refusals` (new) | PASS, 0.9 s |
+  | `unmanaged_sealed_split_recovery_survives_lost_replies` (new) | PASS, 2.5 s |
+  | `managed_stable_disaster_restores_all_cells` | PASS, 33.7 s |
+  | `transition_disaster_selects_complete_closure` | PASS, 247.1 s |
+  | `disaster_retry_and_old_token_refusal` | PASS, 115.6 s |
+  | `disaster_outbox_ambiguity_refuses` | PASS, 122.1 s |
+  | `all_disks_deleted_restore_all_cells` | PASS, 14.3 s |
+  | `fence_all_possible_old_writers` | PASS, 1.8 s |
+  | `managed_disaster_blocks_old_lifecycle` | PASS, 1.9 s |
+  | `bootstrap::transition::merge::managed_split_then_merge_replays_late_writes` | SIGABRT, stack overflow |
+
+  The split-then-merge case overflowed its default test-thread stack in
+  `resume_transition`, while it released retired parent holds. It fails the
+  same way on #239's tree and on main before #237 (`a8cddda7e`), twice each,
+  so it predates both changes. No stack limit was raised.
+- **`native_cell_groups_archive`:**
+  `group_recovery_publication_requires_seeded_quorum_activation`, which runs
+  the refactored activation flow, passes.
+- **Stable case:** ten more back-to-back runs on this branch passed, in
+  33.2–35.1 s. With the run inside the full binary, that's 11 straight
+  passes here, after #239's ten.
+
+Not run: the RustFS variants and any Docker or campaign run. The design's
+uncovered cases are listed under its [tests](unmanaged-sealed-split-recovery.md#tests).
+
 ## Archive adoption reuses verified objects — 2026-11-30
 
 Scope: main `1e5737c83` plus `af23982dd`, which lets a node's background

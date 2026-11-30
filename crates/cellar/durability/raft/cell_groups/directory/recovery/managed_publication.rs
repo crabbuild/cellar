@@ -85,6 +85,7 @@ impl<'a> ManagedRecoveryPublication<'a> {
                 seeds: self.input.seeds,
                 publication,
             },
+            transition: None,
         }))
     }
 

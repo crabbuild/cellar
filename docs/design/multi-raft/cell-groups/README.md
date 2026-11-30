@@ -325,6 +325,7 @@ deliverable, not those implementation or deployment gates.
 | `container-sessions.md` | Provider-owned process, port and egress sessions for shared-group containers, and their current admission refusal |
 | `stable-managed-recovery.md` | Zero-quorum recovery of stable managed groups under the Fleet `Recovery` slot |
 | `archive-verification-reuse.md` | Archive cut verification that reuses objects the node's own completed verification read, under its still-held coverage hold |
+| `unmanaged-sealed-split-recovery.md` | Proposed zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split |
 | `auxiliary-apis.md` | Shared-group critical sections, HTML rewriting, abort timers, streams, Worker Loader, TCP sockets and facets, with delivery increments |
 
 The complete scope includes managed fleet integration, effect identity preservation
