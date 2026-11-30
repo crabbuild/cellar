@@ -700,9 +700,10 @@ protocol, add old format readers or waive pending obligations after undeploy.
 
 ### Machine-readable inventory and acceptance evidence
 
-CG17-01 owns the following outputs. The starter catalog, report schema and
-independent gate are present. The catalog's `partial` status blocks acceptance
-until the full export audit and real evidence producers are delivered:
+CG17-01 owns the following outputs. The starter catalog, report schema,
+independent gate and compiled export audit are present. The catalog's `partial`
+status and its `unclassified` export list block acceptance until every compiled
+export is classified and real evidence producers are delivered:
 
 - `primitive-inventory.json`: fully qualified public operations, built-in resource
   classes, symbols/examples, feature conditions, owners and schemas, persistent
@@ -729,7 +730,10 @@ configuration evidence. A manually asserted coverage label is not enough.
 
 Compare the public export inventory with the supported build/deployment surfaces,
 including aliases, built-ins and applicable macro/feature-generated APIs. New or
-unclassified operations fail inventory validation. Pre-existing documented
+unclassified operations fail inventory validation. The
+[compiled export audit](../../../../tools/multi-raft/README.md#compiled-export-audit)
+derives `cellar::sdk` and `cellar_container` from rustdoc in the native,
+native-no-default and mixed feature modes. Pre-existing documented
 unsupported methods, such as an already unsupported utility operation, must be
 classified and have refusal regressions; that exception cannot omit a supported
 stateful family or excuse a missing new adapter.

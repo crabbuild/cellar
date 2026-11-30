@@ -284,7 +284,7 @@ fn replacement_mutation(
             || !groups.insert(target.history.group)
             || !incarnations.insert(target.history.incarnation)
             || !creations.insert(birth.creation())
-            || [intent.operation(), intent.transition()].contains(&birth.creation().bytes())
+            || [intent.operation(), intent.owner_operation()].contains(&birth.creation().bytes())
             || birth.voters().len() != 3
             || !birth.learners().is_empty()
             || birth.voters().iter().any(|member| {

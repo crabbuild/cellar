@@ -7,7 +7,7 @@ use super::{
     *,
 };
 use crate::raft::{
-    catalog::RangeDirectory,
+    catalog::{ManagedRecoveryOwner, RangeDirectory},
     cell_groups::{CellGroupArchiveHold, CellGroupArchivePool},
 };
 use cellar_logic::{
@@ -23,11 +23,13 @@ const LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedRecoveryIntentBasis {
-    pub(crate) transition: [u8; 16],
-    pub(crate) plan: [u8; 32],
+    /// An interrupted transition, or a stable selection admitted into the
+    /// Fleet `Recovery` slot.
+    pub(crate) owner: ManagedRecoveryOwner,
     pub(crate) fleet_root: [u8; 32],
     pub(crate) fleet_revision: u64,
     pub(crate) directory_root: [u8; 32],
+    /// The transfer publication of a published transition; never stable.
     pub(crate) publication: Option<[u8; 32]>,
 }
 
@@ -134,8 +136,25 @@ impl FleetTransitionRecoveryIntent {
         self.record.operation
     }
 
-    pub fn transition(&self) -> [u8; 16] {
-        self.record.basis.transition
+    /// The interrupted transition this recovery supersedes; `None` for the
+    /// recovery of stable groups.
+    pub fn transition(&self) -> Option<[u8; 16]> {
+        self.record
+            .basis
+            .owner
+            .transition()
+            .map(|(operation, _)| operation)
+    }
+
+    /// The operation that owns the directory recovery lock: the interrupted
+    /// transition, or the stable recovery operation itself.
+    pub fn owner_operation(&self) -> [u8; 16] {
+        self.record.basis.owner.operation()
+    }
+
+    /// True for the recovery of stable groups admitted into the Fleet slot.
+    pub fn is_stable(&self) -> bool {
+        self.record.basis.owner.transition().is_none()
     }
 
     pub fn digest(&self) -> [u8; 32] {
@@ -181,9 +200,17 @@ impl Record {
             return Err(FleetCatalogError::Conflict);
         }
         let basis = &self.basis;
-        if basis.transition == [0; 16]
-            || basis.transition == self.operation
-            || [basis.plan, basis.fleet_root, basis.directory_root].contains(&[0; 32])
+        // A transition recovery uses its own operation ID. A stable recovery
+        // is the operation its Fleet admission holds the slot for.
+        let owner = match basis.owner {
+            ManagedRecoveryOwner::Transition { operation, .. } => operation != self.operation,
+            ManagedRecoveryOwner::Stable { operation, .. } => {
+                operation == self.operation && basis.publication.is_none()
+            }
+        };
+        if !basis.owner.is_valid()
+            || !owner
+            || [basis.fleet_root, basis.directory_root].contains(&[0; 32])
             || basis.publication == Some([0; 32])
             || self.holds.is_empty()
             || self.holds.len() > 64

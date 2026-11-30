@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Exact infrastructure receipts for an interrupted managed transition.
+//! Exact infrastructure receipts for a managed recovery: an interrupted
+//! transition or an admitted stable selection.
 use super::{histories::catalog_error, managed_transitions::transfer_archive_error, *};
 use crate::raft::{
     catalog::RangeDirectory,
@@ -168,8 +169,8 @@ impl FleetCatalog {
                 }
                 PreparedManagedRecoveryFence::check_evidence(&receipt.evidence)?;
             }
-            let transition = ProposalId::new(request.intent.transition())
-                .map_err(|_| FleetCatalogError::Corrupt("recovery transition operation"))?;
+            let owner = ProposalId::new(request.intent.owner_operation())
+                .map_err(|_| FleetCatalogError::Corrupt("recovery owner operation"))?;
             let domain = &self.inner.domain;
             let storage = directory.namespace_config().image_storage;
             let mut cuts = Vec::with_capacity(request.intent.archive_holds().len());
@@ -180,7 +181,7 @@ impl FleetCatalog {
                         domain,
                         verifier.archives(),
                         route,
-                        transition,
+                        owner,
                         barrier.directory_digest(),
                     )))
                     .await
@@ -258,8 +259,8 @@ impl FleetCatalog {
             fenced.receipt_digest(),
         )
         .await?;
-        let transition = ProposalId::new(request.intent.transition())
-            .map_err(|_| FleetCatalogError::Corrupt("recovery transition operation"))?;
+        let owner = ProposalId::new(request.intent.owner_operation())
+            .map_err(|_| FleetCatalogError::Corrupt("recovery owner operation"))?;
         let domain = &self.inner.domain;
         for hold in request.intent.archive_holds() {
             let registry = domain
@@ -267,7 +268,7 @@ impl FleetCatalog {
                     domain,
                     archives,
                     hold.marker().route(),
-                    transition,
+                    owner,
                     request.barrier.directory_digest(),
                 )))
                 .await

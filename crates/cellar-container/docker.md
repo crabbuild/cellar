@@ -17,7 +17,10 @@ applied to the admitted command, never to the scaffold. A separately labeled
 volume at `/workspace` survives ownership fencing and retained backend restart.
 Custom root entrypoints, Internet access, inactivity timers, interactive exec
 and port sessions are outside this profile and refuse admission. The provider
-does not advertise its unsupported operations.
+does not advertise its unsupported operations. The
+[shared-group container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md)
+defines what a provider must add before interactive exec, ports or egress
+interception can run on shared groups.
 
 Every higher execution claim first persists an inactive high-water mark, stops
 and joins the entire old process namespace, joins already-started Engine I/O,

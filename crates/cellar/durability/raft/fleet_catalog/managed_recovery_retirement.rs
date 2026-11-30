@@ -25,7 +25,8 @@ const BATCH: usize = 14;
 #[serde(deny_unknown_fields)]
 struct Facts {
     recovery: [u8; 16],
-    transition: [u8; 16],
+    /// The lock owner: the superseded transition, or the stable recovery.
+    owner: [u8; 16],
     intent: [u8; 32],
     completion: [u8; 32],
     total: usize,
@@ -58,18 +59,33 @@ impl Sources {
         let (mut routes, children) = directory.transition_routes(plan).map_err(catalog_error)?;
         let scopes = children.iter().map(|route| route.history).collect();
         routes.extend(children);
+        Self::sorted(routes, scopes, 3..=65)
+    }
+
+    /// A stable recovery retires exactly the histories its intent holds.
+    fn stable(intent: &FleetTransitionRecoveryIntent) -> Result<Self> {
+        let routes = intent
+            .archive_holds()
+            .iter()
+            .map(|hold| hold.marker().route().clone())
+            .collect();
+        Self::sorted(routes, BTreeSet::new(), 1..=64)
+    }
+
+    fn sorted(
+        mut routes: Vec<GroupRoute>,
+        children: BTreeSet<GroupHistory>,
+        limits: std::ops::RangeInclusive<usize>,
+    ) -> Result<Self> {
         routes.sort_unstable_by_key(|route| route.history);
-        if !(3..=65).contains(&routes.len())
+        if !limits.contains(&routes.len())
             || routes
                 .windows(2)
                 .any(|pair| pair[0].history == pair[1].history)
         {
             return Err(FleetCatalogError::Corrupt("recovery retirement sources"));
         }
-        Ok(Self {
-            routes,
-            children: scopes,
-        })
+        Ok(Self { routes, children })
     }
 }
 
@@ -97,8 +113,8 @@ impl Facts {
 }
 
 impl Record {
-    fn validate(&self, transition: [u8; 16], routes: usize) -> Result<()> {
-        if self.facts.transition != transition
+    fn validate(&self, owner: [u8; 16], routes: usize) -> Result<()> {
+        if self.facts.owner != owner
             || self.facts.total != routes
             || [self.facts.intent, self.facts.completion].contains(&[0; 32])
             || !(1..=routes).contains(&self.retired)
@@ -154,24 +170,32 @@ impl FleetCatalog {
                         (request.plan_digest, request.seed_digest),
                     )
                     .await?;
-                let transition_id = ProposalId::new(intent.transition())
-                    .map_err(|_| FleetCatalogError::Corrupt("recovery retirement transition"))?;
+                let owner = intent.basis().owner;
                 let snapshot = self.inner.current().await?;
-                let transition = self
-                    .observe_managed_transition_at(&snapshot, directory, transition_id)
-                    .await?
-                    .ok_or(FleetCatalogError::Conflict)?
-                    .transition;
-                if transition.plan.digest() != intent.basis().plan
-                    || transition
-                        .journal
-                        .as_ref()
-                        .and_then(|journal| journal.recovery_settlement())
-                        != Some(completion)
-                {
-                    return Err(FleetCatalogError::Conflict);
-                }
-                let sources = Sources::new(directory, &transition.plan)?;
+                let sources = match owner.transition() {
+                    Some((transition_id, plan)) => {
+                        let transition_id = ProposalId::new(transition_id).map_err(|_| {
+                            FleetCatalogError::Corrupt("recovery retirement transition")
+                        })?;
+                        let transition = self
+                            .observe_managed_transition_at(&snapshot, directory, transition_id)
+                            .await?
+                            .ok_or(FleetCatalogError::Conflict)?
+                            .transition;
+                        if transition.plan.digest() != plan
+                            || transition
+                                .journal
+                                .as_ref()
+                                .and_then(|journal| journal.recovery_settlement())
+                                != Some(completion)
+                        {
+                            return Err(FleetCatalogError::Conflict);
+                        }
+                        Sources::new(directory, &transition.plan)?
+                    }
+                    // The directory receipt below binds the stable completion.
+                    None => Sources::stable(&intent)?,
+                };
                 let fenced: BTreeSet<_> = intent
                     .required_voter_lineages()
                     .iter()
@@ -182,17 +206,14 @@ impl FleetCatalog {
                 }
                 let facts = Facts {
                     recovery: request.operation.bytes(),
-                    transition: transition_id.bytes(),
+                    owner: owner.operation(),
                     intent: intent.digest(),
                     completion,
                     total: sources.routes.len(),
                 };
                 let mut start = 0;
-                if let Some(record) = self
-                    .recovery_retirement_at(&snapshot, facts.transition)
-                    .await?
-                {
-                    record.validate(facts.transition, facts.total)?;
+                if let Some(record) = self.recovery_retirement_at(&snapshot, facts.owner).await? {
+                    record.validate(facts.owner, facts.total)?;
                     if record.facts != facts || record.request.principal != request.principal {
                         return Err(FleetCatalogError::PayloadConflict);
                     }
@@ -223,7 +244,7 @@ impl FleetCatalog {
                     .domain
                     .run(Box::pin(directory.check_managed_recovery_retirement(
                         request.operation,
-                        transition_id,
+                        owner,
                         facts.intent,
                         completion,
                         &sources.routes,
@@ -281,7 +302,7 @@ impl FleetCatalog {
         replay: bool,
     ) -> Result<FleetMutation> {
         let retired = FleetHistoryState::Retired {
-            operation: record.facts.transition,
+            operation: record.facts.owner,
             retirement: record.facts.digest()?,
         };
         let mut changes = Vec::with_capacity(BATCH + 2);
@@ -313,7 +334,7 @@ impl FleetCatalog {
         }
         changes.push(FleetChange {
             table: FleetTable::Policy,
-            key: retirement_key(record.facts.transition),
+            key: retirement_key(record.facts.owner),
             value: Some(encode(KIND, record, LIMIT)?),
         });
         if record.complete() {
@@ -341,6 +362,31 @@ impl FleetCatalog {
             .await?
             .map(|bytes| decode(KIND, &bytes, LIMIT))
             .transpose()
+    }
+
+    /// A stable recovery retires its admitted histories in history order.
+    pub(super) async fn require_stable_recovery_retired_history(
+        &self,
+        snapshot: &FleetSnapshot,
+        operation: [u8; 16],
+        histories: &[GroupHistory],
+        route: &GroupRoute,
+        retirement: [u8; 32],
+    ) -> Result<()> {
+        let mut sorted = histories.to_vec();
+        sorted.sort_unstable();
+        let record = self
+            .recovery_retirement_at(snapshot, operation)
+            .await?
+            .ok_or(FleetCatalogError::InventoryIncomplete)?;
+        record.validate(operation, sorted.len())?;
+        if record.facts.recovery != operation
+            || record.facts.digest()? != retirement
+            || !sorted[..record.retired].contains(&route.history)
+        {
+            return Err(FleetCatalogError::InventoryIncomplete);
+        }
+        Ok(())
     }
 
     pub(super) async fn require_recovery_retired_history(

@@ -181,6 +181,7 @@ def task_commands(task, toolchain):
     if task["id"] == "CG-17":
         commands.extend([
             ["python3", "tools/multi-raft/primitive_coverage.py", "check-catalog"],
+            ["python3", "tools/multi-raft/primitive_coverage.py", "audit-exports"],
             ["python3", "-m", "unittest", "discover", "-s", "tools/multi-raft", "-p", "test_primitive_coverage.py"],
         ])
     return commands

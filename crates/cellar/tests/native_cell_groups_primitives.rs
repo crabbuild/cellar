@@ -24,6 +24,67 @@ use tokio::sync::Notify;
 #[path = "support/cell_group_dispatch_reply.rs"]
 mod dispatch_reply;
 
+#[path = "support/cell_group_primitive_acceptance.rs"]
+mod acceptance;
+
+/// The validator's negative suite. Lowering it requires reviewing case 31.
+const COVERAGE_REJECTION_TESTS: usize = 15;
+
+/// CG-17 case 31. The reviewed inventory, required coverage cells and report
+/// schema are checked by the independent validator that `plan.py` runs for
+/// CG-17 and the CG-15/16 release reruns. Its negative fixtures drop one API,
+/// family, scenario, image mode, namespace, durability, feature, provider or
+/// public path; substitute an ordinary backend; mark ignored or zero-selected
+/// cases; duplicate cells; corrupt artifact hashes; or mix revisions. Each
+/// refuses even when every named test prints success.
+#[test]
+fn primitives_coverage_manifest_and_rejection() -> Result<()> {
+    let catalog: serde_json::Value = serde_json::from_str(&acceptance::python(&[
+        "tools/multi-raft/primitive_coverage.py",
+        "check-catalog",
+    ])?)?;
+    ensure!(
+        catalog["entries"].as_u64().is_some_and(|n| n > 0)
+            && catalog["required_cells_for_listed_entries"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+        "the coverage catalog lists no required cells: {catalog}"
+    );
+    let rejections = acceptance::python_tests("tools/multi-raft", &["test_primitive_coverage"])?;
+    ensure!(
+        rejections >= COVERAGE_REJECTION_TESTS,
+        "coverage rejection suite shrank to {rejections} tests"
+    );
+    // plan.py refuses every CG-17, CG-15 and CG-16 record without a verified
+    // report, reads the contracts at the record's source and refuses a
+    // partial inventory.
+    acceptance::python_tests(
+        "docs/design/multi-raft/cell-groups",
+        &[
+            "test_plan.PlanTests.test_named_passes_cannot_waive_primitive_report_in_any_acceptance_gate",
+            "test_plan.PlanTests.test_outer_acceptance_reads_contracts_at_source_and_refuses_partial_inventory",
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn primitive_acceptance_oracles_refuse_zero_skipped_or_failed_selections() -> Result<()> {
+    ensure!(acceptance::selected("Ran 2 tests in 0.1s\n\nOK\n")? == 2);
+    for summary in [
+        "Ran 0 tests in 0.0s\n\nOK\n",
+        "Ran 1 test in 0.1s\n\nOK (skipped=1)\n",
+        "Ran 3 tests in 0.1s\n\nFAILED (failures=1)\n",
+        "OK\n",
+    ] {
+        ensure!(
+            acceptance::selected(summary).is_err(),
+            "accepted {summary:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_sdk_replies_refuse_a_later_invocation() -> Result<()> {
     dispatch_reply::qualify().await
@@ -3682,4 +3743,18 @@ async fn ordinary_assets_use_shared_quorum_and_retained_receipts() -> Result<()>
 #[ignore = "requires isolated real RustFS"]
 async fn rustfs_ordinary_assets_use_shared_quorum_and_retained_receipts() -> Result<()> {
     shared_assets::qualify(true).await
+}
+
+#[path = "support/cell_group_auxiliary.rs"]
+mod auxiliary;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_critical_sections_and_html_rewriting_hold_the_cell_writer() -> Result<()> {
+    auxiliary::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_shared_critical_sections_and_html_rewriting_hold_the_cell_writer() -> Result<()> {
+    auxiliary::qualify(true).await
 }

@@ -71,13 +71,19 @@ def require_family_modes(families, modes):
             f'{", ".join(raft_only)} run only in Raft modes')
 
 
-def validate_refusals(row):
-    """A definitely refused try is retried with the same identity, never counted
-    as an attempt. Only a worker's last write can remain refused at window end."""
-    samples, refused = row.get('refusal_latency_us'), row.get('refused_writes')
+def validate_refusal_samples(row):
+    """Each definitely refused try keeps its latency and is not an attempt."""
+    samples = row.get('refusal_latency_us')
     require(isinstance(samples, list) and all(type(sample) is int and sample >= 0 for sample in samples)
             and type(row.get('refusals')) is int and row['refusals'] == len(samples)
             and row.get('refusal_latency') == latency_summary(samples), 'refusal accounting mismatch')
+    return samples
+
+
+def validate_refusals(row):
+    """A definitely refused try is retried with the same identity, never counted
+    as an attempt. Only a worker's last write can remain refused at window end."""
+    samples, refused = validate_refusal_samples(row), row.get('refused_writes')
     require(isinstance(refused, list) and all(
                 isinstance(item, dict) and type(item.get('worker')) is int
                 and 0 <= item['worker'] < row['concurrency'] and type(item.get('sequence')) is int
@@ -324,6 +330,9 @@ def validate_alarm_row(row, entities):
             and row['success_latency'] == latency_summary(row['success_latency_us']), 'latencies differ from raw samples')
     require(row['elapsed_seconds'] > 0 and math.isclose(row['requests_per_second'], entities / row['elapsed_seconds'], rel_tol=1e-10),
             'alarm rate accounting mismatch')
+    # A refused arm is resent with its label; a qualified batch armed every cell.
+    validate_refusal_samples(row)
+    require(row.get('refused_arms') == [], 'an alarm arm remained refused')
     labels = row.get('armed_labels')
     require(labels == {str(entity): f"{row['prefix']}.{entity}" for entity in range(entities)}, 'alarm label ledger mismatch')
     observations = row.get('fired_observations')

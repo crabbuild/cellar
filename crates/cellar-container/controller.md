@@ -77,7 +77,9 @@ autonomous S3 cleanup deadlines; see the source-pinned
 [qualification checkpoint](../../docs/design/multi-raft/cell-groups/progress.md#cg-17-native-replacement-deadline-custody-and-original-create-sealing).
 The typed mappings for stat/list, signal, monitor and inactivity configuration
 still need owning behavior qualification. Interactive exec, port/HTTP/WebSocket
-sessions remain unfinished. Shared Sandbox dispatch and autonomous cleanup use
+sessions and egress interception remain unfinished and refuse before any effect;
+the [container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md)
+defines their provider-owned contract. Shared Sandbox dispatch and autonomous cleanup use
 an explicit bounded execution class; their current-source results and limits
 remain in CG-17, without credit for full-family compatibility.
 Container file bytes retain the provider's storage contract; quorum metadata

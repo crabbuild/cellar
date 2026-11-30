@@ -166,8 +166,14 @@ pub(super) struct Manager {
     cells: BTreeMap<GroupHistory, CellId>,
     hints: BTreeMap<GroupHistory, (LogIndex, Option<u64>)>,
     waiting: BTreeSet<(u64, GroupHistory)>,
+    /// Groups whose last turn found them not ready, and the wall time of their
+    /// `waiting` entry, which replaces the one at the hint's due time.
+    deferred: BTreeMap<GroupHistory, u64>,
     ready: BTreeSet<GroupHistory>,
     next_at: u64,
+    /// After a native callback is refused before its claim, no turn starts
+    /// before this monotonic time, whatever slot releases occur meanwhile.
+    paused_until: u64,
     jobs: FuturesUnordered<BoxFuture<'static, Completed>>,
 }
 
@@ -211,9 +217,17 @@ impl Manager {
                     "conflicting effect hint at one apply boundary",
                 ));
             }
+            // Re-registration at the same apply boundary is no publication: a
+            // deferred group still waits for its interval or a later entry.
+            if position == *old_position && self.deferred.contains_key(&group) {
+                return Ok(());
+            }
             if let Some(old_next) = old_next {
                 self.waiting.remove(&(*old_next, group));
             }
+        }
+        if let Some(until) = self.deferred.remove(&group) {
+            self.waiting.remove(&(until, group));
         }
         self.ready.remove(&group);
         self.hints.insert(group, (position, next));
@@ -228,6 +242,39 @@ impl Manager {
     fn dequeue(&mut self, group: &GroupHistory) {
         self.ready.remove(group);
         self.waiting.retain(|(_, waiting)| waiting != group);
+        self.deferred.remove(group);
+    }
+
+    /// Keep a group that was not ready out of discovery until wall time
+    /// `until` or its next publication, whichever comes first. Other groups
+    /// stay discoverable. A group whose hint is due later keeps that time, and
+    /// one with nothing due waits for its next publication.
+    fn defer(&mut self, group: GroupHistory, until: u64) {
+        self.ready.remove(&group);
+        let Some(&(_, Some(next))) = self.hints.get(&group) else {
+            return;
+        };
+        let at = self.deferred.remove(&group).unwrap_or(next);
+        self.waiting.remove(&(at, group));
+        let until = until.max(next);
+        self.waiting.insert((until, group));
+        self.deferred.insert(group, until);
+    }
+
+    /// Promote groups due at `wall`, including deferred groups whose interval
+    /// has passed. Promotion is bounded per node turn.
+    fn promote(&mut self, wall: u64) {
+        for _ in 0..64 {
+            let Some((at, group)) = self.waiting.first().copied() else {
+                break;
+            };
+            if at > wall {
+                break;
+            }
+            self.waiting.remove(&(at, group));
+            self.deferred.remove(&group);
+            self.ready.insert(group);
+        }
     }
 
     pub fn remove(&mut self, group: &GroupHistory) {
@@ -235,6 +282,9 @@ impl Manager {
         self.ready.remove(group);
         if let Some((_, Some(at))) = self.hints.remove(group) {
             self.waiting.remove(&(at, *group));
+        }
+        if let Some(until) = self.deferred.remove(group) {
+            self.waiting.remove(&(until, *group));
         }
     }
 
@@ -253,7 +303,7 @@ impl Manager {
         shared: &Arc<Shared>,
         now: u64,
     ) -> Result<(), CellGroupControllerError> {
-        if self.running() || now < self.next_at || shared.closing.load(Ordering::Acquire) {
+        if self.running() || now < self.start_at() || shared.closing.load(Ordering::Acquire) {
             return Ok(());
         }
         let Some(config) = shared
@@ -268,17 +318,8 @@ impl Manager {
             return Ok(());
         };
         // Work scales with due groups. Empty and future-only groups incur no
-        // runtime RPC or SQLite open. Promotion is bounded per node turn.
-        for _ in 0..64 {
-            let Some((at, group)) = self.waiting.first().copied() else {
-                break;
-            };
-            if at > wall {
-                break;
-            }
-            self.waiting.remove(&(at, group));
-            self.ready.insert(group);
-        }
+        // runtime RPC or SQLite open.
+        self.promote(wall);
         let after = self.group.map_or(Unbounded, Excluded);
         let through = self.group.map_or(Unbounded, Included);
         // Rotate ready groups rather than repeatedly choosing the oldest due
@@ -359,38 +400,95 @@ impl Manager {
     /// A callback slot that a skipped turn waited for was released: start the
     /// next idle turn without waiting for the effect interval. A running turn
     /// sets the next time on completion, so the caller defers this until then.
+    /// A pause after a refused callback still holds.
     pub fn callback_released(&mut self, now: u64) {
         if !self.running() {
             self.next_at = self.next_at.min(now);
         }
     }
 
+    /// The earliest monotonic time the next turn may start.
+    fn start_at(&self) -> u64 {
+        self.next_at.max(self.paused_until)
+    }
+
+    /// A native callback that discovery admitted was refused before its claim,
+    /// typically because SQL admission is overloaded. Its work stays due and
+    /// its release wakes discovery, so the next turn could readmit the same
+    /// cell at once, and again after each refusal. Instead no turn starts for
+    /// the effect interval of the cell's namespace. The refusal recorded no
+    /// attempt, and the pause adds none.
+    pub fn callback_refused(&mut self, cell: &CellHistory, shared: &Shared, now: u64) {
+        let interval = shared
+            .effects
+            .lock()
+            .ok()
+            .and_then(|config| {
+                config
+                    .as_ref()?
+                    .namespaces
+                    .get(&(cell.cluster, cell.namespace))
+                    .map(|registration| registration.options.interval_ms)
+            })
+            .unwrap_or(shared.limits.retry_interval_ms);
+        self.pause(now, interval);
+    }
+
+    fn pause(&mut self, now: u64, interval: u64) {
+        self.paused_until = self.paused_until.max(now.saturating_add(interval));
+    }
+
     pub fn complete(&mut self, completed: Completed, shared: &Shared) {
-        if let Some(cell) = completed.cell {
-            if self.hints.contains_key(&completed.group) {
-                self.cells.insert(completed.group, cell);
-            }
-        }
         let now = shared.domain.mono_ms().unwrap_or(u64::MAX);
-        // Back off only when the turn found no executable work or failed.
-        // Productive turns immediately advance the fair group/cell cursors
-        // so backlog drains without sleeping between consecutive batches.
-        // A follower group leaves discovery without delaying led groups.
-        let next = turn::after_turn(&completed.result);
-        if next.dequeue {
-            self.dequeue(&completed.group);
-        }
-        self.next_at = if next.delay {
-            now.saturating_add(completed.interval)
-        } else {
-            now
-        };
+        self.schedule(
+            completed.group,
+            completed.cell,
+            turn::after_turn(&completed.result),
+            (now, turn::wall().ok()),
+            completed.interval,
+        );
         shared.active_effects.store(0, Ordering::Release);
         shared.effect_turns.fetch_add(1, Ordering::Relaxed);
         if let Err(error) = completed.result {
             shared.effect_retries.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(group = ?completed.group, %error, "effect turn requires committed-state reconciliation");
         }
+    }
+
+    /// Record a completed turn's cursor and choose the node's next turn time.
+    /// Back off only when the turn found no executable work or failed.
+    /// Productive turns immediately advance the fair group/cell cursors, so
+    /// backlog drains without sleeping between consecutive batches. A follower
+    /// group leaves discovery and a group that was not ready waits alone; the
+    /// groups this node leads continue. The clock pair is the node's monotonic
+    /// time and, if readable, the wall time that discovery due times use.
+    fn schedule(
+        &mut self,
+        group: GroupHistory,
+        cell: Option<CellId>,
+        next: turn::AfterTurn,
+        (now, wall): (u64, Option<u64>),
+        interval: u64,
+    ) {
+        use turn::AfterTurn;
+        if let Some(cell) = cell.filter(|_| next != AfterTurn::Defer) {
+            if self.hints.contains_key(&group) {
+                self.cells.insert(group, cell);
+            }
+        }
+        self.next_at = match (next, wall) {
+            (AfterTurn::Continue, _) => now,
+            (AfterTurn::Dequeue, _) => {
+                self.dequeue(&group);
+                now
+            }
+            (AfterTurn::Defer, Some(wall)) => {
+                self.defer(group, wall.saturating_add(interval));
+                now
+            }
+            // Without a wall clock the group cannot wait alone.
+            (AfterTurn::Defer, None) | (AfterTurn::Delay, _) => now.saturating_add(interval),
+        };
     }
 
     pub async fn join(&mut self, shared: &Shared) {

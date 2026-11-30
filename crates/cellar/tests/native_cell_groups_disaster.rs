@@ -87,6 +87,58 @@ async fn all_disks_deleted_restore_all_cells() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmanaged_sealed_split_disaster_restores_parent() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(formal::sealed_split_restores_parent(
+            rooted,
+            formal::backend("sealed-split-parent", rooted)?,
+        ))
+        .await
+        .with_context(|| format!("unmanaged sealed split disaster, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmanaged_sealed_split_recovery_refusals() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(formal::sealed_split_refusals(
+            rooted,
+            formal::backend("sealed-split-refusals", rooted)?,
+        ))
+        .await
+        .with_context(|| format!("unmanaged sealed split refusals, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn unmanaged_sealed_split_recovery_survives_lost_replies() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(formal::sealed_split_activation(
+            rooted,
+            formal::backend("sealed-split-activation", rooted)?,
+        ))
+        .await
+        .with_context(|| format!("unmanaged sealed split lost replies, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_stable_disaster_restores_all_cells() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(bootstrap::transition::merge::stable::qualify(
+            rooted,
+            Arc::new(catalog_fault::Store::default()),
+        ))
+        .await
+        .with_context(|| format!("stable managed disaster, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transition_disaster_selects_complete_closure() -> Result<()> {
     use bootstrap::transition::RecoveryPoint;
     for rooted in [false, true] {

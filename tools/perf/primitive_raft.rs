@@ -44,6 +44,19 @@ fn route_hints(configured: usize, cells: usize, created: usize) -> usize {
     configured.max(2 * (cells + created)).min(MAX_CACHED_ROUTES)
 }
 
+/// Extent image roots for twice the frozen cells and planned creations, never
+/// fewer than configured. Every voter holds every group, so each node keeps one
+/// current root per cell beside replaced roots awaiting collection and the
+/// roots of images being written, received or snapshotted. A full inventory
+/// refuses new images as overloaded.
+fn extent_roots(configured: usize, cells: usize, created: usize) -> Result<usize> {
+    let planned = cells
+        .checked_add(created)
+        .and_then(|cells| cells.checked_mul(2))
+        .context("extent root capacity")?;
+    Ok(configured.max(planned))
+}
+
 /// Workflow instances a run creates beyond its frozen seeds. Unset is none.
 fn planned_creations(family: &str) -> Result<usize> {
     let created = match std::env::var("CELLAR_PERF_WORKFLOW_INSTANCES") {
@@ -204,6 +217,12 @@ pub async fn run() -> Result<()> {
     // groups by key, so each group admits them beside its frozen cells.
     let created = planned_creations(&family)?;
     let capacity = group_capacity(occupancy, groups, created)?;
+    let inventory = &mut host
+        .extents
+        .as_mut()
+        .context("primitive extent options")?
+        .inventory;
+    inventory.max_roots = extent_roots(inventory.max_roots, layout.total, created)?;
     let mut shared = raft_limits::shared(&host, groups, capacity)?;
     // Route hints cover the complete frozen population, including Queue's
     // dead-letter cells, and every planned creation, rather than evicting
@@ -260,7 +279,8 @@ pub async fn run() -> Result<()> {
         "callbackMs":5000,"imageBytes":host.images.max_bytes,"perCellImageBytes":host.execution.max_image_bytes,
         "imageOwnershipCopies":8,"manifestBudgetScope":"per physical group page store","images":"extents",
         "privateWorkspaceBytes":RootPrivateOptions::workspace_bounds(host.execution)?.reservation()?,
-        "extentInventoryBytes":inventory.max_bytes,"extentWriterWorkspaces":inventory.max_workspaces,
+        "extentInventoryBytes":inventory.max_bytes,"extentInventoryRoots":inventory.max_roots,
+        "extentWriterWorkspaces":inventory.max_workspaces,
         "maxCallbacks":shared.controller.max_callbacks,
         "maxParallelApply":shared.controller.max_parallel_apply,"layout":layout.json(placement)});
     let initialize = std::env::var("RAFT_INITIALIZE").as_deref() == Ok("1");

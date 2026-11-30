@@ -14,6 +14,11 @@ use cellar::application::consensus::{DisasterFenceAuthority, FleetNodeSpec};
 
 #[path = "cell_group_transition_archive_fault.rs"]
 mod archive_fault;
+// Only native_cell_groups_disaster runs the stable entry point. The other
+// transition targets compile this shared tree without calling it.
+#[allow(dead_code)]
+#[path = "cell_group_managed_stable_recovery.rs"]
+pub(crate) mod stable;
 use cellar::sdk::fleet_operations::{
     FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetTransitionRecoveryFenceRequest,
     RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetOutcome,
@@ -1189,7 +1194,7 @@ async fn run_inner(
         .context("verify selected parent archives before publication")?;
         assert_recovery_lineages(&restored, &expected_lineages)?;
         ensure!(
-            restored.basis() == &parent_basis
+            restored.transition_basis() == Some(&parent_basis)
                 && restored
                     .archives()
                     .iter()
@@ -1221,7 +1226,7 @@ async fn run_inner(
             TIMEOUT,
         ))
         .await?;
-        ensure!(staged.operation() == [207; 16] && staged.transition() == operation.bytes());
+        ensure!(staged.operation() == [207; 16] && staged.transition() == Some(operation.bytes()));
         ensure!(staged.archive_holds() == parent_holds);
         ensure!(staged.required_voter_lineages() == restored.required_voter_lineages());
         staged
@@ -1515,17 +1520,19 @@ async fn run_inner(
     Ok(Some(child.history))
 }
 
-struct SelectedDisasterRecovery {
-    intent: cellar::sdk::fleet_operations::FleetTransitionRecoveryIntent,
-    principal: String,
-    routed: Vec<(CellHistory, i64)>,
-    receipts: Vec<CommandReceipt>,
-    value_delta: i64,
-    tail: Option<CommandReceipt>,
-    publication: Option<RaftFleetTransitionPublishRequest>,
+pub(crate) struct SelectedDisasterRecovery {
+    pub(crate) intent: cellar::sdk::fleet_operations::FleetTransitionRecoveryIntent,
+    pub(crate) principal: String,
+    pub(crate) routed: Vec<(CellHistory, i64)>,
+    pub(crate) receipts: Vec<CommandReceipt>,
+    pub(crate) value_delta: i64,
+    pub(crate) tail: Option<CommandReceipt>,
+    pub(crate) publication: Option<RaftFleetTransitionPublishRequest>,
 }
 
-async fn recover_selected(
+/// Drive a staged managed recovery intent from its barrier through
+/// retirement: an interrupted transition, or an admitted stable selection.
+pub(crate) async fn recover_selected(
     cluster: &mut ManagedCluster,
     directory: &RangeDirectory,
     selected: SelectedDisasterRecovery,
@@ -1558,21 +1565,31 @@ async fn recover_selected(
     let domain = &fixture.domain;
     let namespace = hex::encode(cluster.history.namespace.bytes());
     let recovery_operation = hex::encode(parent_intent.operation());
-    let operation_id = hex::encode(parent_intent.transition());
+    // A stable recovery owns no transition; its admission holds the slot.
+    let operation_id = parent_intent.transition().map(hex::encode);
     let parent_holds = parent_intent.archive_holds().to_vec();
     let sources: Vec<_> = parent_holds
         .iter()
         .map(|hold| hold.marker().route().clone())
         .collect();
     let control = RaftFleetControl::new(domain, fleet.clone(), vec![directory.clone()])?;
-    let phase = control
-        .transition_status(&namespace, &operation_id, TIMEOUT)
-        .await?
-        .phase;
-    ensure!(matches!(
-        phase,
-        Some(TransitionPhase::Archived | TransitionPhase::Active)
-    ));
+    let phase = match &operation_id {
+        Some(operation_id) => {
+            let phase = control
+                .transition_status(&namespace, operation_id, TIMEOUT)
+                .await?
+                .phase;
+            ensure!(matches!(
+                phase,
+                Some(TransitionPhase::Archived | TransitionPhase::Active)
+            ));
+            phase
+        }
+        None => {
+            ensure!(parent_intent.is_stable() && publication.is_none());
+            None
+        }
+    };
     let limits = CellGroupArchiveTailLimits {
         max_operations: 2,
         max_retained_bytes: 2 * CellGroupArchiveTailLimits::default().max_retained_bytes,
@@ -1738,21 +1755,36 @@ async fn recover_selected(
             .await?,
         Err(cellar::application::consensus::CatalogError::Fenced)
     ));
-    if let Some(publish) = publication {
-        let refused = Box::pin(control.publish_transition(
-            principal,
-            &namespace,
-            &operation_id,
-            &publish,
-            TIMEOUT,
-        ))
-        .await;
-        ensure!(matches!(refused, Err(failure) if failure.code == RaftFleetFailureCode::Conflict));
+    match &operation_id {
+        Some(operation_id) => {
+            if let Some(publish) = publication {
+                let refused = Box::pin(control.publish_transition(
+                    principal,
+                    &namespace,
+                    operation_id,
+                    &publish,
+                    TIMEOUT,
+                ))
+                .await;
+                ensure!(
+                    matches!(refused, Err(failure) if failure.code == RaftFleetFailureCode::Conflict)
+                );
+            }
+            let observed = control
+                .transition_status(&namespace, operation_id, TIMEOUT)
+                .await?;
+            ensure!(observed.phase == phase && observed.fleet_slot_held);
+        }
+        None => {
+            // The barrier closed the stable selection: its basis can no
+            // longer be observed while the admission keeps the slot.
+            let basis =
+                Box::pin(control.stable_recovery_basis(&namespace, &recovery_operation, TIMEOUT))
+                    .await;
+            ensure!(basis.is_err(), "stable basis after the barrier: {basis:?}");
+            ensure!(fleet.read(TIMEOUT).await?.disruption_held());
+        }
     }
-    let observed = control
-        .transition_status(&namespace, &operation_id, TIMEOUT)
-        .await?;
-    ensure!(observed.phase == phase && observed.fleet_slot_held);
     let page = domain.run(directory.group_page(&locked, None, 2)).await??;
     ensure!(page.routes == sources && page.next.is_none());
     let fixture = fixture.clone();
@@ -2277,10 +2309,13 @@ async fn check_recovery_voter_reservations(
         )).await?;
         ensure!(reopened == completion);
         ensure!(fixture.domain.run(directory.active_transition()).await??.is_none());
-        let old_operation = hex::encode(fenced.request().intent().transition());
-        let superseded = Box::pin(fresh.transition_status(namespace, &old_operation, TIMEOUT)).await?;
-        ensure!(superseded.recovery_completion_digest == Some(hex::encode(completion))
-            && superseded.fleet_slot_held && !superseded.parent_holds_released);
+        let old_operation = fenced.request().intent().transition().map(hex::encode);
+        if let Some(old_operation) = &old_operation {
+            let superseded =
+                Box::pin(fresh.transition_status(namespace, old_operation, TIMEOUT)).await?;
+            ensure!(superseded.recovery_completion_digest == Some(hex::encode(completion))
+                && superseded.fleet_slot_held && !superseded.parent_holds_released);
+        }
         let after_completion = fixture.domain.run(directory.observe()).await??;
         ensure!(after_completion.revision() == before_directory.revision()
             && after_completion.digest() != before_directory.digest());
@@ -2389,7 +2424,9 @@ async fn check_recovery_voter_reservations(
         let retired = Box::pin(control.advance_transition_recovery_retirement(
             namespace, &request, completion, sql.authority, TIMEOUT,
         )).await?;
-        ensure!(retired.retired_histories == 3 && retired.total_histories == 3
+        let retired_total = fenced.request().intent().required_voter_lineages().iter()
+            .map(|lineage| lineage.group).collect::<std::collections::BTreeSet<_>>().len();
+        ensure!(retired.retired_histories == retired_total && retired.total_histories == retired_total
             && retired.fleet_slot_released && retired.applied_revision == before.revision() + 1);
         ensure!(sql.authority.verifications.load(Ordering::Acquire) == verifications + 1);
         let cut = fixture.catalog.read(TIMEOUT).await?;
@@ -2400,11 +2437,15 @@ async fn check_recovery_voter_reservations(
         for history in old_histories {
             let old = fixture.catalog.history(&cut, &history, TIMEOUT).await?;
             ensure!(matches!(old.state(), FleetHistoryState::Retired { operation, .. }
-                if *operation == fenced.request().intent().transition()));
+                if *operation == fenced.request().intent().owner_operation()));
         }
-        let status = Box::pin(fresh.transition_status(namespace, &old_operation, TIMEOUT)).await?;
-        ensure!(!status.fleet_slot_held && !status.parent_holds_released
-            && status.recovery_completion_digest == Some(hex::encode(completion)));
+        if let Some(old_operation) = &old_operation {
+            let status = Box::pin(fresh.transition_status(namespace, old_operation, TIMEOUT)).await?;
+            ensure!(!status.fleet_slot_held && !status.parent_holds_released
+                && status.recovery_completion_digest == Some(hex::encode(completion)));
+        } else {
+            ensure!(!fixture.catalog.read(TIMEOUT).await?.disruption_held());
+        }
         let release_replay = Box::pin(fresh.release_transition_recovery_serving(
             namespace, &request, completion, TIMEOUT,
         )).await?;

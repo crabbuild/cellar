@@ -6,8 +6,7 @@ use crate::raft::catalog::CellGroupBirthRequest;
 
 pub(crate) struct ManagedRecoveryPublicationInput<'a> {
     pub(crate) intent: [u8; 32],
-    pub(crate) transition: ProposalId,
-    pub(crate) transition_plan: [u8; 32],
+    pub(crate) owner: ManagedRecoveryOwner,
     pub(crate) barrier: [u8; 32],
     pub(crate) plan: [u8; 32],
     pub(crate) seeds: [u8; 32],
@@ -35,8 +34,8 @@ impl<'a> ManagedRecoveryPublication<'a> {
             || view.digest != input.barrier
             || !view.head.recovery.as_ref().is_some_and(|lock| {
                 lock.request == input.intent
-                    && matches!(&lock.phase, RecoveryPhase::ManagedSource { transition, plan, .. }
-                        if *transition == input.transition.bytes() && *plan == input.transition_plan)
+                    && matches!(&lock.phase, RecoveryPhase::ManagedSource { owner, .. }
+                        if *owner == input.owner)
             })
         {
             return Err(CatalogError::Fenced);
@@ -66,12 +65,7 @@ impl<'a> ManagedRecoveryPublication<'a> {
         publication: [u8; 32],
     ) -> Result<Box<RecoveryLock>, CatalogError> {
         let lock = view.head.recovery.as_ref().ok_or(CatalogError::Fenced)?;
-        let RecoveryPhase::ManagedSource {
-            transition,
-            plan,
-            groups,
-        } = &lock.phase
-        else {
+        let RecoveryPhase::ManagedSource { owner, groups } = &lock.phase else {
             return Err(CatalogError::Fenced);
         };
         let mut groups = groups.clone();
@@ -85,13 +79,13 @@ impl<'a> ManagedRecoveryPublication<'a> {
             base: lock.base,
             source: lock.source.clone(),
             phase: RecoveryPhase::ManagedPublished {
-                transition: *transition,
-                plan: *plan,
+                owner: *owner,
                 groups,
                 replacement: self.input.plan,
                 seeds: self.input.seeds,
                 publication,
             },
+            transition: None,
         }))
     }
 
@@ -124,8 +118,8 @@ impl<'a> ManagedRecoveryPublication<'a> {
         if !view.head.recovery.as_ref().is_some_and(|lock| {
             lock.request == input.intent
                 && matches!(&lock.phase, RecoveryPhase::ManagedPublished {
-                    transition, plan, replacement, seeds, publication: published, ..
-                } if *transition == input.transition.bytes() && *plan == input.transition_plan
+                    owner, replacement, seeds, publication: published, ..
+                } if *owner == input.owner
                     && *replacement == input.plan && *seeds == input.seeds
                     && *published == publication.journal_digest())
         }) {

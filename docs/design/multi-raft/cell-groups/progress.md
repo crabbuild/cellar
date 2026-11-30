@@ -26097,3 +26097,568 @@ On `9ede45a86`, before the merge with main:
   it has not been rerun on a quieter host.
 - Not run: the native test targets, workspace-wide Clippy and
   `cellar_internal_tests`.
+
+## Not-ready groups wait alone in effect discovery — 2026-11-29
+
+After [the late-alarm change](#late-durable-alarms-under-callback-saturation--2026-11-29)
+every C16 alarm fired inside its window, but at most 160 s late: the remaining
+limit was how fast one node drained a backlog of due native callbacks. One
+discovery turn runs per node at a time. It rotates ready groups and, within a
+group, cells in routing-key order, admitting at most two callbacks per node.
+
+### Where the drain time went
+
+The earlier verification run's C16 batch (image `sha256:8fee8df5…`) gives, per
+node, from its traces and cgroup samples:
+
+| Node | Callbacks | Drain rate | Both slots held | CPU | `NotReady` turns (delay share) | Follower turns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 446 | 2.54/s | 94% | 44% | 415 (21%) | 1,144 |
+| 2 | 256 | 2.70/s | 91% | 39% | 297 (15%) | 3,357 |
+| 3 | 320 | 2.64/s | 95% | 40% | 280 (14%) | 2,895 |
+
+- Each node used under half of its one vCPU and was never throttled, yet both
+  callback slots stayed held. A callback mostly waits for its claim proof and
+  settlement (p50 0.36 s and 0.22 s), so a node drains at roughly its slot
+  count divided by the callback time. Node 1 led seven of the 16 groups and
+  finished last.
+- A `NotReady` turn means a led group still has committed entries applying. It
+  says nothing about the node's other groups, yet it delayed all of them by the
+  100 ms effect interval. On node 1, 77 of these turns began within 5 ms of a
+  callback settling, so the freed slot idled; the node's next turn after them
+  waited 13.6 s in total.
+- Follower turns are cheap. Back-to-back `NotLeader` completions are about
+  0.1 ms apart and never delay the node, so even 3,357 cost well under a second.
+  A publication in the same term cannot make this node the leader, so
+  term-gated rediscovery would be correct. It would, however, have to use the
+  term seen when the turn launched, or it could suppress a newly elected
+  leader's own publications, and it would save no measurable time. Follower
+  rediscovery is unchanged.
+
+### Scheduling change
+
+A `NotReady` turn now defers only its own group. The group returns after the
+effect interval or at its next publication, whichever comes first, and the
+node's next turn starts at once. Its cell cursor stays where the turn found it,
+so the cell it selected keeps its place. A same-position re-registration does
+not cancel the deferral; a group with nothing due waits for its next
+publication; dequeue and removal clear it. If every due group is deferred,
+nothing is ready and the node waits the controller retry interval, so the
+scheduler cannot spin. Every other outcome keeps its earlier scheduling. A
+deferral only changes when a group is examined, so it adds no attempt; claims,
+leases and the retry policy are unchanged.
+
+The first constrained candidate run exposed a loop that the node-wide delay had
+hidden. Near the end of its C4 drain, node 1 admitted callbacks that SQL
+admission then refused as `Overloaded` before their claims: 2,207 refusals on
+18 cells, 1,581 of them for one cell, about 1.3 ms apart. A refusal leaves the
+work due, and its release wakes discovery, so a group whose last due cell is
+refused readmits it at once. The old delay after `NotReady` turns had only
+throttled this by accident. Now, when discovery's native callback is refused
+before its claim, no turn starts for the effect interval of the cell's
+namespace, whatever releases occur meanwhile. Each refused cell is readmitted at
+most once per interval. Refusals are rare outside overload (one to three per
+earlier run), so the pause costs a healthy drain almost nothing.
+
+### Constrained comparison
+
+Each run used this session's own Colima VM (6 vCPU, 12 GiB) and `cell`
+raft-quorum 1,024×64 with 10 s windows, `--continue-after-failure`, callback
+and effect-turn traces, and only C4 and C16, to shorten each attempt. The
+baseline image `sha256:4a202018…` is the late-alarm source `50e98a627`.
+Candidate 1, `sha256:ba67043b…`, is `640e0652c` (the deferral). Candidate 2,
+`sha256:c2c406ea…`, is `7063c83c1`, which adds the refusal pause. Both
+candidates were built with `cargo build -j 4` in their frozen snapshot's
+Dockerfile instead of `-j 1`; the build profile and sources are those commits.
+
+The host was badly overloaded throughout: load 7–57 from other sessions'
+builds, swap up to 42 GB, and every VM disk on one shared USB SSD. Most attempts
+ended when all three nodes self-fenced together, because node-lease renewals to
+the local RustFS exceeded their 1.67 s bound. Others ended when setup
+enrollments were refused as `Overloaded`. Both failures hit baseline and
+candidate attempts alike.
+
+Every recorded alarm batch fired each armed alarm exactly once, with none
+missing, duplicated or pending. ✗ marks a window kept but not qualified, because
+some arm requests ended ambiguous:
+
+| Run | Image | Batch | Armed | Late p50 / p95 / p99 / max | Drain |
+| --- | --- | --- | ---: | --- | ---: |
+| va1 | baseline | C4 | 1,023 ✗ | 1.0 / 11.9 / 18.0 / 26.3 s | 146 s |
+| va2-r2 | baseline | C4 | 1,024 | 2.8 / 31.4 / 55.0 / 106.0 s | 234 s |
+| va2-r2 | baseline | C16 | 1,015 ✗ | 53.5 / 129.9 / 151.2 / 169.3 s | 219 s |
+| vd1 | baseline | C4 | 1,021 ✗ | 0.2 / 2.6 / 6.9 / 23.3 s | 329 s |
+| vc1-r2 | candidate 2 | C4 | 914 ✗ | 1.0 / 6.0 / 11.9 / 17.8 s | 201 s |
+
+Back-to-back C4 pairs, settles per node in the first 60 s of the batch:
+
+| Pair | Baseline | Candidate | Candidate outcome |
+| --- | --- | --- | --- |
+| va1, then vb1 (candidate 1) | 2.10–2.32/s | 2.42–2.62/s | refusal loop, fenced at 928 settles |
+| va2-r2, then vb2 (candidate 1) | 1.92–2.23/s | 3.30–3.48/s | all 1,024 settled in 175 s (baseline 234 s), fenced before the lateness probe |
+| vd1-r2, then vc2 (candidate 2) | 0.90–1.27/s | 0.83–1.07/s | both fenced in the batch |
+
+- The deferral works as intended. After a `NotReady` turn, the next turn
+  started within 50 ms 19–48% of the time on the candidates (vb1, vb2, vc1-r2),
+  against 2–8% on every baseline run (the earlier run3, va1, va2-r2, vd1),
+  where only a callback-release wake could start one.
+- In the first two pairs the candidate settled callbacks faster in the first
+  minute, by about 13% and 60%. In the third, both sides settled about one
+  callback per node per second, as vd1 did when it recorded its batch with
+  both slots held only 15–23% of the time. Those batches were most likely
+  limited by slow arms rather than by draining, so they show no difference.
+- Lateness is not yet qualified. vb2 fenced before the load client read each
+  alarm's firing record, and vc1-r2 armed only 914 C4 and 42 C16 alarms. vd1's
+  arms trickled in at about three per second, so no backlog formed: both slots
+  were held only 15–23% of its batch. The lateness rows above therefore do not
+  compare like with like.
+- More callback slots remain unmeasured at saturation. The baseline 4-slot
+  attempt fenced in its first alarm batch. Three candidate 4-slot attempts
+  failed setup with `Overloaded` enrollments, as baseline 2-slot attempts did
+  at the same time. A later one (vc4) reached its C4 batch and settled
+  1.43–1.58 callbacks per node per second in the first minute, against
+  1.53–1.70 for the 2-slot run just before it. Its retry (vc4-r2) completed a
+  C4 batch of 1,022 alarms at 1.29–1.57 per node per second, but a refused arm
+  ended verification before lateness was recorded. These rates are in the
+  likely arm-limited range of the third pair. Nodes stayed at 35–55% CPU with
+  both slots held, so more slots should raise a saturated drain rate if SQL
+  admission keeps up.
+
+These fences match the failure that #227 later fixed. Each failed renewal
+started with normal headroom, waited out its whole bound for storage, and all
+three nodes failed within the same second. The lease pool's connection was
+driven by the saturated host runtime, and #227 now renews node leases on a
+dedicated thread. Every image here predates that fix. (Correction: the same
+stall recurs on a base that includes #227, because RustFS saturates; see the
+[Workflow record](#workflow-at-1024-cells-archive-verification-saturates-the-store--2026-11-30).)
+Outputs stay in the
+session VM's run directories, not in this tree. Repeat the comparison,
+including `--max-callbacks 4`, on a base that includes #227, and preferably on
+an unshared host, before claiming lower C4 or C16 lateness.
+
+### Checks for this change
+
+The change was developed on #210's head `50e98a627` and rebased onto main
+without conflicts in code; the rebased code is identical to `7063c83c1`.
+`cargo format --check`, `cargo check-layout`, `check_native_dependencies.py`
+and `tools/docs/check.py` pass on the rebased branch. On `7063c83c1`, the
+effect-scheduler unit tests pass (14, seven of them new and one rewritten), as
+do the `cell_groups` (188) and native-work, Raft-effect and consensus (137)
+library tests. Strict Clippy (`-D warnings --force-warn dead_code`) passes for
+`cellar` with all targets and features on `640e0652c`, and for its library and
+library tests on `7063c83c1`. On `640e0652c`, `native_cell_groups_effects`
+passed all 11 non-RustFS tests. Not run: RustFS variants, workspace-wide
+Clippy and `cellar_internal_tests`.
+
+## CG-17 case 31 coverage acceptance entry point — 2026-11-29
+
+CG-17 requires each of its 32 acceptance cases as a `primitives_*` entry point
+in `native_cell_groups_primitives`. Case 31,
+[`primitives_coverage_manifest_and_rejection`](../../../../crates/cellar/tests/native_cell_groups_primitives.rs),
+is the first to have one. It checks the coverage contracts through the
+independent validator rather than through named passes:
+
+- `primitive_coverage.py check-catalog` must load the inventory, requirements
+  and schema and list a nonempty required-cell catalog.
+- The validator's suite must pass with at least 15 tests: one complete
+  reviewed fixture and 14 refusals. They refuse a partial inventory; a dropped
+  required cell, family, axis or provider; a duplicate cell or an
+  ordinary-backend substitute; skipped, failed or zero-selected tests; a passed
+  log reused for another configuration; a missing fault or partial erasure; a
+  missing API, wrong result or weaker proof; a documented refusal omitted
+  instead of reported as a typed result; payload metadata in place of bytes;
+  corrupt source or binary digests and mixed revisions; a misowned adapter
+  symbol; an unbounded owner catalog; and an unreviewed SDK root change.
+  Lowering the floor requires reviewing the case.
+- Two `plan.py` tests must pass. No CG-17, CG-15 or CG-16 record can waive the
+  primitive report, and outer acceptance reads the contracts at the record's
+  source and refuses a partial inventory.
+
+Each Python oracle must select at least one test and end with a bare `OK`, so
+a zero-selected, skipped or failed run fails the case. The shared helper
+[`cell_group_primitive_acceptance.rs`](../../../../crates/cellar/tests/support/cell_group_primitive_acceptance.rs)
+runs these oracles for later cases, and
+`primitive_acceptance_oracles_refuse_zero_skipped_or_failed_selections` checks
+its summary parser.
+
+### Limits
+
+The case passes against the current inventory, whose status is still
+`partial`: 18 entries, 463 public symbols and 4,872 required cells. The
+oracle's requirement that applicability come from reviewed API and feature
+contracts depends on the compiled `cellar::sdk` export audit, which is not
+done. Until it is, the validator refuses every acceptance report, as it
+should, and cases 1 and 20 and every coverage cell stay open. The other 31
+cases still have no entry points.
+
+### Checks
+
+On `ade1e2b0b`, both tests passed under `cargo nextest run` (case 31 in
+11.7 s). After rebasing onto `e4abaa676`, `check-catalog`, the 15 validator
+tests and the two `plan.py` tests pass when run directly. `cargo format
+--check` failed on two files that main left unformatted,
+`crates/cellar-container/controller/native.rs` and
+`crates/cellar/tests/support/cell_group_docker_sessions.rs`. After a
+formatter-only change to them it passes, as do `cargo check-layout`,
+`check_native_dependencies.py` and `tools/docs/check.py`.
+
+## Stable managed-group recovery — 2026-11-29
+
+Scope: the change implementing
+[stable managed-group recovery](stable-managed-recovery.md#implementation),
+based on main `6a9bc7530`. CG-13's `managed-reclaimed` scenario needs this
+recovery for a stable managed group, which no transition owns. The unmanaged
+sealed-split scenario and the `rustfs_disaster` scenario drivers are not part
+of this change.
+
+### Delivered
+
+- **Owner.** A `ManagedRecoveryOwner` names either the interrupted transition
+  or the admitted stable selection. It is carried by the directory recovery
+  lock, the intent basis, the publication input and the completion receipt.
+  Every stage from the barrier through retirement works for either owner.
+- **Fleet `Recovery` slot.** `admit_managed_stable_recovery` admits only an
+  exact selection of live managed histories against a pinned directory root.
+  It refuses while another disruption, a topology intent, a transition, an
+  import or a recovery lock exists. An exact retry returns the rooted
+  admission. While the slot is held, generic history, admission and slot
+  writers refuse.
+- **Completion and retirement.** A stable completion receipt supersedes no
+  transition. Retirement retires the selected histories under the recovery
+  operation and releases the slot. Fleet inventory accepts those retired
+  histories.
+- **Operator API.** `RaftFleetControl` gains the stable sources, admission,
+  basis, hold and verification calls. The Docker operator gains matching
+  `stable_*` steps.
+
+### Checks
+
+These ran on the shared 12-core development Mac with Rust 1.98.1 and the
+in-memory store, at load 4–21 from other sessions.
+
+- **Build:** `cargo check -p cellar --all-features --lib --locked` passes.
+  `cargo format`, `cargo check-layout` and `python3 tools/docs/check.py`
+  pass.
+- **Clippy:** passes with `-D warnings` for the `cellar` library, the
+  `cellar-perf-cell-group` binary, and the `native_cell_groups_disaster`,
+  `native_cell_groups_transitions` and `native_cell_groups_split_merge`
+  targets. One lint was allowed, `clippy::chunks_exact_to_as_chunks`. Main
+  already fails it in `session_transport.rs` (from #228), which this change
+  doesn't touch.
+- **Unit test:** `stable_recovery_slot_refuses_generic_writers_and_competing_disruptions`
+  passes. It ran on a non-incremental build, because the incremental build
+  hit a rustc `verify_ich` crash.
+- **`native_cell_groups_disaster`**, each case run serially:
+
+  | Case | Result |
+  | --- | --- |
+  | `managed_stable_disaster_restores_all_cells` (new, both image modes) | PASS, 37.2 s |
+  | `transition_disaster_selects_complete_closure` | PASS, 357.8 s |
+  | `disaster_retry_and_old_token_refusal` | PASS, 131.9 s at load ~8 |
+  | `disaster_outbox_ambiguity_refuses` | PASS, 119.0 s |
+  | `all_disks_deleted_restore_all_cells` | PASS, 21.9 s |
+  | `fence_all_possible_old_writers` | PASS, 1.8 s |
+  | `managed_disaster_blocks_old_lifecycle` | PASS, 1.9 s |
+
+  `disaster_retry_and_old_token_refusal` first failed three times, at load
+  12–21. Each time, its 5 s deadline on a `cellar` CLI call for
+  `transition basis` elapsed during transition admission, before any
+  recovery stage ran.
+- **Stable case:** it exercises admission, a stale-root refusal, a lost
+  admission response, an exact retry and a changed-retry refusal, and a
+  competing admission refused as `Blocked`. It then exercises holds and a
+  foreign-principal refusal, archive verification, intent staging, and the
+  shared driver from barrier to retirement. Finally it checks SQL values,
+  receipts, old-token refusal, fresh writes and retained restart.
+
+Not run:
+- the RustFS variants;
+- `native_cell_groups_transitions` and `native_cell_groups_split_merge`
+  beyond Clippy;
+- Linux CI, which was still queued;
+- any Docker or campaign run.
+
+No CG-13 acceptance is claimed: the `rustfs_disaster` profile still needs
+the unmanaged sealed-split restore, the scenario drivers and the run.
+
+### Expired hold intents — 2026-11-30
+
+Repeated runs of the stable case on the same Mac failed 6 times in 30, all
+before intent staging. Five failed at hold acquisition with `Unavailable`.
+Four retries of the same persisted intent failed alike, so the refusal was
+permanent, not a lost reply. The old voters keep archiving until the fence,
+so a registry publication can consume the revision a prepared acquire intent
+claims, or move the selected root. The registry then refuses that intent as
+`Expired`, permanently. The SDK grouped `Expired` with timeouts as
+`Unavailable` with an unknown outcome, so a caller that reconciled the same
+intent, as the contract says, could never succeed. The logs don't name the
+registry error; this cause is inferred from the permanence and the code. The
+sixth failure was a stale-basis `Conflict` at the same step.
+
+- **SDK.** `acquire_stable_recovery_hold` and
+  `acquire_transition_recovery_hold` refuse an expired intent with `Conflict`
+  and `NotSubmitted`: prepare a new intent. The registry decides `Expired`
+  from a fresh read and dispatches no write. Other registry failures keep
+  their mapping.
+- **Stable case.** It reconciles an unknown outcome with the same inputs and
+  observes the basis again after `Conflict`. Each round also prepares two
+  intents for one registry revision, acquires the second, and requires the
+  first to refuse with `Conflict` and `NotSubmitted`. The case keeps node
+  disks only when it fails.
+- **Operator guide.** `tools/multi-raft/README.md` states the rule.
+
+Checks, on the same Mac at load 5–10:
+
+- **Clippy:** passes with `-D warnings` for the same targets, with the same
+  allowed lint. `cargo format`, `cargo check-layout` and
+  `python3 tools/docs/check.py` pass.
+- **Stable case:** ten back-to-back runs passed, in 32.5–44.9 s. Each run
+  passed the deterministic expired-intent check. The case doesn't log whether
+  the archiver race recurred. At the earlier failure rate, ten straight passes
+  would still happen about one time in nine, so these runs alone don't prove
+  the race is handled.
+- **Build note:** an incremental rustc `verify_ich` crash in the `cellar`
+  library stopped one batch before any test ran. Deleting this checkout's
+  `cellar` incremental cache cleared it.
+
+No native case calls `acquire_transition_recovery_hold`. Its only caller is
+the Docker operator's `hold_acquire` step, whose drivers stop on any operator
+failure. Not run: that operator path, the RustFS variants, and any Docker or
+campaign run.
+
+## Shared-group critical sections and HTML rewriting — 2026-11-29
+
+Source: #229 as merged (`928e1bee7`), plus this fixture fix. #229 delivers
+increment 1 of the [auxiliary API design](auxiliary-apis.md):
+`Context::block_concurrency_while` and `HtmlRewriter::transform` on shared
+groups. It merged before its runtime tests ran. The build below is branch commit
+`242421006`, main `ade1e2b0b` with #229's change. Its runtime and fixture match
+the merged change. Main at `e4abaa676`, where the fix was written, also carries
+#226, #223, #228, #230 and #231. #228 changes `consensus/native_cell.rs`, which
+#229 also edits, so these results cover neither that main nor any later one.
+**This is a component delivery, not acceptance of formal case 12 or of any
+family.**
+
+**The new RF3 test failed after its last product assertion.** In all four
+image/minimum configurations, every check through the failed critical section
+passed:
+
+- A pending ordinary call parks its writer, so a probe enters.
+- A held critical section keeps the writer, so the probe waits.
+- A dropped block still joins, and a nested block finishes before its parent.
+- A constructor block gates the first handler.
+- A failed block discards its invocation's write.
+
+Each configuration then failed at its next call, a `Probe` with sequence 9,
+refused with `SequenceGap { next: 8 }`. A failed ordinary RPC is rolled back
+without a receipt (`finish_rpc` settles the turn's error), so the failed `Fail`
+call left sequence 8 as its client's next sequence. The fixture had numbered
+every call from one client. It now sends the two calls after the expected
+failure from a fresh client. Product code, assertions, deadlines and workloads
+are unchanged.
+
+**Results.** Test-profile build, Rust 1.98.1, with CI's test settings
+(opt-level 1, debug assertions and overflow checks). Host load from unrelated
+work was 12–19 for the first runs and 32–39 for the fixed runs.
+
+| Run | Executable SHA-256 | Result |
+| --- | --- | --- |
+| `shared_critical_sections_and_html_rewriting_hold_the_cell_writer`, as merged | `8cc4a2716c9b…` | **FAILED** in all four configurations at the post-failure `Probe`, 27.2 s |
+| The same test with this fix, three runs | `db26cc71526c…` | **passed** in all four configurations each time, 30.5–31.9 s |
+| `ordinary_cache_and_response_bodies_use_shared_quorum` | `8cc4a2716c9b…` | passed, 38.0 s |
+| `ordinary_cell_fetch_retains_http_response_and_child_identity` | `8cc4a2716c9b…` | passed, 36.5 s |
+| `ordinary_assets_use_shared_quorum_and_retained_receipts` | `8cc4a2716c9b…` | passed, 49.3 s |
+| `native_concurrency` (Fleet) | `1f114d84285d…` | passed, 30.5 s |
+| `native_html_rewriter` (Fleet) | `06a414b87f99…` | passed, 0.3 s |
+
+The RustFS variant, the library unit tests, the full primitives target and
+Linux did not run. Abort timers, streamed bodies, Worker Loader, TCP sockets
+and facets still refuse on shared groups.
+
+## Workflow at 1,024 cells: archive verification saturates the store — 2026-11-30
+
+The [families record](#filesystem-blob-fetch-and-workflow-families-at-scale--2026-11-29)
+left Workflow failing setup at 1,024 cells, where in 16 groups every node
+self-fenced. These runs repeat Workflow on the same constrained topology, before
+and after #227 (node leases on a dedicated thread) and #230 (not-ready groups
+wait alone in effect discovery), and find what stalls the leases. Other
+sessions' builds and VMs shared the host (load averages 7–23 at case start), so
+latencies are pessimistic. One repetition each; no release, CG-17 or throughput
+gate is accepted by this record.
+
+### Runs
+
+Raft Quorum with `--lease-trace`, 10 s read windows after a 3 s warmup, and
+one Workflow batch per concurrency level, which creates a fresh instance per
+identity and must observe each complete with its own value. Images: A
+(`sha256:3081d3cf…`) is `f0b9c76e7` with the resource-pressure sampling of
+#223, before #227 and #230; B (`sha256:d83c228e…`) is main `e4abaa676`; C
+(`sha256:6bc5aa84…`) is `e4abaa676` with the extent-root sizing below and a
+local diagnostic that logs a 1-in-32 sample of object calls. `✗` marks an
+unqualified batch; `fenced` means nodes self-fenced during it.
+
+| Run | Image | Groups × cells | Seed reads/s, C1/C4/C16 | Creates/s (p99 ms), C1/C4/C16 | Result |
+| --- | --- | --- | --- | --- | --- |
+| wfdiag1 | A | 16 × 64 | 154 / 347 / 530 | 4.13 (519) / 5.92 (1,531) / 4.42 (5,002) ✗ | C16 failed |
+| wfafter1 | B | 16 × 64 | 57 / — / — | fenced | every node fenced |
+| wfgets1 | C | 16 × 64 | 128 / — / — | 3.46 (716) / — / — | PASS (C1 only) |
+| wfroots1 | C | 16 × 64 | 87 / 317 / 413 | 3.52 (700) / 4.07 (2,575) / fenced | nodes 1 and 2 fenced |
+| wfroots1 | C | 256 × 4 | 139 / 272 / — | 4.20 (763) / 2.66 (3,645) ✗ / — | C4 failed |
+
+- **wfdiag1.** Every lease renewed on time (at most 329 ms). At C16, 16 creates
+  outlived the 5 s deadline with unknown outcomes, which stops their workers,
+  and 186 acknowledged instances had not completed by the settle deadline (181
+  `queued`, 5 `running`): settle-phase completions fell from 65 per 30 s to none
+  in its last minute.
+- **wfafter1.** All three nodes' renewals timed out at their 1,666 ms bound
+  within 0.5 s of each other during the C1 batch, and every node self-fenced.
+- **wfroots1, 16 groups.** The C1 and C4 batches passed. In the C16 batch,
+  nodes 1 and 2 self-fenced after one renewal each reached its bound.
+- **wfroots1, 256 groups.** Setup passed in this layout for the first time. At
+  C4, three creates outlived their deadline and one lost its connection, all
+  with unknown outcomes. Every acknowledged instance completed with its own
+  value, and leases stayed under 731 ms.
+
+No instance completed with a wrong value, no step ran twice, and no create
+with an unknown outcome was replaced.
+
+### Findings
+
+1. **The lease stall is store saturation.** In wfafter1 the RustFS container
+   used 79–94% of its one vCPU with 45–78% CPU pressure (`cpu.pressure` some)
+   while the renewals waited, and the nodes used 7–28%. About 15 s
+   earlier every container had stalled on I/O (RustFS for 66% of the interval,
+   nodes for 20–42%). Renewals share the RustFS process with data requests, so
+   they queue behind them. In the wfroots1 C16 fence the nodes were also
+   saturated (98–118% of a vCPU, 70–95% CPU pressure) beside RustFS at 79%;
+   the lease thread shares its node's vCPU. #227 still removes a node-side
+   delay that its tests reproduce, but it does not prevent this stall, and the
+   [effect-discovery record](#not-ready-groups-wait-alone-in-effect-discovery--2026-11-29)
+   attributed its fences to that delay before these runs.
+2. **Archive verification is most of the store's load.** In the fetch, Blob
+   and Workflow runs measured, each node issued 7–20 object GETs per committed
+   entry, 10–29 times its PUTs. Workflow commits about ten times more entries than the
+   other families, and wfdiag1's nodes issued about 1,000 GETs per second
+   between them. The 1-in-32 samples attribute object calls as follows:
+
+   | Run | Samples | Archive chunks | Archive entries | Archive ownership | Directory | PUTs |
+   | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+   | wfgets1, 16 groups | 13,808 | 62.0% | 11.2% | 6.9% | 12.3% | 5.3% |
+   | wfroots1, 16 groups | 25,667 | 58.5% | 10.6% | 4.8% | 19.5% | 4.8% |
+   | wfroots1, 256 groups | 35,942 | 24.2% | 2.8% | 23.2% | 34.7% | 6.0% |
+
+   The remainder is other archive objects (tail and checkpoint indexes and
+   roots, 1.3–5.9%) and other paths (0.5–3.1%).
+
+   Before a node publishes or adopts a group's archive cut, it recovers the cut
+   independently: it reads the cut's tail and checkpoint indexes, downloads
+   every chunk of the base checkpoint and every tail entry since it, and
+   replays them. All three nodes do this for every group. From wfgets1's
+   sample, each node verified about 800 cuts in eight minutes, about one per
+   group every 9 s, each downloading about 110 chunks and 20 entries. Until
+   the next checkpoint every cut repeats those downloads, so chunk GETs
+   outnumber chunk PUTs 27 to 1. With 256 groups, the per-group archive
+   ownership records and directory reads (pin, head, journal and index) take
+   over.
+3. **The extent inventory's 4,096 roots equal the plan.** Each node holds every
+   group, and the 16-group case plans 4,096 Workflow cells: 1,024 seeds and
+   three batches. wfdiag1 ended with 4,096 of 4,096 roots for 4,069 cells, and
+   a full inventory refuses new images as `Overloaded`; its last five C16
+   failures came in the batch's final creates, as the inventory filled. The runner now sizes the inventory (below), and
+   wfroots1 ended with at most 3,778 of 8,192 roots.
+4. **A lagging leader stalls its groups' Workflow steps.** At wfdiag1's end
+   node 1 had applied 1,206 fewer entries than nodes 2 and 3 and had retried
+   24,796 applies, against their 517 and 767, because its single SQL worker
+   refused them as busy. It served 5.3 times their SQL queries, and both its
+   callback slots were held. A led group whose entries are still applying
+   cannot run effects, and the settle loop re-probes only unfinished
+   instances, so their reads would then gather on that leader. This is the
+   likeliest reason the last instances stopped, but the run records neither
+   which groups held them nor how much store latency added.
+
+### Harness change
+
+`primitive_raft` sizes the extent inventory's `max_roots` to twice the frozen
+cells plus planned creations, never below the configured default of 4,096, and
+records it as `extentInventoryRoots`. Other inventory limits are unchanged:
+wfroots1 ended with at most 3,775 of 16,384 objects.
+
+### Verification
+
+- On `178fb06ff`, all 35 of the perf node's unit tests pass, including the
+  new root-sizing test. Five shared-runner tests need `CARGO_TARGET_DIR` for
+  their retained evidence, which this checkout's shared build directory does
+  not set, so they ran from the built test binary with it set.
+- `cargo format --check`, `cargo check-layout`,
+  `tools/check_native_dependencies.py` and `tools/docs/check.py` pass.
+- The object-call sample was a local diagnostic patch, not part of this change.
+  Not run: Clippy, the native test targets and `cellar_internal_tests`.
+
+## Unmanaged sealed-split recovery — 2026-11-30
+
+Scope: the change implementing
+[unmanaged sealed-split recovery](unmanaged-sealed-split-recovery.md#implementation),
+stacked on the stable recovery fixes in #239. CG-13's `unmanaged-unpublished`
+scenario needs this restore path. The Docker operator steps and the
+`rustfs_disaster` scenario drivers are not part of this change.
+
+### Delivered
+
+- **Bound request.** `prepare_transition_group_recovery` binds a recovery to
+  the plan of the split whose only parent it restores. Decoding refuses any
+  other shape, the split's own operation, and a replacement that reuses a
+  child group or incarnation.
+- **Fence.** Before it claims the namespace or reserves the replacement, the
+  fence requires the bound split to own the topology with its seal authorized
+  and no publication. It refuses a replacement that reuses a child's member
+  or node. A static recovery now refuses an owning transition at the same
+  point; before, it had already reserved the replacement birth.
+- **Lock.** The recovery lock records the split's operation, plan digest and
+  every parent and child history. While it exists, the split can't advance
+  and none of those histories can start.
+- **Publication and completion.** The recovery's topology mutation may
+  replace the parent while the owned split is active. Completion records the
+  activation receipt as the split's recovery settlement in the CAS that
+  removes the lock, so the children can never publish.
+
+### Checks
+
+These ran on the shared 12-core development Mac with Rust 1.98.1 and the
+in-memory store, at load 2–6.
+
+- **Build:** Clippy passes with `-D warnings` for the `cellar` library, the
+  `cellar-perf-cell-group` binary, and the `native_cell_groups_disaster`,
+  `native_cell_groups_archive`, `native_cell_groups_transitions` and
+  `native_cell_groups_split_merge` targets, with the same allowed lint.
+  `cargo format`, `cargo check-layout` and `python3 tools/docs/check.py`
+  pass.
+- **`native_cell_groups_disaster`**, the whole binary run serially as CI runs
+  it: 21 of 22 cases passed, in 812 s.
+
+  | Case | Result |
+  | --- | --- |
+  | `unmanaged_sealed_split_disaster_restores_parent` | PASS, 15.0 s |
+  | `unmanaged_sealed_split_recovery_refusals` (new) | PASS, 0.9 s |
+  | `unmanaged_sealed_split_recovery_survives_lost_replies` (new) | PASS, 2.5 s |
+  | `managed_stable_disaster_restores_all_cells` | PASS, 33.7 s |
+  | `transition_disaster_selects_complete_closure` | PASS, 247.1 s |
+  | `disaster_retry_and_old_token_refusal` | PASS, 115.6 s |
+  | `disaster_outbox_ambiguity_refuses` | PASS, 122.1 s |
+  | `all_disks_deleted_restore_all_cells` | PASS, 14.3 s |
+  | `fence_all_possible_old_writers` | PASS, 1.8 s |
+  | `managed_disaster_blocks_old_lifecycle` | PASS, 1.9 s |
+  | `bootstrap::transition::merge::managed_split_then_merge_replays_late_writes` | SIGABRT, stack overflow |
+
+  The split-then-merge case overflowed its default test-thread stack in
+  `resume_transition`, while it released retired parent holds. It fails the
+  same way on #239's tree and on main before #237 (`a8cddda7e`), twice each,
+  so it predates both changes. No stack limit was raised.
+- **`native_cell_groups_archive`:**
+  `group_recovery_publication_requires_seeded_quorum_activation`, which runs
+  the refactored activation flow, passes.
+- **Stable case:** ten more back-to-back runs on this branch passed, in
+  33.2–35.1 s. With the run inside the full binary, that's 11 straight
+  passes here, after #239's ten.
+
+Not run: the RustFS variants and any Docker or campaign run. The design's
+uncovered cases are listed under its [tests](unmanaged-sealed-split-recovery.md#tests).

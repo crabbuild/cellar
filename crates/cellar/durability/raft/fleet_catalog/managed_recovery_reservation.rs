@@ -271,13 +271,13 @@ impl FleetCatalog {
             let mutation = reservation_mutation(&record, &history, &history_key, key)?;
             mutation.validate()?;
 
-            let transition = ProposalId::new(intent.transition())
-                .map_err(|_| FleetCatalogError::Corrupt("recovery transition operation"))?;
+            let recovery = ProposalId::new(intent.owner_operation())
+                .map_err(|_| FleetCatalogError::Corrupt("recovery owner operation"))?;
             domain
                 .run(Box::pin(directory.reserve_managed_recovery_identity(
                     birth,
                     &owner,
-                    transition,
+                    recovery,
                     fenced.request().barrier().directory_digest(),
                     plan.digest(),
                 )))

@@ -333,6 +333,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(selected, expected)
         self.assertIn(["python3", "tools/docs/check.py"], commands)
         self.assertIn(["python3", "tools/multi-raft/primitive_coverage.py", "check-catalog"], commands)
+        self.assertIn(["python3", "tools/multi-raft/primitive_coverage.py", "audit-exports"], commands)
 
     def test_named_passes_cannot_waive_primitive_report_in_any_acceptance_gate(self):
         for tid in ("CG-17", "CG-15", "CG-16"):

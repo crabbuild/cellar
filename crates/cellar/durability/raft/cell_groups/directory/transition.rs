@@ -14,7 +14,7 @@ use crate::raft::{
 use crate::raft::{
     fleet_catalog::{
         FleetGroupAuthorization, FleetHostAuthorization, ManagedRecoveryIntentBasis,
-        ManagedTransitionPermit,
+        ManagedRecoveryPermit, ManagedTransitionPermit,
     },
     fleet_stop::BootBinding,
 };
@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 
 // Normal operation keys are 32 lowercase hexadecimal digits. These keys share
 // their immutable index and head CAS without changing its wire shape.
+/// Matches the 64-hold bound of a managed recovery intent.
+pub(crate) const MAX_STABLE_RECOVERY_GROUPS: usize = 64;
 const ACTIVE: &str = "transition/active";
 const PLANS: &str = "transition-plans";
 const COUNT: &str = "transition/count";
@@ -618,7 +620,7 @@ impl RangeDirectory {
         Ok(journal)
     }
 
-    async fn matching_transition_journal(
+    pub(super) async fn matching_transition_journal(
         &self,
         head: &wire::Head,
         mutation: &DirectoryMutation,
@@ -1005,41 +1007,161 @@ impl RangeDirectory {
         .await
     }
 
+    /// A transition recovery may own only the bound split, after its seal was
+    /// authorized and before any publication. An unsealed transition must be
+    /// cancelled instead; a published one has child acknowledgements that a
+    /// parent cut cannot cover.
+    pub(super) async fn check_unpublished_transition_recovery(
+        &self,
+        head: &wire::Head,
+        plan: &DirectoryMutation,
+    ) -> Result<(), CatalogError> {
+        if self.transition_active(head).await? != Some(plan.operation()) {
+            return Err(CatalogError::Conflict(
+                "transition recovery requires its transition to own topology",
+            ));
+        }
+        let journal = self
+            .matching_transition_journal(head, plan)
+            .await?
+            .filter(TransitionJournal::owns_topology)
+            .ok_or(CatalogError::Fenced)?;
+        if journal.publication.is_some()
+            || self.confirmed(head, plan).await?.is_some()
+            || !matches!(
+                journal.phase(),
+                TransitionPhase::SealAuthorized
+                    | TransitionPhase::Sealed
+                    | TransitionPhase::Installed
+                    | TransitionPhase::Archived
+            )
+        {
+            return Err(CatalogError::Conflict(
+                "transition recovery requires a sealed, unpublished split",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve stable recovery sources against one rooted view, in range
+    /// order. Refuses an import, any recovery lock and a transition that owns
+    /// the topology, so a stable selection never splits a transition component.
+    /// This read grants no archive, fence or serving authority.
+    pub(crate) async fn observe_managed_stable_recovery(
+        &self,
+        groups: &[GroupHistory],
+    ) -> Result<([u8; 32], Vec<GroupRoute>), CatalogError> {
+        if groups.is_empty() || groups.len() > MAX_STABLE_RECOVERY_GROUPS {
+            return Err(CatalogError::Invalid("stable recovery selection size"));
+        }
+        self.bounded(async {
+            if self.namespace.cell_group_owner().await?.is_none() {
+                return Err(CatalogError::ManagedAdmissionRequired);
+            }
+            let (view, _) = self.current().await?;
+            if view.head.import.is_some()
+                || view.head.recovery.is_some()
+                || self.transition_active(&view.head).await?.is_some()
+            {
+                return Err(CatalogError::Fenced);
+            }
+            let mut routes: Vec<GroupRoute> = Vec::with_capacity(groups.len());
+            for history in groups {
+                let route = self
+                    .selected_history_request(*history)
+                    .await?
+                    .route()
+                    .clone();
+                if route.history != *history {
+                    return Err(CatalogError::Conflict("stable recovery history"));
+                }
+                self.selected_route_in(&view, &route).await?;
+                if routes
+                    .last()
+                    .is_some_and(|previous| previous.range.lower() >= route.range.lower())
+                {
+                    return Err(CatalogError::Invalid("stable recovery selection order"));
+                }
+                routes.push(route);
+            }
+            Ok((view.digest, routes))
+        })
+        .await
+    }
+
+    /// The exact lock a managed recovery owner selects. A transition owner
+    /// also returns its plan; a stable owner covers only its admitted groups.
     async fn managed_recovery_lock(
         &self,
         request: [u8; 32],
         basis: &ManagedRecoveryIntentBasis,
         holds: &[CellGroupArchiveHold],
-        permit: &ManagedTransitionPermit,
-    ) -> Result<(DirectoryMutation, recovery::RecoveryLock), CatalogError> {
-        let operation = ProposalId::new(basis.transition)
-            .map_err(|_| CatalogError::Corrupt("recovery transition operation"))?;
-        let plan = self.load_transition_plan(operation, basis.plan).await?;
-        permit.check(self, &plan)?;
-        let (parents, children) = self.transition_routes(&plan)?;
-        let sources = if basis.publication.is_some() {
-            &children
-        } else {
-            &parents
-        };
-        if holds.len() != sources.len()
-            || sources
-                .iter()
-                .zip(holds)
-                .any(|(route, hold)| hold.marker().route() != route)
-        {
-            return Err(CatalogError::Conflict("managed recovery archive set"));
+        permit: &ManagedRecoveryPermit,
+    ) -> Result<(Option<DirectoryMutation>, recovery::RecoveryLock), CatalogError> {
+        match (basis.owner, permit) {
+            (
+                recovery::ManagedRecoveryOwner::Transition { operation, plan },
+                ManagedRecoveryPermit::Transition(permit),
+            ) => {
+                let operation = ProposalId::new(operation)
+                    .map_err(|_| CatalogError::Corrupt("recovery transition operation"))?;
+                let plan = self.load_transition_plan(operation, plan).await?;
+                permit.check(self, &plan)?;
+                let (parents, children) = self.transition_routes(&plan)?;
+                let sources = if basis.publication.is_some() {
+                    &children
+                } else {
+                    &parents
+                };
+                if holds.len() != sources.len()
+                    || sources
+                        .iter()
+                        .zip(holds)
+                        .any(|(route, hold)| hold.marker().route() != route)
+                {
+                    return Err(CatalogError::Conflict("managed recovery archive set"));
+                }
+                let gate = recovery::RecoveryLock::managed(
+                    self,
+                    request,
+                    basis,
+                    sources
+                        .first()
+                        .ok_or(CatalogError::Corrupt("managed recovery has no sources"))?,
+                    parents.iter().chain(&children).map(|route| route.history),
+                )?;
+                Ok((Some(plan), gate))
+            }
+            (
+                owner @ recovery::ManagedRecoveryOwner::Stable { .. },
+                ManagedRecoveryPermit::Stable(permit),
+            ) => {
+                permit.check(self, &owner)?;
+                let groups = permit.groups(self)?;
+                if basis.publication.is_some()
+                    || holds.len() != groups.len()
+                    || groups
+                        .iter()
+                        .zip(holds)
+                        .any(|(history, hold)| hold.marker().route().history != *history)
+                {
+                    return Err(CatalogError::Conflict("managed recovery archive set"));
+                }
+                let gate = recovery::RecoveryLock::managed(
+                    self,
+                    request,
+                    basis,
+                    holds
+                        .first()
+                        .ok_or(CatalogError::Corrupt("managed recovery has no sources"))?
+                        .marker()
+                        .route(),
+                    groups.iter().copied(),
+                )?;
+                Ok((None, gate))
+            }
+            _ => Err(CatalogError::ManagedAdmissionRequired),
         }
-        let gate = recovery::RecoveryLock::managed(
-            self,
-            request,
-            basis,
-            sources
-                .first()
-                .ok_or(CatalogError::Corrupt("managed recovery has no sources"))?,
-            parents.iter().chain(&children).map(|route| route.history),
-        )?;
-        Ok((plan, gate))
     }
 
     pub(crate) async fn observe_managed_recovery_barrier(
@@ -1047,7 +1169,7 @@ impl RangeDirectory {
         request: [u8; 32],
         basis: &ManagedRecoveryIntentBasis,
         holds: &[CellGroupArchiveHold],
-        permit: &ManagedTransitionPermit,
+        permit: &ManagedRecoveryPermit,
     ) -> Result<Option<[u8; 32]>, CatalogError> {
         self.bounded(async {
             let (view, _) = self.current().await?;
@@ -1069,13 +1191,14 @@ impl RangeDirectory {
 
     /// Select recovery in the same directory CAS that orders transfer
     /// publication, seal authorization and retirement. Fleet retains its
-    /// disruption slot while the managed recovery owns the directory.
+    /// disruption slot while the managed recovery owns the directory. A stable
+    /// selection requires its pinned root, so no transition can own topology.
     pub(crate) async fn select_managed_recovery_barrier(
         &self,
         request: [u8; 32],
         basis: &ManagedRecoveryIntentBasis,
         holds: &[CellGroupArchiveHold],
-        permit: &ManagedTransitionPermit,
+        permit: &ManagedRecoveryPermit,
     ) -> Result<[u8; 32], CatalogError> {
         self.bounded(async {
             let (plan, gate) = self
@@ -1092,20 +1215,24 @@ impl RangeDirectory {
             if view.digest != basis.directory_root || view.head.import.is_some() {
                 return Err(CatalogError::Conflict("stale managed recovery topology"));
             }
-            let journal = self
-                .matching_transition_journal(&view.head, &plan)
-                .await?
-                .filter(TransitionJournal::owns_topology)
-                .ok_or(CatalogError::Fenced)?;
-            if journal.publication != basis.publication
-                || self
-                    .confirmed(&view.head, &plan)
+            if let Some(plan) = &plan {
+                let journal = self
+                    .matching_transition_journal(&view.head, plan)
                     .await?
-                    .as_ref()
-                    .map(DirectoryPublication::journal_digest)
-                    != basis.publication
-            {
-                return Err(CatalogError::Conflict("managed recovery publication"));
+                    .filter(TransitionJournal::owns_topology)
+                    .ok_or(CatalogError::Fenced)?;
+                if journal.publication != basis.publication
+                    || self
+                        .confirmed(&view.head, plan)
+                        .await?
+                        .as_ref()
+                        .map(DirectoryPublication::journal_digest)
+                        != basis.publication
+                {
+                    return Err(CatalogError::Conflict("managed recovery publication"));
+                }
+            } else if self.transition_active(&view.head).await?.is_some() {
+                return Err(CatalogError::Fenced);
             }
             for hold in holds {
                 self.selected_route_in(&view, hold.marker().route()).await?;

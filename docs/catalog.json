@@ -998,9 +998,45 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/container-sessions.md",
+      "title": "Container sessions on shared groups",
+      "summary": "Define provider-owned process, port and egress sessions for shared-group containers, and why admission refuses them today.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/stable-managed-recovery.md",
       "title": "Stable managed-group recovery",
-      "summary": "Define zero-quorum recovery of stable managed groups, which today have no managed recovery entry point.",
+      "summary": "Define zero-quorum recovery of stable managed groups, which no transition owns, under the Fleet Recovery slot.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/unmanaged-sealed-split-recovery.md",
+      "title": "Unmanaged sealed-split recovery",
+      "summary": "Define zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/auxiliary-apis.md",
+      "title": "Auxiliary APIs on shared groups",
+      "summary": "Define shared-group behavior and delivery increments for the auxiliary APIs that still refuse through the Fleet-only turn guard.",
       "roles": [
         "builder",
         "platform",

@@ -419,6 +419,12 @@ impl Worker {
                     }
                 }
                 Some(completed) = self.commands.next(), if !self.commands.is_empty() => {
+                    // Record the refusal before dropping the completion releases
+                    // its callback slot and wakes discovery.
+                    if let Some(cell) = completed.refused_callback() {
+                        let now = domain.mono_ms().map_err(|_| CellGroupControllerError::Closed)?;
+                        self.effects.callback_refused(cell, &self.shared, now);
+                    }
                     if let Some(error) = completed.failure() {
                         // Retain the invocation and its permit through physical
                         // shutdown even after delivering the error to its caller.

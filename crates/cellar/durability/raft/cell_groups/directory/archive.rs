@@ -310,12 +310,14 @@ impl RangeDirectory {
     }
 
     /// Reopen a selected recovery source while ordinary startup is fenced.
+    /// `owner` is the lock's owner operation: the interrupted transition, or
+    /// the stable recovery operation.
     pub(crate) async fn open_managed_recovery_archive(
         &self,
         domain: &impl CellGroupArchiveExecution,
         pool: &CellGroupArchivePool,
         route: &GroupRoute,
-        transition: ProposalId,
+        owner: ProposalId,
         barrier: [u8; 32],
     ) -> Result<CellGroupArchiveRegistry> {
         let birth = self
@@ -323,7 +325,7 @@ impl RangeDirectory {
                 let (view, _) = self.current().await?;
                 let lock = view.head.recovery.as_ref().ok_or(CatalogError::Fenced)?;
                 if view.digest != barrier
-                    || !lock.owns_transition(transition)
+                    || !lock.owned_by(owner)
                     || !lock.blocks_startup(self, route)?
                 {
                     return Err(CatalogError::Fenced);

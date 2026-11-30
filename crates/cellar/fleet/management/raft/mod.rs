@@ -33,6 +33,7 @@ pub use partition_service::{
 mod records;
 mod recovery_selection;
 mod recovery_sources;
+mod stable_recovery;
 mod transition;
 mod transition_admission;
 mod transition_child;
@@ -74,6 +75,10 @@ pub use records::{
     RaftFleetOperation, RaftFleetStatus,
 };
 pub use recovery_selection::RaftFleetTransitionRecoverySelection;
+pub use stable_recovery::{
+    RaftFleetStableRecoveryAdmission, RaftFleetStableRecoveryBasis, RaftFleetStableRecoveryRequest,
+    RaftFleetStableRecoverySources,
+};
 use std::{sync::Arc, time::Duration};
 pub use transition::{
     RaftFleetTransitionActivation, RaftFleetTransitionActivationPosition,

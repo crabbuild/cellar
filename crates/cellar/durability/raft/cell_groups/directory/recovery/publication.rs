@@ -37,10 +37,29 @@ impl RecoveryPublication {
         Ok(())
     }
 
+    /// True when this request binds the transition that owns the topology.
+    /// Its lock then owns that transition too.
+    pub(in crate::raft::catalog::range_directory) fn owns_transition(
+        &self,
+        active: Option<ProposalId>,
+    ) -> bool {
+        self.request
+            .transition()
+            .is_some_and(|plan| Some(plan.operation()) == active)
+    }
+
     pub(in crate::raft::catalog::range_directory) fn published_lock(
         &self,
+        view: &DirectoryView,
         publication: [u8; 32],
     ) -> Result<Box<RecoveryLock>, CatalogError> {
+        let transition = view
+            .head
+            .recovery
+            .as_ref()
+            .ok_or(CatalogError::Fenced)?
+            .transition
+            .clone();
         Ok(Box::new(RecoveryLock {
             request: self.request.digest(),
             base: self
@@ -61,6 +80,7 @@ impl RecoveryPublication {
                 publication,
                 manifest: self.manifest,
             },
+            transition,
         }))
     }
 }

@@ -100,6 +100,7 @@ batch per concurrency level. The batch arms exactly one durable alarm per cell,
 500 ms ahead, with a unique label, then reads every cell's committed firing ledger.
 It qualifies only if each label fired exactly once and no alarm remains pending;
 an unknown arm outcome stops its worker and is never replaced with a fresh label.
+A definitely refused arm is resent with its label, as described below.
 Firing probes only read committed Storage. A probe refused while groups drain
 their firings is reissued in a later polling pass, and the final confirmation
 round reissues refused probes for up to 60 seconds; a cell that still cannot be
@@ -149,7 +150,10 @@ terminal. It qualifies only if every identity created its instance and each
 completed with exactly its own value; a step that ran more than once is kept as
 evidence. Every fresh instance is a new cell that its group admits on first use,
 so the runner passes the planned creations to each node, which sizes every group
-for its frozen cells plus four times the mean share of them and 64 more.
+for its frozen cells plus four times the mean share of them and 64 more. Each
+node also holds every group, so it sizes its extent inventory for two image roots
+per frozen or planned cell, never fewer than the default 4,096. A full inventory
+refuses new images as overloaded.
 
 None of these families runs in the Fleet or bucket modes, so `--families` defaults
 to the other four and refuses `fs`, `blob`, `fetch` or `workflow` beside a non-Raft
@@ -212,6 +216,13 @@ the window ends is listed in `refused_writes`; it is neither an attempt nor an
 unconfirmed write. Readback must still show the key's latest acknowledgement, or
 no value when the key has none, and a refused Queue batch must not be
 delivered. A refused read remains a failed read.
+
+An alarm arm follows the same rule. A refused arm installed nothing, so its
+label is resent until the arming deadline. That deadline is 60 seconds plus
+50 ms per cell, the same bound the firing probes get. An arm still refused then
+is listed in `refused_arms` and fails the batch. Refused tries appear in the
+alarm row's `refusals` and `refusal_latency_us`, but they don't count as
+attempts.
 
 SQL/KV write rows retain per-worker acknowledgement counts, the latest acknowledged
 identity and value hash for each key, and unconfirmed attempted identities before
