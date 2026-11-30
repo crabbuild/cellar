@@ -1,23 +1,25 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Client transports of shared-group WebSocket sessions (increment 1).
+//! Client transports of shared-group WebSocket sessions.
 //!
 //! The connection task owns its claimed session. Each inbound frame or close
-//! becomes one ordered framework command for the cell's leader, and released
-//! frames arrive through the node-local session owner's bounded queue. A
-//! revoked leader term closes the transport with 1012 instead of moving it;
-//! the client reconnects through ordinary routing.
+//! becomes one ordered framework command for the cell's current leader, and
+//! released frames arrive through this process's bounded session queue.
+//! Sessions survive leader moves. A transport this process closes itself,
+//! because a batch outcome became unknowable or its lease lapsed, reports
+//! transport loss; one the leader no longer lists reports nothing.
 use super::websocket::{echo_websocket_close, pump_cell_socket, write_ws_out, CloseInitiator};
 use crate::application::consensus::native_websocket::{Event, Request, DELIVERED, OPERATION};
 use crate::application::consensus::CommandFailure;
 use crate::engine_api::{RpcData, SharedWebSocket};
 use crate::ws_registry::{WsIn, WsOut};
-use crate::ws_shared::{Claimed, Transport};
+use crate::ws_shared::{Ending, SessionKey, SharedSessions, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-/// How quickly an idle transport notices that its leader term ended.
-const FENCE_POLL: Duration = Duration::from_millis(250);
+/// How quickly an idle transport notices that its owner lease lapsed.
+const LEASE_POLL: Duration = Duration::from_secs(1);
 
 /// Submits a session's events with one ingress cursor, so consecutive frames
 /// reuse the previous receipt's sequence hint.
@@ -25,9 +27,10 @@ struct Events {
     scope: String,
     name: Option<String>,
     configuration: [u8; 32],
-    session: u64,
+    key: SessionKey,
     token: [u8; 32],
-    cursor: std::sync::Arc<crate::application::consensus::ingress_cursor::Cursor>,
+    sessions: Arc<SharedSessions>,
+    cursor: Arc<crate::application::consensus::ingress_cursor::Cursor>,
 }
 
 impl Events {
@@ -36,8 +39,9 @@ impl Events {
             scope: transport.scope.clone(),
             name: transport.name.clone(),
             configuration: transport.configuration,
-            session: transport.claimed.key.id,
+            key: transport.claimed.key,
             token: transport.claimed.token,
+            sessions: transport.claimed.sessions(),
             cursor: Default::default(),
         }
     }
@@ -79,8 +83,9 @@ impl Events {
                 deadline,
                 self.configuration,
                 Request {
-                    session: self.session,
+                    session: self.key.id,
                     token: self.token,
+                    auto_response_at: self.sessions.auto_response_at(&self.key),
                     event,
                 },
             )
@@ -88,7 +93,8 @@ impl Events {
     }
 }
 
-/// Carry one claimed session until either side closes it or its term ends.
+/// Carry one claimed session until either side closes it or this process
+/// ends its transport.
 pub(super) async fn session_task<S>(
     shared: SharedWebSocket,
     mut socket: fastwebsockets::WebSocket<S>,
@@ -101,10 +107,7 @@ pub(super) async fn session_task<S>(
     socket.set_auto_close(false);
     let events = Events::new(&transport);
     let sessions = transport.claimed.sessions();
-    let Claimed {
-        key, owner, fence, ..
-    } = &transport.claimed;
-    let (key, owner, fence) = (*key, *owner, fence.clone());
+    let key = transport.claimed.key;
     let revoked = AtomicBool::new(false);
     let (close, writer) = {
         let pump = pump_cell_socket(socket, &mut transport.claimed.frames, true, |data| {
@@ -115,7 +118,7 @@ pub(super) async fn session_task<S>(
                     // without an invocation or a replicated write.
                     let at = crate::asyncrt::wall_ms() as f64;
                     if let Some(reply) = sessions.auto_respond(&key, text, at) {
-                        sessions.deliver(&key, &owner, vec![WsOut::Text(reply)]);
+                        sessions.send(&key, WsOut::Text(reply));
                         return Ok(());
                     }
                 }
@@ -130,10 +133,10 @@ pub(super) async fn session_task<S>(
         });
         let watcher = async {
             loop {
-                crate::asyncrt::sleep(FENCE_POLL).await;
-                if !fence.current() {
-                    revoked.store(true, Ordering::Release);
-                    sessions.close(&key, 1012, "service restart");
+                crate::asyncrt::sleep(LEASE_POLL).await;
+                if sessions.lapsed(&key) {
+                    // No leader reached this owner for a full lease.
+                    sessions.close(&key, 1012, "service restart", Ending::Lost);
                     return;
                 }
             }
@@ -144,14 +147,20 @@ pub(super) async fn session_task<S>(
             _ = watcher => pump.await,
         }
     };
-    if revoked.load(Ordering::Acquire) || !fence.current() {
-        // A later term owns this cell; it purges the row, so no callback runs.
+    let ending = transport.claimed.ending();
+    if revoked.load(Ordering::Acquire) || ending == Ending::Revoked {
+        // The leader no longer lists this session, so no callback is due here.
         if close.initiator != CloseInitiator::Application {
             let _ = write_ws_out(&writer, WsOut::Close(1012, "service restart".into())).await;
         }
         return;
     }
-    let (code, reason, clean) = close.state.clone();
+    let (code, reason, clean) = if ending == Ending::Lost {
+        // This process ended the transport; the handler observes its loss.
+        (1006, String::new(), false)
+    } else {
+        close.state.clone()
+    };
     if let Err(error) = events
         .submit(Event::Close {
             code,

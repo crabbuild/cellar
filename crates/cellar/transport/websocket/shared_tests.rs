@@ -1,26 +1,30 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-struct Fence(AtomicBool);
+const CELL: [u8; 32] = [3; 32];
+const KEY: SessionKey = SessionKey { cell: CELL, id: 9 };
+const OTHER: SessionKey = SessionKey { cell: CELL, id: 10 };
 
-impl SessionFence for Fence {
-    fn current(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+fn term(term: u64) -> Term {
+    Term {
+        group: [5; 32],
+        term,
     }
 }
 
-fn fence() -> Arc<Fence> {
-    Arc::new(Fence(AtomicBool::new(true)))
-}
-
-const KEY: SessionKey = SessionKey {
-    cell: [3; 32],
-    id: 9,
-};
-
 fn later() -> u64 {
     crate::asyncrt::mono_ms() + 60_000
+}
+
+fn text(id: u64, text: &str) -> (u64, WsOut) {
+    (id, WsOut::Text(text.into()))
+}
+
+fn frames(batch: Vec<(u64, WsOut)>) -> Batch {
+    Batch {
+        frames: batch,
+        ..Batch::default()
+    }
 }
 
 /// The registry reads the execution-domain clock, as a node's owner does.
@@ -31,39 +35,254 @@ async fn in_domain(test: impl std::future::Future<Output = Result<()>>) -> Resul
     result
 }
 
+/// Open `key` through a released batch and claim its transport.
+fn open(sessions: &Arc<SharedSessions>, key: SessionKey, nonce: u8, term: Term) -> Result<Claimed> {
+    let reservation = sessions.reserve([nonce; 16], later())?;
+    let batch = Batch {
+        opens: vec![(key.id, [nonce; 16])],
+        ..Batch::default()
+    };
+    let id = u64::from(nonce) << 8;
+    assert_eq!(
+        sessions.prepare(key.cell, term, id, batch),
+        Outcome::Prepared
+    );
+    assert_eq!(sessions.release(key.cell, term, id), Outcome::Released);
+    reservation
+        .claim(key)
+        .ok_or_else(|| anyhow::anyhow!("claim"))
+}
+
+fn closed(claimed: &mut Claimed) -> Option<u16> {
+    match claimed.frames.try_recv() {
+        Ok(WsOut::Close(code, _)) => Some(code),
+        _ => None,
+    }
+}
+
 #[tokio::test]
-async fn only_the_reserving_ingress_claims_its_proven_session() -> Result<()> {
+async fn only_a_released_open_installs_the_reserving_transport() -> Result<()> {
     in_domain(async {
         let sessions = Arc::new(SharedSessions::default());
-        let fence = fence();
-        assert!(!sessions.reserved(&[1; 16]));
-        assert!(
-            sessions
-                .install([1; 16], KEY, [7; 32], fence.clone())
-                .is_err(),
-            "a command executed for a remote ingress has no local reservation"
-        );
         let reservation = sessions.reserve([1; 16], later())?;
         assert!(
             sessions.reserve([1; 16], later()).is_err(),
             "nonces are unique"
         );
-        assert!(sessions.reserved(&[1; 16]));
-        sessions.install([1; 16], KEY, [7; 32], fence.clone())?;
-        assert!(sessions.owns(&KEY, &[7; 32]));
-        assert!(
-            !sessions.owns(&KEY, &[8; 32]),
-            "another term owns nothing here"
+        let hash = reservation.token_hash();
+        assert_ne!(hash, [0; 32]);
+        let batch = Batch {
+            opens: vec![(KEY.id, [1; 16])],
+            frames: vec![text(KEY.id, "hello")],
+            auto_response: None,
+        };
+        assert_eq!(sessions.prepare(CELL, term(4), 1, batch), Outcome::Prepared);
+        assert!(!sessions.owns(&KEY), "a pending open installs nothing");
+        assert_eq!(sessions.release(CELL, term(4), 1), Outcome::Released);
+        assert_eq!(
+            sessions.release(CELL, term(4), 1),
+            Outcome::Released,
+            "a retried release is idempotent"
         );
-        // Frames released by the open command wait for the claimed transport.
-        assert!(sessions.deliver(&KEY, &[7; 32], vec![WsOut::Text("hello".into())]));
-        assert!(!sessions.deliver(&KEY, &[8; 32], vec![WsOut::Text("stale".into())]));
+        assert!(sessions.owns(&KEY));
         let mut claimed = reservation.claim(KEY).expect("claim");
-        assert_eq!((claimed.key, claimed.owner), (KEY, [7; 32]));
+        assert_eq!(claimed.key, KEY);
+        assert_eq!(
+            token_hash(&claimed.token),
+            hash,
+            "the descriptor's hash names the claimed token"
+        );
         assert!(matches!(claimed.frames.recv().await, Some(WsOut::Text(text)) if text == "hello"));
+        assert_eq!(claimed.ending(), Ending::Normal);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn opens_without_a_live_reservation_are_refused() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let batch = Batch {
+            opens: vec![(KEY.id, [2; 16])],
+            ..Batch::default()
+        };
+        assert_eq!(sessions.prepare(CELL, term(1), 1, batch), Outcome::Refused);
+        assert_eq!(
+            sessions.release(CELL, term(1), 1),
+            Outcome::Refused,
+            "nothing is pending"
+        );
+        assert!(!sessions.owns(&KEY));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn pending_frames_reach_a_client_only_after_release() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let mut claimed = open(&sessions, KEY, 1, term(1))?;
+        let batch = frames(vec![text(KEY.id, "a"), text(KEY.id, "b")]);
+        assert_eq!(sessions.prepare(CELL, term(1), 7, batch), Outcome::Prepared);
+        assert_eq!(
+            sessions.prepare(CELL, term(1), 7, Batch::default()),
+            Outcome::Prepared,
+            "a retried prepare keeps the original batch"
+        );
+        assert!(claimed.frames.try_recv().is_err(), "pending output waits");
+        assert_eq!(sessions.abort(CELL, term(1), 7, None), Outcome::Aborted);
+        assert_eq!(sessions.release(CELL, term(1), 7), Outcome::Refused);
         assert!(
-            !sessions.reserved(&[1; 16]),
-            "a claim consumes the reservation"
+            claimed.frames.try_recv().is_err(),
+            "aborted output never leaves"
+        );
+        let batch = frames(vec![text(KEY.id, "c"), text(KEY.id, "d")]);
+        assert_eq!(sessions.prepare(CELL, term(1), 8, batch), Outcome::Prepared);
+        assert_eq!(sessions.release(CELL, term(1), 8), Outcome::Released);
+        for expected in ["c", "d"] {
+            assert!(matches!(claimed.frames.try_recv(), Ok(WsOut::Text(text)) if text == expected));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_newer_term_closes_sessions_whose_batch_outcome_is_unknown() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let mut first = open(&sessions, KEY, 1, term(1))?;
+        let mut second = open(&sessions, OTHER, 2, term(1))?;
+        let batch = frames(vec![text(KEY.id, "maybe")]);
+        assert_eq!(sessions.prepare(CELL, term(1), 7, batch), Outcome::Prepared);
+        // The new leader's first contact cannot know whether batch 7 committed.
+        let Outcome::Held(held) = sessions.probe(CELL, term(2), &[KEY.id, OTHER.id], None) else {
+            anyhow::bail!("probe")
+        };
+        assert_eq!(held, [(OTHER.id, None)]);
+        assert_eq!(closed(&mut first), Some(1012));
+        assert_eq!(
+            first.ending(),
+            Ending::Lost,
+            "the owner reports transport loss"
+        );
+        assert!(
+            second.frames.try_recv().is_err(),
+            "an untargeted session survives"
+        );
+        assert_eq!(
+            sessions.release(CELL, term(1), 7),
+            Outcome::Stale,
+            "the deposed leader cannot release after the move"
+        );
+        assert_eq!(
+            sessions.prepare(CELL, term(1), 9, frames(vec![text(OTHER.id, "old")])),
+            Outcome::Stale
+        );
+        let batch = frames(vec![text(OTHER.id, "new")]);
+        assert_eq!(sessions.prepare(CELL, term(2), 1, batch), Outcome::Prepared);
+        assert_eq!(sessions.release(CELL, term(2), 1), Outcome::Released);
+        assert!(matches!(second.frames.try_recv(), Ok(WsOut::Text(text)) if text == "new"));
+        let other_group = Term {
+            group: [6; 32],
+            term: 9,
+        };
+        assert_eq!(
+            sessions.probe(CELL, other_group, &[OTHER.id], None),
+            Outcome::Refused,
+            "a cell stays bound to the group of its first delivery"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_new_batch_while_one_is_pending_closes_the_older_targets() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let mut first = open(&sessions, KEY, 1, term(3))?;
+        let mut second = open(&sessions, OTHER, 2, term(3))?;
+        let batch = frames(vec![text(KEY.id, "lost release")]);
+        assert_eq!(sessions.prepare(CELL, term(3), 7, batch), Outcome::Prepared);
+        let batch = frames(vec![text(OTHER.id, "next")]);
+        assert_eq!(sessions.prepare(CELL, term(3), 8, batch), Outcome::Prepared);
+        assert_eq!(closed(&mut first), Some(1012));
+        assert_eq!(sessions.release(CELL, term(3), 8), Outcome::Released);
+        assert!(matches!(second.frames.try_recv(), Ok(WsOut::Text(text)) if text == "next"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failed_proofs_and_stale_fences_close_their_targets() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let mut first = open(&sessions, KEY, 1, term(1))?;
+        let mut second = open(&sessions, OTHER, 2, term(1))?;
+        let batch = frames(vec![text(KEY.id, "unproven")]);
+        assert_eq!(sessions.prepare(CELL, term(1), 7, batch), Outcome::Prepared);
+        assert_eq!(
+            sessions.abort(CELL, term(1), 7, Some(1011)),
+            Outcome::Aborted
+        );
+        assert_eq!(closed(&mut first), Some(1011));
+        let batch = frames(vec![text(OTHER.id, "fenced")]);
+        assert_eq!(sessions.prepare(CELL, term(1), 8, batch), Outcome::Prepared);
+        assert_eq!(
+            sessions.abort(CELL, term(1), 8, Some(1012)),
+            Outcome::Aborted
+        );
+        assert_eq!(closed(&mut second), Some(1012));
+        assert_eq!(sessions.sessions(), 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn probes_renew_the_pair_and_revoke_unlisted_transports() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let mut first = open(&sessions, KEY, 1, term(1))?;
+        let mut second = open(&sessions, OTHER, 2, term(1))?;
+        assert!(!sessions.lapsed(&KEY), "a release is leader contact");
+        assert!(
+            sessions.lapsed(&SessionKey {
+                cell: [4; 32],
+                id: 1
+            }),
+            "a cell without contact has no lease"
+        );
+        let pair = Some(("ping".to_owned(), "pong".to_owned()));
+        let Outcome::Held(held) = sessions.probe(CELL, term(1), &[KEY.id, 77], pair) else {
+            anyhow::bail!("probe")
+        };
+        assert_eq!(held, [(KEY.id, None)], "only held ids are reported");
+        assert_eq!(closed(&mut second), Some(1012));
+        assert_eq!(
+            second.ending(),
+            Ending::Revoked,
+            "an unlisted row reports nothing"
+        );
+        assert_eq!(
+            sessions.auto_respond(&KEY, "ping", 5.0).as_deref(),
+            Some("pong")
+        );
+        assert_eq!(sessions.auto_response_at(&KEY), Some(5.0));
+        assert!(sessions.send(&KEY, WsOut::Text("pong".into())));
+        assert!(matches!(first.frames.try_recv(), Ok(WsOut::Text(text)) if text == "pong"));
+        let Outcome::Held(held) = sessions.probe(CELL, term(1), &[KEY.id], None) else {
+            anyhow::bail!("probe")
+        };
+        assert_eq!(held, [(KEY.id, Some(5.0))]);
+        assert_eq!(
+            sessions.auto_respond(&KEY, "ping", 6.0),
+            None,
+            "a probe carries the current replicated pair"
         );
         Ok(())
     })
@@ -75,85 +294,74 @@ async fn abandoned_upgrades_release_their_transport_slot() -> Result<()> {
     in_domain(async {
         let sessions = Arc::new(SharedSessions::default());
         let reservation = sessions.reserve([2; 16], later())?;
-        sessions.install([2; 16], KEY, [7; 32], fence())?;
+        let batch = Batch {
+            opens: vec![(KEY.id, [2; 16])],
+            ..Batch::default()
+        };
+        assert_eq!(sessions.prepare(CELL, term(1), 1, batch), Outcome::Prepared);
+        assert_eq!(sessions.release(CELL, term(1), 1), Outcome::Released);
         assert_eq!(sessions.sessions(), 1);
         drop(reservation);
-        assert_eq!(sessions.sessions(), 0, "an unclaimed install is removed");
-        assert!(!sessions.reserved(&[2; 16]));
-        let expired = sessions.reserve([4; 16], crate::asyncrt::mono_ms())?;
-        assert!(
-            !sessions.reserved(&[4; 16]),
-            "an expired reservation admits nothing"
-        );
-        assert!(sessions.install([4; 16], KEY, [7; 32], fence()).is_err());
-        drop(expired);
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_later_term_or_slow_client_cannot_receive_frames() -> Result<()> {
-    in_domain(async {
-        let sessions = Arc::new(SharedSessions::default());
-        let fence = fence();
-        let reservation = sessions.reserve([5; 16], later())?;
-        sessions.install([5; 16], KEY, [7; 32], fence.clone())?;
-        let mut claimed = reservation.claim(KEY).expect("claim");
-        fence.0.store(false, Ordering::Release);
-        assert!(!sessions.owns(&KEY, &[7; 32]));
-        assert!(
-            !sessions.deliver(&KEY, &[7; 32], vec![WsOut::Text("late".into())]),
-            "a revoked leader term cannot send through its old session"
-        );
-        fence.0.store(true, Ordering::Release);
-        let overflow: Vec<_> = (0..=MAX_PENDING_FRAMES)
-            .map(|n| WsOut::Text(n.to_string()))
-            .collect();
-        assert!(!sessions.deliver(&KEY, &[7; 32], overflow));
-        assert!(
-            !sessions.owns(&KEY, &[7; 32]),
-            "a full queue closes the session"
-        );
-        let mut data = 0;
-        let mut last = None;
-        while let Ok(frame) = claimed.frames.try_recv() {
-            if matches!(frame, WsOut::Text(_)) {
-                data += 1;
-            }
-            last = Some(frame);
-        }
-        assert_eq!(data, MAX_PENDING_FRAMES, "queued frames keep their order");
-        assert!(
-            matches!(last, Some(WsOut::Close(1008, _))),
-            "overflow ends with a typed close"
-        );
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn closing_a_cell_reports_its_code_and_clears_auto_responses() -> Result<()> {
-    in_domain(async {
-        let sessions = Arc::new(SharedSessions::default());
-        let reservation = sessions.reserve([6; 16], later())?;
-        sessions.install([6; 16], KEY, [7; 32], fence())?;
-        let mut claimed = reservation.claim(KEY).expect("claim");
-        sessions.set_auto_response(KEY.cell, Some(("ping".into(), "pong".into())));
         assert_eq!(
-            sessions.auto_respond(&KEY, "ping", 12.0).as_deref(),
-            Some("pong")
+            sessions.sessions(),
+            0,
+            "an unclaimed transport is forgotten"
         );
-        assert_eq!(sessions.auto_respond(&KEY, "other", 13.0), None);
-        assert_eq!(sessions.auto_response_timestamp(&KEY), Some(12.0));
-        sessions.close_cell(&KEY.cell, 1012, "service restart");
-        assert!(
-            matches!(claimed.frames.recv().await, Some(WsOut::Close(1012, reason)) if reason == "service restart")
+        let claimed = open(&sessions, KEY, 3, term(1))?;
+        drop(claimed);
+        assert_eq!(
+            sessions.sessions(),
+            0,
+            "a finished connection forgets its session"
         );
-        assert_eq!(sessions.auto_respond(&KEY, "ping", 14.0), None);
-        assert_eq!(sessions.sessions(), 0);
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn slow_clients_close_instead_of_losing_frames() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let mut claimed = open(&sessions, KEY, 1, term(1))?;
+        let flood = (0..=MAX_PENDING_FRAMES)
+            .map(|n| text(KEY.id, &n.to_string()))
+            .collect();
+        assert_eq!(
+            sessions.prepare(CELL, term(1), 7, frames(flood)),
+            Outcome::Prepared
+        );
+        assert_eq!(sessions.release(CELL, term(1), 7), Outcome::Released);
+        let mut received = 0;
+        let mut code = None;
+        while let Ok(frame) = claimed.frames.try_recv() {
+            match frame {
+                WsOut::Text(_) => received += 1,
+                WsOut::Close(close, _) => code = Some(close),
+                WsOut::Binary(_) => (),
+            }
+        }
+        assert_eq!(received, MAX_PENDING_FRAMES);
+        assert_eq!(code, Some(1008));
+        assert!(!sessions.owns(&KEY));
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn batches_name_each_target_once_and_count_frame_bytes() {
+    let batch = Batch {
+        opens: vec![(4, [1; 16])],
+        frames: vec![
+            text(4, "ab"),
+            (5, WsOut::Binary(vec![0; 3])),
+            (4, WsOut::Close(1000, "bye".into())),
+        ],
+        auto_response: None,
+    };
+    assert_eq!(batch.targets(), [4, 5]);
+    assert_eq!(batch.frame_bytes(), 2 + 3 + 5);
+    assert!(!batch.is_empty());
+    assert!(Batch::default().is_empty());
 }

@@ -577,25 +577,19 @@ impl NativeCellFactory {
             .resources()
             .websockets
             .load(std::sync::atomic::Ordering::Acquire);
-        // An upgrade runs application code only when this node's ingress
-        // reserved it; otherwise its transport would live on another node.
+        // An ingress upgrade names the process that will hold its transport,
+        // so any leader can accept it.
         let upgrade = match &fetch {
-            Some((_, request, limit)) if websockets && super::native_fetch::is_upgrade(request) => {
-                match super::native_fetch::ingress_nonce(input).filter(|nonce| {
-                    crate::asyncrt::services()
-                        .websockets()
-                        .shared()
-                        .reserved(nonce)
-                }) {
-                    Some(nonce) => Some(nonce),
-                    None => {
-                        let bytes = super::native_fetch::encode_response(
-                            &super::native_websocket::leader_required(),
-                            *limit,
-                        )?;
-                        return Ok(Box::pin(async move { Ok(bytes) }));
-                    }
-                }
+            Some((_, request, _)) if websockets && super::native_fetch::is_upgrade(request) => {
+                super::native_fetch::ingress_nonce(input)
+                    .zip(super::native_fetch::upgrade_descriptor(input))
+                    .map(
+                        |(nonce, descriptor)| crate::application::websocket_shared::Upgrade {
+                            nonce,
+                            owner: descriptor.owner,
+                            token: descriptor.token,
+                        },
+                    )
             }
             _ => None,
         };
@@ -627,7 +621,9 @@ impl NativeCellFactory {
                             .resources()
                             .sandbox_catalog
                             .load(std::sync::atomic::Ordering::Acquire))
-                    || (work.reason == "queue" && self.class == crate::deploy::QUEUE_CLASS),
+                    || (work.reason == "queue" && self.class == crate::deploy::QUEUE_CLASS)
+                    || (work.reason == crate::application::websocket_shared::LEASE_REASON
+                        && websockets),
                 CommandFailure::UnsupportedCapability
             );
             if work.reason == "sandbox-cleanup" {
@@ -878,6 +874,7 @@ impl NativeCellFactory {
             (
                 request.session,
                 request.token,
+                request.auto_response_at,
                 matches!(request.event, super::native_websocket::Event::Close { .. }),
             )
         });
@@ -926,25 +923,29 @@ impl NativeCellFactory {
                 let fence = crate::storage::capture_raft_dispatch()?
                     .ok_or(CommandFailure::UnsupportedCapability)?
                     .session_fence()?;
+                // The executing leader replica is this process.
+                let local = crate::ws_shared::owner(&fence.replica().node_identity());
                 crate::application::websocket_shared::install(
                     &context,
                     crate::application::websocket_shared::Scope {
                         cell: session_cell,
-                        owner: fence.session_owner(),
-                        fence: Arc::new(fence),
+                        leader: crate::application::websocket_shared::Leader::new(fence),
+                        local,
                         upgrade,
                     },
                 );
-                crate::application::websocket_shared::purge_stale(&context)?;
                 Some(context.clone())
             } else {
                 None
             };
-            if let Some((session, token, _)) = event {
+            if let Some((session, token, auto_response_at, _)) = event {
                 let admitted = match &sessions {
-                    Some(context) => {
-                        crate::application::websocket_shared::admit_event(context, session, &token)?
-                    }
+                    Some(context) => crate::application::websocket_shared::admit_event(
+                        context,
+                        session,
+                        &token,
+                        auto_response_at,
+                    )?,
                     None => false,
                 };
                 if !admitted {
@@ -972,6 +973,46 @@ impl NativeCellFactory {
                         })?;
                         return Ok(vec![1]);
                     }
+                }
+                if work.reason == crate::application::websocket_shared::LEASE_REASON {
+                    let Some(sessions) = &sessions else {
+                        anyhow::bail!(CommandFailure::UnsupportedCapability);
+                    };
+                    // Probing twice is harmless and a lost row closes once, so
+                    // the lease needs no claim proof before its exchanges.
+                    if let Some(id) = crate::application::websocket_shared::lease(sessions).await? {
+                        // One lost session per command receives its callback.
+                        let close = Invocation::WebSocketClose {
+                            id,
+                            code: 1006,
+                            reason: String::new(),
+                            was_clean: false,
+                        };
+                        use futures_util::FutureExt as _;
+                        let output =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                instance.invoke(context.clone(), close)
+                            })) {
+                                Ok(Ok(future)) => std::panic::AssertUnwindSafe(future)
+                                    .catch_unwind()
+                                    .await
+                                    .map_err(crate::native_worker::panic_error)
+                                    .and_then(std::convert::identity)?,
+                                Ok(Err(error)) => return Err(error),
+                                Err(panic) => return Err(crate::native_worker::panic_error(panic)),
+                            };
+                        anyhow::ensure!(
+                            matches!(output, Output::Done),
+                            CommandFailure::UnsupportedCapability
+                        );
+                        crate::application::websocket_shared::remove(sessions, id)?;
+                        crate::application::websocket_shared::release(sessions).await?;
+                    }
+                    crate::application::websocket_shared::rearm_lease()?;
+                    crate::storage::raft_native_work(|db| {
+                        super::native_work::complete(db, &work, leased_until)
+                    })?;
+                    return Ok(vec![1]);
                 }
                 // Queue proves the claim with its lease before consumer entry
                 // or its DLQ intent before dispatch. Trusted catalog preparation
@@ -1088,7 +1129,7 @@ impl NativeCellFactory {
             };
             let output = entered.finish(output)?;
             if let Some(context) = &sessions {
-                if let Some((session, _, true)) = event {
+                if let Some((session, _, _, true)) = event {
                     crate::application::websocket_shared::remove(context, session)?;
                 }
                 crate::application::websocket_shared::release(context).await?;

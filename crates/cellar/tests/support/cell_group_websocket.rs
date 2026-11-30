@@ -1,18 +1,21 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Shared-group WebSocket sessions through ordinary public native ingress.
-//! Increment 1 co-locates each session with its group leader; see
+//! The ingress process that holds a transport owns its session, so sessions
+//! survive leader moves; see
 //! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
 
 use super::*;
 use cellar::engine_api::RequestBody;
 use cellar::sdk::websocket::Message;
-use cellar::sdk::Request;
+use cellar::sdk::{NodeOutcome, Request, ShutdownMode};
 use cellar_native::clone::StructuredValue;
 use fastwebsockets::{Frame, OpCode, Role, WebSocket};
 
 const SCRIPT: &str = "cell-websocket-service";
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+/// Three failed lease probes at a 10 second interval, plus scheduling slack.
+const LOSS_TIMEOUT: Duration = Duration::from_secs(90);
 
 type Client = WebSocket<reqwest::Upgraded>;
 
@@ -200,8 +203,16 @@ async fn eventually(what: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
 /// A callback's in-memory side effect precedes its command's commit. Wait for
 /// the durable state itself, which a failed or rolled-back command never reaches.
 async fn durable(cluster: &ManagedCluster, expected: serde_json::Value) -> Result<()> {
+    durable_within(cluster, expected, TIMEOUT).await
+}
+
+async fn durable_within(
+    cluster: &ManagedCluster,
+    expected: serde_json::Value,
+    within: Duration,
+) -> Result<()> {
     let mut last = serde_json::Value::Null;
-    let reached = cellar::asyncrt::timeout(TIMEOUT, async {
+    let reached = cellar::asyncrt::timeout(within, async {
         loop {
             last = state(cluster).await?;
             if last == expected {
@@ -217,41 +228,76 @@ async fn durable(cluster: &ManagedCluster, expected: serde_json::Value) -> Resul
     }
 }
 
-async fn sessions(cluster: &ManagedCluster, track: &Track) -> Result<()> {
+async fn wait_for_leader(cluster: &ManagedCluster, expected: usize) -> Result<()> {
+    let group = cluster.history;
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        while managed_fixture::leader(&cluster.hosts, group).await? != expected {
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+async fn transfer(cluster: &ManagedCluster, leader: usize, target: usize) -> Result<()> {
+    let group = cluster.history;
+    let status = cluster.hosts[leader]
+        .group(group)?
+        .replication_status(TIMEOUT)
+        .await?;
+    cluster.hosts[leader]
+        .group(group)?
+        .transfer_leadership(
+            LeadershipTransfer {
+                target: MemberId::new(target as u64 + 1)?,
+                expected_term: status.term,
+                expected_revision: status.membership_revision,
+            },
+            TIMEOUT,
+        )
+        .await?;
+    wait_for_leader(cluster, target).await
+}
+
+/// Stop one voter. Its process, and every transport it owns, is gone.
+async fn stop(cluster: &mut ManagedCluster, index: usize) -> Result<()> {
+    let node = cluster.nodes.remove(index);
+    let host = cluster.hosts.remove(index);
+    let outcome = node.shutdown(ShutdownMode::Preserve).await?;
+    ensure!(
+        matches!(outcome, NodeOutcome::Stopped(_)),
+        "owner shutdown: {outcome:?}"
+    );
+    host.close().await?;
+    Ok(())
+}
+
+async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
     let group = cluster.history;
     let leader = managed_fixture::leader(&cluster.hosts, group).await?;
     let follower = (leader + 1) % 3;
-    // A follower's ingress cannot own the transport, so the leader refuses
-    // before any application code runs.
-    let refused = upgrade(cluster, follower).await?;
-    ensure!(
-        refused.status().as_u16() == 503,
-        "non-leader upgrade was not refused: {}",
-        refused.status()
-    );
-    ensure!(track.upgrades.load(Ordering::Acquire) == 0);
+    let other = (leader + 2) % 3;
 
-    let mut a = connect(cluster, leader).await.context("leader upgrade")?;
+    // A follower's ingress owns the transport; the leader runs the handler
+    // and delivers the open and its welcome frame to the follower's process.
+    let mut a = connect(cluster, follower)
+        .await
+        .context("follower-owned upgrade")?;
     ensure!(text(&mut a).await? == "welcome");
     send(&mut a, "hello").await?;
     ensure!(text(&mut a).await? == "1:hello");
-    send(&mut a, "again").await?;
-    ensure!(text(&mut a).await? == "2:again");
     send(&mut a, "seen").await?;
     ensure!(text(&mut a).await? == "seen:1", "accepted attachment");
-    send(&mut a, "seen").await?;
-    ensure!(
-        text(&mut a).await? == "seen:2",
-        "replicated attachment update"
-    );
 
-    let mut b = connect(cluster, leader).await.context("second session")?;
+    let mut b = connect(cluster, leader)
+        .await
+        .context("leader-owned upgrade")?;
     ensure!(text(&mut b).await? == "welcome");
     send(&mut b, "count").await?;
     ensure!(text(&mut b).await? == "sockets:2");
     send(&mut b, "broadcast").await?;
-    ensure!(text(&mut a).await? == "broadcast");
-    ensure!(text(&mut b).await? == "broadcast");
+    ensure!(text(&mut a).await? == "broadcast", "remote owner delivery");
+    ensure!(text(&mut b).await? == "broadcast", "local owner delivery");
 
     send(&mut a, "auto").await?;
     ensure!(text(&mut a).await? == "auto-set");
@@ -263,64 +309,69 @@ async fn sessions(cluster: &ManagedCluster, track: &Track) -> Result<()> {
         "an auto-response invoked the cell"
     );
 
+    // A leader move moves no session: both transports stay open, and the new
+    // leader's output reaches each owner with its higher term.
+    transfer(cluster, leader, other).await?;
+    send(&mut a, "seen").await?;
+    ensure!(
+        text(&mut a).await? == "seen:2",
+        "the attachment survived the leader move"
+    );
+    send(&mut b, "count").await?;
+    ensure!(
+        text(&mut b).await? == "sockets:2",
+        "a leader move dropped a session"
+    );
+    send(&mut a, "broadcast").await?;
+    ensure!(text(&mut a).await? == "broadcast");
+    ensure!(
+        text(&mut b).await? == "broadcast",
+        "the former leader's process still owns its session"
+    );
+    send(&mut a, "ping").await?;
+    ensure!(
+        text(&mut a).await? == "pong",
+        "the owner kept the replicated pair"
+    );
+
     b.write_frame(Frame::close(1000, b"bye")).await?;
     eventually("the client close callback", || {
         track.closes.load(Ordering::Acquire) == 1
     })
     .await?;
-    durable(cluster, json!({"count": 2, "closed": 1000})).await?;
+    durable(cluster, json!({"count": 1, "closed": 1000})).await?;
 
-    // Moving leadership ends the term that owns session A.
-    let status = cluster.hosts[leader]
-        .group(group)?
-        .replication_status(TIMEOUT)
-        .await?;
-    let next = (leader + 1) % 3;
-    cluster.hosts[leader]
-        .group(group)?
-        .transfer_leadership(
-            LeadershipTransfer {
-                target: MemberId::new(next as u64 + 1)?,
-                expected_term: status.term,
-                expected_revision: status.membership_revision,
-            },
-            TIMEOUT,
-        )
-        .await?;
-    match frame(&mut a).await.context("revoked session close")? {
-        (OpCode::Close, payload) => ensure!(
-            payload.get(..2) == Some(&1012u16.to_be_bytes()[..]),
-            "revoked session closed with {payload:?}"
-        ),
-        (opcode, payload) => {
-            anyhow::bail!("revoked session stayed open: {opcode:?} {payload:?}")
+    // Losing the owner process ends its transport. The current leader
+    // reports the loss through the session's close callback.
+    stop(cluster, follower).await?;
+    match frame(&mut a).await {
+        Ok((OpCode::Close, _)) | Err(_) => (),
+        Ok((opcode, payload)) => {
+            anyhow::bail!("a stopped owner's session stayed open: {opcode:?} {payload:?}")
         }
     }
-    cellar::asyncrt::timeout(TIMEOUT, async {
-        while managed_fixture::leader(&cluster.hosts, group).await? != next {
-            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    durable_within(cluster, json!({"count": 1, "closed": 1006}), LOSS_TIMEOUT)
+        .await
+        .context("the lost owner's close callback")?;
+    ensure!(track.closes.load(Ordering::Acquire) == 2);
 
-    // The client reconnects through the new leader; durable state continues
-    // and the revoked term's session is neither listed nor reachable.
-    let mut c = connect(cluster, next).await.context("successor upgrade")?;
+    // A reconnect through a surviving node lists only live sessions.
+    let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+    let mut c = connect(cluster, leader).await.context("reconnect")?;
     ensure!(text(&mut c).await? == "welcome");
     send(&mut c, "count").await?;
     ensure!(
         text(&mut c).await? == "sockets:1",
-        "a revoked term's session remained listed"
+        "a lost session remained listed"
     );
     send(&mut c, "next").await?;
-    ensure!(text(&mut c).await? == "3:next");
+    ensure!(text(&mut c).await? == "2:next");
     c.write_frame(Frame::close(1000, b"done")).await?;
-    eventually("the successor close callback", || {
-        track.closes.load(Ordering::Acquire) == 2
+    eventually("the reconnected close callback", || {
+        track.closes.load(Ordering::Acquire) == 3
     })
     .await?;
-    durable(cluster, json!({"count": 3, "closed": 1000})).await?;
+    durable(cluster, json!({"count": 2, "closed": 1000})).await?;
     ensure!(
         track.upgrades.load(Ordering::Acquire) == 3,
         "upgrades ran more than once per accepted session"
@@ -335,6 +386,7 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
             tx.storage()?.put_json("count", &json!(0))
         })?
         .cell_fetch([214; 32])?
+        .durable_callbacks()?
         .cell_websockets()?
         .query("Get", [215; 32], |q, _| {
             Ok(serde_json::to_vec(&json!({
@@ -402,7 +454,7 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
     let work = domain
         .run(async {
             named_service::grant(&cluster).await?;
-            sessions(&cluster, &track).await
+            sessions(&mut cluster, &track).await
         })
         .await
         .map_err(anyhow::Error::from)

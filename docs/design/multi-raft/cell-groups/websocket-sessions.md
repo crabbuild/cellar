@@ -5,10 +5,12 @@
 Purpose: Define shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments.
 
 Status: design for CG17-07 and formal case 10,
-`primitives_websocket_reconnect_and_stale_owner`. Increment 1 below is the
-first implementation target. No increment qualifies the formal case or any
-complete primitive family. Ordinary Fleet WebSockets keep their existing
-contract and implementation.
+`primitives_websocket_reconnect_and_stale_owner`. Increment 1 (co-located
+sessions) is delivered. Increment 2 (ingress-owned sessions) is the current
+implementation target and replaces increment 1's ownership rule; this document
+describes increment 2. No increment qualifies the formal case or any complete
+primitive family. Ordinary Fleet WebSockets keep their existing contract and
+implementation.
 
 ## Contract
 
@@ -19,20 +21,23 @@ enter a command receipt, replicated image or archive.
 
 | Public API | Shared-group behavior |
 | --- | --- |
-| `Context::websocket_pair` | Available in a fetch invocation of a class that declares `RaftClass::cell_websockets`. The server id is a random nonzero `u64` that is unique among the cell's live sessions. |
-| `WebSocket::accept_hibernating(tags)` | Stages a session row in the invocation's private transaction. The row becomes visible only when that command commits. |
+| `Context::websocket_pair` | Available in a fetch invocation of a class that declares `RaftClass::durable_callbacks` and then `RaftClass::cell_websockets`; session leases run on the durable callback scheduler. The server id is a random nonzero `u64` that is unique among the cell's sessions. |
+| `WebSocket::accept_hibernating(tags)` | Stages a session row in the invocation's private transaction. The row names the ingress process that holds the upgrade's transport and becomes visible only when that command commits. |
 | `Upgrade::into_response` | Returns the 101 response. The command receipt records the accepted session id, protocol and response headers, never a transport. |
-| `send_text`, `send_binary`, `close` | Stage frames in the invocation. Frames leave only under the output rule below. |
+| `send_text`, `send_binary`, `close` | Stage frames in the invocation, at most 512 KiB of frame bytes per invocation; more refuses with `Overloaded`. Frames leave only under the delivery rule below. |
 | `serialize_attachment`, `deserialize_attachment`, `tags` | Read and write the replicated row, transactionally with the invocation's other state. |
-| `Context::websockets(tag)`, `Context::websocket(id)` | Return only rows owned by the executing leader term. |
-| `set_websocket_auto_response`, `websocket_auto_response`, `auto_response_timestamp` | The pair is replicated. The session owner answers matching frames without an invocation and keeps the timestamp in memory. |
+| `Context::websockets(tag)`, `Context::websocket(id)` | Return the cell's live rows, wherever their owners are. Rows marked lost are skipped. |
+| `set_websocket_auto_response`, `websocket_auto_response` | The pair is replicated and delivered to every session owner of the cell. Owners answer matching frames without an invocation. |
+| `auto_response_timestamp` | Kept by the session owner, which reports it with each inbound event and lease probe. The leader returns the latest reported value. |
 | `Invocation::WebSocketMessage`, `Invocation::WebSocketClose` | One framework command per inbound frame or close, executed by the cell's current leader. |
 | `accept`, `accept_polled`, `next`, `closed`, `Context::accept_websocket`, `connect_websocket`, `upgrade_websocket` | Refuse with `UnsupportedCapability`. They pin an activation or need an outbound session owner; see the increments below. |
 
 Inbound frames are delivered in order per socket and at most once. An
 ambiguous command outcome closes the transport instead of resubmitting the
 frame under a new identity. A same-identity retry still returns the original
-receipt. Durable replay of frames is not promised, matching the Fleet API.
+receipt. Outbound frames reach a client in staged order or its session closes;
+a client never observes a gap. Durable replay of frames is not promised,
+matching the Fleet API.
 
 ## Session identity and replicated state
 
@@ -42,42 +47,48 @@ code and unavailable to application SQL:
 | Field | Meaning |
 | --- | --- |
 | `id` | Server socket id; primary key |
-| `owner` | SHA-256 of the group history, leader member and leader term that accepted the session |
+| `owner` | Node id, disk lineage and process generation of the ingress process that holds the transport |
+| `token` | SHA-256 of the session's event token |
 | `protocol`, `tags` | Negotiated subprotocol; at most 10 tags of 1 to 256 bytes each |
 | `attachment` | Encoded structured value, at most 16 KiB |
 | `opened_ms` | Captured invocation time |
+| `lost` | Set when the owner no longer holds the transport; the row awaits its close callback |
 
-A cell holds at most 1,024 live sessions in increment 1. The replicated
-auto-response pair keeps the existing 2,048-byte request and response bounds.
-Oversize values refuse before commit with a typed error. They are never
-truncated or moved out of the replicated image.
+A second framework table counts consecutive failed lease probes per owner. A
+cell holds at most 1,024 sessions. The replicated auto-response pair keeps the
+existing 2,048-byte request and response bounds. Oversize values refuse before
+commit with a typed error. They are never truncated or moved out of the
+replicated image.
 
-The owner digest binds a session to one leadership term. The executing
-invocation computes its own owner digest from its activation fence. Rows with a
-different owner are stale: listing and lookup skip them, sends to them refuse,
-and the next framework command on that cell deletes them. That command runs on
-the current leader, so the deletion is replicated like any other write.
+The owner names a process, not a leader term, so a session survives leader
+moves. A restarted node is a new process: its former sessions are lost.
 
 ## Opening a session
 
 A WebSocket upgrade enters through the ordinary stateless native ingress
-(`native_ingress::fetch`) and the existing `cell_fetch` command. Increment 1
-requires the session owner and the executing leader to be on the same node:
+(`native_ingress::fetch`) and the existing `cell_fetch` command, on any node:
 
-1. The ingress registers the request's existing ingress nonce in its node-local
-   session registry before submitting the command.
-2. The leader runs the fetch handler only when its own node registry holds that
-   nonce. Otherwise it returns a 503 response without invoking application code.
-3. The handler accepts one hibernatable socket and returns its 101 response.
-   The command commits the session row with the handler's other writes.
-4. After the proven receipt returns, the ingress claims the registered session
-   and completes the HTTP upgrade. The transport binds to the leader's
-   activation fence.
+1. The ingress reserves the request's ingress nonce in its process-local session
+   owner and draws a random 32-byte event token. It submits the command with an
+   upgrade descriptor: the nonce, its own process identity and the token's
+   hash. The descriptor is framework data that application code never sees.
+2. The cell's leader runs the fetch handler. The handler accepts one
+   hibernatable socket and returns its 101 response. The row names the
+   descriptor's owner and token hash and commits with the handler's other
+   writes.
+3. Delivery (below) prepares the open at the owner before the proof and
+   releases it after. A released open installs the transport for the
+   reservation.
+4. After the proven 101 receipt returns, the ingress claims the installed
+   transport and completes the HTTP upgrade. A receipt whose open was never
+   released, because its leader failed in between, refuses the upgrade with 503.
+   That row becomes lost under the lease rules.
 5. If the client disconnects before the upgrade completes, the ingress submits
    a close command with code 1006, so the handler observes transport loss.
 
 Only the leader executes commands; followers apply its committed images. The
-node-local nonce check therefore cannot diverge between replicas.
+descriptor travels in the replicated command input, so every replica decides
+from the same owner.
 
 ## Inbound frames and close
 
@@ -85,55 +96,117 @@ The session owner submits each inbound text or binary frame as the framework
 `__cellar_websocket` command through the ordinary ingress command path, with its
 original deadline and admission. It waits for that receipt before submitting the
 next frame. Peer close and transport loss submit the same command with the close
-code, reason and clean flag. Executing a close removes the row after the handler
-returns. A command that finds a stale or missing row refuses before invoking the
-handler, and the session owner closes the transport with 1012.
+code, reason and clean flag. Each command carries the event token and the
+owner's latest auto-response timestamp for the session. The leader runs the
+handler only when the row is live and the token hashes to the row's token.
+Executing a close removes the row after the handler returns. A refused command
+invokes no handler, and the session owner closes the transport with 1012.
 
-## Outbound frames: durability gate and term fence
+## Outbound frames: two-phase delivery
 
-An invocation's staged frames leave only when all of the following hold:
+Each owner process keeps, per cell, the highest leader term it has accepted and
+at most one pending batch. A leader numbers its batches per cell and owner
+within its term. An invocation's staged frames, opens and auto-response change
+leave as follows:
 
 1. The handler returned successfully. A failed or cancelled invocation discards
-   its staged frames, because its writes may not commit.
-2. A framework checkpoint (`confirm_checkpoint`) proved every write the
+   its staged output.
+2. Prepare. Before its final checkpoint, the leader sends each owner its batch
+   with the leader term. The owner refuses a term lower than the highest it
+   accepted. Otherwise it keeps the batch pending without delivering it. A
+   failed or unanswered prepare marks that owner's targeted sessions lost in
+   the invocation's own transaction, so a committed state never lists a
+   session that may have missed committed output.
+3. Proof. A framework checkpoint (`confirm_checkpoint`) proves every write the
    invocation made, at the namespace minimum. A Quorum minimum needs quorum; an
    S3 minimum also needs the archive proof.
-3. The activation fence that executed the invocation is still current for the
-   group's leader term, and each target row is owned by that term.
-4. The node's session registry still holds a transport for the session under
-   the same owner digest.
+4. Fence. The activation fence that executed the invocation is still current
+   for the group's leader term.
+5. Release. The leader tells each prepared owner to deliver its batch. The
+   owner installs opens and queues frames in staged order.
 
-Frames for one socket keep their staged order. A failed checkpoint closes the
-cell's sessions on that node with 1011, as Fleet does when it cannot prove a
-write durable. A stale fence discards the frames and closes those sessions with
-1012. Delivery after release is ordinary best-effort transport I/O.
+A failed proof aborts the prepared batches and closes their targeted sessions
+with 1011, as Fleet does when it cannot prove a write durable. A stale fence
+aborts them and closes their targeted sessions with 1012. An owner that receives
+a higher term, or a new prepare, while a batch is still pending cannot tell
+whether that batch committed. It discards the batch and closes its targeted
+sessions with 1012. A slow client that exceeds 256 queued frames closes with
+1008.
+
+## Leader-to-owner channel
+
+Delivery and probes use a dedicated Raft control-lane exchange, authenticated
+like the other control exchanges and bound to its TLS session. The source is the
+leader replica of the cell's group and the target is the owner's exact process.
+The leader resolves the owner's endpoint from the namespace command-origin grant
+that admits the owner's commands, or from its peer pool, and requires the same
+process generation. The owner accepts an exchange only for its own process and
+only from a replica that its routing view lists for the cell's group. It binds
+each cell to the group of its first delivery and refuses another group. A
+session owned by the leader's own process uses the same state machine without
+the network.
+
+| Exchange | Effect at the owner |
+| --- | --- |
+| Prepare | Keep one batch pending: opens, frames, auto-response change |
+| Release | Deliver the pending batch with the same term and number |
+| Abort | Discard the pending batch; optionally close its targeted sessions with a code |
+| Probe | Adopt the term, renew the cell's lease, close unlisted sessions, report held ids and timestamps |
+
+One exchange carries at most 512 KiB of frames and 1,024 ids, which fits the
+transport's per-peer control budget.
+
+## Leases and owner loss
+
+Opening a session arms the framework work reason `websocket-lease`. Every
+10 seconds the cell's current leader probes each owner with the ids of its live
+rows and the replicated auto-response pair:
+
+- The owner adopts the term, renews its lease for the cell, closes its local
+  sessions of the cell that the probe does not list with 1012, and replies with
+  the ids it holds.
+- Rows that a reachable owner does not hold become lost.
+- An owner whose exact process is no longer granted, after a restart or
+  removal, loses all its rows.
+- An owner that fails three consecutive probes loses all its rows.
+
+One lost session per work command then receives its close callback with code
+1006 and `was_clean` false, and its row is deleted. The work re-arms at once
+while lost rows remain and after the probe interval while sessions remain.
+Otherwise it completes without re-arming.
+
+An owner that receives no release or probe for a cell within 45 seconds closes
+that cell's sessions with 1012 and submits their close commands with 1006, best
+effort. A partitioned owner therefore closes its transports, and the leader
+reports their loss, in bounded time. Each probe round costs one framework
+command per cell with sessions; a node-level prober is a later optimization.
 
 ## Ownership change and transport loss
 
-In increment 1 a session lives on its leader's node. When that node loses the
-group's leader term, its parked, closed or reclaimed replica retires, or the
-cell's activation retires, the registry closes the cell's local sessions with
-1012 (service restart). The new leader sees their rows as stale. A client then
-reconnects through ordinary routing, which is the same resume contract Fleet
-offers after an ownership change. Durable cell state survives through consensus.
-Attachments of the lost sessions are discarded with them.
+Leader moves do not move sessions. The new leader reads the same rows, and its
+first release or probe carries its higher term. Owners then refuse output from
+older terms. A stale executor cannot send: its fence fails before release, and
+its writes cannot commit. A leader that fails during delivery closes only the
+sessions with a pending batch. A client of any other session keeps its
+connection, attachment and tags, and later output reaches it in order.
 
-Node shutdown closes the node's replicas, which ends their leader terms. Its
-sessions then close with 1012 through the same fence check.
+Owner process loss ends its transports. Its rows become lost under the lease
+rules, and the current leader runs their close callbacks with 1006. A draining
+node closes the transports it owns with 1012 and submits their close commands
+with 1006, best effort; the lease covers a command that cannot be admitted.
 
 ## Increments
 
-1. **Co-located sessions.** Replicated session rows and auto-response pair,
-   framework open, message and close commands, gated and fenced output, and
-   closing on ownership change, with native RF3 tests in both image modes.
-   Upgrades that reach a node that does not lead the cell's group receive 503.
-2. **Ingress-owned sessions.** The node holding the transport becomes the
-   session owner for any leader. The owner digest names the owner node and its
-   lease rather than the leader term. A leader-to-owner frame RPC carries the
-   leader term, and the owner refuses an older term. Sessions then survive leader
-   moves; owner loss expires the lease and starts close callbacks with 1006.
-   This increment satisfies the case 10 requirement that attachments survive a
-   leader kill.
+1. **Co-located sessions** (delivered). Replicated session rows and
+   auto-response pair, framework open, message and close commands, gated and
+   fenced output, and closing on ownership change, with native RF3 tests in
+   both image modes. Upgrades that reached a node that did not lead the cell's
+   group received 503.
+2. **Ingress-owned sessions** (this design). Upgrades from any node, the
+   process owner and event token, two-phase delivery over the leader-to-owner
+   channel, owner-side term refusal, leases with 1006 close callbacks, and RF3
+   tests through leader moves and owner loss. This increment addresses the
+   case 10 requirement that attachments survive a leader kill.
 3. **Polled and outbound sockets.** Event-owned server sockets and cell-dialed
    outbound sockets need an invocation-scoped owner that ends with its event.
 
@@ -143,6 +216,6 @@ Case 10 needs ordinary native and Axum ingress, upgrades, message and close
 callbacks, attachments, tags, auto-responses and hibernation through actual RF3
 leader kill and move, reconnect, stale-executor send refusal and reported
 transport loss, in both image modes and both durability minima. The case also
-needs the CG17-08 lifecycle matrix and a complete coverage ledger. Increment 1
-evidence covers only its listed behavior; an increment-1 pass establishes no
+needs the CG17-08 lifecycle matrix and a complete coverage ledger. Increment
+evidence covers only its listed behavior; an increment pass establishes no
 case 10 acceptance.

@@ -180,7 +180,7 @@ async fn rustfs_axum_stateless_enrollment_timeout_retains_creation_identity() ->
 mod websocket_sessions;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shared_group_websocket_sessions_fence_their_leader_term() -> Result<()> {
+async fn shared_group_websocket_sessions_survive_leader_moves() -> Result<()> {
     websocket_sessions::qualify().await
 }
 
