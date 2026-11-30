@@ -386,6 +386,9 @@ struct PreparedNodeLineage {
 pub struct BucketOwnership {
     bucket: Bucket,
     lease_bucket: Bucket,
+    /// Runs every request on `lease_bucket` when the node supplied one, so its
+    /// pooled connections are opened and driven only there.
+    lease_executor: Option<tokio::runtime::Handle>,
     node: String,
     probe_public_key: String,
     lineage: std::sync::OnceLock<PreparedNodeLineage>,
@@ -501,6 +504,7 @@ impl BucketOwnership {
         Self {
             bucket,
             lease_bucket,
+            lease_executor: None,
             node,
             probe_public_key,
             lineage: std::sync::OnceLock::new(),
@@ -518,11 +522,11 @@ impl BucketOwnership {
     /// A missing root starts a new identity; it never certifies existing cells.
     pub async fn prepare_lineage(&self) -> anyhow::Result<&str> {
         if self.lineage.get().is_none() {
-            let lineage = match load_json::<NodeLeaseWire>(
-                &self.lease_bucket,
-                &format!("nodes/{}.json", self.node),
-            )
-            .await?
+            let bucket = self.lease_bucket.clone();
+            let key = format!("nodes/{}.json", self.node);
+            let lineage = match self
+                .lease_io(async move { load_json::<NodeLeaseWire>(&bucket, &key).await })
+                .await?
             {
                 Some((wire, _)) => {
                     anyhow::ensure!(
@@ -583,6 +587,44 @@ impl BucketOwnership {
     pub fn with_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.lease_ttl_ms = ttl_ms;
         self
+    }
+
+    /// Run every node-lease storage request on a dedicated executor, from the
+    /// lineage read onward. A pooled connection is driven by the runtime that
+    /// opened it, so this keeps both the requests and their connections off
+    /// busy host and core workers. The executor must outlive the node's
+    /// execution domain, which joins these requests at shutdown.
+    pub fn with_lease_executor(mut self, executor: tokio::runtime::Handle) -> Self {
+        self.lease_executor = Some(executor);
+        self
+    }
+
+    /// One request on `lease_bucket`, on the lease executor when the node
+    /// supplied one. Dropping the wait cancels the request, as dropping an
+    /// inline request does, so a timed-out renewal stops where it did before.
+    #[cfg(not(cellar_internal_tests))]
+    async fn lease_io<T, F>(&self, request: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        match &self.lease_executor {
+            Some(executor) => {
+                LeaseTask(crate::asyncrt::try_spawn_on_executor(executor, request)?).await
+            }
+            None => request.await,
+        }
+    }
+
+    /// The simulated harness runs no node thread, so its requests stay inline.
+    #[cfg(cellar_internal_tests)]
+    async fn lease_io<T, F>(&self, request: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let _ = &self.lease_executor;
+        request.await
     }
 
     #[cfg(all(test, cellar_internal_tests))]
@@ -664,7 +706,11 @@ impl BucketOwnership {
         owner: &str,
     ) -> anyhow::Result<Option<NodeLeaseRecord>> {
         let started_us = lease_request_started_us();
-        let result = load_node_lease(&self.lease_bucket, owner).await;
+        let bucket = self.lease_bucket.clone();
+        let request_owner = owner.to_owned();
+        let result = self
+            .lease_io(async move { load_node_lease(&bucket, &request_owner).await })
+            .await;
         log_lease_request(
             "node_lease_read",
             format_args!("nodes/{owner}.json"),
@@ -1064,17 +1110,21 @@ impl BucketOwnership {
         .map_err(|error| LeaseCasError::NotCommitted(error.into()))?;
         let etag = match &guard {
             CasGuard::Absent => None,
-            CasGuard::Match(etag) => Some(etag.as_str()),
+            CasGuard::Match(etag) => Some(etag.clone()),
         };
         let started_us = lease_request_started_us();
         // Keep native phase evidence attached to this node's lease even when
         // the caller times out before the blocking store operation completes.
+        let bucket = self.lease_bucket.clone();
+        let request_key = key.clone();
+        let span = tracing::debug_span!(target: "store", "node_lease_store", node = %self.node);
         let written = self
-            .lease_bucket
-            .put_cas(&key, body, etag)
-            .instrument(
-                tracing::debug_span!(target: "store", "node_lease_store", node = %self.node),
-            )
+            .lease_io(async move {
+                bucket
+                    .put_cas(&request_key, body, etag.as_deref())
+                    .instrument(span)
+                    .await
+            })
             .await;
         log_lease_request(
             "node_lease_write",
@@ -1141,6 +1191,37 @@ impl BucketOwnership {
 #[cfg(all(test, cellar_internal_tests))]
 mod internal_tests {
     include!(env!("CELLAR_INTERNAL_OWNERSHIP_STORE_TESTS"));
+}
+
+#[cfg(all(test, not(cellar_internal_tests)))]
+#[path = "ownership_tests.rs"]
+mod tests;
+
+/// A lease request on the lease executor. Dropping it aborts the request.
+#[cfg(not(cellar_internal_tests))]
+struct LeaseTask<T>(crate::asyncrt::TaskHandle<anyhow::Result<T>>);
+
+#[cfg(not(cellar_internal_tests))]
+impl<T> std::future::Future for LeaseTask<T> {
+    type Output = anyhow::Result<T>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(context).map(|joined| {
+            joined.map_err(|failed| {
+                anyhow::anyhow!("node lease request task failed: {}", failed.message)
+            })?
+        })
+    }
+}
+
+#[cfg(not(cellar_internal_tests))]
+impl<T> Drop for LeaseTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl BucketOwnership {
