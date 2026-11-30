@@ -210,7 +210,7 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
     .await;
     ensure!(
         renamed.is_err(),
-        "a stable intent must use its admitted operation: {renamed:?}"
+        "a stable intent must use its admitted operation"
     );
     let intent = Box::pin(
         recovery_control

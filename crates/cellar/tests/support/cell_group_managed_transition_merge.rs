@@ -1194,7 +1194,7 @@ async fn run_inner(
         .context("verify selected parent archives before publication")?;
         assert_recovery_lineages(&restored, &expected_lineages)?;
         ensure!(
-            restored.basis() == &parent_basis
+            restored.transition_basis() == Some(&parent_basis)
                 && restored
                     .archives()
                     .iter()
@@ -1226,7 +1226,7 @@ async fn run_inner(
             TIMEOUT,
         ))
         .await?;
-        ensure!(staged.operation() == [207; 16] && staged.transition() == operation.bytes());
+        ensure!(staged.operation() == [207; 16] && staged.transition() == Some(operation.bytes()));
         ensure!(staged.archive_holds() == parent_holds);
         ensure!(staged.required_voter_lineages() == restored.required_voter_lineages());
         staged
