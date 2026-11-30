@@ -31,16 +31,54 @@ pub struct RaftFleetTransitionArchiveVerification {
 /// Retaining this value keeps the local replay pins alive. The remote holds
 /// still belong to the operator that acquired them.
 pub struct RaftFleetVerifiedTransitionRecovery {
-    basis: RaftFleetTransitionRecoveryBasis,
+    catalog_id: String,
+    namespace_id: String,
+    basis: VerifiedBasis,
     intent_basis: ManagedRecoveryIntentBasis,
     principal: String,
     archives: Vec<CellGroupArchiveCoverage>,
     lineages: Vec<FleetRecoveryVoterLineage>,
 }
 
+/// The observed recovery owner the archives were verified against.
+enum VerifiedBasis {
+    Transition(RaftFleetTransitionRecoveryBasis),
+    Stable(super::stable_recovery::RaftFleetStableRecoveryBasis),
+}
+
 impl RaftFleetVerifiedTransitionRecovery {
-    pub fn basis(&self) -> &RaftFleetTransitionRecoveryBasis {
-        &self.basis
+    pub(super) fn stable(
+        basis: super::stable_recovery::RaftFleetStableRecoveryBasis,
+        intent_basis: ManagedRecoveryIntentBasis,
+        principal: String,
+        archives: Vec<CellGroupArchiveCoverage>,
+        lineages: Vec<FleetRecoveryVoterLineage>,
+    ) -> Self {
+        Self {
+            catalog_id: basis.catalog_id.clone(),
+            namespace_id: basis.namespace_id.clone(),
+            basis: VerifiedBasis::Stable(basis),
+            intent_basis,
+            principal,
+            archives,
+            lineages,
+        }
+    }
+
+    /// The interrupted transition's basis; `None` for a stable recovery.
+    pub fn transition_basis(&self) -> Option<&RaftFleetTransitionRecoveryBasis> {
+        match &self.basis {
+            VerifiedBasis::Transition(basis) => Some(basis),
+            VerifiedBasis::Stable(_) => None,
+        }
+    }
+
+    /// The admitted stable selection's basis; `None` for a transition.
+    pub fn stable_basis(&self) -> Option<&super::stable_recovery::RaftFleetStableRecoveryBasis> {
+        match &self.basis {
+            VerifiedBasis::Stable(basis) => Some(basis),
+            VerifiedBasis::Transition(_) => None,
+        }
     }
 
     pub fn archives(&self) -> &[CellGroupArchiveCoverage] {
@@ -157,7 +195,9 @@ impl RaftFleetControl {
             )
             .await?;
         Ok(RaftFleetVerifiedTransitionRecovery {
-            basis: current,
+            catalog_id: current.catalog_id.clone(),
+            namespace_id: current.namespace_id.clone(),
+            basis: VerifiedBasis::Transition(current),
             intent_basis: verified.intent_basis,
             principal: transition.request.principal,
             archives: verified.archives,
@@ -165,8 +205,9 @@ impl RaftFleetControl {
         })
     }
 
-    /// Persist one exact recovery selection. Use a new operation ID and keep
-    /// its archive holds retained for the lifetime of the recovery.
+    /// Persist one exact recovery selection and keep its archive holds
+    /// retained for the lifetime of the recovery. A transition recovery uses a
+    /// new operation ID; a stable recovery uses its admitted operation ID.
     /// An identical retry reopens the original immutable record.
     pub async fn stage_transition_recovery_intent(
         &self,
@@ -175,7 +216,7 @@ impl RaftFleetControl {
         verified: &RaftFleetVerifiedTransitionRecovery,
         timeout: Duration,
     ) -> Result<FleetTransitionRecoveryIntent> {
-        self.check_catalog(&verified.basis.catalog_id)?;
+        self.check_catalog(&verified.catalog_id)?;
         if principal != verified.principal {
             return Err(RaftFleetFailure {
                 code: RaftFleetFailureCode::Forbidden,
@@ -183,7 +224,7 @@ impl RaftFleetControl {
                 message: "The verified recovery belongs to another principal.".into(),
             });
         }
-        let directory = self.managed_namespace(&verified.basis.namespace_id)?;
+        let directory = self.managed_namespace(&verified.namespace_id)?;
         let operation = ProposalId::new(records::id(operation)?)
             .map_err(|_| RaftFleetFailure::invalid("recovery operation ID"))?;
         Ok(self

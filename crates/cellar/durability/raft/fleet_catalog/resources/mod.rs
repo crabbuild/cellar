@@ -70,6 +70,7 @@ pub(super) enum Authority {
     ManagedRecoveryReservation,
     ManagedRecoveryRetirement,
     ManagedRecoverySettlement,
+    ManagedStableRecovery,
 }
 mod movement;
 mod records;

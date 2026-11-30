@@ -26246,3 +26246,54 @@ tests and the two `plan.py` tests pass when run directly. `cargo format
 `crates/cellar/tests/support/cell_group_docker_sessions.rs`. After a
 formatter-only change to them it passes, as do `cargo check-layout`,
 `check_native_dependencies.py` and `tools/docs/check.py`.
+
+## Stable managed-group recovery — 2026-11-29
+
+Scope: the change implementing
+[stable managed-group recovery](stable-managed-recovery.md#implementation),
+based on main `6a9bc7530`. CG-13's `managed-reclaimed` scenario needs this
+recovery for a stable managed group, which no transition owns. The unmanaged
+sealed-split scenario and the `rustfs_disaster` scenario drivers are not part
+of this change.
+
+### Delivered
+
+- **Owner.** A `ManagedRecoveryOwner` names either the interrupted transition
+  or the admitted stable selection. It is carried by the directory recovery
+  lock, the intent basis, the publication input and the completion receipt.
+  Every stage from the barrier through retirement works for either owner.
+- **Fleet `Recovery` slot.** `admit_managed_stable_recovery` admits only an
+  exact selection of live managed histories against a pinned directory root.
+  It refuses while another disruption, a topology intent, a transition, an
+  import or a recovery lock exists. An exact retry returns the rooted
+  admission. While the slot is held, generic history, admission and slot
+  writers refuse.
+- **Completion and retirement.** A stable completion receipt supersedes no
+  transition. Retirement retires the selected histories under the recovery
+  operation and releases the slot. Fleet inventory accepts those retired
+  histories.
+- **Operator API.** `RaftFleetControl` gains the stable sources, admission,
+  basis, hold and verification calls. The Docker operator gains matching
+  `stable_*` steps.
+
+### Checks
+
+- `cargo check -p cellar --all-features --lib --locked` passes, with no new
+  warnings.
+- `cargo format` is applied, and `python3 tools/docs/check.py` passes.
+- Clippy with `-D warnings` was still running at PR time. It covers the
+  library, `cellar-perf-cell-group`, and the `native_cell_groups_disaster`,
+  `native_cell_groups_transitions` and `native_cell_groups_split_merge`
+  targets.
+
+Not yet run:
+- `cargo check-layout`;
+- the new unit test
+  `stable_recovery_slot_refuses_generic_writers_and_competing_disruptions`;
+- the new native case `managed_stable_disaster_restores_all_cells`, in both
+  image modes;
+- the existing transition disaster cases, to check for regressions from the
+  owner generalization;
+- any RustFS, Docker or campaign run.
+
+No CG-13 acceptance is claimed.

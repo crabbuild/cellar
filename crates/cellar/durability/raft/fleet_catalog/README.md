@@ -1866,3 +1866,22 @@ and physical resource limits are not raised to admit configuration.
 recovery progress. `suspend_automatic_topology` joins the configured worker;
 `resume_automatic_topology` rebuilds it from stored configuration. Neither call
 cancels durable intent, grants membership authority or releases physical debt.
+
+## Stable managed-group recovery slot
+
+`admit_managed_stable_recovery` claims the empty disruption slot with a fifth
+kind, `Recovery`. Its record pins the exact selected live managed histories in
+range order, and the Fleet and directory roots it was admitted against. An
+exact retry returns the rooted admission; a changed retry refuses, and a
+released operation ID is never reused. While the record holds the slot, the
+recovery's own reservation, settlement and retirement are the only writers of
+histories or the slot. Generic history, admission and slot writers, and
+topology moves, refuse with the recovery's operation.
+
+The recovery then runs the shared managed recovery stages under the
+`ManagedRecoveryOwner::Stable` owner. Retirement marks the selected histories
+`Retired` with the recovery operation and releases the slot. The namespace
+inventory proves those histories retired from the admission record and the
+retirement cursor. The
+[stable recovery design](../../../../../docs/design/multi-raft/cell-groups/stable-managed-recovery.md)
+lists the full contract and its limits.

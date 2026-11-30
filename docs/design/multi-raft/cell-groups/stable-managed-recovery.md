@@ -4,7 +4,8 @@
 
 Purpose: Define zero-quorum recovery of stable managed groups, which today have no managed recovery entry point.
 
-Status: design for CG-13. Nothing here is implemented. It extends the
+Status: implemented for CG-13; see [Implementation](#implementation). It
+extends the
 [zero-quorum recovery protocol](protocols.md#zero-quorum-recovery-and-transition-closure)
 without changing its rules for interrupted transitions.
 
@@ -99,6 +100,55 @@ Native managed fixtures in both image modes cover:
 
 The `rustfs_disaster` profile's `managed-reclaimed` scenario then drives the
 same path through the Docker drivers.
+
+## Implementation
+
+The design above is implemented with these concrete choices:
+
+- **Owner.** `ManagedRecoveryOwner` is either `Transition { operation, plan }`
+  or `Stable { operation, admission }`. The directory lock phases
+  `ManagedSource` and `ManagedPublished`, the intent basis, the publication
+  input and the completion record all carry it. `owns_transition` is true only
+  for a transition owner. `owned_by` matches either owner's operation. The
+  basis keeps `publication`, which a stable owner never sets. The records
+  change under a hard cutover; format markers stay at 1.
+- **One operation ID.** A stable recovery's operation ID names both its Fleet
+  admission and its staged intent. A transition recovery still uses an
+  operation ID distinct from the transition's.
+- **Admission.** `admit_managed_stable_recovery` refuses unless:
+  - the disruption slot is empty;
+  - no topology intent is active and the resource book is idle;
+  - the namespace is declared;
+  - the directory has no import, recovery lock or owning transition;
+  - every selected group is a live, managed history whose route is current,
+    in range order;
+  - the directory root equals the root the caller pinned.
+
+  An exact retry returns the rooted admission. A changed retry refuses. A
+  released operation ID can't be reused. The slot's guard refuses generic
+  history, admission and slot writers, and topology moves, while the
+  recovery holds it.
+- **Parked groups.** An in-progress park holds the slot, so admission refuses
+  it. A group whose park has settled needs no separate check: the fence covers
+  its lineages and the verified archive closure covers its state.
+- **Completion.** The directory records the completion receipt under
+  `recovery-completion/<operation>` and supersedes no transition. Serving
+  release and later reads verify that receipt.
+- **Retirement.** The selected histories become
+  `Retired { operation: <recovery operation> }`. The final Fleet CAS releases
+  the slot. Fleet inventory proves those histories retired from the admission
+  record and the retirement cursor, so a later evacuation still succeeds.
+- **Operator API.** The stable-specific calls are:
+  - `RaftFleetControl::stable_recovery_sources`;
+  - `admit_stable_recovery` and `stable_recovery_basis`;
+  - `prepare_stable_recovery_hold` and `acquire_stable_recovery_hold`;
+  - `verify_stable_recovery_archives`.
+
+  The staged intent then uses the existing `*_transition_recovery_*` calls
+  from barrier through retirement. The Docker operator exposes matching
+  `stable_*` steps.
+- **Not included.** There is no cancellation before the barrier. An admitted
+  stable recovery holds the Fleet slot until retirement.
 
 ## Affected owners
 

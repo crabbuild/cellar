@@ -10,6 +10,7 @@ pub(super) enum Disruption {
     Restart(maintenance::Record),
     Transition(managed_transitions::Record),
     Park(managed_park::Record),
+    Recovery(managed_recovery_admission::Record),
 }
 
 impl Disruption {
@@ -25,6 +26,13 @@ impl Disruption {
         if let Ok(record) = decode::<managed_park::Record>(managed_park::KIND, bytes, 4096) {
             return Ok(Self::Park(record));
         }
+        if let Ok(record) = decode::<managed_recovery_admission::Record>(
+            managed_recovery_admission::KIND,
+            bytes,
+            4096,
+        ) {
+            return Ok(Self::Recovery(record));
+        }
         Ok(Self::Transition(decode(
             managed_transitions::KIND,
             bytes,
@@ -38,6 +46,7 @@ impl Disruption {
             Self::Restart(record) => record.validate(catalog),
             Self::Transition(record) => record.validate(catalog),
             Self::Park(record) => record.validate(catalog),
+            Self::Recovery(record) => record.validate(catalog),
         }
     }
 
@@ -47,6 +56,7 @@ impl Disruption {
             Self::Restart(record) => record.request.operation,
             Self::Transition(record) => record.operation(),
             Self::Park(record) => record.operation(),
+            Self::Recovery(record) => record.operation(),
         }
     }
 
@@ -65,6 +75,7 @@ impl Disruption {
             Self::Restart(record) => record.mutation(),
             Self::Transition(record) => record.mutation(),
             Self::Park(record) => record.mutation(),
+            Self::Recovery(record) => record.mutation(),
         }
     }
 
@@ -74,6 +85,7 @@ impl Disruption {
             Self::Restart(record) => record.check_basis(snapshot),
             Self::Transition(record) => record.check_basis(snapshot),
             Self::Park(record) => record.check_basis(snapshot),
+            Self::Recovery(record) => record.check_basis(snapshot),
         }
     }
 }
@@ -95,6 +107,7 @@ impl FleetCatalog {
                 let key = match &record {
                     Disruption::Transition(record) => record.key(),
                     Disruption::Park(record) => record.key(),
+                    Disruption::Recovery(record) => record.key(),
                     _ => hex::encode(record.operation()),
                 };
                 let operation = self
@@ -116,6 +129,10 @@ impl FleetCatalog {
                     }
                     Disruption::Park(record) => {
                         self.confirm_managed_park(snapshot, record).await?;
+                    }
+                    Disruption::Recovery(record) => {
+                        self.confirm_managed_stable_recovery(snapshot, record)
+                            .await?;
                     }
                 }
                 Ok(Some(record))
@@ -145,6 +162,13 @@ impl FleetCatalog {
         }
         if matches!(record, Disruption::Park(_)) && authority != resources::Authority::ManagedPark {
             return Err(FleetCatalogError::Invalid("managed park authority"));
+        }
+        if matches!(record, Disruption::Recovery(_))
+            != (authority == resources::Authority::ManagedStableRecovery)
+        {
+            return Err(FleetCatalogError::Invalid(
+                "managed stable recovery authority",
+            ));
         }
         record.validate(self)?;
         record.check_basis(snapshot)?;
