@@ -72,7 +72,7 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
     let sources = control
         .stable_recovery_sources(&namespace, std::slice::from_ref(&group), TIMEOUT)
         .await?;
-    ensure!(sources.groups == [group.clone()]);
+    ensure!(sources.groups == std::slice::from_ref(&group));
     let operation = hex::encode([226; 16]);
     let request = RaftFleetStableRecoveryRequest {
         catalog_id: control.catalog_id().into(),
@@ -147,7 +147,7 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
 
     let basis = Box::pin(control.stable_recovery_basis(&namespace, &operation, TIMEOUT)).await?;
     ensure!(
-        basis.sources == [group.clone()]
+        basis.sources == std::slice::from_ref(&group)
             && basis.directory_digest == request.directory_digest
             && basis.admission_digest == admitted.admission_digest
     );
