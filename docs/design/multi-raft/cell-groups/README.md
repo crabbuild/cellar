@@ -324,6 +324,7 @@ deliverable, not those implementation or deployment gates.
 | `websocket-sessions.md` | Shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments |
 | `container-sessions.md` | Provider-owned process, port and egress sessions for shared-group containers, and their current admission refusal |
 | `stable-managed-recovery.md` | Zero-quorum recovery of stable managed groups under the Fleet `Recovery` slot |
+| `archive-verification-reuse.md` | Archive cut verification that reuses objects the node's own completed verification read, under its still-held coverage hold |
 | `auxiliary-apis.md` | Shared-group critical sections, HTML rewriting, abort timers, streams, Worker Loader, TCP sockets and facets, with delivery increments |
 
 The complete scope includes managed fleet integration, effect identity preservation

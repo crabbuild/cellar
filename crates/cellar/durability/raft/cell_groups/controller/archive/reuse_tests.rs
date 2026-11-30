@@ -60,3 +60,14 @@ fn admission_exhaustion_never_wraps_into_an_older_proof_cohort() {
     assert!(Eligibility::existing(u64::MAX).allows(final_admission));
     assert!(!Eligibility::existing(0).allows(final_admission));
 }
+
+#[test]
+fn coverage_built_from_retained_copies_never_proves_an_output() {
+    let mut admissions = Admissions::default();
+    let mut background = Eligibility::background();
+    let first = admissions.admit().unwrap();
+    assert!(!background.allows(first));
+    background.seal(admissions.current());
+    assert!(!background.allows(first));
+    assert!(!background.allows(admissions.admit().unwrap()));
+}

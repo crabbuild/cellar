@@ -624,6 +624,8 @@ def case(args, engine, report, family, mode, config, token):
             common += ['-e', f'CELLAR_PERF_OPERATION_DEADLINE_MS={args.operation_deadline_ms}']
         if args.sql_workers is not None and mode.startswith('raft-'):
             common += ['-e', f'CELLAR_PERF_SQL_WORKERS={args.sql_workers}']
+        if args.archive_reuse_bytes is not None and mode.startswith('raft-'):
+            common += ['-e', f'CELLAR_PERF_ARCHIVE_REUSE_BYTES={args.archive_reuse_bytes}']
         for i in range(1, 4):
             engine.call('volume', 'create', '--label', owner, prefix + f'-node{i}')
         if mode.startswith('raft-'):
@@ -778,6 +780,7 @@ def run(args):
     require(all(target.replace('::', '').replace('_', '').isalnum() for target in args.trace), 'invalid trace target')
     require(args.max_callbacks is None or 1 <= args.max_callbacks <= 7, 'invalid Raft callback slots')
     require(args.sql_workers is None or 1 <= args.sql_workers <= 4, 'invalid Raft SQL workers')
+    require(args.archive_reuse_bytes is None or 0 <= args.archive_reuse_bytes <= GIB, 'invalid archive reuse bank')
     require_family_modes(args.families, args.modes)
     require(args.entities is None or args.cells is None, 'choose --cells or --entities')
     if args.entities is None and args.cells is None:
@@ -824,6 +827,7 @@ def run(args):
                          'raft_max_parallel_apply':args.max_parallel_apply,
                          'raft_operation_deadline_ms':args.operation_deadline_ms,
                          'raft_sql_workers':args.sql_workers,
+                         'raft_archive_reuse_bytes':args.archive_reuse_bytes,
                          'continue_after_failure':args.continue_after_failure,
                          'seconds':args.seconds,'warmup_seconds':args.warmup,'repetitions':args.repetitions,'concurrency':args.concurrency},
               'compiler':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/raft-rustc.txt'),
@@ -872,6 +876,9 @@ if __name__ == '__main__':
     parser.add_argument('--max-parallel-apply', type=int, help='override concurrent group applies per Raft node (default: every group)')
     parser.add_argument('--operation-deadline-ms', type=int, help='override the Raft nodes\' actor operation deadline, 250-5000 ms (default: 5000)')
     parser.add_argument('--sql-workers', type=int, help='override Raft SQL worker threads per node, 1-4 (default: one)')
+    parser.add_argument('--archive-reuse-bytes', type=int,
+                        help='size the Raft nodes\' verified archive object reuse bank in bytes, at most 1 GiB; '
+                             '0 downloads every object for every verification (default: the node default)')
     parser.add_argument('--continue-after-failure', action='store_true',
                         help='diagnostic: keep running later windows after one fails; the case still fails')
     parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')

@@ -257,6 +257,20 @@ pub async fn run() -> Result<()> {
         );
         shared.controller.max_parallel_apply = parallel;
     }
+    // Matched experiments may size or disable archive verification's reuse
+    // of objects a node already verified, on the same executable. Zero makes
+    // every verification download its whole closure, as before reuse existed.
+    let archive = &mut shared
+        .archive
+        .as_mut()
+        .context("primitive archive options")?
+        .io;
+    if let Ok(value) = std::env::var("CELLAR_PERF_ARCHIVE_REUSE_BYTES") {
+        let bytes: usize = value.parse().context("CELLAR_PERF_ARCHIVE_REUSE_BYTES")?;
+        ensure!(bytes <= 1 << 30, "archive reuse bank must be at most 1 GiB");
+        archive.max_reused_bytes = bytes;
+    }
+    let (reuse_bytes, object_reuses) = (archive.max_reused_bytes, archive.max_object_reuses);
     // Matched overload experiments may shorten the actor operation deadline,
     // which bounds each public request and its binding calls.
     let operation_ms = match std::env::var("CELLAR_PERF_OPERATION_DEADLINE_MS") {
@@ -282,7 +296,8 @@ pub async fn run() -> Result<()> {
         "extentInventoryBytes":inventory.max_bytes,"extentInventoryRoots":inventory.max_roots,
         "extentWriterWorkspaces":inventory.max_workspaces,
         "maxCallbacks":shared.controller.max_callbacks,
-        "maxParallelApply":shared.controller.max_parallel_apply,"layout":layout.json(placement)});
+        "maxParallelApply":shared.controller.max_parallel_apply,
+        "archiveReuseBytes":reuse_bytes,"archiveObjectReuses":object_reuses,"layout":layout.json(placement)});
     let initialize = std::env::var("RAFT_INITIALIZE").as_deref() == Ok("1");
     ensure!(!initialize || i == 1, "initialization owner");
     raft_setup::prepare(

@@ -756,17 +756,41 @@ impl CellGroupArchiveRegistry {
     }
 
     pub(super) async fn referenced(&self, hold: &CellGroupArchiveHold) -> Result<Descriptor> {
+        Ok(self.referenced_anchored(hold, None).await?.0)
+    }
+
+    /// The held root and, from the same observation, whether `anchor` is held.
+    pub(super) async fn referenced_anchored(
+        &self,
+        hold: &CellGroupArchiveHold,
+        anchor: Option<&CellGroupArchiveHold>,
+    ) -> Result<(Descriptor, bool)> {
         if hold.registry != self.identity.id {
             return Err(CellGroupArchiveError::Conflict);
         }
-        self.load()
-            .await?
-            .0
+        let state = self.load().await?.0;
+        let root = state
             .holds
             .iter()
             .find(|h| *h == hold)
             .map(|h| h.root.clone())
-            .ok_or(CellGroupArchiveError::Expired)
+            .ok_or(CellGroupArchiveError::Expired)?;
+        Ok((root, self.holds(&state, anchor)))
+    }
+
+    /// Whether this registry state still holds `anchor`. Hold identities are
+    /// fresh registry revisions and are never reissued after retirement, so a
+    /// hold present in two observations was present at every moment between.
+    fn holds(&self, state: &State, anchor: Option<&CellGroupArchiveHold>) -> bool {
+        anchor.is_some_and(|anchor| {
+            anchor.registry == self.identity.id && state.holds.contains(anchor)
+        })
+    }
+
+    /// Per-group reuse of objects that this binding's completed verifications
+    /// read. Only the node controller's archive job holds one.
+    pub(in crate::raft::cell_groups) fn object_reuse(&self) -> super::ObjectReuse {
+        super::ObjectReuse::new(self.archive.reuse.clone())
     }
 
     /// A held historical root is insufficient when recovery must cover every

@@ -161,6 +161,7 @@ impl PreparedCellGroupArchivePublication {
                 Ok(CellGroupArchiveCoverage(Arc::new(Coverage {
                     hold,
                     verified: self.verified,
+                    reused: false,
                 })))
             })
             .await
@@ -171,6 +172,8 @@ impl PreparedCellGroupArchivePublication {
 struct Coverage {
     hold: CellGroupArchiveHold,
     verified: VerifiedCellGroupArchiveRecovery,
+    /// A retained copy from an earlier verification stood in for a download.
+    reused: bool,
 }
 
 /// Opaque physical-verification identity for scheduling. It grants no
@@ -263,6 +266,13 @@ impl CellGroupArchiveCoverage {
     pub fn marker(&self) -> &GroupManifest {
         self.0.verified.manifest().marker()
     }
+
+    /// Whether this verification used copies that an earlier verification of
+    /// the group read. Such coverage must not prove an S3 output: an output
+    /// needs a verification that read its whole closure itself.
+    pub(in crate::raft::cell_groups) fn reused_objects(&self) -> bool {
+        self.0.reused
+    }
 }
 
 impl CellGroupArchiveUpload {
@@ -297,7 +307,14 @@ impl CellGroupArchiveUpload {
                 // cannot return a graph or a publication capability.
                 let mut graph = Graph::new(self.max_objects());
                 let verified = self
-                    .verify_tail_recorded(domain, tails, reference, receiver, Some(&mut graph))
+                    .verify_tail_recorded(
+                        domain,
+                        tails,
+                        reference,
+                        receiver,
+                        Some(&mut graph),
+                        None,
+                    )
                     .await?;
                 // raft-rs emits these sets in hash iteration order. Compare
                 // the same validated canonical encoding used by archive replay;
@@ -368,6 +385,19 @@ impl CellGroupArchiveRegistry {
         tails: &CellGroupArchiveTailPool,
         receiver: CellGroupArchiveCheckpointReceiver,
     ) -> Result<CellGroupArchiveCoverage> {
+        self.reconcile_publication_reusing(domain, intent, tails, receiver, None)
+            .await
+    }
+
+    /// The node controller's reconciliation, verified as `verify_hold_reusing`.
+    pub(in crate::raft::cell_groups) async fn reconcile_publication_reusing(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        intent: &CellGroupArchiveIntent,
+        tails: &CellGroupArchiveTailPool,
+        receiver: CellGroupArchiveCheckpointReceiver,
+        reuse: Option<&super::ObjectReuse>,
+    ) -> Result<CellGroupArchiveCoverage> {
         let hold = domain
             .run(async {
                 let _io = self.archive.admit()?;
@@ -375,7 +405,8 @@ impl CellGroupArchiveRegistry {
             })
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)??;
-        self.verify_hold(domain, &hold, tails, receiver).await
+        self.verify_hold_reusing(domain, &hold, tails, receiver, reuse)
+            .await
     }
 
     /// Read only the exact held immutable root, independently recover all data,
@@ -387,34 +418,87 @@ impl CellGroupArchiveRegistry {
         tails: &CellGroupArchiveTailPool,
         receiver: CellGroupArchiveCheckpointReceiver,
     ) -> Result<CellGroupArchiveCoverage> {
+        self.verify_hold_reusing(domain, hold, tails, receiver, None)
+            .await
+    }
+
+    /// The node controller's verification of a hold it owns. With `reuse`,
+    /// objects that its own earlier completed verification of this group read
+    /// may stand in for downloads while that coverage's hold is present in
+    /// both registry observations below; the base is still received and every
+    /// entry replayed. Such coverage proves no S3 output.
+    pub(in crate::raft::cell_groups) async fn verify_hold_reusing(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        hold: &CellGroupArchiveHold,
+        tails: &CellGroupArchiveTailPool,
+        receiver: CellGroupArchiveCheckpointReceiver,
+        reuse: Option<&super::ObjectReuse>,
+    ) -> Result<CellGroupArchiveCoverage> {
         domain
             .run(async {
+                let mut attempt = reuse.and_then(super::ObjectReuse::attempt);
                 let io = self.archive.admit()?;
-                let descriptor = self.referenced(hold).await?;
-                let bytes = self.archive.get("roots", &descriptor.object, 8192).await?;
-                let root: Root = serde_json::from_slice(&bytes)
-                    .map_err(|_| CellGroupArchiveError::Invalid("held root encoding"))?;
-                if root.domain != ROOT_DOMAIN || root.marker != descriptor.marker {
-                    return Err(CellGroupArchiveError::Invalid("held root binding"));
+                let anchor = attempt.as_ref().and_then(|attempt| attempt.anchor());
+                let (descriptor, held) = self.referenced_anchored(hold, anchor).await?;
+                if let Some(attempt) = attempt.as_mut() {
+                    attempt.open(held);
                 }
-                drop(io);
-                let verified = self
-                    .archive
-                    .verify_tail(domain, tails, &root.tail, receiver)
-                    .await?;
-                if verified.manifest().marker() != &root.marker {
-                    return Err(CellGroupArchiveError::Invalid("held recovery cut"));
+                let reuse = attempt.as_ref();
+                let verified = async {
+                    let bytes = self
+                        .archive
+                        .read_verified(super::graph::Kind::Roots, &descriptor.object, 8192, reuse)
+                        .await?;
+                    let root: Root = serde_json::from_slice(&bytes)
+                        .map_err(|_| CellGroupArchiveError::Invalid("held root encoding"))?;
+                    if root.domain != ROOT_DOMAIN || root.marker != descriptor.marker {
+                        return Err(CellGroupArchiveError::Invalid("held root binding"));
+                    }
+                    drop(io);
+                    let verified = self
+                        .archive
+                        .verify_tail_recorded(domain, tails, &root.tail, receiver, None, reuse)
+                        .await?;
+                    if verified.manifest().marker() != &root.marker {
+                        return Err(CellGroupArchiveError::Invalid("held recovery cut"));
+                    }
+                    let _io = self.archive.admit()?;
+                    // A historical hold can retire concurrently with verification.
+                    // Only a newly selected publication may adopt command/upload
+                    // ownership; reading an older cut must not retire a live turn.
+                    self.pin_payloads(&verified, &descriptor, false).await?;
+                    // This observation follows every read above, including
+                    // each substituted copy.
+                    let anchor = reuse.and_then(|attempt| attempt.anchor());
+                    let (_, held) = self.referenced_anchored(hold, anchor).await?;
+                    if let Some(attempt) = reuse {
+                        attempt.close(held)?;
+                    }
+                    Ok(verified)
                 }
-                let _io = self.archive.admit()?;
-                // A historical hold can retire concurrently with verification.
-                // Only a newly selected publication may adopt command/upload
-                // ownership; reading an older cut must not retire a live turn.
-                self.pin_payloads(&verified, &descriptor, false).await?;
-                self.referenced(hold).await?;
-                Ok(CellGroupArchiveCoverage(Arc::new(Coverage {
-                    hold: hold.clone(),
-                    verified,
-                })))
+                .await;
+                match verified {
+                    Ok(verified) => {
+                        let reused = attempt
+                            .as_ref()
+                            .is_some_and(|attempt| attempt.substituted());
+                        if let Some(attempt) = attempt {
+                            attempt.commit(hold);
+                        }
+                        Ok(CellGroupArchiveCoverage(Arc::new(Coverage {
+                            hold: hold.clone(),
+                            verified,
+                            reused,
+                        })))
+                    }
+                    Err(error) => {
+                        if let Some(attempt) = &attempt {
+                            attempt.fail(&error);
+                        }
+                        Err(error)
+                    }
+                }
             })
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)?

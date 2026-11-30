@@ -31,10 +31,12 @@ pub use data_store::CellGroupArchiveStore;
 pub use fleet::VerifiedFleetGroupArchiveCoverage;
 mod collection;
 mod graph;
+mod object_reuse;
 mod objects;
 mod payloads;
 mod publication;
 pub use collection::{CellGroupArchiveCollectionLimits, CellGroupArchiveCollectionReport};
+pub(in crate::raft::cell_groups) use object_reuse::ObjectReuse;
 pub use publication::{CellGroupArchiveCoverage, PreparedCellGroupArchivePublication};
 pub(in crate::raft::cell_groups) use publication::{CoverageIdentity, CoverageUse};
 mod upload;
@@ -124,6 +126,15 @@ pub struct CellGroupArchiveLimits {
     /// Minimum shared-timer interval between quiet background archive turns.
     /// Foreground S3 waiters still wake immediately.
     pub background_interval_ms: u64,
+    /// Node-wide bytes of immutable archive objects that the node controller's
+    /// completed verifications may retain, so that a later verification of the
+    /// same group can use them instead of downloading them again. A copy is
+    /// used only while the hold of the coverage that read it remains in the
+    /// registry. Zero disables reuse.
+    pub max_reused_bytes: usize,
+    /// Consecutive verifications that may use one retained copy before the
+    /// object is read from the store again. Zero disables reuse.
+    pub max_object_reuses: u32,
 }
 
 impl Default for CellGroupArchiveLimits {
@@ -136,6 +147,8 @@ impl Default for CellGroupArchiveLimits {
             max_checkpoint_bytes: 256 * 1024 * 1024,
             io_timeout_ms: 10_000,
             background_interval_ms: 100,
+            max_reused_bytes: 128 * 1024 * 1024,
+            max_object_reuses: 16,
         }
     }
 }
@@ -148,6 +161,8 @@ impl CellGroupArchiveLimits {
             || !(64 * 1024..=1024 * 1024 * 1024).contains(&self.max_checkpoint_bytes)
             || !(1..=60_000).contains(&self.io_timeout_ms)
             || !(10..=60_000).contains(&self.background_interval_ms)
+            || self.max_reused_bytes as u64 > 16 << 30
+            || self.max_object_reuses > 1024
         {
             return Err(CellGroupArchiveError::Limit);
         }
@@ -239,6 +254,7 @@ pub struct CellGroupArchive {
     budget: Arc<Budget>,
     workspace: usize,
     payloads: Option<Arc<super::CellGroupPayloadPool>>,
+    reuse: object_reuse::ReuseBank,
 }
 
 /// Node-wide archive admission, shared by every group binding and both transfer
@@ -249,6 +265,7 @@ pub struct CellGroupArchivePool {
     budget: Arc<Budget>,
     workspace: usize,
     payloads: Option<Arc<super::CellGroupPayloadPool>>,
+    reuse: object_reuse::ReuseBank,
 }
 
 impl CellGroupArchivePool {
@@ -262,7 +279,14 @@ impl CellGroupArchivePool {
             budget: Budget::new(limits.max_retained_bytes, limits.max_operations),
             workspace,
             payloads: None,
+            reuse: object_reuse::ReuseBank::new(&limits),
         })
+    }
+
+    /// Bytes of verified objects currently retained or staged for reuse.
+    #[cfg(test)]
+    pub(crate) fn reused_bytes(&self) -> usize {
+        self.reuse.retained_bytes()
     }
 
     pub(crate) fn background_interval_ms(&self) -> u64 {
@@ -323,6 +347,7 @@ impl CellGroupArchivePool {
             budget: self.budget.clone(),
             workspace: self.workspace,
             payloads: self.payloads.clone(),
+            reuse: self.reuse.clone(),
         })
     }
 

@@ -300,6 +300,15 @@ executable; unset keeps one. Leader command execution runs on these threads, so
 additional workers let blocking file synchronization overlap within the unchanged
 one-CPU cgroup. The run profile records the value as `raft_sql_workers`.
 
+`--archive-reuse-bytes N` (0 to 1 GiB) sizes each Raft node's bank of archive
+objects that its own completed verifications read and may use again instead
+of downloading them, on the same executable. `0` makes every archive
+verification download its whole closure. Unset keeps the node default. The run
+profile records the value as `raft_archive_reuse_bytes`, and each node's
+initialization profile records the bank and its reuse limit as
+`archiveReuseBytes` and `archiveObjectReuses`. See
+[archive verification reuse](../../docs/design/multi-raft/cell-groups/archive-verification-reuse.md).
+
 For signed cell version refusals, use `--version-clock-trace` with Raft modes.
 The node log records the signed validity bounds and the verifier's wall-clock
 sample when time validation fails. It identifies whether the failure occurred
