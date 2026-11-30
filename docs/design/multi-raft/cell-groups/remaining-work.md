@@ -160,14 +160,14 @@ replaced. Its open items, in order:
    every cut it published or adopted. Adoption now reuses the objects that the
    node's previous verification of the group read
    ([design](archive-verification-reuse.md)). In 16 groups this removed about a
-   quarter of object GETs and two fifths of GET bytes, and the run with reuse
-   reached C16 without a fence, where both runs without it failed in C1
+   quarter of object GETs and two fifths of GET bytes
    ([record](progress.md#archive-adoption-reuses-verified-objects--2026-11-30)).
-   C16 now fails on deadlines: some creates and settle-phase completions miss
-   them. Publications still read every object, and upload confirmation,
-   registry, ownership and directory reads remain; reduce those next, for
-   example by not rereading the registry's immutable identity on every load,
-   or by adopting fewer cuts. In 256 groups, directory reads and per-group
+   Fences continue: of four runs, one with reuse reached C16 and failed there
+   on deadlines, while one with and one without reuse fenced in C1. Both
+   fences followed a RustFS stall on disk I/O with idle CPU, so find what
+   stalls the store's disk next. Publications still read every object, and
+   upload confirmation, registry, ownership and directory reads remain; the
+   registry's immutable identity reread on every load is one candidate. In 256 groups, directory reads and per-group
    archive ownership records were 58% of the requests instead. EventStream,
    cron, WebSocket and Container are still not driven:
    EventStream and cron need classes in further namespaces, and the harness's

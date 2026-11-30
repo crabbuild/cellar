@@ -266,6 +266,7 @@ three 1-vCPU / 2-GiB nodes and one 1-vCPU RustFS. Every run used the same image
 | A | off | Node 2 fenced in the C1 batch | 9.3 / — / 8.7 | 157 / — / 151 KiB | 1,667 ms |
 | B | off | A C1 create outlived its deadline | 10.1 / 9.5 / 9.6 | 171 / 169 / 171 KiB | 640 ms |
 | C | 128 MiB | C1 and C4 passed; C16 failed on deadlines, no fence | 10.9 / 6.8 / 7.4 | 96 / 89 / 89 KiB | 830 ms |
+| D | 384 MiB | All three nodes fenced in the C1 batch | — | — | 1,671 ms |
 
 Runs that stop in different phases are not directly comparable: later batches
 hold up to four times as many cells, so each checkpoint is larger. Within run
@@ -276,3 +277,7 @@ Adoptions used copies for about three quarters of their objects through C4,
 and for about half during C16, when followed groups outgrew the 128 MiB bank.
 The remaining reads are publications, which still read every object, upload
 confirmation reads, and registry, ownership and directory reads.
+
+Reuse does not settle the node-lease fences. A and D fenced, without and with
+reuse; in both, RustFS was stalled on disk I/O with idle CPU while renewals
+waited.

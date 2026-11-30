@@ -26566,6 +26566,7 @@ case start). No release, CG-17 or throughput gate is accepted by this record.
 | A `b2a63c59ac76` | off | fenced / — / — | Node 2 self-fenced during the C1 batch |
 | B `32672bbfa6bb` | off | ✗ 2.95 (1,233) / — / — | Create 469 outlived its 5 s deadline |
 | C `7e517b9e7f7b` | 128 MiB | 3.47 (590) / 4.32 (1,953) / 5.69 (3,570) ✗ | C16 batch failed, no fence |
+| D `4c98cd6b631f` | 384 MiB | fenced / — / — | All three nodes self-fenced during the C1 batch |
 
 - **A.** Setup and the C1 read window passed. All three nodes' renewals reached
   their 1,666 ms bound within 2 s of each other (18:42:30–32Z); node 2's
@@ -26580,6 +26581,12 @@ case start). No release, CG-17 or throughput gate is accepted by this record.
   and 132 acknowledged instances had not completed by the settle deadline.
   Across about 1,400 renewals per node, none exceeded 830 ms, and no node
   fenced.
+- **D.** The C1 read window passed. During the C1 batch, all three nodes'
+  renewals timed out within 3 s of each other (19:25:00–03Z) and every node
+  self-fenced. In the five seconds before, RustFS used 1–2% of its CPU with
+  82–99% I/O pressure: it was stalled on its disk, and the nodes were idle
+  waiting for it. A ended the same way, with RustFS I/O pressure reaching
+  100%. No node counters survived D's fence.
 
 In B and C, no instance completed with a wrong value and no step ran twice.
 No run replaced a create with an unknown outcome.
@@ -26605,7 +26612,7 @@ that stood in for a download is a GET the previous design made:
 | 3 | 70,742, 1.98 GB | 35,444, 0.56 GB | 26% | 45% | 10.0 |
 
 Through C4, adoptions used copies for about three quarters of the objects they
-needed. During C16 that fell to about half: a followed group's closure reached
+needed, as did D's adoptions during its C1 batch. During C16 that fell to about half: a followed group's closure reached
 about 22 MB, so the followed groups needed about 245 MB, beyond the 128 MiB
 bank. Node 1 led six of the 16 groups and the others five, so it published and
 uploaded most. Archive throughput was the same with and without reuse: about
@@ -26623,10 +26630,11 @@ uploaded most. Archive throughput was the same with and without reuse: about
    rest. The registry reads its immutable identity object on every load, and
    followers adopt every published cut; both are candidates for the next cut
    in requests.
-3. **No fence in the run with reuse.** The run without reuse that reached the
-   C1 batch fenced as in the earlier records, and the run with reuse reached
-   C16 with no renewal above 830 ms. With one repetition each on a shared
-   host, this is consistent with lower store load, not proof of it.
+3. **Fencing is not settled.** Two of the four runs fenced during the C1 batch,
+   A without reuse and D with it, and C reached C16 without a fence. Both
+   fences followed a RustFS stall on disk I/O while its CPU was idle, which
+   fewer GETs do not remove. The lease shares that store and its disk with
+   every archive and data request; investigate the store's I/O stalls next.
 4. **C16 still fails on throughput.** Its creates and settle-phase completions
    miss their deadlines as in wfdiag1, without a fence.
 
