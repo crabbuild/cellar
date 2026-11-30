@@ -400,18 +400,23 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
     """Arm exactly one durable alarm per cell, then observe every firing once.
 
     Arming is closed-loop; completion is verified independently by reading each
-    cell's committed firing ledger. An unknown arm outcome stops its worker and
-    keeps the window unqualified; it is never replaced with a fresh label.
-    Each probe also reports the cell's next due time and retry counters, so a
-    late alarm shows whether it waited out a backoff or a lease, or stayed due.
+    cell's committed firing ledger. A definitely refused arm never installed
+    its alarm, so the same label is resent to the same ingress until the arming
+    deadline; one still refused then is listed as refused. An unknown arm
+    outcome stops its worker and keeps the window unqualified; it is never
+    replaced with a fresh label. Each probe also reports the cell's next due
+    time and retry counters, so a late alarm shows whether it waited out a
+    backoff or a lease, or stayed due.
     """
     remaining = collections.deque(range(entities))
     lock = threading.Lock()
     barrier = threading.Barrier(concurrency + 1)
+    arm_deadline = [0.0]
 
     def worker(worker_id):
         client = Client(hosts, token)
         attempts, successful, failures, armed = [], [], [], {}
+        refusals, refused = [], []
         barrier.wait()
         try:
             while True:
@@ -420,26 +425,47 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
                         break
                     entity = remaining.popleft()
                 label = f'{prefix}.{entity}'
-                entered = time.monotonic_ns()
-                try:
-                    reply = client.request(worker_id + entity, 'arm',
-                                           {'entity': entity, 'label': label, 'after_ms': ALARM_DELAY_MS})
-                    require(reply is True, 'alarm arm was not acknowledged')
-                    elapsed = (time.monotonic_ns() - entered) // 1000
-                    successful.append(elapsed)
-                    attempts.append(elapsed)
-                    armed[entity] = label
-                except Exception as error:
-                    attempts.append((time.monotonic_ns() - entered) // 1000)
-                    failures.append({'worker': worker_id, 'entity': entity, 'label': label,
-                                     'error': str(error), 'mutation_outcome': 'unconfirmed'})
+                # Latency runs from the first try, so refused tries and their
+                # backoff remain part of the arm they delayed.
+                entered = tried = time.monotonic_ns()
+                tries, outcome = 0, None
+                while outcome is None:
+                    try:
+                        reply = client.request(worker_id + entity, 'arm',
+                                               {'entity': entity, 'label': label, 'after_ms': ALARM_DELAY_MS})
+                        require(reply is True, 'alarm arm was not acknowledged')
+                        outcome = 'armed'
+                    except Exception as error:
+                        finished = time.monotonic_ns()
+                        if isinstance(error, Refused):
+                            refusals.append((finished - tried) // 1000)
+                            tries += 1
+                            if time.monotonic() < arm_deadline[0]:
+                                time.sleep(backoff(tries))
+                                tried = time.monotonic_ns()
+                                continue
+                            outcome = 'refused'
+                            refused.append({'worker': worker_id, 'entity': entity, 'label': label,
+                                            'tries': tries, 'error': str(error)})
+                        else:
+                            outcome = 'failed'
+                            attempts.append((finished - entered) // 1000)
+                            failures.append({'worker': worker_id, 'entity': entity, 'label': label,
+                                             'error': str(error), 'mutation_outcome': 'unconfirmed'})
+                if outcome != 'armed':
                     break
+                elapsed = (time.monotonic_ns() - entered) // 1000
+                successful.append(elapsed)
+                attempts.append(elapsed)
+                armed[entity] = label
         finally:
             client.close()
-        return attempts, successful, failures, armed
+        return attempts, successful, failures, armed, refusals, refused
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = [executor.submit(worker, i) for i in range(concurrency)]
         start = time.monotonic()
+        # Refused arms are resent within the bound the firing probes get.
+        arm_deadline[0] = start + 60 + entities * 0.05
         barrier.wait()
         results = [future.result() for future in futures]
     armed_seconds = time.monotonic() - start
@@ -447,9 +473,13 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
     successful = [latency for result in results for latency in result[1]]
     errors = [error for result in results for error in result[2]]
     armed = {entity: label for result in results for entity, label in result[3].items()}
+    refusals = [latency for result in results for latency in result[4]]
+    refused = [arm for result in results for arm in result[5]]
+    # As in a write window, a refused try is not an attempt and keeps its latency.
     row = {'phase': 'alarm', 'prefix': prefix, 'concurrency': concurrency, 'entities': entities,
            'alarm_delay_ms': ALARM_DELAY_MS, 'attempts': len(attempts), 'successful_requests': len(successful),
-           'errors': errors, 'elapsed_seconds': armed_seconds,
+           'refusals': len(refusals), 'refusal_latency_us': refusals, 'refusal_latency': latency_summary(refusals),
+           'refused_arms': refused, 'errors': errors, 'elapsed_seconds': armed_seconds,
            'requests_per_second': len(successful) / armed_seconds if armed_seconds > 0 else 0.0,
            'attempt_latency_us': attempts, 'success_latency_us': successful,
            'attempt_latency': latency_summary(attempts), 'success_latency': latency_summary(successful),
@@ -549,6 +579,7 @@ def alarm_batch(hosts, token, entities, prefix, concurrency):
         require(not row['missing_alarms'] and not row['duplicate_alarms'] and not row['pending_alarms'],
                 'alarm firing ledger differs from armed alarms')
         require(not errors, 'request failures retained; this window is not qualified')
+        require(not refused, 'an alarm arm was still refused at the arming deadline')
         require(len(armed) == entities, 'not every cell armed its alarm')
         row['verified'] = True
     except Exception as error:
