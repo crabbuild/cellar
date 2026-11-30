@@ -178,6 +178,8 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
           rustup default "$RUST_VERSION"
+          # rust-toolchain.toml overrides that default; both must name RUST_VERSION.
+          rustc --version | tee /dev/stderr | grep -qF "rustc $RUST_VERSION "
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
