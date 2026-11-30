@@ -88,7 +88,9 @@ now exist; the managed and unmanaged scenario drivers at 256 cells, four groups
 and five nodes do not. The unmanaged Docker node serves three fixed cells in one
 group, and the managed drill covers three cells in up to two groups. Managed
 disaster recovery also needs SDK work first: it resolves only an interrupted
-split or merge, so a stable managed group has no recovery entry point. Historical
+split or merge, so a stable managed group has no recovery entry point. The
+[stable managed-group recovery design](stable-managed-recovery.md) defines that
+work. Historical
 DONE-task evidence custody must also be restored or the unchanged gates rerun.
 Full plan validation refuses the unavailable CG-01 record first, but none of the
 13 recorded DONE-task evidence paths is present in the development machine's
