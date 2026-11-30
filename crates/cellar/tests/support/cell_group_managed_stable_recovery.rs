@@ -1,0 +1,244 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! CG-13 zero-quorum recovery of a stable managed group. No transition owns
+//! the group, so the operator admits a Fleet `Recovery` slot for an exact
+//! selection; the shared managed recovery stages then fence, restore, settle
+//! and retire it.
+use super::*;
+use cellar::sdk::fleet_operations::{
+    RaftFleetStableRecoveryRequest, RaftFleetTransitionGroup as Group,
+};
+
+const PRINCIPAL: &str = "stable-recovery-operator";
+
+/// Erase every voter of a stable managed group after an S3 tail, then restore
+/// every cell with its receipts on fresh identities through the stable path.
+pub(crate) fn qualify(
+    rooted: bool,
+    store: Arc<fault::Store>,
+) -> futures_util::future::LocalBoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        let first = Fixture::with_store(rooted, counter_class()?, store).await?;
+        let mut cluster = Box::pin(ManagedCluster::start_with_applications(
+            first,
+            &[],
+            ArchiveSetup::Initialized,
+            false,
+            None,
+            FirstGroupSetup::Normal,
+        ))
+        .await?;
+        for root in &mut cluster.roots {
+            root.disable_cleanup(true);
+            eprintln!("retained stable recovery disk: {}", root.path().display());
+        }
+        let result = Box::pin(exercise(&mut cluster, rooted)).await;
+        // The fence owns and erases the original voters. Join whatever remains.
+        let shutdown = close(std::mem::take(&mut cluster.nodes), &cluster.hosts, None).await;
+        cluster.fixtures[0].domain.shutdown().await;
+        result?;
+        shutdown
+    })
+}
+
+async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
+    let seeded = Box::pin(seed_cells(&cluster.hosts, cluster.history)).await?;
+    let history = cluster.history;
+    let voters = &cluster.hosts[..3];
+    let host = &voters[leader(voters, history).await?];
+    let handle = host.cell(seeded.cells[0].clone())?;
+    let tail = handle
+        .command(
+            &handle.contract("Add")?,
+            0i64.to_be_bytes().to_vec(),
+            CommandOptions {
+                durability: Durability::S3,
+                ..CommandOptions::new(CommandId::new(ClientId::new([201; 16])?, 1)?, seeded.retry)
+            },
+        )
+        .await
+        .context("acknowledge an S3 tail before the disaster")?;
+    ensure!(tail.result == 7i64.to_be_bytes() && tail.durability == Durability::S3);
+
+    let fixture = &cluster.fixtures[0];
+    let domain = &fixture.domain;
+    let directory = cluster.directory.clone();
+    let namespace = hex::encode(history.namespace.bytes());
+    let control = RaftFleetControl::new(domain, fixture.catalog.clone(), vec![directory.clone()])?;
+    let group = Group {
+        group_id: hex::encode(history.group.bytes()),
+        incarnation_id: hex::encode(history.incarnation.bytes()),
+    };
+    let sources = control
+        .stable_recovery_sources(&namespace, std::slice::from_ref(&group), TIMEOUT)
+        .await?;
+    ensure!(sources.groups == [group.clone()]);
+    let operation = hex::encode([226; 16]);
+    let request = RaftFleetStableRecoveryRequest {
+        catalog_id: control.catalog_id().into(),
+        namespace_id: namespace.clone(),
+        operation_id: operation.clone(),
+        request_id: hex::encode([227; 16]),
+        expected_revision: sources.fleet_revision,
+        directory_digest: sources.directory_digest.clone(),
+        groups: sources.groups.clone(),
+    };
+    let stale = RaftFleetStableRecoveryRequest {
+        directory_digest: hex::encode([99; 32]),
+        ..request.clone()
+    };
+    let refused =
+        Box::pin(control.admit_stable_recovery(PRINCIPAL, &namespace, &stale, TIMEOUT)).await;
+    ensure!(
+        matches!(refused, Err(ref failure) if failure.code == RaftFleetFailureCode::Conflict),
+        "a stale directory root was admitted: {refused:?}"
+    );
+    let before = fixture.catalog.read(TIMEOUT).await?;
+    ensure!(before.revision() == sources.fleet_revision && !before.disruption_held());
+
+    // A lost admission response is reconciled by an exact retry from a cold
+    // controller. It never admits a second record.
+    fixture
+        .store
+        .fail_fleet_confirmation
+        .store(true, Ordering::Release);
+    let unknown =
+        Box::pin(control.admit_stable_recovery(PRINCIPAL, &namespace, &request, TIMEOUT)).await;
+    ensure!(
+        matches!(unknown, Err(ref failure) if failure.code == RaftFleetFailureCode::Unavailable),
+        "lost admission confirmation: {unknown:?}"
+    );
+    ensure!(!fixture
+        .store
+        .fail_fleet_confirmation
+        .load(Ordering::Acquire));
+    let (fresh_catalog, fresh_directory) = reopen_merge_controller(fixture).await?;
+    let fresh = RaftFleetControl::new(domain, fresh_catalog, vec![fresh_directory])?;
+    let admitted =
+        Box::pin(fresh.admit_stable_recovery(PRINCIPAL, &namespace, &request, TIMEOUT)).await?;
+    ensure!(admitted.applied_revision == before.revision() + 1);
+    let replayed =
+        Box::pin(control.admit_stable_recovery(PRINCIPAL, &namespace, &request, TIMEOUT)).await?;
+    ensure!(replayed == admitted);
+    let changed = RaftFleetStableRecoveryRequest {
+        request_id: hex::encode([228; 16]),
+        ..request.clone()
+    };
+    let conflict =
+        Box::pin(control.admit_stable_recovery(PRINCIPAL, &namespace, &changed, TIMEOUT)).await;
+    ensure!(
+        matches!(conflict, Err(ref failure) if failure.code == RaftFleetFailureCode::PayloadConflict),
+        "a changed retry was admitted: {conflict:?}"
+    );
+    let current = fixture.catalog.read(TIMEOUT).await?;
+    ensure!(current.disruption_held() && current.revision() == admitted.applied_revision);
+    let competing = RaftFleetStableRecoveryRequest {
+        operation_id: hex::encode([229; 16]),
+        request_id: hex::encode([230; 16]),
+        expected_revision: current.revision(),
+        ..request.clone()
+    };
+    let blocked =
+        Box::pin(control.admit_stable_recovery(PRINCIPAL, &namespace, &competing, TIMEOUT)).await;
+    ensure!(
+        matches!(blocked, Err(ref failure) if failure.code == RaftFleetFailureCode::Blocked),
+        "a second disruption was admitted: {blocked:?}"
+    );
+
+    let basis = Box::pin(control.stable_recovery_basis(&namespace, &operation, TIMEOUT)).await?;
+    ensure!(
+        basis.sources == [group.clone()]
+            && basis.directory_digest == request.directory_digest
+            && basis.admission_digest == admitted.admission_digest
+    );
+    let foreign =
+        Box::pin(control.prepare_stable_recovery_hold("foreign-operator", &basis, &group, TIMEOUT))
+            .await;
+    ensure!(matches!(foreign, Err(ref failure) if failure.code == RaftFleetFailureCode::Forbidden));
+    let mut holds = Vec::new();
+    for source in &basis.sources {
+        let intent =
+            Box::pin(control.prepare_stable_recovery_hold(PRINCIPAL, &basis, source, TIMEOUT))
+                .await?;
+        holds.push(
+            Box::pin(
+                control.acquire_stable_recovery_hold(PRINCIPAL, &basis, source, &intent, TIMEOUT),
+            )
+            .await?,
+        );
+    }
+    let limits = CellGroupArchiveTailLimits {
+        max_operations: 2,
+        max_retained_bytes: 2 * CellGroupArchiveTailLimits::default().max_retained_bytes,
+        ..Default::default()
+    };
+    let workspace = tempfile::tempdir()?;
+    let verifier =
+        crate::managed_fixture::verifier::open(fixture, workspace.path(), rooted, limits).await?;
+    let recovery_control =
+        control.with_transition_preparer(verifier, preparation::recovery_pool()?);
+    let missing = Box::pin(recovery_control.verify_stable_recovery_archives(
+        PRINCIPAL,
+        &basis,
+        Vec::new(),
+        TIMEOUT,
+    ))
+    .await;
+    ensure!(matches!(missing, Err(ref failure) if failure.code == RaftFleetFailureCode::Conflict));
+    let verified = Box::pin(recovery_control.verify_stable_recovery_archives(
+        PRINCIPAL,
+        &basis,
+        holds.clone(),
+        TIMEOUT,
+    ))
+    .await?;
+    ensure!(verified.stable_basis() == Some(&basis) && verified.transition_basis().is_none());
+    ensure!(verified.archives().len() == 1 && verified.required_voter_lineages().len() == 3);
+    let manifest = verified.archives()[0].recovery().manifest();
+    for cell in &seeded.cells {
+        let (leaf, _) = manifest
+            .pin_cell(&cell.cell)
+            .context("selected stable cell")?;
+        ensure!(leaf.version.history == *cell);
+    }
+    let renamed = Box::pin(recovery_control.stage_transition_recovery_intent(
+        PRINCIPAL,
+        &hex::encode([231; 16]),
+        &verified,
+        TIMEOUT,
+    ))
+    .await;
+    ensure!(
+        renamed.is_err(),
+        "a stable intent must use its admitted operation: {renamed:?}"
+    );
+    let intent = Box::pin(
+        recovery_control
+            .stage_transition_recovery_intent(PRINCIPAL, &operation, &verified, TIMEOUT),
+    )
+    .await?;
+    ensure!(
+        intent.is_stable()
+            && intent.transition().is_none()
+            && intent.owner_operation() == [226; 16]
+            && intent.archive_holds() == holds.as_slice()
+    );
+    drop(recovery_control);
+    domain.blocking(move || workspace.close())?.await??;
+    let routed = seeded.cells.iter().cloned().zip([7i64, 11]).collect();
+    Box::pin(recover_selected(
+        cluster,
+        &directory,
+        SelectedDisasterRecovery {
+            intent,
+            principal: PRINCIPAL.into(),
+            routed,
+            receipts: seeded.receipts,
+            value_delta: 0,
+            tail: Some(tail),
+            publication: None,
+        },
+        rooted,
+    ))
+    .await
+}

@@ -1,13 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Catalog-required voter lineages for a managed transition fence.
+//! Catalog-required voter lineages for a managed recovery fence.
 use super::*;
 use crate::raft::{
     catalog::{ManagedTransitionRecoverySelection, RangeDirectory},
     cell_groups::CellGroupArchiveCoverage,
 };
 use cellar_logic::{
-    cell_group::GroupHistory,
+    cell_group::{GroupHistory, GroupRoute},
     consensus::{DiskLineage, IncarnationId, MemberId, NodeId},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,7 +66,26 @@ impl FleetCatalog {
         &self,
         snapshot: &FleetSnapshot,
         directory: &RangeDirectory,
-        selection: &ManagedTransitionRecoverySelection,
+        selection: &'a ManagedTransitionRecoverySelection,
+        archives: impl Iterator<Item = &'a CellGroupArchiveCoverage>,
+    ) -> Result<Vec<FleetRecoveryVoterLineage>> {
+        self.recovery_voter_lineages(
+            snapshot,
+            directory,
+            selection.parents.iter().chain(&selection.children),
+            archives,
+        )
+        .await
+    }
+
+    /// Collect the initial members, retained archive memberships and
+    /// permanent movement admissions of every selected history from one
+    /// exact Fleet root. A stable selection covers only its own groups.
+    pub(super) async fn recovery_voter_lineages<'a>(
+        &self,
+        snapshot: &FleetSnapshot,
+        directory: &RangeDirectory,
+        routes: impl Iterator<Item = &'a GroupRoute>,
         archives: impl Iterator<Item = &'a CellGroupArchiveCoverage>,
     ) -> Result<Vec<FleetRecoveryVoterLineage>> {
         let mut nodes = BTreeMap::new();
@@ -79,7 +98,7 @@ impl FleetCatalog {
             required: BTreeSet::new(),
         };
         let mut groups = BTreeMap::new();
-        for route in selection.parents.iter().chain(&selection.children) {
+        for route in routes {
             let binding = self.binding(&route.history)?;
             let key = binding
                 .key()

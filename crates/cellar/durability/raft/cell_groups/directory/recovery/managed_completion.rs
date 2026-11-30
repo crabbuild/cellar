@@ -22,8 +22,7 @@ const LIMIT: usize = 4096;
 pub(super) struct Record {
     namespace: [u8; 32],
     operation: [u8; 16],
-    transition: [u8; 16],
-    transition_plan: [u8; 32],
+    owner: ManagedRecoveryOwner,
     intent: [u8; 32],
     pub(super) plan: [u8; 32],
     seeds: [u8; 32],
@@ -39,8 +38,7 @@ impl Record {
         input: &ManagedRecoveryPublicationInput<'_>,
         publication: [u8; 32],
     ) -> bool {
-        self.transition == input.transition.bytes()
-            && self.transition_plan == input.transition_plan
+        self.owner == input.owner
             && self.intent == input.intent
             && self.plan == input.plan
             && self.seeds == input.seeds
@@ -68,22 +66,52 @@ impl RangeDirectory {
         {
             return Err(CatalogError::Corrupt("managed recovery serving receipt"));
         }
-        let transition = ProposalId::new(selected.transition)
-            .map_err(|_| CatalogError::Corrupt("managed recovery transition identity"))?;
+        let owner = ProposalId::new(selected.owner.operation())
+            .map_err(|_| CatalogError::Corrupt("managed recovery owner identity"))?;
         if view
             .head
             .recovery
             .as_deref()
-            .is_some_and(|lock| lock.owns_transition(transition))
+            .is_some_and(|lock| lock.owned_by(owner))
         {
             return Err(CatalogError::Corrupt(
                 "managed recovery release still fenced",
             ));
         }
         let digest = record::digest(&bytes);
-        self.verify_recovered_transition(&view.head, transition, selected.transition_plan, digest)
+        self.verify_recovery_completion(&view.head, &selected.owner, operation, digest)
             .await?;
         Ok(Some((selected, digest)))
+    }
+
+    /// A transition recovery supersedes its transition journal with the exact
+    /// completion. A stable recovery owns no transition; its rooted completion
+    /// receipt is the only selection of the replacement histories.
+    async fn verify_recovery_completion(
+        &self,
+        head: &wire::Head,
+        owner: &ManagedRecoveryOwner,
+        recovery: ProposalId,
+        completion: [u8; 32],
+    ) -> Result<(), CatalogError> {
+        if let Some((transition, plan)) = owner.transition() {
+            let transition = ProposalId::new(transition)
+                .map_err(|_| CatalogError::Corrupt("managed recovery transition identity"))?;
+            return self
+                .verify_recovered_transition(head, transition, plan, completion)
+                .await;
+        }
+        if owner.operation() != recovery.bytes() {
+            return Err(CatalogError::Corrupt("stable recovery completion owner"));
+        }
+        let bytes = Index::new(self)
+            .lookup(head.operations, &completion_key(recovery))
+            .await?
+            .ok_or(CatalogError::Corrupt("missing stable recovery completion"))?;
+        if record::digest(&bytes) != completion {
+            return Err(CatalogError::Corrupt("stable recovery completion"));
+        }
+        Ok(())
     }
 
     pub(crate) async fn observe_released_managed_recovery_completion(
@@ -115,7 +143,7 @@ impl RangeDirectory {
     pub(crate) async fn check_managed_recovery_retirement(
         &self,
         recovery: ProposalId,
-        transition: ProposalId,
+        owner: ManagedRecoveryOwner,
         intent: [u8; 32],
         completion: [u8; 32],
         old_routes: &[GroupRoute],
@@ -126,10 +154,7 @@ impl RangeDirectory {
                 .managed_recovery_serving_record(&view, recovery)
                 .await?
                 .ok_or(CatalogError::Fenced)?;
-            if release.transition != transition.bytes()
-                || release.intent != intent
-                || digest != completion
-            {
+            if release.owner != owner || release.intent != intent || digest != completion {
                 return Err(CatalogError::Fenced);
             }
             for route in old_routes {
@@ -164,8 +189,7 @@ impl RangeDirectory {
             let selected = Record {
                 namespace: self.namespace.root_digest,
                 operation: operation.bytes(),
-                transition: input.transition.bytes(),
-                transition_plan: input.transition_plan,
+                owner: input.owner,
                 intent: input.intent,
                 plan: input.plan,
                 seeds: input.seeds,
@@ -196,7 +220,7 @@ impl RangeDirectory {
 
             let authority = ManagedRecoveryPublication::new(input);
             authority.check_published(self, &view, &publication).await?;
-            let key = format!("recovery-completion/{}", hex::encode(operation.bytes()));
+            let key = completion_key(operation);
             let index = Index::new(self);
             let existing = index.lookup(view.head.operations, &key).await?;
             if let Some(existing) = &existing {
@@ -205,13 +229,8 @@ impl RangeDirectory {
                         "managed recovery completion changed",
                     ));
                 }
-                self.verify_recovered_transition(
-                    &view.head,
-                    input.transition,
-                    selected.transition_plan,
-                    completion,
-                )
-                .await?;
+                self.verify_recovery_completion(&view.head, &input.owner, operation, completion)
+                    .await?;
             }
             if let Some((_, domain, archives)) = release {
                 if existing.is_none() {
@@ -255,13 +274,21 @@ impl RangeDirectory {
             for birth in input.births {
                 self.open_historical_birth(birth.route()).await?;
             }
-            self.supersede_transition_for_recovery(
-                &mut view.head,
-                input.transition,
-                selected.transition_plan,
-                completion,
-            )
-            .await?;
+            if let Some((transition, plan)) = input.owner.transition() {
+                let transition = ProposalId::new(transition)
+                    .map_err(|_| CatalogError::Corrupt("managed recovery transition identity"))?;
+                self.supersede_transition_for_recovery(
+                    &mut view.head,
+                    transition,
+                    plan,
+                    completion,
+                )
+                .await?;
+            } else if self.transition_active(&view.head).await?.is_some() {
+                // The stable barrier refused an owning transition, and the lock
+                // has refused every topology mutation since.
+                return Err(CatalogError::Corrupt("stable recovery under a transition"));
+            }
             view.head.operations = index
                 .update(view.head.operations, &key, Some(bytes.clone()), 0)
                 .await?;
@@ -271,13 +298,8 @@ impl RangeDirectory {
                 return Err(CatalogError::Unconfirmed);
             }
             authority.check_selected(self, &after, &publication).await?;
-            self.verify_recovered_transition(
-                &after.head,
-                input.transition,
-                selected.transition_plan,
-                completion,
-            )
-            .await?;
+            self.verify_recovery_completion(&after.head, &input.owner, operation, completion)
+                .await?;
             Ok(completion)
         })
         .await
@@ -286,4 +308,8 @@ impl RangeDirectory {
 
 fn serving_key(operation: ProposalId) -> String {
     format!("recovery-serving/{}", hex::encode(operation.bytes()))
+}
+
+fn completion_key(operation: ProposalId) -> String {
+    format!("recovery-completion/{}", hex::encode(operation.bytes()))
 }

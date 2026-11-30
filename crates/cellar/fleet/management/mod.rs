@@ -65,6 +65,10 @@ pub use raft::{
     RaftFleetVerificationBlocker, RaftFleetVerificationReason, RaftFleetVerificationStage,
     RaftFleetVerifiedTransitionRecovery, RaftFleetWakeStatus,
 };
+pub use raft::{
+    RaftFleetStableRecoveryAdmission, RaftFleetStableRecoveryBasis, RaftFleetStableRecoveryRequest,
+    RaftFleetStableRecoverySources,
+};
 pub use raft_stop::{RaftStopHandoff, RaftStopOwners, RaftStopProof};
 mod routing;
 mod workflows;

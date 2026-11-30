@@ -30,6 +30,11 @@ mod managed_source_settlement;
 mod managed_transition_capacity;
 mod managed_transition_execution;
 pub(crate) use managed_transition_execution::ManagedTransitionExecution;
+mod managed_recovery_admission;
+pub use managed_recovery_admission::FleetStableRecoveryAdmission;
+pub(crate) use managed_recovery_admission::{
+    ManagedRecoveryPermit, ManagedStableRecoveryObservation,
+};
 mod managed_recovery_fence;
 pub(crate) use managed_recovery_fence::PreparedManagedRecoveryFence;
 pub use managed_recovery_fence::{
@@ -264,6 +269,12 @@ impl FleetSnapshot {
 
     pub fn replica_separation(&self) -> FleetReplicaSeparation {
         self.head.replica_separation
+    }
+
+    /// True while a planned offline operation holds the rooted disruption
+    /// slot. This observation grants no lifecycle authority.
+    pub fn disruption_held(&self) -> bool {
+        self.head.disruption.is_some()
     }
 }
 
@@ -534,6 +545,8 @@ impl FleetCatalog {
         }
         Box::pin(self.check_managed_transition_mutation(snapshot, mutation, movement)).await?;
         self.check_park_mutation(snapshot, mutation, movement)
+            .await?;
+        self.check_stable_recovery_mutation(snapshot, mutation, movement)
             .await?;
         self.check_failure_recovery_mutation(snapshot, mutation, movement)
             .await?;
