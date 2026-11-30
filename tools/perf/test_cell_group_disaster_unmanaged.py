@@ -93,10 +93,11 @@ class Identities(unittest.TestCase):
         self.assertEqual(unmanaged.source_history(2), '32' * 16 + ':' + '42' * 16)
         self.assertEqual(unmanaged.restored_history(0), '60' * 16 + ':' + '68' * 16)
 
-    def test_the_unmanaged_stable_and_unpublished_drivers_are_registered(self):
+    def test_every_unmanaged_driver_is_registered(self):
         with patch.dict(disaster.DRIVERS, clear=True):
             disaster.register_drivers()
-            self.assertEqual({'unmanaged-reclaimed', 'unmanaged-unpublished'} - set(disaster.DRIVERS), set())
+            self.assertEqual({spec['name'] for spec in disaster.SCENARIOS if spec['namespace'] == 'unmanaged'},
+                             set(disaster.DRIVERS))
 
 
 if __name__ == '__main__':
@@ -106,13 +107,16 @@ if __name__ == '__main__':
 class Model:
     """In-memory voters speaking the cg13 control protocol, for orchestration tests."""
 
-    def __init__(self, groups):
+    def __init__(self, groups, children=()):
         self.groups = groups  # history -> {'cells': [...], 'slots': [...], 'generation': n}
+        self.children = list(children)  # split children of group 0: (history, cells)
         self.values, self.receipts, self.applied, self.callbacks = {}, {}, {}, {}
         self.running = {}  # (generation, slot) -> True
+        self.retired = set()
 
     def owner(self, generation, cell):
-        return next(h for h, row in self.groups.items() if row['generation'] == generation and cell in row['cells'])
+        return next(h for h, row in self.groups.items()
+                    if row['generation'] == generation and cell in row['cells'] and h not in self.retired)
 
     def call(self, generation, slot, action):
         if not self.running.get((generation, slot)):
@@ -128,8 +132,19 @@ class Model:
                                      'archived': self.applied.get(h, 1)} for h in hosted],
                          'callbacks': self.callbacks.get((generation, slot), 0),
                          'recovery_peer_received_bytes': 0}
-        if kind in ('archive', 'activate'):
+        if kind in ('archive', 'activate', 'install', 'campaign', 'child_quorums', 'activate_children'):
             return 200, {'registered': True, 'activated': True}
+        if kind == 'seal':
+            return 200, {'sealed': False, 'index': self.applied.get(unmanaged.source_history(0), 1)}
+        if kind == 'attach_children':
+            parent = self.groups[unmanaged.source_history(0)]
+            for offset, (history, cells) in enumerate(self.children):
+                self.groups.setdefault(history, {'cells': cells, 'slots': parent['slots'], 'generation': 0,
+                                                 'index': len(self.groups) - len(self.children) + offset})
+            return 200, {'attached': True}
+        if kind == 'retire_parent':
+            self.retired.add(unmanaged.source_history(0))
+            return 200, {'retired': True}
         if kind == 'hold':
             applied = self.applied.get(action['group'], 1)
             return 200, {'hold': {'group': action['group']}, 'archived': applied, 'applied': applied}
@@ -143,6 +158,8 @@ class Model:
             identity = (action['client'], action['sequence'])
             if identity not in self.receipts:
                 self.values[cell] += 1
+                if history in self.retired:
+                    return 503, {'error': 'retired source', 'ambiguous': False}
                 self.applied[history] = self.applied.get(history, 1) + 1
                 self.callbacks[(generation, slot)] = self.callbacks.get((generation, slot), 0) + 1
                 self.receipts[identity] = self.values[cell]
@@ -203,9 +220,9 @@ class Platform:
             index = bytes.fromhex(step['input']['request'])[0]
             source = unmanaged.source_history(index)
             self.model.groups[unmanaged.restored_history(index)] = {
-                **self.model.groups[source], 'generation': 1}
+                **self.model.groups[source], 'generation': 1, 'index': index}
         if name == 'split':
-            return {'transition': 'aa', 'children': [unmanaged.source_history(4), unmanaged.source_history(5)]}
+            return {'transition': 'aa', 'children': [history for history, _ in self.model.children]}
         return {}
 
     def memory(self, container):
@@ -233,19 +250,21 @@ class Platform:
 
 
 class Orchestration(unittest.TestCase):
-    def test_stable_and_unpublished_flows_produce_verifiable_evidence(self):
+    def test_stable_unpublished_and_published_flows_produce_verifiable_evidence(self):
         # Four groups, as in the frozen profile, so every slot hosts a replacement.
         profile = small()
         profile.update(cells=16, occupancies=[4], gate_occupancies=[4])
         cohort = disaster.plan(settings('10.246.0.0/20'), profile)[0]
-        for publication in ('none', 'unpublished'):
+        for publication in ('none', 'unpublished', 'published'):
             with self.subTest(publication=publication), tempfile.TemporaryDirectory() as temporary:
                 spec = next(row for row in cohort['scenarios']
                             if row['namespace'] == 'unmanaged' and row['publication'] == publication)
-                groups, _ = driver.layout(cohort)
+                groups, children = driver.layout(cohort)
                 model = Model({unmanaged.source_history(index): {
                     'cells': row['cells'], 'slots': [slot - 1 for slot in row['slots']], 'generation': 0,
-                    'index': index} for index, row in enumerate(groups)})
+                    'index': index} for index, row in enumerate(groups)},
+                    [(unmanaged.source_history(len(groups) + offset), row['cells'])
+                     for offset, row in enumerate(children)])
                 directory = Path(temporary) / 'scenario'
                 directory.mkdir()
                 context = SimpleNamespace(cohort=cohort, scenario=spec, directory=directory, settings={},
@@ -262,5 +281,10 @@ class Orchestration(unittest.TestCase):
                 self.assertEqual(metrics['restored_cells'], cohort['cells'])
                 record = json.loads((directory / 'evidence.json').read_text())
                 self.assertEqual(record['transition'] is None, publication == 'none')
+                if publication == 'published':
+                    self.assertTrue(record['transition']['published'])
+                    # The children replace the retired parent among the restored sources.
+                    self.assertNotIn(unmanaged.source_history(0),
+                                     {row['source'] for row in record['restore']['histories']})
                 launches = [row for row in record['authority'] if row['event'] == 'launch']
                 self.assertEqual(sorted(row['node'] for row in launches if row['generation'] == 1), [1, 2, 3, 4, 5])

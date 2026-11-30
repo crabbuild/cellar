@@ -276,8 +276,9 @@ replacement engine is a second VM on the same physical machine.
 1. Campaign preflight and run loop for lifecycle profiles, with the shared
    ledger, load and evidence library. Tests run without Docker.
 2. Multi-group unmanaged voter and operator steps, and the three unmanaged
-   drivers. The voter, operator and `reclaimed` and `unpublished` flows come
-   first. `published` follows, once the voters can execute the split.
+   drivers, including the voters' cross-process execution of the published
+   split through parent retirement. Delivered; each passes the verifier in a
+   native development run.
 3. Managed fixture limits, the replacement engine and the three managed
    drivers.
 4. Development runs on a reduced catalog in both image modes, then the

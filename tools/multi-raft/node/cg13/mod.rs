@@ -308,6 +308,16 @@ impl Config {
     }
 }
 
+/// Every source group restores at most 64 cells; a split child half of that.
+pub(super) fn recovery_pool() -> Result<CellGroupRecoveryPool> {
+    Ok(CellGroupRecoveryPool::new(CellGroupRecoveryLimits {
+        max_cells: 64,
+        max_image_bytes: 4 * 1024 * 1024,
+        max_restore_bytes: 128 * 1024 * 1024,
+        ..Default::default()
+    })?)
+}
+
 pub(super) fn namespace_id() -> Result<NamespaceId> {
     Ok(NamespaceId::new(NAMESPACE)?)
 }

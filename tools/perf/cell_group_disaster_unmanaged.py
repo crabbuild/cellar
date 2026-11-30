@@ -231,8 +231,12 @@ class Scenario:
         self.ledger = driver.Ledger(self.directory / 'ledger.jsonl')
         self.groups, self.children = driver.layout(self.cohort)
         self.cells = [cell for row in self.groups for cell in row['cells']]
-        self.slots = {source_history(index): [slot - 1 for slot in row['slots']]
-                      for index, row in enumerate(self.groups)}
+        # Fenced sources by layout index; a published split replaces group 0
+        # with its children (indexes after the source groups).
+        self.sources = {index: {'history': source_history(index), 'cells': row['cells'],
+                                'slots': [slot - 1 for slot in row['slots']]}
+                        for index, row in enumerate(self.groups)}
+        self.slots = {row['history']: row['slots'] for row in self.sources.values()}
         # Every slot needs a new voter, and a voter hosts at least one group.
         require({slot for slots in self.slots.values() for slot in slots} == set(range(self.cohort['nodes'])),
                 'the layout leaves a node slot without a group')
@@ -353,25 +357,92 @@ class Scenario:
             self.ledger.append('enroll', cell=cell, outcome='acknowledged', value=0)
 
     def topology(self):
-        """Authorize the seal of group 0's split before the load; it is never published."""
+        """Split group 0 before the load: seal-authorized only, or published through retirement."""
         publication = self.scenario['publication']
         self.transition = None
         if publication == 'none':
             return
-        require(publication == 'unpublished', 'the published unmanaged split is not implemented')
         pivot = self.cohort['split']['pivot']
         split = self.operator({'step': 'split', 'pivot': pivot})
         self.transition = split['transition']
+        children = len(self.groups) + 0, len(self.groups) + 1
+        require(split['children'] == [source_history(index) for index in children],
+                'split children differ from the planned layout')
         self.evidence.record['transition'] = {
             'parent': source_history(0), 'pivot': pivot, 'published': False,
             'children': [{'history': history, 'cells': row['cells'], 'voters': row['slots']}
                          for history, row in zip(split['children'], self.children)]}
         self.save()
+        if publication == 'published':
+            self.publish_split(children)
+            self.evidence.record['transition']['published'] = True
+            self.save()
+
+    def publish_split(self, children):
+        """Seal, install, publish and activate the children, then retire the parent.
+
+        The split then no longer owns the topology, so each child restores as
+        a static group. One voter leads both children, because the proofs it
+        records can only be constructed by their Raft leader.
+        """
+        parent = source_history(0)
+        slots = self.sources[0]['slots']
+        transition = {'transition': self.transition}
+        leader = self.leader(0, parent, slots)
+        sealed = self.voters[0].ok(leader, {'action': 'seal', **transition}, timeout=30)
+        index = sealed.get('index', 0)
+        for slot in slots:
+            wait(lambda: self.applied_at(0, slot, parent) >= index, 120, 'sealed parent on every voter')
+            wait(lambda: self.voters[0].ok(slot, {'action': 'hold', 'group': parent}, timeout=10)['archived'] >= index,
+                 300, 'sealed parent archive')
+        for slot in slots:
+            wait(lambda: self.voters[0].ok(slot, {'action': 'install', **transition}, timeout=60), 300,
+                 'child install')
+        for slot in slots:
+            wait(lambda: self.voters[0].ok(slot, {'action': 'attach_children', **transition}, timeout=60), 180,
+                 'child attachment')
+        first = slots[0]
+        for history in (source_history(index) for index in children):
+            def leads(history=history):
+                status = self.voters[0].ok(first, {'action': 'status'}, timeout=10)
+                row = next((row for row in status['groups'] if row['history'] == history), None)
+                if row and row['leader'] is not None and (row['leader'] - 1) % 10 == first:
+                    return True
+                self.voters[0].ok(first, {'action': 'campaign', 'group': history}, timeout=10)
+                return None
+            wait(leads, 120, 'leadership of ' + history)
+        wait(lambda: self.voters[0].ok(first, {'action': 'child_quorums', **transition}, timeout=30), 120,
+             'child quorums')
+        self.operator({'step': 'transfer-archive', **transition})
+        self.operator({'step': 'publish-transfer', **transition})
+        for index in children:
+            self.operator({'step': 'bind-archive', 'group': index})
+        wait(lambda: self.voters[0].ok(first, {'action': 'activate_children', **transition},
+                                       timeout=30)['activated'], 120, 'child activation')
+        for slot in slots:
+            wait(lambda: self.voters[0].ok(slot, {'action': 'archive'}, timeout=60), 120, 'child archives')
+        # A sealed parent keeps its Raft leader for retirement but never serves again.
+        def retire():
+            leader = self.leader(0, parent, slots, ready=False)
+            return self.voters[0].ok(leader, {'action': 'retire_parent', **transition}, timeout=60)['retired']
+        wait(retire, 300, 'parent retirement')
+        # The children replace the retired parent as fenced sources.
+        del self.sources[0]
+        for index, row in zip(children, self.children):
+            self.sources[index] = {'history': source_history(index), 'cells': row['cells'], 'slots': list(slots)}
+        self.slots = {row['history']: row['slots'] for row in self.sources.values()}
+        owners = {cell: row['history'] for row in self.sources.values() for cell in row['cells']}
+        self.backend = Backend(self.voters[0], owners, self.slots, self.diagnostics)
+        self.operations.backend = self.backend
+
+    def applied_at(self, generation, slot, group):
+        return next(row for row in self.status(generation, slot)['groups'] if row['history'] == group)['applied']
 
     def drain(self):
         """Wait for archive coverage of every applied entry and, when required, reclamation."""
         rows, holds = [], {}
-        for index, (group, slots) in enumerate(self.slots.items()):
+        for index, source in sorted(self.sources.items()):
+            group, slots = source['history'], source['slots']
             leader = self.leader(0, group, slots)
             applied = next(row for row in self.status(0, leader)['groups'] if row['history'] == group)['applied']
 
@@ -386,7 +457,7 @@ class Scenario:
             if self.scenario['reclaimed']:
                 def compacted():
                     row = next(row for row in self.status(0, slot)['groups'] if row['history'] == group)
-                    return row['reclaimed'] if row['reclaimed'] > max(self.floors[group], 0) else None
+                    return row['reclaimed'] if row['reclaimed'] > max(self.floors.get(group, 0), 0) else None
                 reclaimed = wait(compacted, 300, 'log reclamation of ' + group)
             else:
                 row = next(row for row in self.status(0, slot)['groups'] if row['history'] == group)
@@ -422,7 +493,7 @@ class Scenario:
     def restore(self, holds):
         histories = []
         for index, hold in sorted(holds.items()):
-            source = source_history(index)
+            source = self.sources[index]['history']
             request = {'step': 'plan', 'group': index, 'hold': hold}
             if index == 0 and self.transition is not None:
                 request['transition'] = self.transition
@@ -446,7 +517,7 @@ class Scenario:
                 return self.voters[1].ok(leader, {'action': 'activate', 'recovery': number}, timeout=30)['activated']
             wait(activate, 180, 'activation of ' + target)
             self.operator({'step': 'target-archive', 'request': plan['request']})
-            histories.append({'history': target, 'source': source, 'cells': self.groups[index]['cells'],
+            histories.append({'history': target, 'source': source, 'cells': self.sources[index]['cells'],
                               'voters': [slot + 1 for slot in self.slots[source]]})
             self.evidence.record['restore'] = {'histories': histories}
             self.save()

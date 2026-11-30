@@ -1413,6 +1413,19 @@ reclaimed. The authenticated `/control` endpoint accepts these actions:
   explicit client identity, and reads. Commands and reads report the history of
   the group they were routed to.
 - `activate`: activates and completes one hosted replacement.
+- Split execution for `published`:
+  - `seal`: seals the parent on its leader.
+  - `install`: verifies the sealed parent from its archive, using the recorded
+    hold once any voter recorded one, and installs this voter's children.
+  - `attach_children`: starts the pending children once an install quorum
+    exists, and registers them with the running controller.
+  - `campaign`: moves a group's leadership to this voter.
+  - `child_quorums` and `activate_children`: record the children's committed
+    barriers and their activations. Only the children's Raft leader can
+    construct those proofs, so one voter leads both children.
+  - `retire_parent`: retires the parent, verifies each child's archive,
+    settles the retirement and releases the parent's holds. The children are
+    then static groups.
 
 `CELLAR_GROUP_ACTION=cg13-operator` runs one step and prints one JSON line:
 
@@ -1426,6 +1439,9 @@ reclaimed. The authenticated `/control` endpoint accepts these actions:
 - `seed`: restores one replacement onto this slot's disk.
 - `publish`: publishes a recovery.
 - `target-archive`: binds the replacement's archive.
+- `transfer-archive`, `publish-transfer` and `bind-archive`: record the split's
+  transfer archive from the sealed parent and the installed children, publish
+  the split, and bind each child's archive.
 
 Recoveries run one at a time, because the directory holds a single recovery
 lock. The controller owns the launch ledger and signing key; neither enters a

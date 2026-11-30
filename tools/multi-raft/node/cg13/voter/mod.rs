@@ -16,17 +16,24 @@ use cellar::peer_auth::PeerAuth;
 use cellar_logic::consensus::ReplicaIdentity;
 use raft::Storage as _;
 use serde::Deserialize;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Mutex, RwLock};
 use tokio::net::TcpListener;
+
+mod split;
 
 const PEER_PORT: u16 = 7100;
 /// Longest command retry window the voters accept.
 const RETRY_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 const CONTROL_PORT: u16 = 8080;
 
+#[derive(Clone)]
 struct Hosted {
     history: GroupHistory,
-    birth: CellGroupBirth,
+    /// The group's range and epoch. A split child carries it before any birth
+    /// is materialized.
+    route: BirthRoute,
+    /// Materialized once selected; a split child gains it after publication.
+    birth: Option<CellGroupBirth>,
     /// Recovery request index for a replacement; `None` for a source group.
     recovery: Option<usize>,
     images: CellGroupApplyImages,
@@ -45,7 +52,10 @@ struct Voter {
     controller: CellGroupController,
     s3: CellGroupDispatcher,
     plain: CellGroupDispatcher,
-    groups: Vec<Hosted>,
+    /// Short lock scopes only; never held across an await.
+    groups: RwLock<Vec<Hosted>>,
+    /// This voter's installed split partition, kept until its children attach.
+    transfer: Mutex<Option<split::Transfer>>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +87,34 @@ enum Action {
         token: Option<String>,
         #[serde(default)]
         stale: bool,
+    },
+    /// Seal the split's parent on its leader.
+    Seal {
+        transition: String,
+    },
+    /// Verify the sealed parent and install this voter's children.
+    Install {
+        transition: String,
+    },
+    /// Start this voter's pending children once an install quorum exists.
+    AttachChildren {
+        transition: String,
+    },
+    /// Ask this voter to lead `group`.
+    Campaign {
+        group: String,
+    },
+    /// Record both children's committed barriers on the leader of both.
+    ChildQuorums {
+        transition: String,
+    },
+    /// Activate both published children on the leader of both.
+    ActivateChildren {
+        transition: String,
+    },
+    /// Retire the parent, verify child archives, settle and release its holds.
+    RetireParent {
+        transition: String,
     },
 }
 
@@ -161,7 +199,8 @@ pub(super) async fn run(
         appliers.push(applier);
         groups.push(Hosted {
             history: birth.route().history,
-            birth,
+            route: birth.route().clone(),
+            birth: Some(birth),
             recovery,
             images,
         });
@@ -244,7 +283,8 @@ pub(super) async fn run(
         controller,
         s3,
         plain,
-        groups,
+        groups: RwLock::new(groups),
+        transfer: Mutex::new(None),
     });
     let router = Router::new()
         .route("/health", get(|| async { Json(json!({"live":true})) }))
@@ -351,11 +391,22 @@ async fn control(
 }
 
 impl Voter {
-    fn hosted(&self, cell: &str) -> Result<&Hosted> {
+    fn groups(&self) -> Result<Vec<Hosted>> {
+        Ok(self
+            .groups
+            .read()
+            .map_err(|_| anyhow::anyhow!("hosted groups poisoned"))?
+            .clone())
+    }
+
+    /// The hosted group that routes `cell`. A published child's range lies
+    /// inside its retired parent's, so the newest epoch wins.
+    fn hosted(&self, cell: &str) -> Result<Hosted> {
         let key = cell_routing_key(namespace_id()?, &CellId::new(cell)?);
-        self.groups
-            .iter()
-            .find(|hosted| hosted.birth.route().range.contains(&key))
+        self.groups()?
+            .into_iter()
+            .filter(|hosted| hosted.route.range.contains(&key))
+            .max_by_key(|hosted| hosted.route.epoch.get())
             .context("cell is not routed to a group this voter hosts")
     }
 
@@ -387,9 +438,9 @@ impl Voter {
         )
     }
 
-    fn group(&self, text: &str) -> Result<&Hosted> {
-        self.groups
-            .iter()
+    fn group(&self, text: &str) -> Result<Hosted> {
+        self.groups()?
+            .into_iter()
             .find(|hosted| history_text(&hosted.history) == text)
             .context("group is not hosted here")
     }
@@ -400,6 +451,16 @@ impl Voter {
             Action::Archive => self.archive().await,
             Action::Hold { group } => self.hold(&group).await,
             Action::Activate { recovery } => self.activate(recovery).await,
+            Action::Seal { transition } => self.seal(&transition).await,
+            Action::Install { transition } => self.install(&transition).await,
+            Action::AttachChildren { transition } => self.attach_children(&transition).await,
+            Action::Campaign { group } => {
+                self.runtime.campaign(self.group(&group)?.history).await?;
+                Ok(json!({"campaigned": true}))
+            }
+            Action::ChildQuorums { transition } => self.child_quorums(&transition).await,
+            Action::ActivateChildren { transition } => self.activate_children(&transition).await,
+            Action::RetireParent { transition } => self.retire_parent(&transition).await,
             Action::Enroll { cell } => {
                 let invocation = self
                     .s3
@@ -510,7 +571,7 @@ impl Voter {
 
     async fn status(&self) -> Result<Value> {
         let mut groups = vec![];
-        for hosted in &self.groups {
+        for hosted in self.groups()? {
             let status = self.runtime.status(hosted.history).await?;
             let log = self.log.cell_group(&hosted.history)?;
             // Local observation only: entries at or below it are no longer
@@ -553,16 +614,34 @@ impl Voter {
     }
 
     async fn archive(&self) -> Result<Value> {
-        for hosted in &self.groups {
+        for hosted in self.groups()? {
             if self.controller.archive_status(hosted.history)?.is_some() {
                 continue;
             }
+            // A split child's birth is selected only once its split publishes.
+            let birth = match hosted.birth {
+                Some(birth) => birth,
+                None => {
+                    let birth = self
+                        .directory
+                        .materialize_selected_history(hosted.history)
+                        .await?;
+                    let mut groups = self
+                        .groups
+                        .write()
+                        .map_err(|_| anyhow::anyhow!("hosted groups poisoned"))?;
+                    if let Some(row) = groups.iter_mut().find(|row| row.history == hosted.history) {
+                        row.birth = Some(birth.clone());
+                    }
+                    birth
+                }
+            };
             let base = self
                 .data
                 .join("archive-verifier")
                 .join(history_text(&hosted.history));
             let rooted = self.config.rooted;
-            let route = hosted.birth.route().clone();
+            let route = birth.route().clone();
             let store = self
                 .domain
                 .blocking(move || physical::Physical::open(&base, rooted)?.archive(route))?
@@ -571,7 +650,7 @@ impl Voter {
                 .archive(CellGroupArchiveRegistration {
                     publisher: CellGroupArchivePublisher::LocalReplica,
                     directory: self.directory.clone(),
-                    birth: hosted.birth.clone(),
+                    birth,
                     io: CellGroupArchivePool::new(Default::default())?,
                     owners: CellGroupArchiveUploadPool::new(Default::default())?,
                     tails: CellGroupArchiveTailPool::new(Default::default())?,
@@ -589,9 +668,20 @@ impl Voter {
     /// The idle local archive journal head, which a recovery plan selects.
     async fn hold(&self, group: &str) -> Result<Value> {
         ensure!(self.generation == 0, "source holds only");
-        let hosted = self.group(group)?;
-        let path = journal(&self.data, &hosted.history).join("state");
-        let applied = self.runtime.status(hosted.history).await?.applied.index;
+        let history = self.group(group)?.history;
+        let (head, hold, applied) = self.local_hold(history).await?;
+        Ok(
+            json!({"hold": head, "archived": hold.marker().position().index.get(), "applied": applied.get()}),
+        )
+    }
+
+    /// A hosted group's idle journal head, covering its applied cut.
+    async fn local_hold(
+        &self,
+        history: GroupHistory,
+    ) -> Result<(Value, CellGroupArchiveHold, LogIndex)> {
+        let path = journal(&self.data, &history).join("state");
+        let applied = self.runtime.status(history).await?.applied.index;
         let head = self
             .domain
             .blocking(move || -> Result<Value> {
@@ -608,9 +698,7 @@ impl Voter {
             hold.marker().position().index >= applied,
             "archive behind the applied cut"
         );
-        Ok(
-            json!({"hold": head, "archived": hold.marker().position().index.get(), "applied": applied.get()}),
-        )
+        Ok((head, hold, applied))
     }
 
     async fn activate(&self, number: usize) -> Result<Value> {
@@ -653,17 +741,17 @@ fn digest16(domain: &[u8], value: &[u8]) -> [u8; 16] {
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(
         vec![
-            include_bytes!("../../../../crates/cellar/transport/tcp/fixtures/ca.der")
+            include_bytes!("../../../../../crates/cellar/transport/tcp/fixtures/ca.der")
                 .to_vec()
                 .into(),
         ],
         vec![
-            include_bytes!("../../../../crates/cellar/transport/tcp/fixtures/server.der")
+            include_bytes!("../../../../../crates/cellar/transport/tcp/fixtures/server.der")
                 .to_vec()
                 .into(),
         ],
         rustls::pki_types::PrivatePkcs8KeyDer::from(
-            include_bytes!("../../../../crates/cellar/transport/tcp/fixtures/key.der").to_vec(),
+            include_bytes!("../../../../../crates/cellar/transport/tcp/fixtures/key.der").to_vec(),
         )
         .into(),
     )?)

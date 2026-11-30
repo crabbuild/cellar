@@ -35,12 +35,20 @@ pub(super) async fn run(
         "split" => split(&directory, config, step).await,
         "plan" => {
             let index = step.input["group"].as_u64().context("source group")? as usize;
-            ensure!(index < config.groups(), "unknown source group");
+            ensure!(config.indexes().contains(&index), "unknown source group");
             let hold: CellGroupArchiveHold =
                 serde_json::from_value(step.input["hold"].clone()).context("source hold")?;
-            let source = directory
-                .materialize_group_birth(&directory.prepare_group_birth(config.spec(index)?)?)
-                .await?;
+            // A published split child is static after its parent retires;
+            // its birth is the selected one.
+            let source = if index < config.groups() {
+                directory
+                    .materialize_group_birth(&directory.prepare_group_birth(config.spec(index)?)?)
+                    .await?
+            } else {
+                directory
+                    .materialize_selected_history(source_history(index)?)
+                    .await?
+            };
             let target =
                 directory.prepare_group_birth(config.replacement(source.route(), index)?)?;
             let view = directory.observe().await?;
@@ -110,6 +118,39 @@ pub(super) async fn run(
             log.close().await?;
             output(value)
         }
+        "transfer-archive" => transfer_archive(domain, &directory, config, step, data).await,
+        "bind-archive" => {
+            // A published split child needs its own archive binding before its
+            // archive owners can publish.
+            let index = step.input["group"].as_u64().context("group")? as usize;
+            ensure!(config.indexes().contains(&index), "unknown group");
+            let birth = directory
+                .materialize_selected_history(source_history(index)?)
+                .await?;
+            directory
+                .prepare_group_archive_binding(
+                    domain,
+                    &CellGroupArchivePool::new(Default::default())?,
+                    &birth,
+                )
+                .await?
+                .commit(domain)
+                .await?;
+            output(json!({"bound": true}))
+        }
+        "publish-transfer" => {
+            let plan = directory.decode_mutation(&hex::decode(
+                step.input["transition"].as_str().context("transition")?,
+            )?)?;
+            directory
+                .publish_transfer(
+                    domain,
+                    &CellGroupArchivePool::new(Default::default())?,
+                    &plan,
+                )
+                .await?;
+            output(json!({"published": true}))
+        }
         "publish" => {
             directory
                 .publish_group_recovery(&request()?, &authority()?)
@@ -170,6 +211,66 @@ async fn split(directory: &RangeDirectory, config: &Config, step: &Step) -> Resu
     }))
 }
 
+/// Verify and record the split's transfer archive: the sealed parent's
+/// closure, partitioned into the installed children's genesis images.
+async fn transfer_archive(
+    domain: &ExecutionDomain,
+    directory: &RangeDirectory,
+    config: &Config,
+    step: &Step,
+    data: &std::path::Path,
+) -> Result<()> {
+    let plan = directory.decode_mutation(&hex::decode(
+        step.input["transition"].as_str().context("transition")?,
+    )?)?;
+    let hold = directory
+        .sealed_source_holds(&plan)
+        .await?
+        .into_iter()
+        .next()
+        .context("sealed source hold")?;
+    let parent = directory
+        .materialize_group_birth(&directory.prepare_group_birth(config.spec(0)?)?)
+        .await?;
+    let markers = directory
+        .installed_transfer_children(&plan)
+        .await?
+        .context("installed children")?;
+    let rooted = config.rooted;
+    let base = data.join("sealed-parent");
+    let store = physical::Physical::open(&base, rooted)?.archive(parent.route().clone())?;
+    let receiver =
+        physical::checkpoint_pool()?.receive_archive(store, physical::scratch(8)?, base)?;
+    let mut targets = vec![];
+    for marker in &markers {
+        let route = marker.route().clone();
+        let base = data.join("transfer").join(history_text(&route.history));
+        targets.push(CellGroupTransferTarget {
+            store: physical::Physical::open(&base, rooted)?.archive(route)?,
+            scratch: physical::scratch(8)?,
+            directory: base,
+        });
+    }
+    directory
+        .verify_and_record_transfer_archive(
+            domain,
+            &plan,
+            CellGroupTransitionPreparationInputs {
+                archives: CellGroupArchivePool::new(Default::default())?,
+                tails: CellGroupArchiveTailPool::new(Default::default())?,
+                restore: recovery_pool()?,
+                sources: vec![CellGroupTransitionSource {
+                    birth: parent,
+                    hold,
+                    receiver,
+                }],
+                targets,
+            },
+        )
+        .await?;
+    output(json!({"archived": true}))
+}
+
 /// Create the namespace, reserve and publish every source group, and bind
 /// each group's archive.
 async fn init(domain: &ExecutionDomain, config: &Config, schema: [u8; 32]) -> Result<()> {
@@ -227,14 +328,4 @@ async fn fenced(
         authority,
     ))
     .await?)
-}
-
-/// Every source group restores at most 64 cells.
-fn recovery_pool() -> Result<CellGroupRecoveryPool> {
-    Ok(CellGroupRecoveryPool::new(CellGroupRecoveryLimits {
-        max_cells: 64,
-        max_image_bytes: 4 * 1024 * 1024,
-        max_restore_bytes: 128 * 1024 * 1024,
-        ..Default::default()
-    })?)
 }
