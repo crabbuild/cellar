@@ -150,7 +150,10 @@ terminal. It qualifies only if every identity created its instance and each
 completed with exactly its own value; a step that ran more than once is kept as
 evidence. Every fresh instance is a new cell that its group admits on first use,
 so the runner passes the planned creations to each node, which sizes every group
-for its frozen cells plus four times the mean share of them and 64 more.
+for its frozen cells plus four times the mean share of them and 64 more. Each
+node also holds every group, so it sizes its extent inventory for two image roots
+per frozen or planned cell, never fewer than the default 4,096. A full inventory
+refuses new images as overloaded.
 
 None of these families runs in the Fleet or bucket modes, so `--families` defaults
 to the other four and refuses `fs`, `blob`, `fetch` or `workflow` beside a non-Raft

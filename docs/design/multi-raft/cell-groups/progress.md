@@ -26176,7 +26176,10 @@ These fences match the failure that #227 later fixed. Each failed renewal
 started with normal headroom, waited out its whole bound for storage, and all
 three nodes failed within the same second. The lease pool's connection was
 driven by the saturated host runtime, and #227 now renews node leases on a
-dedicated thread. Every image here predates that fix. Outputs stay in the
+dedicated thread. Every image here predates that fix. (Correction: the same
+stall recurs on a base that includes #227, because RustFS saturates; see the
+[Workflow record](#workflow-at-1024-cells-archive-verification-saturates-the-store--2026-11-30).)
+Outputs stay in the
 session VM's run directories, not in this tree. Repeat the comparison,
 including `--max-callbacks 4`, on a base that includes #227, and preferably on
 an unshared host, before claiming lower C4 or C16 lateness.
@@ -26297,3 +26300,122 @@ Not yet run:
 - any RustFS, Docker or campaign run.
 
 No CG-13 acceptance is claimed.
+
+## Workflow at 1,024 cells: archive verification saturates the store — 2026-11-30
+
+The [families record](#filesystem-blob-fetch-and-workflow-families-at-scale--2026-11-29)
+left Workflow failing setup at 1,024 cells, where in 16 groups every node
+self-fenced. These runs repeat Workflow on the same constrained topology, before
+and after #227 (node leases on a dedicated thread) and #230 (not-ready groups
+wait alone in effect discovery), and find what stalls the leases. Other
+sessions' builds and VMs shared the host (load averages 7–23 at case start), so
+latencies are pessimistic. One repetition each; no release, CG-17 or throughput
+gate is accepted by this record.
+
+### Runs
+
+Raft Quorum with `--lease-trace`, 10 s read windows after a 3 s warmup, and
+one Workflow batch per concurrency level, which creates a fresh instance per
+identity and must observe each complete with its own value. Images: A
+(`sha256:3081d3cf…`) is `f0b9c76e7` with the resource-pressure sampling of
+#223, before #227 and #230; B (`sha256:d83c228e…`) is main `e4abaa676`; C
+(`sha256:6bc5aa84…`) is `e4abaa676` with the extent-root sizing below and a
+local diagnostic that logs a 1-in-32 sample of object calls. `✗` marks an
+unqualified batch; `fenced` means nodes self-fenced during it.
+
+| Run | Image | Groups × cells | Seed reads/s, C1/C4/C16 | Creates/s (p99 ms), C1/C4/C16 | Result |
+| --- | --- | --- | --- | --- | --- |
+| wfdiag1 | A | 16 × 64 | 154 / 347 / 530 | 4.13 (519) / 5.92 (1,531) / 4.42 (5,002) ✗ | C16 failed |
+| wfafter1 | B | 16 × 64 | 57 / — / — | fenced | every node fenced |
+| wfgets1 | C | 16 × 64 | 128 / — / — | 3.46 (716) / — / — | PASS (C1 only) |
+| wfroots1 | C | 16 × 64 | 87 / 317 / 413 | 3.52 (700) / 4.07 (2,575) / fenced | nodes 1 and 2 fenced |
+| wfroots1 | C | 256 × 4 | 139 / 272 / — | 4.20 (763) / 2.66 (3,645) ✗ / — | C4 failed |
+
+- **wfdiag1.** Every lease renewed on time (at most 329 ms). At C16, 16 creates
+  outlived the 5 s deadline with unknown outcomes, which stops their workers,
+  and 186 acknowledged instances had not completed by the settle deadline (181
+  `queued`, 5 `running`): settle-phase completions fell from 65 per 30 s to none
+  in its last minute.
+- **wfafter1.** All three nodes' renewals timed out at their 1,666 ms bound
+  within 0.5 s of each other during the C1 batch, and every node self-fenced.
+- **wfroots1, 16 groups.** The C1 and C4 batches passed. In the C16 batch,
+  nodes 1 and 2 self-fenced after one renewal each reached its bound.
+- **wfroots1, 256 groups.** Setup passed in this layout for the first time. At
+  C4, three creates outlived their deadline and one lost its connection, all
+  with unknown outcomes. Every acknowledged instance completed with its own
+  value, and leases stayed under 731 ms.
+
+No instance completed with a wrong value, no step ran twice, and no create
+with an unknown outcome was replaced.
+
+### Findings
+
+1. **The lease stall is store saturation.** In wfafter1 the RustFS container
+   used 79–94% of its one vCPU with 45–78% CPU pressure (`cpu.pressure` some)
+   while the renewals waited, and the nodes used 7–28%. About 15 s
+   earlier every container had stalled on I/O (RustFS for 66% of the interval,
+   nodes for 20–42%). Renewals share the RustFS process with data requests, so
+   they queue behind them. In the wfroots1 C16 fence the nodes were also
+   saturated (98–118% of a vCPU, 70–95% CPU pressure) beside RustFS at 79%;
+   the lease thread shares its node's vCPU. #227 still removes a node-side
+   delay that its tests reproduce, but it does not prevent this stall, and the
+   [effect-discovery record](#not-ready-groups-wait-alone-in-effect-discovery--2026-11-29)
+   attributed its fences to that delay before these runs.
+2. **Archive verification is most of the store's load.** In the fetch, Blob
+   and Workflow runs measured, each node issued 7–20 object GETs per committed
+   entry, 10–29 times its PUTs. Workflow commits about ten times more entries than the
+   other families, and wfdiag1's nodes issued about 1,000 GETs per second
+   between them. The 1-in-32 samples attribute object calls as follows:
+
+   | Run | Samples | Archive chunks | Archive entries | Archive ownership | Directory | PUTs |
+   | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+   | wfgets1, 16 groups | 13,808 | 62.0% | 11.2% | 6.9% | 12.3% | 5.3% |
+   | wfroots1, 16 groups | 25,667 | 58.5% | 10.6% | 4.8% | 19.5% | 4.8% |
+   | wfroots1, 256 groups | 35,942 | 24.2% | 2.8% | 23.2% | 34.7% | 6.0% |
+
+   The remainder is other archive objects (tail and checkpoint indexes and
+   roots, 1.3–5.9%) and other paths (0.5–3.1%).
+
+   Before a node publishes or adopts a group's archive cut, it recovers the cut
+   independently: it reads the cut's tail and checkpoint indexes, downloads
+   every chunk of the base checkpoint and every tail entry since it, and
+   replays them. All three nodes do this for every group. From wfgets1's
+   sample, each node verified about 800 cuts in eight minutes, about one per
+   group every 9 s, each downloading about 110 chunks and 20 entries. Until
+   the next checkpoint every cut repeats those downloads, so chunk GETs
+   outnumber chunk PUTs 27 to 1. With 256 groups, the per-group archive
+   ownership records and directory reads (pin, head, journal and index) take
+   over.
+3. **The extent inventory's 4,096 roots equal the plan.** Each node holds every
+   group, and the 16-group case plans 4,096 Workflow cells: 1,024 seeds and
+   three batches. wfdiag1 ended with 4,096 of 4,096 roots for 4,069 cells, and
+   a full inventory refuses new images as `Overloaded`; its last five C16
+   failures came in the batch's final creates, as the inventory filled. The runner now sizes the inventory (below), and
+   wfroots1 ended with at most 3,778 of 8,192 roots.
+4. **A lagging leader stalls its groups' Workflow steps.** At wfdiag1's end
+   node 1 had applied 1,206 fewer entries than nodes 2 and 3 and had retried
+   24,796 applies, against their 517 and 767, because its single SQL worker
+   refused them as busy. It served 5.3 times their SQL queries, and both its
+   callback slots were held. A led group whose entries are still applying
+   cannot run effects, and the settle loop re-probes only unfinished
+   instances, so their reads would then gather on that leader. This is the
+   likeliest reason the last instances stopped, but the run records neither
+   which groups held them nor how much store latency added.
+
+### Harness change
+
+`primitive_raft` sizes the extent inventory's `max_roots` to twice the frozen
+cells plus planned creations, never below the configured default of 4,096, and
+records it as `extentInventoryRoots`. Other inventory limits are unchanged:
+wfroots1 ended with at most 3,775 of 16,384 objects.
+
+### Verification
+
+- On `178fb06ff`, all 35 of the perf node's unit tests pass, including the
+  new root-sizing test. Five shared-runner tests need `CARGO_TARGET_DIR` for
+  their retained evidence, which this checkout's shared build directory does
+  not set, so they ran from the built test binary with it set.
+- `cargo format --check`, `cargo check-layout`,
+  `tools/check_native_dependencies.py` and `tools/docs/check.py` pass.
+- The object-call sample was a local diagnostic patch, not part of this change.
+  Not run: Clippy, the native test targets and `cellar_internal_tests`.
