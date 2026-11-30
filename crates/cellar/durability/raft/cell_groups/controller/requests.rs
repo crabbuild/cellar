@@ -32,6 +32,17 @@ impl Completed {
         }
     }
 
+    /// The cell of a native callback refused before its claim could commit.
+    /// Its installation is unchanged and still due.
+    pub fn refused_callback(&self) -> Option<&cellar_logic::cell_group::CellHistory> {
+        match self {
+            Self::Command(done) if done.error.as_ref().is_some_and(|error| !error.ambiguous) => {
+                done.invocation.as_ref()?.native_callback_cell()
+            }
+            _ => None,
+        }
+    }
+
     pub fn failure(&self) -> Option<CellGroupControllerError> {
         match self {
             Self::Command(done) if done.invocation.as_ref().is_some_and(|i| i.unresolved()) => {
