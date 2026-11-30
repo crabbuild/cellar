@@ -60,6 +60,10 @@ enum Command {
     TransitionPublish {
         request: RaftFleetTransitionPublishRequest,
     },
+    /// Consent to automatic execution by the voters' transition services.
+    TransitionExecute {
+        request: RaftFleetTransitionExecutionRequest,
+    },
     RecoveryBasis {
         operation: String,
     },
@@ -370,6 +374,11 @@ async fn execute(
                     request,
                     turn.remaining()?,
                 )
+                .await?,
+        )?),
+        Command::TransitionExecute { request } => Ok(serde_json::to_value(
+            control
+                .authorize_transition_execution(&config.principal, request, turn.remaining()?)
                 .await?,
         )?),
         Command::RecoveryBasis { operation } => Ok(serde_json::to_value(

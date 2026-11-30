@@ -170,7 +170,7 @@ pub(super) async fn cells(
             query_origins: vec![],
             command_origins: vec![],
             host,
-            shared: configuration::limits(),
+            shared: configuration::limits(config),
         },
         RaftCellsServices {
             recovery: None,

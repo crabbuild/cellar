@@ -50,6 +50,8 @@ struct State {
     stop: tokio::sync::watch::Sender<bool>,
     add: OperationContract,
     get: OperationContract,
+    /// The node-owned transition service, when the configuration enables it.
+    transitions: Mutex<Option<RaftFleetTransitionService>>,
 }
 
 pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Result<()> {
@@ -64,7 +66,7 @@ pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Resu
         &config.connection.coordination_prefix,
     )?;
     // Open existing roots before creating a node or touching its engine.
-    let recovery_pool = configuration::recovery_pool()?;
+    let recovery_pool = configuration::recovery_pool(config.capacity)?;
     let control =
         RaftFleetControl::connect(&domain, bucket.clone(), config.connection.clone(), TIMEOUT)
             .await?
@@ -131,7 +133,19 @@ pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Resu
         stop,
         add,
         get,
+        transitions: Mutex::new(None),
     });
+    if state.config.transition_service {
+        let service = state
+            .control
+            .start_transition_service(
+                &state.cells,
+                RaftFleetTransitionServiceOptions::default(),
+                TIMEOUT,
+            )
+            .await?;
+        *state.transitions.lock().unwrap() = Some(service);
+    }
     let server = actions::router(state.clone());
     let serving = async {
         output(
@@ -153,6 +167,11 @@ pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Resu
     // clones until the owning node/domain joins them, including after a lost RPC.
     state.seed.lock().unwrap().take();
     state.recovery.lock().unwrap().take();
+    // Stopping the service never cancels a durable transition.
+    let service = state.transitions.lock().unwrap().take();
+    if let Some(service) = service {
+        service.shutdown().await;
+    }
     let outcome = node.shutdown(ShutdownMode::Preserve).await;
     let closed = state.cells.close().await;
     serving?;
