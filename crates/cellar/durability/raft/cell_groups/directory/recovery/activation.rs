@@ -418,6 +418,9 @@ impl RangeDirectory {
                 {
                     return Err(CatalogError::Conflict("recovery activation receipt"));
                 }
+                // A sealed-split recovery records its activation receipt as
+                // the transition's settlement, so the children never publish.
+                let settlement = record::digest(&complete);
                 let (mut view, version) = self.current().await?;
                 self.selected_route_in(&view, request.replacement().route())
                     .await?;
@@ -429,6 +432,15 @@ impl RangeDirectory {
                 {
                     self.require_recovery_activation(&request, &publication, binding.commitment)
                         .await?;
+                    if let Some(plan) = request.transition() {
+                        self.verify_recovered_transition(
+                            &view.head,
+                            plan.operation(),
+                            plan.digest(),
+                            settlement,
+                        )
+                        .await?;
+                    }
                     return Ok(publication);
                 }
                 if view.head.recovery.as_deref().is_none_or(|lock| {
@@ -448,6 +460,15 @@ impl RangeDirectory {
                     binding.commitment,
                 )?;
                 view.head.recovery = None;
+                if let Some(plan) = request.transition() {
+                    self.supersede_transition_for_recovery(
+                        &mut view.head,
+                        plan.operation(),
+                        plan.digest(),
+                        settlement,
+                    )
+                    .await?;
+                }
                 let bytes = record::encode(wire::HEAD, &view.head, wire::LIMIT)?;
                 let _ = self
                     .namespace
@@ -467,6 +488,15 @@ impl RangeDirectory {
                     .await?;
                 if after.head.recovery.is_some() {
                     return Err(CatalogError::Unconfirmed);
+                }
+                if let Some(plan) = request.transition() {
+                    self.verify_recovered_transition(
+                        &after.head,
+                        plan.operation(),
+                        plan.digest(),
+                        settlement,
+                    )
+                    .await?;
                 }
                 self.confirmed(&after.head, request.mutation())
                     .await?

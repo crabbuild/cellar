@@ -13,6 +13,9 @@ struct Request {
     replacement: Vec<u8>,
     mutation: Vec<u8>,
     hold: CellGroupArchiveHold,
+    /// The canonical plan of the sealed, unpublished split whose only parent
+    /// this request restores; absent for a static group.
+    transition: Option<Vec<u8>>,
 }
 
 /// Persist before submission, including the dedicated remote hold. Never
@@ -25,6 +28,7 @@ pub struct CellGroupRecoveryRequest {
     replacement: CellGroupBirthRequest,
     mutation: DirectoryMutation,
     hold: CellGroupArchiveHold,
+    transition: Option<DirectoryMutation>,
 }
 
 impl CellGroupRecoveryRequest {
@@ -50,6 +54,11 @@ impl CellGroupRecoveryRequest {
 
     pub fn operation(&self) -> ProposalId {
         self.mutation.operation()
+    }
+
+    /// The sealed, unpublished split this recovery supersedes, if any.
+    pub fn transition(&self) -> Option<&DirectoryMutation> {
+        self.transition.as_ref()
     }
 
     pub(super) fn mutation(&self) -> &DirectoryMutation {
@@ -93,6 +102,36 @@ impl RangeDirectory {
         replacement: &CellGroupBirthRequest,
         hold: CellGroupArchiveHold,
     ) -> Result<CellGroupRecoveryRequest, CatalogError> {
+        self.prepare_recovery(view, operation, source, replacement, hold, None)
+    }
+
+    /// Prepare the rollback of the only parent of an interrupted split whose
+    /// seal was authorized and which no publication selected. The fence then
+    /// requires that state and locks the transition with the parent, and
+    /// completion supersedes the transition so its children never publish.
+    /// This allocates no metadata and grants no fence, startup or serving
+    /// permission.
+    pub fn prepare_transition_group_recovery(
+        &self,
+        view: &DirectoryView,
+        operation: ProposalId,
+        transition: &DirectoryMutation,
+        source: &CellGroupBirth,
+        replacement: &CellGroupBirthRequest,
+        hold: CellGroupArchiveHold,
+    ) -> Result<CellGroupRecoveryRequest, CatalogError> {
+        self.prepare_recovery(view, operation, source, replacement, hold, Some(transition))
+    }
+
+    fn prepare_recovery(
+        &self,
+        view: &DirectoryView,
+        operation: ProposalId,
+        source: &CellGroupBirth,
+        replacement: &CellGroupBirthRequest,
+        hold: CellGroupArchiveHold,
+        transition: Option<&DirectoryMutation>,
+    ) -> Result<CellGroupRecoveryRequest, CatalogError> {
         self.unmanaged_birth()?;
         self.check_view(view)?;
         if !Arc::ptr_eq(&source.owner, &self.namespace.inner.owner) {
@@ -115,6 +154,7 @@ impl RangeDirectory {
                 replacement: replacement.encode().to_vec(),
                 mutation: mutation.encode().to_vec(),
                 hold,
+                transition: transition.map(|plan| plan.encode().to_vec()),
             },
             wire::LIMIT,
         )?;
@@ -135,8 +175,30 @@ impl RangeDirectory {
         let source = self.decode_group_birth(&value.source)?;
         let replacement = self.decode_group_birth(&value.replacement)?;
         let mutation = self.decode_mutation(&value.mutation)?;
+        let transition = value
+            .transition
+            .as_deref()
+            .map(|bytes| self.decode_mutation(bytes))
+            .transpose()?;
         let old = source.route();
         let new = replacement.route();
+        if let Some(plan) = &transition {
+            // Only a split has exactly one parent domain to restore. Its
+            // children keep their own identities and never become sources.
+            let (parents, children) = self.transition_routes(plan)?;
+            if parents.len() != 1
+                || parents[0] != *old
+                || plan.operation() == mutation.operation()
+                || children.iter().any(|child| {
+                    child.history.group == new.history.group
+                        || child.history.incarnation == new.history.incarnation
+                })
+            {
+                return Err(CatalogError::Conflict(
+                    "transition recovery requires the split's only parent",
+                ));
+            }
+        }
         if mutation.request.expected.is_none()
             || mutation.request.parents.len() != 1
             || mutation.request.children.len() != 1
@@ -168,6 +230,7 @@ impl RangeDirectory {
             replacement,
             mutation,
             hold: value.hold,
+            transition,
         })
     }
 }
