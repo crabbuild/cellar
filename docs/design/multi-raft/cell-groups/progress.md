@@ -25767,6 +25767,95 @@ stable managed-group recovery admission and selection first. It must not stage
 an artificial transition or weaken the Fleet, directory, fence or
 fresh-incarnation checks.
 
+## Held-apply fixtures on canonical node paths — 2026-11-29
+
+Source: main `e6a44842d` with this change. The nine
+`native_cell_groups_primitives` cases recorded as undiagnosed in the
+[2026-11-28 premises triage](#execution-premises-read-saturation-and-merged-route-queries--2026-11-28)
+share one fixture, `cell_group_rpc_progress.rs`. On this macOS host all nine
+fail on unchanged main, in 5.5–12.1 s: seven report `deadline elapsed`, and two
+fail earlier because the work they meant to hold was never held.
+`failed_private_image_tasks_join_and_fence_rpc_owners` reports
+`capture task failure acknowledged`, and
+`cancelled_private_preparation_keeps_physical_custody_until_close_joins` reports
+`private command escaped persistence barrier` with a committed Quorum receipt.
+
+**Cause: the fixture's hooks compare non-canonical paths.** The hooks fire only
+when a synced directory equals `Faults::directory`, which the fixture derives
+from `tempfile::tempdir()`. `NodeDirectory::acquire` canonicalizes the node's
+data directory when it takes ownership, so on macOS the node syncs
+`/private/var/folders/…/raft-cells/…` while the hooks wait for
+`/var/folders/…/raft-cells/…`. No hook ever engaged on this host. On Linux,
+temporary directories have no such symlink, so the paths match. That explains
+why the same representatives also failed at `5ae2b21f4` (#174) here. The
+retained disk of the cancelled run shows images and manifest packs written
+under the node's directories during the commands, with no hook entry.
+`cell_group_managed_transition_fence.rs` already canonicalizes its root for this
+reason.
+
+**Fix.** The fixture derives its page, image and extent-inventory paths from the
+canonicalized root. That includes the checkpoint mode's reopen guard, which
+also never engaged here before. Production code, assertions, deadlines,
+workloads and worker profiles are unchanged; on Linux the canonical path is the
+same path.
+
+**Results.** The test-profile build used Rust 1.98.1 with CI's test settings
+(opt-level 1, debug assertions and overflow checks). Host load varied between
+roughly 23 and 90 from unrelated work.
+
+| Run | Executable SHA-256 | Result |
+| --- | --- | --- |
+| Unchanged main, each case alone | `8ae0130830c9…` | **0 of 9 pass**: seven `deadline elapsed`, `capture task failure acknowledged`, `private command escaped persistence barrier` |
+| This change, each case alone | `abb0a983315c…` | **9 of 9 pass**, 5.6–20.5 s each, at load 29–77 |
+| This change, all nine in one process | `abb0a983315c…` | **9 passed, 0 failed**, 6 RustFS variants ignored, 143.09 s |
+
+Each case keeps its original image-mode and checkpoint configurations; the
+one-worker apply case is split by image mode. The RustFS variants need an isolated
+backend and did not run. The full target, the other cell-group targets and Linux
+did not run with this change.
+
+**Outbox source-proof flake: a definite refusal of the receipt replay.** The
+2026-11-28 triage also lists `outbox_claim_and_intent_share_the_first_source_proof` as
+intermittent with a definite `Overloaded` SQL refusal. On this source it failed
+1 of 1 runs, in its S3 configuration. The refused call is the test's final
+replay of the original `Emit` identity, made to read its receipt after the
+outbox recovers: `Refused(Overloaded)` with `ambiguous=false`. Deadline-aware
+admission (#202) refuses a write definitely when the group's recent settle
+times predict a miss, but only while another write of the group is settling
+(`Estimates::bound_ms`). The S3 configuration cuts archive publication on
+purpose, so its samples are long, and the replay can arrive while the
+recovering outbox work still settles. A wrapper around only the first `Emit`
+did not help: two of four runs still failed at the replay.
+
+The fixture now resends one command identity while admission refuses it
+definitely, with 10–500 ms backoff inside the original five-second budget, for
+both the first `Emit` and the replay. A definite refusal never entered SQL, so
+this is the documented client contract, as the primitive load harness already
+does. Ambiguous outcomes, other refusals and every assertion are unchanged.
+
+| Outbox run | Load | Result |
+| --- | --- | --- |
+| Unchanged fixture | 23 | 0 of 1 pass: S3 replay refused definitely |
+| Resend around the first `Emit` only | 19–36 | 2 of 4 pass: both failures at the replay |
+| Resend around both calls (this change) | 9–18 | 10 of 10 pass |
+
+The last four of those runs print a marker for every resend, and none
+resent: the refusal did not recur at that load. These passes therefore do not
+show the resend path itself. Its correctness rests on the definite-refusal
+contract, and the marker leaves evidence when a loaded run exercises it.
+
+**Not changed here.** `filesystem_archive_outage_movement_and_park_wake`
+passed its single run on this source in 101.57 s at load 22. Its recorded
+intermittent failure is a definite `NotReady` from the first read after park,
+before the wake completes within that read's own deadline.
+`unrelated_follower_keeps_leader`, in the routing target, did not run. Its
+recorded `[1, 1, 0, 0, 1, 1, 0]` delta matches an endpoint discovery that the
+test's old-boot inspection starts and that completes after the `before`
+sample. #205's probe accounting for the in-flight sibling counts work
+synchronously, so it would not cover a discovery that lands later. That fix
+needs the discovery's completion to be observable before sampling, with a
+quiet host to confirm it.
+
 ## Filesystem, Blob, fetch and Workflow families at scale — 2026-11-29
 
 Scope: main `47e1ae87f` (#214) plus harness commit `9ede45a86`, on the

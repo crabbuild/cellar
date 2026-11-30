@@ -324,8 +324,13 @@ async fn run_mode_with_workers(
     let roots = (0..3)
         .map(|_| tempfile::tempdir())
         .collect::<std::io::Result<Vec<_>>>()?;
-    let pages = roots[0]
-        .path()
+    // NodeDirectory canonicalizes its path when taking ownership, and the
+    // hooks compare exact paths. A temporary directory behind a symlink, such
+    // as macOS /var -> /private/var, would otherwise never engage them. This
+    // only mirrors that owner's path; the fixture stores nothing through it.
+    #[allow(clippy::disallowed_methods)]
+    let owned_root = roots[0].path().canonicalize()?;
+    let pages = owned_root
         .join("raft-cells/groups")
         .join(hex::encode(fixture.declaration.namespace.cluster.bytes()))
         .join(hex::encode(fixture.declaration.namespace.namespace.bytes()))
@@ -334,7 +339,7 @@ async fn run_mode_with_workers(
         .join("pages");
     let faults = physical::Faults::new(
         if preview {
-            roots[0].path().join(if rooted {
+            owned_root.join(if rooted {
                 "raft-cells/extent-inventory"
             } else {
                 "raft-cells/images"
@@ -344,7 +349,7 @@ async fn run_mode_with_workers(
         },
         None,
     );
-    let images = roots[0].path().join("raft-cells/images");
+    let images = owned_root.join("raft-cells/images");
     let forbidden = deny_reopen.clone();
     let observed_opens = reopened.clone();
     *faults.read_open.lock().unwrap() = Some(Arc::new(move |path| {
