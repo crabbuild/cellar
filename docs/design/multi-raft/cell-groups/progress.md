@@ -26278,22 +26278,50 @@ of this change.
 
 ### Checks
 
-- `cargo check -p cellar --all-features --lib --locked` passes, with no new
-  warnings.
-- `cargo format` is applied, and `python3 tools/docs/check.py` passes.
-- Clippy with `-D warnings` was still running at PR time. It covers the
-  library, `cellar-perf-cell-group`, and the `native_cell_groups_disaster`,
+These ran on the shared 12-core development Mac with Rust 1.98.1 and the
+in-memory store, at load 4–21 from other sessions.
+
+- **Build:** `cargo check -p cellar --all-features --lib --locked` passes.
+  `cargo format`, `cargo check-layout` and `python3 tools/docs/check.py`
+  pass.
+- **Clippy:** passes with `-D warnings` for the `cellar` library, the
+  `cellar-perf-cell-group` binary, and the `native_cell_groups_disaster`,
   `native_cell_groups_transitions` and `native_cell_groups_split_merge`
-  targets.
+  targets. One lint was allowed, `clippy::chunks_exact_to_as_chunks`. Main
+  already fails it in `session_transport.rs` (from #228), which this change
+  doesn't touch.
+- **Unit test:** `stable_recovery_slot_refuses_generic_writers_and_competing_disruptions`
+  passes. It ran on a non-incremental build, because the incremental build
+  hit a rustc `verify_ich` crash.
+- **`native_cell_groups_disaster`**, each case run serially:
 
-Not yet run:
-- `cargo check-layout`;
-- the new unit test
-  `stable_recovery_slot_refuses_generic_writers_and_competing_disruptions`;
-- the new native case `managed_stable_disaster_restores_all_cells`, in both
-  image modes;
-- the existing transition disaster cases, to check for regressions from the
-  owner generalization;
-- any RustFS, Docker or campaign run.
+  | Case | Result |
+  | --- | --- |
+  | `managed_stable_disaster_restores_all_cells` (new, both image modes) | PASS, 37.2 s |
+  | `transition_disaster_selects_complete_closure` | PASS, 357.8 s |
+  | `disaster_retry_and_old_token_refusal` | PASS, 131.9 s at load ~8 |
+  | `disaster_outbox_ambiguity_refuses` | PASS, 119.0 s |
+  | `all_disks_deleted_restore_all_cells` | PASS, 21.9 s |
+  | `fence_all_possible_old_writers` | PASS, 1.8 s |
+  | `managed_disaster_blocks_old_lifecycle` | PASS, 1.9 s |
 
-No CG-13 acceptance is claimed.
+  `disaster_retry_and_old_token_refusal` first failed three times, at load
+  12–21. Each time, its 5 s deadline on a `cellar` CLI call for
+  `transition basis` elapsed during transition admission, before any
+  recovery stage ran.
+- **Stable case:** it exercises admission, a stale-root refusal, a lost
+  admission response, an exact retry and a changed-retry refusal, and a
+  competing admission refused as `Blocked`. It then exercises holds and a
+  foreign-principal refusal, archive verification, intent staging, and the
+  shared driver from barrier to retirement. Finally it checks SQL values,
+  receipts, old-token refusal, fresh writes and retained restart.
+
+Not run:
+- the RustFS variants;
+- `native_cell_groups_transitions` and `native_cell_groups_split_merge`
+  beyond Clippy;
+- Linux CI, which was still queued;
+- any Docker or campaign run.
+
+No CG-13 acceptance is claimed: the `rustfs_disaster` profile still needs
+the unmanaged sealed-split restore, the scenario drivers and the run.
