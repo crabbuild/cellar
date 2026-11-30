@@ -32,6 +32,54 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group container sessions design
+
+This checkpoint started from main `6a9bc7530` and merged as
+[PR #231](https://github.com/crabbuild/cellar/pull/231) (`e4abaa676`). Its
+format fix follows in [PR #233](https://github.com/crabbuild/cellar/pull/233).
+Before it, shared groups refused `Container::exec`, `Container::port` and the
+three outbound-interception methods with `UnsupportedCapability`; bounded
+`exec_output` already worked. The [container session design](container-sessions.md)
+defines the provider-owned contract for interactive exec, ports and interception.
+It also records why no shared provider meets that contract. The Docker controller
+profile has no session custody and no receipt-free session call. It attaches no
+stdin or terminal, and it runs containers with `NetworkMode: none`. Under the
+CG-17 stop condition, admission keeps refusing. **This is a design and refusal
+checkpoint: no implementation, formal case or family acceptance is claimed.**
+
+- Behavior is unchanged. Each SDK method and the adapter, controller and Docker
+  guides now document the refusal. It follows the handle's ownership check and
+  precedes any proof, lifecycle admission, adapter preparation, route capture or
+  provider I/O.
+- The `container` inventory entry gains the 34 public Container, `Exec`, `Port`
+  and value symbols it lacked. Its `refusals` map stays empty, so a refusal
+  cannot satisfy acceptance.
+- Next is the design's increment 1, interactive exec on the Docker profile. It
+  adds a session call to the controller, its endpoints and the backend trait,
+  which changes a public trait and needs contract review.
+
+Local verification on the PR #233 branch, base `e4abaa676`:
+
+| Check | Result |
+| --- | --- |
+| RF3 `shared_container_sessions_refuse_before_provider_effects`, in-memory archive store | **PASS: 4/4** (both image modes × Quorum/S3), 26.7 s |
+| `shared_profiles_advertise_and_classify_only_bounded_operations` and the rest of its unit module | **PASS: 5/5** |
+| `cargo format --check`, `cargo check-layout` | Pass on 2,605 Rust files |
+| Docs check, coverage catalog, coverage-validator tests | Pass on 141 documents; 463 symbols; 15/15 |
+| Strict Clippy on `cellar-container --all-targets` and `cellar --lib --test native_cell_groups_docker` | Exit 0 on the earlier base `6a9bc7530`, with no diagnostics from changed files |
+
+The RF3 run checks these, through normal SDK calls:
+- typed refusal of all five APIs and of a malformed interception target;
+- no adapter preparation for any refused call, and `false` capability reports;
+- committed writes around the refusals;
+- a same-ID retry that returns the original receipt without the handler;
+- the same refusal after a leader transfer;
+- a bounded call that still reaches the adapter.
+
+The ignored `docker_container_sessions_refuse_before_physical_execution` variant
+adds the real Docker provider. It has not run; it belongs to the Linux dispatch
+qualification. Neither result is case 11 evidence.
+
 ### CG-17 shared-group WebSocket sessions, increment 2
 
 This follow-up builds on
