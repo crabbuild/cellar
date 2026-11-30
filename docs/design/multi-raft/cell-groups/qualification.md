@@ -183,7 +183,12 @@ python3 tools/perf/cell_groups.py preflight --profile PROFILE --config PRIVATE_C
 python3 tools/perf/cell_groups.py run --profile PROFILE --config PRIVATE_CONFIG --output FRESH_RUN_DIRECTORY
 python3 tools/perf/cell_groups.py verify --run RUN_DIRECTORY
 python3 tools/perf/cell_groups.py stop --run RUN_DIRECTORY
+python3 tools/perf/cell_groups.py export --run RUN_DIRECTORY --evidence REPOSITORY_EVIDENCE_DIRECTORY
 ```
+
+`export` writes the `plan.py` profile report for a qualified lifecycle run. The
+`rustfs_disaster` plan, verifier and exporter exist; its scenario drivers do not,
+so its preflight refuses before provisioning.
 
 The complete harness configuration contract below also covers the remaining
 deployment and recovery adapters. The private configuration must bind a run UUID, explicit Docker context or process
