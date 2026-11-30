@@ -315,6 +315,43 @@ pub fn qualify_observer() -> Result<()> {
     Ok(())
 }
 
+/// Resend one command identity while deadline-aware admission refuses it
+/// definitely. That refusal never entered SQL and leaves no receipt, and it
+/// lasts only while other writes of the group settle. Every other outcome,
+/// including an ambiguous one, returns to the caller's original oracle.
+async fn admitted(
+    cell: &RaftCellHandle,
+    contract: &OperationContract,
+    input: &[u8],
+    options: &CommandOptions,
+) -> std::result::Result<CommandReceipt, Arc<CellCommandError>> {
+    let until = cellar::asyncrt::instant() + TIMEOUT;
+    let mut backoff = Duration::from_millis(10);
+    loop {
+        let result = cell
+            .command(contract, input.to_vec(), options.clone())
+            .await;
+        let refused = matches!(
+            &result,
+            Err(error) if !error.ambiguous
+                && matches!(
+                    error.cause.as_ref(),
+                    CellDispatchError::Execution(ExecutionError::Refused(CommandFailure::Overloaded))
+                )
+        );
+        if !refused || cellar::asyncrt::instant() + backoff >= until {
+            return result;
+        }
+        eprintln!(
+            "outbox_work_proof_definite_refusal command={:?} resend_after_ms={}",
+            options.id,
+            backoff.as_millis()
+        );
+        cellar::asyncrt::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_millis(500));
+    }
+}
+
 pub async fn qualify(real_rustfs: bool) -> Result<()> {
     for minimum in [Durability::Quorum, Durability::S3] {
         let store = Arc::new(if real_rustfs {
@@ -434,9 +471,8 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                 let retry = u64::try_from(cellar::asyncrt::wall_ms())? + 60_000;
                 let options =
                     CommandOptions::new(CommandId::new(ClientId::new([228; 16])?, 1)?, retry);
-                let emitted = cell
-                    .command(&cell.contract("Emit")?, b"[]".to_vec(), options.clone())
-                    .await;
+                let emit = cell.contract("Emit")?;
+                let emitted = admitted(&cell, &emit, b"[]", &options).await;
                 if let Err(error) = emitted {
                     ensure!(
                         minimum == Durability::S3
@@ -502,9 +538,7 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                 })
                 .await
                 .context("outbox did not autonomously recover its source proof")??;
-                let replay = cell
-                    .command(&cell.contract("Emit")?, b"[]".to_vec(), options)
-                    .await?;
+                let replay = admitted(&cell, &emit, b"[]", &options).await?;
                 ensure!(replay.result == b"true", "Emit receipt replay");
                 let counts = cell
                     .query(
