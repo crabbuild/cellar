@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "9685b5153b15258bccb04bd47b466a68545e2d178e25f93feade7d3c083b3ecb",
-    "crates/cellar/application/mod.rs": "6dc6902588bd31cd28ae9cb7906cbbba45354b4613fdba24c3d3bcfbc98ad061"
+    "crates/cellar/application/mod.rs": "2a307f0734be983637404402ef042c7029f0bf24a3d19ff5d6ab95fc43338e4b"
   },
   "entries": [
     {
@@ -1000,7 +1000,9 @@
         "cellar::sdk::loader::Worker::dispose",
         "cellar::sdk::sockets::Socket",
         "cellar::sdk::streams::http_byte_stream",
-        "cellar::sdk::html_rewriter::HtmlRewriter"
+        "cellar::sdk::html_rewriter::HtmlRewriter",
+        "cellar::sdk::html_rewriter::HtmlRewriter::transform",
+        "cellar::sdk::Context::block_concurrency_while"
       ],
       "owners": [
         "crates/cellar/application/mod.rs",
@@ -1014,7 +1016,9 @@
         "crates/cellar/application/facets.rs",
         "crates/cellar/application/sockets.rs",
         "crates/cellar/application/streams.rs",
-        "crates/cellar/application/html_rewriter/mod.rs"
+        "crates/cellar/application/html_rewriter/mod.rs",
+        "crates/cellar/application/concurrency.rs",
+        "crates/cellar/application/concurrency_shared.rs"
       ],
       "schemas": [],
       "bindings": [
@@ -1029,7 +1033,7 @@
       ],
       "permission": "Invocation, loader and resource policy",
       "proof": "Disposable resources do not imply durability",
-      "ordering": "Streaming, cancellation and ownership",
+      "ordering": "Streaming, cancellation and ownership; critical sections hold the cell writer as joined invocation work",
       "recovery": "Recreate disposable resources and join old owners",
       "case": "primitives_stateless_bindings_and_ephemeral_resources",
       "refusals": {}

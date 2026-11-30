@@ -323,14 +323,29 @@ impl Response {
         mut self,
         context: &Context,
     ) -> Result<(HttpResponse, Option<HttpChunkStream>, Option<Headers>)> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         self.head.headers = self.headers();
         let source = match self.body {
             Body::None => None,
             Body::Bytes(bytes) => Some(Box::pin(futures_util::stream::once(
                 async move { Ok(bytes) },
             )) as HttpChunkStream),
-            Body::Stream(source) => Some(source.ok_or_else(Self::consumed)?),
+            Body::Stream(source) => {
+                let source = source.ok_or_else(Self::consumed)?;
+                if context.raft_storage.is_some() {
+                    // As with `bytes`, a shared invocation reads an unconsumed
+                    // stream through the owned, bounded body reader.
+                    let context = context.clone();
+                    let headers = self.head.headers.clone();
+                    Some(Box::pin(futures_util::stream::once(async move {
+                        body::read(&context, source, headers)
+                            .await
+                            .map_err(|error| format!("{error:#}"))
+                    })) as HttpChunkStream)
+                } else {
+                    Some(source)
+                }
+            }
         };
         self.head.body.clear();
         self.head.stream = None;
