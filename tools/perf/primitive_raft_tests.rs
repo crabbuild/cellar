@@ -82,3 +82,17 @@ fn route_hints_stay_within_the_route_cache() {
     assert_eq!(route_hints(1024, 1024, 3 * 1024), MAX_CACHED_ROUTES);
     assert_eq!(route_hints(1024, 4096, 4096), MAX_CACHED_ROUTES);
 }
+
+#[test]
+fn extent_roots_cover_every_planned_cell() -> Result<()> {
+    let configured = RaftExtentOptions::default().inventory.max_roots;
+    // The default already covers frozen populations of up to 2,048 cells.
+    assert_eq!(extent_roots(configured, 1024, 0)?, configured);
+    // 1,024 Workflow seeds and three batches of 1,024 creations fill the
+    // default exactly; each node needs room beyond one root per cell.
+    assert_eq!(configured, 4096);
+    assert_eq!(extent_roots(configured, 1024, 3 * 1024)?, 2 * 4096);
+    assert_eq!(extent_roots(16_384, 1024, 3 * 1024)?, 16_384);
+    assert!(extent_roots(configured, usize::MAX, 1).is_err());
+    Ok(())
+}

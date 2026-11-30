@@ -151,11 +151,17 @@ replaced. Its open items, in order:
    filesystem, Blob objects, cell fetch and Raft Workflows on the same voters
    ([record](progress.md#filesystem-blob-fetch-and-workflow-families-at-scale--2026-11-29)).
    `fs`, `blob` and `fetch` passed every window at 1,024 cells in 16 groups of
-   64 and in 256 groups of four; Workflow passed at 24 cells. Its 1,024-cell setup
-   failed in both layouts: at 16 groups all three nodes' lease renewals failed
-   within the same second and every node self-fenced; at 256 groups seed creations
-   outlived their deadlines four times. Diagnose that stall and repeat Workflow at
-   1,024 cells. EventStream, cron, WebSocket and Container are still not driven:
+   64 and in 256 groups of four. Workflow passed at 24 cells, and at 1,024 cells
+   its C1 and C4 batches passed in 16 groups and its C1 batch in 256 groups
+   ([record](progress.md#workflow-at-1024-cells-archive-verification-saturates-the-store--2026-11-30)).
+   Its C16 batches still fail. Node leases stall when RustFS saturates, and in
+   16 groups about three quarters of its requests are archive verification:
+   every node independently downloads each group's whole base checkpoint and
+   tail again for every archive cut it publishes or adopts. Verify cuts
+   incrementally from the node's last verified cut, or verify fewer of them,
+   then repeat Workflow at C16. In 256 groups, directory reads and per-group
+   archive ownership records are 58% of the requests instead. EventStream,
+   cron, WebSocket and Container are still not driven:
    EventStream and cron need classes in further namespaces, and the harness's
    static layout holds one namespace.
 5. **256-group namespaces start and pass the constrained SQL case.** The first
@@ -192,8 +198,11 @@ replaced. Its open items, in order:
    On an overloaded host, two of three back-to-back C4 pairs settled callbacks
    13–60% faster with the change; the third was most likely limited by slow
    arms. No run has yet qualified lower C4 or C16 lateness: most attempts
-   self-fenced in the node-lease stall that #227 has since fixed. Repeat the
-   comparison on a base that includes #227, with and without
+   self-fenced in a whole-cluster node-lease stall. #227 removed one node-side
+   delay, but the stall recurs on a base that includes it, because RustFS
+   saturates under archive verification
+   ([record](progress.md#workflow-at-1024-cells-archive-verification-saturates-the-store--2026-11-30)).
+   Repeat the comparison once that load is reduced, with and without
    `--max-callbacks 4`. Follower rediscovery costs about 0.1 ms per turn and is
    unchanged. The remaining limit is each node's two callback slots: both stay
    held while nodes use under half their CPU, so a node drains at about two
