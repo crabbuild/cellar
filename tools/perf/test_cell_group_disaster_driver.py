@@ -125,10 +125,12 @@ class Machinery(unittest.TestCase):
         return next(row for row in self.cohort['scenarios'] if row['publication'] == publication)
 
     def test_frozen_layout_places_groups_on_rotating_slots(self):
-        groups, children = driver.layout(disaster.plan(settings(), frozen())[0])
+        cohort = disaster.plan(settings(), frozen())[0]
+        groups, children = driver.layout(cohort)
+        ordered = disaster.routing_order(disaster.cell_names(256))
         self.assertEqual([row['slots'] for row in groups], [[1, 2, 3], [2, 3, 4], [3, 4, 5], [4, 5, 1]])
-        self.assertEqual([len(row['cells']) for row in groups], [64] * 4)
-        self.assertEqual([row['cells'][0] for row in children], ['Counter:c00000', 'Counter:c00032'])
+        self.assertEqual([row['cells'] for row in groups], [ordered[64 * g:64 * (g + 1)] for g in range(4)])
+        self.assertEqual([row['cells'][0] for row in children], [ordered[0], cohort['split']['pivot']])
         self.assertEqual([row['slots'] for row in children], [[1, 2, 3], [1, 2, 3]])
 
     def test_correct_deployment_passes_the_verifier_in_every_publication_state(self):

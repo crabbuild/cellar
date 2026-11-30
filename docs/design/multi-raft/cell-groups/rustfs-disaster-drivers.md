@@ -25,8 +25,8 @@ its targets, budgets or oracles:
 - Each scenario offers its frozen trace of 3,000 arrivals at 20 per second, a
   150-second measured window. 80% of the arrivals are S3-durable unit writes;
   the rest are linearizable reads.
-- Group 0 splits at `Counter:c00032` in the `unpublished` and `published`
-  scenarios.
+- Group 0 splits at its middle cell in routing order, `Counter:c00154`, in
+  the `unpublished` and `published` scenarios.
 
 Each scenario directory holds `evidence.json` and `ledger.jsonl`, the shapes
 that `verify_scenario` checks:
@@ -53,19 +53,34 @@ observation refuses rather than counting as zero.
 
 ## Layout
 
-Group `g` owns cells `64g` through `64g + 63`. Its three voters occupy node
-slots `g+1`, `g+2` and `g+3`, wrapping around after slot 5:
+Cell-group ranges partition cells by the SHA-256 of each cell's routing
+preimage (`CellId::routing_preimage`), not by name. Every driver deploys the
+frozen namespace ID `[2; 16]`, so routing order is fixed. The plan and verifier
+list each group's cells in that order, as `raft_groups.Layout` does for the
+occupancy campaigns.
 
-| Group | Cells | Slots |
+Group `g` owns the `g`-th run of 64 cells in routing order. Its range runs from
+the routing key of its first cell to the key of the next group's first cell.
+The first and last groups are unbounded below and above. Its three voters
+occupy node slots `g+1`, `g+2` and `g+3`, wrapping around after slot 5:
+
+| Group | Routed cells | Slots |
 | --- | --- | --- |
-| 0 | `c00000`–`c00063` | 1, 2, 3 |
-| 1 | `c00064`–`c00127` | 2, 3, 4 |
-| 2 | `c00128`–`c00191` | 3, 4, 5 |
-| 3 | `c00192`–`c00255` | 4, 5, 1 |
+| 0 | 1–64 | 1, 2, 3 |
+| 1 | 65–128 | 2, 3, 4 |
+| 2 | 129–192 | 3, 4, 5 |
+| 3 | 193–256 | 4, 5, 1 |
 
-A split of group 0 creates children `[c00000, c00032)` and `[c00032, c00064)`.
-Both children keep slots 1, 2 and 3, with fresh member identities. Each
-restored history keeps its source's slots on the new generation's voters.
+A split of group 0 at its 33rd routed cell, `Counter:c00154`, creates two
+children of 32 cells each. Both keep slots 1, 2 and 3, with fresh member
+identities. Each restored history keeps its source's slots on the new
+generation's voters.
+
+PR #224's plan grouped cells by name and split at `Counter:c00032`. No
+directory can route that layout, because each group must be one contiguous
+range of routing keys. The plan and verifier now derive both groups and pivot
+from routing order. Gates, budgets, the counter oracle and the arrival trace
+are unchanged.
 
 ## Deployment
 
@@ -203,16 +218,23 @@ the campaign stays incomplete.
 
 ## Open decisions
 
-- **Reclaimed index.** No public API reports how far a group's Raft log was
-  reclaimed. `CellGroupStatus` has only the term, leader, applied and committed
-  positions and readiness. The segment inventory is per engine, not per group.
-  A `reclaimed` scenario needs a read-only accessor for a group's first
-  retained log index. It also needs the unmanaged voter to enable checkpoints,
-  so its log compacts. That accessor is an SDK change, outside the campaign and
-  disaster tooling.
+- **Reclaimed index.** `CellGroupStatus` reports no log bound. The existing
+  public `ReplicaLog::cell_group(history)` returns the group's `GroupLog`,
+  whose Raft `Storage::first_index` is one past its last compacted entry. The
+  voter reports `first_index - 1` as a local observation that grants no
+  authority. It also enables checkpoints, so its log compacts. No SDK change
+  is needed.
 - **Run capacity.** No Docker run fits on the shared Mac while other
   sessions' VMs hold their memory. Managed scenarios need more than the 20-GiB
   headroom; see [Resources](#resources).
+
+## Development platform
+
+The voter binds each slot to its own ports. Development runs can therefore use
+native voter processes and the native `rustfs` server on loopback, through the
+same driver code and a process platform instead of Docker. Such runs check the
+flow and the evidence shape only. They measure no cgroup memory and erase
+directories rather than containers, so they are never campaign evidence.
 
 ## Resources
 

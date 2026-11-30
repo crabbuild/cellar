@@ -43,9 +43,9 @@ def identity_parts(identity):
 
 
 def layout(cohort):
-    """The frozen source layout: group g owns 64 cells on slots g+1..g+3."""
-    from cell_group_disaster import cell_names
-    cells, occupancy, nodes = cell_names(cohort['cells']), cohort['occupancy'], cohort['nodes']
+    """The frozen source layout: group g owns the g-th run of routed cells on slots g+1..g+3."""
+    from cell_group_disaster import cell_names, routing_order
+    cells, occupancy, nodes = routing_order(cell_names(cohort['cells'])), cohort['occupancy'], cohort['nodes']
     groups = [{'cells': cells[index * occupancy:(index + 1) * occupancy],
                'slots': [1 + (index + offset) % nodes for offset in range(3)]}
               for index in range(len(cells) // occupancy)]

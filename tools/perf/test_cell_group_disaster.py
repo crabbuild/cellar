@@ -61,7 +61,8 @@ class Driver:
     def build(self):
         cohort, scenario, cells = self.cohort, self.scenario, self.cells
         occupancy, nodes = cohort['occupancy'], cohort['nodes']
-        groups = [{'history': f'source-{index}', 'cells': cells[index * occupancy:(index + 1) * occupancy],
+        ordered = disaster.routing_order(cells)
+        groups = [{'history': f'source-{index}', 'cells': ordered[index * occupancy:(index + 1) * occupancy],
                    'voters': [1 + (index + k) % nodes for k in range(3)]} for index in range(len(cells) // occupancy)]
         transition, sources = None, list(groups)
         if scenario['publication'] != 'none':
@@ -170,7 +171,11 @@ class Plan(unittest.TestCase):
         self.assertEqual({(spec['load_seconds'], spec['arrivals']) for spec in scenarios}, {(150, 3000)})
         self.assertEqual(len({spec['owner'] for spec in scenarios}), 36)
         self.assertEqual(len({spec['subnet'] for spec in scenarios}), 36)
-        self.assertEqual({row['split']['pivot'] for row in rows}, {'Counter:c00032'})
+        # Ranges follow routing order, so group 0 is the first 64 routed cells
+        # and splits at the 33rd of them, never at a name-ordered boundary.
+        ordered = disaster.routing_order(disaster.cell_names(256))
+        self.assertEqual({row['split']['pivot'] for row in rows}, {ordered[32]})
+        self.assertNotEqual(ordered[:64], disaster.cell_names(64))
         self.assertEqual(sum(spec['reclaimed'] for spec in rows[0]['scenarios']), 2)
 
     def test_unfinished_drivers_refuse_after_planning_without_any_engine_call(self):

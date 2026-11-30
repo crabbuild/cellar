@@ -91,9 +91,26 @@ def validate_profile(profile):
     return profile
 
 
+# Cell-group ranges partition cells by the SHA-256 of their routing preimage,
+# not by name (`cellar_logic::cell_group::CellId::routing_preimage`). Every
+# driver deploys this frozen namespace, so the layout below is the one its
+# directory routes, as `raft_groups.Layout` models for occupancy campaigns.
+ROUTE_DOMAIN = b'cellar-cell-route-1\0'
+NAMESPACE = bytes([2] * 16)
+
+
 def cell_names(cells):
-    # Fixed-width names keep lexicographic range order equal to numeric order.
     return [f'Counter:c{index:05}' for index in range(cells)]
+
+
+def routing_key(cell):
+    name = cell.encode()
+    return hashlib.sha256(ROUTE_DOMAIN + NAMESPACE + len(name).to_bytes(4, 'big') + name).digest()
+
+
+def routing_order(cells):
+    """The order in which cell-group ranges partition these cells."""
+    return sorted(cells, key=routing_key)
 
 
 def plan(settings, profile):
@@ -104,7 +121,7 @@ def plan(settings, profile):
     subnets = list(campaign.network_pool(settings['network_cidr']).subnets(new_prefix=24))
     total = profile['repetitions'] * len(profile['image_modes']) * len(SCENARIOS)
     require(len(subnets) >= total, 'network pool cannot cover every fresh scenario deployment')
-    cells = cell_names(profile['cells'])
+    cells = routing_order(cell_names(profile['cells']))
     result = []
     # Repetitions are one-based, matching the acceptance report's cohort keys.
     for repetition in range(1, profile['repetitions'] + 1):
@@ -204,13 +221,13 @@ def read_ledger(path):
 
 
 def layout(cohort, scenario, record):
-    """Validate source and split ranges.
+    """Validate source and split ranges, listed in routing order.
 
     Returns the fenced source histories, the old histories allowed to
     acknowledge each cell's load writes and every old history. An unpublished
     child never serves application writes; a published child may.
     """
-    cells = cell_names(cohort['cells'])
+    cells = routing_order(cell_names(cohort['cells']))
     occupancy, nodes = cohort['occupancy'], range(1, cohort['nodes'] + 1)
 
     def group(row, expected, label):
