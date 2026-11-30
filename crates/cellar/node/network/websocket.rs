@@ -534,6 +534,7 @@ async fn local_websocket_pipe(
             protocol: None,
             headers: None,
             declined: None,
+            dialed: None,
         }))
         .is_err()
     {
@@ -626,6 +627,7 @@ async fn worker_websocket_pipe(
             protocol: None,
             headers: None,
             declined: None,
+            dialed: None,
         }))
         .is_err()
     {
@@ -684,6 +686,7 @@ async fn tunnel_websocket_pipe(
             protocol: None,
             headers: None,
             declined: None,
+            dialed: None,
         }))
         .is_err()
     {
@@ -719,6 +722,7 @@ pub(crate) async fn outbound_websocket_task(
         want_response,
         target,
         facet,
+        shared,
         mut reply,
     } = request;
     if let Some(target) = target {
@@ -770,6 +774,8 @@ pub(crate) async fn outbound_websocket_task(
     if reply.is_closed() {
         return Ok(());
     }
+    // A shared-group dial hands its connection to the session owner instead.
+    let dialer = shared.then(|| app.clone());
     let sink = match pull {
         Some(pull) => OutboundWebSocketSink::Isolate(pull),
         None => OutboundWebSocketSink::Cell {
@@ -834,6 +840,7 @@ pub(crate) async fn outbound_websocket_task(
                 protocol: None,
                 headers: None,
                 declined: Some(declined),
+                dialed: None,
             }));
             return Ok(());
         }
@@ -881,6 +888,18 @@ pub(crate) async fn outbound_websocket_task(
         )));
         return Ok(());
     }
+    if let Some(app) = dialer {
+        // A shared-group session starts only after its open is released.
+        let dialed =
+            super::shared_websocket::Dialed::new(app, socket, protocol.clone().unwrap_or_default());
+        let _ = reply.send(Ok(crate::ws_registry::OutboundWsOpen {
+            protocol,
+            headers: Some(headers),
+            declined: None,
+            dialed: Some(crate::ws_registry::DialedSocket(Box::new(dialed))),
+        }));
+        return Ok(());
+    }
 
     let (outbound, mut outputs) = mpsc::unbounded_channel();
     let mut registration = OutboundRegistration {
@@ -907,6 +926,7 @@ pub(crate) async fn outbound_websocket_task(
             protocol,
             headers: Some(headers),
             declined: None,
+            dialed: None,
         }))
         .is_err()
     {

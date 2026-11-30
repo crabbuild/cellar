@@ -21,6 +21,44 @@ use std::time::Duration;
 /// How quickly an idle transport notices that its owner lease lapsed.
 const LEASE_POLL: Duration = Duration::from_secs(1);
 
+type DialedSocket = fastwebsockets::WebSocket<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
+
+/// A connection this process dialed for a shared-group cell, held unread until
+/// the session's open is released. Dropping it closes the connection.
+pub(crate) struct Dialed {
+    app: super::AppHandle,
+    socket: DialedSocket,
+    protocol: String,
+}
+
+impl Dialed {
+    pub(super) fn new(app: super::AppHandle, socket: DialedSocket, protocol: String) -> Self {
+        Self {
+            app,
+            socket,
+            protocol,
+        }
+    }
+}
+
+impl crate::ws_shared::Dial for Dialed {
+    fn start(self: Box<Self>, transport: Transport) {
+        let Self {
+            app,
+            socket,
+            protocol,
+        } = *self;
+        let shared = SharedWebSocket {
+            session: transport.claimed.key.id,
+            transport: Some(transport),
+        };
+        // A stopped executor drops the task, and with it the connection.
+        let _ = app
+            .websockets
+            .send(Box::pin(run(shared, socket, Some(protocol))));
+    }
+}
+
 /// Submits a session's events with one ingress cursor, so consecutive frames
 /// reuse the previous receipt's sequence hint.
 struct Events {
@@ -59,6 +97,7 @@ impl Events {
             Event::Message(WsIn::Text(text)) => bytes::Bytes::copy_from_slice(text.as_bytes()),
             Event::Message(WsIn::Binary(data)) => bytes::Bytes::copy_from_slice(data),
             Event::Close { reason, .. } => bytes::Bytes::copy_from_slice(reason.as_bytes()),
+            Event::Open { protocol } => bytes::Bytes::copy_from_slice(protocol.as_bytes()),
         };
         let admitted = services
             .admit_outbound_rpc(
@@ -95,9 +134,19 @@ impl Events {
 
 /// Carry one claimed session until either side closes it or this process
 /// ends its transport.
-pub(super) async fn session_task<S>(
+pub(super) async fn session_task<S>(shared: SharedWebSocket, socket: fastwebsockets::WebSocket<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    run(shared, socket, None).await
+}
+
+/// A dialed session first reports its open, so the handler observes
+/// `WebSocketOpen` before any frame the peer already sent.
+async fn run<S>(
     shared: SharedWebSocket,
     mut socket: fastwebsockets::WebSocket<S>,
+    opening: Option<String>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -106,6 +155,21 @@ pub(super) async fn session_task<S>(
     };
     socket.set_auto_close(false);
     let events = Events::new(&transport);
+    if let Some(protocol) = opening {
+        match events.submit(Event::Open { protocol }).await {
+            Ok(DELIVERED) => (),
+            outcome => {
+                if let Err(error) = &outcome {
+                    tracing::warn!(target: "cellar::websocket::shared", %error, session = transport.claimed.key.id, "dialed WebSocket open dispatch failed");
+                }
+                // An unadmitted open has no session to report to.
+                let _ = socket
+                    .write_frame(fastwebsockets::Frame::close(1012, b"service restart"))
+                    .await;
+                return;
+            }
+        }
+    }
     let sessions = transport.claimed.sessions();
     let key = transport.claimed.key;
     let revoked = AtomicBool::new(false);
@@ -122,11 +186,17 @@ pub(super) async fn session_task<S>(
                         return Ok(());
                     }
                 }
-                match events.submit(Event::Message(data)).await? {
-                    DELIVERED => Ok(()),
-                    _ => {
+                match events.submit(Event::Message(data)).await {
+                    Ok(DELIVERED) => Ok(()),
+                    Ok(_) => {
                         revoked.store(true, Ordering::Release);
                         Err(CommandFailure::Unavailable.into())
+                    }
+                    Err(error) => {
+                        // The outcome may be unknown; the transport closes
+                        // rather than resubmitting the frame.
+                        tracing::warn!(target: "cellar::websocket::shared", %error, session = key.id, "shared WebSocket event dispatch failed");
+                        Err(error)
                     }
                 }
             }

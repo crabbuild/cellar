@@ -253,14 +253,36 @@ impl WebSocket {
         self.state.lock().unwrap().shared
     }
 
-    /// Activation-pinned and event-polled sockets need a session owner that
-    /// shared-group cells do not have yet; refuse instead of degrading.
+    /// Shared-group cells use invocation delivery only: activation-pinned and
+    /// event-polled endpoints refuse instead of degrading.
     fn refuse_shared(&self) -> Result<()> {
         anyhow::ensure!(
             !self.is_shared(),
             super::consensus::CommandFailure::UnsupportedCapability
         );
         Ok(())
+    }
+
+    /// The handle a shared-group dial returns, open for staged sends.
+    pub(crate) fn dialed_shared(
+        context: &Context,
+        id: u64,
+        protocol: String,
+        upgrade_headers: Option<Vec<(String, String)>>,
+        url: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            owner: Owner::new(context),
+            state: Arc::new(Mutex::new(SocketState {
+                accepted: true,
+                protocol,
+                upgrade_headers,
+                url,
+                shared: true,
+                ..SocketState::default()
+            })),
+        }
     }
 
     fn restored_shared(
@@ -619,6 +641,12 @@ impl Context {
     /// response retains its original transport; accepting it creates a typed,
     /// polled client endpoint for local cell, Worker or cross-node targets.
     pub fn accept_websocket(&self, response: &mut HttpResponse) -> HandlerFuture<WebSocket> {
+        if super::websocket_shared::is_shared(self) {
+            // A shared-group upgrade belongs to its own owner process.
+            return Box::pin(async {
+                Err(super::consensus::CommandFailure::UnsupportedCapability.into())
+            });
+        }
         let prepared = (|| -> Result<_> {
             self.check_turn()?;
             anyhow::ensure!(
@@ -772,6 +800,53 @@ impl Context {
         )
     }
 
+    /// The network egress policy and the dial's URL and subprotocol rules.
+    fn validate_dial(
+        &self,
+        url: &str,
+        protocols: &[String],
+        want_response: bool,
+        authority: OutboundAuthority,
+    ) -> Result<()> {
+        if authority == OutboundAuthority::Network {
+            match self.worker_config.egress {
+                EgressPolicy::Deny => anyhow::bail!(
+                    "This worker is not permitted to access the internet via global functions."
+                ),
+                EgressPolicy::Broker(_) => {
+                    anyhow::bail!("A globalOutbound Fetcher cannot broker WebSockets in cellar.")
+                }
+                EgressPolicy::Allow => {}
+            }
+            anyhow::ensure!(
+                self.worker_config.native_outbound_broker.is_none(),
+                "A globalOutbound Fetcher cannot broker WebSockets in cellar."
+            );
+        }
+        let parsed = url::Url::parse(url)
+            .map_err(|_| anyhow!("WebSocket Constructor: The url is invalid."))?;
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "ws" | "wss")
+                || (want_response && matches!(parsed.scheme(), "http" | "https")),
+            "WebSocket Constructor: The url scheme must be ws or wss."
+        );
+        let mut unique = std::collections::HashSet::new();
+        for protocol in protocols {
+            anyhow::ensure!(
+                !protocol.is_empty()
+                    && protocol
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
+                "WebSocket Constructor: The subprotocol '{protocol}' is invalid."
+            );
+            anyhow::ensure!(
+                unique.insert(protocol),
+                "WebSocket Constructor: The subprotocols must be unique."
+            );
+        }
+        Ok(())
+    }
+
     fn open_websocket_with_authority(
         &self,
         url: String,
@@ -780,47 +855,29 @@ impl Context {
         want_response: bool,
         authority: OutboundAuthority,
     ) -> HandlerFuture<UpgradeResponse> {
+        if super::websocket_shared::is_shared(self) {
+            // A shared-group cell's dialing process owns the session.
+            let prepared = self
+                .check_binding_turn()
+                .and_then(|()| {
+                    anyhow::ensure!(
+                        authority == OutboundAuthority::Network,
+                        super::consensus::CommandFailure::UnsupportedCapability
+                    );
+                    Ok(())
+                })
+                .and_then(|()| self.validate_dial(&url, &protocols, want_response, authority));
+            let context = self.clone();
+            return Box::pin(async move {
+                prepared?;
+                super::websocket_shared::connect(&context, url, protocols, headers, want_response)
+                    .await
+            });
+        }
         let polled = authority == OutboundAuthority::ContainerEvent;
         let prepared = (|| -> Result<_> {
             self.check_turn()?;
-            if authority == OutboundAuthority::Network {
-                match self.worker_config.egress {
-                    EgressPolicy::Deny => anyhow::bail!(
-                        "This worker is not permitted to access the internet via global functions."
-                    ),
-                    EgressPolicy::Broker(_) => {
-                        anyhow::bail!(
-                            "A globalOutbound Fetcher cannot broker WebSockets in cellar."
-                        )
-                    }
-                    EgressPolicy::Allow => {}
-                }
-                anyhow::ensure!(
-                    self.worker_config.native_outbound_broker.is_none(),
-                    "A globalOutbound Fetcher cannot broker WebSockets in cellar."
-                );
-            }
-            let parsed = url::Url::parse(&url)
-                .map_err(|_| anyhow!("WebSocket Constructor: The url is invalid."))?;
-            anyhow::ensure!(
-                matches!(parsed.scheme(), "ws" | "wss")
-                    || (want_response && matches!(parsed.scheme(), "http" | "https")),
-                "WebSocket Constructor: The url scheme must be ws or wss."
-            );
-            let mut unique = std::collections::HashSet::new();
-            for protocol in &protocols {
-                anyhow::ensure!(
-                    !protocol.is_empty()
-                        && protocol
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
-                    "WebSocket Constructor: The subprotocol '{protocol}' is invalid."
-                );
-                anyhow::ensure!(
-                    unique.insert(protocol),
-                    "WebSocket Constructor: The subprotocols must be unique."
-                );
-            }
+            self.validate_dial(&url, &protocols, want_response, authority)?;
             let id = ws::ws_next_id();
             let scope = if polled {
                 String::new()

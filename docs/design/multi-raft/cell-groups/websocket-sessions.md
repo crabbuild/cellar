@@ -6,11 +6,11 @@ Purpose: Define shared-group WebSocket session ownership, replicated socket stat
 
 Status: design for CG17-07 and formal case 10,
 `primitives_websocket_reconnect_and_stale_owner`. Increment 1 (co-located
-sessions) is delivered. Increment 2 (ingress-owned sessions) is the current
-implementation target and replaces increment 1's ownership rule; this document
-describes increment 2. No increment qualifies the formal case or any complete
-primitive family. Ordinary Fleet WebSockets keep their existing contract and
-implementation.
+sessions) is delivered. Increment 2 (ingress-owned sessions) is implemented and
+replaces increment 1's ownership rule. Increment 3 (cell-dialed sessions) is
+the current implementation target. No increment
+qualifies the formal case or any complete primitive family. Ordinary Fleet
+WebSockets keep their existing contract and implementation.
 
 ## Contract
 
@@ -29,13 +29,17 @@ enter a command receipt, replicated image or archive.
 | `Context::websockets(tag)`, `Context::websocket(id)` | Return the cell's live rows, wherever their owners are. Rows marked lost are skipped. |
 | `set_websocket_auto_response`, `websocket_auto_response` | The pair is replicated and delivered to every session owner of the cell. Owners answer matching frames without an invocation. |
 | `auto_response_timestamp` | Kept by the session owner, which reports it with each inbound event and lease probe. The leader returns the latest reported value. |
-| `Invocation::WebSocketMessage`, `Invocation::WebSocketClose` | One framework command per inbound frame or close, executed by the cell's current leader. |
-| `accept`, `accept_polled`, `next`, `closed`, `Context::accept_websocket`, `connect_websocket`, `upgrade_websocket` | Refuse with `UnsupportedCapability`. They pin an activation or need an outbound session owner; see the increments below. |
+| `Invocation::WebSocketOpen`, `Invocation::WebSocketMessage`, `Invocation::WebSocketClose` | One framework command per open of a dialed socket, inbound frame or close, executed by the cell's current leader. |
+| `Context::connect_websocket`, `Context::upgrade_websocket` | Dial from the executing leader's process during the invocation; that process owns the session. See [cell-dialed sessions](#cell-dialed-sessions). |
+| `Context::accept_websocket`, `WebSocket::next`, `WebSocket::closed`, `WebSocket::accept`, `WebSocket::accept_polled` | Refuse with `UnsupportedCapability`; see [polled endpoints](#polled-endpoints). Use `accept_hibernating` and invocation delivery. |
 
 Inbound frames are delivered in order per socket and at most once. An
 ambiguous command outcome closes the transport instead of resubmitting the
 frame under a new identity. A same-identity retry still returns the original
-receipt. Outbound frames reach a client in staged order or its session closes;
+receipt. A leader move while an event awaits its reply makes that outcome
+ambiguous, so the event's session closes; under an S3 minimum an event waits
+longer for its archive proof, which widens that window. Reconciling such
+outcomes by command identity, so the session survives, is not implemented. Outbound frames reach a client in staged order or its session closes;
 a client never observes a gap. Durable replay of frames is not promised,
 matching the Fleet API.
 
@@ -152,6 +156,7 @@ the network.
 | Release | Deliver the pending batch with the same term and number |
 | Abort | Discard the pending batch; optionally close its targeted sessions with a code |
 | Probe | Adopt the term, renew the cell's lease, close unlisted sessions, report held ids and timestamps |
+| Renew | Adopt the term, renew the cell's lease and report held ids, leaving pending batches and unlisted sessions alone |
 
 One exchange carries at most 512 KiB of frames and 1,024 ids, which fits the
 transport's per-peer control budget.
@@ -179,7 +184,77 @@ An owner that receives no release or probe for a cell within 45 seconds closes
 that cell's sessions with 1012 and submits their close commands with 1006, best
 effort. A partitioned owner therefore closes its transports, and the leader
 reports their loss, in bounded time. Each probe round costs one framework
-command per cell with sessions; a node-level prober is a later optimization.
+command per cell with sessions; the [node-level prober](#node-level-prober)
+removes that cost from routine rounds.
+
+## Node-level prober
+
+The node-level prober (increment 4) moves routine probe rounds out of
+consensus while keeping loss reporting in commands:
+
+1. Each leader process indexes the cells it leads that have sessions: the
+   leader fence, each owner's live ids and the replicated auto-response pair.
+   A cell's first command in a leader term and every lease command refresh its
+   entry from the rows; accepts, dials and closes update it. An entry is
+   dropped once its fence is no longer current.
+2. Every 10 seconds the prober sends each indexed owner a `Renew` exchange
+   with its listed ids, without a command. `Renew` adopts the term, renews the
+   owner's lease and reports held ids. It never resolves a pending batch or
+   revokes an unlisted session: it may overlap a command's delivery, and the
+   index may lag that command's rows. Only lease commands, which run between
+   the cell's commands, probe authoritatively.
+3. A missing id, a replaced process or three consecutive failed probes of an
+   owner wake that cell's lease work at once through a framework `Lease`
+   event. The lease command then probes, marks rows lost and runs close
+   callbacks as above. A forged `Lease` event can only run a lease early.
+4. The lease work re-arms every 60 seconds while sessions remain, so a cell
+   whose leader has no entry yet, for example just after a leader move, is
+   still probed. Owners then keep a 90-second lease.
+
+A cell with sessions then costs one lease command per minute instead of six,
+and an indexed owner's loss reaches its close callbacks within about 30
+seconds.
+
+## Cell-dialed sessions
+
+`Context::connect_websocket` and `Context::upgrade_websocket` dial from the
+process that executes the invocation, under the class's egress policy. That
+process owns the resulting session, exactly as an ingress process owns an
+accepted one:
+
+1. The dial completes inside the invocation. A declined HTTP upgrade returns
+   its ordinary response and creates no session. A failed dial refuses with
+   its typed error.
+2. The invocation stages a session row that names the dialing process and the
+   hash of a fresh event token, and arms the lease like an accepted session.
+   The connection stays unread and unwritten until the open is released.
+3. Release installs the transport. The owner then submits one `Open` event,
+   which runs `Invocation::WebSocketOpen` with the negotiated protocol, before
+   any inbound frame. A failed or aborted invocation closes the connection
+   with 1001; an unknowable outcome closes it with 1012.
+4. Inbound frames, closes, output, leases and leader moves follow the rules
+   above. The dialed connection survives a leader move while its owner lives.
+
+Frames the remote peer sends before release wait in the connection's receive
+buffer. They are submitted in order after the `Open` event.
+
+## Polled endpoints
+
+Shared-group cells use invocation delivery only. Endpoints that an event polls
+with `next` or `closed` refuse with `UnsupportedCapability`:
+
+- `WebSocket::accept` pins a resident activation, which a shared cell does not
+  have.
+- `WebSocket::accept_polled` needs its opening event to keep running after its
+  101 response. A shared-group command ends when its response returns.
+- `Context::accept_websocket` consumes an upgrade in process. In a shared-group
+  deployment that upgrade comes from another shared-group session, whose
+  transport belongs to its own owner process and cannot be bound to the
+  consuming invocation.
+
+A future polled client would need its own owner scoped to one invocation, with
+sends held until a checkpoint proves the invocation's writes. No such owner is
+planned while invocation delivery covers dialed and accepted sessions.
 
 ## Ownership change and transport loss
 
@@ -202,13 +277,16 @@ with 1006, best effort; the lease covers a command that cannot be admitted.
    fenced output, and closing on ownership change, with native RF3 tests in
    both image modes. Upgrades that reached a node that did not lead the cell's
    group received 503.
-2. **Ingress-owned sessions** (this design). Upgrades from any node, the
+2. **Ingress-owned sessions** (implemented). Upgrades from any node, the
    process owner and event token, two-phase delivery over the leader-to-owner
    channel, owner-side term refusal, leases with 1006 close callbacks, and RF3
    tests through leader moves and owner loss. This increment addresses the
    case 10 requirement that attachments survive a leader kill.
-3. **Polled and outbound sockets.** Event-owned server sockets and cell-dialed
-   outbound sockets need an invocation-scoped owner that ends with its event.
+3. **Cell-dialed sessions** (this design). Dialed sessions owned by the
+   dialing process with an `Open` event, and typed refusals for
+   activation-pinned, event-polled and in-process consumed endpoints.
+4. **Node-level prober.** Routine probe rounds without commands, `Lease` events
+   for detected loss, and a 60-second lease work interval.
 
 ## Qualification
 

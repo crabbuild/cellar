@@ -73,6 +73,8 @@ pub(crate) struct NativeCellFactory {
     rpc_catalog: Arc<crate::application::rpc::Catalog>,
     callbacks: bool,
     event_source: Option<Arc<crate::application::storage::EventSourceConfiguration>>,
+    /// The admitted configuration digest that addresses this class's cells.
+    configuration: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -523,6 +525,7 @@ impl NativeCellFactory {
                 |config| config.rpc.clone(),
             ),
             callbacks,
+            configuration: declared.map(AdmittedCellConfiguration::digest),
         });
         Arc::new(CellRpcFactory {
             identity,
@@ -893,6 +896,10 @@ impl NativeCellFactory {
                 scheduled_ms: i64::try_from(work.due)?,
             },
             (None, None, Some(request)) => match request.event {
+                super::native_websocket::Event::Open { protocol } => Invocation::WebSocketOpen {
+                    id: request.session,
+                    protocol,
+                },
                 super::native_websocket::Event::Message(data) => Invocation::WebSocketMessage {
                     id: request.session,
                     data,
@@ -914,6 +921,16 @@ impl NativeCellFactory {
             },
         };
         let session_cell = crate::raft::cell_groups::cell_image_history_digest(cell);
+        // Sessions this cell dials submit their events to its own address.
+        let route = self
+            .configuration
+            .map(|configuration| crate::ws_shared::Route {
+                scope: cell.cell.as_str().into(),
+                name: context
+                    .identity()
+                    .and_then(|identity| identity.name.clone()),
+                configuration,
+            });
         let instance = activation
             .as_ref()
             .ok_or(CommandFailure::Unavailable)?
@@ -941,6 +958,7 @@ impl NativeCellFactory {
                         leader: crate::application::websocket_shared::Leader::new(fence),
                         local,
                         upgrade,
+                        route,
                     },
                 );
                 Some(context.clone())

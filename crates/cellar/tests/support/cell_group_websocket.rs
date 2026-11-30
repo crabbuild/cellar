@@ -24,17 +24,165 @@ struct Track {
     upgrades: AtomicUsize,
     messages: AtomicUsize,
     closes: AtomicUsize,
+    opens: AtomicUsize,
 }
 
 struct SocketCell {
     storage: Storage,
     track: Arc<Track>,
+    /// An external echo server this cell dials.
+    echo: String,
+}
+
+/// An external WebSocket server: it greets each connection before reading,
+/// then echoes text frames.
+struct Echo {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Echo {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+// An external peer outside every Cellar execution domain; it owns its tasks.
+#[allow(clippy::disallowed_methods)]
+async fn echo_server() -> Result<Echo> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}/echo", listener.local_addr()?);
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(|mut request| async move {
+                    let (mut response, upgrade) = fastwebsockets::upgrade::upgrade(&mut request)?;
+                    tokio::spawn(async move {
+                        let Ok(mut socket) = upgrade.await else {
+                            return;
+                        };
+                        if socket
+                            .write_frame(Frame::text(b"server hello".to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Ok(frame) = socket.read_frame().await {
+                            match frame.opcode {
+                                OpCode::Text => {
+                                    let echo = Frame::text(frame.payload.to_vec().into());
+                                    if socket.write_frame(echo).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                OpCode::Close => return,
+                                _ => (),
+                            }
+                        }
+                    });
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        hyper::header::HeaderValue::from_static("echo.v1"),
+                    );
+                    Ok::<_, anyhow::Error>(response)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    Ok(Echo { url, task })
 }
 
 impl Cell for SocketCell {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
             match invocation {
+                Invocation::Fetch(request) if request.url.ends_with("/dial") => {
+                    let socket = context
+                        .connect_websocket(self.echo.clone(), vec!["echo.v1".into()])
+                        .await?;
+                    ensure!(socket.protocol() == "echo.v1");
+                    self.storage.put_json("dialed", &json!(socket.id()))?;
+                    // Leaves with the open, after this command's writes are proven.
+                    socket.send_text(&context, "cell hello")?;
+                    Ok(Output::Http(text_response(json!({"dialed": true}))))
+                }
+                Invocation::Fetch(request) if request.url.ends_with("/polled") => {
+                    // Shared cells use invocation delivery only.
+                    let refused = |result: Result<()>| {
+                        result.is_err_and(|error| {
+                            matches!(
+                                error.downcast_ref::<CommandFailure>(),
+                                Some(CommandFailure::UnsupportedCapability)
+                            )
+                        })
+                    };
+                    let pair = context.websocket_pair()?;
+                    let regular = refused(pair.server.accept(&context));
+                    let polled = refused(pair.server.accept_polled(&context));
+                    let mut upgrade = text_response(json!({}));
+                    upgrade.status = 101;
+                    let consumed = refused(context.accept_websocket(&mut upgrade).await.map(drop));
+                    Ok(Output::Http(text_response(json!({
+                        "accept": regular,
+                        "accept_polled": polled,
+                        "accept_websocket": consumed,
+                    }))))
+                }
+                Invocation::Fetch(request) if request.url.ends_with("/dial-send") => {
+                    let id = self
+                        .storage
+                        .get_json("dialed")?
+                        .and_then(|id| id.as_u64())
+                        .context("dialed session")?;
+                    context
+                        .websocket(id)
+                        .context("dialed session lookup")?
+                        .send_text(&context, "after move")?;
+                    Ok(Output::Http(text_response(json!({"sent": true}))))
+                }
+                Invocation::Fetch(request) if request.url.ends_with("/sync") => {
+                    // A durable write orders after every earlier command's proof.
+                    let synced = self
+                        .storage
+                        .get_json("synced")?
+                        .and_then(|synced| synced.as_u64())
+                        .unwrap_or(0)
+                        + 1;
+                    self.storage.put_json("synced", &json!(synced))?;
+                    Ok(Output::Http(text_response(json!({"synced": true}))))
+                }
+                Invocation::WebSocketOpen { id, protocol } => {
+                    self.track.opens.fetch_add(1, Ordering::AcqRel);
+                    ensure!(context.websocket(id)?.protocol() == protocol);
+                    self.storage.put_json("opened", &json!(protocol))?;
+                    Ok(Output::Done)
+                }
+                Invocation::WebSocketMessage {
+                    id,
+                    data: Message::Text(text),
+                } if self
+                    .storage
+                    .get_json("dialed")?
+                    .and_then(|dialed| dialed.as_u64())
+                    == Some(id) =>
+                {
+                    // The echo server's frames are recorded, never answered.
+                    let mut echoed = self
+                        .storage
+                        .get_json("echoed")?
+                        .unwrap_or_else(|| json!([]));
+                    echoed
+                        .as_array_mut()
+                        .context("echoed frames")?
+                        .push(json!(text));
+                    self.storage.put_json("echoed", &echoed)?;
+                    Ok(Output::Done)
+                }
                 Invocation::Fetch(_) => {
                     self.track.upgrades.fetch_add(1, Ordering::AcqRel);
                     let pair = context.websocket_pair()?;
@@ -109,6 +257,35 @@ impl Cell for SocketCell {
     }
 }
 
+fn text_response(body: serde_json::Value) -> cellar::engine_api::HttpResponse {
+    cellar::engine_api::HttpResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.to_string().into_bytes(),
+        stream: None,
+        websocket: None,
+        write_position: None,
+        observed_position: None,
+    }
+}
+
+async fn get(cluster: &ManagedCluster, node: usize, path: &str) -> Result<serde_json::Value> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()?
+        .get(format!(
+            "http://{}{path}",
+            cluster.nodes[node].info().public_address
+        ))
+        .send()
+        .await?;
+    let status = response.status().as_u16();
+    let body = response.text().await?;
+    ensure!(status == 200, "{path} returned {status}: {body}");
+    Ok(serde_json::from_str(&body)?)
+}
+
 async fn upgrade(cluster: &ManagedCluster, node: usize) -> Result<reqwest::Response> {
     Ok(reqwest::Client::builder()
         .no_proxy()
@@ -155,9 +332,24 @@ async fn send(socket: &mut Client, value: &str) -> Result<()> {
         .await?)
 }
 
-async fn state(cluster: &ManagedCluster) -> Result<serde_json::Value> {
+/// The current leader's index in `cluster.hosts`. `members` names each host's
+/// member id: a stopped voter leaves the host list, so an index alone no
+/// longer names its member.
+async fn leader(cluster: &ManagedCluster, members: &[u64]) -> Result<usize> {
+    managed_fixture::movement::current_leader(&cluster.hosts, members, cluster.history).await
+}
+
+async fn state(cluster: &ManagedCluster, members: &[u64]) -> Result<serde_json::Value> {
+    query(cluster, members, "Get").await
+}
+
+async fn query(
+    cluster: &ManagedCluster,
+    members: &[u64],
+    contract: &str,
+) -> Result<serde_json::Value> {
     let group = cluster.history;
-    let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+    let leader = leader(cluster, members).await?;
     let history = cluster.hosts[leader]
         .resolve_cell_history(
             group.cluster,
@@ -171,7 +363,7 @@ async fn state(cluster: &ManagedCluster) -> Result<serde_json::Value> {
     let result = cell
         .query(
             ProposalId::new([216; 16])?,
-            &cell.contract("Get")?,
+            &cell.contract(contract)?,
             vec![],
             QueryOptions {
                 consistency: QueryConsistency::Linearizable,
@@ -180,6 +372,10 @@ async fn state(cluster: &ManagedCluster) -> Result<serde_json::Value> {
         )
         .await?;
     Ok(serde_json::from_slice(&result.result)?)
+}
+
+async fn dial_state(cluster: &ManagedCluster, members: &[u64]) -> Result<serde_json::Value> {
+    query(cluster, members, "Dial").await
 }
 
 fn identity(name: &str) -> Result<CellId> {
@@ -202,19 +398,24 @@ async fn eventually(what: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
 
 /// A callback's in-memory side effect precedes its command's commit. Wait for
 /// the durable state itself, which a failed or rolled-back command never reaches.
-async fn durable(cluster: &ManagedCluster, expected: serde_json::Value) -> Result<()> {
-    durable_within(cluster, expected, TIMEOUT).await
+async fn durable(
+    cluster: &ManagedCluster,
+    members: &[u64],
+    expected: serde_json::Value,
+) -> Result<()> {
+    durable_within(cluster, members, expected, TIMEOUT).await
 }
 
 async fn durable_within(
     cluster: &ManagedCluster,
+    members: &[u64],
     expected: serde_json::Value,
     within: Duration,
 ) -> Result<()> {
     let mut last = serde_json::Value::Null;
     let reached = cellar::asyncrt::timeout(within, async {
         loop {
-            last = state(cluster).await?;
+            last = state(cluster, members).await?;
             if last == expected {
                 return Ok::<_, anyhow::Error>(());
             }
@@ -228,10 +429,9 @@ async fn durable_within(
     }
 }
 
-async fn wait_for_leader(cluster: &ManagedCluster, expected: usize) -> Result<()> {
-    let group = cluster.history;
+async fn wait_for_leader(cluster: &ManagedCluster, members: &[u64], expected: usize) -> Result<()> {
     cellar::asyncrt::timeout(TIMEOUT, async {
-        while managed_fixture::leader(&cluster.hosts, group).await? != expected {
+        while leader(cluster, members).await? != expected {
             cellar::asyncrt::sleep(Duration::from_millis(10)).await;
         }
         Ok::<_, anyhow::Error>(())
@@ -239,7 +439,12 @@ async fn wait_for_leader(cluster: &ManagedCluster, expected: usize) -> Result<()
     .await?
 }
 
-async fn transfer(cluster: &ManagedCluster, leader: usize, target: usize) -> Result<()> {
+async fn transfer(
+    cluster: &ManagedCluster,
+    members: &[u64],
+    leader: usize,
+    target: usize,
+) -> Result<()> {
     let group = cluster.history;
     let status = cluster.hosts[leader]
         .group(group)?
@@ -249,20 +454,21 @@ async fn transfer(cluster: &ManagedCluster, leader: usize, target: usize) -> Res
         .group(group)?
         .transfer_leadership(
             LeadershipTransfer {
-                target: MemberId::new(target as u64 + 1)?,
+                target: MemberId::new(members[target])?,
                 expected_term: status.term,
                 expected_revision: status.membership_revision,
             },
             TIMEOUT,
         )
         .await?;
-    wait_for_leader(cluster, target).await
+    wait_for_leader(cluster, members, target).await
 }
 
 /// Stop one voter. Its process, and every transport it owns, is gone.
-async fn stop(cluster: &mut ManagedCluster, index: usize) -> Result<()> {
+async fn stop(cluster: &mut ManagedCluster, members: &mut Vec<u64>, index: usize) -> Result<()> {
     let node = cluster.nodes.remove(index);
     let host = cluster.hosts.remove(index);
+    members.remove(index);
     let outcome = node.shutdown(ShutdownMode::Preserve).await?;
     ensure!(
         matches!(outcome, NodeOutcome::Stopped(_)),
@@ -272,9 +478,82 @@ async fn stop(cluster: &mut ManagedCluster, index: usize) -> Result<()> {
     Ok(())
 }
 
+/// Wait until the dial query reports `expected`.
+async fn dialed_state(
+    cluster: &ManagedCluster,
+    members: &[u64],
+    expected: serde_json::Value,
+) -> Result<()> {
+    let mut last = serde_json::Value::Null;
+    let reached = cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            last = dial_state(cluster, members).await?;
+            if last == expected {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    match reached {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("dialed WebSocket state: {last}"),
+    }
+}
+
+/// The current leader dials an external server through ingress on `via`. Its
+/// process owns the session, which reports its open before the peer's earlier
+/// greeting. Polled endpoints refuse.
+async fn dial(cluster: &ManagedCluster, members: &[u64], track: &Track, via: usize) -> Result<()> {
+    ensure!(
+        get(cluster, via, "/polled").await?
+            == json!({"accept": true, "accept_polled": true, "accept_websocket": true}),
+        "polled endpoints were not refused"
+    );
+    ensure!(get(cluster, via, "/dial").await? == json!({"dialed": true}));
+    dialed_state(
+        cluster,
+        members,
+        json!({"opened": "echo.v1", "echoed": ["server hello", "cell hello"]}),
+    )
+    .await?;
+    ensure!(track.opens.load(Ordering::Acquire) == 1);
+    // A committed event can still await its proof under an S3 minimum. A
+    // later durable write returns only after that proof, so no event of the
+    // session is in flight when leadership moves.
+    ensure!(get(cluster, via, "/sync").await? == json!({"synced": true}));
+    Ok(())
+}
+
+/// After a leader move the dialing process still owns its connection: the new
+/// leader's output reaches it, and the peer's reply returns as an event.
+async fn dialed_after_move(
+    cluster: &ManagedCluster,
+    members: &[u64],
+    track: &Track,
+    via: usize,
+) -> Result<()> {
+    ensure!(get(cluster, via, "/dial-send").await? == json!({"sent": true}));
+    dialed_state(
+        cluster,
+        members,
+        json!({
+            "opened": "echo.v1",
+            "echoed": ["server hello", "cell hello", "after move"],
+        }),
+    )
+    .await
+    .context("the dialing process kept its connection across the move")?;
+    ensure!(
+        track.opens.load(Ordering::Acquire) == 1,
+        "a leader move reopened the dialed session"
+    );
+    Ok(())
+}
+
 async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
-    let group = cluster.history;
-    let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+    let mut members: Vec<u64> = (1..=cluster.hosts.len() as u64).collect();
+    let leader = self::leader(cluster, &members).await?;
     let follower = (leader + 1) % 3;
     let other = (leader + 2) % 3;
 
@@ -309,9 +588,14 @@ async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
         "an auto-response invoked the cell"
     );
 
-    // A leader move moves no session: both transports stay open, and the new
+    // The leader dials an external server; that process owns the session.
+    dial(cluster, &members, track, follower)
+        .await
+        .context("dialed session")?;
+
+    // A leader move moves no session: every transport stays open, and the new
     // leader's output reaches each owner with its higher term.
-    transfer(cluster, leader, other).await?;
+    transfer(cluster, &members, leader, other).await?;
     send(&mut a, "seen").await?;
     ensure!(
         text(&mut a).await? == "seen:2",
@@ -333,30 +617,38 @@ async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
         text(&mut a).await? == "pong",
         "the owner kept the replicated pair"
     );
+    dialed_after_move(cluster, &members, track, follower)
+        .await
+        .context("dialed session after the move")?;
 
     b.write_frame(Frame::close(1000, b"bye")).await?;
     eventually("the client close callback", || {
         track.closes.load(Ordering::Acquire) == 1
     })
     .await?;
-    durable(cluster, json!({"count": 1, "closed": 1000})).await?;
+    durable(cluster, &members, json!({"count": 1, "closed": 1000})).await?;
 
     // Losing the owner process ends its transport. The current leader
     // reports the loss through the session's close callback.
-    stop(cluster, follower).await?;
+    stop(cluster, &mut members, follower).await?;
     match frame(&mut a).await {
         Ok((OpCode::Close, _)) | Err(_) => (),
         Ok((opcode, payload)) => {
             anyhow::bail!("a stopped owner's session stayed open: {opcode:?} {payload:?}")
         }
     }
-    durable_within(cluster, json!({"count": 1, "closed": 1006}), LOSS_TIMEOUT)
-        .await
-        .context("the lost owner's close callback")?;
+    durable_within(
+        cluster,
+        &members,
+        json!({"count": 1, "closed": 1006}),
+        LOSS_TIMEOUT,
+    )
+    .await
+    .context("the lost owner's close callback")?;
     ensure!(track.closes.load(Ordering::Acquire) == 2);
 
     // A reconnect through a surviving node lists only live sessions.
-    let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+    let leader = self::leader(cluster, &members).await?;
     let mut c = connect(cluster, leader).await.context("reconnect")?;
     ensure!(text(&mut c).await? == "welcome");
     send(&mut c, "count").await?;
@@ -371,7 +663,7 @@ async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
         track.closes.load(Ordering::Acquire) == 3
     })
     .await?;
-    durable(cluster, json!({"count": 2, "closed": 1000})).await?;
+    durable(cluster, &members, json!({"count": 2, "closed": 1000})).await?;
     ensure!(
         track.upgrades.load(Ordering::Acquire) == 3,
         "upgrades ran more than once per accepted session"
@@ -379,8 +671,23 @@ async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
     Ok(())
 }
 
-async fn run(rooted: bool, minimum: Durability) -> Result<()> {
+/// Public ingress for the scenario: the node's native listener, or the same
+/// embedded ingress mounted in an application-owned Axum router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ingress {
+    Native,
+    Axum,
+}
+
+async fn run(
+    rooted: bool,
+    minimum: Durability,
+    ingress: Ingress,
+    store: Arc<catalog_fault::Store>,
+) -> Result<()> {
     let track = Arc::new(Track::default());
+    let echo = echo_server().await?;
+    let echo_url = echo.url.clone();
     let class = RaftClass::new("SocketCell", 1, [211; 32])?
         .initializer([212; 32], |_, tx| {
             tx.storage()?.put_json("count", &json!(0))
@@ -393,6 +700,12 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
                 "count": q.storage().get_json("count")?,
                 "closed": q.storage().get_json("closed")?,
             }))?)
+        })?
+        .query("Dial", [216; 32], |q, _| {
+            Ok(serde_json::to_vec(&json!({
+                "opened": q.storage().get_json("opened")?,
+                "echoed": q.storage().get_json("echoed")?,
+            }))?)
         })?;
     let cell_track = track.clone();
     let application = Arc::new(
@@ -404,6 +717,13 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
                 };
                 // Forward the opening handshake unchanged; the cell's 101 keeps
                 // its shared-group session through the ordinary response.
+                let path = incoming
+                    .url
+                    .split_once("://")
+                    .map_or(incoming.url.as_str(), |(_, rest)| {
+                        rest.find('/').map_or("/", |start| &rest[start..])
+                    })
+                    .to_owned();
                 let response = context
                     .namespace("CELLS")?
                     .get_by_name("room")
@@ -411,7 +731,7 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
                         &context,
                         Request {
                             method: incoming.method.clone(),
-                            url: "https://cellar.test/ws".into(),
+                            url: format!("https://cellar.test{path}"),
                             headers: incoming.headers.clone(),
                             body: RequestBody::Bytes(Vec::new().into()),
                             entrypoint: None,
@@ -425,6 +745,7 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
             Ok(Arc::new(SocketCell {
                 storage: context.storage()?,
                 track: cell_track.clone(),
+                echo: echo_url.clone(),
             }))
         })?,
     );
@@ -436,11 +757,14 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
         rooted,
         vec![(application.resolve_raft_class("SocketCell")?, minimum)],
         application,
-        Arc::new(catalog_fault::Store::default()),
+        store,
     )
     .await?;
     fixture.configuration = Some(declared);
     fixture.sql_workers = 1;
+    let http =
+        (ingress == Ingress::Axum).then(|| Arc::new(managed_fixture::http::Owner::default()));
+    fixture.external_http = http.clone();
     let mut cluster = Box::pin(ManagedCluster::start_with_applications(
         fixture,
         &[],
@@ -462,25 +786,47 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
     let joined =
         managed_fixture::close_group_nodes(std::mem::take(&mut cluster.nodes), &cluster.hosts)
             .await;
-    if work.is_err() || joined.is_err() {
+    let closed = match http {
+        Some(http) => http.close().await,
+        None => Ok(()),
+    };
+    if work.is_err() || joined.is_err() || closed.is_err() {
         for root in std::mem::take(&mut cluster.roots) {
             eprintln!("retained shared WebSocket disk: {}", root.keep().display());
         }
     }
     domain.shutdown().await;
+    drop(echo);
     work?;
-    joined
+    joined?;
+    closed
 }
 
-pub(super) async fn qualify() -> Result<()> {
+/// All four image-mode and durability-minimum configurations through one
+/// ingress, against the in-memory store or an isolated real RustFS.
+pub(super) async fn qualify(ingress: Ingress, real_rustfs: bool) -> Result<()> {
     let mut failures = Vec::new();
     for rooted in [false, true] {
         for minimum in [Durability::Quorum, Durability::S3] {
-            match Box::pin(run(rooted, minimum)).await {
-                Ok(()) => eprintln!("shared WebSocket extents={rooted} minimum={minimum:?}: PASS"),
+            let store = if real_rustfs {
+                Arc::new(catalog_fault::Store::around(rustfs::store(
+                    if minimum == Durability::S3 {
+                        "websocket-sessions-s3"
+                    } else {
+                        "websocket-sessions-quorum"
+                    },
+                    rooted,
+                )?))
+            } else {
+                Arc::new(catalog_fault::Store::default())
+            };
+            match Box::pin(run(rooted, minimum, ingress, store)).await {
+                Ok(()) => eprintln!(
+                    "shared WebSocket {ingress:?} extents={rooted} minimum={minimum:?}: PASS"
+                ),
                 Err(error) => {
                     eprintln!(
-                        "shared WebSocket extents={rooted} minimum={minimum:?}: FAILED: {error:?}"
+                        "shared WebSocket {ingress:?} extents={rooted} minimum={minimum:?}: FAILED: {error:?}"
                     );
                     failures.push(error);
                 }

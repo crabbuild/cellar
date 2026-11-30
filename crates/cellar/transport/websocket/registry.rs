@@ -37,6 +37,9 @@ pub struct OutboundWsReq {
     /// op derives it from the running event, so the socket routes through
     /// the facet's root and never names the facet as a cell.
     pub facet: Option<FacetSocket>,
+    /// A shared-group cell's dial: the connector hands the connection back in
+    /// `OutboundWsOpen::dialed` instead of pumping it into this registry.
+    pub shared: bool,
     pub reply: tokio::sync::oneshot::Sender<Result<OutboundWsOpen>>,
 }
 
@@ -53,7 +56,12 @@ pub struct OutboundWsOpen {
     pub protocol: Option<String>,
     pub headers: Option<Vec<(String, String)>>,
     pub declined: Option<DeclinedUpgrade>,
+    /// A shared-group dial's connection, unread until its session opens.
+    pub dialed: Option<DialedSocket>,
 }
+
+/// An opaque cell-dialed connection owned by this process.
+pub struct DialedSocket(pub(crate) Box<dyn crate::ws_shared::Dial>);
 
 /// Outbound WebSocket traffic from a DO's `ws.send`/`ws.close`. The host holds
 /// the socket in a task decoupled from the isolate (so the cell can hibernate

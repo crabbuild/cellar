@@ -365,3 +365,112 @@ fn batches_name_each_target_once_and_count_frame_bytes() {
     assert!(!batch.is_empty());
     assert!(Batch::default().is_empty());
 }
+
+/// Records the transport a released dial starts with.
+struct Recorder(
+    Arc<Mutex<Option<Transport>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Dial for Recorder {
+    fn start(self: Box<Self>, transport: Transport) {
+        *self.0.lock().unwrap() = Some(transport);
+    }
+}
+
+fn route() -> Route {
+    Route {
+        scope: "SocketCell:room".into(),
+        name: Some("room".into()),
+        configuration: [8; 32],
+    }
+}
+
+#[tokio::test]
+async fn a_released_dial_starts_its_claimed_session_with_the_cell_route() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let started = Arc::new(Mutex::new(None));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reservation = sessions.reserve_dialed(
+            later(),
+            Box::new(Recorder(started.clone(), dropped.clone())),
+            route(),
+        )?;
+        let hash = reservation.token_hash();
+        let batch = Batch {
+            opens: vec![(KEY.id, reservation.nonce())],
+            frames: vec![text(KEY.id, "hello")],
+            auto_response: None,
+        };
+        assert_eq!(sessions.prepare(CELL, term(1), 1, batch), Outcome::Prepared);
+        assert!(
+            started.lock().unwrap().is_none(),
+            "a pending open starts nothing"
+        );
+        assert_eq!(sessions.release(CELL, term(1), 1), Outcome::Released);
+        let mut transport = started.lock().unwrap().take().expect("started");
+        assert_eq!(transport.claimed.key, KEY);
+        assert_eq!(token_hash(&transport.claimed.token), hash);
+        assert_eq!(
+            (
+                transport.scope.as_str(),
+                transport.name.as_deref(),
+                transport.configuration
+            ),
+            ("SocketCell:room", Some("room"), [8; 32])
+        );
+        assert!(
+            matches!(transport.claimed.frames.try_recv(), Ok(WsOut::Text(text)) if text == "hello"),
+            "the released batch reaches the dialed session"
+        );
+        drop(reservation);
+        assert!(
+            sessions.owns(&KEY),
+            "a started dial survives the end of its opening invocation"
+        );
+        drop(transport);
+        assert!(!sessions.owns(&KEY));
+        assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_unreleased_dial_closes_with_its_invocation() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let started = Arc::new(Mutex::new(None));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reservation = sessions.reserve_dialed(
+            later(),
+            Box::new(Recorder(started.clone(), dropped.clone())),
+            route(),
+        )?;
+        let batch = Batch {
+            opens: vec![(KEY.id, reservation.nonce())],
+            ..Batch::default()
+        };
+        assert_eq!(sessions.prepare(CELL, term(1), 1, batch), Outcome::Prepared);
+        assert_eq!(
+            sessions.abort(CELL, term(1), 1, Some(1011)),
+            Outcome::Aborted
+        );
+        drop(reservation);
+        assert!(started.lock().unwrap().is_none());
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::Acquire),
+            "dropping the reservation drops the connection"
+        );
+        assert_eq!(sessions.sessions(), 0);
+        Ok(())
+    })
+    .await
+}
