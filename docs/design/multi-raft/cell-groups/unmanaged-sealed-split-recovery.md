@@ -1,0 +1,93 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Unmanaged sealed-split recovery
+
+Purpose: Define zero-quorum recovery of the parent of an interrupted, sealed and unpublished split in an unmanaged namespace.
+
+Status: design for CG-13; not implemented. It extends the static unmanaged
+recovery boundary in the
+[zero-quorum recovery protocol](protocols.md#zero-quorum-recovery-and-transition-closure).
+Managed namespaces use the managed transition recovery instead.
+
+## Problem
+
+`RangeDirectory::prepare_group_recovery` restores one static group. Its fence
+refuses with `Fenced` while any transition owns the topology
+(`lock_recovery`). An unmanaged split can be cancelled only while it is
+`Planned` or `Prepared`. Once its seal is authorized, nothing can restore the
+parent after every voter is lost. CG-13's `unmanaged-unpublished` scenario is
+exactly that state.
+
+Fencing the parent alone is not enough. Installed children hold voters that
+could still activate if the transition were later published. Superseding the
+transition without a fence would let an old writer advance it.
+
+## Contract
+
+Every zero-quorum rule still applies. A sealed-split recovery also:
+
+- restores the split's single parent from its archive cut, onto a fresh group
+  with the same range;
+- refuses a merge, a transition that is `Planned` or `Prepared` (cancel it
+  instead), and a transition with a directory publication;
+- fences the launch authority and every possible lineage of the parent and of
+  every installed child;
+- holds one directory lock that owns the transition. That lock refuses every
+  transition advance and blocks startup of the parent and all children;
+- supersedes the transition with the recovery's activation receipt, in the
+  same CAS that removes the lock, so the children can never be published.
+
+## Design
+
+1. **Request.** `CellGroupRecoveryRequest` gains an optional transition
+   binding: the canonical bytes of the split's directory plan.
+   `prepare_transition_group_recovery(view, operation, plan, parent,
+   replacement, hold)` builds it. Decoding requires:
+   - a split shape with exactly one parent, equal to the source route;
+   - an operation distinct from the recovery's;
+   - no child group or incarnation equal to the replacement's.
+
+   The record changes under a hard cutover; format markers stay at 1.
+2. **Fence.** Before claiming the namespace, the fence verifies the parent's
+   held closure, as today. It then refuses a replacement that reuses any
+   child's initial member or node. `lock_recovery` accepts an owning
+   transition only for the bound plan, and only while the journal is
+   `SealAuthorized`, `Sealed`, `Installed` or `Archived` with no confirmed
+   publication.
+3. **Lock.** `RecoveryLock` gains an optional transition binding: the
+   operation, the plan digest and every parent and child history. With it,
+   `owns_transition` is true and `blocks_startup` covers all those histories,
+   so `matching_transition` and `advance_transition` refuse.
+4. **Publication.** The recovery's one topology mutation replaces the parent
+   route. `publish_inner` accepts the recovery authority under a transition
+   only when the recovery lock owns that transition.
+5. **Completion.** `complete_group_recovery` writes the activation receipt.
+   Then one directory CAS removes the lock and records that receipt as the
+   transition's `recovery_settlement`, which also clears its active slot. A
+   retried completion verifies the superseded journal.
+
+The external fence authority receives the request digest. The request now
+binds the plan, so the authority's inventory must include the children's
+launches.
+
+## Tests
+
+Native unmanaged fixtures in both image modes cover:
+
+- a split sealed, then all voters erased, then the parent restored with every
+  cell and its receipts, no callbacks, and fresh S3 writes after quorum;
+- refusal for `Planned`, `Prepared`, published and merge transitions, and for
+  a replacement that reuses a child node;
+- the superseded transition refusing every further advance, and children
+  refusing startup;
+- an exact retry after lost fence, publication and completion replies.
+
+The `rustfs_disaster` profile's `unmanaged-unpublished` scenario then drives
+the same path through the Docker drivers.
+
+## Affected owners
+
+- `cell_groups/directory/recovery/request.rs`, `mod.rs`, `publication.rs` and
+  `activation.rs`
+- `cell_groups/directory/mod.rs` (`publish_inner`) and `transition.rs`
+- `tools/multi-raft/node/recovery.rs` for the operator steps
