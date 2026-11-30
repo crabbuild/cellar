@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Identical public SQL, KV, Queue and ordinary cell requests for the
-//! constrained-node comparison.
+//! constrained-node comparison. Ordinary cells keep their keyed values in
+//! Storage, their transactional filesystem or Blob provider objects.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use cellar::engine_api::{Compat, WorkerConfigOptions};
@@ -33,8 +34,31 @@ pub fn max_entities(family: &str) -> usize {
 pub const SCRIPT: &str = "perf-cells";
 /// Application-owned class: ordinary Storage, cell RPC and durable alarms.
 pub const CELL_CLASS: &str = "PrimitiveCell";
-pub const FAMILIES: [&str; 4] = ["sql", "kv", "queue", "cell"];
+/// The same keyed contract, one file per key in the transactional filesystem.
+pub const FILES_CLASS: &str = "PrimitiveFiles";
+/// The same keyed contract, one Blob provider object per key.
+pub const BLOB_CLASS: &str = "PrimitiveBlobs";
+/// Storage values reached through buffered HTTP requests to the cell.
+pub const FETCH_CLASS: &str = "PrimitiveFetch";
+/// The Workflow family's binding, workflow name and compiled definition.
+const WORKFLOW_BINDING: &str = "WF";
+const WORKFLOW_NAME: &str = "perf";
+const WORKFLOW_DEFINITION: &str = "PerfFlow";
+/// Every Workflow instance of this script is a cell of one reserved class.
+static WORKFLOW_CLASS: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| cellar::deploy::workflow_class(SCRIPT));
+/// The Blob family's binding and its logical bucket in the node's provider.
+const BLOB_BINDING: &str = "DATA";
+const BLOB_BUCKET: &str = "perf-objects";
+pub const FAMILIES: [&str; 8] = [
+    "sql", "kv", "queue", "cell", "fs", "blob", "fetch", "workflow",
+];
 pub const VERSION: &str = "v1";
+
+/// Families served by an application-owned class rather than a binding.
+pub fn ordinary(family: &str) -> bool {
+    matches!(family, "cell" | "fs" | "blob" | "fetch")
+}
 
 pub fn family() -> Result<String> {
     let value = std::env::var("CELLAR_PERF_PRIMITIVE")?;
@@ -61,15 +85,19 @@ pub fn class(family: &str) -> &'static str {
         "sql" => cellar::deploy::SQL_CLASS,
         "kv" => cellar::deploy::KV_CLASS,
         "queue" => cellar::deploy::QUEUE_CLASS,
+        "fs" => FILES_CLASS,
+        "blob" => BLOB_CLASS,
+        "fetch" => FETCH_CLASS,
+        "workflow" => WORKFLOW_CLASS.as_str(),
         _ => CELL_CLASS,
     }
 }
 
 /// The exported namespace an ordinary handler addresses with `get_by_name`.
-fn cell_namespace() -> cellar_native::cell_id::Namespace {
+fn cell_namespace(class: &str) -> cellar_native::cell_id::Namespace {
     cellar_native::cell_id::Namespace::new(
-        CELL_CLASS,
-        format!("cells:v1:{}:{SCRIPT}:{CELL_CLASS}", SCRIPT.len()),
+        class,
+        format!("cells:v1:{}:{SCRIPT}:{class}", SCRIPT.len()),
     )
 }
 
@@ -77,9 +105,23 @@ fn cell_name(ordinal: usize) -> String {
     format!("c{ordinal}")
 }
 
+/// The frozen population's Workflow instances, created during setup.
+fn seed_instance(ordinal: usize) -> String {
+    format!("seed-{ordinal}")
+}
+
 pub fn identity(family: &str, ordinal: usize, dead: bool) -> String {
-    if family == "cell" {
-        return cell_namespace().id_from_name(&cell_name(ordinal)).scope();
+    if family == "workflow" {
+        return cellar::engine_api::workflow_cell_scope(
+            SCRIPT,
+            WORKFLOW_NAME,
+            &seed_instance(ordinal),
+        );
+    }
+    if ordinary(family) {
+        return cell_namespace(class(family))
+            .id_from_name(&cell_name(ordinal))
+            .scope();
     }
     if family == "queue" {
         return format!(
@@ -127,7 +169,7 @@ fn options_for(family: &str, entities: usize) -> Result<WorkerConfigOptions> {
             "sql" => options.sql_bindings.push((name, id)),
             "kv" => options.kv_bindings.push((name, id)),
             // Ordinary cells are addressed through their exported class.
-            "cell" => {}
+            "cell" | "fs" | "blob" | "fetch" | "workflow" => {}
             _ => {
                 let dead = identity(family, ordinal, true);
                 options.queue_bindings.extend([
@@ -155,6 +197,21 @@ fn options_for(family: &str, entities: usize) -> Result<WorkerConfigOptions> {
                     });
             }
         }
+    }
+    if family == "blob" {
+        options
+            .blob_bindings
+            .push((BLOB_BINDING.into(), BLOB_BUCKET.into()));
+    }
+    if family == "workflow" {
+        options
+            .workflow_bindings
+            .push(cellar::engine_api::WorkflowBinding {
+                environment: WORKFLOW_BINDING.into(),
+                workflow: WORKFLOW_NAME.into(),
+                class: WORKFLOW_DEFINITION.into(),
+                settings: Default::default(),
+            });
     }
     Ok(options)
 }
@@ -187,12 +244,76 @@ impl Cell for Marker {
     }
 }
 
-/// Ordinary business cell: keyed Storage values, plus one durable alarm whose
-/// firings are counted per label so an independent oracle can detect loss or
-/// duplicate completion.
-struct PrimitiveCell;
+/// Where an ordinary cell keeps its keyed values.
+#[derive(Clone, Copy)]
+enum Values {
+    /// Storage keys, beside one durable alarm.
+    Storage,
+    /// One file per key in the cell's transactional filesystem.
+    Files,
+    /// One Blob provider object per key.
+    Blobs,
+}
+
+/// Ordinary business cell: keyed values in its family's store. The Storage
+/// cell also owns one durable alarm whose firings are counted per label, so
+/// an independent oracle can detect loss or duplicate completion.
+struct PrimitiveCell(Values);
 
 const CELL_METHODS: [&str; 4] = ["Put", "Get", "Arm", "Fired"];
+const VALUE_METHODS: [&str; 2] = ["Put", "Get"];
+
+/// Each ordinary family declares only what it uses, under its own digests.
+/// The Storage class keeps its historical declaration.
+fn primitive_class(family: &str) -> Result<RaftClass> {
+    let (seed, methods): (u8, &[&str]) = match family {
+        "cell" => (211, &CELL_METHODS),
+        "fs" => (221, &VALUE_METHODS),
+        "blob" => (231, &VALUE_METHODS),
+        // Requests enter as `Invocation::Fetch`, not as named cell RPCs.
+        "fetch" => (241, &[]),
+        _ => anyhow::bail!("{family} has no application-owned class"),
+    };
+    let base = RaftClass::new(class(family), 1, [seed; 32])?;
+    let mut class = match family {
+        "cell" => base
+            .initializer([seed + 1; 32], |_, _| Ok(()))?
+            .durable_callbacks()?,
+        "fs" => base
+            .filesystem(filesystem::Policy::default())?
+            .initializer([seed + 1; 32], |_, _| Ok(()))?,
+        "fetch" => base
+            .initializer([seed + 1; 32], |_, _| Ok(()))?
+            .cell_fetch([seed + 2; 32])?,
+        _ => base.initializer([seed + 1; 32], |_, _| Ok(()))?,
+    };
+    for (index, &method) in methods.iter().enumerate() {
+        class = class.cell_rpc(method, [seed + 2 + u8::try_from(index)?; 32])?;
+    }
+    Ok(class)
+}
+
+/// One Blob binding is a bucket shared by every cell of the application, so
+/// each cell keeps its keyed values under its own name. Otherwise two cells
+/// writing the same key would correctly replace each other's object.
+fn object_key(context: &Context, key: &str) -> Result<String> {
+    let identity = context.identity().context("Blob cell identity")?;
+    let name = identity.name.as_deref().context("named Blob cell")?;
+    Ok(format!("{name}/{key}"))
+}
+
+/// Every fetch request addresses one Storage key under this prefix.
+const FETCH_PREFIX: &str = "https://perf.cells/k/";
+
+/// One file per key directly under the root. The harness's keys are dotted
+/// names; anything that could leave or alias that directory is refused.
+fn file_path(key: &str) -> Result<String> {
+    ensure!(
+        !key.is_empty() && key != "." && key != ".." && !key.contains(['/', '\0']),
+        "file key"
+    );
+    Ok(format!("/{key}"))
+}
 
 /// Unstable scheduling counters of the installed alarm, for late-firing evidence.
 fn alarm_state(alarm: Option<AlarmDiagnostics>) -> Value {
@@ -212,6 +333,36 @@ impl Cell for PrimitiveCell {
         Box::pin(async move {
             let storage = context.storage()?;
             match invocation {
+                // `PUT /k/{key}` stores the buffered body; `GET /k/{key}` reads it.
+                Invocation::Fetch(request) => {
+                    let key = request
+                        .url
+                        .strip_prefix(FETCH_PREFIX)
+                        .context("fetch path")?
+                        .to_owned();
+                    ensure!(!key.is_empty() && key.len() <= 160, "fetch key bounds");
+                    let cellar::engine_api::RequestBody::Bytes(body) = &request.body else {
+                        anyhow::bail!("buffered fetch body required")
+                    };
+                    let (status, body) = match request.method.as_str() {
+                        "PUT" => {
+                            let value = std::str::from_utf8(body)?;
+                            ensure!(value.len() <= 256, "payload bounds");
+                            storage.put_json(&format!("k/{key}"), &json!(value))?;
+                            (204, Vec::new())
+                        }
+                        "GET" => match storage.get_json(&format!("k/{key}"))? {
+                            Some(Value::String(value)) => (200, value.into_bytes()),
+                            Some(_) => anyhow::bail!("non-text fetch value"),
+                            None => (404, Vec::new()),
+                        },
+                        _ => (405, Vec::new()),
+                    };
+                    Ok(Output::Http(
+                        cellar::sdk::http::Response::new(status, body, vec![])
+                            .into_http(&context)?,
+                    ))
+                }
                 Invocation::Alarm { .. } => {
                     let label = storage.get_json("alarm")?.context("armed alarm label")?;
                     let label = label.as_str().context("text alarm label")?.to_owned();
@@ -242,14 +393,59 @@ impl Cell for PrimitiveCell {
                             let key = args["key"].as_str().context("key")?;
                             let value = args["value"].as_str().context("value")?;
                             ensure!(key.len() <= 160 && value.len() <= 256, "payload bounds");
-                            storage.put_json(&format!("k/{key}"), &json!(value))?;
+                            match self.0 {
+                                Values::Storage => {
+                                    storage.put_json(&format!("k/{key}"), &json!(value))?
+                                }
+                                Values::Files => storage
+                                    .fs()?
+                                    .write_file(file_path(key)?, value.as_bytes())?,
+                                Values::Blobs => {
+                                    context
+                                        .blob(BLOB_BINDING)?
+                                        .put(
+                                            &context,
+                                            &object_key(&context, key)?,
+                                            value.as_bytes().to_vec(),
+                                            blob::WriteOptions::default(),
+                                        )
+                                        .await?
+                                        .context("unconditional Blob put was not published")?;
+                                }
+                            }
                             json!(true)
                         }
                         "Get" => {
                             let key = args["key"].as_str().context("key")?;
-                            storage
-                                .get_json(&format!("k/{key}"))?
-                                .unwrap_or(Value::Null)
+                            match self.0 {
+                                Values::Storage => storage
+                                    .get_json(&format!("k/{key}"))?
+                                    .unwrap_or(Value::Null),
+                                Values::Files => match storage.fs()?.read_file(file_path(key)?) {
+                                    Ok(bytes) => json!(String::from_utf8(bytes)?),
+                                    Err(error) if error.errno == filesystem::Errno::ENOENT => {
+                                        Value::Null
+                                    }
+                                    Err(error) => return Err(error.into()),
+                                },
+                                Values::Blobs => match context
+                                    .blob(BLOB_BINDING)?
+                                    .get(
+                                        &context,
+                                        &object_key(&context, key)?,
+                                        blob::GetOptions::default(),
+                                    )
+                                    .await?
+                                {
+                                    blob::GetResult::Body(mut body) => {
+                                        json!(String::from_utf8(body.bytes(&context).await?)?)
+                                    }
+                                    blob::GetResult::Missing => Value::Null,
+                                    blob::GetResult::Unmet(_) => {
+                                        anyhow::bail!("an unconditional Blob get was unmet")
+                                    }
+                                },
+                            }
                         }
                         "Arm" => {
                             let label = args["label"].as_str().context("label")?;
@@ -294,9 +490,54 @@ impl Cell for PrimitiveCell {
     }
 }
 
-async fn cell_call(context: &Context, ordinal: usize, method: &str, args: Value) -> Result<Value> {
+/// One durable step echoes the instance's value and records its attempt, so
+/// the oracle sees each instance's exact output and any re-executed step.
+async fn echo_workflow(
+    event: workflow::Event,
+    steps: workflow::Step,
+) -> Result<cellar_native::clone::StructuredValue> {
+    let params = event.payload.to_json()?;
+    let value = params["value"]
+        .as_str()
+        .context("workflow value")?
+        .to_owned();
+    ensure!(value.len() <= 256, "payload bounds");
+    steps
+        .run("echo", move |attempt| async move {
+            cellar_native::clone::StructuredValue::from_json(
+                json!({"value": value, "attempt": attempt.attempt}),
+            )
+        })
+        .await
+}
+
+fn workflow_params(value: &str) -> Result<cellar_native::clone::StructuredValue> {
+    cellar_native::clone::StructuredValue::from_json(json!({ "value": value }))
+}
+
+async fn workflow_status(context: &Context, id: &str) -> Result<Value> {
+    let status = context
+        .workflow(WORKFLOW_BINDING)?
+        .get(context, id)
+        .await?
+        .status(context)
+        .await?;
+    Ok(json!({
+        "state": status.state,
+        "output": status.output.map(|output| output.to_json()).transpose()?,
+        "error": status.error.map(|error| error.message_lossy()),
+    }))
+}
+
+async fn cell_call(
+    context: &Context,
+    class: &str,
+    ordinal: usize,
+    method: &str,
+    args: Value,
+) -> Result<Value> {
     let reply = context
-        .exported_namespace(CELL_CLASS)?
+        .exported_namespace(class)?
         .get_by_name(&cell_name(ordinal))
         .rpc(
             context,
@@ -410,20 +651,80 @@ async fn handle(
                     _ => anyhow::bail!("unknown KV operation"),
                 }
             },
-            "cell" => match operation.as_str() {
-                "write" => {
-                    let reply = cell_call(&context, ordinal, "Put", json!({"key":key,"value":value})).await?;
-                    ensure!(reply == json!(true), "cell Put was not acknowledged");
-                    Ok(json!(true))
+            "workflow" => {
+                let binding = context.workflow(WORKFLOW_BINDING)?;
+                match operation.as_str() {
+                    // Idempotent setup: an existing seed instance is skipped.
+                    "seed" => {
+                        binding.create_batch(&context, vec![workflow::CreateOptions {
+                            id: Some(seed_instance(ordinal)),
+                            params: Some(workflow_params(value)?),
+                            ..Default::default()
+                        }]).await?;
+                        Ok(json!(true))
+                    }
+                    // A seed reads as its echoed value once it completes.
+                    "read" => {
+                        let status = workflow_status(&context, &seed_instance(ordinal)).await?;
+                        Ok(if status["state"] == "complete" { status["output"]["value"].clone() } else { Value::Null })
+                    }
+                    "create" => {
+                        let id = input["id"].as_str().context("workflow instance id")?;
+                        binding.create(&context, workflow::CreateOptions {
+                            id: Some(id.into()),
+                            params: Some(workflow_params(value)?),
+                            ..Default::default()
+                        }).await?;
+                        Ok(json!(true))
+                    }
+                    "status" => workflow_status(&context, input["id"].as_str().context("workflow instance id")?).await,
+                    _ => anyhow::bail!("unknown workflow operation"),
                 }
-                "read" => cell_call(&context, ordinal, "Get", json!({"key":key})).await,
-                "arm" => {
-                    let label = input["label"].as_str().context("label")?;
-                    let after = input["after_ms"].as_i64().context("after_ms")?;
-                    cell_call(&context, ordinal, "Arm", json!({"label":label,"after_ms":after})).await
+            },
+            "fetch" => {
+                let request = |method: &str, body: &str| Request {
+                    url: format!("{FETCH_PREFIX}{key}"),
+                    method: method.into(),
+                    headers: vec![],
+                    body: cellar::engine_api::RequestBody::Bytes(body.to_owned().into_bytes().into()),
+                    entrypoint: None,
+                };
+                let cell = context.exported_namespace(FETCH_CLASS)?.get_by_name(&cell_name(ordinal));
+                match operation.as_str() {
+                    "write" => {
+                        let response = cell.fetch(&context, request("PUT", value)).await?;
+                        ensure!(response.status == 204, "cell fetch PUT returned {}", response.status);
+                        Ok(json!(true))
+                    }
+                    "read" => {
+                        let response = cell.fetch(&context, request("GET", "")).await?;
+                        match response.status {
+                            200 => Ok(json!(String::from_utf8(response.body)?)),
+                            404 => Ok(Value::Null),
+                            status => anyhow::bail!("cell fetch GET returned {status}"),
+                        }
+                    }
+                    _ => anyhow::bail!("unknown fetch operation"),
                 }
-                "fired" => cell_call(&context, ordinal, "Fired", Value::Null).await,
-                _ => anyhow::bail!("unknown cell operation"),
+            },
+            "cell" | "fs" | "blob" => {
+                let class = class(&family);
+                match operation.as_str() {
+                    "write" => {
+                        let reply = cell_call(&context, class, ordinal, "Put", json!({"key":key,"value":value})).await?;
+                        ensure!(reply == json!(true), "cell Put was not acknowledged");
+                        Ok(json!(true))
+                    }
+                    "read" => cell_call(&context, class, ordinal, "Get", json!({"key":key})).await,
+                    // Only the Storage class owns a durable alarm.
+                    "arm" if family == "cell" => {
+                        let label = input["label"].as_str().context("label")?;
+                        let after = input["after_ms"].as_i64().context("after_ms")?;
+                        cell_call(&context, class, ordinal, "Arm", json!({"label":label,"after_ms":after})).await
+                    }
+                    "fired" if family == "cell" => cell_call(&context, class, ordinal, "Fired", Value::Null).await,
+                    _ => anyhow::bail!("unknown cell operation"),
+                }
             },
             _ => match operation.as_str() {
                 "write" => {
@@ -496,7 +797,25 @@ fn application_for(
 ) -> Result<Arc<dyn Application>> {
     // `do_classes` already declares the ordinary cell's exported class.
     let options = options_for(family, entities)?;
-    let ordinary = family == "cell";
+    let owned = ordinary(family);
+    // Every application-owned class except Storage, and Workflow, is measured
+    // only on cell groups.
+    ensure!(
+        raft || family == "cell" || !(owned || family == "workflow"),
+        "the {family} family runs only on Raft cell groups"
+    );
+    let values = match family {
+        "fs" => Values::Files,
+        "blob" => Values::Blobs,
+        _ => Values::Storage,
+    };
+    let class_name = class(family);
+    let declared = if raft && owned {
+        Some(primitive_class(family)?)
+    } else {
+        None
+    };
+    let family_name = family;
     let family = family.to_owned();
     let deliveries = Deliveries::default();
     let mut registry = Registry::new(move |context, invocation| {
@@ -509,14 +828,13 @@ fn application_for(
             deliveries.clone(),
         ))
     });
-    if raft && ordinary {
-        let mut class = RaftClass::new(CELL_CLASS, 1, [211; 32])?
-            .initializer([212; 32], |_, _| Ok(()))?
-            .durable_callbacks()?;
-        for (index, method) in CELL_METHODS.into_iter().enumerate() {
-            class = class.cell_rpc(method, [213 + u8::try_from(index)?; 32])?;
-        }
-        registry = registry.raft_cell(class, |_, _| Ok(Arc::new(PrimitiveCell)))?;
+    if family_name == "workflow" {
+        // A compiled Workflow alone selects the shared-group primitives.
+        registry = registry.raft_workflow(WORKFLOW_DEFINITION, [251; 32], |_, event, steps| {
+            Box::pin(echo_workflow(event, steps))
+        })?;
+    } else if let Some(class) = declared {
+        registry = registry.raft_cell(class, move |_, _| Ok(Arc::new(PrimitiveCell(values))))?;
     } else if raft {
         registry = registry.raft_cell(
             RaftClass::new("PrimitiveMarker", 1, [191; 32])?
@@ -524,8 +842,8 @@ fn application_for(
                 .json_cell_rpc("Unused", [192; 32])?,
             |_, _| Ok(Arc::new(Marker)),
         )?;
-    } else if ordinary {
-        registry = registry.cell(CELL_CLASS, |_, _| Ok(Arc::new(PrimitiveCell)))?;
+    } else if owned {
+        registry = registry.cell(class_name, move |_, _| Ok(Arc::new(PrimitiveCell(values))))?;
     }
     registry.validate_configuration(&options)?;
     Ok(Arc::new(registry))

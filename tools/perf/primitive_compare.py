@@ -17,17 +17,26 @@ import time
 import urllib.error
 import urllib.request
 
-from primitive_load import MAX_PENDING_SAMPLES, latency_summary
+from primitive_load import MAX_PENDING_SAMPLES, latency_summary, value_for
 from raft_run import ROOT, RUSTFS, input_digest, parse_manifest, require, source_manifest
 sys.path.insert(0, str(ROOT / 'tools/multi-raft'))
 from store_probe import probe, wait_store_ready
 
 LABEL = 'io.cellar.primitive-comparison.run'
 GIB = 1024**3
-FAMILIES = ['sql', 'kv', 'queue', 'cell']
+FAMILIES = ['sql', 'kv', 'queue', 'cell', 'fs', 'blob', 'fetch', 'workflow']
+# The filesystem, Blob, fetch and Workflow classes run only on Raft cell groups, so the default
+# matrix, which also measures the Fleet and bucket modes, keeps the other four.
+RAFT_ONLY_FAMILIES = ['fs', 'blob', 'fetch', 'workflow']
+DEFAULT_FAMILIES = [family for family in FAMILIES if family not in RAFT_ONLY_FAMILIES]
 MODES = ['raft-quorum', 'raft-s3', 'fleet', 'bucket']
 INSPECT = '''{"id":{{json .Id}},"image":{{json .Image}},"owner":{{json (index .Config.Labels "io.cellar.primitive-comparison.run")}},"cpus":{{.HostConfig.NanoCpus}},"memory":{{.HostConfig.Memory}},"swap":{{.HostConfig.MemorySwap}},"cpuset":{{json .HostConfig.CpusetCpus}},"state":{{json .State}},"restarts":{{.RestartCount}},"ports":{{json .NetworkSettings.Ports}}}'''
-CGROUP = 'for f in cpu.max memory.max memory.swap.max cpu.stat memory.current memory.peak memory.events memory.stat; do echo "$f"; cat "/sys/fs/cgroup/$f"; done'
+# Pressure stall and I/O counters are optional kernel features, so a missing
+# file is skipped rather than failing the sample.
+CGROUP = ('for f in cpu.max memory.max memory.swap.max cpu.stat memory.current memory.peak memory.events memory.stat; '
+          'do echo "$f"; cat "/sys/fs/cgroup/$f"; done; '
+          'for f in cpu.pressure io.pressure memory.pressure io.stat; '
+          'do if [ -r "/sys/fs/cgroup/$f" ]; then echo "$f"; cat "/sys/fs/cgroup/$f"; fi; done')
 
 
 DEFAULT_ENTITIES = 24
@@ -53,6 +62,13 @@ def population(family, args):
     require(groups <= MAX_INITIAL_GROUPS, f'a Raft namespace initializes at most {MAX_INITIAL_GROUPS} groups')
     return {'entities': entities, 'cells': cells, 'cells_per_group': width, 'groups': groups,
             'group_cells': [min(width, cells - ordinal * width) for ordinal in range(groups)]}
+
+
+def require_family_modes(families, modes):
+    """Refuse a Raft-only family in a Fleet or bucket mode before any container starts."""
+    raft_only = sorted(set(families) & set(RAFT_ONLY_FAMILIES))
+    require(not raft_only or all(mode.startswith('raft-') for mode in modes),
+            f'{", ".join(raft_only)} run only in Raft modes')
 
 
 def validate_refusals(row):
@@ -209,6 +225,15 @@ def parse_cgroup(value):
             result[name] = {}
         elif name in ('cpu.max', 'memory.max', 'memory.swap.max', 'memory.current', 'memory.peak'):
             result[name] = line
+        elif name.endswith('.pressure'):
+            # `some avg10=0.00 avg60=0.00 avg300=0.00 total=123`: total stall in µs.
+            kind, *fields = line.split()
+            result[name][kind] = {key: int(value) if key == 'total' else float(value)
+                                  for key, value in (field.split('=', 1) for field in fields)}
+        elif name == 'io.stat':
+            # `254:0 rbytes=1 wbytes=2 rios=3 wios=4 dbytes=0 dios=0` per device.
+            device, *fields = line.split()
+            result[name][device] = {key: int(value) for key, value in (field.split('=', 1) for field in fields)}
         else:
             key, number = line.split()
             result[name][key] = int(number)
@@ -222,6 +247,9 @@ def parse_cgroup(value):
 def phases(family):
     if family == 'queue':
         return ['warmup', 'enqueue']
+    if family == 'workflow':
+        # Setup completes every seed instance; each batch creates fresh ones.
+        return ['read', 'workflow']
     return ['warmup', 'write', 'read'] + (['alarm'] if family == 'cell' else [])
 
 
@@ -314,6 +342,40 @@ def validate_alarm_row(row, entities):
     validate_alarm_evidence(row, labels, observations)
 
 
+def workflow_creations(family, args, entities):
+    """Instances a Workflow run creates beyond its seeds: one per identity per batch."""
+    return entities * args.repetitions * len(args.concurrency) if family == 'workflow' else 0
+
+
+def validate_workflow_row(row, entities):
+    """Every identity created one fresh instance, and each completed exactly
+    with its own echoed value."""
+    require(row['verified'] and not row['errors'] and not row.get('refused_creates')
+            and row.get('entities') == entities, 'failed/unverified workflow batch')
+    require(row['successful_requests'] == row['attempts'] == entities == len(row['attempt_latency_us'])
+            == len(row['success_latency_us']), 'workflow request accounting mismatch')
+    require(row['attempt_latency'] == latency_summary(row['attempt_latency_us'])
+            and row['success_latency'] == latency_summary(row['success_latency_us'])
+            and row['refusal_latency'] == latency_summary(row['refusal_latency_us'])
+            and row['refusals'] == len(row['refusal_latency_us']), 'latencies differ from raw samples')
+    require(row['elapsed_seconds'] > 0 and math.isclose(row['requests_per_second'], entities / row['elapsed_seconds'], rel_tol=1e-10),
+            'workflow rate accounting mismatch')
+    instances = row.get('created_instances')
+    require(isinstance(instances, dict) and set(instances) == {str(entity) for entity in range(entities)}
+            and len(set(instances.values())) == entities, 'workflow instance ledger mismatch')
+    observations = row.get('status_observations')
+    require(row.get('status_probe_complete') is True and isinstance(observations, dict)
+            and set(observations) == set(instances), 'incomplete workflow status probe')
+    for entity, observation in observations.items():
+        value = observation.get('value') if isinstance(observation, dict) else None
+        output = value.get('output') if isinstance(value, dict) else None
+        require(isinstance(value, dict) and value.get('state') == 'complete' and isinstance(output, dict)
+                and output.get('value') == value_for(instances[entity]), 'workflow instance did not complete exactly')
+    require(row.get('incomplete_instances') == [] and row.get('failed_instances') == []
+            and row.get('mismatched_outputs') == [], 'workflow settlement mismatch')
+    require(row['complete_seconds'] >= row['elapsed_seconds'], 'workflow completion precedes creation')
+
+
 def validate_rows(rows, family, args, entities):
     expected = [(repeat, concurrency, phase)
                 for repeat in range(args.repetitions)
@@ -324,6 +386,10 @@ def validate_rows(rows, family, args, entities):
         if row['phase'] == 'alarm':
             require(row['family'] == family, 'failed/unverified window')
             validate_alarm_row(row, entities)
+            continue
+        if row['phase'] == 'workflow':
+            require(row['family'] == family, 'failed/unverified window')
+            validate_workflow_row(row, entities)
             continue
         duration = args.warmup if row['phase'] == 'warmup' else args.seconds
         require(row['family'] == family and row['verified'] and not row['errors'], 'failed/unverified window')
@@ -529,6 +595,10 @@ def case(args, engine, report, family, mode, config, token):
                   '-v', config_volume + ':/config:ro']
         if mode.startswith('raft-'):
             common += ['-e', f"CELLAR_PERF_CELLS_PER_GROUP={layout['cells_per_group']}"]
+            created = workflow_creations(family, args, entities)
+            if created:
+                # Each node sizes its groups for the instances the batches create.
+                common += ['-e', f'CELLAR_PERF_WORKFLOW_INSTANCES={created}']
         trace = ['warn']
         if args.lease_trace:
             trace.extend(['cellar::actor::effects=info', 'store=debug'])
@@ -619,7 +689,8 @@ def case(args, engine, report, family, mode, config, token):
         record['load'] = load
         started = time.monotonic()
         max_seconds = 300 + entities + args.repetitions * len(args.concurrency) * ((2 if family != 'queue' else 1) * args.seconds + args.warmup + 300
-                                                                                    + (120 + entities if family == 'cell' else 0))
+                                                                                    + (120 + entities if family == 'cell' else 0)
+                                                                                    + (120 + entities if family == 'workflow' else 0))
         while engine.owned(load, run_id, 4, args.image)['state']['Running']:
             require(time.monotonic() - started < max_seconds, 'bounded load controller expired')
             sample = {'elapsed_seconds':time.monotonic()-started,'containers':{},'terminal':{}}
@@ -698,6 +769,7 @@ def run(args):
     require(all(target.replace('::', '').replace('_', '').isalnum() for target in args.trace), 'invalid trace target')
     require(args.max_callbacks is None or 1 <= args.max_callbacks <= 7, 'invalid Raft callback slots')
     require(args.sql_workers is None or 1 <= args.sql_workers <= 4, 'invalid Raft SQL workers')
+    require_family_modes(args.families, args.modes)
     require(args.entities is None or args.cells is None, 'choose --cells or --entities')
     if args.entities is None and args.cells is None:
         args.entities = DEFAULT_ENTITIES
@@ -777,7 +849,7 @@ if __name__ == '__main__':
     parser.add_argument('--image',required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--subnet',default='172.29.182.0/24')
-    parser.add_argument('--families',nargs='+',choices=FAMILIES,default=FAMILIES)
+    parser.add_argument('--families',nargs='+',choices=FAMILIES,default=DEFAULT_FAMILIES)
     parser.add_argument('--modes',nargs='+',choices=MODES,default=MODES)
     parser.add_argument('--seconds',type=int,default=30)
     parser.add_argument('--warmup',type=int,default=5)
