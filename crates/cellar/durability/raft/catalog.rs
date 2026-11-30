@@ -42,7 +42,7 @@ pub use range_directory::{
     TransitionJournal, TransitionPhase, VerifiedCellGroupTransitionSources,
 };
 pub(crate) use range_directory::{
-    ManagedRecoveryPublicationInput, RecoverySeedPermit, TransferSeedPermit,
+    ManagedRecoveryOwner, ManagedRecoveryPublicationInput, RecoverySeedPermit, TransferSeedPermit,
 };
 
 #[path = "catalog_inventory/mod.rs"]

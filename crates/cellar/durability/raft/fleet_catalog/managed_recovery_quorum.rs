@@ -513,16 +513,13 @@ pub(super) fn publication_input<'a>(
     plan: &'a FleetTransitionRecoveryReplacement,
     seeds: [u8; 32],
 ) -> Result<ManagedRecoveryPublicationInput<'a>> {
-    let transition = ProposalId::new(intent.transition())
-        .map_err(|_| FleetCatalogError::Corrupt("managed recovery transition"))?;
     let barrier = plan
         .mutation()
         .expected_directory_digest()
         .ok_or(FleetCatalogError::Conflict)?;
     Ok(ManagedRecoveryPublicationInput {
         intent: intent.digest(),
-        transition,
-        transition_plan: intent.basis().plan,
+        owner: intent.basis().owner,
         barrier,
         plan: plan.digest(),
         seeds,

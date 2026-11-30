@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Independent CG-17 coverage admission. Read artifacts; never run their commands."""
+"""Independent CG-17 coverage admission. Read artifacts; never run their commands.
+
+The export audit derives the public API from rustdoc rather than trusting a
+producer's symbol list.
+"""
 
 import argparse
 import hashlib
+import heapq
 import itertools
 import json
+import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +54,27 @@ SHA = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
 MAX_JSON = 32 * 1024 * 1024
 MAX_CELLS = 32768
+SYMBOL_ROOTS = ("cellar::sdk::", "cellar_container::")
+MAX_UNCLASSIFIED = 32768
+
+# The compiled export audit. Rustdoc JSON is unstable; the pinned toolchain's
+# format is accepted only after the walker below is reviewed against it.
+RUSTDOC_FORMAT = 60
+MAX_RUSTDOC = 512 * 1024 * 1024
+RUSTDOC_FLAGS = ("-Zunstable-options", "--output-format", "json", "--document-hidden-items")
+# Feature selections for one `cargo doc` of every audited crate, so features
+# unify as in an application build of those packages.
+EXPORT_MODES = {"native": (), "native-no-default": ("--no-default-features",), "mixed": ("--all-features",)}
+# Audited roots and the workspace crates whose items they re-export.
+EXPORT_CRATES = {"cellar": "cellar", "cellar_container": "cellar-container", "cellar_native": "cellar-native",
+                 "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx"}
+EXPORT_ROOTS = (("cellar::sdk", "cellar", ("sdk",)), ("cellar_container", "cellar_container", ()))
+TYPE_KINDS = {"struct", "enum", "union", "trait"}
+NAMESPACES = {**dict.fromkeys(("module", "extern_crate", "struct", "enum", "union", "trait", "trait_alias",
+                               "type_alias", "extern_type", "primitive"), "type"),
+              **dict.fromkeys(("function", "constant", "static", "variant"), "value"),
+              **dict.fromkeys(("macro", "proc_macro"), "macro")}
+HIDDEN = re.compile(r"#\[doc\((?:[^()]*,\s*)?hidden\b")
 
 
 class CoverageError(ValueError):
@@ -152,7 +183,7 @@ def same_config(actual, expected):
 def load_contracts(contract_bytes, cases):
     require(set(contract_bytes) == set(CONTRACTS), "Incomplete primitive contracts")
     inventory, requirements, schema = (read_json(contract_bytes[name]) for name in CONTRACTS)
-    fields(inventory, "format status sdk_roots entries", "primitive inventory")
+    fields(inventory, "format status sdk_roots entries unclassified", "primitive inventory")
     require(format_one(inventory["format"]) and inventory["status"] in ("partial", "reviewed"),
             "Invalid primitive inventory version/status")
     require(isinstance(inventory["sdk_roots"], dict) and set(inventory["sdk_roots"]) == SDK_ROOTS
@@ -172,7 +203,7 @@ def load_contracts(contract_bytes, cases):
         require(entry["provider"] in ("none", "rustfs", "container", "external-service"),
                 "Unclassified primitive provider")
         symbols = unique(array(entry["symbols"], 2048, "public symbols"), "public symbol")
-        require(all(symbol.startswith(("cellar::sdk::", "cellar_container::")) and text(symbol) for symbol in symbols)
+        require(all(symbol.startswith(SYMBOL_ROOTS) and text(symbol) for symbol in symbols)
                 and not symbols & seen_symbols, "Invalid/duplicate qualified public API")
         require(not any(symbol.startswith("cellar_container::") for symbol in symbols)
                 or (entry["family"] == "container" and "crates/cellar-container/lib.rs" in entry["owners"]),
@@ -193,6 +224,14 @@ def load_contracts(contract_bytes, cases):
         require(all(text(entry[key]) for key in ("permission", "proof", "ordering", "recovery")),
                 "Missing primitive contract")
         require(matches(entry["case"], CASE) and entry["case"] in cases, "Unknown primitive case")
+    # Compiled exports not yet assigned to an entry. `audit-exports` requires
+    # this list to equal the audit's result, so it can only shrink by review.
+    pending = inventory["unclassified"]
+    require(isinstance(pending, list) and len(pending) <= MAX_UNCLASSIFIED
+            and all(isinstance(symbol, str) and symbol.startswith(SYMBOL_ROOTS) and text(symbol) for symbol in pending)
+            and pending == sorted(set(pending)), "Invalid unclassified export list")
+    require(not set(pending) & seen_symbols, "Unclassified export is also classified")
+    require(inventory["status"] == "partial" or not pending, "Reviewed inventory retains unclassified exports")
     require({entry["family"] for entry in entries} == FAMILIES, "Missing required primitive family")
     require(all(refusals.get(symbol) == code for symbol, code in DOCUMENTED_REFUSALS.items()),
             "Missing documented SDK refusal")
@@ -457,16 +496,353 @@ def check_catalog(root):
             require(inside(root.resolve(), owner).is_file(), f"Missing primitive owner: {owner}")
     return {"inventory_status": inventory["status"], "entries": len(inventory["entries"]),
             "public_symbols": sum(len(entry["symbols"]) for entry in inventory["entries"]),
+            "unclassified_exports": len(inventory["unclassified"]),
             "required_cells_for_listed_entries": sum(1 for _ in cells(inventory))}
+
+
+def item_kind(item):
+    inner = item.get("inner") if isinstance(item, dict) else None
+    if isinstance(inner, str):
+        return inner
+    require(isinstance(inner, dict) and len(inner) == 1, "Invalid rustdoc item")
+    return next(iter(inner))
+
+
+def doc_hidden(item):
+    return any(isinstance(attr, dict) and isinstance(attr.get("other"), str) and HIDDEN.match(attr["other"])
+               for attr in item["attrs"])
+
+
+def read_rustdoc(data, crate):
+    def constant(value):
+        raise CoverageError(f"Non-finite JSON number: {value}")
+
+    require(0 < len(data) <= MAX_RUSTDOC, f"Invalid rustdoc JSON size: {crate}")
+    doc = json.loads(data, parse_constant=constant)
+    require(isinstance(doc, dict) and type(doc.get("format_version")) is int, f"Invalid rustdoc JSON: {crate}")
+    require(doc["format_version"] == RUSTDOC_FORMAT,
+            f"Unreviewed rustdoc JSON format {doc['format_version']} for {crate}; review the export walker")
+    require(doc.get("includes_private") is False, f"Rustdoc JSON includes private items: {crate}")
+    require(all(isinstance(doc.get(key), dict) for key in ("index", "paths", "external_crates", "target"))
+            and text(doc["target"].get("triple")), f"Invalid rustdoc JSON tables: {crate}")
+    root = doc["index"].get(str(doc.get("root")))
+    require(isinstance(root, dict) and root.get("name") == crate and item_kind(root) == "module"
+            and root["inner"]["module"].get("is_crate") is True, f"Rustdoc JSON does not document crate {crate}")
+    return doc
+
+
+class ExportGraph:
+    """Public names of one feature mode, resolved across the audited crates.
+
+    Every public binding is a symbol, including renamed re-exports and glob
+    imports. A module is expanded once, under its canonical path, so a module
+    alias adds only its own name; members are listed once per type, under the
+    type's canonical path. Canonical paths prefer visible names, the earlier
+    audited root, original names, fewer segments, then lexical order. Inherent
+    associated items and trait items are required; fields and variants are
+    optional.
+    """
+
+    def __init__(self, docs):
+        self.docs = docs
+        self.own = {crate: {(tuple(summary["path"]), summary["kind"]): ident
+                            for ident, summary in doc["paths"].items() if summary["crate_id"] == 0}
+                    for crate, doc in docs.items()}
+        self.names = {}
+
+    def item(self, ref):
+        return self.docs[ref[1]]["index"][ref[2]]
+
+    def kind(self, ref):
+        return ref[3] if ref[0] == "leaf" else item_kind(self.item(ref))
+
+    def resolve(self, crate, ident):
+        """Return a documented ("item", crate, id) or an external ("leaf", crate, path, kind)."""
+        doc, ident = self.docs[crate], str(ident)
+        if ident in doc["index"]:
+            return "item", crate, ident
+        summary = doc["paths"].get(ident)
+        require(isinstance(summary, dict), f"Unresolved rustdoc reference in {crate}: {ident}")
+        path = "::".join(summary["path"])
+        require(summary["crate_id"] != 0, f"Public name resolves to an undocumented item: {path}")
+        other = doc["external_crates"][str(summary["crate_id"])]["name"]
+        if other in self.docs:
+            target = self.own[other].get((tuple(summary["path"]), summary["kind"]))
+            require(target in self.docs[other]["index"], f"Unresolved {other} re-export: {path}")
+            return "item", other, target
+        require(other != "cellar" and not other.startswith("cellar_"),
+                f"Re-exported Cellar crate lacks rustdoc JSON: {other}")
+        return "leaf", other, path, summary["kind"]
+
+    def namespace(self, ref):
+        kind = self.kind(ref)
+        space = NAMESPACES.get(kind, "macro" if kind in ("proc_attribute", "proc_derive") else None)
+        require(space is not None, f"Unsupported public item kind: {kind}")
+        return space
+
+    def bindings(self, module):
+        """Public names of one module; explicit names shadow glob imports."""
+        cached = self.names.get(module)
+        require(cached is not False, "Cyclic glob re-export")
+        if cached is not None:
+            return cached
+        self.names[module] = False
+        crate, index = module[1], self.docs[module[1]]["index"]
+        explicit, globs = {}, []
+        for child_id in self.item(module)["inner"]["module"]["items"]:
+            child = index.get(str(child_id))
+            require(isinstance(child, dict), f"Missing rustdoc module item in {crate}: {child_id}")
+            kind = item_kind(child)
+            if child["visibility"] != "public" or kind == "impl":
+                continue
+            if kind == "use":
+                use = child["inner"]["use"]
+                if use["is_glob"]:
+                    globs.append((use, doc_hidden(child)))
+                    continue
+                name = use["name"]
+                target = (("leaf", "", use["source"], "primitive") if use["id"] is None
+                          else self.resolve(crate, use["id"]))
+            elif kind == "extern_crate":
+                name, extern = child["name"], child["inner"]["extern_crate"]["name"]
+                target = "leaf", extern, extern, "extern_crate"
+            else:
+                name, target = child["name"], ("item", crate, str(child_id))
+            hidden = doc_hidden(child) or (target[0] == "item" and doc_hidden(self.item(target)))
+            explicit.setdefault((name, self.namespace(target)), []).append((target, hidden))
+        names = {key: list(values) for key, values in explicit.items()}
+        for use, glob_hidden in globs:
+            require(use["id"] is not None, f"Invalid glob re-export: {use['source']}")
+            source = self.resolve(crate, use["id"])
+            require(source[0] == "item", f"Glob re-export from a crate without rustdoc JSON: {use['source']}")
+            if self.kind(source) == "module":
+                imported = self.bindings(source)
+            else:
+                require(self.kind(source) == "enum", f"Unsupported glob re-export: {use['source']}")
+                variants = (("item", source[1], str(variant)) for variant in
+                            self.item(source)["inner"]["enum"]["variants"])
+                imported = {(self.item(ref)["name"], "value"): [(ref, doc_hidden(self.item(ref)))] for ref in variants}
+            for key, values in imported.items():
+                if key not in explicit:
+                    current = names.setdefault(key, [])
+                    current.extend([(ref, hidden or glob_hidden) for ref, hidden in values
+                                    if (ref, hidden or glob_hidden) not in current])
+        self.names[module] = names
+        return names
+
+    def aliased(self, alias):
+        aliased = self.item(alias)["inner"]["type_alias"]["type"]
+        if not (isinstance(aliased, dict) and isinstance(aliased.get("resolved_path"), dict)):
+            return None
+        owner = self.resolve(alias[1], aliased["resolved_path"]["id"])
+        return owner if owner[0] == "item" and self.kind(owner) in TYPE_KINDS else None
+
+    def members(self, owner):
+        item, index = self.item(owner), self.docs[owner[1]]["index"]
+        kind = item_kind(item)
+        inner = item["inner"][kind]
+
+        def member(ident):
+            value = index.get(str(ident))
+            require(isinstance(value, dict), f"Missing rustdoc member of {item['name']}: {ident}")
+            return value
+
+        if kind == "trait":
+            return [(value["name"], item_kind(value), True, doc_hidden(value)) for value in map(member, inner["items"])]
+        result = []
+        for block in map(member, inner["impls"]):
+            impl = block["inner"]["impl"]
+            # Trait, blanket and auto-trait impls implement contracts listed
+            # with their traits; only inherent items add operations here.
+            if impl["trait"] is not None or impl["blanket_impl"] is not None or impl["is_synthetic"]:
+                continue
+            result.extend((value["name"], item_kind(value), True, doc_hidden(value) or doc_hidden(block))
+                          for value in map(member, impl["items"]) if value["visibility"] == "public")
+        fields = []
+        if kind == "enum":
+            result.extend((value["name"], "variant", False, doc_hidden(value))
+                          for value in map(member, inner["variants"]))
+        elif kind == "union":
+            fields = inner["fields"]
+        elif isinstance(inner["kind"], dict) and "plain" in inner["kind"]:
+            fields = inner["kind"]["plain"]["fields"]
+        result.extend((value["name"], "struct_field", False, doc_hidden(value))
+                      for value in map(member, fields) if value["visibility"] == "public")
+        return result
+
+    def modules(self):
+        """Canonical module paths: visible, then the earliest root, original names, shortest, lexical."""
+        roots, children, seen = {}, {}, set()
+        for rank, (prefix, crate, segments) in enumerate(EXPORT_ROOTS):
+            module = ("item", crate, str(self.docs[crate]["root"]))
+            for segment in segments:
+                found = self.bindings(module).get((segment, "type"), [])
+                require(len(found) == 1 and self.kind(found[0][0]) == "module", f"Missing audited module: {prefix}")
+                module = found[0][0]
+            roots[module] = rank, prefix
+        pending = list(roots)
+        seen.update(pending)
+        while pending:
+            module = pending.pop()
+            for (name, _), targets in self.bindings(module).items():
+                for target, hidden in targets:
+                    if target[0] == "item" and self.kind(target) == "module":
+                        children.setdefault(module, []).append((target, name, hidden))
+                        if target not in seen:
+                            seen.add(target)
+                            pending.append(target)
+        # Keys only grow along a path, so the first key popped for a module is its best.
+        canonical, queue = {}, [((False, rank, False, prefix.count("::"), prefix), module)
+                                for module, (rank, prefix) in roots.items()]
+        heapq.heapify(queue)
+        while queue:
+            key, module = heapq.heappop(queue)
+            if module in canonical:
+                continue
+            canonical[module] = key
+            hidden, rank, renamed, depth, prefix = key
+            for child, name, child_hidden in children.get(module, ()):
+                if child not in canonical:
+                    heapq.heappush(queue, ((hidden or child_hidden, rank, renamed or name != self.item(child)["name"],
+                                            depth + 1, f"{prefix}::{name}"), child))
+        return canonical
+
+    def exports(self):
+        """Return {qualified symbol: facts} for every audited root."""
+        symbols, owners = {}, {}
+
+        def record(path, kind, required, hidden, enum=None):
+            facts = symbols.setdefault(path, {"kinds": set(), "required": False, "hidden": True, "enum": None})
+            facts["kinds"].add(kind)
+            facts["required"] |= required
+            facts["hidden"] &= hidden
+            facts["enum"] = facts["enum"] or enum
+
+        for module, (module_hidden, rank, module_renamed, depth, prefix) in self.modules().items():
+            for (name, _), targets in self.bindings(module).items():
+                path = f"{prefix}::{name}"
+                for target, hidden in targets:
+                    hidden |= module_hidden
+                    kind = self.kind(target)
+                    record(path, kind, True, hidden)
+                    owner = (None if target[0] != "item" else target if kind in TYPE_KINDS
+                             else self.aliased(target) if kind == "type_alias" else None)
+                    if owner is not None:
+                        renamed = module_renamed or owner != target or name != self.item(target)["name"]
+                        owners.setdefault(owner, []).append((hidden, rank, renamed, depth + 1, path))
+        for owner, sites in owners.items():
+            hidden, _, _, _, path = min(sites)
+            for name, kind, required, member_hidden in self.members(owner):
+                record(f"{path}::{name}", kind, required, hidden or member_hidden,
+                       path if kind == "variant" else None)
+        return symbols
+
+
+def audit_symbols(inventory, exports):
+    """Diff a classified inventory against one compiled export set.
+
+    Naming one variant of an enum makes every variant of that enum required.
+    """
+    classified = {symbol for entry in inventory["entries"] for symbol in entry["symbols"]}
+    pending = set(inventory["unclassified"])
+    touched = {exports[symbol]["enum"] for symbol in classified if symbol in exports and exports[symbol]["enum"]}
+    required = {symbol for symbol, facts in exports.items() if facts["required"] or facts["enum"] in touched}
+    unclassified = required - classified
+    problems = [f"{message} ({len(symbols)}):\n  " + "\n  ".join(sorted(symbols)) for message, symbols in (
+        ("Inventory names symbols absent from the compiled exports", classified - set(exports)),
+        ("Unclassified compiled exports", unclassified - pending),
+        ("Unclassified list names classified, optional or absent exports", pending - unclassified)) if symbols]
+    require(not problems, "\n".join(problems))
+    return {"compiled_symbols": len(exports), "required_symbols": len(required),
+            "classified_required_symbols": len(required & classified), "unclassified_exports": len(unclassified)}
+
+
+def audit_exports(inventory, load):
+    """Audit every feature mode. `load(mode)` returns {crate: rustdoc JSON}."""
+    exports, modes = {}, {}
+    for mode in EXPORT_MODES:
+        docs = load(mode)
+        require(isinstance(docs, dict) and set(docs) == set(EXPORT_CRATES), f"Incomplete {mode} rustdoc crates")
+        targets = {doc["target"]["triple"] for doc in docs.values()}
+        require(len(targets) == 1, f"Mixed rustdoc targets in {mode}")
+        exports[mode] = ExportGraph(docs).exports()
+        modes[mode] = {"target": targets.pop(), "compiled_symbols": len(exports[mode])}
+        del docs  # One mode's JSON is held at a time.
+    reference = exports["native"]
+    for mode, symbols in exports.items():
+        changed = {symbol for symbol in set(symbols) | set(reference) if symbols.get(symbol) != reference.get(symbol)}
+        require(not changed, f"Compiled exports differ in {mode}; format-1 inventory entries have no feature "
+                f"conditions ({len(changed)}):\n  " + "\n  ".join(sorted(changed)))
+    return {"modes": modes, **audit_symbols(inventory, reference)}
+
+
+def rustdoc_command(flags):
+    packages = [argument for package in EXPORT_CRATES.values() for argument in ("-p", package)]
+    return ["cargo", "doc", "--no-deps", "--lib", "--locked", *flags, *packages]
+
+
+def generate_rustdoc(root, output):
+    """Write output/<mode>/<crate>.json with the checkout's pinned toolchain."""
+    output.mkdir(parents=True)
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], cwd=root, check=True,
+                             capture_output=True, text=True).stdout.strip()
+    rustdoc = Path(sysroot) / "bin" / "rustdoc"
+    require(rustdoc.is_file(), f"Missing rustdoc in toolchain {sysroot}")
+    metadata = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+                                         cwd=root, check=True, capture_output=True).stdout)
+    documents = Path(metadata["target_directory"]) / "doc"
+    with tempfile.TemporaryDirectory(prefix="cellar-rustdoc-") as scratch:
+        # Only rustdoc may accept unstable options. Exposing RUSTC_BOOTSTRAP to
+        # rustc or build scripts changes their probes and rebuilds dependencies.
+        wrapper = Path(scratch) / "rustdoc"
+        wrapper.write_text(f'#!/bin/sh\nRUSTC_BOOTSTRAP=1 exec {shlex.quote(str(rustdoc))} "$@"\n')
+        wrapper.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in ("CARGO_ENCODED_RUSTDOCFLAGS", "RUSTC_BOOTSTRAP")}
+        environment.update(RUSTDOC=str(wrapper), RUSTDOCFLAGS=" ".join(RUSTDOC_FLAGS))
+        for mode, flags in EXPORT_MODES.items():
+            for crate in EXPORT_CRATES:
+                (documents / f"{crate}.json").unlink(missing_ok=True)
+            subprocess.run(rustdoc_command(flags), cwd=root, env=environment, check=True)
+            (output / mode).mkdir()
+            for crate in EXPORT_CRATES:
+                shutil.copyfile(documents / f"{crate}.json", output / mode / f"{crate}.json")
+
+
+def rustdoc_loader(directory):
+    def load(mode):
+        return {crate: read_rustdoc((directory / mode / f"{crate}.json").read_bytes(), crate)
+                for crate in EXPORT_CRATES}
+    return load
+
+
+def audit_catalog(root, rustdoc=None, save=None):
+    catalog = check_catalog(root)
+    inventory = read_json((root / PACKAGE / "primitive-inventory.json").read_bytes())
+    if rustdoc is not None:
+        require(save is None, "Pass either --rustdoc or --save-rustdoc")
+        return {**catalog, **audit_exports(inventory, rustdoc_loader(rustdoc))}
+    with tempfile.TemporaryDirectory(prefix="cellar-sdk-exports-") as scratch:
+        directory = save or Path(scratch) / "rustdoc"
+        generate_rustdoc(root, directory)
+        return {**catalog, **audit_exports(inventory, rustdoc_loader(directory))}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check-catalog"])
-    parser.parse_args()
+    parser.add_argument("command", choices=["check-catalog", "audit-exports"])
+    parser.add_argument("--rustdoc", type=Path,
+                        help="audit-exports: reuse JSON from --save-rustdoc for the same source")
+    parser.add_argument("--save-rustdoc", type=Path, help="audit-exports: keep generated JSON in this new directory")
+    args = parser.parse_args()
     try:
-        print(json.dumps(check_catalog(ROOT), indent=2))
-    except (OSError, ValueError, TypeError, KeyError) as error:
+        if args.command == "check-catalog":
+            require(args.rustdoc is None and args.save_rustdoc is None, "check-catalog takes no rustdoc options")
+            result = check_catalog(ROOT)
+        else:
+            result = audit_catalog(ROOT, args.rustdoc, args.save_rustdoc)
+        print(json.dumps(result, indent=2))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         print(f"primitive coverage: {error}", file=sys.stderr)
         return 1
     return 0

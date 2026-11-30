@@ -100,6 +100,7 @@ batch per concurrency level. The batch arms exactly one durable alarm per cell,
 500 ms ahead, with a unique label, then reads every cell's committed firing ledger.
 It qualifies only if each label fired exactly once and no alarm remains pending;
 an unknown arm outcome stops its worker and is never replaced with a fresh label.
+A definitely refused arm is resent with its label, as described below.
 Firing probes only read committed Storage. A probe refused while groups drain
 their firings is reissued in a later polling pass, and the final confirmation
 round reissues refused probes for up to 60 seconds; a cell that still cannot be
@@ -212,6 +213,13 @@ the window ends is listed in `refused_writes`; it is neither an attempt nor an
 unconfirmed write. Readback must still show the key's latest acknowledgement, or
 no value when the key has none, and a refused Queue batch must not be
 delivered. A refused read remains a failed read.
+
+An alarm arm follows the same rule. A refused arm installed nothing, so its
+label is resent until the arming deadline. That deadline is 60 seconds plus
+50 ms per cell, the same bound the firing probes get. An arm still refused then
+is listed in `refused_arms` and fails the batch. Refused tries appear in the
+alarm row's `refusals` and `refusal_latency_us`, but they don't count as
+attempts.
 
 SQL/KV write rows retain per-worker acknowledgement counts, the latest acknowledged
 identity and value hash for each key, and unconfirmed attempted identities before

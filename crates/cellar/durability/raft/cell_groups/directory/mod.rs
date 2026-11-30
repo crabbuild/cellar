@@ -32,7 +32,9 @@ pub use recovery::{
     CellGroupRecoveryActivationPermit, CellGroupRecoveryError, CellGroupRecoveryRequest,
     FencedCellGroupRecovery, ManagedRecoverySeedQuorum, ManagedRecoveryVoterSeed,
 };
-pub(crate) use recovery::{ManagedRecoveryPublicationInput, RecoverySeedPermit};
+pub(crate) use recovery::{
+    ManagedRecoveryOwner, ManagedRecoveryPublicationInput, RecoverySeedPermit,
+};
 mod route_cache;
 mod routing;
 mod routing_proof;

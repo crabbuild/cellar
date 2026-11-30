@@ -87,6 +87,19 @@ async fn all_disks_deleted_restore_all_cells() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_stable_disaster_restores_all_cells() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(bootstrap::transition::merge::stable::qualify(
+            rooted,
+            Arc::new(catalog_fault::Store::default()),
+        ))
+        .await
+        .with_context(|| format!("stable managed disaster, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transition_disaster_selects_complete_closure() -> Result<()> {
     use bootstrap::transition::RecoveryPoint;
     for rooted in [false, true] {

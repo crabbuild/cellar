@@ -63,6 +63,28 @@ enum Command {
     RecoveryBasis {
         operation: String,
     },
+    StableSources {
+        groups: Vec<RaftFleetTransitionGroup>,
+    },
+    StableAdmit {
+        request: RaftFleetStableRecoveryRequest,
+    },
+    StableBasis {
+        operation: String,
+    },
+    StableHoldPrepare {
+        basis: RaftFleetStableRecoveryBasis,
+        source: RaftFleetTransitionGroup,
+    },
+    StableHoldAcquire {
+        basis: RaftFleetStableRecoveryBasis,
+        source: RaftFleetTransitionGroup,
+        intent: Box<CellGroupArchiveIntent>,
+    },
+    StableIntent {
+        basis: RaftFleetStableRecoveryBasis,
+        holds: Vec<CellGroupArchiveHold>,
+    },
     HoldPrepare {
         basis: RaftFleetTransitionRecoveryBasis,
         source: RaftFleetTransitionGroup,
@@ -355,6 +377,63 @@ async fn execute(
                 .transition_recovery_basis(namespace, operation, turn.remaining()?)
                 .await?,
         )?),
+        Command::StableSources { groups } => Ok(serde_json::to_value(
+            control
+                .stable_recovery_sources(namespace, groups, turn.remaining()?)
+                .await?,
+        )?),
+        Command::StableAdmit { request } => Ok(serde_json::to_value(
+            control
+                .admit_stable_recovery(&config.principal, namespace, request, turn.remaining()?)
+                .await?,
+        )?),
+        Command::StableBasis { operation } => Ok(serde_json::to_value(
+            control
+                .stable_recovery_basis(namespace, operation, turn.remaining()?)
+                .await?,
+        )?),
+        Command::StableHoldPrepare { basis, source } => Ok(serde_json::to_value(
+            control
+                .prepare_stable_recovery_hold(&config.principal, basis, source, turn.remaining()?)
+                .await?,
+        )?),
+        Command::StableHoldAcquire {
+            basis,
+            source,
+            intent,
+        } => Ok(serde_json::to_value(
+            control
+                .acquire_stable_recovery_hold(
+                    &config.principal,
+                    basis,
+                    source,
+                    intent,
+                    turn.remaining()?,
+                )
+                .await?,
+        )?),
+        Command::StableIntent { basis, holds } => {
+            // A stable recovery stages its intent under the admitted operation.
+            let verified = control
+                .verify_stable_recovery_archives(
+                    &config.principal,
+                    basis,
+                    holds.clone(),
+                    turn.remaining()?,
+                )
+                .await?;
+            let intent = control
+                .stage_transition_recovery_intent(
+                    &config.principal,
+                    &basis.operation_id,
+                    &verified,
+                    turn.remaining()?,
+                )
+                .await?;
+            Ok(
+                json!({"operation":hex::encode(intent.operation()),"intent_digest":hex::encode(intent.digest()),"holds":intent.archive_holds().len()}),
+            )
+        }
         Command::HoldPrepare { basis, source } => Ok(serde_json::to_value(
             control
                 .prepare_transition_recovery_hold(

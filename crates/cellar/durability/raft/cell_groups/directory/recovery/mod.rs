@@ -86,18 +86,70 @@ pub(in crate::raft::catalog::range_directory) struct RecoveryLock {
     phase: RecoveryPhase,
 }
 
+/// The rooted Fleet owner of one managed recovery lock. An interrupted split
+/// or merge recovers its connected transition component. A stable selection
+/// recovers groups that no transition owns, under the Fleet `Recovery` slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum ManagedRecoveryOwner {
+    /// The admitted transition operation and its directory plan digest.
+    Transition { operation: [u8; 16], plan: [u8; 32] },
+    /// The recovery operation and the digest of its rooted Fleet admission.
+    Stable {
+        operation: [u8; 16],
+        admission: [u8; 32],
+    },
+}
+
+impl ManagedRecoveryOwner {
+    /// The operation that owns the directory lock: the interrupted transition,
+    /// or the stable recovery itself.
+    pub(crate) fn operation(&self) -> [u8; 16] {
+        match self {
+            Self::Transition { operation, .. } | Self::Stable { operation, .. } => *operation,
+        }
+    }
+
+    pub(crate) fn transition(&self) -> Option<([u8; 16], [u8; 32])> {
+        match *self {
+            Self::Transition { operation, plan } => Some((operation, plan)),
+            Self::Stable { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        match self {
+            Self::Transition { operation, plan } => *operation != [0; 16] && *plan != [0; 32],
+            Self::Stable {
+                operation,
+                admission,
+            } => *operation != [0; 16] && *admission != [0; 32],
+        }
+    }
+
+    /// A transition lock covers parents and children (at least three ranges).
+    /// A stable selection covers one or more current ranges. Publication adds
+    /// one replacement per selected source.
+    fn group_limits(&self, published: bool) -> std::ops::RangeInclusive<usize> {
+        match (self, published) {
+            (Self::Transition { .. }, false) => 3..=65,
+            (Self::Transition { .. }, true) => 4..=129,
+            (Self::Stable { .. }, false) => 1..=64,
+            (Self::Stable { .. }, true) => 2..=128,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum RecoveryPhase {
     Source,
     ManagedSource {
-        transition: [u8; 16],
-        plan: [u8; 32],
+        owner: ManagedRecoveryOwner,
         groups: Vec<([u8; 16], [u8; 16])>,
     },
     ManagedPublished {
-        transition: [u8; 16],
-        plan: [u8; 32],
+        owner: ManagedRecoveryOwner,
         groups: Vec<([u8; 16], [u8; 16])>,
         replacement: [u8; 32],
         seeds: [u8; 32],
@@ -126,8 +178,7 @@ impl RecoveryLock {
             base: basis.directory_root,
             source: wire::Route::encode(source, directory)?,
             phase: RecoveryPhase::ManagedSource {
-                transition: basis.transition,
-                plan: basis.plan,
+                owner: basis.owner,
                 groups,
             },
         };
@@ -135,14 +186,33 @@ impl RecoveryLock {
         Ok(lock)
     }
 
+    fn managed_owner(&self) -> Option<&ManagedRecoveryOwner> {
+        match &self.phase {
+            RecoveryPhase::ManagedSource { owner, .. }
+            | RecoveryPhase::ManagedPublished { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// True only for the managed recovery of this exact interrupted transition.
+    /// A stable recovery never owns a transition.
     pub(in crate::raft::catalog::range_directory) fn owns_transition(
         &self,
         operation: ProposalId,
     ) -> bool {
-        matches!(&self.phase,
-            RecoveryPhase::ManagedSource { transition, .. }
-            | RecoveryPhase::ManagedPublished { transition, .. }
-            if *transition == operation.bytes())
+        self.managed_owner()
+            .and_then(ManagedRecoveryOwner::transition)
+            .is_some_and(|(transition, _)| transition == operation.bytes())
+    }
+
+    /// True when this managed lock belongs to the owner operation: the
+    /// interrupted transition, or the stable recovery operation.
+    pub(in crate::raft::catalog::range_directory) fn owned_by(
+        &self,
+        operation: ProposalId,
+    ) -> bool {
+        self.managed_owner()
+            .is_some_and(|owner| owner.operation() == operation.bytes())
     }
 
     pub(in crate::raft::catalog::range_directory) fn blocks_startup(
@@ -191,14 +261,11 @@ impl RecoveryLock {
         }
         let source = self.source_route(directory)?;
         let managed = match &self.phase {
-            RecoveryPhase::ManagedSource {
-                transition,
-                plan,
-                groups,
-            } => Some((transition, plan, groups, 3..=65)),
+            RecoveryPhase::ManagedSource { owner, groups } => {
+                Some((owner, groups, owner.group_limits(false)))
+            }
             RecoveryPhase::ManagedPublished {
-                transition,
-                plan,
+                owner,
                 groups,
                 replacement,
                 seeds,
@@ -207,13 +274,12 @@ impl RecoveryLock {
                 if [*replacement, *seeds, *publication].contains(&[0; 32]) {
                     return Err(CatalogError::Corrupt("managed recovery publication"));
                 }
-                Some((transition, plan, groups, 4..=129))
+                Some((owner, groups, owner.group_limits(true)))
             }
             _ => None,
         };
-        if let Some((transition, plan, groups, limits)) = managed {
-            if *transition == [0; 16]
-                || *plan == [0; 32]
+        if let Some((owner, groups, limits)) = managed {
+            if !owner.is_valid()
                 || !limits.contains(&groups.len())
                 || groups
                     .iter()

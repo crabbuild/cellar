@@ -6,7 +6,7 @@ use super::histories::{catalog_error, history_mutation, validate_request, Origin
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::{
-    catalog::CatalogError,
+    catalog::{CatalogError, ManagedRecoveryOwner},
     cell_groups::{
         CellGroupArchiveBindingError, CellGroupArchiveCoverage, CellGroupArchiveHold,
         CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupSourceRetirementAck,
@@ -377,8 +377,10 @@ impl FleetCatalog {
                 }
                 Ok(VerifiedManagedTransitionArchives {
                     intent_basis: ManagedRecoveryIntentBasis {
-                        transition: selection.plan.operation().bytes(),
-                        plan: selection.plan.digest(),
+                        owner: ManagedRecoveryOwner::Transition {
+                            operation: selection.plan.operation().bytes(),
+                            plan: selection.plan.digest(),
+                        },
                         fleet_root: observation.fleet_digest,
                         fleet_revision: observation.fleet_revision,
                         directory_root: selection.directory_digest,
@@ -1537,10 +1539,13 @@ impl FleetCatalog {
         retirement: [u8; 32],
         inventory: (&[super::nodes::NodeRecord], bool),
     ) -> Result<()> {
-        let record = self
-            .managed_transition_record(snapshot, operation)
-            .await?
-            .ok_or(FleetCatalogError::InventoryIncomplete)?;
+        let Some(record) = self.managed_transition_record(snapshot, operation).await? else {
+            // A stable recovery retires the histories it admitted; no
+            // transition owns them.
+            return self
+                .require_stable_retired_history(snapshot, directory, route, operation, retirement)
+                .await;
+        };
         let permit = ManagedTransitionPermit(record);
         permit.check_directory(directory).map_err(catalog_error)?;
         let operation = ProposalId::new(operation)
@@ -1622,21 +1627,29 @@ impl FleetCatalog {
         Ok(())
     }
 
+    /// The Fleet authority of the recovery owner that still holds the slot:
+    /// the interrupted transition, or the admitted stable selection.
     pub(super) async fn managed_recovery_permit_at(
         &self,
         snapshot: &FleetSnapshot,
         directory: &RangeDirectory,
         basis: &ManagedRecoveryIntentBasis,
-    ) -> Result<ManagedTransitionPermit> {
+    ) -> Result<super::ManagedRecoveryPermit> {
+        let Some((transition, plan)) = basis.owner.transition() else {
+            return self
+                .managed_stable_recovery_permit_at(snapshot, directory, &basis.owner)
+                .await
+                .map(super::ManagedRecoveryPermit::Stable);
+        };
         let Some(Disruption::Transition(active)) = self.active_disruption(snapshot).await? else {
             return Err(FleetCatalogError::Conflict);
         };
-        if active.operation() != basis.transition || active.plan != basis.plan {
+        if active.operation() != transition || active.plan != plan {
             return Err(FleetCatalogError::Conflict);
         }
         let permit = ManagedTransitionPermit(active);
         permit.check_directory(directory).map_err(catalog_error)?;
-        Ok(permit)
+        Ok(super::ManagedRecoveryPermit::Transition(permit))
     }
 
     pub(super) async fn active_managed_transition_permit(

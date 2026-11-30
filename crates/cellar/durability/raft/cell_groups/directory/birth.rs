@@ -109,7 +109,7 @@ impl RangeDirectory {
         self.observe_selected_birth(request).await
     }
 
-    async fn selected_history_request(
+    pub(super) async fn selected_history_request(
         &self,
         history: GroupHistory,
     ) -> Result<CellGroupBirthRequest, CatalogError> {
@@ -365,11 +365,13 @@ impl RangeDirectory {
         .await
     }
 
+    /// `recovery` is the lock's owner operation: the interrupted transition,
+    /// or the stable recovery operation.
     pub(crate) async fn reserve_managed_recovery_identity(
         &self,
         request: &CellGroupBirthRequest,
         owner: &crate::raft::catalog::ManagedBirthOwner,
-        transition: ProposalId,
+        recovery: ProposalId,
         barrier: [u8; 32],
         plan: [u8; 32],
     ) -> Result<(), CatalogError> {
@@ -382,7 +384,7 @@ impl RangeDirectory {
                 .head
                 .recovery
                 .as_ref()
-                .is_some_and(|lock| lock.owns_transition(transition))
+                .is_some_and(|lock| lock.owned_by(recovery))
         {
             return Err(CatalogError::Fenced);
         }

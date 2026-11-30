@@ -26195,6 +26195,109 @@ library tests on `7063c83c1`. On `640e0652c`, `native_cell_groups_effects`
 passed all 11 non-RustFS tests. Not run: RustFS variants, workspace-wide
 Clippy and `cellar_internal_tests`.
 
+## CG-17 case 31 coverage acceptance entry point — 2026-11-29
+
+CG-17 requires each of its 32 acceptance cases as a `primitives_*` entry point
+in `native_cell_groups_primitives`. Case 31,
+[`primitives_coverage_manifest_and_rejection`](../../../../crates/cellar/tests/native_cell_groups_primitives.rs),
+is the first to have one. It checks the coverage contracts through the
+independent validator rather than through named passes:
+
+- `primitive_coverage.py check-catalog` must load the inventory, requirements
+  and schema and list a nonempty required-cell catalog.
+- The validator's suite must pass with at least 15 tests: one complete
+  reviewed fixture and 14 refusals. They refuse a partial inventory; a dropped
+  required cell, family, axis or provider; a duplicate cell or an
+  ordinary-backend substitute; skipped, failed or zero-selected tests; a passed
+  log reused for another configuration; a missing fault or partial erasure; a
+  missing API, wrong result or weaker proof; a documented refusal omitted
+  instead of reported as a typed result; payload metadata in place of bytes;
+  corrupt source or binary digests and mixed revisions; a misowned adapter
+  symbol; an unbounded owner catalog; and an unreviewed SDK root change.
+  Lowering the floor requires reviewing the case.
+- Two `plan.py` tests must pass. No CG-17, CG-15 or CG-16 record can waive the
+  primitive report, and outer acceptance reads the contracts at the record's
+  source and refuses a partial inventory.
+
+Each Python oracle must select at least one test and end with a bare `OK`, so
+a zero-selected, skipped or failed run fails the case. The shared helper
+[`cell_group_primitive_acceptance.rs`](../../../../crates/cellar/tests/support/cell_group_primitive_acceptance.rs)
+runs these oracles for later cases, and
+`primitive_acceptance_oracles_refuse_zero_skipped_or_failed_selections` checks
+its summary parser.
+
+### Limits
+
+The case passes against the current inventory, whose status is still
+`partial`: 18 entries, 463 public symbols and 4,872 required cells. The
+oracle's requirement that applicability come from reviewed API and feature
+contracts depends on the compiled `cellar::sdk` export audit, which is not
+done. Until it is, the validator refuses every acceptance report, as it
+should, and cases 1 and 20 and every coverage cell stay open. The other 31
+cases still have no entry points.
+
+### Checks
+
+On `ade1e2b0b`, both tests passed under `cargo nextest run` (case 31 in
+11.7 s). After rebasing onto `e4abaa676`, `check-catalog`, the 15 validator
+tests and the two `plan.py` tests pass when run directly. `cargo format
+--check` failed on two files that main left unformatted,
+`crates/cellar-container/controller/native.rs` and
+`crates/cellar/tests/support/cell_group_docker_sessions.rs`. After a
+formatter-only change to them it passes, as do `cargo check-layout`,
+`check_native_dependencies.py` and `tools/docs/check.py`.
+
+## Stable managed-group recovery — 2026-11-29
+
+Scope: the change implementing
+[stable managed-group recovery](stable-managed-recovery.md#implementation),
+based on main `6a9bc7530`. CG-13's `managed-reclaimed` scenario needs this
+recovery for a stable managed group, which no transition owns. The unmanaged
+sealed-split scenario and the `rustfs_disaster` scenario drivers are not part
+of this change.
+
+### Delivered
+
+- **Owner.** A `ManagedRecoveryOwner` names either the interrupted transition
+  or the admitted stable selection. It is carried by the directory recovery
+  lock, the intent basis, the publication input and the completion receipt.
+  Every stage from the barrier through retirement works for either owner.
+- **Fleet `Recovery` slot.** `admit_managed_stable_recovery` admits only an
+  exact selection of live managed histories against a pinned directory root.
+  It refuses while another disruption, a topology intent, a transition, an
+  import or a recovery lock exists. An exact retry returns the rooted
+  admission. While the slot is held, generic history, admission and slot
+  writers refuse.
+- **Completion and retirement.** A stable completion receipt supersedes no
+  transition. Retirement retires the selected histories under the recovery
+  operation and releases the slot. Fleet inventory accepts those retired
+  histories.
+- **Operator API.** `RaftFleetControl` gains the stable sources, admission,
+  basis, hold and verification calls. The Docker operator gains matching
+  `stable_*` steps.
+
+### Checks
+
+- `cargo check -p cellar --all-features --lib --locked` passes, with no new
+  warnings.
+- `cargo format` is applied, and `python3 tools/docs/check.py` passes.
+- Clippy with `-D warnings` was still running at PR time. It covers the
+  library, `cellar-perf-cell-group`, and the `native_cell_groups_disaster`,
+  `native_cell_groups_transitions` and `native_cell_groups_split_merge`
+  targets.
+
+Not yet run:
+- `cargo check-layout`;
+- the new unit test
+  `stable_recovery_slot_refuses_generic_writers_and_competing_disruptions`;
+- the new native case `managed_stable_disaster_restores_all_cells`, in both
+  image modes;
+- the existing transition disaster cases, to check for regressions from the
+  owner generalization;
+- any RustFS, Docker or campaign run.
+
+No CG-13 acceptance is claimed.
+
 ## Shared-group critical sections and HTML rewriting — 2026-11-29
 
 Source: #229 as merged (`928e1bee7`), plus this fixture fix. #229 delivers

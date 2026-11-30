@@ -213,6 +213,10 @@ jobs:
           # history. Fetch exactly the reviewed source without changing HEAD.
           subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", revision], check=True)
           PY
+      - name: Audit compiled SDK exports against the primitive inventory
+        # Rustdoc output does not depend on the Python ABI; audit it once.
+        if: matrix.python == '3.14'
+        run: python3 tools/multi-raft/primitive_coverage.py audit-exports
       - name: Verify primitive coverage contracts and refusal cases
         run: |
           python3 tools/multi-raft/primitive_coverage.py check-catalog
