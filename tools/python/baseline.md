@@ -48,8 +48,8 @@ replacement produces complete native and Python joined shutdown reports.
 
 ## Build and run
 
-Use the checkout-specific writable workspace-volume `CARGO_TARGET_DIR` required
-by [AGENTS.md](../../AGENTS.md) and the repository Rust toolchain. Select actual
+Export a checkout-specific writable `CARGO_TARGET_DIR` on the workspace volume
+for these lab builds, and use the repository Rust toolchain. Select actual
 CPython paths; standard and free-threaded builds are separate ABIs. This
 standard-library workload measures the adapter without third-party packages;
 installed dependency qualification is separate.

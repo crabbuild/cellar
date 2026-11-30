@@ -80,15 +80,41 @@ belong in the crate's `tests/` directory. `cargo check-layout` enforces the layo
 
 ## Build and validation
 
-Use the manifests and [SDK CI workflow](.github/workflows/native-sdk.yml) as the
-source of truth for toolchains and feature modes. Keep dependencies centralized
-in the workspace manifest and Cargo builds locked.
+[`rust-toolchain.toml`](rust-toolchain.toml) pins the compiler that the
+[SDK CI workflow](.github/workflows/native-sdk.yml) qualifies; the manifests and
+workflows define feature modes. Keep dependencies centralized in the workspace
+manifest and Cargo builds locked.
 
-On the development machine, use a writable target directory on the workspace
-volume, unique to this checkout. Never reuse or clean another checkout's artifacts.
+Agents build concurrently in separate checkouts and share one compiler cache.
+The development machine's Cargo configuration supplies sccache, a per-checkout
+build directory on the workspace volume, non-incremental builds and a job limit
+per Cargo process; [shared local builds](docs/19-testing-qualification.md#shared-local-builds)
+describes that setup. Keep builds identical across checkouts:
+
+- Run Cargo from the checkout with its default target directory. Do not export
+  `CARGO_TARGET_DIR`, `CARGO_INCREMENTAL` or other `CARGO_*` variables, or vary
+  `RUSTFLAGS` or the toolchain: sccache hashes them into its cache keys, so one
+  checkout-specific value can rebuild every dependency. Use `--target-dir` or
+  `--config` options instead. `CARGO_BUILD_JOBS` is safe to set.
+- Iterate with `cargo check` or `cargo clippy`, using CI's feature selections.
+  Build, test or run executables only when the change needs them. Keep the job
+  limit; lower it with `-j N` or run long builds under `nice`.
+- When iterating on `crates/cellar`, add `--config build.incremental=true` to
+  every Cargo command in that checkout. Without it each edit recompiles the
+  whole crate. Only workspace crates become incremental, so dependencies stay
+  shared; switching the option on and off rebuilds the workspace crates.
+- Run focused `--lib` and named `--test` targets with `cargo nextest run`, adding
+  `--test-threads=1` where CI runs serially. Use `cargo test` for doctests and
+  `harness = false` targets, which cannot answer nextest's test listing.
+- Do not start rust-analyzer or other background Cargo work in agent checkouts.
+- Run `cargo clean` in a checkout before removing it; this also deletes its
+  build directory. Never reuse or clean another checkout's artifacts.
+
+Qualification runbooks may export their own target directory or CI's
+`CARGO_PROFILE_*` settings; follow them as written, although their builds share
+less of the cache.
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-<checkout-name>"
 cargo format --check
 cargo check-layout
 python3 tools/check_native_dependencies.py

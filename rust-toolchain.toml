@@ -1,0 +1,8 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+# Every checkout builds with the compiler CI qualifies. Another compiler misses
+# every shared build-cache entry and can change Clippy and rustfmt results.
+# Change this together with RUST_VERSION and the other toolchain pins in
+# .github/workflows/ and the Dockerfile; SDK CI checks that they agree.
+[toolchain]
+channel = "1.98.1"

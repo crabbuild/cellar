@@ -21,7 +21,7 @@ Do not use these identities or keys for production.
 ```sh
 cargo build --locked -p cellar --bin cellar-raft-effects
 python3 examples/raft-effects/smoke.py \
-  "$CARGO_TARGET_DIR/debug/cellar-raft-effects" /tmp/cellar-effects-demo \
+  "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-raft-effects" /tmp/cellar-effects-demo \
   crates/cellar/transport/tcp/fixtures/ca.der \
   crates/cellar/transport/tcp/fixtures/server.der \
   crates/cellar/transport/tcp/fixtures/key.der

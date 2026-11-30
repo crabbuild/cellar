@@ -11,20 +11,16 @@ selects Rust 1.98.1.
 
 ## Prerequisites and state
 
-Install the declared Rust toolchain and its platform build prerequisites. The
-counter uses a local store and needs no production bucket. Container examples
-add Docker or Podman. On the development machine, use a private build directory
-on the workspace volume as required by [repository guidance](../AGENTS.md):
+Install the Rust toolchain pinned in [rust-toolchain.toml](../rust-toolchain.toml)
+and its platform build prerequisites. The counter uses a local store and needs
+no production bucket. Container examples add Docker or Podman. On a shared
+development machine, follow the [repository build rules](../AGENTS.md#build-and-validation)
+so that checkouts share dependency builds:
 
 ```sh
-checkout_name="$(basename "$(dirname "$PWD")")-$(basename "$PWD")"
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/$checkout_name"
 cargo run -p cellar --bin cellar --locked -- \
   dev examples/native-counter/project.json
 ```
-
-This path uses the checkout's parent and directory names. Choose a different
-path if another checkout would resolve to the same location.
 
 `dev` builds the selected native binary and watches project sources. The project file
 resolves paths relative to its directory. Its state is under

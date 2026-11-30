@@ -17,10 +17,9 @@ commands, send messages or make arbitrary business mutations.
 
 Use the repository Rust toolchain and CPython **3.14.5 or 3.14.5t** with shared
 libpython, as described in the [Python setup](../python/README.md). From the repo
-root, with a target directory unique to this checkout:
+root:
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-my-checkout"
 export PYO3_PYTHON="$(command -v python3.14)"
 "$PYO3_PYTHON" -m venv examples/python-agent/.venv
 examples/python-agent/.venv/bin/python -m pip install \
@@ -141,7 +140,7 @@ Keep the development environment above:
 ```sh
 PYTHONPATH="$CELLAR_PYTHON_SITE_PACKAGES" "$PYO3_PYTHON" -B examples/python-agent/test_app.py
 cargo build -p cellar --bin cellar --locked
-python3 examples/python-agent/smoke.py --cellar "$CARGO_TARGET_DIR/debug/cellar"
+python3 examples/python-agent/smoke.py --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar"
 ```
 
 For CPython 3.14t add `--expect-free-threaded` to the smoke command. The real HTTP
