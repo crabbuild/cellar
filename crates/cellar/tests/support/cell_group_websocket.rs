@@ -244,15 +244,28 @@ async fn sessions(cluster: &ManagedCluster, track: &Track) -> Result<()> {
     );
 
     b.write_frame(Frame::close(1000, b"bye")).await?;
-    eventually("the client close callback", || {
-        track.closes.load(Ordering::Acquire) == 1
+    // Callback entry precedes its write and durability proof. A concurrent
+    // linearizable query may still precede that commit; observe the committed
+    // value within the existing budget before crediting close completion.
+    let expected = json!({"count": 2, "closed": 1000});
+    let mut last = None;
+    let observed = cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            let observed = state(cluster).await?;
+            if observed == expected {
+                return Ok::<_, anyhow::Error>(observed);
+            }
+            last = Some(observed);
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
     })
-    .await?;
-    let observed = state(cluster).await?;
+    .await
+    .with_context(|| format!("client close did not commit within {TIMEOUT:?}: {last:?}"))??;
     ensure!(
-        observed == json!({"count": 2, "closed": 1000}),
-        "durable WebSocket state: {observed}"
+        track.closes.load(Ordering::Acquire) == 1,
+        "client close callback did not execute exactly once"
     );
+    ensure!(observed == expected, "durable WebSocket state: {observed}");
 
     // Moving leadership ends the term that owns session A.
     let status = cluster.hosts[leader]
