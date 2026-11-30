@@ -49,6 +49,16 @@ impl Eligibility {
         }
     }
 
+    /// Coverage whose verification used retained copies of objects that an
+    /// earlier verification read. It serves background work only: an S3
+    /// output needs a verification that read its whole closure itself.
+    pub(super) fn background() -> Self {
+        Self {
+            through: Some(0),
+            proven_output: false,
+        }
+    }
+
     pub(super) fn seal(&mut self, admitted_through: u64) {
         if self.through.is_none() {
             self.through = Some(admitted_through);

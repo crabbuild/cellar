@@ -5,6 +5,7 @@
 use super::reuse::{Admission, Eligibility};
 use super::*;
 use crate::raft::cell_groups::archive::CellGroupArchiveReservationRenewal;
+use crate::raft::cell_groups::archive::ObjectReuse;
 use journal::{Journal, Pending, Record};
 
 #[derive(Clone)]
@@ -13,6 +14,9 @@ pub(super) struct Context {
     pub registry: CellGroupArchiveRegistry,
     pub uses: super::reuse_index::Index,
     pub authority: Arc<Authority>,
+    /// Objects read by this node's last completed adoption or recheck of the
+    /// group, usable by the next background one while its hold stays held.
+    pub objects: ObjectReuse,
 }
 
 pub(super) struct Authority {
@@ -82,6 +86,7 @@ pub(super) async fn open(
         .map_err(Error::Worker)??;
     Ok(Context {
         journal: Arc::new(journal),
+        objects: registry.object_reuse(),
         registry,
         uses: super::reuse_index::Index::default(),
         authority: Arc::new(Authority {
@@ -181,6 +186,16 @@ pub(super) async fn verify_retained(
     })
 }
 
+/// Coverage that used a retained copy proves no S3 output: an output needs a
+/// verification that read the whole closure itself, as before reuse existed.
+fn proving(coverage: &CellGroupArchiveCoverage, eligibility: Eligibility) -> Eligibility {
+    if coverage.reused_objects() {
+        Eligibility::background()
+    } else {
+        eligibility
+    }
+}
+
 async fn select(
     context: &Context,
     execution: &ControllerExecution,
@@ -202,9 +217,9 @@ async fn select(
     // current-plus-retiring bound across failures and restart.
     Ok(Driven {
         published: coverage.marker().clone(),
+        eligibility: Some(proving(&coverage, eligibility)),
         coverage,
         maintenance_pending: record.retire.is_some(),
-        eligibility: Some(eligibility),
     })
 }
 
@@ -316,6 +331,7 @@ async fn acquire(
     execution: &ControllerExecution,
     record: &mut Record,
     intent: &CellGroupArchiveIntent,
+    objects: Option<&ObjectReuse>,
     eligibility: Eligibility,
 ) -> Result<Driven> {
     let hold = match context.registry.acquire(execution, intent).await {
@@ -334,11 +350,12 @@ async fn acquire(
     };
     let coverage = context
         .registry
-        .verify_hold(
+        .verify_hold_reusing(
             execution,
             &hold,
             &registration.tails,
             receiver(registration)?,
+            objects,
         )
         .await?;
     select(context, execution, record, coverage, eligibility).await
@@ -356,6 +373,10 @@ pub(super) async fn drive(
     let node = runtime.log().limits().node;
     let group = registration.birth.route().history.group;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "drive");
+    // Adopting or rechecking an already selected cut in the background may use
+    // copies that this node's earlier verification of the group read. A drive
+    // that may prove a waiting S3 output reads every object from the store.
+    let objects = (!demand.outputs).then_some(&context.objects);
     registration
         .directory
         .require_current_group_birth(&registration.birth)
@@ -427,11 +448,12 @@ pub(super) async fn drive(
     if let Pending::Publish { ticket, intent } = record.pending.clone() {
         match context
             .registry
-            .reconcile_publication(
+            .reconcile_publication_reusing(
                 execution,
                 &intent,
                 &registration.tails,
                 receiver(registration)?,
+                objects,
             )
             .await
         {
@@ -455,11 +477,12 @@ pub(super) async fn drive(
         context.registry.abort(execution, &ticket).await?;
         match context
             .registry
-            .reconcile_publication(
+            .reconcile_publication_reusing(
                 execution,
                 &intent,
                 &registration.tails,
                 receiver(registration)?,
+                objects,
             )
             .await
         {
@@ -513,19 +536,20 @@ pub(super) async fn drive(
             {
                 let coverage = context
                     .registry
-                    .verify_hold(
+                    .verify_hold_reusing(
                         execution,
                         head,
                         &registration.tails,
                         receiver(registration)?,
+                        objects,
                     )
                     .await?;
                 retirement.flush(context, execution, &record).await?;
                 return Ok(Outcome::Verified(Driven {
                     published: coverage.marker().clone(),
+                    eligibility: Some(proving(&coverage, Eligibility::existing(admitted_through))),
                     coverage,
                     maintenance_pending: !allocation_ready,
-                    eligibility: Some(Eligibility::existing(admitted_through)),
                 }));
             }
         }
@@ -593,6 +617,7 @@ pub(super) async fn drive(
             execution,
             &mut record,
             &intent,
+            objects,
             Eligibility::existing(admitted_through),
         )
         .await
@@ -637,6 +662,7 @@ pub(super) async fn drive(
                         execution,
                         &mut record,
                         &intent,
+                        objects,
                         Eligibility::existing(admitted_through),
                     )
                     .await
@@ -688,6 +714,9 @@ pub(super) async fn drive(
             .await?
     };
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "uploaded");
+    // A new cut is selected only after its publisher read every object, so a
+    // damaged dependency still stops publication and the coverage can prove
+    // outputs admitted while it publishes. Only adoption reuses copies.
     let publication = upload
         .prepare_publication(
             execution,

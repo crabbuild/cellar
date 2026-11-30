@@ -696,16 +696,25 @@ impl CellGroupArchive {
         io: Arc<Permit>,
         retention: Arc<Permit>,
     ) -> Result<Tail> {
+        self.read_tail_index_with(domain, reference, limits, io, retention, None)
+            .await
+    }
+
+    async fn read_tail_index_with(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        reference: &CellGroupArchiveTailReference,
+        limits: CellGroupArchiveTailLimits,
+        io: Arc<Permit>,
+        retention: Arc<Permit>,
+        reuse: Option<&super::object_reuse::ReuseAttempt>,
+    ) -> Result<Tail> {
         let bytes = self
-            .get(
-                "tails",
-                &Object {
-                    registry: reference.registry,
-                    generation: reference.generation,
-                    digest: reference.digest,
-                    length: reference.length,
-                },
+            .read_verified(
+                super::graph::Kind::Tails,
+                &reference.object(),
                 self.limits.max_index_bytes,
+                reuse,
             )
             .await?;
         let archive = self.clone();
@@ -734,12 +743,14 @@ impl CellGroupArchive {
         reference: &CellGroupArchiveTailReference,
         receiver: CellGroupArchiveCheckpointReceiver,
     ) -> Result<VerifiedCellGroupArchiveRecovery> {
-        self.verify_tail_recorded(domain, pool, reference, receiver, None)
+        self.verify_tail_recorded(domain, pool, reference, receiver, None, None)
             .await
     }
 
     /// Record only descriptors read by this physical verification. The caller's
     /// upload reservation bounds the graph; it cannot be published on failure.
+    /// A reuse attempt changes only where bytes of exact objects come from:
+    /// the base is still received and every entry replayed.
     pub(super) async fn verify_tail_recorded(
         &self,
         domain: &impl CellGroupArchiveExecution,
@@ -747,6 +758,7 @@ impl CellGroupArchive {
         reference: &CellGroupArchiveTailReference,
         receiver: CellGroupArchiveCheckpointReceiver,
         mut graph: Option<&mut super::graph::Graph>,
+        reuse: Option<&super::object_reuse::ReuseAttempt>,
     ) -> Result<VerifiedCellGroupArchiveRecovery> {
         // Execution-domain wrappers carry their future by value. Keep the full
         // verifier on the heap so nested transition replay fits default stacks.
@@ -756,7 +768,14 @@ impl CellGroupArchive {
                 let retention = pool.admit()?;
                 let limits = pool.limits;
                 let tail = self
-                    .read_tail_index(domain, reference, limits, io.clone(), retention.clone())
+                    .read_tail_index_with(
+                        domain,
+                        reference,
+                        limits,
+                        io.clone(),
+                        retention.clone(),
+                        reuse,
+                    )
                     .await?;
                 if let Some(graph) = graph.as_deref_mut() {
                     graph.insert(
@@ -787,7 +806,12 @@ impl CellGroupArchive {
                         let Some(entry) = remaining.next() else {
                             break;
                         };
-                        reads.push_back(self.get("entries", &entry.object, limits.max_tail_bytes));
+                        reads.push_back(self.read_verified(
+                            super::graph::Kind::Entries,
+                            &entry.object,
+                            limits.max_tail_bytes,
+                            reuse,
+                        ));
                     }
                     let Some(result) = reads.next().await else {
                         break;
@@ -832,6 +856,7 @@ impl CellGroupArchive {
                         receiver,
                         io.clone(),
                         graph.map(|graph| (graph, reference.generation())),
+                        reuse,
                     )
                     .await?;
                 if base.checkpoint().marker() != &tail.base {

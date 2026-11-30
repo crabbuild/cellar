@@ -116,6 +116,28 @@ impl CellGroupArchive {
             .ok_or(CellGroupArchiveError::Invalid("missing archive object"))
     }
 
+    /// One object of a closure being independently verified. A reuse attempt
+    /// may supply this node's retained copy of exactly this object, which it
+    /// re-hashes first; every other object is an ordinary verified GET, whose
+    /// bytes the attempt may retain if the verification completes.
+    pub(super) async fn read_verified(
+        &self,
+        kind: super::graph::Kind,
+        object: &Object,
+        limit: usize,
+        reuse: Option<&super::object_reuse::ReuseAttempt>,
+    ) -> Result<bytes::Bytes> {
+        object.validate(limit)?;
+        if let Some(bytes) = reuse.and_then(|attempt| attempt.substitute(kind, object)) {
+            return Ok(bytes);
+        }
+        let bytes = bytes::Bytes::from(self.get(kind.name(), object, limit).await?);
+        if let Some(attempt) = reuse {
+            attempt.record(kind, object, &bytes);
+        }
+        Ok(bytes)
+    }
+
     pub(super) async fn put_generation(
         &self,
         registry: [u8; 32],

@@ -110,7 +110,7 @@ fn compatible(before: &wire::Part, after: &wire::Part) -> bool {
 
 /// The index validates every span before any object is fetched. Conversion
 /// still uses checked bounds so malformed metadata cannot trigger a panic.
-pub(super) fn unpack(parts: Vec<Fragment>, bytes: Vec<u8>) -> Result<Vec<wire::Chunk>> {
+pub(super) fn unpack(parts: Vec<Fragment>, bytes: &[u8]) -> Result<Vec<wire::Chunk>> {
     let mut offset = 0usize;
     let mut chunks = Vec::with_capacity(parts.len());
     for part in parts {

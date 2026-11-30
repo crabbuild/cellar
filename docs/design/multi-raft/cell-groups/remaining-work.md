@@ -154,13 +154,21 @@ replaced. Its open items, in order:
    64 and in 256 groups of four. Workflow passed at 24 cells, and at 1,024 cells
    its C1 and C4 batches passed in 16 groups and its C1 batch in 256 groups
    ([record](progress.md#workflow-at-1024-cells-archive-verification-saturates-the-store--2026-11-30)).
-   Its C16 batches still fail. Node leases stall when RustFS saturates, and in
-   16 groups about three quarters of its requests are archive verification:
-   every node independently downloads each group's whole base checkpoint and
-   tail again for every archive cut it publishes or adopts. Verify cuts
-   incrementally from the node's last verified cut, or verify fewer of them,
-   then repeat Workflow at C16. In 256 groups, directory reads and per-group
-   archive ownership records are 58% of the requests instead. EventStream,
+   Its C16 batches still fail. Node leases stalled when RustFS saturated, and in
+   16 groups about three quarters of its requests were archive verification:
+   every node downloaded each group's whole base checkpoint and tail again for
+   every cut it published or adopted. Adoption now reuses the objects that the
+   node's previous verification of the group read
+   ([design](archive-verification-reuse.md)). In 16 groups this removed about a
+   quarter of object GETs and two fifths of GET bytes
+   ([record](progress.md#archive-adoption-reuses-verified-objects--2026-11-30)).
+   Fences continue: of four runs, one with reuse reached C16 and failed there
+   on deadlines, while one with and one without reuse fenced in C1. Both
+   fences followed a RustFS stall on disk I/O with idle CPU, so find what
+   stalls the store's disk next. Publications still read every object, and
+   upload confirmation, registry, ownership and directory reads remain; the
+   registry's immutable identity reread on every load is one candidate. In 256 groups, directory reads and per-group
+   archive ownership records were 58% of the requests instead. EventStream,
    cron, WebSocket and Container are still not driven:
    EventStream and cron need classes in further namespaces, and the harness's
    static layout holds one namespace.

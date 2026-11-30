@@ -1034,6 +1034,17 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/archive-verification-reuse.md",
+      "title": "Archive verification without re-downloading verified objects",
+      "summary": "Let a node verify each group archive cut without downloading again the immutable objects its own previous verification read, keeping every guarantee of independent verification.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/auxiliary-apis.md",
       "title": "Auxiliary APIs on shared groups",
       "summary": "Define shared-group behavior and delivery increments for the auxiliary APIs that still refuse through the Fleet-only turn guard.",

@@ -150,7 +150,7 @@ impl CellGroupArchiveUpload {
                     self.registry().pending(&self.ticket()).await?;
                     self.allows_object(super::graph::Kind::Chunks, &chunk.object)?;
                     let bytes = self.get("chunks", &chunk.object, CHUNK_BYTES).await?;
-                    for part in packing::unpack(chunk.parts, bytes)? {
+                    for part in packing::unpack(chunk.parts, &bytes)? {
                         // A packed object never substitutes for the live upload
                         // hold. Preserve the original per-fragment fence.
                         self.registry().pending(&self.ticket()).await?;
@@ -348,7 +348,7 @@ impl CellGroupArchive {
         receiver: CellGroupArchiveCheckpointReceiver,
     ) -> Result<VerifiedCellGroupArchiveCheckpoint> {
         let permit = self.admit()?;
-        self.verify_admitted(domain, reference, receiver, permit, None)
+        self.verify_admitted(domain, reference, receiver, permit, None, None)
             .await
     }
 
@@ -370,16 +370,23 @@ impl CellGroupArchive {
         reference: &CellGroupArchiveReference,
         permit: Arc<Permit>,
     ) -> Result<Index> {
+        self.checkpoint_index_with(domain, reference, permit, None)
+            .await
+    }
+
+    async fn checkpoint_index_with(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        reference: &CellGroupArchiveReference,
+        permit: Arc<Permit>,
+        reuse: Option<&super::object_reuse::ReuseAttempt>,
+    ) -> Result<Index> {
         let bytes = self
-            .get(
-                "indexes",
-                &Object {
-                    registry: reference.registry,
-                    generation: reference.generation,
-                    digest: reference.digest,
-                    length: reference.length,
-                },
+            .read_verified(
+                super::graph::Kind::Indexes,
+                &reference.object(),
                 self.limits.max_index_bytes,
+                reuse,
             )
             .await?;
         let archive = self.clone();
@@ -403,9 +410,10 @@ impl CellGroupArchive {
         mut receiver: CellGroupArchiveCheckpointReceiver,
         permit: Arc<Permit>,
         graph: Option<(&mut super::graph::Graph, u64)>,
+        reuse: Option<&super::object_reuse::ReuseAttempt>,
     ) -> Result<VerifiedCellGroupArchiveCheckpoint> {
         let index = self
-            .checkpoint_index(domain, reference, permit.clone())
+            .checkpoint_index_with(domain, reference, permit.clone(), reuse)
             .await?;
         if let Some((graph, generation)) = graph {
             graph.insert(super::graph::Kind::Indexes, reference.object(), generation)?;
@@ -442,8 +450,15 @@ impl CellGroupArchive {
                         break;
                     };
                     reads.push_back(async move {
-                        let bytes = self.get("chunks", &chunk.object, CHUNK_BYTES).await?;
-                        packing::unpack(chunk.parts, bytes).map_err(CellGroupArchiveError::from)
+                        let bytes = self
+                            .read_verified(
+                                super::graph::Kind::Chunks,
+                                &chunk.object,
+                                CHUNK_BYTES,
+                                reuse,
+                            )
+                            .await?;
+                        packing::unpack(chunk.parts, &bytes).map_err(CellGroupArchiveError::from)
                     });
                 }
                 let Some(result) = reads.next().await else {
