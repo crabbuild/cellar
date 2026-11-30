@@ -1006,6 +1006,42 @@ impl RuntimeManager {
                     })
             },
         ));
+        let generations = Arc::downgrade(&manager.generations);
+        manager.host_services.install_asset_resolver(Arc::new(
+            move |id, script, class, schema, binding| {
+                use crate::application::consensus::CommandFailure::Unavailable;
+                let generations = generations.upgrade().ok_or(Unavailable)?;
+                let snapshot = {
+                    let generations = generations.read().unwrap();
+                    std::iter::once(&generations.current)
+                        .chain(&generations.draining)
+                        .find(|generation| id != 0 && generation.id == id)
+                        .cloned()
+                        .ok_or(Unavailable)?
+                };
+                // Class metadata is application code: resolve outside the graph lock.
+                anyhow::ensure!(
+                    snapshot
+                        .native_applications
+                        .get(script)
+                        .and_then(|app| app.resolve_raft_class(class).ok())
+                        .is_some_and(|class| class.schema_digest() == schema),
+                    Unavailable
+                );
+                anyhow::ensure!(
+                    snapshot
+                        .asset_bindings
+                        .get(script)
+                        .is_some_and(|name| name == binding),
+                    Unavailable
+                );
+                snapshot
+                    .assets
+                    .get(script)
+                    .cloned()
+                    .ok_or_else(|| Unavailable.into())
+            },
+        ));
         manager.watch_generation(&generation)?;
         crate::container::configure(
             manager.node.to_string(),

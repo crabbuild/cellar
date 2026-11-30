@@ -569,6 +569,7 @@ impl Registry {
         &self,
         options: &crate::engine_api::WorkerConfigOptions,
         services: &[(String, String, Option<String>)],
+        assets: Option<&str>,
     ) -> Result<Option<RaftConfiguration>> {
         let shared = self.uses_raft_primitives();
         for class in self.rpc.classes() {
@@ -628,7 +629,8 @@ impl Registry {
         }
         if shared {
             let config = consensus::AdmittedCellConfiguration::from_options(options)?
-                .with_adapters(services, &self.rpc)?;
+                .with_adapters(services, &self.rpc)?
+                .with_assets(assets)?;
             if config.has_cell_bindings() {
                 for class in self.raft_classes.values() {
                     class.validate_binding_configuration()?;
@@ -715,7 +717,7 @@ impl Application for Registry {
         options: &crate::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         let _admission = self.raft_admission.lock().unwrap();
-        let configuration = self.prepare_raft(options, &[])?;
+        let configuration = self.prepare_raft(options, &[], None)?;
         self.check_raft_configuration(configuration.as_ref())?;
         self.install_raft_configuration(configuration);
         Ok(())
@@ -729,8 +731,6 @@ impl Application for Registry {
                     && (deployment.event_streams.is_empty()
                         || serde_json::to_value(&deployment.event_streams)?
                             == serde_json::to_value(&self.raft_streams)?)
-                    && deployment.asset_binding.is_none()
-                    && deployment.assets.is_none()
                     && deployment.loader_bindings.is_empty()
                     && deployment.containers.is_empty()
                     && deployment.fence_image.is_none()
@@ -740,7 +740,11 @@ impl Application for Registry {
                 )
             );
         }
-        let configuration = self.prepare_raft(&deployment.options, &deployment.services)?;
+        let configuration = self.prepare_raft(
+            &deployment.options,
+            &deployment.services,
+            deployment.asset_binding.as_deref(),
+        )?;
         self.check_raft_configuration(configuration.as_ref())?;
         let cron = if self.raft_primitives
             || !self.raft_classes.is_empty()
@@ -757,7 +761,8 @@ impl Application for Registry {
             } else {
                 let config =
                     consensus::AdmittedCellConfiguration::from_options(&deployment.options)?
-                        .with_adapters(&deployment.services, &self.rpc)?;
+                        .with_adapters(&deployment.services, &self.rpc)?
+                        .with_assets(deployment.asset_binding.as_deref())?;
                 let class = Arc::new(consensus::cron_service(
                     &config,
                     self.handler.clone(),
@@ -967,6 +972,10 @@ pub struct FacetContext {
 
 impl Context {
     pub fn assets(&self, name: &str) -> Result<assets::Fetcher> {
+        self.check_binding_turn()?;
+        if self.raft_storage.is_some() {
+            return assets::shared::fetcher(self, name);
+        }
         self.asset_binding
             .as_ref()
             .filter(|(binding, _)| binding.as_ref() == name)

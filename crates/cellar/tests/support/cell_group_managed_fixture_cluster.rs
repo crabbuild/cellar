@@ -57,6 +57,7 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         application: f.application.clone(),
         configuration: f.configuration.clone(),
         services: f.services.clone(),
+        assets: f.assets.clone(),
         crons: f.crons.clone(),
         event_streams: f.event_streams.clone(),
         cohosted: f.cohosted.clone(),
