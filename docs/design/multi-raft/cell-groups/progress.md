@@ -26240,7 +26240,8 @@ cases still have no entry points.
 
 On `ade1e2b0b`, both tests passed under `cargo nextest run` (case 31 in
 11.7 s). After rebasing onto `e4abaa676`, `check-catalog`, the 15 validator
-tests and the two `plan.py` tests pass when run directly. `cargo format
+tests and the two `plan.py` tests pass when run directly, and both tests pass
+on the rebased source `f1cb13b98` (12.1 s). `cargo format
 --check` failed on two files that main left unformatted,
 `crates/cellar-container/controller/native.rs` and
 `crates/cellar/tests/support/cell_group_docker_sessions.rs`. After a
@@ -26297,3 +26298,41 @@ Not yet run:
 - any RustFS, Docker or campaign run.
 
 No CG-13 acceptance is claimed.
+
+## Original native P0 gates on main `e4abaa676` — 2026-11-29
+
+Each of the seven original native gates ran alone under
+`cargo nextest run --test-threads=1`. The source was `f1cb13b98`: main
+`e4abaa676`, which includes #227's lease-renewal thread, plus the case 31
+test and docs, with no runtime change. The host was a shared macOS machine at
+load 9–17.
+
+| Gate | First run | Repeat |
+| --- | --- | --- |
+| `ordinary_http_services_and_generated_rpc_use_shared_quorum` | Pass, 71.7 s | — |
+| `ordinary_cache_and_response_bodies_use_shared_quorum` | Pass, 59.8 s | — |
+| `ordinary_assets_use_shared_quorum_and_retained_receipts` | Pass, 62.2 s | — |
+| `ordinary_event_streams_activate_deliver_and_recover_through_shared_quorum` | **Fail**, 17.2 s | Pass, 57.5 s |
+| `ordinary_alarms_recover_through_shared_quorum` | Pass, 74.2 s | — |
+| `ordinary_sql_bindings_use_managed_shared_groups` | Pass, 150.9 s | — |
+| `axum_sql_bindings_and_operators_use_managed_shared_groups` | **Fail**, 56.9 s | Pass, 128.8 s |
+
+The repeats ran on the same runtime source, with only case 31's test code
+changed.
+
+- **EventStream.** Initial activation on node 0, with materialized images and
+  no Axum, exceeded `event resource activation deadline elapsed`. The fixture
+  sets `operation_deadline_ms` to 3,000, which bounds the whole activation.
+  The node performance snapshots record two election timeouts on node 0 and no
+  saturation. This matches the earlier macOS-only node-0 activation failures;
+  Linux passed those cuts.
+- **Axum SQL.** The extent-image half passed. The materialized half failed
+  during managed cluster startup with `Raft storage: Closed`, after every
+  startup owner joined. The records hold no earlier instance of this error. The
+  message does not say which storage closed, and the retained disks hold only
+  the cell-retirement database.
+
+Every gate passes at least once on this source, but neither failure is closed.
+A single passing repeat does not qualify a gate whose run failed. The next
+steps are to measure failure rates on an unshared host or Linux CI and to add
+the closing owner to managed startup failure evidence.
