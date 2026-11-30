@@ -26194,3 +26194,55 @@ library tests. Strict Clippy (`-D warnings --force-warn dead_code`) passes for
 library tests on `7063c83c1`. On `640e0652c`, `native_cell_groups_effects`
 passed all 11 non-RustFS tests. Not run: RustFS variants, workspace-wide
 Clippy and `cellar_internal_tests`.
+
+## CG-17 case 31 coverage acceptance entry point — 2026-11-29
+
+CG-17 requires each of its 32 acceptance cases as a `primitives_*` entry point
+in `native_cell_groups_primitives`. Case 31,
+[`primitives_coverage_manifest_and_rejection`](../../../../crates/cellar/tests/native_cell_groups_primitives.rs),
+is the first to have one. It checks the coverage contracts through the
+independent validator rather than through named passes:
+
+- `primitive_coverage.py check-catalog` must load the inventory, requirements
+  and schema and list a nonempty required-cell catalog.
+- The validator's suite must pass with at least 15 tests: one complete
+  reviewed fixture and 14 refusals. They refuse a partial inventory; a dropped
+  required cell, family, axis or provider; a duplicate cell or an
+  ordinary-backend substitute; skipped, failed or zero-selected tests; a passed
+  log reused for another configuration; a missing fault or partial erasure; a
+  missing API, wrong result or weaker proof; a documented refusal omitted
+  instead of reported as a typed result; payload metadata in place of bytes;
+  corrupt source or binary digests and mixed revisions; a misowned adapter
+  symbol; an unbounded owner catalog; and an unreviewed SDK root change.
+  Lowering the floor requires reviewing the case.
+- Two `plan.py` tests must pass. No CG-17, CG-15 or CG-16 record can waive the
+  primitive report, and outer acceptance reads the contracts at the record's
+  source and refuses a partial inventory.
+
+Each Python oracle must select at least one test and end with a bare `OK`, so
+a zero-selected, skipped or failed run fails the case. The shared helper
+[`cell_group_primitive_acceptance.rs`](../../../../crates/cellar/tests/support/cell_group_primitive_acceptance.rs)
+runs these oracles for later cases, and
+`primitive_acceptance_oracles_refuse_zero_skipped_or_failed_selections` checks
+its summary parser.
+
+### Limits
+
+The case passes against the current inventory, whose status is still
+`partial`: 18 entries, 463 public symbols and 4,872 required cells. The
+oracle's requirement that applicability come from reviewed API and feature
+contracts depends on the compiled `cellar::sdk` export audit, which is not
+done. Until it is, the validator refuses every acceptance report, as it
+should, and cases 1 and 20 and every coverage cell stay open. The other 31
+cases still have no entry points.
+
+### Checks
+
+On `ade1e2b0b`, both tests passed under `cargo nextest run` (case 31 in
+11.7 s). After rebasing onto `e4abaa676`, `check-catalog`, the 15 validator
+tests and the two `plan.py` tests pass when run directly. `cargo format
+--check` failed on two files that main left unformatted,
+`crates/cellar-container/controller/native.rs` and
+`crates/cellar/tests/support/cell_group_docker_sessions.rs`. After a
+formatter-only change to them it passes, as do `cargo check-layout`,
+`check_native_dependencies.py` and `tools/docs/check.py`.
