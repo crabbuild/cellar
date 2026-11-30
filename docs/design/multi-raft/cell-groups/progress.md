@@ -26240,9 +26240,154 @@ cases still have no entry points.
 
 On `ade1e2b0b`, both tests passed under `cargo nextest run` (case 31 in
 11.7 s). After rebasing onto `e4abaa676`, `check-catalog`, the 15 validator
-tests and the two `plan.py` tests pass when run directly. `cargo format
+tests and the two `plan.py` tests pass when run directly, and both tests pass
+on the rebased source `f1cb13b98` (12.1 s). With the
+[export audit suite](#cg-17-compiled-sdk-export-audit--2026-11-29) added to
+case 31, both pass again (14.8 s). `cargo format
 --check` failed on two files that main left unformatted,
 `crates/cellar-container/controller/native.rs` and
 `crates/cellar/tests/support/cell_group_docker_sessions.rs`. After a
 formatter-only change to them it passes, as do `cargo check-layout`,
 `check_native_dependencies.py` and `tools/docs/check.py`.
+
+## CG-17 compiled SDK export audit — 2026-11-29
+
+The inventory now has a compiled-export check. Before this change, only the
+digests of `sdk.rs` and `application/mod.rs` caught export changes.
+
+### Delivered
+
+[`primitive_exports.py`](../../../../tools/multi-raft/primitive_exports.py)
+reads rustdoc JSON for `cellar` and for `cellar_native`, `cellar_logic` and
+`cellar_ltx`, the workspace crates whose types the SDK re-exports. The walk
+from `cellar::sdk`:
+
+- follows re-exports, renames and glob imports, with explicit names shadowing
+  globs;
+- records variants, public fields as `Type.field`, inherent associated items
+  and trait items;
+- includes `#[doc(hidden)]` items. Six inventoried symbols exist only as hidden
+  items, so a default rustdoc run would report them as fabricated.
+
+Every path names an item, and aliases share one classification. A whole module
+re-exported from another crate, such as `primitives` or `json`, and any
+third-party item are leaves.
+
+`primitive-inventory.json` gains a `surface` with closed classes and a
+`pending` list. A compiled item must be an operation (an inventory symbol), a
+member that inherits its type's class, a listed path, an item inside the
+`verification` subtree with no other path, or pending. Callable members of a
+handle never inherit: a handle is an inventoried type or trait, or one with any
+inventoried member. The pending list may only shrink, and a reviewed inventory
+must leave it empty. `check-catalog` validates the lists without rustdoc;
+`primitive_exports.py check` compares them with the compiled surface. The
+[README](../../../../tools/multi-raft/README.md#compiled-export-audit)
+documents the generation commands and rules.
+
+Ten synthetic tests cover glob shadowing, renames, aliases, external types,
+leaves, ambiguous paths, the handle guard, the subtree rule, fabricated, stale
+and conflicting classes and the pending ratchet. CI runs them. Case 31 now
+requires at least 10 tests from this suite.
+
+### Findings at `e4abaa676`
+
+The compiled surface has 9,579 paths naming 8,525 items, and 1,018 items have
+more than one path. Every one of the inventory's 425 `cellar::sdk` symbols
+compiles. One field was written as a path and is now
+`RaftEffectOptions.callback_timeout_ms`.
+
+| Classification | Items |
+| --- | ---: |
+| Inventoried operations | 424 |
+| Data members of operations | 169 |
+| `verification` subtree only | 2,249 |
+| `value` | 2,186 |
+| `operator` | 1,168 |
+| `configuration` | 897 |
+| `observability` | 457 |
+| `host` | 236 |
+| `namespace`, `definition`, `codec` | 29, 24, 14 |
+| Pending | 672 |
+
+The 827 listed paths come from documented rules, then a manual pass:
+
+- every module is a namespace, and `fleet_operations` is operator;
+- configuration, observability and value names follow their suffixes
+  (`Limits`, `Status`, `Error` and similar);
+- types with no inherent methods are values;
+- 146 types and functions were classified by hand.
+
+This is a first pass, not a per-item semantic review.
+
+The pending items are the inventory's measured gap:
+
+- callable members of inventoried handles that no entry lists, including
+  `Context` (22), `consensus::RaftCells` (36), `Node` (16), `RaftClass` (13),
+  `Application` (13), `Host` (10), `Registry` (8) and `Storage` (8);
+- family handles that no entry lists, including EventStream batches,
+  subscriptions and bindings (116 items), Workflow instances and steps (70),
+  RPC clients, routers and leases (55), Blob multipart uploads (46),
+  filesystem handles (38), sockets (23), the loader (21), WebSocket (19) and
+  SQL sessions and statements (13);
+- Raft command transactions, cell handles and effect sinks, which may belong to
+  the SQL and effects entry.
+
+Each family closure should inventory or classify its own pending items.
+
+### Limits
+
+CI does not generate rustdoc JSON, so it checks only the lists' structure. The
+compiled comparison ran on macOS; the platform-specific code in the re-exported
+crates is private, so Linux should produce the same surface, but that is
+unverified. The 38 `cellar_container::` symbols are unchecked, because the
+adapter crate's document is not generated. The inventory stays `partial`.
+
+### Checks
+
+- `check-catalog` passes, and `primitive_exports.py check` reports no problems
+  on documents generated from this source.
+- `test_primitive_exports` (10 tests) and `test_primitive_coverage` (15) pass.
+- 43 of 44 `test_plan` tests pass. The other, the actual-source preflight,
+  fails because main's #230 changed `controller/effects/mod.rs` without
+  updating the reviewed anchor; this change does not touch that file.
+- A mutation check confirmed the tests' reach. Removing the handle guard,
+  matching a subtree by any one path, or letting glob imports override explicit
+  names each fails at least one test.
+
+## Original native P0 gates on main `e4abaa676` — 2026-11-29
+
+Each of the seven original native gates ran alone under
+`cargo nextest run --test-threads=1`. The source was `f1cb13b98`: main
+`e4abaa676`, which includes #227's lease-renewal thread, plus the case 31
+test and docs, with no runtime change. The host was a shared macOS machine at
+load 9–17.
+
+| Gate | First run | Repeat |
+| --- | --- | --- |
+| `ordinary_http_services_and_generated_rpc_use_shared_quorum` | Pass, 71.7 s | — |
+| `ordinary_cache_and_response_bodies_use_shared_quorum` | Pass, 59.8 s | — |
+| `ordinary_assets_use_shared_quorum_and_retained_receipts` | Pass, 62.2 s | — |
+| `ordinary_event_streams_activate_deliver_and_recover_through_shared_quorum` | **Fail**, 17.2 s | Pass, 57.5 s |
+| `ordinary_alarms_recover_through_shared_quorum` | Pass, 74.2 s | — |
+| `ordinary_sql_bindings_use_managed_shared_groups` | Pass, 150.9 s | — |
+| `axum_sql_bindings_and_operators_use_managed_shared_groups` | **Fail**, 56.9 s | Pass, 128.8 s |
+
+The repeats ran on the same runtime source, with only case 31's test code
+changed.
+
+- **EventStream.** Initial activation on node 0, with materialized images and
+  no Axum, exceeded `event resource activation deadline elapsed`. The fixture
+  sets `operation_deadline_ms` to 3,000, which bounds the whole activation.
+  The node performance snapshots record two election timeouts on node 0 and no
+  saturation. This matches the earlier macOS-only node-0 activation failures;
+  Linux passed those cuts.
+- **Axum SQL.** The extent-image half passed. The materialized half failed
+  during managed cluster startup with `Raft storage: Closed`, after every
+  startup owner joined. The records hold no earlier instance of this error. The
+  message does not say which storage closed, and the retained disks hold only
+  the cell-retirement database.
+
+Every gate passes at least once on this source, but neither failure is closed.
+A single passing repeat does not qualify a gate whose run failed. The next
+steps are to measure failure rates on an unshared host or Linux CI and to add
+the closing owner to managed startup failure evidence.
