@@ -4,8 +4,25 @@
 use super::*;
 use crate::raft::{
     catalog::CellGroupArchiveBindingError,
-    cell_groups::{CellGroupArchiveHold, CellGroupArchiveIntent, CellGroupArchiveRegistry},
+    cell_groups::{
+        CellGroupArchiveError, CellGroupArchiveHold, CellGroupArchiveIntent,
+        CellGroupArchiveRegistry,
+    },
 };
+
+/// A lost acquisition reply is an unknown outcome: reconcile the same intent.
+/// An expired intent is definite instead: a newer registry revision fenced it,
+/// so it can never be acquired and the caller must prepare a new one.
+pub(super) fn hold_acquisition_failure(error: CellGroupArchiveError) -> RaftFleetFailure {
+    match error {
+        CellGroupArchiveError::Expired => RaftFleetFailure {
+            code: RaftFleetFailureCode::Conflict,
+            outcome: RaftFleetOutcome::NotSubmitted,
+            message: "The archive hold intent expired; prepare a new intent.".into(),
+        },
+        error => FleetCatalogError::from(error).into(),
+    }
+}
 
 impl RaftFleetControl {
     /// Prepare an acquisition for one exact recovery-basis source. This reads
@@ -38,6 +55,7 @@ impl RaftFleetControl {
     /// response is an unknown allocation outcome, not permission to mint another
     /// intent. The hold grants retention only; verify the complete selected
     /// closure before staging a recovery intent. Never release it on timeout.
+    /// An expired intent refuses with `Conflict`: prepare a new one.
     pub async fn acquire_transition_recovery_hold(
         &self,
         principal: &str,
@@ -58,8 +76,7 @@ impl RaftFleetControl {
             .await
             .map_err(|_| FleetCatalogError::Closed)?
             .map_err(|_| FleetCatalogError::Unconfirmed)?
-            .map_err(FleetCatalogError::from)
-            .map_err(Into::into)
+            .map_err(hold_acquisition_failure)
     }
 
     async fn recovery_source_registry(

@@ -5,8 +5,11 @@
 //! selection; the shared managed recovery stages then fence, restore, settle
 //! and retire it.
 use super::*;
+use cellar::application::consensus::verification::cell_groups::CellGroupArchiveIntent;
 use cellar::sdk::fleet_operations::{
+    FleetTransitionRecoveryIntent, RaftFleetFailure, RaftFleetStableRecoveryBasis,
     RaftFleetStableRecoveryRequest, RaftFleetTransitionGroup as Group,
+    RaftFleetVerifiedTransitionRecovery,
 };
 
 // The shared recovery driver attaches replacement voters as the managed
@@ -30,14 +33,15 @@ pub(crate) fn qualify(
             FirstGroupSetup::Normal,
         ))
         .await?;
-        for root in &mut cluster.roots {
-            root.disable_cleanup(true);
-            eprintln!("retained stable recovery disk: {}", root.path().display());
-        }
         let result = Box::pin(exercise(&mut cluster, rooted)).await;
         // The fence owns and erases the original voters. Join whatever remains.
         let shutdown = close(std::mem::take(&mut cluster.nodes), &cluster.hosts, None).await;
         cluster.fixtures[0].domain.shutdown().await;
+        if result.is_err() || shutdown.is_err() {
+            for root in std::mem::take(&mut cluster.roots) {
+                eprintln!("retained stable recovery disk: {}", root.keep().display());
+            }
+        }
         result?;
         shutdown
     })
@@ -90,7 +94,8 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
     };
     let sources = control
         .stable_recovery_sources(&namespace, std::slice::from_ref(&group), TIMEOUT)
-        .await?;
+        .await
+        .context("observe stable recovery sources")?;
     ensure!(sources.groups == std::slice::from_ref(&group));
     let operation = hex::encode([226; 16]);
     let request = RaftFleetStableRecoveryRequest {
@@ -112,7 +117,11 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
         matches!(refused, Err(ref failure) if failure.code == RaftFleetFailureCode::Conflict),
         "a stale directory root was admitted: {refused:?}"
     );
-    let before = fixture.catalog.read(TIMEOUT).await?;
+    let before = fixture
+        .catalog
+        .read(TIMEOUT)
+        .await
+        .context("read the Fleet root before admission")?;
     ensure!(before.revision() == sources.fleet_revision && !before.disruption_held());
 
     // A lost admission response is reconciled by an exact retry from a cold
@@ -133,11 +142,14 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
         .load(Ordering::Acquire));
     let (fresh_catalog, fresh_directory) = reopen_merge_controller(fixture).await?;
     let fresh = RaftFleetControl::new(domain, fresh_catalog, vec![fresh_directory])?;
-    let admitted =
-        Box::pin(fresh.admit_stable_recovery(PRINCIPAL, &namespace, &request, TIMEOUT)).await?;
+    let admitted = Box::pin(fresh.admit_stable_recovery(PRINCIPAL, &namespace, &request, TIMEOUT))
+        .await
+        .context("reconcile the lost admission")?;
     ensure!(admitted.applied_revision == before.revision() + 1);
     let replayed =
-        Box::pin(control.admit_stable_recovery(PRINCIPAL, &namespace, &request, TIMEOUT)).await?;
+        Box::pin(control.admit_stable_recovery(PRINCIPAL, &namespace, &request, TIMEOUT))
+            .await
+            .context("replay the rooted admission")?;
     ensure!(replayed == admitted);
     let changed = RaftFleetStableRecoveryRequest {
         request_id: hex::encode([228; 16]),
@@ -164,7 +176,9 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
         "a second disruption was admitted: {blocked:?}"
     );
 
-    let basis = Box::pin(control.stable_recovery_basis(&namespace, &operation, TIMEOUT)).await?;
+    let basis = Box::pin(control.stable_recovery_basis(&namespace, &operation, TIMEOUT))
+        .await
+        .context("observe the stable recovery basis")?;
     ensure!(
         basis.sources == std::slice::from_ref(&group)
             && basis.directory_digest == request.directory_digest
@@ -174,18 +188,6 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
         Box::pin(control.prepare_stable_recovery_hold("foreign-operator", &basis, &group, TIMEOUT))
             .await;
     ensure!(matches!(foreign, Err(ref failure) if failure.code == RaftFleetFailureCode::Forbidden));
-    let mut holds = Vec::new();
-    for source in &basis.sources {
-        let intent =
-            Box::pin(control.prepare_stable_recovery_hold(PRINCIPAL, &basis, source, TIMEOUT))
-                .await?;
-        holds.push(
-            Box::pin(
-                control.acquire_stable_recovery_hold(PRINCIPAL, &basis, source, &intent, TIMEOUT),
-            )
-            .await?,
-        );
-    }
     let limits = CellGroupArchiveTailLimits {
         max_operations: 2,
         max_retained_bytes: 2 * CellGroupArchiveTailLimits::default().max_retained_bytes,
@@ -194,8 +196,9 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let verifier =
         crate::managed_fixture::verifier::open(fixture, workspace.path(), rooted, limits).await?;
-    let recovery_control =
-        control.with_transition_preparer(verifier, preparation::recovery_pool()?);
+    let recovery_control = control
+        .clone()
+        .with_transition_preparer(verifier, preparation::recovery_pool()?);
     let missing = Box::pin(recovery_control.verify_stable_recovery_archives(
         PRINCIPAL,
         &basis,
@@ -204,13 +207,37 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
     ))
     .await;
     ensure!(matches!(missing, Err(ref failure) if failure.code == RaftFleetFailureCode::Conflict));
-    let verified = Box::pin(recovery_control.verify_stable_recovery_archives(
-        PRINCIPAL,
-        &basis,
-        holds.clone(),
-        TIMEOUT,
-    ))
-    .await?;
+    let mut basis = basis;
+    let mut rounds = 0;
+    let (holds, verified, intent) = loop {
+        // The basis pins the Fleet root, so an unrelated Fleet write between
+        // these reads refuses with Conflict, as does a hold intent that a newer
+        // archive registry revision expired. Observe the basis again and retry,
+        // as an operator reconciles. A replaced archive descriptor for the same
+        // cut also refuses verification.
+        match Box::pin(stage_intent(
+            &control,
+            &recovery_control,
+            &basis,
+            &operation,
+        ))
+        .await
+        {
+            Ok(staged) => break staged,
+            Err(error)
+                if rounds < 4
+                    && error
+                        .downcast_ref::<RaftFleetFailure>()
+                        .is_some_and(|failure| failure.code == RaftFleetFailureCode::Conflict) =>
+            {
+                rounds += 1;
+                basis = Box::pin(control.stable_recovery_basis(&namespace, &operation, TIMEOUT))
+                    .await
+                    .context("observe the stable recovery basis again")?;
+            }
+            Err(error) => return Err(error.context("stage the stable recovery intent")),
+        }
+    };
     ensure!(verified.stable_basis() == Some(&basis) && verified.transition_basis().is_none());
     ensure!(verified.archives().len() == 1 && verified.required_voter_lineages().len() == 3);
     let manifest = verified.archives()[0].recovery().manifest();
@@ -231,11 +258,6 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
         renamed.is_err(),
         "a stable intent must use its admitted operation"
     );
-    let intent = Box::pin(
-        recovery_control
-            .stage_transition_recovery_intent(PRINCIPAL, &operation, &verified, TIMEOUT),
-    )
-    .await?;
     ensure!(
         intent.is_stable()
             && intent.transition().is_none()
@@ -259,4 +281,100 @@ async fn exercise(cluster: &mut ManagedCluster, rooted: bool) -> Result<()> {
         rooted,
     ))
     .await
+}
+
+/// Acquire one hold per admitted source, verify them and stage the intent
+/// against one observed basis. The old voters still archive until the fence,
+/// so an acquisition can lose its reply or deadline. That outcome is unknown,
+/// so `acquire_hold` reconciles the same persisted intent.
+async fn stage_intent(
+    control: &RaftFleetControl,
+    recovery_control: &RaftFleetControl,
+    basis: &RaftFleetStableRecoveryBasis,
+    operation: &str,
+) -> Result<(
+    Vec<CellGroupArchiveHold>,
+    RaftFleetVerifiedTransitionRecovery,
+    FleetTransitionRecoveryIntent,
+)> {
+    let mut holds = Vec::with_capacity(basis.sources.len());
+    for source in &basis.sources {
+        // Both intents claim the registry's next revision. Acquiring the second
+        // consumes it, so the first can never allocate a hold. Its refusal is
+        // definite, unlike a lost reply: the caller prepares a new intent.
+        let expired =
+            Box::pin(control.prepare_stable_recovery_hold(PRINCIPAL, basis, source, TIMEOUT))
+                .await?;
+        let intent =
+            Box::pin(control.prepare_stable_recovery_hold(PRINCIPAL, basis, source, TIMEOUT))
+                .await?;
+        holds.push(acquire_hold(control, basis, source, &intent).await?);
+        match acquire_hold(control, basis, source, &expired).await {
+            Err(failure)
+                if failure.code == RaftFleetFailureCode::Conflict
+                    && failure.outcome == RaftFleetOutcome::NotSubmitted => {}
+            // A changed Fleet root refuses before the registry with an unknown
+            // outcome; the caller observes the basis again.
+            Err(failure) => return Err(failure.into()),
+            Ok(_) => anyhow::bail!("an expired archive hold intent was acquired"),
+        }
+    }
+    // Verification only reads, and an identical staging retry reopens the
+    // original record, so an unknown outcome is retried with the same inputs.
+    let mut attempts = 0;
+    let verified = loop {
+        match Box::pin(recovery_control.verify_stable_recovery_archives(
+            PRINCIPAL,
+            basis,
+            holds.clone(),
+            TIMEOUT,
+        ))
+        .await
+        {
+            Ok(verified) => break verified,
+            Err(failure) if failure.code == RaftFleetFailureCode::Unavailable && attempts < 3 => {
+                attempts += 1;
+            }
+            Err(failure) => return Err(failure.into()),
+        }
+    };
+    let mut attempts = 0;
+    let intent = loop {
+        match Box::pin(
+            recovery_control
+                .stage_transition_recovery_intent(PRINCIPAL, operation, &verified, TIMEOUT),
+        )
+        .await
+        {
+            Ok(intent) => break intent,
+            Err(failure) if failure.code == RaftFleetFailureCode::Unavailable && attempts < 3 => {
+                attempts += 1;
+            }
+            Err(failure) => return Err(failure.into()),
+        }
+    };
+    Ok((holds, verified, intent))
+}
+
+/// Acquire or reconcile one persisted intent. A lost reply or deadline leaves
+/// the allocation unknown, so retry the same intent.
+async fn acquire_hold(
+    control: &RaftFleetControl,
+    basis: &RaftFleetStableRecoveryBasis,
+    source: &Group,
+    intent: &CellGroupArchiveIntent,
+) -> std::result::Result<CellGroupArchiveHold, RaftFleetFailure> {
+    let mut attempts = 0;
+    loop {
+        match Box::pin(
+            control.acquire_stable_recovery_hold(PRINCIPAL, basis, source, intent, TIMEOUT),
+        )
+        .await
+        {
+            Err(failure) if failure.code == RaftFleetFailureCode::Unavailable && attempts < 4 => {
+                attempts += 1;
+            }
+            result => return result,
+        }
+    }
 }

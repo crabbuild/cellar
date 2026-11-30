@@ -26326,6 +26326,51 @@ Not run:
 No CG-13 acceptance is claimed: the `rustfs_disaster` profile still needs
 the unmanaged sealed-split restore, the scenario drivers and the run.
 
+### Expired hold intents — 2026-11-30
+
+Repeated runs of the stable case on the same Mac failed 6 times in 30, all
+before intent staging. Five failed at hold acquisition with `Unavailable`.
+Four retries of the same persisted intent failed alike, so the refusal was
+permanent, not a lost reply. The old voters keep archiving until the fence,
+so a registry publication can consume the revision a prepared acquire intent
+claims, or move the selected root. The registry then refuses that intent as
+`Expired`, permanently. The SDK grouped `Expired` with timeouts as
+`Unavailable` with an unknown outcome, so a caller that reconciled the same
+intent, as the contract says, could never succeed. The logs don't name the
+registry error; this cause is inferred from the permanence and the code. The
+sixth failure was a stale-basis `Conflict` at the same step.
+
+- **SDK.** `acquire_stable_recovery_hold` and
+  `acquire_transition_recovery_hold` refuse an expired intent with `Conflict`
+  and `NotSubmitted`: prepare a new intent. The registry decides `Expired`
+  from a fresh read and dispatches no write. Other registry failures keep
+  their mapping.
+- **Stable case.** It reconciles an unknown outcome with the same inputs and
+  observes the basis again after `Conflict`. Each round also prepares two
+  intents for one registry revision, acquires the second, and requires the
+  first to refuse with `Conflict` and `NotSubmitted`. The case keeps node
+  disks only when it fails.
+- **Operator guide.** `tools/multi-raft/README.md` states the rule.
+
+Checks, on the same Mac at load 5–10:
+
+- **Clippy:** passes with `-D warnings` for the same targets, with the same
+  allowed lint. `cargo format`, `cargo check-layout` and
+  `python3 tools/docs/check.py` pass.
+- **Stable case:** ten back-to-back runs passed, in 32.5–44.9 s. Each run
+  passed the deterministic expired-intent check. The case doesn't log whether
+  the archiver race recurred. At the earlier failure rate, ten straight passes
+  would still happen about one time in nine, so these runs alone don't prove
+  the race is handled.
+- **Build note:** an incremental rustc `verify_ich` crash in the `cellar`
+  library stopped one batch before any test ran. Deleting this checkout's
+  `cellar` incremental cache cleared it.
+
+No native case calls `acquire_transition_recovery_hold`. Its only caller is
+the Docker operator's `hold_acquire` step, whose drivers stop on any operator
+failure. Not run: that operator path, the RustFS variants, and any Docker or
+campaign run.
+
 ## Shared-group critical sections and HTML rewriting — 2026-11-29
 
 Source: #229 as merged (`928e1bee7`), plus this fixture fix. #229 delivers
