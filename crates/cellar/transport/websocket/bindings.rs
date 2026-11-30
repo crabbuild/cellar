@@ -57,6 +57,7 @@ pub(crate) fn connect(
                 want_response,
                 target: None,
                 facet,
+                shared: false,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("outbound WebSocket channel closed"))?;
@@ -131,6 +132,7 @@ pub(crate) fn bind(
             want_response: false,
             target: target.0.take(),
             facet: None,
+            shared: false,
             reply,
         };
         match connector {
@@ -202,6 +204,7 @@ pub(crate) fn discard_target(target: HttpResponseWebSocket) {
         want_response: false,
         facet: None,
         target: Some(HttpResponseWebSocket::Cell(target.clone())),
+        shared: false,
         reply,
     };
     if crate::host_channels::outbound_ws_tx().is_some_and(|sender| sender.send(request).is_ok()) {

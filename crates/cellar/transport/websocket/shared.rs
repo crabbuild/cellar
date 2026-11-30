@@ -169,6 +169,23 @@ struct Session {
 struct Reserved {
     expires_ms: u64,
     token: [u8; 32],
+    /// A cell-dialed connection, started when its open is released.
+    dial: Option<(Box<dyn Dial>, Route)>,
+}
+
+/// A connection this process dialed for a shared-group cell. It stays unread
+/// and unwritten until its session's open is released.
+pub(crate) trait Dial: Send {
+    /// Carry the released session; the dialer's executor owns the task.
+    fn start(self: Box<Self>, transport: Transport);
+}
+
+/// The address a session's owner submits inbound events to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub scope: String,
+    pub name: Option<String>,
+    pub configuration: [u8; 32],
 }
 
 /// One cell's delivery stream at this owner.
@@ -378,27 +395,64 @@ impl Inner {
             .expect("admit installs the cell's stream")
     }
 
-    /// Install a released batch's opens and queue its frames in order.
-    fn deliver(&mut self, cell: [u8; 32], batch: Batch, now: u64) {
+    /// Install a released batch's opens and queue its frames in order. A
+    /// dialed open is claimed at once; the caller starts it after unlocking.
+    fn deliver(
+        &mut self,
+        owner: &Arc<SharedSessions>,
+        cell: [u8; 32],
+        batch: Batch,
+        now: u64,
+    ) -> Vec<(Box<dyn Dial>, Transport)> {
+        let mut started = Vec::new();
         for (id, nonce) in batch.opens {
             let key = SessionKey { cell, id };
-            let Some(token) = self.reserved(&nonce, now).map(|reserved| reserved.token) else {
+            let Some(reserved) = self
+                .reservations
+                .get_mut(&nonce)
+                .filter(|reserved| reserved.expires_ms > now)
+            else {
                 // The upgrade gave up; the row becomes lost at the next probe.
                 continue;
             };
+            let token = reserved.token;
+            let dial = reserved.dial.take();
             if self.sessions.contains_key(&key) {
                 continue;
             }
             // One slot past the data bound is reserved for a terminal close.
             let (sender, receiver) = tokio::sync::mpsc::channel(MAX_PENDING_FRAMES + 1);
+            let ending = Arc::new(AtomicU8::new(Ending::Normal as u8));
+            let (nonce, receiver) = match dial {
+                Some((dial, route)) => {
+                    let claimed = Claimed {
+                        key,
+                        token,
+                        frames: receiver,
+                        ending: ending.clone(),
+                        sessions: owner.clone(),
+                    };
+                    started.push((
+                        dial,
+                        Transport {
+                            claimed,
+                            scope: route.scope,
+                            name: route.name,
+                            configuration: route.configuration,
+                        },
+                    ));
+                    (None, None)
+                }
+                None => (Some(nonce), Some(receiver)),
+            };
             self.sessions.insert(
                 key,
                 Session {
-                    nonce: Some(nonce),
+                    nonce,
                     token,
                     sender,
-                    receiver: Some(receiver),
-                    ending: Arc::new(AtomicU8::new(Ending::Normal as u8)),
+                    receiver,
+                    ending,
                     auto_response_at: None,
                 },
             );
@@ -425,6 +479,7 @@ impl Inner {
                 self.sessions.remove(&key);
             }
         }
+        started
     }
 }
 
@@ -454,14 +509,44 @@ impl SharedSessions {
             !inner.reservations.contains_key(&nonce),
             "duplicate WebSocket upgrade reservation"
         );
-        inner
-            .reservations
-            .insert(nonce, Reserved { expires_ms, token });
+        inner.reservations.insert(
+            nonce,
+            Reserved {
+                expires_ms,
+                token,
+                dial: None,
+            },
+        );
         Ok(Reservation {
             sessions: self.clone(),
             nonce,
             token,
         })
+    }
+
+    /// Reserve a cell-dialed connection under a fresh nonce and event token.
+    /// Releasing its open starts the dial's session; dropping the reservation
+    /// first drops the connection.
+    pub(crate) fn reserve_dialed(
+        self: &Arc<Self>,
+        expires_ms: u64,
+        dial: Box<dyn Dial>,
+        route: Route,
+    ) -> Result<Reservation> {
+        let mut nonce = [0; 16];
+        rand::RngCore::fill_bytes(
+            &mut crate::asyncrt::rng("shared-websocket-dial"),
+            &mut nonce,
+        );
+        let reservation = self.reserve(nonce, expires_ms)?;
+        self.inner
+            .lock()
+            .unwrap()
+            .reservations
+            .get_mut(&nonce)
+            .expect("reserved above")
+            .dial = Some((dial, route));
+        Ok(reservation)
     }
 
     /// Keep one batch pending without delivering it. A different pending batch
@@ -501,30 +586,35 @@ impl SharedSessions {
     }
 
     /// Deliver the pending batch after its leader proved it.
-    pub(crate) fn release(&self, cell: [u8; 32], term: Term, batch_id: u64) -> Outcome {
-        let mut inner = self.inner.lock().unwrap();
-        let now = crate::asyncrt::mono_ms();
-        if let Err(outcome) = inner.admit(cell, term, now) {
-            return outcome;
-        }
-        let stream = inner.stream(&cell);
-        if stream.released == Some(batch_id) {
-            return Outcome::Released;
-        }
-        match stream.pending.take() {
-            Some((pending, batch)) if pending == batch_id => {
-                stream.released = Some(batch_id);
-                if let Some(pair) = &batch.auto_response {
-                    stream.auto_response = pair.clone();
+    pub(crate) fn release(self: &Arc<Self>, cell: [u8; 32], term: Term, batch_id: u64) -> Outcome {
+        let started = {
+            let mut inner = self.inner.lock().unwrap();
+            let now = crate::asyncrt::mono_ms();
+            if let Err(outcome) = inner.admit(cell, term, now) {
+                return outcome;
+            }
+            let stream = inner.stream(&cell);
+            if stream.released == Some(batch_id) {
+                return Outcome::Released;
+            }
+            match stream.pending.take() {
+                Some((pending, batch)) if pending == batch_id => {
+                    stream.released = Some(batch_id);
+                    if let Some(pair) = &batch.auto_response {
+                        stream.auto_response = pair.clone();
+                    }
+                    inner.deliver(self, cell, batch, now)
                 }
-                inner.deliver(cell, batch, now);
-                Outcome::Released
+                other => {
+                    stream.pending = other;
+                    return Outcome::Refused;
+                }
             }
-            other => {
-                stream.pending = other;
-                Outcome::Refused
-            }
+        };
+        for (dial, transport) in started {
+            dial.start(transport);
         }
+        Outcome::Released
     }
 
     /// Discard the pending batch, optionally closing its targeted sessions.
@@ -602,7 +692,7 @@ impl SharedSessions {
     }
 
     /// Apply one leader exchange that this process's transport authorized.
-    pub(crate) fn apply(&self, cell: [u8; 32], term: Term, action: Action) -> Outcome {
+    pub(crate) fn apply(self: &Arc<Self>, cell: [u8; 32], term: Term, action: Action) -> Outcome {
         match action {
             Action::Prepare(batch_id, batch) => self.prepare(cell, term, batch_id, batch),
             Action::Release(batch_id) => self.release(cell, term, batch_id),

@@ -181,7 +181,18 @@ mod websocket_sessions;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_group_websocket_sessions_survive_leader_moves() -> Result<()> {
-    websocket_sessions::qualify().await
+    websocket_sessions::qualify(websocket_sessions::Ingress::Native, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn axum_shared_group_websocket_sessions_survive_leader_moves() -> Result<()> {
+    websocket_sessions::qualify(websocket_sessions::Ingress::Axum, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_shared_group_websocket_sessions_survive_leader_moves() -> Result<()> {
+    websocket_sessions::qualify(websocket_sessions::Ingress::Native, true).await
 }
 
 #[path = "support/cell_group_fetch.rs"]

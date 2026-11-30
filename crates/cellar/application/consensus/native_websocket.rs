@@ -19,8 +19,13 @@ pub(crate) const REVOKED: u8 = 0;
 const TEXT: u8 = 1;
 const BINARY: u8 = 2;
 const CLOSE: u8 = 3;
+const OPEN: u8 = 4;
 
 pub(crate) enum Event {
+    /// A dialed session's open, with the negotiated subprotocol.
+    Open {
+        protocol: String,
+    },
     Message(WsIn),
     Close {
         code: u16,
@@ -82,6 +87,11 @@ pub(crate) fn encode(nonce: [u8; 16], request: &Request, limit: usize) -> Result
         None => output.push(0),
     }
     match event {
+        Event::Open { protocol } => {
+            crate::storage::websocket_sessions::validate_protocol(protocol)?;
+            output.push(OPEN);
+            output.extend_from_slice(protocol.as_bytes());
+        }
         Event::Message(WsIn::Text(text)) => {
             output.push(TEXT);
             output.extend_from_slice(text.as_bytes());
@@ -131,6 +141,11 @@ pub(crate) fn decode(input: &[u8]) -> Result<Request> {
     let session = u64::from_be_bytes(session.try_into()?);
     ensure!(session != 0, "invalid shared WebSocket session");
     let event = match kind {
+        OPEN => {
+            let protocol = std::str::from_utf8(payload)?.to_owned();
+            crate::storage::websocket_sessions::validate_protocol(&protocol)?;
+            Event::Open { protocol }
+        }
         TEXT => Event::Message(WsIn::Text(std::str::from_utf8(payload)?.to_owned())),
         BINARY => Event::Message(WsIn::Binary(payload.to_vec())),
         CLOSE => {
@@ -177,6 +192,9 @@ mod tests {
     #[test]
     fn events_round_trip_with_their_session_token() -> Result<()> {
         for event in [
+            Event::Open {
+                protocol: "chat.v1".into(),
+            },
             Event::Message(WsIn::Text("hello".into())),
             Event::Message(WsIn::Binary(vec![0, 1, 2])),
             Event::Close {

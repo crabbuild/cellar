@@ -62,6 +62,8 @@ pub(crate) struct Scope {
     /// This process as a session owner.
     pub local: Owner,
     pub upgrade: Option<Upgrade>,
+    /// The cell's own address, where sessions it dials submit their events.
+    pub route: Option<crate::ws_shared::Route>,
 }
 
 #[derive(Default)]
@@ -69,6 +71,8 @@ struct Staged {
     frames: Vec<(u64, WsOut)>,
     bytes: usize,
     opened: Option<u64>,
+    /// Sessions this invocation dialed; each reservation holds its connection.
+    dialed: Vec<(u64, crate::ws_shared::Reservation)>,
     auto_response: Option<Option<(String, String)>>,
 }
 
@@ -355,8 +359,13 @@ async fn abort(scope: &Scope, prepared: &[(Owner, u64)], close: Option<u16>) {
     .await;
 }
 
-/// Group staged output per owner, in staged order.
-fn batches(scope: &Scope, staged: Staged) -> Result<BTreeMap<Owner, Batch>> {
+/// Group staged output per owner, in staged order. Dialed opens belong to this
+/// process; their reservations stay with the caller until delivery ends.
+fn batches(
+    scope: &Scope,
+    staged: Staged,
+    dialed: &[(u64, crate::ws_shared::Reservation)],
+) -> Result<BTreeMap<Owner, Batch>> {
     let mut batches: BTreeMap<Owner, Batch> = BTreeMap::new();
     if let (Some(id), Some(upgrade)) = (staged.opened, scope.upgrade) {
         batches
@@ -364,6 +373,13 @@ fn batches(scope: &Scope, staged: Staged) -> Result<BTreeMap<Owner, Batch>> {
             .or_default()
             .opens
             .push((id, upgrade.nonce));
+    }
+    for (id, reservation) in dialed {
+        batches
+            .entry(scope.local)
+            .or_default()
+            .opens
+            .push((*id, reservation.nonce()));
     }
     let mut owners: HashMap<u64, Option<Owner>> = HashMap::new();
     for (id, frame) in staged.frames {
@@ -394,12 +410,18 @@ pub(crate) async fn release(context: &Context) -> Result<()> {
     let Some(scope) = context.state.shared_websocket.scope.lock().unwrap().clone() else {
         return Ok(());
     };
-    let staged = std::mem::take(&mut *context.state.shared_websocket.staged.lock().unwrap());
-    if staged.frames.is_empty() && staged.opened.is_none() && staged.auto_response.is_none() {
+    let mut staged = std::mem::take(&mut *context.state.shared_websocket.staged.lock().unwrap());
+    // Dialed connections close if this function returns before their release.
+    let dialed = std::mem::take(&mut staged.dialed);
+    if staged.frames.is_empty()
+        && staged.opened.is_none()
+        && dialed.is_empty()
+        && staged.auto_response.is_none()
+    {
         return Ok(());
     }
     let deadline = exchange_deadline();
-    let prepares = batches(&scope, staged)?
+    let prepares = batches(&scope, staged, &dialed)?
         .into_iter()
         .filter(|(_, batch)| !batch.is_empty())
         .map(|(owner, batch)| {
@@ -447,7 +469,100 @@ pub(crate) async fn release(context: &Context) -> Result<()> {
             .map(|(owner, id)| exchange(&scope, owner, Action::Release(*id), deadline)),
     )
     .await;
+    // A released dial was claimed at delivery; an unreleased one closes here.
+    drop(dialed);
     Ok(())
+}
+
+/// Dial from this process for the executing cell. The dialing process owns the
+/// session; its connection stays unread until the open is released.
+pub(crate) async fn connect(
+    context: &Context,
+    url: String,
+    protocols: Vec<String>,
+    headers: Vec<(String, String)>,
+    want_response: bool,
+) -> Result<crate::application::websocket::UpgradeResponse> {
+    let scope = scope(context)?;
+    let route = scope
+        .route
+        .clone()
+        .ok_or(CommandFailure::UnsupportedCapability)?;
+    // The dial is an effect: prove the invocation's writes before it leaves.
+    context.storage()?.confirm_checkpoint().await?;
+    ensure!(
+        scope.leader.fence.term_current(),
+        CommandFailure::Unavailable
+    );
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    crate::host_channels::outbound_ws_tx()
+        .ok_or_else(|| anyhow::anyhow!("no outbound WebSocket channel"))?
+        .send(crate::ws_registry::OutboundWsReq {
+            scope: String::new(),
+            id: crate::ws_registry::ws_next_id(),
+            url: url.clone(),
+            protocols,
+            pull: None,
+            headers,
+            want_response,
+            target: None,
+            facet: None,
+            shared: true,
+            reply,
+        })
+        .map_err(|_| anyhow::anyhow!("outbound WebSocket channel closed"))?;
+    let open = receive
+        .await
+        .map_err(|_| anyhow::anyhow!("WebSocket connector dropped"))??;
+    if let Some(declined) = open.declined {
+        return Ok(crate::application::websocket::UpgradeResponse::Declined(
+            crate::engine_api::HttpResponse {
+                status: declined.status,
+                headers: declined.headers,
+                body: declined.body,
+                stream: None,
+                websocket: None,
+                write_position: None,
+                observed_position: None,
+            },
+        ));
+    }
+    let dial = open
+        .dialed
+        .ok_or_else(|| anyhow::anyhow!("a shared dial returned no connection"))?;
+    let protocol = open.protocol.unwrap_or_default();
+    rows::validate_protocol(&protocol)?;
+    let id = new_id(context)?;
+    let expires = crate::asyncrt::mono_ms().saturating_add(EXCHANGE_MS.saturating_mul(12));
+    let reservation = shared().reserve_dialed(expires, dial.0, route)?;
+    rows::open(&SessionRow {
+        id,
+        owner: scope.local,
+        token: reservation.token_hash(),
+        protocol: protocol.clone(),
+        tags: Vec::new(),
+        attachment: None,
+        opened_ms: crate::asyncrt::wall_ms(),
+        lost: false,
+    })?;
+    arm_lease(crate::asyncrt::wall_ms().saturating_add(PROBE_INTERVAL_MS))?;
+    context
+        .state
+        .shared_websocket
+        .staged
+        .lock()
+        .unwrap()
+        .dialed
+        .push((id, reservation));
+    Ok(crate::application::websocket::UpgradeResponse::Upgraded(
+        crate::application::websocket::WebSocket::dialed_shared(
+            context,
+            id,
+            protocol,
+            open.headers,
+            (!want_response).then_some(url),
+        ),
+    ))
 }
 
 /// Probe every owner with its live rows. Rows a reachable owner does not hold,
