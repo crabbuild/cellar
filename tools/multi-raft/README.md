@@ -291,8 +291,10 @@ python3 tools/multi-raft/primitive_runner.py run --platform development \
 ```
 
 Keep `--private` outside the report root; it holds credentials, voter disks
-and logs. `attempts.json` lists every attempt, and a failed execution keeps
-its directory. A rerun gets a new execution ID.
+and logs. `--voter-log` sets the voters' `RUST_LOG`. `attempts.json` lists
+every attempt, and a failed execution keeps its directories. A rerun gets a
+new execution ID. Managed voters start one at a time, because each roots its
+cold boot with a fleet compare-and-swap.
 
 Development runs are never primitive evidence. Nothing constrains their
 voters: each process records `unconstrained:<pid>` as its cgroup with the

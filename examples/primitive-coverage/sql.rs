@@ -243,6 +243,11 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
                 .await
                 .err()
                 .ok_or_else(|| sql::Error::new("SQL_ERROR", "missing table was readable"))?;
+            // Only the database's typed answer is the failure under test; a
+            // failed dispatch is returned unresolved, never observed as data.
+            if unresolved(&failure) {
+                return Err(failure);
+            }
             let constructed = sql::Error::new("SQL_TYPE_ERROR", "constructed");
             let parsed = sql::Error::from_message("SQL_EXEC_ERROR: parsed");
             let wrapped = sql::Error::from_error(anyhow::anyhow!("wrapped"));
@@ -364,18 +369,27 @@ pub enum Failure {
 /// Only an answer from the database is a typed refusal. Consensus and
 /// dispatch failures in the error's source chain leave the outcome unknown.
 pub fn classify(error: sql::Error) -> Failure {
-    let mut source = std::error::Error::source(&error);
+    if unresolved(&error) {
+        return Failure::Unresolved(format!("{error}"));
+    }
+    Failure::Refused(
+        json!({"family": error.family, "message": error.message, "cause": error.cause()}),
+    )
+}
+
+/// Whether a consensus or dispatch failure in the error's source chain left
+/// the call's outcome unknown.
+fn unresolved(error: &sql::Error) -> bool {
+    let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
         if cause.is::<RuntimeError>()
             || cause.is::<CommandFailure>()
             || cause.is::<CellDispatchError>()
             || cause.is::<CellCommandError>()
         {
-            return Failure::Unresolved(format!("{error}"));
+            return true;
         }
         source = cause.source();
     }
-    Failure::Refused(
-        json!({"family": error.family, "message": error.message, "cause": error.cause()}),
-    )
+    false
 }

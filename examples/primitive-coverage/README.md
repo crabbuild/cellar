@@ -29,10 +29,17 @@ Every public path calls the same scripted operations in
 | `axum` | `POST /axum/sql/{operation}` on the same listener, served by `AxumApplication` | As `native` |
 
 A typed SQL failure answers 422 on the HTTP paths and is the committed result
-of a probe command. Results carry only values a caller can predict: rows,
-change counts, bookmarks and error families. The ingress listener also serves
-`POST /enroll/{p0,p1}` to create probe cells and `GET /observe`, which reports
-this voter's replica of each group. Every route needs the bearer token.
+of a probe command. A dispatch failure answers 503 or fails the command,
+because whether it committed is unknown; only the original identity can
+reconcile it. Results carry only values a caller can predict: rows, change
+counts, bookmarks and error families.
+
+A command may carry `x-command-timeout-ms`, at most a minute. In an S3-minimum
+namespace a probe command waits for archive coverage of its checkpoint, of each
+dependent binding call and of its own receipt, which can exceed the SDK's
+five-second default. The ingress listener also serves `POST /enroll/{p0,p1}` to
+create probe cells and `GET /observe`, which reports this voter's deployment and
+its replica of each group. Every route needs the bearer token.
 
 ## Configuration
 
