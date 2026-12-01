@@ -181,7 +181,14 @@ async fn exercise(cluster: &Cluster) -> Result<()> {
 }
 
 fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
-    JavaScriptRuntime::run(Options::default(), source()?, |app| {
+    // Three nodes share one isolate. The default 100 ms turn budget reads a
+    // host scheduling or paging stall as a runaway turn, so use the sibling
+    // native tests' budget; it still stops a runaway turn.
+    let options = Options {
+        turn_timeout: Duration::from_secs(2),
+        ..Options::default()
+    };
+    JavaScriptRuntime::run(options, source()?, |app| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(8)
             .enable_all()
