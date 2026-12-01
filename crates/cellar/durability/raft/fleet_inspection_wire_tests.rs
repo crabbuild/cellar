@@ -58,6 +58,7 @@ fn observation(cells: bool) -> LocalObservation {
             applied: root.position(),
             committed: LogIndex::new(5),
             ready: true,
+            reclaimed: None,
         },
         root,
         membership,

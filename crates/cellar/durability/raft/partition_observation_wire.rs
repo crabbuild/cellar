@@ -171,6 +171,8 @@ impl Sample {
                 applied,
                 committed: LogIndex::new(self.committed),
                 ready: self.ready,
+                // The wire carries no local log bound.
+                reclaimed: None,
             },
             stable_leader: true,
             workload: CellGroupWorkload {
@@ -232,6 +234,7 @@ mod tests {
                 },
                 committed: LogIndex::new(5),
                 ready: true,
+                reclaimed: None,
             },
             stable_leader: true,
             workload: CellGroupWorkload {

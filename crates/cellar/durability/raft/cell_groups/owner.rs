@@ -253,6 +253,11 @@ pub struct CellGroupStatus {
     pub applied: LogPosition,
     pub committed: LogIndex,
     pub ready: bool,
+    /// Highest Raft log index this replica has compacted into its local
+    /// snapshot; it no longer retains entries at or below it. `None` for a
+    /// status decoded from a peer, which does not carry it. A local
+    /// observation only: it grants no authority and proves no archive coverage.
+    pub reclaimed: Option<LogIndex>,
 }
 
 /// A historical witness that a pending child committed and durably applied
@@ -1101,6 +1106,7 @@ impl CellGroupOwner {
                 && self.current.marker().is_active()
                 && self.protocol_ready(cache)
                 && self.incoming_voter(),
+            reclaimed: Some(LogIndex::new(cache.snapshot.get_metadata().index)),
         }
     }
 
