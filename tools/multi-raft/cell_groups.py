@@ -387,6 +387,17 @@ SUITES = {
         "and supplies no durability proof. No streaming ingress/egress, WebSocket, "
         "independent voter processes or complete auxiliary API family is qualified.",
     ),
+    "shared-websockets": (
+        "native_cell_groups_primitives",
+        ("rustfs_shared_group_websocket_sessions_survive_leader_moves",),
+        "shared-group WebSocket sessions through leader moves over shared RF3",
+        "Both image forms and requested Quorum/S3 minima, native ingress, one SQL worker per "
+        "voter and original deadlines. Ingress-owned and cell-dialed sessions keep their "
+        "transports, attachments and pair across a leader move; renewals report owner "
+        "auto-response times between lease commands; a stopped owner's session receives its "
+        "1006 close callback. Polled endpoints refuse. No JavaScript cells, independent "
+        "voter processes, owner partition or complete WebSocket family is qualified.",
+    ),
     "ordinary-blob": (
         "native_cell_groups_primitives",
         ("rustfs_blob_provider_contracts_follow_proven_shared_group_turns",),
@@ -1371,7 +1382,7 @@ def main():
         if args.suite == "native-docker":
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives"):
+        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "shared-websockets"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1402,7 +1413,7 @@ def main():
             if (selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                               "rustfs_queue_four_in_flight_preserves_acknowledged_messages")):
                 argv.append("--nocapture")
-            elif args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster") and number != 0:
+            elif args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "shared-websockets") and number != 0:
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. The strict success verifier remains unchanged.
                 argv.append("--show-output")
