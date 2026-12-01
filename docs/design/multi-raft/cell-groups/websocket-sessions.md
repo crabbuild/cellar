@@ -6,11 +6,13 @@ Purpose: Define shared-group WebSocket session ownership, replicated socket stat
 
 Status: design for CG17-07 and formal case 10,
 `primitives_websocket_reconnect_and_stale_owner`. Increment 1 (co-located
-sessions) is delivered. Increment 2 (ingress-owned sessions) is implemented and
-replaces increment 1's ownership rule. Increment 3 (cell-dialed sessions) is
-the current implementation target. No increment
-qualifies the formal case or any complete primitive family. Ordinary Fleet
-WebSockets keep their existing contract and implementation.
+sessions) is delivered. Increments 2 (ingress-owned sessions, #228) and 3
+(cell-dialed sessions, #242) are implemented; increment 2 replaces increment
+1's ownership rule. Increment 4 (the node-level prober and reconciliation of
+unknown event outcomes) is implemented. JavaScript cells cannot yet run on
+shared groups, so the JavaScript path remains open. No increment qualifies the
+formal case or any complete primitive family. Ordinary Fleet WebSockets keep
+their existing contract and implementation.
 
 ## Contract
 
@@ -33,15 +35,17 @@ enter a command receipt, replicated image or archive.
 | `Context::connect_websocket`, `Context::upgrade_websocket` | Dial from the executing leader's process during the invocation; that process owns the session. See [cell-dialed sessions](#cell-dialed-sessions). |
 | `Context::accept_websocket`, `WebSocket::next`, `WebSocket::closed`, `WebSocket::accept`, `WebSocket::accept_polled` | Refuse with `UnsupportedCapability`; see [polled endpoints](#polled-endpoints). Use `accept_hibernating` and invocation delivery. |
 
-Inbound frames are delivered in order per socket and at most once. An
-ambiguous command outcome closes the transport instead of resubmitting the
-frame under a new identity. A same-identity retry still returns the original
-receipt. A leader move while an event awaits its reply makes that outcome
-ambiguous, so the event's session closes; under an S3 minimum an event waits
-longer for its archive proof, which widens that window. Reconciling such
-outcomes by command identity, so the session survives, is not implemented. Outbound frames reach a client in staged order or its session closes;
-a client never observes a gap. Durable replay of frames is not promised,
-matching the Fleet API.
+Inbound frames are delivered in order per socket and at most once. An event
+whose outcome is unknown, for example because the leader moved before its
+reply, is resolved by its own command identity: the owner retries the same
+command and input until the event's original deadline. A committed event
+returns its original receipt, and an uncommitted one runs once. A definite
+leadership or readiness refusal is retried the same way. The transport closes
+only when the outcome is still unknown at the deadline or the cell refuses the
+event for overload; the frame is never resubmitted under a new identity. Under
+an S3 minimum an event also waits for its archive proof. Outbound frames reach
+a client in staged order or its session closes; a client never observes a gap.
+Durable replay of frames is not promised, matching the Fleet API.
 
 ## Session identity and replicated state
 
@@ -99,7 +103,8 @@ from the same owner.
 The session owner submits each inbound text or binary frame as the framework
 `__cellar_websocket` command through the ordinary ingress command path, with its
 original deadline and admission. It waits for that receipt before submitting the
-next frame. Peer close and transport loss submit the same command with the close
+next frame, retrying an unresolved outcome under the same identity as the
+[contract](#contract) describes. Peer close and transport loss submit the same command with the close
 code, reason and clean flag. Each command carries the event token and the
 owner's latest auto-response timestamp for the session. The leader runs the
 handler only when the row is live and the token hashes to the row's token.
@@ -163,9 +168,11 @@ transport's per-peer control budget.
 
 ## Leases and owner loss
 
-Opening a session arms the framework work reason `websocket-lease`. Every
-10 seconds the cell's current leader probes each owner with the ids of its live
-rows and the replicated auto-response pair:
+Opening a session arms the framework work reason `websocket-lease`. Its lease
+command probes each owner with the ids of its live rows and the replicated
+auto-response pair. It runs every 60 seconds, every 10 seconds while an owner
+has failed probes, and at once on a lease event from the
+[node-level prober](#node-level-prober):
 
 - The owner adopts the term, renews its lease for the cell, closes its local
   sessions of the cell that the probe does not list with 1012, and replies with
@@ -177,43 +184,60 @@ rows and the replicated auto-response pair:
 
 One lost session per work command then receives its close callback with code
 1006 and `was_clean` false, and its row is deleted. The work re-arms at once
-while lost rows remain and after the probe interval while sessions remain.
-Otherwise it completes without re-arming.
+while lost rows remain, after 10 seconds while an owner has failed probes and
+after 60 seconds while sessions remain. Otherwise it completes without
+re-arming.
 
-An owner that receives no release or probe for a cell within 45 seconds closes
-that cell's sessions with 1012 and submits their close commands with 1006, best
-effort. A partitioned owner therefore closes its transports, and the leader
-reports their loss, in bounded time. Each probe round costs one framework
-command per cell with sessions; the [node-level prober](#node-level-prober)
-removes that cost from routine rounds.
+An owner that receives no release, probe or renewal for a cell within
+90 seconds closes that cell's sessions with 1012 and submits their close
+commands with 1006, best effort. That exceeds the lease command interval, so a
+cell whose current leader has not yet indexed it for renewal keeps its
+sessions. A partitioned owner therefore closes its transports, and the leader
+reports their loss, in bounded time.
 
 ## Node-level prober
 
-The node-level prober (increment 4) moves routine probe rounds out of
+The node-level prober (increment 4) moves routine renewal rounds out of
 consensus while keeping loss reporting in commands:
 
 1. Each leader process indexes the cells it leads that have sessions: the
-   leader fence, each owner's live ids and the replicated auto-response pair.
-   A cell's first command in a leader term and every lease command refresh its
-   entry from the rows; accepts, dials and closes update it. An entry is
-   dropped once its fence is no longer current.
+   leader fence and each owner's live ids. A cell's first session event in a
+   leader term, every lease command and every command that opens, dials,
+   removes or loses a session refresh its entry from the rows. An entry is
+   dropped once its fence is no longer current, an owner reports a newer
+   term, or the cell has no live rows. A process indexes at most 16,384 cells;
+   a cell past that bound is renewed only by its lease command.
 2. Every 10 seconds the prober sends each indexed owner a `Renew` exchange
-   with its listed ids, without a command. `Renew` adopts the term, renews the
-   owner's lease and reports held ids. It never resolves a pending batch or
-   revokes an unlisted session: it may overlap a command's delivery, and the
-   index may lag that command's rows. Only lease commands, which run between
-   the cell's commands, probe authoritatively.
-3. A missing id, a replaced process or three consecutive failed probes of an
-   owner wake that cell's lease work at once through a framework `Lease`
-   event. The lease command then probes, marks rows lost and runs close
-   callbacks as above. A forged `Lease` event can only run a lease early.
+   with its listed ids, without a command, at most 16 at a time. `Renew`
+   adopts the term, renews the owner's lease for the cell and reports held ids
+   with their auto-response times. It never resolves a pending batch, revokes
+   an unlisted session or changes the pair: it may overlap a command's
+   delivery, and the index may lag that command's rows. An owner that holds no
+   transport of the cell answers without creating any state. Only lease
+   commands, which run between the cell's commands, probe authoritatively.
+3. A missing id, a replaced process or a failed renewal submits a lease event
+   to the cell: a session-free `__cellar_websocket` event that arms its lease
+   work for now, at most once per cell and renewal interval. The lease command
+   then probes, marks rows lost and runs close callbacks as above. A renewal
+   that this process could not send, for lack of transport capacity or while
+   closing, says nothing about the owner and wakes nothing. A forged lease
+   event can only run a lease early.
 4. The lease work re-arms every 60 seconds while sessions remain, so a cell
    whose leader has no entry yet, for example just after a leader move, is
-   still probed. Owners then keep a 90-second lease.
+   still probed. Owners keep a 90-second lease.
 
-A cell with sessions then costs one lease command per minute instead of six,
-and an indexed owner's loss reaches its close callbacks within about 30
-seconds.
+A cell with sessions then costs one lease command per minute instead of six.
+An unreachable owner is lost after three failed lease probes 10 seconds apart,
+which its first failed renewal starts: well under a minute after its last
+contact, as with the earlier 10-second probes. A replaced process or a missing
+id is reported by the first lease probe.
+
+Owners learn the replicated auto-response pair from each released batch that
+changes it, from each batch that opens a session there and from each lease
+probe. Renewals do not carry the pair, because a renewal can overlap a command
+that changes it. Each renewal is one control exchange per cell and owner, as a
+probe is; renewing a group's cells at one owner in a single exchange is a
+possible follow-up.
 
 ## Cell-dialed sessions
 
@@ -282,11 +306,12 @@ with 1006, best effort; the lease covers a command that cannot be admitted.
    channel, owner-side term refusal, leases with 1006 close callbacks, and RF3
    tests through leader moves and owner loss. This increment addresses the
    case 10 requirement that attachments survive a leader kill.
-3. **Cell-dialed sessions** (this design). Dialed sessions owned by the
+3. **Cell-dialed sessions** (implemented). Dialed sessions owned by the
    dialing process with an `Open` event, and typed refusals for
    activation-pinned, event-polled and in-process consumed endpoints.
-4. **Node-level prober.** Routine probe rounds without commands, `Lease` events
-   for detected loss, and a 60-second lease work interval.
+4. **Node-level prober** (implemented). Routine renewals without commands,
+   lease events for detected loss, a 60-second lease work interval, and
+   reconciliation of unknown event outcomes by command identity.
 
 ## Qualification
 

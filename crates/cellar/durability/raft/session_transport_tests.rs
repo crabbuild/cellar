@@ -115,6 +115,28 @@ fn probes_and_held_lists_round_trip_within_their_bounds() -> Result<(), Transpor
 }
 
 #[test]
+fn renewals_carry_only_bounded_ids() -> Result<(), TransportError> {
+    let (head, body) = encode_action(Action::Renew(vec![4, 11]))?;
+    assert!(matches!(head, Head::Renew));
+    let Action::Renew(ids) = decode_action(head, &body)? else {
+        panic!("renewal expected")
+    };
+    assert_eq!(ids, [4, 11]);
+    let too_many = (1..=crate::ws_shared::MAX_BATCH_IDS as u64 + 1).collect();
+    assert!(matches!(
+        encode_action(Action::Renew(too_many)),
+        Err(TransportError::Limit)
+    ));
+    assert!(
+        decode_action(Head::Renew, &[0; 7]).is_err(),
+        "a renewal body is whole ids"
+    );
+    let oversized = vec![0; (crate::ws_shared::MAX_BATCH_IDS + 1) * 8];
+    assert!(decode_action(Head::Renew, &oversized).is_err());
+    Ok(())
+}
+
+#[test]
 fn oversized_batches_refuse_before_any_exchange() {
     let batch = Batch {
         frames: vec![(7, WsOut::Binary(vec![0; MAX_REQUEST_BODY]))],

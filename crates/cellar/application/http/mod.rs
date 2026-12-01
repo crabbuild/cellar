@@ -14,6 +14,8 @@ use futures_util::StreamExt;
 
 mod body;
 mod buffer;
+pub(crate) use body::drain_receipt;
+pub(in crate::application) use body::materialize;
 pub(in crate::application) use buffer::buffer;
 
 #[derive(Clone, Copy, Default)]
@@ -209,8 +211,10 @@ impl Response {
     fn check_body_turn(&self, context: &Context) -> Result<()> {
         context.check_binding_turn()?;
         if context.raft_storage.is_some() {
+            // A shared fetch drains a streamed body into its receipt; an
+            // upgrade still needs its own session owner.
             anyhow::ensure!(
-                !matches!(self.body, Body::Stream(_)) && self.head.websocket.is_none(),
+                self.head.websocket.is_none(),
                 super::consensus::CommandFailure::UnsupportedCapability
             );
         }
@@ -306,6 +310,11 @@ impl Response {
         self.consume(context).await.map(|_| ())
     }
 
+    /// Convert into the transport response. On a shared group a fetch
+    /// invocation drains a streamed body into its receipt, within the result
+    /// bound and the original deadline, so no byte leaves before the receipt.
+    /// Long-lived streams such as SSE need a session owner that shared groups
+    /// do not have yet.
     pub fn into_http(mut self, context: &Context) -> Result<HttpResponse> {
         self.check_body_turn(context)?;
         if let Some(headers) = self.header_list.as_ref() {

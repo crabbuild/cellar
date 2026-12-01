@@ -372,6 +372,19 @@ pub(super) fn failing_in(db: &Connection, owner: &Owner) -> Result<bool> {
     )?)
 }
 
+/// Whether any owner has a recorded failed probe. Removing an owner's last
+/// row clears its record, so only owners that still hold rows count.
+pub(super) fn any_failing_in(db: &Connection) -> Result<bool> {
+    if !SCHEMA.check(db)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_raft_ws_owners)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn auto_response_in(db: &Connection) -> Result<Option<(String, String)>> {
     if !SCHEMA.check(db)? {
         return Ok(None);
@@ -486,6 +499,10 @@ pub(crate) fn next_lost() -> Result<Option<u64>> {
 
 pub(crate) fn any() -> Result<bool> {
     read(any_in)
+}
+
+pub(crate) fn any_failing() -> Result<bool> {
+    read(any_failing_in)
 }
 
 /// Record a lease probe. A success writes only when it clears a failure.

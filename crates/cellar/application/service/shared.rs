@@ -2,6 +2,7 @@
 
 //! Quorum/S3 source proof and bounded external I/O under the original turn.
 use super::*;
+use cellar_native::web::{AbortReason, AbortSignal};
 use std::time::Duration;
 
 pub(in crate::application) fn request(
@@ -15,6 +16,32 @@ pub(in crate::application) fn request(
     if context.raft_storage.is_none() {
         return Ok(());
     }
+    let budget = body_budget(context, method, url, headers, route_bytes)?;
+    let body = match body {
+        None => 0,
+        Some(RequestBody::Bytes(body)) => body.len(),
+        // Callers that send bodies materialize an owned stream first.
+        Some(RequestBody::Stream(_)) => {
+            anyhow::bail!(consensus::CommandFailure::UnsupportedCapability)
+        }
+    };
+    anyhow::ensure!(body <= budget, consensus::CommandFailure::Overloaded);
+    Ok(())
+}
+
+/// The body bytes a shared request may carry: the source checkpoint bound,
+/// less the route, method, URL and headers that the same checkpoint holds.
+pub(in crate::application) fn body_budget(
+    context: &Context,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    route_bytes: usize,
+) -> Result<usize> {
+    anyhow::ensure!(
+        context.raft_storage.is_some(),
+        consensus::CommandFailure::UnsupportedCapability
+    );
     let dispatch = crate::storage::capture_raft_dispatch()?
         .ok_or(consensus::CommandFailure::UnsupportedCapability)?;
     let mut bytes = route_bytes
@@ -27,22 +54,10 @@ pub(in crate::application) fn request(
             .and_then(|n| n.checked_add(value.len()))
             .ok_or(consensus::CommandFailure::Overloaded)?;
     }
-    match body {
-        None => (),
-        Some(RequestBody::Bytes(body)) => {
-            bytes = bytes
-                .checked_add(body.len())
-                .ok_or(consensus::CommandFailure::Overloaded)?
-        }
-        Some(RequestBody::Stream(_)) => {
-            anyhow::bail!(consensus::CommandFailure::UnsupportedCapability)
-        }
-    }
-    anyhow::ensure!(
-        bytes <= dispatch.checkpoint_limit()?,
-        consensus::CommandFailure::Overloaded
-    );
-    Ok(())
+    dispatch
+        .checkpoint_limit()?
+        .checked_sub(bytes)
+        .ok_or_else(|| consensus::CommandFailure::Overloaded.into())
 }
 
 pub(super) fn rpc_request(
@@ -79,7 +94,22 @@ pub(super) fn rpc_request(
     Ok(())
 }
 
-pub(in crate::application) fn call<T, F, Fut>(context: &Context, action: F) -> HandlerFuture<T>
+/// Resolve with the caller's abort reason; never without a signal.
+async fn aborted(signal: Option<AbortSignal>) -> AbortReason {
+    match signal {
+        Some(signal) => signal.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run `action` as owned I/O of a shared invocation, or directly on Fleet.
+/// A shared call also observes `signal`: its writer may be parked, and then
+/// only the owned task, not the caller, can see the abort and end the call.
+pub(in crate::application) fn call<T, F, Fut>(
+    context: &Context,
+    signal: Option<&AbortSignal>,
+    action: F,
+) -> HandlerFuture<T>
 where
     T: Send + 'static,
     F: FnOnce(Option<usize>) -> Fut + Send + 'static,
@@ -107,12 +137,14 @@ where
         }),
         Ok(Some((dispatch, limit))) => {
             let (lifetime, cancelled) = tokio::sync::oneshot::channel::<()>();
+            let signal = signal.cloned();
             // The SQL owner commits the source checkpoint at the requested
             // minimum before action is constructed. Every subsequent I/O poll
             // checks the same activation, history, term and original deadline.
             let call = dispatch.schedule_io(move |remaining: Duration| async move {
-                crate::asyncrt::select_biased! { "a dropped HTTP/service caller prevents further external polls";
+                crate::asyncrt::select_biased! { "a dropped caller or a latched abort prevents further external polls";
                     _ = cancelled => Err(anyhow!("HTTP/service caller cancelled")),
+                    reason = aborted(signal) => Err(anyhow::Error::new(reason)),
                     result = crate::asyncrt::timeout(remaining, action(Some(limit))) => result?,
                 }
             });

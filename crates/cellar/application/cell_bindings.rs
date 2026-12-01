@@ -676,17 +676,52 @@ pub(crate) fn fetch(
     context: &Context,
     scope: String,
     name: Option<String>,
-    request: super::Request,
+    mut request: super::Request,
+    signal: Option<cellar_native::web::AbortSignal>,
 ) -> HandlerFuture<crate::engine_api::HttpResponse> {
-    admitted(
-        context,
-        scope,
-        name,
-        super::consensus::native_fetch::OPERATION.into(),
-        BindingInput::Fetch(request),
-        crate::host_rpc::CallScope::in_context(context, None, None),
-        super::consensus::native_fetch::decode_response,
-    )
+    let call_scope = crate::host_rpc::CallScope::in_context(context, None, signal);
+    if !matches!(request.body, crate::engine_api::RequestBody::Stream(_)) {
+        return admitted(
+            context,
+            scope,
+            name,
+            super::consensus::native_fetch::OPERATION.into(),
+            BindingInput::Fetch(request),
+            call_scope,
+            super::consensus::native_fetch::decode_response,
+            None,
+        );
+    }
+    // A streamed body is read inside the invocation, within the checkpoint
+    // bound, before the child's source proof. The ordinal is reserved now, so
+    // child identities keep the program order of their calls.
+    let prepared = (|| -> Result<_> {
+        context.check_binding_turn()?;
+        let limit = super::service::shared::body_budget(
+            context,
+            &request.method,
+            &request.url,
+            &request.headers,
+            0,
+        )?;
+        Ok((limit, crate::storage::next_raft_binding_ordinal()?))
+    })();
+    let context = context.clone();
+    Box::pin(async move {
+        let (limit, ordinal) = prepared?;
+        request.body = super::http::materialize(&context, request.body, limit).await?;
+        admitted(
+            &context,
+            scope,
+            name,
+            super::consensus::native_fetch::OPERATION.into(),
+            BindingInput::Fetch(request),
+            call_scope,
+            super::consensus::native_fetch::decode_response,
+            Some(ordinal),
+        )
+        .await
+    })
 }
 
 fn rpc_admitted(
@@ -706,9 +741,14 @@ fn rpc_admitted(
         BindingInput::Rpc { args, event },
         call_scope,
         super::consensus::native_rpc::decode_response,
+        None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a call's route, input, scope, codec and reserved ordinal stay explicit"
+)]
 fn admitted<T: Send + 'static>(
     context: &Context,
     scope: String,
@@ -717,8 +757,10 @@ fn admitted<T: Send + 'static>(
     input: BindingInput,
     call_scope: crate::host_rpc::CallScope,
     decode: fn(&[u8]) -> Result<T>,
+    ordinal: Option<u64>,
 ) -> HandlerFuture<T> {
     let signal = call_scope.signal.clone();
+    let abort = signal.clone();
     let prepared = (|| -> Result<_> {
         context.check_binding_turn()?;
         context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
@@ -822,7 +864,10 @@ fn admitted<T: Send + 'static>(
                 .is_some_and(|window| window <= route.max_retry_window_ms),
             CommandFailure::Overloaded
         );
-        let ordinal = crate::storage::next_raft_binding_ordinal()?;
+        let ordinal = match ordinal {
+            Some(ordinal) => ordinal,
+            None => crate::storage::next_raft_binding_ordinal()?,
+        };
         let selected = Arc::new(Mutex::new(None));
         let observed = selected.clone();
         let command = Arc::new(Mutex::new(None));
@@ -855,6 +900,7 @@ fn admitted<T: Send + 'static>(
                         io,
                         observed,
                         observed_command,
+                        abort,
                     )
                     .await
                     .and_then(|bytes| decode(&bytes))
@@ -899,6 +945,38 @@ fn admitted<T: Send + 'static>(
     })
 }
 
+/// Await one wait on another cell to completion: an abort never cancels
+/// admitted work. While the writer is parked, though, the caller's root cannot
+/// observe its abort. So the first abort requests the writer; the owner then
+/// resumes and polls the root, which returns the abort while this task still
+/// owns the child and the parent's receipt still waits for it.
+async fn admitted_wait<T>(
+    signal: Option<&cellar_native::web::AbortSignal>,
+    released: &mut bool,
+    io: &RaftDispatchIo,
+    wait: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut wait = std::pin::pin!(wait);
+    let Some(signal) = signal.filter(|_| !*released) else {
+        return wait.await;
+    };
+    let finished = crate::asyncrt::select_biased! { "a ready reply needs no caller release";
+        result = &mut wait => Some(result),
+        _ = signal.cancelled() => None,
+    };
+    if let Some(result) = finished {
+        return result;
+    }
+    *released = true;
+    io.resume_writer().await?;
+    io.begin_io()?;
+    wait.await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the binding task owns its source, intent, I/O authority, observers and signal"
+)]
 async fn run(
     source: Source,
     storage: Storage,
@@ -907,7 +985,10 @@ async fn run(
     io: RaftDispatchIo,
     selected: Arc<Mutex<Option<CellHistory>>>,
     command: Arc<Mutex<Option<CommandId>>>,
+    signal: Option<cellar_native::web::AbortSignal>,
 ) -> Result<Vec<u8>> {
+    let signal = signal.as_ref();
+    let mut released = false;
     log_phase("source-proven", &intent);
     // The Prepared source proof already authorizes this exact candidate and
     // creation ID. A hint exists only after a verified target receipt in this
@@ -917,15 +998,18 @@ async fn run(
     } else {
         let mut noted = false;
         let enrolled = loop {
-            let result = source
-                .host
-                .enroll(
+            let result = admitted_wait(
+                signal,
+                &mut released,
+                &io,
+                source.host.enroll(
                     intent.candidate.clone(),
                     intent.creation,
                     intent.route.durability,
                     dispatch.remaining_timeout()?,
-                )
-                .await;
+                ),
+            )
+            .await;
             let not_admitted = result
                 .as_ref()
                 .err()
@@ -952,10 +1036,15 @@ async fn run(
             // The candidate's own creation still needs its enrollment proof.
             // One lookup bounds discovery work during repeated refusals.
             if !noted {
-                if let Ok(Some(history)) = source
-                    .host
-                    .resolve(intent.route.clone(), dispatch.remaining_timeout()?)
-                    .await
+                if let Ok(Some(history)) = admitted_wait(
+                    signal,
+                    &mut released,
+                    &io,
+                    source
+                        .host
+                        .resolve(intent.route.clone(), dispatch.remaining_timeout()?),
+                )
+                .await
                 {
                     if history != intent.candidate {
                         break Ok(history);
@@ -965,14 +1054,19 @@ async fn run(
                 noted = true;
             }
             // Unknown or transmitted enrollment failures never enter this wait.
-            dispatch.wait_admission().await?;
+            admitted_wait(signal, &mut released, &io, dispatch.wait_admission()).await?;
         };
         match enrolled {
             Ok(history) => history,
-            Err(error) => match source
-                .host
-                .resolve(intent.route.clone(), dispatch.remaining_timeout()?)
-                .await
+            Err(error) => match admitted_wait(
+                signal,
+                &mut released,
+                &io,
+                source
+                    .host
+                    .resolve(intent.route.clone(), dispatch.remaining_timeout()?),
+            )
+            .await
             {
                 Ok(Some(history)) => history,
                 Ok(None) => return Err(error),
@@ -1000,16 +1094,19 @@ async fn run(
     options.durability = intent.route.durability;
     let result = loop {
         options.timeout = dispatch.remaining_timeout()?;
-        let result = source
-            .host
-            .command(
+        let result = admitted_wait(
+            signal,
+            &mut released,
+            &io,
+            source.host.command(
                 history.clone(),
                 intent.route.contract.clone(),
                 intent.input.clone(),
                 options.clone(),
                 intent.route.admission,
-            )
-            .await;
+            ),
+        )
+        .await;
         let not_admitted = result
             .as_ref()
             .err()
@@ -1033,7 +1130,7 @@ async fn run(
             at_ms = crate::asyncrt::mono_ms());
         // Only a refusal before admission may retry. Preserve the complete
         // child identity and input and consume the original deadline.
-        dispatch.wait_admission().await?;
+        admitted_wait(signal, &mut released, &io, dispatch.wait_admission()).await?;
     };
     log_phase(
         if result.is_ok() {

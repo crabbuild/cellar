@@ -3956,3 +3956,17 @@ async fn shared_critical_sections_and_html_rewriting_hold_the_cell_writer() -> R
 async fn rustfs_shared_critical_sections_and_html_rewriting_hold_the_cell_writer() -> Result<()> {
     auxiliary::qualify(true).await
 }
+
+#[path = "support/cell_group_streams.rs"]
+mod streams;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_abort_timers_and_streams_stay_inside_their_invocation() -> Result<()> {
+    streams::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_shared_abort_timers_and_streams_stay_inside_their_invocation() -> Result<()> {
+    streams::qualify(true).await
+}

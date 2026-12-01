@@ -860,6 +860,50 @@ impl NativeCellFactory {
                 future
             });
         }
+        if websocket_event
+            .as_ref()
+            .is_some_and(|request| matches!(request.event, super::native_websocket::Event::Lease))
+        {
+            // A lease event is framework work: it runs no constructor or
+            // handler and only arms the cell's lease work for now.
+            anyhow::ensure!(websockets, CommandFailure::UnsupportedCapability);
+            if activation.is_none() {
+                *activation = Some(CellRpcActivation(Arc::new(NativeActivation {
+                    owner: self.identity.clone(),
+                    instance: Mutex::new(Some(Instance::deferred(self.clone()))),
+                    resources: authority.resources.clone(),
+                })));
+            }
+            let keepalive = activation
+                .as_ref()
+                .ok_or(CommandFailure::Unavailable)?
+                .clone();
+            let context = self.context(identity, authority)?;
+            let session_cell = crate::raft::cell_groups::cell_image_history_digest(cell);
+            return Ok(Box::pin(async move {
+                let _activation = keepalive;
+                let fence = crate::storage::capture_raft_dispatch()?
+                    .ok_or(CommandFailure::UnsupportedCapability)?
+                    .session_fence()?;
+                let local = crate::ws_shared::owner(&fence.replica().node_identity());
+                crate::application::websocket_shared::install(
+                    &context,
+                    crate::application::websocket_shared::Scope {
+                        cell: session_cell,
+                        leader: crate::application::websocket_shared::Leader::new(fence),
+                        local,
+                        upgrade: None,
+                        route: None,
+                    },
+                );
+                let woken = crate::application::websocket_shared::wake_lease(&context)?;
+                Ok(vec![if woken {
+                    super::native_websocket::DELIVERED
+                } else {
+                    super::native_websocket::REVOKED
+                }])
+            }));
+        }
         if activation.is_none() {
             let instance = if authority.resources.container_adapter.get().is_some()
                 && !matches!(&self.factory, Factory::Kv)
@@ -914,6 +958,10 @@ impl NativeCellFactory {
                     reason,
                     was_clean: clean,
                 },
+                // Lease events returned above without an invocation.
+                super::native_websocket::Event::Lease => {
+                    return Err(CommandFailure::CorruptState.into())
+                }
             },
             (None, None, None) => Invocation::CellRpc {
                 method: operation.to_owned(),
@@ -1168,6 +1216,9 @@ impl NativeCellFactory {
                 let Output::Http(response) = output else {
                     anyhow::bail!(CommandFailure::UnsupportedCapability);
                 };
+                // A streamed body drains into this receipt within the result
+                // bound and the original deadline, so no byte leaves first.
+                let response = crate::application::http::drain_receipt(response, limit).await?;
                 return super::native_fetch::encode_response(&response, limit);
             }
             let Output::Rpc(result) = output else {
