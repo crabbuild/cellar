@@ -300,18 +300,25 @@ def run_provenance(run, revision):
             "observations_sha256": run["observations"]["sha256"], "ledger_sha256": run["ledger"]["sha256"]}
 
 
-def exact_test(output, case, expected):
-    # --nocapture can put the first proof after libtest's unfinished test line.
-    # Preserve that prefix while removing only the structured evidence records.
-    pattern = re.compile(r"^(test \S+ \.\.\. )?cellar_primitive_evidence (\{[^\n]+\})\n", re.M)
+# --nocapture can put the first proof after libtest's unfinished test line.
+MARKER = re.compile(r"^(test \S+ \.\.\. )?cellar_primitive_evidence (\{[^\n]+\})\n", re.M)
+
+
+def evidence_markers(output):
+    """Return the structured evidence records and the output without them."""
     markers = {}
-    for match in pattern.finditer(output):
+    for match in MARKER.finditer(output):
         marker = read_json(match[2].encode())
         fields(marker, "cell source_revision configuration observations_sha256 ledger_sha256", "test evidence marker")
         ident = marker["cell"]
         require(text(ident) and ident not in markers, "Invalid/duplicate test evidence marker")
         markers[ident] = marker
-    output = pattern.sub(lambda match: match[1] or "", output)
+    # Preserve a libtest prefix while removing only the structured records.
+    return markers, MARKER.sub(lambda match: match[1] or "", output)
+
+
+def exact_test(output, case, expected):
+    markers, output = evidence_markers(output)
     require(re.findall(r"^running (\d+) tests?$", output, re.M) == ["1"],
             "Primitive command did not select exactly one test")
     require(re.findall(r"^test (\S+) \.\.\. (?:ok|FAILED|ignored)(?: .*)?$", output, re.M) == [case]
@@ -481,6 +488,51 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_observations(observations, config, selected, revision, case, faults)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
+
+
+RUN_CONTEXT = "format cell entry scenario case source_revision configuration faults binaries processes artifact_prefix"
+
+
+def check_run(root, context_path, output_path, repository=ROOT):
+    """Verify one run's artifacts before a runner cites them in a report.
+
+    This repeats the report's per-run observation, ledger and provenance checks
+    against the contracts at this source. It admits nothing: acceptance still
+    needs a reviewed inventory, every cell, the exact command and its log.
+    """
+    package = repository / PACKAGE
+    contracts = {name: (package / name).read_bytes() for name in CONTRACTS}
+    tasks = read_json((package / "tasks.json").read_bytes())["tasks"]
+    task = next(task for task in tasks if task["id"] == "CG-17")
+    expected = dict(cells(load_contracts(contracts, {case["name"] for case in task["test_cases"]})))
+    context = read_json(Path(context_path).read_bytes())
+    fields(context, RUN_CONTEXT, "primitive run context")
+    require(format_one(context["format"]) and context["cell"] in expected, "Unknown primitive coverage cell")
+    entry, scenario, case, config, faults = expected[context["cell"]]
+    require(context["entry"] == entry["id"] and context["scenario"] == scenario and context["case"] == case
+            and same_config(context["configuration"], config) and isinstance(context["faults"], list)
+            and sorted(context["faults"]) == sorted(faults), "Run context mislabels its primitive coverage cell")
+    revision = context["source_revision"]
+    require(matches(revision, REVISION), "Invalid qualified source revision")
+    require(isinstance(context["binaries"], dict) and set(context["binaries"]) == ROLES
+            and all(matches(digest, SHA) for digest in context["binaries"].values()),
+            "Run context must hash every executable role")
+    root = Path(root).resolve()
+    directory = inside(root, context["artifact_prefix"])
+    observed = (directory / "observations.json").read_bytes()
+    recorded = (directory / "ledger.json").read_bytes()
+    observations, ledger = read_json(observed), read_json(recorded)
+    binaries = {role: {"artifact": {"sha256": digest}} for role, digest in context["binaries"].items()}
+    check_observations(observations, config, binaries, revision, case, faults)
+    require(observations["processes"] == context["processes"], "Observations differ from the runner's processes")
+    check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
+    markers, _ = evidence_markers(Path(output_path).read_text())
+    require(markers.get(context["cell"]) == {
+        "cell": context["cell"], "source_revision": revision, "configuration": config,
+        "observations_sha256": sha(observed), "ledger_sha256": sha(recorded),
+    }, "Test output lacks matching configuration and artifact provenance")
+    return {"cell": context["cell"], "records": len(ledger["records"]),
+            "groups": len(observations["groups"]), "events": len(observations["events"])}
 
 
 def check_catalog(root):
@@ -830,16 +882,27 @@ def audit_catalog(root, rustdoc=None, save=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check-catalog", "audit-exports"])
+    parser.add_argument("command", choices=["check-catalog", "audit-exports", "check-run"])
     parser.add_argument("--rustdoc", type=Path,
                         help="audit-exports: reuse JSON from --save-rustdoc for the same source")
     parser.add_argument("--save-rustdoc", type=Path, help="audit-exports: keep generated JSON in this new directory")
+    parser.add_argument("--root", type=Path, help="check-run: the report root holding the run's artifacts")
+    parser.add_argument("--context", type=Path, help="check-run: the runner's format-1 run context")
+    parser.add_argument("--output", type=Path, help="check-run: the test's captured output")
     args = parser.parse_args()
     try:
-        if args.command == "check-catalog":
-            require(args.rustdoc is None and args.save_rustdoc is None, "check-catalog takes no rustdoc options")
+        run_options = (args.root, args.context, args.output)
+        if args.command == "check-run":
+            require(all(option is not None for option in run_options)
+                    and args.rustdoc is None and args.save_rustdoc is None,
+                    "check-run takes exactly --root, --context and --output")
+            result = check_run(*run_options)
+        elif args.command == "check-catalog":
+            require(args.rustdoc is None and args.save_rustdoc is None
+                    and all(option is None for option in run_options), "check-catalog takes no options")
             result = check_catalog(ROOT)
         else:
+            require(all(option is None for option in run_options), "audit-exports takes only rustdoc options")
             result = audit_catalog(ROOT, args.rustdoc, args.save_rustdoc)
         print(json.dumps(result, indent=2))
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:

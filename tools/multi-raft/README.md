@@ -191,6 +191,41 @@ Real runners still need to capture these artifacts from public applications,
 owned process/RustFS fault runs and supported providers. A synthetic report,
 configuration label or passing test name alone establishes no runtime coverage.
 
+### Runner and test contract
+
+One test execution covers one cell. The runner owns the physical facts. It
+starts the constrained voter processes, hashes the four executables, and writes
+a format-1 run context. The context names `cell`, `entry`, `scenario`, `case`,
+`source_revision`, `configuration`, the scenario's `faults`, `binaries` (one
+digest per role), the voter `processes` and the report-relative
+`artifact_prefix` of the run's output directory. It then runs the exact case:
+
+```sh
+CELLAR_PRIMITIVE_RUN=/report/runs/0/context.json \
+CELLAR_PRIMITIVE_EVIDENCE_DIR=/report/runs/0/artifacts \
+  ./native_cell_groups_primitives <case> --exact --test-threads=1 --nocapture
+```
+
+Test support in `cell_group_primitive_evidence.rs` reads the context and
+refuses a cell that its entry, scenario and configuration do not derive. The
+driver reconciles every public symbol of the entry, records its group histories
+and the faults it caused, and keeps restored payload bytes. Sealing writes
+`observations.json` and `ledger.json`, then prints the marker. It refuses a
+ledger that omits a symbol or a run missing a required fault. With no run
+context the test emits nothing.
+
+Before citing a run in a report, check it against the contracts at this source:
+
+```sh
+python3 tools/multi-raft/primitive_coverage.py check-run \
+  --root /report --context /report/runs/0/context.json \
+  --output /report/runs/0/output.log
+```
+
+`check-run` repeats the report's per-run observation, ledger and provenance
+checks. It admits nothing: acceptance still needs a reviewed inventory, every
+cell, the exact command and its unmodified log.
+
 ## Cache and response-body conformance
 
 `--suite ordinary-cache` runs the existing always-miss Cache contract through
