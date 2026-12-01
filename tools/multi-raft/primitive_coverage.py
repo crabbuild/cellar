@@ -48,6 +48,9 @@ SCENARIOS = {
                  {"request-cancelled", "capacity-refused", "owner-revoked", "joined-close", "obligations-resumed"}),
 }
 ROLES = {"application", "voter", "cli", "test"}
+# Only constrained Docker voters are evidence. Development runs execute the same
+# drivers against unconstrained native processes to check flow and shape.
+PLATFORMS = ("docker", "development")
 ID = re.compile(r"[a-z][a-z0-9-]{0,95}")
 CASE = re.compile(r"primitives_[a-z0-9_]{1,100}")
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -330,9 +333,11 @@ def exact_test(output, case, expected):
             "Primitive test output lacks matching configuration and artifact provenance")
 
 
-def check_observations(observation, config, binaries, revision, case, faults):
-    fields(observation, "format source_revision case configuration binaries groups processes events",
+def check_observations(observation, config, binaries, revision, case, faults, development=False):
+    fields(observation, "format platform source_revision case configuration binaries groups processes events",
            "physical observations")
+    require(observation["platform"] == "docker" or (development and observation["platform"] == "development"),
+            "Only constrained Docker observations are primitive evidence")
     require(format_one(observation["format"]) and observation["source_revision"] == revision
             and observation["case"] == case and same_config(observation["configuration"], config)
             and observation["binaries"] == {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
@@ -490,15 +495,94 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
-RUN_CONTEXT = "format cell entry scenario case source_revision configuration faults binaries processes artifact_prefix"
+RUN_CONTEXT = ("format platform cell entry scenario case source_revision configuration faults binaries processes "
+               "artifact_prefix")
+
+# The runner streams `docker events --format '{{json .}}'` for its execution.
+# Each physical fault an observation records needs these Docker actions, after
+# those of the fault before it. A subject that names an observed voter must
+# match one alternative ("all"), or at least one such subject must ("any").
+SIGKILL = {"9", "KILL", "SIGKILL"}
+JOURNAL_RULES = {
+    "leader-killed": ("all", ((("container", "kill", "signal", SIGKILL), ("container", "die", "exitCode", {"137"})),)),
+    "quorum-refused": ("all", ((("container", "die", None, None),), (("network", "disconnect", None, None),))),
+    "follower-caught-up": ("all", ((("container", "start", None, None),), (("network", "connect", None, None),))),
+    "retained-restart": ("all", ((("container", "start", None, None),),)),
+    "voter-replaced": ("any", ((("container", "start", None, None),),)),
+    "old-writers-fenced": ("all", ((("container", "destroy", None, None),),)),
+    "joined-close": ("all", ((("container", "die", "exitCode", {"0"}),),)),
+}
+# The execution's RustFS container carries this role label.
+ROLE_LABEL = "io.cellar.primitive.role"
+RUSTFS_RULES = {"rustfs-unavailable": "die", "rustfs-returned": "start"}
 
 
-def check_run(root, context_path, output_path, repository=ROOT):
+def read_journal(data):
+    """Parse the runner's raw Docker event stream for one execution."""
+    require(0 < len(data) <= MAX_JSON, "Invalid Docker event journal size")
+    entries = []
+    for line in data.decode().splitlines():
+        if not line.strip():
+            continue
+        event = read_json(line.encode())
+        actor = event.get("Actor") if isinstance(event, dict) else None
+        require(isinstance(actor, dict) and isinstance(event.get("Type"), str) and isinstance(event.get("Action"), str)
+                and isinstance(actor.get("Attributes") or {}, dict), "Invalid Docker event")
+        attributes = actor.get("Attributes") or {}
+        # Network events name the container in their attributes.
+        subject = attributes.get("container") if event["Type"] == "network" else actor.get("ID")
+        entries.append((event["Type"], event["Action"], subject, attributes))
+    return entries
+
+
+def journal_match(entries, start, steps, subject=None):
+    """Return the position after `steps` occur in order from `start`, or None."""
+    position = start
+    for kind, action, attribute, values in steps:
+        position = next((index + 1 for index in range(position, len(entries))
+                         if entries[index][:2] == (kind, action)
+                         and (entries[index][2] == subject if subject is not None
+                              else entries[index][3].get(ROLE_LABEL) == "rustfs")
+                         and (attribute is None or entries[index][3].get(attribute) in values)), None)
+        if position is None:
+            return None
+    return position
+
+
+def check_journal(entries, observation):
+    """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
+    voters = {process["id"] for process in observation["processes"]}
+    cursor = 0
+    for event in observation["events"]:
+        kind = event["kind"]
+        if kind in RUSTFS_RULES:
+            end = journal_match(entries, cursor, (("container", RUSTFS_RULES[kind], None, None),))
+            require(end is not None, f"Docker journal lacks {kind} after the preceding fault")
+            cursor = end
+            continue
+        if kind not in JOURNAL_RULES:
+            continue
+        quantifier, alternatives = JOURNAL_RULES[kind]
+        ends = []
+        for subject in (subject for subject in event["subjects"] if subject in voters):
+            matched = [end for steps in alternatives
+                       if (end := journal_match(entries, cursor, steps, subject)) is not None]
+            require(matched or quantifier == "any",
+                    f"Docker journal lacks {kind} for voter {subject[:12]} after the preceding fault")
+            if matched:
+                ends.append(min(matched))
+        require(ends, f"Docker journal lacks {kind} for any observed voter")
+        cursor = max(ends)
+
+
+def check_run(root, context_path, output_path, repository=ROOT, journal_path=None, development=False):
     """Verify one run's artifacts before a runner cites them in a report.
 
     This repeats the report's per-run observation, ledger and provenance checks
     against the contracts at this source. It admits nothing: acceptance still
-    needs a reviewed inventory, every cell, the exact command and its log.
+    needs a reviewed inventory, every cell, the exact command and its log. A
+    Docker run also needs its execution's Docker event journal. A development
+    run is checked only with `development`, and never becomes evidence.
     """
     package = repository / PACKAGE
     contracts = {name: (package / name).read_bytes() for name in CONTRACTS}
@@ -507,6 +591,11 @@ def check_run(root, context_path, output_path, repository=ROOT):
     expected = dict(cells(load_contracts(contracts, {case["name"] for case in task["test_cases"]})))
     context = read_json(Path(context_path).read_bytes())
     fields(context, RUN_CONTEXT, "primitive run context")
+    require(context["platform"] in PLATFORMS, "Unknown primitive run platform")
+    require(context["platform"] == "docker" or development,
+            "A development run is not primitive evidence; check its shape with --development")
+    require((journal_path is not None) == (context["platform"] == "docker"),
+            "A Docker run needs its Docker event journal, and only a Docker run has one")
     require(format_one(context["format"]) and context["cell"] in expected, "Unknown primitive coverage cell")
     entry, scenario, case, config, faults = expected[context["cell"]]
     require(context["entry"] == entry["id"] and context["scenario"] == scenario and context["case"] == case
@@ -523,15 +612,18 @@ def check_run(root, context_path, output_path, repository=ROOT):
     recorded = (directory / "ledger.json").read_bytes()
     observations, ledger = read_json(observed), read_json(recorded)
     binaries = {role: {"artifact": {"sha256": digest}} for role, digest in context["binaries"].items()}
-    check_observations(observations, config, binaries, revision, case, faults)
+    check_observations(observations, config, binaries, revision, case, faults, development)
+    require(observations["platform"] == context["platform"], "Observations name another platform than the runner's")
     require(observations["processes"] == context["processes"], "Observations differ from the runner's processes")
+    if journal_path is not None:
+        check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
         "cell": context["cell"], "source_revision": revision, "configuration": config,
         "observations_sha256": sha(observed), "ledger_sha256": sha(recorded),
     }, "Test output lacks matching configuration and artifact provenance")
-    return {"cell": context["cell"], "records": len(ledger["records"]),
+    return {"cell": context["cell"], "platform": context["platform"], "records": len(ledger["records"]),
             "groups": len(observations["groups"]), "events": len(observations["events"])}
 
 
@@ -889,20 +981,25 @@ def main():
     parser.add_argument("--root", type=Path, help="check-run: the report root holding the run's artifacts")
     parser.add_argument("--context", type=Path, help="check-run: the runner's format-1 run context")
     parser.add_argument("--output", type=Path, help="check-run: the test's captured output")
+    parser.add_argument("--journal", type=Path, help="check-run: the execution's Docker event journal")
+    parser.add_argument("--development", action="store_true",
+                        help="check-run: check a development run's shape; it is never evidence")
     args = parser.parse_args()
     try:
         run_options = (args.root, args.context, args.output)
         if args.command == "check-run":
             require(all(option is not None for option in run_options)
                     and args.rustdoc is None and args.save_rustdoc is None,
-                    "check-run takes exactly --root, --context and --output")
-            result = check_run(*run_options)
+                    "check-run takes --root, --context, --output and, for a Docker run, --journal")
+            result = check_run(*run_options, journal_path=args.journal, development=args.development)
         elif args.command == "check-catalog":
-            require(args.rustdoc is None and args.save_rustdoc is None
-                    and all(option is None for option in run_options), "check-catalog takes no options")
+            require(args.rustdoc is None and args.save_rustdoc is None and args.journal is None
+                    and not args.development and all(option is None for option in run_options),
+                    "check-catalog takes no options")
             result = check_catalog(ROOT)
         else:
-            require(all(option is None for option in run_options), "audit-exports takes only rustdoc options")
+            require(all(option is None for option in run_options) and args.journal is None and not args.development,
+                    "audit-exports takes only rustdoc options")
             result = audit_catalog(ROOT, args.rustdoc, args.save_rustdoc)
         print(json.dumps(result, indent=2))
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:

@@ -88,25 +88,14 @@ fn primitive_acceptance_oracles_refuse_zero_skipped_or_failed_selections() -> Re
 }
 
 /// The evidence library's artifacts must satisfy the independent per-run
-/// check. The run context, processes and outcomes here are synthetic: this
-/// qualifies the format a driver emits, never a primitive or a runtime.
+/// check. The plan, processes, Docker journal and outcomes here are synthetic:
+/// this qualifies the format a driver emits, never a primitive or a runtime.
 #[test]
 #[allow(clippy::disallowed_methods)] // Writes a temporary report directory.
 fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let directory = root.path().join("runs/0");
-    std::fs::create_dir_all(&directory)?;
+    let report = tempfile::tempdir()?;
+    let root = report.path();
     let case = "primitives_leader_loss_quorum_refusal_and_restart";
-    let configuration = evidence::Configuration {
-        backend: "cell-group-raft".into(),
-        feature: "native".into(),
-        image: "materialized".into(),
-        namespace: "managed".into(),
-        minimum: "quorum".into(),
-        occupancy: 1,
-        path: "sdk".into(),
-        provider: "none".into(),
-    };
     let voter = evidence::sha256(b"synthetic voter");
     let processes: Vec<_> = (1..=4)
         .map(|n| evidence::Process {
@@ -118,97 +107,179 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
             voter_sha256: voter.clone(),
         })
         .collect();
-    let faults = [
-        "follower-caught-up",
-        "leader-killed",
-        "quorum-refused",
-        "retained-restart",
-        "voter-replaced",
-    ];
-    let mut context = evidence::RunContext {
+    let mut binaries: std::collections::BTreeMap<_, _> = ["application", "cli", "test", "voter"]
+        .into_iter()
+        .map(|role| (role.to_owned(), evidence::sha256(role.as_bytes())))
+        .collect();
+    binaries.insert("voter".into(), voter);
+    let plan = evidence::Plan {
         format: 1,
-        cell: String::new(),
-        entry: "cell-storage".into(),
-        scenario: "leader".into(),
+        execution: "leader-0".into(),
+        platform: evidence::Platform::Docker,
         case: case.into(),
         source_revision: "f".repeat(40),
-        configuration,
-        faults: faults.iter().map(|fault| (*fault).to_owned()).collect(),
-        binaries: ["application", "cli", "test", "voter"]
-            .into_iter()
-            .map(|role| (role.to_owned(), evidence::sha256(role.as_bytes())))
-            .collect(),
+        binaries,
         processes,
-        artifact_prefix: "runs/0".into(),
+        cells: Vec::new(),
     };
-    context.binaries.insert("voter".into(), voter);
-    context.cell = context.derived_cell();
-    let ids: Vec<String> = context.processes.iter().map(|p| p.id.clone()).collect();
-    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let fill = |evidence: &mut evidence::Evidence, skip: usize| -> Result<()> {
-        evidence.group("range-a/initial", &ids[..3], 1)?;
-        evidence.group("range-b/initial", &ids[1..], 1)?;
-        for fault in faults {
-            evidence.event(fault, &ids[..1])?;
-        }
-        let symbols = evidence::inventory_symbols("cell-storage")?;
-        for (number, symbol) in symbols.iter().enumerate().skip(skip) {
-            let kind = if number == 0 {
-                evidence::OutcomeKind::Committed
-            } else {
-                evidence::OutcomeKind::Observed
+    // One execution covers the entry's `sdk` and `native` cells together.
+    let write_plan = |execution: &str, plan: &evidence::Plan, paths: &[&str]| -> Result<_> {
+        let mut plan = plan.clone();
+        plan.execution = execution.into();
+        let mut contexts = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let prefix = format!("executions/{execution}/cells/{index}");
+            let mut context = evidence::RunContext {
+                format: 1,
+                platform: plan.platform,
+                cell: String::new(),
+                entry: "cell-storage".into(),
+                scenario: "leader".into(),
+                case: case.into(),
+                source_revision: plan.source_revision.clone(),
+                configuration: evidence::Configuration {
+                    backend: "cell-group-raft".into(),
+                    feature: "native".into(),
+                    image: "materialized".into(),
+                    namespace: "managed".into(),
+                    minimum: "quorum".into(),
+                    occupancy: 1,
+                    path: (*path).into(),
+                    provider: "none".into(),
+                },
+                faults: [
+                    "follower-caught-up",
+                    "leader-killed",
+                    "quorum-refused",
+                    "retained-restart",
+                    "voter-replaced",
+                ]
+                .map(str::to_owned)
+                .into(),
+                binaries: plan.binaries.clone(),
+                processes: plan.processes.clone(),
+                artifact_prefix: format!("{prefix}/artifacts"),
             };
-            let outcome = evidence::Outcome::new(kind, symbol.as_bytes(), b"state", None);
-            let proof = if number == 0 { "quorum" } else { "none" };
-            evidence.record(
-                symbol,
-                &format!("op-{number}"),
-                outcome.clone(),
-                outcome,
-                proof,
-                0,
+            context.cell = context.derived_cell();
+            std::fs::create_dir_all(root.join(&context.artifact_prefix))?;
+            std::fs::write(
+                root.join(format!("{prefix}/context.json")),
+                serde_json::to_vec(&context)?,
             )?;
+            plan.cells.push(format!("{prefix}/context.json"));
+            contexts.push(context);
+        }
+        let location = root.join(format!("executions/{execution}/plan.json"));
+        std::fs::write(&location, serde_json::to_vec(&plan)?)?;
+        Ok((location, contexts))
+    };
+    let ids: Vec<String> = plan.processes.iter().map(|p| p.id.clone()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    // The leader scenario in the order a driver causes it.
+    let schedule: [(&str, &[&str]); 5] = [
+        ("leader-killed", &ids[..1]),
+        ("quorum-refused", &ids[1..2]),
+        ("follower-caught-up", &ids[1..2]),
+        ("retained-restart", &ids[..1]),
+        ("voter-replaced", &[ids[0], ids[3]]),
+    ];
+    let symbols = evidence::inventory_symbols("cell-storage")?;
+    let fill = |execution: &mut evidence::Execution, skip: usize| -> Result<()> {
+        for (kind, subjects) in schedule {
+            execution.event(kind, subjects)?;
+        }
+        for cell in execution.cells_mut() {
+            cell.group("range-a/initial", &ids[..3], 1)?;
+            cell.group("range-b/initial", &ids[..3], 1)?;
+            let path = cell.configuration().path.clone();
+            for (number, symbol) in symbols.iter().enumerate().skip(skip) {
+                let kind = if number == 0 {
+                    evidence::OutcomeKind::Committed
+                } else {
+                    evidence::OutcomeKind::Observed
+                };
+                let outcome = evidence::Outcome::new(kind, symbol.as_bytes(), b"state", None);
+                let proof = if number == 0 { "quorum" } else { "none" };
+                let identity = format!("{path}-op-{number}");
+                cell.record(symbol, &identity, outcome.clone(), outcome, proof, 0)?;
+            }
         }
         Ok(())
     };
-    // An incomplete ledger refuses before any artifact can be cited.
-    let incomplete = root.path().join("runs/incomplete");
-    std::fs::create_dir_all(&incomplete)?;
-    let mut partial = evidence::Evidence::open(context.clone(), case, incomplete)?;
+
+    // An incomplete ledger in one cell refuses the whole execution.
+    let (location, _) = write_plan("incomplete-0", &plan, &["sdk", "native"])?;
+    let mut partial = evidence::Execution::open(&location, root, case)?;
     fill(&mut partial, 1)?;
     ensure!(
         partial.seal().is_err(),
         "an incomplete ledger produced evidence"
     );
-
-    let mut complete = evidence::Evidence::open(context.clone(), case, directory)?;
-    fill(&mut complete, 0)?;
-    let marker = complete.seal()?;
-    std::fs::write(
-        root.path().join("context.json"),
-        serde_json::to_vec(&context)?,
-    )?;
-    std::fs::write(
-        root.path().join("output.log"),
-        format!("running 1 test\n{}\n", marker.line()?),
-    )?;
-    let root_path = root.path().to_str().context("temporary root path")?;
-    let checked: serde_json::Value = serde_json::from_str(&acceptance::python(&[
-        "tools/multi-raft/primitive_coverage.py",
-        "check-run",
-        "--root",
-        root_path,
-        "--context",
-        &format!("{root_path}/context.json"),
-        "--output",
-        &format!("{root_path}/output.log"),
-    ])?)?;
+    // A context that disagrees with its plan refuses before any operation.
+    let (location, _) = write_plan("foreign-0", &plan, &["sdk"])?;
+    let mut foreign = plan.clone();
+    foreign.processes.pop();
+    foreign.cells = vec!["executions/foreign-0/cells/0/context.json".into()];
+    std::fs::write(&location, serde_json::to_vec(&foreign)?)?;
     ensure!(
-        checked["cell"] == context.cell.as_str()
-            && checked["records"].as_u64()
-                == Some(evidence::inventory_symbols("cell-storage")?.len() as u64),
-        "unexpected run check result: {checked}"
+        evidence::Execution::open(&location, root, case).is_err(),
+        "a context that differs from its plan opened"
     );
+
+    let (location, contexts) = write_plan("leader-0", &plan, &["sdk", "native"])?;
+    let mut execution = evidence::Execution::open(&location, root, case)?;
+    fill(&mut execution, 0)?;
+    let mut output = String::from("running 1 test\n");
+    for marker in execution.seal()? {
+        output.push_str(&marker.line()?);
+        output.push('\n');
+    }
+    std::fs::write(root.join("executions/leader-0/output.log"), output)?;
+    // Docker's own record of the same faults, as the runner streams it.
+    let event = |kind: &str, action: &str, container: &str, attributes: serde_json::Value| {
+        let mut attributes = attributes;
+        let actor = if kind == "network" {
+            attributes["container"] = json!(container);
+            json!({"ID": "f".repeat(64), "Attributes": attributes})
+        } else {
+            json!({"ID": container, "Attributes": attributes})
+        };
+        json!({"Type": kind, "Action": action, "Actor": actor, "scope": "local"}).to_string()
+    };
+    let journal = [
+        event("container", "kill", ids[0], json!({"signal": "9"})),
+        event("container", "die", ids[0], json!({"exitCode": "137"})),
+        event("network", "disconnect", ids[1], json!({})),
+        event("network", "connect", ids[1], json!({})),
+        event("container", "start", ids[0], json!({})),
+        event("container", "start", ids[3], json!({})),
+    ];
+    std::fs::write(
+        root.join("executions/leader-0/journal.jsonl"),
+        journal.join("\n") + "\n",
+    )?;
+    let root_path = root.to_str().context("temporary report root")?;
+    for (index, context) in contexts.iter().enumerate() {
+        let checked: serde_json::Value = serde_json::from_str(&acceptance::python(&[
+            "tools/multi-raft/primitive_coverage.py",
+            "check-run",
+            "--root",
+            root_path,
+            "--context",
+            &format!("{root_path}/executions/leader-0/cells/{index}/context.json"),
+            "--output",
+            &format!("{root_path}/executions/leader-0/output.log"),
+            "--journal",
+            &format!("{root_path}/executions/leader-0/journal.jsonl"),
+        ])?)?;
+        ensure!(
+            checked["cell"] == context.cell.as_str()
+                && checked["platform"] == "docker"
+                && checked["records"].as_u64() == Some(symbols.len() as u64)
+                && checked["events"] == 5,
+            "unexpected run check result: {checked}"
+        );
+    }
     Ok(())
 }
 

@@ -198,42 +198,68 @@ configuration label or passing test name alone establishes no runtime coverage.
 
 ### Runner and test contract
 
-One test execution covers one cell. The runner owns the physical facts. It
-starts the constrained voter processes, hashes the four executables, and writes
-a format-1 run context. The context names `cell`, `entry`, `scenario`, `case`,
-`source_revision`, `configuration`, the scenario's `faults`, `binaries` (one
-digest per role), the voter `processes` and the report-relative
-`artifact_prefix` of the run's output directory. It then runs the exact case:
+An execution runs one exact case once, on one deployment, and covers every
+cell in its plan. The runner owns the physical facts. It creates the
+constrained voter processes and hashes the four executables. Then it writes a
+format-1 plan and one run context per cell:
+
+- **The plan** names the `execution`, `platform`, `case`, `source_revision`,
+  `binaries` (one digest per role), the voter `processes` and the cells'
+  report-relative context paths.
+- **Each context** names `platform`, `cell`, `entry`, `scenario`, `case`,
+  `source_revision`, `configuration`, the scenario's `faults`, `binaries`,
+  `processes` and the report-relative `artifact_prefix` of the cell's empty
+  output directory. It repeats the plan's platform, source, binaries and
+  processes.
+
+The runner then runs the exact case from the report root:
 
 ```sh
-CELLAR_PRIMITIVE_RUN=/report/runs/0/context.json \
-CELLAR_PRIMITIVE_EVIDENCE_DIR=/report/runs/0/artifacts \
-  ./native_cell_groups_primitives <case> --exact --test-threads=1 --nocapture
+CELLAR_PRIMITIVE_PLAN=/report/executions/0/plan.json \
+CELLAR_PRIMITIVE_REPORT=/report \
+CELLAR_PRIMITIVE_SECRETS=/private/0 \
+  binaries/native/test <case> --exact --test-threads=1 --nocapture
 ```
 
-Test support in `cell_group_primitive_evidence.rs` reads the context and
-refuses a cell that its entry, scenario and configuration do not derive. The
-driver reconciles every public symbol of the entry, records its group histories
-and the faults it caused, and keeps restored payload bytes. Sealing writes
-`observations.json` and `ledger.json`, then prints the marker. It refuses a
-ledger that omits a symbol or a run missing a required fault. With no run
-context the test emits nothing.
+Test support in `cell_group_primitive_evidence.rs` opens the plan as an
+`Execution`. It refuses a context that differs from its plan, or a cell that
+its entry, scenario and configuration do not derive. The driver reconciles
+every public symbol of each cell's entry, records each cell's group histories
+and the faults it caused, and keeps restored payload bytes. Sealing writes each
+cell's `observations.json` and `ledger.json`. It refuses a ledger that omits a
+symbol, or a run missing a required fault, before any marker is printed; then
+it prints one marker per cell. With no plan the test emits nothing.
 
-Before citing a run in a report, check it against the contracts at this source:
+Contexts and observations name a `platform`. Only `docker`, which means
+constrained voter containers, is evidence. A `development` run executes the same
+drivers against unconstrained native processes, to check flow and artifact
+shape.
+
+On the Docker platform, the runner streams `docker events --format '{{json .}}'`
+for the execution into a journal. Each container and network carries the
+execution's label, and its RustFS container also carries
+`io.cellar.primitive.role=rustfs`. Before citing a cell in a report, check it
+against the contracts at this source:
 
 ```sh
 python3 tools/multi-raft/primitive_coverage.py check-run \
-  --root /report --context /report/runs/0/context.json \
-  --output /report/runs/0/output.log
+  --root /report --context /report/executions/0/cells/0/context.json \
+  --output /report/executions/0/output.log \
+  --journal /report/executions/0/journal.jsonl
 ```
 
 `check-run` repeats the report's per-run observation, ledger and provenance
-checks. It admits nothing: acceptance still needs a reviewed inventory, every
-cell, the exact command and its unmodified log.
+checks. For a Docker run, it also refuses physical faults the journal does not
+show in the observed order: a killed leader, quorum loss, catch-up, a retained
+restart, a replacement, fencing, a joined close and a RustFS outage. It admits
+nothing: acceptance still needs a reviewed inventory, every cell, the exact
+command and its unmodified log. `--development` checks a development run's
+shape instead, and reports its platform.
 
 The [runner design](../../docs/design/multi-raft/cell-groups/primitive-runner.md)
-proposes how executions, plans, faults, drivers and report assembly fit this
-contract. Its plan, `platform` and journal changes are not implemented yet.
+describes executions, faults, drivers and report assembly. The plan, platform
+and journal contract above is its first increment. The runner itself is not
+implemented yet.
 
 ## Cache and response-body conformance
 
