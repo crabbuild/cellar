@@ -22,6 +22,10 @@ mod rpc_sessions;
 mod runtime;
 #[cfg(any(feature = "embed", feature = "node"))]
 pub use application::{EventKind, JavaScriptApplication, Source};
+/// Declares a class served by a shared-group Raft namespace; see
+/// [`Source::shared_cell`].
+#[cfg(any(feature = "embed", feature = "node"))]
+pub use cellar_guest::shared::SharedCell;
 #[cfg(feature = "embed")]
 pub use runtime::JavaScriptRuntime;
 #[cfg(any(feature = "embed", feature = "node"))]

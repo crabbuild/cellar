@@ -6,10 +6,10 @@ Purpose: Define how JavaScript and Python cells are declared, admitted, executed
 
 Status: design for CG17-07 and formal cases 1, 10, 13 and 19, proposed on
 2026-12-01. The user accepted every recommendation the same day; see
-[Decisions](#decisions). Nothing here is implemented yet; increment 1 is the
-current implementation target. No JavaScript or Python cell can run on a shared
-group today, so the JavaScript path of the
-[WebSocket design](websocket-sessions.md) cannot start. The
+[Decisions](#decisions). Increment 1 is implemented; see
+[its status](#increment-1-status). A JavaScript counter cell runs on a shared
+group, but no WebSocket class does until increment 2, the JavaScript path of
+the [WebSocket design](websocket-sessions.md). The
 [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)
 schedules JavaScript cells after the work already started that day. No
 increment below qualifies a formal case or a complete primitive family.
@@ -71,8 +71,8 @@ The accepted adapter API (decision 1) adds one declaration per shared class.
 The class's events must already be registered:
 
 ```rust
-// Accepted on 2026-12-01; not yet implemented. Python's Source takes the
-// same declaration.
+// Accepted on 2026-12-01 and implemented in increment 1. Python's Source
+// takes the same declaration.
 let source = Source::new(include_str!("app.bundle.js"), "app.ts")
     .events([EventKind::Fetch])
     .cell_events("Room", [
@@ -184,10 +184,11 @@ therefore reports Fleet classes only from `supports_cell`.
 | Declaration | Reason |
 | --- | --- |
 | Any WebSocket event without `WebSocketClose` | Lease work calls the close callback for each lost session and requires `Output::Done` (`crates/cellar/application/consensus/native_cell.rs:1004-1043`). The adapter refuses an unregistered event (`crates/cellar-javascript/application.rs:545-548`), so a lost row would never be removed (*inferred*). |
-| A class that dials without `WebSocketOpen` | A dialed session's first event is an open ([cell-dialed sessions](websocket-sessions.md#cell-dialed-sessions)) |
 | `workers_lifetimes` or `workers_http_streams` on a Source with shared classes | Both run work through `Context::wait_until`, which refuses on a shared context outside Workflow turns (`mod.rs:1112-1121`; `crates/cellar-javascript/lifetime.rs:21-40`; `crates/cellar-guest/transport.rs:138-141`) |
 | Untyped `EventKind::CellRpc` on a shared class | A shared class declares each operation in advance (`class.rs:1221-1242`). A catch-all method has no equivalent. |
+| `WorkerRpc`, `Queue` or `Scheduled` handlers on a shared class | Application-level events; no command in the [derived definition](#derived-raft-definition) carries them to a cell |
 | Fleet and shared classes in one Source | A Registry holding a shared class admits every deployment in shared mode (`mod.rs:508-516`), and shared mode requires each class a deployment names to be a Raft cell class (`mod.rs:587-622`). The Fleet classes could never serve. |
+| Sandbox execution classes on a Source with shared classes | The adapters serve them through `Application::sandbox_executor`, not as Raft cell classes (`crates/cellar-javascript/application.rs:1029-1034`), so shared mode refuses them as it refuses Fleet classes |
 | A class name that `RaftClass::new` refuses | Reserved names and invalid scopes (`class.rs:517-528`, `2619-2624`) |
 
 ## Mechanism
@@ -197,8 +198,9 @@ therefore reports Fleet classes only from `supports_cell`.
 At runtime start, after `Source::validate`, the adapter builds one `Registry`:
 
 ```rust
-// Sketch; not implemented. `Proxy` holds the existing runtime, Source and
-// session registry, so the Registry and its factories form no reference cycle.
+// Sketch of `crates/cellar-guest/shared.rs` and the adapters' constructors.
+// `Proxy` holds the existing runtime, Source and session registry, so the
+// Registry and its factories form no reference cycle.
 let mut registry = Registry::new({
     let proxy = proxy.clone();
     // Raft Queue consumers and cron call the application handler.
@@ -392,13 +394,22 @@ error as `HostError/unknown` for a known read and `Ambiguous/unknown` otherwise
 (`crates/cellar-guest/failure.rs:182-199`). A refused `websocket.accept`
 therefore reaches the application as an ambiguous mutation.
 
-Decision 4 adopts a fixed mapping for invocation-local operations
-(`websocket.*`, `response.*`, `storage.*` and `alarm.*`):
-`UnsupportedCapability`, and `Overloaded` from WebSocket staging, become their
-own codes with outcome `not_committed`. Binding operations keep their current
-classification, because a child's refusal can follow committed work. Python's
-reply decoder already surfaces an unrecognized code as `SDKError` carrying that
-code (`crates/cellar-python/python/cellar.py:1408-1413`).
+Decision 4 adopts a fixed mapping. A native `UnsupportedCapability` from an
+invocation-local operation (`websocket.*`, `response.*`, `storage.*`,
+`alarm.*` and `request.body.*`) becomes its own code with outcome
+`not_committed`, as does `Overloaded` from WebSocket session allocation and
+staging (`websocket.pair`, `websocket.send` and `websocket.close`). Every other
+failure of a dial or a checkpoint keeps its classification, because they can
+fail after their effect began; their `UnsupportedCapability` refusals come
+before it (`websocket.rs:858-867`; `websocket_shared.rs:489-493`;
+`crates/cellar/application/storage/transaction.rs:417-423`). Binding
+operations keep their classification too, because a child's refusal can
+follow committed work. Adapter refusals of the operations in
+[other bridge APIs](#other-bridge-apis) use a dedicated marker that always
+reports `UnsupportedCapability/not_committed`. A dial from a class that does
+not handle `websocket_open` refuses the same way, because the dialed session's
+first event is an open
+([cell-dialed sessions](websocket-sessions.md#cell-dialed-sessions)).
 
 ## Execution model
 
@@ -521,6 +532,39 @@ forms and both minima. None qualifies a formal case.
    language inventory entries, and JavaScript and Python application packages
    for the [runner](primitive-runner.md#components), where the application is
    the package that the native voter loads.
+
+### Increment 1 status
+
+Implemented on branch `claude/cg17-js-shared-cells`:
+
+- `crates/cellar-guest/shared.rs` derives each class's `RaftClass` from its
+  `SharedCell` and registered events, in the order of the
+  [derived definition](#derived-raft-definition), and composes the Registry
+  with the forwarded application handler and the mirrored RPC catalog. It also
+  names the operations that the shared marker refuses.
+- Both adapters take `Source::shared_cell`, refuse the
+  [declarations](#declaration-time-refusals) that shared groups cannot serve,
+  delegate the Raft hooks to the composed Registry, and mark each shared cell's
+  invocations. V8, Node and Python pass their own backend into the contract
+  digest.
+- `crates/cellar-guest/failure.rs` maps refusals as the
+  [typed refusal envelope](#typed-refusal-envelope) describes, and the Python
+  facade adds `cellar.UnsupportedCapability`.
+
+Tests: the `shared` unit tests in `cellar-guest` cover the derived
+definitions, digests, declaration refusals, configured admission and the RPC
+mirror. Each adapter's `application` tests cover registration and
+declaration-time refusals; V8's also cover Registry delegation and the checks
+that managed provisioning applies (`crates/cellar/node/native.rs:383-445`).
+The native RF3 test `crates/cellar-javascript/tests/shared_cells.rs` runs a V8
+counter cell on three voters in one process, in both image forms and both
+minima: increments through every node's ingress, the declarative initializer, a
+typed refusal, and an alarm before and after a leader move.
+
+Not covered yet: the Node and Python runtimes on a shared group (their
+declarations share V8's checks; Python's RF3 is increment 3), a managed
+namespace provisioned by the native voter command, process loss and real
+RustFS.
 
 ## Qualification
 

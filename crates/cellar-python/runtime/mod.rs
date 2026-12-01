@@ -681,7 +681,7 @@ impl PythonRuntime {
                         scope: Some(scope),
                     },
                 )?;
-                let application = Arc::new(PythonApplication::new(runtime.clone(), source));
+                let application = Arc::new(PythonApplication::new(runtime.clone(), source)?);
                 let run = runner.getattr("run")?;
                 let finished = done.clone();
                 let finished_runtime = runtime.clone();
