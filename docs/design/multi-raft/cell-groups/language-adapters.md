@@ -554,8 +554,8 @@ Implemented on branch `claude/cg17-js-shared-cells`:
 Tests: the `shared` unit tests in `cellar-guest` cover the derived
 definitions, digests, declaration refusals, configured admission and the RPC
 mirror. Each adapter's `application` tests cover registration and
-declaration-time refusals; V8's also cover Registry delegation and the checks
-that managed provisioning applies (`crates/cellar/node/native.rs:383-445`).
+declaration-time refusals; V8's also cover Registry delegation and the public
+checks of managed provisioning (`crates/cellar/node/native.rs:383-445`).
 The native RF3 test `crates/cellar-javascript/tests/shared_cells.rs` runs a V8
 counter cell on three voters in one process, in both image forms and both
 minima: increments through every node's ingress, the declarative initializer, a
@@ -620,7 +620,10 @@ RustFS.
 7. **Blast radius.** A runaway V8 turn terminates the isolate, and a blocked
    Node worker stops the application
    (`crates/cellar-javascript/README.md:567-571`). The voter process then
-   stops, and every group it leads changes leader.
+   stops, and every group it leads changes leader. The V8 budget is wall
+   time: in increment 1's first RF3 run on a swapping host, a 100 ms stall
+   with 1.3 ms of engine CPU exceeded the default `turn_timeout` and stopped
+   the runtime. The RF3 test now uses 2 s, as the other native tests do.
 8. **Coverage.** Until decision 6's requirement change lands, CG-17 can be
    accepted with no language cell on a shared group.
 9. **Sibling delegation.** `AxumApplication` does not delegate
