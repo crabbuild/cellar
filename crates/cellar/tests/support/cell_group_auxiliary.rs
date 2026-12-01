@@ -126,13 +126,17 @@ impl Cell for Auxiliary {
                         String::from_utf8_lossy(&body)
                     );
                     ensure!(self.storage.get_json("rewritten")? == Some(json!(1)));
-                    // A streamed response keeps its existing refusal.
-                    let streamed = HtmlRewriter::new().transform(&context, html())?;
-                    let refused = streamed
-                        .into_http(&context)
-                        .err()
-                        .context("streamed response was admitted")?;
-                    ensure!(refused.is::<CommandFailure>());
+                    // A fetch handler may return the streamed output, which its
+                    // invocation drains into the receipt. Dropping it here
+                    // cancels the pump, which the command still joins.
+                    let streamed = HtmlRewriter::new()
+                        .transform(&context, html())?
+                        .into_http(&context)?;
+                    ensure!(
+                        streamed.stream.is_some(),
+                        "rewritten output lost its stream"
+                    );
+                    drop(streamed);
                 }
                 _ => anyhow::bail!("unknown auxiliary method"),
             }

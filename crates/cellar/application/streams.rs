@@ -116,10 +116,15 @@ impl Context {
     /// Publish a response chunk only after proving the writes it can reveal.
     /// Use this in an owned producer registered with `wait_until_byte_stream`;
     /// keeping a producer alive alone does not prove its post-response writes.
+    ///
+    /// On a shared group the stream is consumed inside its invocation: a
+    /// request body before the call's source proof, a fetch response before
+    /// the receipt. Those proofs cover the producer's writes, so no separate
+    /// output gate is awaited.
     pub async fn write_stream_chunk(&self, writer: &ByteWriter, bytes: Vec<u8>) -> Result<()> {
         self.stream_output_gate().await?;
         writer.write(bytes).await?;
-        self.check_turn()?;
+        self.check_binding_turn()?;
         Ok(())
     }
 
@@ -128,11 +133,15 @@ impl Context {
     pub async fn finish_stream(&self, writer: &ByteWriter) -> Result<()> {
         self.stream_output_gate().await?;
         writer.close().await?;
-        self.check_turn()?;
+        self.check_binding_turn()?;
         Ok(())
     }
 
     async fn stream_output_gate(&self) -> Result<()> {
+        if self.raft_storage.is_some() {
+            // Shared bytes leave only behind the invocation's own proof.
+            return self.check_binding_turn();
+        }
         self.check_turn()?;
         let gate =
             crate::host_gates::egress_gate_request(&self.io, cellar_logic::Channel::Response);
@@ -145,6 +154,10 @@ impl Context {
 
     /// Retain producer work in this invocation. Retirement and shutdown drop
     /// it and fail both stream endpoints, including an unwakeable producer.
+    ///
+    /// On a shared group the producer is joined invocation work: it keeps the
+    /// cell's writer while it runs, and the command finishes only after it
+    /// does. Its failure reaches the stream's consumer, as on Fleet.
     pub fn wait_until_byte_stream(
         &self,
         readable: &ByteReadable,
@@ -155,6 +168,18 @@ impl Context {
             readable: readable.clone(),
             finished: false,
         };
+        if self.raft_storage.is_some() {
+            return super::concurrency_shared::schedule_joined(
+                self,
+                Box::pin(async move {
+                    if let Err(error) = guard.finish(future.await) {
+                        tracing::debug!(target: "cellar::raft::stream", error = %format!("{error:#}"),
+                            "byte stream producer failed");
+                    }
+                    Ok(())
+                }),
+            );
+        }
         self.wait_until(async move {
             let result = future.await;
             guard.finish(result)
@@ -179,6 +204,8 @@ impl Response {
 impl Request {
     /// Routed stream requests retain the host body claim and advertise known
     /// lengths (or chunked transfer) using the existing service-call policy.
+    /// On a shared group the sending call reads the whole body inside the
+    /// invocation, within its source checkpoint bound, before proving it.
     pub fn with_byte_stream(
         context: &Context,
         url: &str,

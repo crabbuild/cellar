@@ -105,7 +105,16 @@ impl Stub {
         })
     }
 
-    pub fn fetch(&self, context: &Context, mut request: Request) -> HandlerFuture<HttpResponse> {
+    pub fn fetch(&self, context: &Context, request: Request) -> HandlerFuture<HttpResponse> {
+        self.fetch_scoped(context, request, None)
+    }
+
+    fn fetch_scoped(
+        &self,
+        context: &Context,
+        mut request: Request,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<HttpResponse> {
         if let Err(error) = self.check(context).and_then(|_| {
             request.method = super::http::normalize_method(&request.method)?;
             Ok(())
@@ -113,11 +122,16 @@ impl Stub {
             return Box::pin(async move { Err(error) });
         }
         request.entrypoint = None;
-        let call = context.fetch_cell(
-            self.id.scope(),
-            self.name.as_deref().map(str::to_string),
-            request,
-        );
+        let scope = self.id.scope();
+        let name = self.name.as_deref().map(str::to_string);
+        let call = match signal {
+            // A shared binding observes the signal itself, so an abort can
+            // end a call whose writer is parked.
+            Some(signal) if context.raft_storage.is_some() => {
+                super::cell_bindings::fetch(context, scope, name, request, Some(signal))
+            }
+            _ => context.fetch_cell(scope, name, request),
+        };
         let context = context.clone();
         let stub = self.clone();
         Box::pin(async move {
@@ -140,7 +154,7 @@ impl Stub {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.fetch(context, request);
+        let call = self.fetch_scoped(context, request, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "entity fetch abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()), result=call=>result,
@@ -249,6 +263,17 @@ impl Stub {
         arguments: &StructuredValue,
         limits: Limits,
     ) -> HandlerFuture<StructuredValue> {
+        self.call_scoped(context, method, arguments, limits, None)
+    }
+
+    fn call_scoped(
+        &self,
+        context: &Context,
+        method: impl Into<String>,
+        arguments: &StructuredValue,
+        limits: Limits,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<StructuredValue> {
         let prepared = self.check(context).and_then(|_| {
             let Value::Reference(index) = &arguments.root else {
                 anyhow::bail!("cell RPC arguments must be an array");
@@ -268,7 +293,10 @@ impl Stub {
             Ok(args) => args,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
-        let call = self.rpc(context, method, args);
+        let call = match signal {
+            Some(signal) => self.rpc_with_signal(context, method, args, signal),
+            None => self.rpc(context, method, args),
+        };
         let stub = self.clone();
         Box::pin(async move {
             // Remote throws arrive as successful transport replies with an
@@ -287,7 +315,19 @@ impl Stub {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.call(context, method, arguments);
+        let call = if context.raft_storage.is_some() {
+            // A shared binding observes the signal itself, so an abort can
+            // end a call whose writer is parked.
+            self.call_scoped(
+                context,
+                method,
+                arguments,
+                Limits::default(),
+                Some(signal.clone()),
+            )
+        } else {
+            self.call(context, method, arguments)
+        };
         Box::pin(async move {
             crate::asyncrt::select_biased! { "a structured cell RPC abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()), result=call=>result,

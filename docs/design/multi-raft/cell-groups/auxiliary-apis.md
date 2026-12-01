@@ -8,6 +8,8 @@ Status: design for CG17-07 and formal case 12,
 `primitives_stateless_bindings_and_ephemeral_resources`. Increment 1 is delivered
 in [#229](https://github.com/crabbuild/cellar/pull/229); see its
 [checkpoint](progress.md#shared-group-critical-sections-and-html-rewriting--2026-11-29).
+Increment 2, abort timers and streams, is delivered; see its
+[checkpoint](progress.md#cg-17-shared-group-abort-timers-and-streams-auxiliary-increment-2).
 No increment qualifies the formal case or any complete primitive family.
 Ordinary Fleet behavior is unchanged.
 
@@ -23,26 +25,31 @@ path:
 - A command finishes only after its root callback returns and every framework
   task it scheduled has joined. A failed task fails the command
   (`CellRpcTurn::poll`).
+- An unreferenced task is polled with the command's work, also while the
+  writer is parked, but it never counts as work: it cannot keep the writer or
+  extend the command. It is dropped when the root callback returns.
 - External I/O enters only through `RaftDispatch::schedule_io` or
   `schedule_read`, after the invocation's exact source checkpoint and inside its
-  original deadline. A shared invocation reads an unconsumed body stream through
-  that owned, bounded reader.
+  original deadline. While the writer is parked, only that owned I/O and
+  unreferenced tasks run; the application continuation waits for the writer.
 - A shared `cell_fetch` response is part of the command receipt. A streamed
-  response refuses in `Response::into_http`, because streaming needs its own
-  session owner.
+  response drains into that receipt, so no byte leaves before it.
 
 ## Contract
 
 | Public API | Shared-group behavior | Increment |
 | --- | --- | --- |
 | `Context::block_concurrency_while` | Runs the callback as joined framework work of the current invocation. While it runs the command cannot park, so the cell writer stays held across SDK waits and no other invocation of the cell enters. Its writes commit with the invocation. Nested blocks finish before their parent returns, and a constructor's blocks finish before any handler of that instance runs. The 30-second limit and the invocation's original deadline both apply. A failure or timeout fails the invocation, discarding its private writes, and the instance is never reused, as Fleet resets the object. | 1 |
-| `HtmlRewriter::transform` and its handlers | The rewriter pump is joined framework work. Handlers run inside the invocation with its storage and authority. Read the rewritten body inside the invocation, for example with `Response::bytes`. Returning it as a streamed response keeps the existing refusal. | 1 |
-| `Context::abort_timeout` | Needs an unreferenced task kind that is polled while the writer is parked, never extends the command and is dropped when the root callback returns. Owned SDK I/O must also observe the signal, so an abort can end a parked call. | 2 |
-| `Request::with_byte_stream`, `write_stream_chunk`, `finish_stream` | Request bodies are materialized within the checkpoint bound before source proof. Response streams follow the streamed-response decision below. | 2 |
+| `HtmlRewriter::transform` and its handlers | The rewriter pump is joined framework work. Handlers run inside the invocation with its storage and authority. Read the rewritten body inside the invocation, or return it from a fetch handler, which drains it into the receipt. | 1, 2 |
+| `Context::abort_timeout` | An unreferenced timer task. It can end a parked SDK call that takes the signal, never extends the command and ends with the root callback. | 2 |
+| `*_with_signal` SDK calls | The owned I/O task observes the signal, so an abort ends a call whose writer is parked. HTTP and service I/O stops; a cell binding still completes its admitted child. | 2 |
+| `Request::with_byte_stream`, `Context::wait_until_byte_stream`, `write_stream_chunk`, `finish_stream` | The producer is joined work. The sending call reads the whole request body before its source proof, within the checkpoint bound. | 2 |
+| `Response::into_http` with a streamed body | Admitted. A fetch invocation drains the body into its receipt, within the result bound and the original deadline. | 2 |
 | `Context::loader` and Worker Loader calls | An activation-owned loader on the shared activation, admitted by deployment validation. Every load, `fetch` and RPC enters through proven owned I/O, as service bindings do. | 3 |
 | `Context::connect` (TCP) | An invocation-owned transport that closes when the invocation ends or its fence changes. Each write leaves only after the invocation's preceding writes are proven. There is no continuity across leader moves. | 4 |
 | `Context::facets` | Facets own separate SQLite databases. Shared groups need a reviewed layout for child databases inside the replicated cell image, its archive and its recovery closure. Refused until that design is accepted. | Design |
 | `Context::assets` | Delivered in [#220](https://github.com/crabbuild/cellar/pull/220) by the shared Assets owner. | — |
+| Server-sent events and other long-lived streams | Unsupported: no response stream outlives its invocation. A stream that does not end fails at the deadline. | Follow-up |
 
 An API whose increment has not landed keeps refusing with
 `UnsupportedCapability` before any effect.
@@ -67,13 +74,81 @@ Fleet's initialization blocks.
 `wait_until`. Shared output bypasses Fleet's response channel gate, because its
 bytes can leave only through the invocation's proven receipt.
 
-## Open decision: streamed responses
+## Increment 2: abort timers and streams
 
-A shared fetch handler could also return a streamed response if the invocation
-drained it, within the result bound and original deadline, before encoding its
-receipt. That reverses the current refusal, which the fetch conformance test
-asserts, and changes the latency of every streamed response: no bytes leave
-before the receipt. It needs an explicit contract review before implementation.
+### Abort timers
+
+`Context::abort_timeout` schedules an unreferenced task on the invocation's
+command. Its delay runs from the call. The SQL owner polls it with the
+command's work, so it fires even while the writer is parked or held by another
+invocation. It never extends the command and is dropped when the root callback
+returns.
+
+| Case | Behavior |
+| --- | --- |
+| Timer after the root returns | Dropped with the root; the signal never aborts, even while joined work still runs. Fleet keeps timers while background work runs. |
+| Abort listeners | Run when the timer fires. A listener that runs while the writer is parked cannot use Storage. A throwing listener is reported and does not fail the invocation. |
+| Bound | At most the command's work bound (`max_pending_transactions`) of pending timers; more refuse with `Overloaded`. |
+| Refusals | `UnsupportedCapability` after the root returns or in a synchronous command; a stale context refuses as other SDK calls do. |
+
+While the writer is parked, the application continuation is not polled, so
+only owned I/O can observe an abort. These calls pass their signal into that
+I/O, which keeps each call's existing abort contract:
+
+| Calls | Owned I/O on abort |
+| --- | --- |
+| `Context::fetch_with_signal`, `service::Fetcher::fetch_with_signal`, `service::Fetcher::rpc_with_signal` | Stops the external call, as the original deadline and a dropped caller do. |
+| `Context::fetch_cell_with_signal`, `cells::Stub::fetch_with_signal`, `rpc_with_signal`, `call_with_signal` | Requests the parked writer, so the caller's root returns the abort with the child's identity. The binding still completes its admitted child, and the parent's receipt waits for it, as when the caller is not parked. |
+
+An aborted binding call reports an ambiguous outcome to its caller, although
+the child itself continues. Reconcile it as any other unknown outcome.
+
+### Request streams
+
+A shared request body produced by `Request::with_byte_stream` is read by the
+call that sends it. The call reads inside the invocation with the writer held
+and before its source proof, so that proof covers every write the producer
+made. The body is bounded by the source checkpoint bound less the request's
+route, method, URL and headers, and by the original deadline.
+
+- `Context::fetch`, `service::Fetcher::fetch` and cell fetch bindings
+  materialize their bodies. Assets drop a body without reading it, as before.
+- A body over its bound refuses with `Overloaded`. A body still unfinished at
+  the deadline fails with `DeadlineExceeded`. Neither sends any request byte.
+- A cell fetch binding reserves its child ordinal when called, so child
+  identities keep the program order of the calls.
+- `wait_until_byte_stream` registers the producer as joined invocation work:
+  it holds the writer while it runs, and the command finishes only after it
+  does. Its failure reaches the stream's consumer, as on Fleet.
+- `write_stream_chunk` and `finish_stream` await no Fleet output gate. A
+  shared stream's bytes leave only behind the invocation's own proof: the
+  source proof of a request or the receipt of a response.
+
+### Streamed responses
+
+Decided on 2026-12-01. A shared fetch handler may return a streamed response.
+Before encoding the receipt, the invocation drains the body into it, within
+the cell's result bound and the invocation's original deadline. No byte leaves
+before the receipt, so a client receives the complete body only after the
+whole invocation is proven.
+
+| Outcome | Result |
+| --- | --- |
+| Body fits the result bound by the deadline | The receipt carries it as a buffered body; replay returns the same bytes. |
+| Body over the result bound | The invocation fails with `CommandFailure::Overloaded`. |
+| Body unfinished at the original deadline | The invocation fails with `RuntimeError::DeadlineExceeded`. |
+| Stream error | The invocation fails with that error. |
+
+A failure fails the invocation, not only its response. The bounded body
+collectors from [#211](https://github.com/crabbuild/cellar/pull/211) and
+[#212](https://github.com/crabbuild/cellar/pull/212) refuse the call that
+collects, and here that caller is the invocation itself. A buffered response
+over the result bound already fails it. Private writes since the last proven
+checkpoint roll back, and no partial or substituted response is committed.
+
+Server-sent events and other long-lived streams remain unsupported on shared
+groups: they need a session owner that outlives the invocation, as WebSocket
+sessions have. Until that follow-up lands, such a stream fails at its deadline.
 
 ## Qualification
 
@@ -82,3 +157,16 @@ and both durability minima. They cover writer exclusion across a pending wait,
 dropped-future joins, nested and constructor ordering, failure retirement, and
 rewritten bodies whose handlers read and write storage. Formal case 12 also
 needs the CG17-08 lifecycle matrix and a complete coverage ledger.
+
+Increment 2 adds owning unit tests for unreferenced work and the bounded
+request collector, and the native RF3 test
+`shared_abort_timers_and_streams_stay_inside_their_invocation` in both image
+modes and both durability minima. It covers:
+
+- an abort ending a parked HTTP call while another invocation holds the writer;
+- an abort ending a parked binding call while its admitted child still
+  commits;
+- timers that never fire after their root returns;
+- request streams under and over the checkpoint bound;
+- drained streamed and rewritten responses;
+- responses over the result bound and past the deadline.
