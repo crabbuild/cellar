@@ -34,8 +34,8 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ### CG-17 shared-group abort timers and streams, auxiliary increment 2
 
-Source: commit `25b3d533b` on branch `claude/cg17-aux-streams`, based on main
-`4135487d6`.
+Source: commit `25b3d533b` of [#256](https://github.com/crabbuild/cellar/pull/256),
+based on main `4135487d6`.
 This delivers increment 2 of the [auxiliary API design](auxiliary-apis.md),
 with the user's 2026-12-01 decision on streamed responses. **It is a component
 delivery toward formal case 12, not acceptance of that case or of any family.**

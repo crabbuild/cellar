@@ -8,7 +8,8 @@ Status: design for CG17-07 and formal case 12,
 `primitives_stateless_bindings_and_ephemeral_resources`. Increment 1 is delivered
 in [#229](https://github.com/crabbuild/cellar/pull/229); see its
 [checkpoint](progress.md#shared-group-critical-sections-and-html-rewriting--2026-11-29).
-Increment 2, abort timers and streams, is delivered; see its
+Increment 2, abort timers and streams, is delivered in
+[#256](https://github.com/crabbuild/cellar/pull/256); see its
 [checkpoint](progress.md#cg-17-shared-group-abort-timers-and-streams-auxiliary-increment-2).
 No increment qualifies the formal case or any complete primitive family.
 Ordinary Fleet behavior is unchanged.
