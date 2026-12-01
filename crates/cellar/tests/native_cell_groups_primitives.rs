@@ -26,6 +26,8 @@ mod dispatch_reply;
 
 #[path = "support/cell_group_primitive_acceptance.rs"]
 mod acceptance;
+#[path = "support/cell_group_primitive_evidence.rs"]
+mod evidence;
 
 /// The validator's negative suite. Lowering it requires reviewing case 31.
 const COVERAGE_REJECTION_TESTS: usize = 15;
@@ -82,6 +84,131 @@ fn primitive_acceptance_oracles_refuse_zero_skipped_or_failed_selections() -> Re
             "accepted {summary:?}"
         );
     }
+    Ok(())
+}
+
+/// The evidence library's artifacts must satisfy the independent per-run
+/// check. The run context, processes and outcomes here are synthetic: this
+/// qualifies the format a driver emits, never a primitive or a runtime.
+#[test]
+#[allow(clippy::disallowed_methods)] // Writes a temporary report directory.
+fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("runs/0");
+    std::fs::create_dir_all(&directory)?;
+    let case = "primitives_leader_loss_quorum_refusal_and_restart";
+    let configuration = evidence::Configuration {
+        backend: "cell-group-raft".into(),
+        feature: "native".into(),
+        image: "materialized".into(),
+        namespace: "managed".into(),
+        minimum: "quorum".into(),
+        occupancy: 1,
+        path: "sdk".into(),
+        provider: "none".into(),
+    };
+    let voter = evidence::sha256(b"synthetic voter");
+    let processes: Vec<_> = (1..=4)
+        .map(|n| evidence::Process {
+            id: format!("{n:064x}"),
+            disk: format!("disk-{n}"),
+            cgroup: format!("cgroup-{n}"),
+            cpu_millis: 1000,
+            memory_bytes: 1 << 30,
+            voter_sha256: voter.clone(),
+        })
+        .collect();
+    let faults = [
+        "follower-caught-up",
+        "leader-killed",
+        "quorum-refused",
+        "retained-restart",
+        "voter-replaced",
+    ];
+    let mut context = evidence::RunContext {
+        format: 1,
+        cell: String::new(),
+        entry: "cell-storage".into(),
+        scenario: "leader".into(),
+        case: case.into(),
+        source_revision: "f".repeat(40),
+        configuration,
+        faults: faults.iter().map(|fault| (*fault).to_owned()).collect(),
+        binaries: ["application", "cli", "test", "voter"]
+            .into_iter()
+            .map(|role| (role.to_owned(), evidence::sha256(role.as_bytes())))
+            .collect(),
+        processes,
+        artifact_prefix: "runs/0".into(),
+    };
+    context.binaries.insert("voter".into(), voter);
+    context.cell = context.derived_cell();
+    let ids: Vec<String> = context.processes.iter().map(|p| p.id.clone()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let fill = |evidence: &mut evidence::Evidence, skip: usize| -> Result<()> {
+        evidence.group("range-a/initial", &ids[..3], 1)?;
+        evidence.group("range-b/initial", &ids[1..], 1)?;
+        for fault in faults {
+            evidence.event(fault, &ids[..1])?;
+        }
+        let symbols = evidence::inventory_symbols("cell-storage")?;
+        for (number, symbol) in symbols.iter().enumerate().skip(skip) {
+            let kind = if number == 0 {
+                evidence::OutcomeKind::Committed
+            } else {
+                evidence::OutcomeKind::Observed
+            };
+            let outcome = evidence::Outcome::new(kind, symbol.as_bytes(), b"state", None);
+            let proof = if number == 0 { "quorum" } else { "none" };
+            evidence.record(
+                symbol,
+                &format!("op-{number}"),
+                outcome.clone(),
+                outcome,
+                proof,
+                0,
+            )?;
+        }
+        Ok(())
+    };
+    // An incomplete ledger refuses before any artifact can be cited.
+    let incomplete = root.path().join("runs/incomplete");
+    std::fs::create_dir_all(&incomplete)?;
+    let mut partial = evidence::Evidence::open(context.clone(), case, incomplete)?;
+    fill(&mut partial, 1)?;
+    ensure!(
+        partial.seal().is_err(),
+        "an incomplete ledger produced evidence"
+    );
+
+    let mut complete = evidence::Evidence::open(context.clone(), case, directory)?;
+    fill(&mut complete, 0)?;
+    let marker = complete.seal()?;
+    std::fs::write(
+        root.path().join("context.json"),
+        serde_json::to_vec(&context)?,
+    )?;
+    std::fs::write(
+        root.path().join("output.log"),
+        format!("running 1 test\n{}\n", marker.line()?),
+    )?;
+    let root_path = root.path().to_str().context("temporary root path")?;
+    let checked: serde_json::Value = serde_json::from_str(&acceptance::python(&[
+        "tools/multi-raft/primitive_coverage.py",
+        "check-run",
+        "--root",
+        root_path,
+        "--context",
+        &format!("{root_path}/context.json"),
+        "--output",
+        &format!("{root_path}/output.log"),
+    ])?)?;
+    ensure!(
+        checked["cell"] == context.cell.as_str()
+            && checked["records"].as_u64()
+                == Some(evidence::inventory_symbols("cell-storage")?.len() as u64),
+        "unexpected run check result: {checked}"
+    );
     Ok(())
 }
 

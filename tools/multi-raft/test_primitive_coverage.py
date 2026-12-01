@@ -635,5 +635,86 @@ for crate, doc in docs.items():
                 self.assertEqual(coverage.rustdoc_loader(scratch / "out")(mode)["cellar"]["root"], self.cellar.root)
 
 
+class RunCheckTests(unittest.TestCase):
+    """One synthetic run's artifacts; this checks the format, never a runtime."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="cellar-primitive-run-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        package = coverage.ROOT / coverage.PACKAGE
+        tasks = json.loads((package / "tasks.json").read_bytes())["tasks"]
+        cases = {case["name"] for task in tasks if task["id"] == "CG-17" for case in task["test_cases"]}
+        contracts = {name: (package / name).read_bytes() for name in coverage.CONTRACTS}
+        expected = coverage.cells(coverage.load_contracts(contracts, cases))
+        self.cell, (self.entry, self.scenario, case, self.config, faults) = next(
+            (cell, value) for cell, value in expected
+            if value[0]["state"] == "replicated" and value[1] == "leader"
+            and value[3]["backend"] == "cell-group-raft" and value[0]["family"] not in ("payload", "filesystem", "container"))
+        self.revision = "d" * 40
+        voter = "e" * 64
+        processes = [{"id": f"{n:064x}", "disk": f"disk-{n}", "cgroup": f"cgroup-{n}", "cpu_millis": 1000,
+                      "memory_bytes": 1024**3, "voter_sha256": voter} for n in range(1, 5)]
+        ids = [process["id"] for process in processes]
+        self.context = {"format": 1, "cell": self.cell, "entry": self.entry["id"], "scenario": self.scenario,
+                        "case": case, "source_revision": self.revision, "configuration": self.config,
+                        "faults": sorted(faults), "processes": processes, "artifact_prefix": "runs/0",
+                        "binaries": {"application": "a" * 64, "cli": "b" * 64, "test": "c" * 64, "voter": voter}}
+        header = {"format": 1, "source_revision": self.revision, "case": case, "configuration": self.config}
+        self.observations = {**header, "binaries": self.context["binaries"], "processes": processes,
+                             "groups": [{"history": "range-a", "voters": ids[:3], "cells": self.config["occupancy"]},
+                                        {"history": "range-b", "voters": ids[1:], "cells": self.config["occupancy"]}],
+                             "events": [{"sequence": n, "kind": kind, "subjects": ids[:1]}
+                                        for n, kind in enumerate(sorted(faults), 1)]}
+        records = []
+        for number, symbol in enumerate(self.entry["symbols"]):
+            error = self.entry["refusals"].get(symbol)
+            durable = number == 0 and error is None
+            outcome = {"outcome": "refused" if error else "committed" if durable else "observed",
+                       "result_sha256": "1" * 64, "state_sha256": "2" * 64, "error_code": error}
+            records.append({"symbol": symbol, "identity": f"op-{number}", "expected": outcome, "observed": outcome,
+                            "proof": self.config["minimum"] if durable else "none", "duplicate_commits": 0})
+        self.ledger = {**header, "records": records, "payloads": []}
+
+    def check(self, marker=None):
+        directory = self.root / self.context["artifact_prefix"]
+        directory.mkdir(parents=True, exist_ok=True)
+        observed = json.dumps(self.observations).encode()
+        recorded = json.dumps(self.ledger).encode()
+        (directory / "observations.json").write_bytes(observed)
+        (directory / "ledger.json").write_bytes(recorded)
+        marker = marker or {"cell": self.cell, "source_revision": self.revision, "configuration": self.config,
+                            "observations_sha256": coverage.sha(observed), "ledger_sha256": coverage.sha(recorded)}
+        (self.root / "context.json").write_text(json.dumps(self.context))
+        (self.root / "output.log").write_text(f"running 1 test\ncellar_primitive_evidence {json.dumps(marker)}\n")
+        return coverage.check_run(self.root, self.root / "context.json", self.root / "output.log")
+
+    def test_complete_run_passes(self):
+        result = self.check()
+        self.assertEqual((result["cell"], result["records"]), (self.cell, len(self.entry["symbols"])))
+
+    def test_omitted_operation_refuses(self):
+        self.ledger["records"].pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "omits or substitutes"):
+            self.check()
+
+    def test_marker_must_bind_the_written_artifacts(self):
+        marker = {"cell": self.cell, "source_revision": self.revision, "configuration": self.config,
+                  "observations_sha256": "0" * 64, "ledger_sha256": "0" * 64}
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks matching"):
+            self.check(marker)
+
+    def test_mislabeled_context_refuses(self):
+        self.context["scenario"] = "retry"
+        with self.assertRaisesRegex(coverage.CoverageError, "mislabels"):
+            self.check()
+
+    def test_observed_processes_must_be_the_runners(self):
+        self.observations["processes"] = copy.deepcopy(self.observations["processes"])
+        self.observations["processes"][0]["cgroup"] = "elsewhere"
+        with self.assertRaisesRegex(coverage.CoverageError, "differ from the runner"):
+            self.check()
+
+
 if __name__ == "__main__":
     unittest.main()
