@@ -331,7 +331,6 @@ async fn shared_assets_refuse_foreign_schema_binding_generation_and_shutdown() -
                         content_type: None,
                     },
                 )]),
-                ..Default::default()
             };
             let bytes = serde_json::to_vec(&index)?;
             let reference = AssetManifestRef {
