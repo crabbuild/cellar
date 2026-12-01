@@ -15,6 +15,7 @@ use cellar::sdk::{
 };
 use cellar_guest::{
     operations::{self, State},
+    shared::{self, RpcRegistration, SharedCell},
     values,
 };
 use futures_util::{stream::FuturesUnordered, Future, StreamExt};
@@ -84,6 +85,10 @@ pub struct Source {
     pub(crate) events: Vec<EventKind>,
     pub(crate) cell_events: std::collections::BTreeMap<String, Vec<EventKind>>,
     pub(crate) rpc: Catalog,
+    /// Typed RPC registrations in call order, replayed into the shared-group
+    /// Registry so that both catalogs hold the same contracts.
+    rpc_registrations: Vec<RpcRegistration>,
+    shared: std::collections::BTreeMap<String, SharedCell>,
 }
 
 impl Source {
@@ -109,6 +114,8 @@ impl Source {
             events: Vec::new(),
             cell_events: Default::default(),
             rpc: Catalog::new(),
+            rpc_registrations: Vec::new(),
+            shared: Default::default(),
         }
     }
 
@@ -164,7 +171,12 @@ impl Source {
     /// Declare a service without requiring an HTTP handler. The native catalog
     /// validates requests before the lazy JavaScript business constructor runs.
     pub fn cell_rpc(mut self, class: &str, service: &str, contract: Arc<Contract>) -> Result<Self> {
-        self.rpc.register(class, service, contract)?;
+        self.rpc.register(class, service, contract.clone())?;
+        self.rpc_registrations.push(RpcRegistration::Service {
+            class: class.into(),
+            service: service.into(),
+            contract,
+        });
         if !self.classes.iter().any(|name| name == class) {
             self.classes.push(class.into());
             self.cell_events.insert(class.into(), Vec::new());
@@ -174,8 +186,92 @@ impl Source {
 
     /// Include a consumer contract without declaring a provider class.
     pub fn rpc_contract(mut self, contract: Arc<Contract>) -> Result<Self> {
-        self.rpc.add_contract(contract)?;
+        self.rpc.add_contract(contract.clone())?;
+        self.rpc_registrations
+            .push(RpcRegistration::Contract(contract));
         Ok(self)
+    }
+
+    /// Serve a registered class from a shared-group Raft namespace. Register
+    /// its events first: they select the class's fetch, callback and WebSocket
+    /// commands. A source with shared classes declares no Fleet classes, and
+    /// the Workers profile, sandboxes and containers are unavailable to it.
+    pub fn shared_cell(mut self, class: &str, declaration: SharedCell) -> Result<Self> {
+        ensure!(
+            self.classes.iter().any(|name| name == class),
+            "shared cell class must be registered first"
+        );
+        ensure!(
+            !self.shared.contains_key(class),
+            "duplicate shared cell class"
+        );
+        self.shared.insert(class.into(), declaration);
+        Ok(self)
+    }
+
+    /// The declared shared classes with the events each registered.
+    fn shared_classes(&self) -> Result<Vec<shared::Class<'_>>> {
+        self.shared
+            .iter()
+            .map(|(name, declaration)| {
+                let mut events = shared::Events {
+                    rpc: self.rpc.classes().any(|class| class == name),
+                    ..Default::default()
+                };
+                for event in self.cell_events.get(name).into_iter().flatten() {
+                    match event {
+                        EventKind::Fetch => events.fetch = true,
+                        EventKind::Alarm => events.alarm = true,
+                        EventKind::WebSocketOpen => events.websocket_open = true,
+                        EventKind::WebSocketMessage => events.websocket_message = true,
+                        EventKind::WebSocketClose => events.websocket_close = true,
+                        // A shared class declares each operation in advance;
+                        // untyped cell RPC dispatches any method name.
+                        EventKind::CellRpc
+                        | EventKind::WorkerRpc
+                        | EventKind::Queue
+                        | EventKind::Scheduled => anyhow::bail!(
+                            "shared cell {name} cannot register {} handlers",
+                            event.name()
+                        ),
+                    }
+                }
+                Ok(shared::Class {
+                    name,
+                    declaration,
+                    events,
+                    filesystem: self.filesystems.get(name).copied(),
+                })
+            })
+            .collect()
+    }
+
+    fn validate_shared(&self) -> Result<()> {
+        if self.shared.is_empty() {
+            return Ok(());
+        }
+        // Both lifetimes drive work through `wait_until`, which a shared
+        // command refuses outside Workflow turns.
+        ensure!(
+            !self.workers_lifetimes && !self.workers_http_streams,
+            "the Workers profile is unavailable to shared-group cells"
+        );
+        ensure!(
+            self.sandbox_executors.is_empty(),
+            "sandbox execution classes are unavailable with shared-group cells"
+        );
+        // In shared mode every class a deployment names must be a Raft cell
+        // class, so a Fleet class beside a shared one could never serve.
+        for class in &self.classes {
+            ensure!(
+                self.shared.contains_key(class),
+                "a source with shared-group cells cannot declare Fleet class {class}"
+            );
+        }
+        for class in self.shared_classes()? {
+            shared::definition(&class, shared::Backend::JavaScriptV8)?;
+        }
+        Ok(())
     }
 
     /// Set application-level handlers, such as ingress fetches or queue batches.
@@ -302,7 +398,7 @@ impl Source {
                 "duplicate or empty JavaScript class"
             );
         }
-        Ok(())
+        self.validate_shared()
     }
 }
 
@@ -311,15 +407,64 @@ pub struct JavaScriptApplication {
     pub(crate) runtime: Arc<Runtime>,
     source: Arc<Source>,
     rpc_sessions: Arc<crate::rpc_sessions::Registry>,
+    /// Shared-group classes and their configuration admission. Cells and the
+    /// application handler that the Registry owns use a proxy without it, so
+    /// the Registry never owns itself.
+    raft: Option<Arc<cellar::sdk::Registry>>,
 }
 
 impl JavaScriptApplication {
-    pub(crate) fn new(runtime: Arc<Runtime>, source: Source) -> Self {
-        Self {
+    pub(crate) fn new(
+        runtime: Arc<Runtime>,
+        source: Source,
+        backend: shared::Backend,
+    ) -> Result<Self> {
+        let proxy = Arc::new(Self {
             runtime,
             source: Arc::new(source),
             rpc_sessions: Default::default(),
-        }
+            raft: None,
+        });
+        let raft = if proxy.source.shared.is_empty() {
+            None
+        } else {
+            let cells = proxy.clone();
+            let factory: shared::Factory =
+                Arc::new(move |_, identity| Self::cell(cells.clone(), identity, true));
+            let handler = proxy.clone();
+            Some(Arc::new(shared::registry(
+                backend,
+                proxy.source.shared_classes()?,
+                &proxy.source.rpc_registrations,
+                move |context, invocation| handler.clone().invoke(context, invocation),
+                factory,
+            )?))
+        };
+        Ok(Self {
+            runtime: proxy.runtime.clone(),
+            source: proxy.source.clone(),
+            rpc_sessions: proxy.rpc_sessions.clone(),
+            raft,
+        })
+    }
+
+    fn cell(
+        application: Arc<Self>,
+        identity: &CellIdentity,
+        shared: bool,
+    ) -> Result<Arc<dyn Cell>> {
+        ensure!(
+            application.source.classes.contains(&identity.class)
+                && application.source.shared.contains_key(&identity.class) == shared,
+            "unknown JavaScript cell class"
+        );
+        Ok(Arc::new(JavaScriptCell {
+            object: application.runtime.id()?,
+            application,
+            class: identity.class.clone(),
+            life: Arc::new(AtomicBool::new(true)),
+            shared,
+        }))
     }
 
     /// Completes when the engine stops. Pass this to `Host::run_until` so a
@@ -604,6 +749,30 @@ impl JavaScriptApplication {
                 "JavaScript runtime is closed"
             );
             match event {
+                // Shared cells refuse operations without a shared-group owner, and a
+                // dial whose class cannot handle the session's first (open) event.
+                Event::Operation {
+                    id,
+                    name,
+                    synchronous,
+                    ..
+                } if state.shared
+                    && (shared::refuses(&name)
+                        || (name == "websocket.connect"
+                            && !self.source.supports(class.as_deref(), "websocket_open"))) =>
+                {
+                    // Refused before dispatch, so this operation affected nothing.
+                    self.runtime.respond(
+                        invocation,
+                        id,
+                        cellar_guest::failure::result(
+                            &name,
+                            Err(anyhow::Error::new(cellar_guest::failure::SharedRefusal)),
+                            self.runtime.options.max_value_bytes,
+                        )?,
+                        synchronous,
+                    )?;
+                }
                 Event::Operation {
                     id,
                     name,
@@ -1037,32 +1206,54 @@ impl Application for JavaScriptApplication {
         Some(&self.source.rpc)
     }
 
+    fn uses_raft_primitives(&self) -> bool {
+        self.raft
+            .as_deref()
+            .is_some_and(Application::uses_raft_primitives)
+    }
+
+    fn raft_event_definitions(&self) -> &[cellar::sdk::event_stream::Definition] {
+        self.raft
+            .as_deref()
+            .map_or(&[], Application::raft_event_definitions)
+    }
+
+    fn resolve_raft_class(
+        &self,
+        class: &str,
+    ) -> std::result::Result<Arc<cellar::sdk::RaftClass>, cellar::sdk::RegistrationError> {
+        match &self.raft {
+            Some(registry) => registry.resolve_raft_class(class),
+            None if self.supports_cell(class) => Err(
+                cellar::sdk::RegistrationError::UnsupportedFactory(class.into()),
+            ),
+            None => Err(cellar::sdk::RegistrationError::UnknownClass(class.into())),
+        }
+    }
+
     fn validate_configuration(
         &self,
         options: &cellar::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
-        ensure!(
-            options.queue_consumers.is_empty() || self.source.supports(None, "queue"),
-            "JavaScript queue consumers require a declared queue handler"
-        );
-        for class in &options.do_classes {
-            ensure!(
-                cellar::deploy::is_reserved_class(class)
-                    || self.supports_cell(class)
-                    || self.sandbox_executor(class).is_some(),
-                "JavaScript deployment names an unregistered cell class"
-            );
+        self.check_configuration(options)?;
+        match &self.raft {
+            Some(registry) => registry.validate_configuration(options),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn validate_deployment(&self, deployment: &cellar::fleet::LoadedDeployment) -> Result<()> {
-        self.validate_configuration(&deployment.options)?;
+        // The Registry admits its own configuration: validating its options
+        // first would install a digest without the deployment's services.
+        self.check_configuration(&deployment.options)?;
         ensure!(
             deployment.crons.is_empty() || self.source.supports(None, "scheduled"),
             "JavaScript cron declarations require a declared scheduled handler"
         );
-        Ok(())
+        match &self.raft {
+            Some(registry) => registry.validate_deployment(deployment),
+            None => Ok(()),
+        }
     }
 
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
@@ -1111,25 +1302,44 @@ impl Application for JavaScriptApplication {
         self.source.filesystems.get(class).copied()
     }
 
+    /// Fleet classes only. Provisioning refuses a class that reports both a
+    /// Fleet factory and a Raft definition.
     fn supports_cell(&self, class: &str) -> bool {
         self.source.classes.iter().any(|name| name == class)
+            && !self.source.shared.contains_key(class)
     }
 
     fn create_cell(&self, _context: Context, identity: &CellIdentity) -> Result<Arc<dyn Cell>> {
-        ensure!(
-            self.supports_cell(&identity.class),
-            "unknown JavaScript cell class"
-        );
-        Ok(Arc::new(JavaScriptCell {
-            application: Arc::new(Self {
+        Self::cell(
+            Arc::new(Self {
                 runtime: self.runtime.clone(),
                 source: self.source.clone(),
                 rpc_sessions: self.rpc_sessions.clone(),
+                raft: None,
             }),
-            object: self.runtime.id()?,
-            class: identity.class.clone(),
-            life: Arc::new(AtomicBool::new(true)),
-        }))
+            identity,
+            false,
+        )
+    }
+}
+
+impl JavaScriptApplication {
+    /// Validate application-level handlers and the classes a deployment names.
+    fn check_configuration(&self, options: &cellar::engine_api::WorkerConfigOptions) -> Result<()> {
+        ensure!(
+            options.queue_consumers.is_empty() || self.source.supports(None, "queue"),
+            "JavaScript queue consumers require a declared queue handler"
+        );
+        for class in &options.do_classes {
+            ensure!(
+                cellar::deploy::is_reserved_class(class)
+                    || self.supports_cell(class)
+                    || self.source.shared.contains_key(class)
+                    || self.sandbox_executor(class).is_some(),
+                "JavaScript deployment names an unregistered cell class"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1139,6 +1349,9 @@ struct JavaScriptCell {
     object: u64,
     class: String,
     life: Life,
+    /// Created by the shared-group Registry; its invocations refuse operations
+    /// that have no shared-group owner.
+    shared: bool,
 }
 
 impl Drop for JavaScriptCell {
@@ -1160,6 +1373,7 @@ impl Cell for JavaScriptCell {
                         transport: Default::default(),
                         queue: None,
                         scheduled: None,
+                        shared: self.shared,
                         ..Default::default()
                     },
                 )

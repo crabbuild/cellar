@@ -291,6 +291,25 @@ effects. Wrapping an arbitrary backend error with it would incorrectly claim
 `not_committed`. Adapter-level refusals such as expired contexts are handled by
 the owning adapter; see its guide for that additional error contract.
 
+## Shared-group cells
+
+[shared.rs](shared.rs) turns an adapter's `SharedCell` declaration and the
+events a class registered into a `RaftClass`, and composes the adapter's
+internal `Registry`. The Registry owns configuration admission, so a language
+class receives the admitted configuration digest, and with it its route, as a
+Rust cell does. The class's voting identity binds the backend, the bridge
+format, the declared schema and the initializer SQL, not the application code.
+
+`shared::refuses` names the operations a shared cell must refuse before
+dispatch: the Workers profile, containers, sandboxes and early response heads.
+Adapters reply with `failure::SharedRefusal`, which the envelope reports as
+`UnsupportedCapability/not_committed`. The envelope also reports a native
+`UnsupportedCapability` from an invocation-local operation (`websocket.*`,
+`response.*`, `storage.*`, `alarm.*`, `request.body.*`) as `not_committed`,
+because shared-group refusals happen at entry; binding operations keep their
+classification, since a child's refusal can follow committed work. See the
+[design](../../docs/design/multi-raft/cell-groups/language-adapters.md).
+
 ## Find the implementation and tests
 
 | File | Responsibility |
@@ -304,6 +323,8 @@ the owning adapter; see its guide for that additional error contract.
 | [storage.rs](storage.rs) | Checked batch validation and one-transaction application. |
 | [values.rs](values.rs) | Buffered HTTP conversion, byte accounting, JSON depth, and queue body conversion. |
 | [failure.rs](failure.rs) | Bounded reply encoding, error classification, and failure-provenance tests. |
+| [shared.rs](shared.rs) | Shared-group class derivation, the adapters' internal Registry and shared-cell refusals. |
+| [shared_tests.rs](shared_tests.rs) | Schema identity, declaration refusals and configured admission. |
 | [values_tests.rs](values_tests.rs) | Exact body/header boundaries and response-stream cleanup tests. |
 
 Run the shared boundary tests from the repository root under the build rules in

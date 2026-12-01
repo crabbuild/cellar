@@ -401,6 +401,7 @@ struct Close(Arc<Runtime>, StopReason);
 // runs. Node owns its framed transport admission independently.
 const COMPLETION_BYTES: usize = 128;
 
+#[derive(Clone, Copy)]
 enum EngineBackend {
     #[cfg(feature = "embed")]
     Embedded,
@@ -415,6 +416,17 @@ impl EngineBackend {
             Self::Embedded => COMPLETION_BYTES,
             #[cfg(feature = "node")]
             Self::Node => 0,
+        }
+    }
+
+    /// The backend joins a shared class's voting identity: V8 and Node voters
+    /// never serve one namespace together.
+    fn shared(self) -> cellar_guest::shared::Backend {
+        match self {
+            #[cfg(feature = "embed")]
+            Self::Embedded => cellar_guest::shared::Backend::JavaScriptV8,
+            #[cfg(feature = "node")]
+            Self::Node => cellar_guest::shared::Backend::JavaScriptNode,
         }
     }
 }
@@ -516,7 +528,8 @@ fn run_with<T>(
 
         let close = Close(runtime.clone(), StopReason::Shutdown);
         let result = match startup.recv() {
-            Ok(Ok(())) => host(Arc::new(JavaScriptApplication::new(runtime, source))),
+            Ok(Ok(())) => JavaScriptApplication::new(runtime, source, backend.shared())
+                .and_then(|application| host(Arc::new(application))),
             _ => Err(anyhow::anyhow!(
                 "JavaScript application initialization failed"
             )),

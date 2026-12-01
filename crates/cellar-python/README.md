@@ -362,6 +362,35 @@ strings; byte bodies use `{"$bytes": "BASE64"}`; structured bodies must be
 JSON-representable. JSON integers must fit signed or unsigned 64 bits. NaN,
 infinity, non-string object keys, and nesting deeper than 64 are rejected.
 
+## Shared-group cells
+
+A class can run on a shared-group Raft namespace instead of a Fleet activation.
+Register its events, then declare it shared:
+
+```rust
+use cellar_python::{EventKind, SharedCell, Source};
+
+let source = Source::new(include_str!("app.py"), "app.py")
+    .cell_events("Counter", [EventKind::Fetch, EventKind::Alarm])
+    .shared_cell("Counter", SharedCell {
+        schema_version: 1,
+        schema_digest: COUNTER_SCHEMA, // nonzero; change it with the schema
+        initializer: "CREATE TABLE visits(id INTEGER PRIMARY KEY);".into(),
+    })?;
+```
+
+The adapter derives the class's Raft definition from its events, as the
+[JavaScript adapter](../cellar-javascript/README.md#shared-group-cells) does,
+and binds the Python backend into the class's voting identity. Only the group
+leader runs Python for a shared cell; followers apply the committed image. A
+source with shared classes declares no Fleet classes or sandbox executors, and
+a shared class registers only `Fetch`, `Alarm`, WebSocket events and typed RPC
+services. Operations without a shared-group owner refuse before any effect with
+`UnsupportedCapability`: containers, sandboxes, streamed or early response
+heads, polled WebSockets and dials from a class without `WebSocketOpen`. Accept
+sockets with `accept(hibernating=True)`. See the
+[design](../../docs/design/multi-raft/cell-groups/language-adapters.md).
+
 ## Read snapshots with fewer bridge calls
 
 Choose reads based on when the handler needs the data:
@@ -470,14 +499,17 @@ retry submitted mutations.
 | --- | --- | --- |
 | `ValidationError`, `ContextMismatch`, `ContextExpired`, `NotSubmitted`, or a pre-dispatch admission refusal | `not_committed` for the refused operation | Correct the request/context or reconsider admission. |
 | `Conflict` | `not_committed` for this batch | Read fresh state before recomputing. |
+| `UnsupportedCapability` on a shared-group cell | `not_committed` for the refused operation | The operation has no shared-group owner; see [shared-group cells](#shared-group-cells). |
+| `Overloaded` from WebSocket staging on a shared-group cell | `not_committed` for the refused frame | Send less output in this invocation. |
 | `Overloaded` from a submitted native call | `unknown` | A callee may have committed before a nested refusal; reconcile. |
 | `OwnershipLost` or `Ambiguous` | `unknown` | Do not infer rollback or blindly replay the mutation. |
 | `HostError` for an otherwise unclassified known read | `unknown` | No usable result; retry only according to the read's deadline/policy. |
 | `asyncio.CancelledError` | Cancellation, not a commit verdict | Propagate cancellation; previously acknowledged writes remain committed. |
 
-Import `ValidationError`, `Overloaded`, `Ambiguous`, `OwnershipLost`, or
-`Conflict` to catch those specific SDK exceptions. A failed durability proof can
-reset the activation; reads during cleanup may be refused until recovery ends.
+Import `ValidationError`, `Overloaded`, `Ambiguous`, `OwnershipLost`,
+`Conflict` or `UnsupportedCapability` to catch those specific SDK exceptions. A
+failed durability proof can reset the activation; reads during cleanup may be
+refused until recovery ends.
 Repeating a known read within its original deadline does not justify repeating
 an uncertain business mutation.
 
