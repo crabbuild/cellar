@@ -176,9 +176,12 @@ oracles, including deliberately corrupted evidence. Run them individually with
 
 `cell_group_disaster.py` owns CG-13's `rustfs_disaster` profile: its frozen plan,
 an independent verifier for retained scenario evidence and the profile report
-that `plan.py` accepts. It never provisions, signals or deletes anything. Its
-scenario drivers are not delivered yet, so `preflight` validates the complete
-plan and then refuses before any Engine call. No run of this profile exists.
+that `plan.py` accepts. It never provisions, signals or deletes anything. The
+six [scenario drivers](../../docs/design/multi-raft/cell-groups/rustfs-disaster-drivers.md)
+run on a development-only native platform, whose runs never count as evidence.
+The three unmanaged drivers also deploy on Docker. The managed drivers still
+lack their Docker replacement engine, so `preflight` validates the complete plan
+and then refuses before any Engine call. No campaign run of this profile exists.
 
 ### Plan
 
@@ -188,8 +191,8 @@ fresh deployment with its own owner, run label and /24 network:
 | Scenario | Namespace | Topology when fenced |
 | --- | --- | --- |
 | `managed-reclaimed`, `unmanaged-reclaimed` | managed / unmanaged | Stable groups after log reclamation |
-| `managed-unpublished`, `unmanaged-unpublished` | managed / unmanaged | Split admitted and sealed, not published |
-| `managed-published`, `unmanaged-published` | managed / unmanaged | Split published, with child S3 tails |
+| `managed-unpublished`, `unmanaged-unpublished` | managed / unmanaged | Split admitted and seal-authorized, not published |
+| `managed-published`, `unmanaged-published` | managed / unmanaged | Split published and retired; the children serve the load |
 
 The frozen profile gives 256 cells (`Counter:c00000` onward) in four groups of
 64 on five nodes, RF3 per group. Each group is a contiguous run in routing order:
@@ -277,6 +280,6 @@ metadata of an archive-backed seed through a live peer. `peer_seed_bytes` sums
 it over every new voter; a zero-quorum restore has no peer source, so it must
 stay zero. The driver increment must still bind the authority witness to the
 sole launcher's durable journal before any run can count. Remaining CG-13 work:
-managed and unmanaged scenario drivers at this scale, then the six-cohort run on
-a host with enough CPU and memory. The CG-13 evidence record needs the six exact
+the managed drivers' Docker replacement engine, then the six-cohort run on a
+host with enough CPU and memory. The CG-13 evidence record needs the six exact
 case gates and this report at one source revision.

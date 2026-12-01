@@ -160,7 +160,9 @@ class NativePlatform:
         return hashlib.sha256(f'native-development-host/{generation}'.encode()).hexdigest()[:32]
 
     def managed_address(self, generation, slot):
-        base, api = 17000 + 10 * slot, 28080 + slot
+        # Each generation binds its own ports, so a replacement never races a
+        # fenced voter's sockets.
+        base, api = 17000 + 100 * generation + 10 * slot, 28080 + 10 * generation + slot
         return {'host': '127.0.0.1', 'peer_ports': [base, base + 1, base + 2], 'api_port': api,
                 'endpoint': f'http://127.0.0.1:{api}'}
 
@@ -284,7 +286,11 @@ def main():
             scenario.save()
             platform.close(directory)
         return
-    unmanaged.Scenario(context, platform).run()
+    if spec['namespace'] == 'managed':
+        import cell_group_disaster_managed as managed
+        managed.ManagedScenario(context, platform).run()
+    else:
+        unmanaged.Scenario(context, platform).run()
     report = disaster.measure_development(directory, cohort, spec, executable)
     report.update(seconds=round(time.monotonic() - started, 1), scenario=spec['name'],
                   note='Development platform run: never campaign or qualification evidence.')
