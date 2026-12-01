@@ -255,6 +255,37 @@ async fn public_value(
     Ok(serde_json::from_str(&body)?)
 }
 
+/// Submit `Emit`, resending only a definite refusal before admission. Such a
+/// refusal did not commit and leaves the client sequence unconsumed, so the
+/// resend keeps the original command identity and exact-replay oracle. An
+/// ambiguous failure keeps its error: a lost reply never proves non-commit.
+async fn emit(cell: &RaftCellHandle, options: &CommandOptions) -> Result<CommandReceipt> {
+    let contract = cell.contract("Emit")?;
+    // Each attempt keeps its own command deadline; only resends are bounded.
+    let resend_until = cellar::asyncrt::mono_ms().saturating_add(TIMEOUT.as_millis() as u64);
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match cell
+            .command(&contract, b"[]".to_vec(), options.clone())
+            .await
+        {
+            Ok(receipt) => return Ok(receipt),
+            Err(error)
+                if !error.ambiguous
+                    && matches!(
+                        *error.cause,
+                        CellDispatchError::Runtime(RuntimeError::Overloaded)
+                    )
+                    && cellar::asyncrt::mono_ms() < resend_until =>
+            {
+                cellar::asyncrt::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+            Err(error) => return Err(anyhow::Error::from(error)),
+        }
+    }
+}
+
 async fn read(cluster: &ManagedCluster, node: usize) -> Result<serde_json::Value> {
     public_value(cluster, node, "events").await
 }
@@ -287,7 +318,7 @@ async fn qualify_host(
     enrollment_only: bool,
 ) -> Result<()> {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::execution_readiness=debug,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::cell_groups::controller::effects=debug")
+        .with_env_filter("cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::execution_readiness=debug,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::cell_groups::controller::effects=debug,cellar::raft::read_refusal=debug,cellar::raft::name_discovery=debug,cellar::raft::startup_election=debug")
         .with_test_writer()
         .try_init();
     for rooted in [false, true] {
@@ -430,12 +461,8 @@ async fn qualify_host(
                 let retry = u64::try_from(cellar::asyncrt::wall_ms())? + 60_000;
                 let options =
                     CommandOptions::new(CommandId::new(ClientId::new([228; 16])?, 1)?, retry);
-                let receipt = cell
-                    .command(&cell.contract("Emit")?, b"[]".to_vec(), options.clone())
-                    .await.context("canonical source emission")?;
-                let replay = cell
-                    .command(&cell.contract("Emit")?, b"[]".to_vec(), options.clone())
-                    .await?;
+                let receipt = emit(&cell, &options).await.context("canonical source emission")?;
+                let replay = emit(&cell, &options).await.context("canonical source replay")?;
                 ensure!(replay.result == receipt.result && replay.id == receipt.id);
                 cellar::asyncrt::timeout(Duration::from_secs(20), async {
                     loop {
@@ -464,9 +491,7 @@ async fn qualify_host(
                 }
                 let leader = managed_fixture::leader(&cluster.hosts, group).await?;
                 let cell = cluster.hosts[leader].cell(history)?;
-                let replay = cell
-                    .command(&cell.contract("Emit")?, b"[]".to_vec(), options)
-                    .await?;
+                let replay = emit(&cell, &options).await.context("retained source replay")?;
                 ensure!(replay.result == receipt.result && replay.id == receipt.id);
                 let counts = cell
                     .query(

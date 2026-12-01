@@ -601,15 +601,23 @@ impl ManagedCluster {
         let mut nodes = Vec::new();
         let mut hosts = Vec::new();
         let mut peers = Vec::new();
+        // Each step names its node, so a bare storage or runtime refusal in a
+        // failed startup still identifies the owner that reported it.
         let startup = async {
             for (i, fixture) in fixtures.iter().enumerate() {
-                nodes.push(fixture.start_node(roots[i].path()).await?);
+                nodes.push(
+                    fixture
+                        .start_node(roots[i].path())
+                        .await
+                        .with_context(|| format!("start node {i}"))?,
+                );
                 let node = nodes
                     .last()
                     .expect("started node retained before Raft setup");
                 let (mut config, services) = fixture
                     .config(node, LogOpenMode::Create, 24 + i as u8)
-                    .await?;
+                    .await
+                    .with_context(|| format!("configure node {i}"))?;
                 if !spares.is_empty() || archives != ArchiveSetup::Disabled {
                     config.shared.checkpoints = Some(checkpoint_limits());
                 }
@@ -626,13 +634,18 @@ impl ManagedCluster {
                 options
             });
                 peers.push(config.peers[0].clone());
-                hosts.push(node.start_raft_cells(config, services).await?);
+                hosts.push(
+                    node.start_raft_cells(config, services)
+                        .await
+                        .with_context(|| format!("start Raft cells on node {i}"))?,
+                );
                 ensure!(
                     hosts
                         .last()
                         .expect("started host retained before inspection")
                         .observe_node(TIMEOUT)
-                        .await?
+                        .await
+                        .with_context(|| format!("observe empty node {i}"))?
                         .node
                         .groups
                         == 0
@@ -661,7 +674,9 @@ impl ManagedCluster {
             ));
             ensure!(f.catalog.read(TIMEOUT).await?.revision() == cut.revision());
             for (i, fixture) in fixtures.iter().enumerate() {
-                admit_capacity(fixture, &hosts[i], &directory, 40 + 2 * i as u8).await?;
+                admit_capacity(fixture, &hosts[i], &directory, 40 + 2 * i as u8)
+                    .await
+                    .with_context(|| format!("admit capacity for node {i}"))?;
             }
             let cut = f.catalog.read(TIMEOUT).await?;
             let reserve_identity = request(60, cut.revision());
@@ -711,13 +726,16 @@ impl ManagedCluster {
                 };
                 f.catalog
                     .publish_managed_first_group(&reserved, &confirmation, TIMEOUT)
-                    .await?
+                    .await
+                    .context("publish the first group")?
             };
             if archives == ArchiveSetup::Initialized && !public_operator {
-                archives::initialize(f, &adapter, history, roots[0].path()).await?;
+                archives::initialize(f, &adapter, history, roots[0].path())
+                    .await
+                    .context("initialize the first group's archive")?;
             }
             let cut = f.catalog.read(TIMEOUT).await?;
-            for host in hosts.iter().take(3) {
+            for (index, host) in hosts.iter().take(3).enumerate() {
                 for fixture in &fixtures {
                     inspect_current(host, fixture.spec.node, cut.revision()).await?;
                 }
@@ -740,7 +758,7 @@ impl ManagedCluster {
                     ensure!(host.observe_node(TIMEOUT).await?.node.groups == 0);
                     ensure!(f.catalog.read(TIMEOUT).await?.revision() == cut.revision());
                 } else {
-                    result?;
+                    result.with_context(|| format!("activate the first group on node {index}"))?;
                 }
             }
             if public_operator {
