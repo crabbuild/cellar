@@ -143,6 +143,10 @@ struct Work {
     limit: usize,
     serial: u64,
     checkpoint: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    // Polled with the referenced work, including while the writer is parked,
+    // but never active: they cannot extend the command or keep its writer.
+    // None once the root callback has returned; nothing outlives it.
+    unreferenced: Option<Vec<HandlerFuture<()>>>,
 }
 
 struct WorkTask {
@@ -324,10 +328,11 @@ impl ActiveCommand {
     }
 
     fn poll_owned_work(&self, cx: &mut TaskContext<'_>, parked_io: bool) -> Result<bool> {
-        let (count, serial) = {
-            let work = self.frame.work.borrow();
-            (work.tasks.len(), work.serial)
-        };
+        let serial = self.frame.work.borrow().serial;
+        // Unreferenced work first: a timer that fires here wakes the owned I/O
+        // it aborts, which this same pass then polls to completion.
+        self.poll_unreferenced(cx, parked_io)?;
+        let count = self.frame.work.borrow().tasks.len();
         for _ in 0..count {
             let Some(mut task) = self.frame.work.borrow_mut().tasks.pop_front() else {
                 break;
@@ -357,6 +362,72 @@ impl ActiveCommand {
             cx.waker().wake_by_ref();
         }
         Ok(work.active != 0)
+    }
+
+    /// Poll without counting as work. In the parked scope a task runs without
+    /// SQLite, so Storage refuses inside it. A failure fails the command, as
+    /// with other framework work.
+    fn poll_unreferenced(&self, cx: &mut TaskContext<'_>, parked_io: bool) -> Result<()> {
+        // Take the list out, so a polled task can schedule another.
+        let Some(mut tasks) = self
+            .frame
+            .work
+            .borrow_mut()
+            .unreferenced
+            .as_mut()
+            .map(std::mem::take)
+        else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        let mut index = 0;
+        while index < tasks.len() {
+            let mut poll = || {
+                Ok(crate::application::consensus::RaftClass::poll_cell_work(
+                    &mut tasks[index],
+                    cx,
+                ))
+            };
+            let polled = if parked_io {
+                self.turn_parked_io(poll)
+            } else {
+                self.turn(|_| poll())
+            };
+            let outcome = match polled {
+                Ok(Poll::Pending) => {
+                    index += 1;
+                    continue;
+                }
+                Ok(Poll::Ready(outcome)) => outcome,
+                Err(error) => Err(error),
+            };
+            // A finished or failed task is never polled again.
+            let dropped = drop_tasks([tasks.swap_remove(index)]);
+            if let Err(error) = outcome.and(dropped) {
+                result = Err(error);
+                break;
+            }
+        }
+        let closed = {
+            let mut work = self.frame.work.borrow_mut();
+            match work.unreferenced.as_mut() {
+                Some(scheduled) => {
+                    tasks.append(scheduled);
+                    *scheduled = tasks;
+                    None
+                }
+                None => Some(tasks),
+            }
+        };
+        // Drop outside the work borrow; a destructor may reach this frame.
+        result.and(closed.map_or(Ok(()), drop_tasks))
+    }
+
+    /// The root callback returned. Its unreferenced tasks end with it, and no
+    /// later framework work of this command can start another.
+    pub(crate) fn close_unreferenced(&self) -> Result<()> {
+        let tasks = self.frame.work.borrow_mut().unreferenced.take();
+        drop_tasks(tasks.into_iter().flatten())
     }
 
     pub(crate) fn can_park(&self) -> Result<bool> {
@@ -423,21 +494,26 @@ impl ActiveCommand {
     pub(crate) fn cancel_work(&self) -> Result<()> {
         self.frame.checkpoint_base.set(None);
         self.frame.s3_read_base.borrow_mut().take();
-        let mut tasks = {
+        let (tasks, unreferenced) = {
             let mut work = self.frame.work.borrow_mut();
             work.active = 0;
-            std::mem::take(&mut work.tasks)
+            (std::mem::take(&mut work.tasks), work.unreferenced.take())
         };
-        let mut result = Ok(());
-        while let Some(task) = tasks.pop_front() {
-            if let Err(panic) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(task)))
-            {
-                result = Err(crate::native_worker::panic_error(panic));
-            }
-        }
-        result
+        let dropped = drop_tasks(tasks);
+        dropped.and(drop_tasks(unreferenced.into_iter().flatten()))
     }
+}
+
+/// Drop owned tasks one at a time, so a panicking destructor cannot strand the
+/// rest. The last panic is returned.
+fn drop_tasks<T>(tasks: impl IntoIterator<Item = T>) -> Result<()> {
+    let mut result = Ok(());
+    for task in tasks {
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(task))) {
+            result = Err(crate::native_worker::panic_error(panic));
+        }
+    }
+    result
 }
 
 fn command_marker(connection: &Connection) -> Result<(u64, i64)> {
@@ -678,6 +754,45 @@ pub(crate) fn schedule_work(
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         false,
     )
+}
+
+/// Schedule a task that the SQL owner polls with this invocation's work,
+/// including while its writer is parked, but never counts as work: it cannot
+/// extend the command or keep the writer, and it is dropped when the root
+/// callback returns. At most the command's work bound may be pending at once.
+pub(crate) fn schedule_unreferenced(
+    resources: &RaftStorageAuthority,
+    task: HandlerFuture<()>,
+) -> Result<()> {
+    require_storage(resources, true)?;
+    CURRENT_COMMAND.with(|current| {
+        let current = current.borrow();
+        let frame = current
+            .as_ref()
+            .context("storage is outside its Raft command")?;
+        let mut work = frame.work.borrow_mut();
+        let limit = work.limit;
+        ensure!(
+            limit != 0,
+            crate::application::consensus::CommandFailure::UnsupportedCapability
+        );
+        // After the root returns, nothing could own the task.
+        let tasks = work
+            .unreferenced
+            .as_mut()
+            .ok_or(crate::application::consensus::CommandFailure::UnsupportedCapability)?;
+        ensure!(
+            tasks.len() < limit,
+            crate::application::consensus::CommandFailure::Overloaded
+        );
+        tasks.push(task);
+        // Wake the owner if this was scheduled during a work poll.
+        work.serial = work
+            .serial
+            .checked_add(1)
+            .context("async work sequence exhausted")?;
+        Ok(())
+    })
 }
 
 /// The flag becomes true only after exact source proof and release of the
@@ -1020,6 +1135,7 @@ impl CommandDatabase {
                     limit: max_tasks,
                     serial: 0,
                     checkpoint: None,
+                    unreferenced: Some(Vec::new()),
                 }),
                 dispatch: OnceCell::new(),
                 binding_serial: Cell::new(0),

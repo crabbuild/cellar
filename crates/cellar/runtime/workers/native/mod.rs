@@ -2016,7 +2016,7 @@ pub(crate) fn fetch_cell(
     deliver_abort_to_handler: bool,
 ) -> HandlerFuture<HttpResponse> {
     if context.raft_storage.is_some() {
-        return crate::application::cell_bindings::fetch(context, scope, name, request);
+        return crate::application::cell_bindings::fetch(context, scope, name, request, None);
     }
     if context.identity().is_none()
         && scope.split_once(':').is_some_and(|(class, _)| {

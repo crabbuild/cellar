@@ -28,6 +28,7 @@ pub(crate) use command::dispatch_has_writer as raft_dispatch_has_writer;
 pub(crate) use command::require_dispatch_storage as require_raft_dispatch_storage;
 pub(crate) use command::require_storage as require_raft_command_storage;
 pub(crate) use command::schedule_dispatch_work as schedule_raft_dispatch_work;
+pub(crate) use command::schedule_unreferenced as schedule_raft_unreferenced;
 pub(crate) use command::schedule_work as schedule_raft_work;
 pub(crate) use command::{ActiveCommand, CommandDatabase};
 pub use command::{CommandInputs, CommandTransaction};

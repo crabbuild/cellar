@@ -32,6 +32,106 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group abort timers and streams, auxiliary increment 2
+
+Source: commit `25b3d533b` of [#256](https://github.com/crabbuild/cellar/pull/256),
+based on main `4135487d6`.
+This delivers increment 2 of the [auxiliary API design](auxiliary-apis.md),
+with the user's 2026-12-01 decision on streamed responses. **It is a component
+delivery toward formal case 12, not acceptance of that case or of any family.**
+
+- `Context::abort_timeout` works in shared-group cells. Its timer is a new
+  unreferenced task kind on the invocation's command: the SQL owner polls it
+  with the command's work, also while the writer is parked; it never counts as
+  work and is dropped when the root callback returns.
+- Signal-taking SDK calls pass the signal into their owned I/O, so an abort
+  ends a call whose writer is parked: `Context::fetch_with_signal`, the
+  service `fetch_with_signal`/`rpc_with_signal`, `fetch_cell_with_signal` and
+  the cell stub's `fetch`/`rpc`/`call_with_signal`. HTTP and service I/O
+  stops. A binding instead requests the parked writer, so the caller's root
+  returns the abort, and still completes its admitted child.
+- `Request::with_byte_stream` bodies are read inside the invocation, before
+  the call's source proof, within the checkpoint bound and the original
+  deadline. `wait_until_byte_stream` producers are joined work, and
+  `write_stream_chunk`/`finish_stream` await no Fleet output gate.
+- `Response::into_http` admits a streamed body on shared groups. A fetch
+  invocation drains it into its receipt within the result bound and the
+  original deadline; a stream over either bound fails the invocation with
+  `Overloaded` or `DeadlineExceeded`. SSE and other long-lived streams remain
+  unsupported; the [design](auxiliary-apis.md#streamed-responses) records why
+  failure fails the invocation.
+- The fetch conformance assertion that `into_http` refuses a streamed body now
+  asserts admission, as does the auxiliary RF3 `Rewrite` step.
+
+A binding abort keeps the existing contract that a cancelled response still
+owns its admitted work: the parent's receipt waits for the child, as when the
+caller is not parked. A streamed cell fetch reserves its binding ordinal when
+called, so child identities keep program order.
+
+**Results.** Test-profile builds with Rust 1.98.1 and CI's test settings
+(opt-level 1, debug assertions and overflow checks), non-incremental: the
+incremental `verify_ich` crash in `cellar` that the
+[WebSocket increment 3 record](#cg-17-shared-group-websocket-sessions-increment-3)
+notes recurred twice. The RF3 runs held the lab lock from 19:24:22Z to
+19:31:37Z, at host load 6.9–8.7.
+
+| Check at `25b3d533b` | Executable SHA-256 | Result |
+| --- | --- | --- |
+| RF3 `shared_abort_timers_and_streams_stay_inside_their_invocation` (new) | `0dff5a3d17d4…` | **PASS: 4/4**, 196.5 s |
+| RF3 `shared_critical_sections_and_html_rewriting_hold_the_cell_writer` (`Rewrite` assertion updated) | `0dff5a3d17d4…` | **PASS: 4/4**, 23.7 s |
+| RF3 `ordinary_cell_fetch_retains_http_response_and_child_identity` (fetch conformance, assertion updated) | `0dff5a3d17d4…` | **PASS: 4/4**, 34.8 s |
+| RF3 `ordinary_named_cell_bindings_use_shared_group_quorum` | `0dff5a3d17d4…` | **PASS: 4/4**, 40.5 s |
+| RF3 `ordinary_http_services_and_generated_rpc_use_shared_quorum` | `0dff5a3d17d4…` | **PASS: 4/4**, 58.6 s |
+| RF3 `ordinary_cache_and_response_bodies_use_shared_quorum` | `0dff5a3d17d4…` | **PASS: 4/4**, 36.6 s |
+| Owning unit tests: command work (3, 2 new), body collector (4, 1 new), dispatch (2), fetch wire (7), native cell (2) | `6d83ed3b05ca…` | **PASS: 18/18** |
+| `cellar` library unit tests, serial | `6d83ed3b05ca…` | **PASS: 1,545/1,545**, 2 skipped, 127.9 s |
+| Fleet `native_concurrency`, `native_html_rewriter`, `native_streams`, `native_events`, `native_cells`, `native_egress`, `native_loopback` | `e772565746e0…`, `76de464e13fe…`, `7a1b29ecf351…`, `a1466d28fbfe…`, `e3360f30338d…`, `053798d563ad…`, `e1b1d86b1436…` | **PASS: 11/11** |
+| Strict Clippy, `cellar` library and test-profile library plus `native_cell_groups_primitives` (`-D warnings --force-warn dead_code`) | — | **PASS**; the only warnings are force-warned dead code already on main, none in changed code |
+| `cargo format --check`, `cargo check-layout` | — | **PASS**, 2,618 files |
+| Native dependency guard, docs check, coverage catalog | — | **PASS**; 146 documents; 18 entries, 2,249 symbols, 2,795 unclassified exports, 4,872 required cells |
+
+Each of the six RF3 tests covers both image modes and both durability minima.
+The new test covers:
+
+- timers that never fire after their root returns, even while joined work
+  continues, and never extend the command;
+- request streams through a service and a cell binding, with producer writes
+  covered by the source proof, and a 17-MiB stream refused with `Overloaded`
+  before any request byte;
+- drained producer and HTML-rewriter responses, a response over the result
+  bound (`Overloaded`, target writes rolled back) and an endless response
+  (typed deadline failure, stream dropped, target writes rolled back);
+- an abort that ends a parked HTTP call while another invocation holds the
+  writer, observed by the peer's closed connection;
+- an abort that ends a parked binding call while its target still runs, after
+  which the admitted child commits.
+
+Failed and superseded development runs, retained in this record:
+
+- The first RF3 run of the new test (`4c1cdd4fd9cf…`) **failed 0/4** at the
+  binding step's probe with a definite `Runtime(Overloaded)`: the waiting
+  parent and its child held the fixture's two ordinary request slots. Every
+  earlier step passed in all four configurations. The test now admits a third
+  slot, as the binding-writer and HTTP/service fixtures do, and waits 6 s
+  rather than 4 s before aborting.
+- With that fix (`afa22572be18…`), the new test passed 4/4 under the first
+  binding design, but `ordinary_named_cell_bindings_use_shared_group_quorum`
+  **failed 0/4**. Three
+  configurations failed its oracle that a cancelled response still owns
+  admitted work: the first design stopped a binding's admitted child on abort.
+  The fourth, extents with Quorum, failed managed startup with no group leader
+  by the fixture deadline. Cache, fetch conformance, HTTP/service/RPC and the
+  auxiliary test passed 4/4 in that run.
+- Those development runs did not hold the lab lock, while another agent's lab
+  run held it; only the table above records qualification.
+
+Not run: the RustFS variants of the six RF3 tests. This agent had no owned
+RustFS backend, and provisioning one would have held the shared lab during the
+coordinator's scheduled RustFS run. Linux, CI, the complete primitives target
+and the CG17-08 lifecycle matrix also did not run. Parked RF3 coverage exists
+for the HTTP fetch and binding RPC abort paths only; abort listeners that run
+while the writer is parked are covered by design, not by a test.
+
 ### CG-17 shared-group WebSocket sessions, increment 3
 
 This follow-up builds on
