@@ -353,23 +353,8 @@ impl Context {
             .iter()
             .find(|(binding, _, _)| binding == name)
             .ok_or_else(|| anyhow!("no service binding named {name}"))?;
-        let generation = if self.raft_storage.is_some() {
-            self.io.host_services().raft_service_generation(
-                &self.worker_config.script_name,
-                &self
-                    .identity
-                    .as_ref()
-                    .ok_or(consensus::CommandFailure::Unavailable)?
-                    .class,
-                crate::storage::capture_raft_dispatch()?
-                    .ok_or(consensus::CommandFailure::Unavailable)?
-                    .source_schema()?,
-            )?
-        } else {
-            self.generation
-        };
         Ok(Fetcher {
-            generation,
+            generation: self.service_generation()?,
             script: script.clone(),
             loaded: None,
             host: Arc::downgrade(self.io.host_services()),
@@ -381,6 +366,25 @@ impl Context {
                     props: Vec::new(),
                 }),
         })
+    }
+
+    /// The deployment generation that serves this invocation's service calls.
+    /// A shared invocation resolves it from its class and source schema.
+    pub(crate) fn service_generation(&self) -> Result<crate::generation::GenerationId> {
+        if self.raft_storage.is_none() {
+            return Ok(self.generation);
+        }
+        self.io.host_services().raft_service_generation(
+            &self.worker_config.script_name,
+            &self
+                .identity
+                .as_ref()
+                .ok_or(consensus::CommandFailure::Unavailable)?
+                .class,
+            crate::storage::capture_raft_dispatch()?
+                .ok_or(consensus::CommandFailure::Unavailable)?
+                .source_schema()?,
+        )
     }
 
     pub fn exported_entrypoint(&self, name: impl Into<String>) -> Result<Fetcher> {

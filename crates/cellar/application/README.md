@@ -122,8 +122,8 @@ explicit compiled query for committed reads. Broader primitive recovery and
 backend conformance remain tracked by CG-17.
 
 For ordinary shared-group cells, `Context::fetch`, declared
-`Context::service` Fetch/RPC, and generated `sdk::rpc` clients and routers use the
-same original invocation. HTTP and service I/O first prove the source checkpoint
+`Context::service` Fetch/RPC, Worker Loader loads and calls, and generated
+`sdk::rpc` clients and routers use the same original invocation. HTTP and service I/O first prove the source checkpoint
 at its requested Quorum or S3 minimum. Replies are buffered within the cell's
 result bound. A streamed request body is read inside the invocation, within the
 checkpoint bound, before that proof; a fetch handler's streamed response drains
@@ -132,8 +132,9 @@ original deadline includes checkpoint preparation, network work and body
 collection. Expiry, leader revocation or a caller's abort signal cancels owned
 I/O; external effects with a lost reply remain uncertain. Arbitrary HTTP
 providers must supply application idempotency and reconciliation when required.
-See [auxiliary APIs](../../../docs/design/multi-raft/cell-groups/auxiliary-apis.md)
-for abort timers and stream bounds.
+A shared cell's activation owns its Worker Loader, and loaded workers retire
+with it. See [auxiliary APIs](../../../docs/design/multi-raft/cell-groups/auxiliary-apis.md)
+for abort timers, stream bounds and loaders.
 
 Service declarations and RPC exposure/codec policy participate in the immutable
 namespace definition. Provisioning accepts the deployment's `services` tuples.

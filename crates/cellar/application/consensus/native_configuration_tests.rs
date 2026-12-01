@@ -35,6 +35,53 @@ fn assets_binding_is_an_admitted_namespace_contract() -> anyhow::Result<()> {
 }
 
 #[test]
+fn worker_loader_bindings_are_an_admitted_namespace_contract() -> anyhow::Result<()> {
+    let options = NativeCellConfiguration::default().options("shop");
+    let plain = AdmittedCellConfiguration::from_options(&options)?;
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let loaders = plain.clone().with_loaders(&names(&["B", "A"]))?;
+    assert_eq!(loaders.loaders, names(&["A", "B"]));
+    assert_ne!(plain.digest(), loaders.digest());
+    assert_eq!(
+        loaders.digest(),
+        plain.clone().with_loaders(&names(&["A", "B"]))?.digest()
+    );
+    assert_ne!(
+        loaders.digest(),
+        plain.clone().with_loaders(&names(&["A", "C"]))?.digest()
+    );
+    assert_eq!(plain.digest(), plain.clone().with_loaders(&[])?.digest());
+    let long = "x".repeat(257);
+    for invalid in [&["A", "A"][..], &[""], &["bad\nname"], &[long.as_str()]] {
+        assert!(plain.clone().with_loaders(&names(invalid)).is_err());
+    }
+    assert!(plain
+        .clone()
+        .with_loaders(&(0..257).map(|n| n.to_string()).collect::<Vec<_>>())
+        .is_err());
+    let mut collision = options;
+    collision.vars.push(("LOADER".into(), "value".into()));
+    assert!(AdmittedCellConfiguration::from_options(&collision)?
+        .with_loaders(&names(&["LOADER"]))
+        .is_err());
+    assert!(plain
+        .clone()
+        .with_assets(Some("LOADER"))?
+        .with_loaders(&names(&["LOADER"]))
+        .is_err());
+    assert!(plain
+        .with_loaders(&names(&["LOADER"]))?
+        .with_assets(Some("LOADER"))
+        .is_err());
+    Ok(())
+}
+
+#[test]
 fn service_routes_and_rpc_codec_policy_are_namespace_contracts() -> anyhow::Result<()> {
     let options = NativeCellConfiguration::default().options("shop");
     let catalog = rpc::Catalog::new();

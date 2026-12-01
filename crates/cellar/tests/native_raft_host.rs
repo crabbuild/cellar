@@ -432,7 +432,7 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
             13 => deployment
                 .services
                 .push(("SERVICE".into(), String::new(), None)),
-            14 => deployment.loader_bindings.push("LOADER".into()),
+            14 => deployment.loader_bindings = vec!["LOADER".into(), "LOADER".into()],
             15 => deployment.crons.push("not-a-cron".into()),
             16 => deployment.script_name = "different-script".into(),
             17 => {

@@ -357,6 +357,10 @@ impl LiveCell for NativeActivation {
         self.resources
             .retired
             .store(true, std::sync::atomic::Ordering::Release);
+        // Loaded workers belong to the activation and retire with it.
+        if let Some(loader) = self.resources.loader.get() {
+            loader.retire();
+        }
         let instance = self
             .instance
             .lock()
@@ -494,7 +498,8 @@ impl NativeCellFactory {
         let mut config = WorkerConfig::new(options)
             .with_egress(EgressPolicy::Allow)
             .with_services(declared.map_or_else(Vec::new, |config| config.services.clone()))
-            .with_asset_binding(declared.and_then(|config| config.asset_binding.clone()));
+            .with_asset_binding(declared.and_then(|config| config.asset_binding.clone()))
+            .with_loaders(declared.map_or_else(Vec::new, |config| config.loaders.clone()));
         if !config.stream_bindings.is_empty() {
             config.event_readiness = Arc::new(
                 crate::application::event_stream::readiness::Readiness::new(false),
