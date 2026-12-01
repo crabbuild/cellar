@@ -125,12 +125,43 @@ Failed and superseded development runs, retained in this record:
 - Those development runs did not hold the lab lock, while another agent's lab
   run held it; only the table above records qualification.
 
-Not run: the RustFS variants of the six RF3 tests. This agent had no owned
-RustFS backend, and provisioning one would have held the shared lab during the
-coordinator's scheduled RustFS run. Linux, CI, the complete primitives target
-and the CG17-08 lifecycle matrix also did not run. Parked RF3 coverage exists
-for the HTTP fetch and binding RPC abort paths only; abort listeners that run
-while the writer is parked are covered by design, not by a test.
+**Real RustFS.** The six tests' RustFS variants ran as the
+`auxiliary-streams` suite of `tools/multi-raft/cell_groups.py`, added in
+`5cbacb325` with its CI test profile, `--show-output` and `--keep-going`. That
+commit also decides `--show-output` once per case: libtest exits 101 on a
+repeated flag, which a named binding case in a show-output suite received,
+and which already broke the `binding-settlement` suite's named binding case.
+The campaign fixture now refuses a repeated flag.
+
+The run held the lab lock from 20:45:57Z to 20:56:59Z, at host load 5.6 at
+the campaign's start and 9.4 at its end. It used an owned Colima profile,
+`cellar-multi-raft-aux` (3 CPUs, 6 GiB, 20 GiB disk, aarch64, kernel
+6.8.0-117, Docker 29.5.2), with `COLIMA_HOME` at
+`/Volumes/Workspace/crabbuild-target/caux/c`: the first attempt, at
+`caux/colima-home`, failed before creating the VM because Lima's SSH socket
+path reached 113 characters, over the 104-character Unix socket limit. One
+RustFS backend (`ghcr.io/rustfs/rustfs@sha256:bffcab0c9d64…`, 1 CPU and
+2 GiB) was prepared and probed, then stopped with the VM after the run. The
+campaign ran with `--keep-going` at source `5cbacb325`, #256's final head,
+squash-merged as `c1b151f5d`, from the executable built with the harness's
+test profile.
+
+| RustFS case at `5cbacb325` | Executable SHA-256 | Result |
+| --- | --- | --- |
+| `rustfs_shared_abort_timers_and_streams_stay_inside_their_invocation` | `6ce3d42d96ed…` | **PASS: 4/4**, 208.3 s |
+| `rustfs_shared_critical_sections_and_html_rewriting_hold_the_cell_writer` | `6ce3d42d96ed…` | **PASS: 4/4**, 43.6 s |
+| `rustfs_ordinary_cell_fetch_retains_http_response_and_child_identity` | `6ce3d42d96ed…` | **PASS: 4/4**, 60.0 s |
+| `rustfs_ordinary_named_cell_bindings_use_shared_group_quorum` | `6ce3d42d96ed…` | **PASS: 4/4**, 85.9 s, four binding evidence records |
+| `rustfs_ordinary_http_services_and_generated_rpc_use_shared_quorum` | `6ce3d42d96ed…` | **PASS: 4/4**, 73.2 s |
+| `rustfs_ordinary_cache_and_response_bodies_use_shared_quorum` | `6ce3d42d96ed…` | **PASS: 4/4**, 44.9 s, four cache profiles |
+
+The campaign record (`record.json`, SHA-256 `78b3434dcd00…`) has status
+`PASSED`, six passed and no failed cases.
+
+Not run: Linux, CI, the complete primitives target and the CG17-08 lifecycle
+matrix. Parked RF3 coverage exists for the HTTP fetch and binding RPC abort
+paths only; abort listeners that run while the writer is parked are covered by
+design, not by a test.
 
 ### CG-17 shared-group WebSocket sessions, increment 3
 
