@@ -104,6 +104,9 @@ enum Action {
         incarnation: [u8; 16],
         invocation: [u8; 16],
         minimum: Option<String>,
+        /// Serve this replica's own image, without a quorum or AtLeast token.
+        #[serde(default)]
+        stale: bool,
     },
 }
 
@@ -114,6 +117,15 @@ impl Action {
         } else {
             TIMEOUT
         }
+    }
+
+    /// Application requests and group status. Under CG-13 capacity they run
+    /// concurrently, bounded apart from the serialized control lane.
+    fn is_data(&self) -> bool {
+        matches!(
+            self,
+            Self::Write { .. } | Self::Read { .. } | Self::Status { .. }
+        )
     }
 }
 
@@ -153,13 +165,25 @@ async fn control(
             Json(json!({"error":"different voter process", "outcome":"not_submitted"})),
         );
     }
-    let Ok(_lane) = state.lane.try_lock() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error":"control lane busy", "outcome":"not_submitted"})),
-        );
+    let concurrent = state.config.capacity == configuration::Capacity::Cg13 && action.is_data();
+    let (timeout, _admitted) = if concurrent {
+        let Ok(permit) = state.data.try_acquire() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"data lane busy", "outcome":"not_submitted"})),
+            );
+        };
+        (DATA_TIMEOUT, (Some(permit), None))
+    } else {
+        let Ok(lane) = state.lane.try_lock() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"control lane busy", "outcome":"not_submitted"})),
+            );
+        };
+        (action.timeout(), (None, Some(lane)))
     };
-    let result = tokio::time::timeout(action.timeout(), state.domain.run(state.call(action))).await;
+    let result = tokio::time::timeout(timeout, state.domain.run(state.call(action, timeout))).await;
     match result {
         Ok(Ok(Ok(value))) => (StatusCode::OK, Json(value)),
         Ok(Ok(Err(error))) => {
@@ -167,9 +191,13 @@ async fn control(
                 .replace(&state.config.access, "[REDACTED]")
                 .replace(&state.config.secret, "[REDACTED]")
                 .replace(&state.config.token, "[REDACTED]");
+            // The SDK classifies command failures: a definite one did not commit.
+            let ambiguous = error
+                .downcast_ref::<Arc<CellCommandError>>()
+                .map(|error| error.ambiguous);
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error":message, "outcome":"unknown"})),
+                Json(json!({"error":message, "outcome":"unknown", "ambiguous":ambiguous})),
             )
         }
         Ok(Err(_)) | Err(_) => (
@@ -180,8 +208,8 @@ async fn control(
 }
 
 impl State {
-    async fn call(&self, action: Action) -> Result<Value> {
-        let turn = Budget::new(action.timeout());
+    async fn call(&self, action: Action, timeout: Duration) -> Result<Value> {
+        let turn = Budget::new(timeout);
         match action {
             Action::Observe => {
                 let view = self.cells.observe_node(turn.remaining()?).await?;
@@ -251,16 +279,10 @@ impl State {
                     .await?;
                 Ok(json!({"admission":admission}))
             }
-            Action::Status { group, incarnation } => {
-                let status = self
-                    .cells
-                    .group(self.history(group, incarnation)?)?
-                    .status()
-                    .await?;
-                Ok(
-                    json!({"leader":status.leader, "ready":status.ready, "term":status.term.get(),
-                    "applied":status.applied.index.get(), "committed":status.committed.get()}),
-                )
+            action @ (Action::Status { .. } | Action::Write { .. } | Action::Read { .. }) => {
+                // Application requests poll in their own frame, apart from
+                // this match: debug builds size one frame for every arm.
+                Box::pin(self.data(action, turn.remaining()?)).await
             }
             Action::AuthorizeSeal { request } => Ok(serde_json::to_value(
                 self.control
@@ -530,8 +552,8 @@ impl State {
                     return Ok(json!({"released":true}));
                 }
                 ensure!(
-                    releases.len() < 2,
-                    "seed release receipts exceed the two-group profile"
+                    releases.len() < configuration::group_slots(self.config.capacity),
+                    "seed release receipts exceed the deployment's group capacity"
                 );
                 let mut prepared = self.seed.lock().unwrap();
                 let seed = prepared.as_ref().context("no retained seed preparation")?;
@@ -602,6 +624,28 @@ impl State {
                     .await?;
                 Ok(json!({"enrolled":true, "durability":durability_name(enrolled.durability())}))
             }
+        }
+    }
+
+    async fn data(&self, action: Action, timeout: Duration) -> Result<Value> {
+        let turn = Budget::new(timeout);
+        match action {
+            Action::Status { group, incarnation } => {
+                let group = self.cells.group(self.history(group, incarnation)?)?;
+                let status = group.status().await?;
+                // Local observations only: the archive owner's last published
+                // cut and the locally compacted log bound grant no authority.
+                let archived = group.archive_status()?.and_then(|archive| {
+                    archive
+                        .published
+                        .map(|manifest| manifest.position().index.get())
+                });
+                Ok(
+                    json!({"leader":status.leader, "ready":status.ready, "term":status.term.get(),
+                    "applied":status.applied.index.get(), "committed":status.committed.get(),
+                    "reclaimed":status.reclaimed.map(|index| index.get()), "archived":archived}),
+                )
+            }
             Action::Write {
                 cell,
                 incarnation,
@@ -636,15 +680,26 @@ impl State {
                 incarnation,
                 invocation,
                 minimum,
+                stale,
             } => {
+                ensure!(
+                    !stale || minimum.is_none(),
+                    "a stale replica read carries no minimum token"
+                );
                 let options = QueryOptions {
                     consistency: match minimum {
                         Some(token) => {
                             QueryConsistency::AtLeast(CellVersionToken::from_encoded(&token)?)
                         }
+                        None if stale => QueryConsistency::Stale,
                         None => QueryConsistency::Linearizable,
                     },
                     timeout: turn.remaining()?,
+                    routing: if stale {
+                        QueryRouting::Local
+                    } else {
+                        QueryRouting::Automatic
+                    },
                     ..Default::default()
                 };
                 let result = self
@@ -653,9 +708,12 @@ impl State {
                     .await?;
                 Ok(
                     json!({"result":hex::encode(result.result), "version":result.version.sequence.get(),
-                    "token":result.version_token.as_str(), "served_by":result.served_by.get()}),
+                    "token":result.version_token.as_str(), "served_by":result.served_by.get(),
+                    "group":result.witness.group.group.bytes(),
+                    "incarnation":result.witness.group.incarnation.bytes()}),
                 )
             }
+            _ => anyhow::bail!("not an application request"),
         }
     }
 

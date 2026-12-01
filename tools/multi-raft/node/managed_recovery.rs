@@ -20,6 +20,9 @@ struct Configuration {
     principal: String,
     namespace_id: String,
     fence_public: [u8; 32],
+    /// Fixture verification limits unless the CG-13 campaign selects its own.
+    #[serde(default)]
+    capacity: crate::managed_operator::Capacity,
     command: Command,
 }
 
@@ -265,9 +268,14 @@ async fn execute(
         RaftFleetControl::connect(domain, bucket, config.connection.clone(), turn.remaining()?)
             .await?
             .with_transition_preparer(
-                crate::managed_operator::verifier(domain, options.data.clone(), config.rooted())
-                    .await?,
-                CellGroupRecoveryPool::new(Default::default())?,
+                crate::managed_operator::verifier(
+                    domain,
+                    options.data.clone(),
+                    config.rooted(),
+                    config.capacity,
+                )
+                .await?,
+                crate::managed_operator::recovery_pool(config.capacity)?,
             );
     let namespace = &config.namespace_id;
     match &config.command {

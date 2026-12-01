@@ -126,6 +126,11 @@ pub(super) async fn cells(
     };
     host.images.max_bytes = images;
     host.execution.max_image_bytes = images / 8;
+    if config.capacity == configuration::Capacity::Cg13 {
+        // CG-13 replays acknowledged load writes after the restore, so their
+        // receipts stay retryable for two hours.
+        host.execution.max_retry_window_ms = 2 * 60 * 60 * 1000;
+    }
     host.node_profile = Some(RaftNodeProfile {
         pool: "qualification".into(),
         region: "local".into(),
