@@ -328,6 +328,7 @@ deliverable, not those implementation or deployment gates.
 | `unmanaged-sealed-split-recovery.md` | Zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split |
 | `rustfs-disaster-drivers.md` | The six CG-13 `rustfs_disaster` scenario drivers, their Docker steps, campaign run and delivery increments |
 | `auxiliary-apis.md` | Shared-group critical sections, HTML rewriting, abort timers, streams, Worker Loader, TCP sockets and facets, with delivery increments |
+| `sdk-export-classification.md` | Assignment of compiled SDK exports to primitive inventory entries, and the options for those still unclassified |
 
 The complete scope includes managed fleet integration, effect identity preservation
 through split/merge, disaster recovery while a transfer is incomplete, and full
