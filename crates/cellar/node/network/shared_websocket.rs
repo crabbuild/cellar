@@ -9,11 +9,11 @@
 //! because a batch outcome became unknowable or its lease lapsed, reports
 //! transport loss; one the leader no longer lists reports nothing.
 use super::websocket::{echo_websocket_close, pump_cell_socket, write_ws_out, CloseInitiator};
-use crate::application::consensus::native_websocket::{Event, Request, DELIVERED, OPERATION};
+use crate::application::consensus::native_websocket::{submit, Event, Request, DELIVERED};
 use crate::application::consensus::CommandFailure;
-use crate::engine_api::{RpcData, SharedWebSocket};
+use crate::engine_api::SharedWebSocket;
 use crate::ws_registry::{WsIn, WsOut};
-use crate::ws_shared::{Ending, SessionKey, SharedSessions, Transport};
+use crate::ws_shared::{Ending, Route, SessionKey, SharedSessions, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,9 +62,7 @@ impl crate::ws_shared::Dial for Dialed {
 /// Submits a session's events with one ingress cursor, so consecutive frames
 /// reuse the previous receipt's sequence hint.
 struct Events {
-    scope: String,
-    name: Option<String>,
-    configuration: [u8; 32],
+    route: Route,
     key: SessionKey,
     token: [u8; 32],
     sessions: Arc<SharedSessions>,
@@ -74,9 +72,11 @@ struct Events {
 impl Events {
     fn new(transport: &Transport) -> Self {
         Self {
-            scope: transport.scope.clone(),
-            name: transport.name.clone(),
-            configuration: transport.configuration,
+            route: Route {
+                scope: transport.scope.clone(),
+                name: transport.name.clone(),
+                configuration: transport.configuration,
+            },
             key: transport.claimed.key,
             token: transport.claimed.token,
             sessions: transport.claimed.sessions(),
@@ -85,50 +85,17 @@ impl Events {
     }
 
     async fn submit(&self, event: Event) -> anyhow::Result<u8> {
-        let services = crate::asyncrt::services();
-        let now = crate::asyncrt::mono_ms();
-        let deadline = now
-            .checked_add(services.operation_deadline_ms()?)
-            .ok_or(CommandFailure::Unavailable)?;
-        let owner = services.raft_lifecycle().application_service()?;
-        // Admission charges the frame's own bytes; the bounded copy is released
-        // with the reservation when the command completes.
-        let charged = match &event {
-            Event::Message(WsIn::Text(text)) => bytes::Bytes::copy_from_slice(text.as_bytes()),
-            Event::Message(WsIn::Binary(data)) => bytes::Bytes::copy_from_slice(data),
-            Event::Close { reason, .. } => bytes::Bytes::copy_from_slice(reason.as_bytes()),
-            Event::Open { protocol } => bytes::Bytes::copy_from_slice(protocol.as_bytes()),
-        };
-        let admitted = services
-            .admit_outbound_rpc(
-                &self.scope,
-                self.name.as_deref(),
-                OPERATION,
-                &RpcData::Structured(charged),
-            )
-            .ok_or_else(|| {
-                if services.accepts_work() {
-                    CommandFailure::Overloaded
-                } else {
-                    CommandFailure::Unavailable
-                }
-            })?;
-        let mut call_scope = crate::host_rpc::CallScope::default();
-        call_scope.ingress_cursor = Some(self.cursor.clone());
-        owner
-            .websocket_event(
-                admitted,
-                call_scope.with_deadline(deadline),
-                deadline,
-                self.configuration,
-                Request {
-                    session: self.key.id,
-                    token: self.token,
-                    auto_response_at: self.sessions.auto_response_at(&self.key),
-                    event,
-                },
-            )
-            .await
+        submit(
+            &self.route,
+            Some(self.cursor.clone()),
+            Request {
+                session: self.key.id,
+                token: self.token,
+                auto_response_at: self.sessions.auto_response_at(&self.key),
+                event,
+            },
+        )
+        .await
     }
 }
 

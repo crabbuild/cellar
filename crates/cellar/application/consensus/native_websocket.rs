@@ -2,12 +2,15 @@
 
 //! Inbound events of shared-group WebSocket sessions. Each frame or close is
 //! one framework command for the cell's leader. Its token proves that the
-//! session's owner process, not application code, submitted the event.
+//! session's owner process, not application code, submitted the event. A
+//! lease event names no session: it only runs the cell's lease work early.
 
 use super::CommandFailure;
+use crate::engine_api::RpcData;
 use crate::ws_registry::WsIn;
 use anyhow::{ensure, Context as _, Result};
 use sha2::{Digest as _, Sha256};
+use std::sync::Arc;
 
 pub(crate) const OPERATION: &str = "__cellar_websocket";
 const EVENT: &[u8] = b"CWSE\x01\x02";
@@ -20,6 +23,7 @@ const TEXT: u8 = 1;
 const BINARY: u8 = 2;
 const CLOSE: u8 = 3;
 const OPEN: u8 = 4;
+const LEASE: u8 = 5;
 
 pub(crate) enum Event {
     /// A dialed session's open, with the negotiated subprotocol.
@@ -32,6 +36,9 @@ pub(crate) enum Event {
         reason: String,
         clean: bool,
     },
+    /// The cell's leader process saw a possible owner loss: run the cell's
+    /// lease work now. A forged lease event can only run a lease early.
+    Lease,
 }
 
 /// A decoded event. Its ingress nonce only makes each submitted input unique.
@@ -41,6 +48,79 @@ pub(crate) struct Request {
     /// The owner's latest auto-response time for this session.
     pub auto_response_at: Option<f64>,
     pub event: Event,
+}
+
+impl Request {
+    /// The session-free event that wakes a cell's lease work.
+    pub(crate) fn lease() -> Self {
+        Self {
+            session: 0,
+            token: [0; 32],
+            auto_response_at: None,
+            event: Event::Lease,
+        }
+    }
+
+    /// Whether this event's identity fields fit its kind: a lease names no
+    /// session, token or time, and every other event names a session.
+    fn well_formed(&self) -> bool {
+        match self.event {
+            Event::Lease => {
+                self.session == 0 && self.token == [0; 32] && self.auto_response_at.is_none()
+            }
+            _ => self.session != 0,
+        }
+    }
+}
+
+/// Submit one event to the cell that `route` addresses, as one framework
+/// command under the original operation deadline. A session's events share
+/// its ingress cursor, so consecutive frames reuse the previous receipt's
+/// sequence hint.
+pub(crate) async fn submit(
+    route: &crate::ws_shared::Route,
+    cursor: Option<Arc<super::ingress_cursor::Cursor>>,
+    request: Request,
+) -> Result<u8> {
+    let services = crate::asyncrt::services();
+    let deadline = crate::asyncrt::mono_ms()
+        .checked_add(services.operation_deadline_ms()?)
+        .ok_or(CommandFailure::Unavailable)?;
+    let owner = services.raft_lifecycle().application_service()?;
+    // Admission charges the event's own bytes; the bounded copy is released
+    // with the reservation when the command completes.
+    let charged = match &request.event {
+        Event::Message(WsIn::Text(text)) => bytes::Bytes::copy_from_slice(text.as_bytes()),
+        Event::Message(WsIn::Binary(data)) => bytes::Bytes::copy_from_slice(data),
+        Event::Close { reason, .. } => bytes::Bytes::copy_from_slice(reason.as_bytes()),
+        Event::Open { protocol } => bytes::Bytes::copy_from_slice(protocol.as_bytes()),
+        Event::Lease => bytes::Bytes::new(),
+    };
+    let admitted = services
+        .admit_outbound_rpc(
+            &route.scope,
+            route.name.as_deref(),
+            OPERATION,
+            &RpcData::Structured(charged),
+        )
+        .ok_or_else(|| {
+            if services.accepts_work() {
+                CommandFailure::Overloaded
+            } else {
+                CommandFailure::Unavailable
+            }
+        })?;
+    let mut call_scope = crate::host_rpc::CallScope::default();
+    call_scope.ingress_cursor = cursor;
+    owner
+        .websocket_event(
+            admitted,
+            call_scope.with_deadline(deadline),
+            deadline,
+            route.configuration,
+            request,
+        )
+        .await
 }
 
 /// The buffered refusal for an upgrade whose transport was never installed,
@@ -66,13 +146,13 @@ pub(crate) fn digest() -> [u8; 32] {
 }
 
 pub(crate) fn encode(nonce: [u8; 16], request: &Request, limit: usize) -> Result<Vec<u8>> {
+    ensure!(request.well_formed(), "invalid shared WebSocket session");
     let Request {
         session,
         token,
         auto_response_at,
         event,
     } = request;
-    ensure!(*session != 0, "invalid shared WebSocket session");
     let mut output = Vec::with_capacity(EVENT.len() + 66);
     output.extend_from_slice(EVENT);
     output.extend_from_slice(&nonce);
@@ -114,6 +194,7 @@ pub(crate) fn encode(nonce: [u8; 16], request: &Request, limit: usize) -> Result
             output.push(u8::from(*clean));
             output.extend_from_slice(reason.as_bytes());
         }
+        Event::Lease => output.push(LEASE),
     }
     ensure!(output.len() <= limit, CommandFailure::Overloaded);
     Ok(output)
@@ -139,8 +220,11 @@ pub(crate) fn decode(input: &[u8]) -> Result<Request> {
     };
     let (&kind, payload) = body.split_first().context("truncated event")?;
     let session = u64::from_be_bytes(session.try_into()?);
-    ensure!(session != 0, "invalid shared WebSocket session");
     let event = match kind {
+        LEASE => {
+            ensure!(payload.is_empty(), "invalid shared WebSocket lease event");
+            Event::Lease
+        }
         OPEN => {
             let protocol = std::str::from_utf8(payload)?.to_owned();
             crate::storage::websocket_sessions::validate_protocol(&protocol)?;
@@ -164,12 +248,14 @@ pub(crate) fn decode(input: &[u8]) -> Result<Request> {
         }
         _ => anyhow::bail!("invalid shared WebSocket event kind"),
     };
-    Ok(Request {
+    let request = Request {
         session,
         token: token.try_into()?,
         auto_response_at,
         event,
-    })
+    };
+    ensure!(request.well_formed(), "invalid shared WebSocket session");
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -227,6 +313,30 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn lease_events_name_no_session() -> Result<()> {
+        let encoded = encode([6; 16], &Request::lease(), 4096)?;
+        let decoded = decode(&encoded)?;
+        assert!(matches!(decoded.event, Event::Lease));
+        assert_eq!(
+            (decoded.session, decoded.token, decoded.auto_response_at),
+            (0, [0; 32], None)
+        );
+        let mut named = Request::lease();
+        named.session = 9;
+        assert!(encode([6; 16], &named, 4096).is_err());
+        let mut forged = encoded.clone();
+        forged[EVENT.len() + 16..EVENT.len() + 24].copy_from_slice(&9u64.to_be_bytes());
+        assert!(decode(&forged).is_err(), "a lease names no session");
+        let mut tokened = encoded.clone();
+        tokened[EVENT.len() + 24] = 1;
+        assert!(decode(&tokened).is_err(), "a lease carries no token");
+        let mut payload = encoded;
+        payload.push(0);
+        assert!(decode(&payload).is_err(), "a lease has no payload");
         Ok(())
     }
 

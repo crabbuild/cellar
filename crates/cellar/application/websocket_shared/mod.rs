@@ -4,7 +4,8 @@
 //! delivery and lease probes. Rows live in the private Raft image; transports
 //! stay with the ingress process that owns them. A frame reaches a client only
 //! after its owner prepared it, a framework checkpoint proved the invocation's
-//! writes, and the executing leader term is still current. See
+//! writes, and the executing leader term is still current. The node-level
+//! [`Prober`] renews owners between lease commands. See
 //! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
 use super::{consensus::CommandFailure, Context};
 use crate::raft::cell_groups::CellActivationFence;
@@ -16,8 +17,14 @@ use rand::RngCore as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-/// How often the cell's current leader probes each session owner.
-pub(crate) const PROBE_INTERVAL_MS: i64 = 10_000;
+mod prober;
+pub(crate) use prober::Prober;
+
+/// How often a cell's lease command probes each session owner. Between lease
+/// commands, the node-level prober renews owners without a command.
+pub(crate) const LEASE_INTERVAL_MS: i64 = 60_000;
+/// While an owner has failed probes, the lease command probes again after this.
+pub(crate) const RETRY_INTERVAL_MS: i64 = 10_000;
 /// Consecutive failed probes after which an owner's sessions are lost.
 pub(crate) const LOST_AFTER_FAILURES: u32 = 3;
 /// The framework work reason that runs session leases.
@@ -74,6 +81,8 @@ struct Staged {
     /// Sessions this invocation dialed; each reservation holds its connection.
     dialed: Vec<(u64, crate::ws_shared::Reservation)>,
     auto_response: Option<Option<(String, String)>>,
+    /// This invocation opened or removed a row, so the renewal index changes.
+    rows_changed: bool,
 }
 
 /// Per-invocation session state. It never outlives one shared-group command.
@@ -88,6 +97,9 @@ enum Delivery {
     Outcome(Outcome),
     /// Another process now holds the owner's node: its transports are gone.
     Gone,
+    /// This process refused the exchange before sending it, for lack of
+    /// transport capacity or while closing. It says nothing about the owner.
+    Busy,
     Failed,
 }
 
@@ -120,6 +132,19 @@ fn key(scope: &Scope, id: u64) -> SessionKey {
 
 fn shared() -> Arc<crate::ws_shared::SharedSessions> {
     crate::asyncrt::services().websockets().shared()
+}
+
+/// Re-index the cell's live rows for renewal under this invocation's leader
+/// term. The index is only a renewal hint: lease commands probe rows
+/// authoritatively, so a failed refresh never fails the command.
+fn index(scope: &Scope) {
+    let prober = crate::asyncrt::services().websocket_prober();
+    match rows::owners() {
+        Ok(owners) => prober.refresh(scope, owners),
+        Err(error) => {
+            tracing::warn!(target: "cellar::websocket::shared", %error, "session renewal index not refreshed");
+        }
+    }
 }
 
 fn arm_lease(due: i64) -> Result<()> {
@@ -182,8 +207,9 @@ pub(crate) fn accept(
         opened_ms: crate::asyncrt::wall_ms(),
         lost: false,
     })?;
-    arm_lease(crate::asyncrt::wall_ms().saturating_add(PROBE_INTERVAL_MS))?;
+    arm_lease(crate::asyncrt::wall_ms().saturating_add(LEASE_INTERVAL_MS))?;
     staged.opened = Some(id);
+    staged.rows_changed = true;
     Ok(())
 }
 
@@ -280,6 +306,11 @@ pub(crate) fn admit_event(
         .is_some_and(|row| !row.lost && row.token == crate::ws_shared::token_hash(token));
     if admitted {
         shared().observe(key(&scope, session), auto_response_at);
+        // A cell's first session event in a leader term indexes it for
+        // renewal, so owners need not wait for its next lease command.
+        if !crate::asyncrt::services().websocket_prober().covers(&scope) {
+            index(&scope);
+        }
     }
     Ok(admitted)
 }
@@ -289,7 +320,25 @@ pub(crate) fn remove(context: &Context, id: u64) -> Result<()> {
     let scope = scope(context)?;
     rows::remove(id)?;
     shared().forget(&key(&scope, id));
+    context
+        .state
+        .shared_websocket
+        .staged
+        .lock()
+        .unwrap()
+        .rows_changed = true;
     Ok(())
+}
+
+/// Run the cell's lease work now if it has sessions, for a lease event.
+/// Returns whether it armed the work.
+pub(crate) fn wake_lease(context: &Context) -> Result<bool> {
+    scope(context)?;
+    if !rows::any()? {
+        return Ok(false);
+    }
+    arm_lease(crate::asyncrt::wall_ms())?;
+    Ok(true)
 }
 
 async fn exchange(scope: &Scope, owner: &Owner, action: Action, deadline: u64) -> Delivery {
@@ -322,6 +371,10 @@ async fn exchange(scope: &Scope, owner: &Owner, action: Action, deadline: u64) -
     match attempt.await {
         Ok(Ok(outcome)) => Delivery::Outcome(outcome),
         Ok(Err(crate::raft::transport::TransportError::StalePeer)) => Delivery::Gone,
+        Ok(Err(
+            crate::raft::transport::TransportError::Overloaded
+            | crate::raft::transport::TransportError::Closed,
+        )) => Delivery::Busy,
         Ok(Err(error)) => {
             tracing::warn!(target: "cellar::websocket::shared", ?error, "session exchange failed");
             Delivery::Failed
@@ -400,6 +453,14 @@ fn batches(
         for (owner, _) in rows::owners()? {
             batches.entry(owner).or_default().auto_response = Some(pair.clone());
         }
+    } else if batches.values().any(|batch| !batch.opens.is_empty()) {
+        // An owner learns the replicated pair with an open rather than at the
+        // next lease probe, which may be a minute away. Commands of a cell
+        // release in order, so this pair is current at its owner.
+        let pair = rows::auto_response()?;
+        for batch in batches.values_mut().filter(|batch| !batch.opens.is_empty()) {
+            batch.auto_response = Some(pair.clone());
+        }
     }
     Ok(batches)
 }
@@ -413,11 +474,15 @@ pub(crate) async fn release(context: &Context) -> Result<()> {
     let mut staged = std::mem::take(&mut *context.state.shared_websocket.staged.lock().unwrap());
     // Dialed connections close if this function returns before their release.
     let dialed = std::mem::take(&mut staged.dialed);
+    let mut rows_changed = staged.rows_changed;
     if staged.frames.is_empty()
         && staged.opened.is_none()
         && dialed.is_empty()
         && staged.auto_response.is_none()
     {
+        if rows_changed {
+            index(&scope);
+        }
         return Ok(());
     }
     let deadline = exchange_deadline();
@@ -454,6 +519,7 @@ pub(crate) async fn release(context: &Context) -> Result<()> {
         // committed output; the lease runs its close callback.
         rows::mark_lost(&lost)?;
         arm_lease(crate::asyncrt::wall_ms())?;
+        rows_changed = true;
     }
     if let Err(error) = context.storage()?.confirm_checkpoint().await {
         tracing::warn!(target: "cellar::websocket::shared", %error, "output durability proof failed; prepared output closes with 1011");
@@ -474,6 +540,9 @@ pub(crate) async fn release(context: &Context) -> Result<()> {
     .await;
     // A released dial was claimed at delivery; an unreleased one closes here.
     drop(dialed);
+    if rows_changed {
+        index(&scope);
+    }
     Ok(())
 }
 
@@ -551,15 +620,12 @@ pub(crate) async fn connect(
         opened_ms: crate::asyncrt::wall_ms(),
         lost: false,
     })?;
-    arm_lease(crate::asyncrt::wall_ms().saturating_add(PROBE_INTERVAL_MS))?;
-    context
-        .state
-        .shared_websocket
-        .staged
-        .lock()
-        .unwrap()
-        .dialed
-        .push((id, reservation));
+    arm_lease(crate::asyncrt::wall_ms().saturating_add(LEASE_INTERVAL_MS))?;
+    {
+        let mut staged = context.state.shared_websocket.staged.lock().unwrap();
+        staged.dialed.push((id, reservation));
+        staged.rows_changed = true;
+    }
     Ok(crate::application::websocket::UpgradeResponse::Upgraded(
         crate::application::websocket::WebSocket::dialed_shared(
             context,
@@ -616,24 +682,29 @@ pub(crate) async fn lease(context: &Context) -> Result<Option<u64>> {
             Delivery::Gone => {
                 rows::mark_owner_lost(owner)?;
             }
-            Delivery::Outcome(_) | Delivery::Failed => {
+            Delivery::Outcome(_) | Delivery::Busy | Delivery::Failed => {
                 if rows::record_probe(owner, false)? >= LOST_AFTER_FAILURES {
                     rows::mark_owner_lost(owner)?;
                 }
             }
         }
     }
+    index(&scope);
     rows::next_lost()
 }
 
 /// Re-arm the lease after one lease command: at once while a lost session
-/// awaits its callback, after the probe interval while sessions remain.
+/// awaits its callback, after the retry interval while an owner has failed
+/// probes, so loss is confirmed within a few retries, and after the lease
+/// interval while sessions remain.
 pub(crate) fn rearm_lease() -> Result<()> {
     let now = crate::asyncrt::wall_ms();
     if rows::next_lost()?.is_some() {
         arm_lease(now)
+    } else if rows::any_failing()? {
+        arm_lease(now.saturating_add(RETRY_INTERVAL_MS))
     } else if rows::any()? {
-        arm_lease(now.saturating_add(PROBE_INTERVAL_MS))
+        arm_lease(now.saturating_add(LEASE_INTERVAL_MS))
     } else {
         Ok(())
     }
