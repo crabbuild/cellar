@@ -177,7 +177,7 @@ class Backend:
         return False
 
 
-def wait(operation, seconds, label):
+def wait(operation, seconds, label, interval=0.5):
     """Retry until `operation` returns something other than None or False; 0 is a slot."""
     deadline, last = time.monotonic() + seconds, None
     while time.monotonic() < deadline:
@@ -187,7 +187,7 @@ def wait(operation, seconds, label):
                 return value
         except (OSError, ValueError, RuntimeError, Unavailable, driver.Refused) as error:
             last = f'{type(error).__name__}: {error}'[:300]
-        time.sleep(0.5)
+        time.sleep(interval)
     raise RuntimeError(f'bounded wait expired: {label} ({last})')
 
 

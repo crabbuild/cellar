@@ -150,6 +150,79 @@ class NativePlatform:
         code = self.stop(container)
         return {'joined': code is not None, 'exit_code': -1 if code is None else code, 'oom_killed': False}
 
+    # -- managed roles ---------------------------------------------------
+    def physical_host(self, generation):
+        """A declared host per generation, as the managed fixture simulates nodes.
+
+        Development only: a real deployment derives the host from its Docker
+        daemon, and the SDK still refuses a replacement on a fenced host.
+        """
+        return hashlib.sha256(f'native-development-host/{generation}'.encode()).hexdigest()[:32]
+
+    def managed_address(self, generation, slot):
+        base, api = 17000 + 10 * slot, 28080 + slot
+        return {'host': '127.0.0.1', 'peer_ports': [base, base + 1, base + 2], 'api_port': api,
+                'endpoint': f'http://127.0.0.1:{api}'}
+
+    def tls_paths(self, row):
+        fixtures = ROOT / 'crates/cellar/transport/tcp/fixtures'
+        return {name: str(fixtures / file) for name, file in
+                (('ca', 'ca.der'), ('certificate', 'server.der'), ('key', 'key.der'))}
+
+    def spawn_managed(self, name, action, volume, config):
+        directory = self.root / 'config' / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'config.json').write_text(json.dumps(config))
+        env = {**os.environ, 'CELLAR_GROUP_ACTION': action, 'CELLAR_GROUP_CONFIG': str(directory / 'config.json'),
+               'CELLAR_GROUP_DATA': str(self.root / 'volumes' / volume)}
+        log = open(self.root / f'{name}.log', 'a')
+        return subprocess.Popen([str(self.binary)], env=env, stdout=log, stderr=subprocess.STDOUT)
+
+    def launch_managed(self, name, volume, config, row):
+        container = hashlib.sha256((name + secrets.token_hex(8)).encode()).hexdigest()
+        self.processes[container] = {'name': name, 'volume': volume, 'process': None, 'exit': None}
+        self.start_managed(container, config)
+        return container
+
+    def start_managed(self, container, config):
+        row = self.processes[container]
+        require(row['volume'] in self.volumes, 'fenced native disk cannot restart')
+        require(row['process'] is None or row['process'].poll() is not None, 'native voter already running')
+        row['process'] = self.spawn_managed(row['name'], 'managed-node', row['volume'], config)
+
+    def managed_operator(self, mode, body):
+        name = f'{mode}-{secrets.token_hex(4)}'
+        process = self.spawn_managed(name, mode, self.volume(name), body)
+        process.wait(600)
+        lines = [line for line in (self.root / f'{name}.log').read_text().splitlines()
+                 if line.startswith('{') and '"managed_recovery"' in line]
+        require(lines, f'native {mode} printed no reply (exit {process.returncode})')
+        return json.loads(lines[-1])
+
+    def attestation(self, row, observed, directory):
+        """Declared budgets with sampled usage; referenced as fixture-only evidence."""
+        container = row['container']
+        self.sample(container)
+        used = sum(path.stat().st_size for path in (self.root / 'volumes' / row['volume']).rglob('*')
+                   if path.is_file())
+        # As the managed fixture declares: the durable budget covers the profile.
+        durable = max(observed['byte_capacity'], 1024**3)
+        measured = {'container_id': container, 'declared': {'cpu_millis': 1000, 'memory_bytes': DECLARED_LIMIT,
+                                                            'durable_bytes': durable},
+                    'memory_current': self.peaks.get(container, 0), 'durable_bytes_used': used,
+                    'profile_digest': observed['profile_digest'], 'boot': observed['boot'],
+                    'development_only': True}
+        text = json.dumps(measured, sort_keys=True).encode()
+        digest = hashlib.sha256(text).hexdigest()
+        (Path(directory) / f'capacity-{digest}.json').write_bytes(text)
+        return {'boot': observed['boot'], 'profile_revision': 1,
+                'profile_digest': list(bytes.fromhex(observed['profile_digest'])), 'cpu_millis': 1000,
+                'memory_bytes': DECLARED_LIMIT, 'durable_bytes': durable,
+                'engine_slots': observed['group_capacity'], 'memory_swap_disabled': True,
+                'used_memory_bytes': measured['memory_current'], 'used_durable_bytes': used,
+                'evidence_digest': list(bytes.fromhex(digest)),
+                'evidence_reference': 'fixture-only/native-development-attestation'}
+
     def docker(self, *args):
         """Answer the launcher's absence reads from this platform's registry."""
         if args[:3] == ('ps', '-aq', '--no-trunc'):
@@ -187,6 +260,8 @@ def main():
     parser.add_argument('--occupancy', type=int, default=8)
     parser.add_argument('--seconds', type=int, default=10)
     parser.add_argument('--rate', type=float, default=10)
+    parser.add_argument('--managed-setup', action='store_true',
+                        help='provision a managed deployment and its frozen layout only')
     args = parser.parse_args()
     require(not args.output.exists(), 'output must be fresh')
     cohort, spec = development_cohort(args.scenario, args.cells, args.occupancy, args.seconds, args.rate, args.mode)
@@ -197,6 +272,18 @@ def main():
                               preflight={'build': {'binary_sha256': executable}})
     platform = NativePlatform(args.output / 'native', args.binary)
     started = time.monotonic()
+    if args.managed_setup:
+        import cell_group_disaster_managed as managed
+        scenario = managed.ManagedScenario(context, platform)
+        try:
+            scenario.setup()
+            print(json.dumps({'seconds': round(time.monotonic() - started, 1), 'development_only': True,
+                              'groups': [row['history'] for _, row in sorted(scenario.sources.items())]}, indent=2))
+        finally:
+            scenario.ledger.close()
+            scenario.save()
+            platform.close(directory)
+        return
     unmanaged.Scenario(context, platform).run()
     report = disaster.measure_development(directory, cohort, spec, executable)
     report.update(seconds=round(time.monotonic() - started, 1), scenario=spec['name'],

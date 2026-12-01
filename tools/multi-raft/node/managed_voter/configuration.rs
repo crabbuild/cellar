@@ -143,17 +143,30 @@ impl Configuration {
     }
 }
 
+/// Groups one voter may host: the fixture's two, or every CG-13 group a slot
+/// carries through four groups, a split of group 0 and its recovery.
+pub(super) fn group_slots(capacity: Capacity) -> usize {
+    match capacity {
+        Capacity::Fixture => 2,
+        Capacity::Cg13 => 8,
+    }
+}
+
 pub(super) fn recovery_pool(capacity: Capacity) -> Result<CellGroupRecoveryPool> {
     // A CG-13 transfer partitions the whole 256-cell first group.
-    let (max_cells, max_image_bytes, max_restore_bytes) = match capacity {
-        Capacity::Fixture => (4, 1024 * 1024, 4 * 1024 * 1024),
-        Capacity::Cg13 => (256, 4 * 1024 * 1024, 256 * 1024 * 1024),
+    // Admission accounting, not allocation: the pool must budget roughly one
+    // MiB of workspace per cell, so 256 cells need more than the default.
+    let (max_cells, max_image_bytes, max_restore_bytes, max_retained_bytes) = match capacity {
+        Capacity::Fixture => (4, 1024 * 1024, 4 * 1024 * 1024, None),
+        Capacity::Cg13 => (256, 1024 * 1024, 256 * 1024 * 1024, Some(384 * 1024 * 1024)),
     };
+    let defaults = CellGroupRecoveryLimits::default();
     Ok(CellGroupRecoveryPool::new(CellGroupRecoveryLimits {
         max_cells,
         max_image_bytes,
         max_restore_bytes,
-        ..Default::default()
+        max_retained_bytes: max_retained_bytes.unwrap_or(defaults.max_retained_bytes),
+        ..defaults
     })?)
 }
 
@@ -169,7 +182,7 @@ fn cg13_limits(
     mut limits: CellGroupNodeLimits,
     checkpoint_entries: Option<u64>,
 ) -> CellGroupNodeLimits {
-    limits.controller.max_groups = 8;
+    limits.controller.max_groups = group_slots(Capacity::Cg13);
     limits.controller.max_commands = 32;
     limits.controller.max_callbacks = 8;
     limits.controller.checkpoints =
@@ -183,10 +196,10 @@ fn cg13_limits(
     limits.dispatch.max_invocations = 64;
     limits.dispatch.retained_bytes = 8 * 1024 * 1024;
     limits.manifest.max_cells = 256;
+    // A 256-cell checkpoint of this Counter is a few MiB; the fixture's byte
+    // bounds, which the archive limits must also admit, stay unchanged.
     if let Some(checkpoints) = limits.checkpoints.as_mut() {
         checkpoints.max_cells = 256;
-        checkpoints.max_retained_bytes = 128 * 1024 * 1024;
-        checkpoints.max_transfer_bytes = 128 * 1024 * 1024;
     }
     limits.provisioning.max_waiters = 8;
     limits
