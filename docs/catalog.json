@@ -818,6 +818,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/primitive-runner.md",
+      "title": "CG-17 primitive runner",
+      "summary": "Define how CG-17 turns primitive coverage cells into exact test executions against constrained voter processes, and how their evidence becomes an acceptance report.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/progress.md",
       "title": "Cell-group implementation progress",
       "summary": "Source-pinned cell-group implementation checkpoints and qualification limits.",
