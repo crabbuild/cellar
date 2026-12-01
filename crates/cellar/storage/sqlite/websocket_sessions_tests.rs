@@ -91,17 +91,21 @@ fn probe_failures_count_until_a_success_or_the_last_session() -> Result<()> {
     let db = database()?;
     open_in(&db, &row(1, 1, &[]))?;
     assert!(!failing_in(&db, &[1; 48])?);
+    assert!(!any_failing_in(&db)?);
     assert_eq!(record_probe_in(&db, &[1; 48], false)?, 1);
     assert_eq!(record_probe_in(&db, &[1; 48], false)?, 2);
     assert!(failing_in(&db, &[1; 48])?);
+    assert!(any_failing_in(&db)?);
     assert_eq!(record_probe_in(&db, &[1; 48], true)?, 0);
     assert!(!failing_in(&db, &[1; 48])?);
+    assert!(!any_failing_in(&db)?);
     assert_eq!(record_probe_in(&db, &[1; 48], false)?, 1);
     assert!(remove_in(&db, 1)?);
     assert!(
         !failing_in(&db, &[1; 48])?,
         "an owner without sessions keeps no probe history"
     );
+    assert!(!any_failing_in(&db)?, "nor does the cell");
     Ok(())
 }
 

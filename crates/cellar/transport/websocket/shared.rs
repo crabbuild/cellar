@@ -23,10 +23,12 @@ pub(crate) const MAX_RESERVATIONS: usize = 4096;
 /// Frame bytes one invocation may stage and one delivery may carry. A batch
 /// fits the transport's per-peer control budget with its framing.
 pub(crate) const MAX_BATCH_BYTES: usize = 512 * 1024;
-/// Session ids one delivery or probe may name: a cell's session bound.
+/// Session ids one delivery, probe or renewal may name: a cell's session bound.
 pub(crate) const MAX_BATCH_IDS: usize = 1024;
 /// An owner closes a cell's sessions after this long without leader contact.
-pub(crate) const OWNER_LEASE_MS: u64 = 45_000;
+/// It exceeds the 60-second lease command interval, so a cell whose current
+/// leader has not yet indexed it for renewal keeps its sessions.
+pub(crate) const OWNER_LEASE_MS: u64 = 90_000;
 
 /// A session owner's exact process: node id, disk lineage and process
 /// generation. A restarted node is a different owner.
@@ -140,6 +142,8 @@ pub(crate) enum Action {
     Release(u64),
     Abort(u64, Option<u16>),
     Probe(Vec<u64>, Option<(String, String)>),
+    /// A routine renewal outside any command; see [`SharedSessions::renew`].
+    Renew(Vec<u64>),
 }
 
 /// The result of one owner-side exchange.
@@ -691,6 +695,33 @@ impl SharedSessions {
         )
     }
 
+    /// Adopt the term, renew the cell's lease and report the listed ids held.
+    ///
+    /// Unlike a probe, a renewal never resolves a pending batch, revokes an
+    /// unlisted transport or changes the pair: it can overlap a command's
+    /// delivery, and its id list can lag that command's rows. A cell with no
+    /// stream here holds no transport, so nothing is renewed or created.
+    pub(crate) fn renew(&self, cell: [u8; 32], term: Term, ids: &[u64]) -> Outcome {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.streams.contains_key(&cell) {
+            return Outcome::Held(Vec::new());
+        }
+        let now = crate::asyncrt::mono_ms();
+        if let Err(outcome) = inner.admit(cell, term, now) {
+            return outcome;
+        }
+        Outcome::Held(
+            ids.iter()
+                .filter_map(|id| {
+                    inner
+                        .sessions
+                        .get(&SessionKey { cell, id: *id })
+                        .map(|session| (*id, session.auto_response_at))
+                })
+                .collect(),
+        )
+    }
+
     /// Apply one leader exchange that this process's transport authorized.
     pub(crate) fn apply(self: &Arc<Self>, cell: [u8; 32], term: Term, action: Action) -> Outcome {
         match action {
@@ -698,6 +729,7 @@ impl SharedSessions {
             Action::Release(batch_id) => self.release(cell, term, batch_id),
             Action::Abort(batch_id, close) => self.abort(cell, term, batch_id, close),
             Action::Probe(ids, pair) => self.probe(cell, term, &ids, pair),
+            Action::Renew(ids) => self.renew(cell, term, &ids),
         }
     }
 
@@ -710,6 +742,17 @@ impl SharedSessions {
             .streams
             .get(&key.cell)
             .is_none_or(|stream| now.saturating_sub(stream.contact_ms) >= OWNER_LEASE_MS)
+    }
+
+    /// The monotonic time of the cell's latest leader contact, if any.
+    #[cfg(test)]
+    pub(crate) fn contact_ms(&self, cell: &[u8; 32]) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .streams
+            .get(cell)
+            .map(|stream| stream.contact_ms)
     }
 
     /// Whether this process holds a transport for `key`, claimed or not.
