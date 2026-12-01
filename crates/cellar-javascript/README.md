@@ -367,6 +367,48 @@ overlap without advancing descriptor offsets. Await handle-state changes and
 mutations sequentially, including `read`, `readdir`, seek, open/close and proof
 barriers; overlapping calls retain the normal `ConcurrentMutation` refusal.
 
+## Shared-group cells
+
+A class can run on a shared-group Raft namespace instead of a Fleet activation.
+Register its events, then declare it shared. The declaration supplies the
+schema identity that the application owns and SQL that initializes each cell
+once:
+
+```rust
+use cellar_javascript::{EventKind, Source, SharedCell};
+
+let source = Source::new(include_str!("app.bundle.js"), "app.ts")
+    .events([EventKind::Fetch])
+    .cell_events("Counter", [EventKind::Fetch, EventKind::Alarm])
+    .shared_cell("Counter", SharedCell {
+        schema_version: 1,
+        schema_digest: COUNTER_SCHEMA, // nonzero; change it with the schema
+        initializer: "CREATE TABLE visits(id INTEGER PRIMARY KEY);".into(),
+    })?;
+```
+
+The adapter derives the class's Raft definition from its events: `Fetch` adds
+buffered fetch commands, `Alarm` adds durable callbacks, and WebSocket events
+add shared sessions, which also need `Fetch` and `WebSocketClose`. The backend
+(V8 or Node), the initializer text and the declared schema form the class's
+voting identity; a code change keeps its namespace. Provision the namespace
+with the schema digest that `resolve_raft_class` returns after deployment
+validation.
+
+Only the group leader runs JavaScript for a shared cell; followers apply the
+committed image. A source with shared classes declares no Fleet classes or
+sandbox executors and refuses `workers_lifetimes` and `workers_http_streams` at
+startup. A shared class registers only `Fetch`, `Alarm`, WebSocket events and
+typed RPC services. Inside a shared cell, operations without a
+shared-group owner refuse before any effect with
+`UnsupportedCapability/not_committed`: the Workers profile, containers,
+sandboxes, streamed or early response heads, polled WebSockets and dials from a
+class without `WebSocketOpen`. Accept sockets with `{hibernating: true}`.
+A shared fetch response is part of the command receipt, so the Raft result
+limit, 64 KiB by default, bounds its body rather than `max_body_bytes`.
+The [design](../../docs/design/multi-raft/cell-groups/language-adapters.md)
+records the execution model and the remaining increments.
+
 ## Build and deliver
 
 ```text
@@ -706,6 +748,8 @@ JSON values must use finite numbers, safe integers, and nesting depth at most
 | SDK error | Meaning for this operation |
 | --- | --- |
 | `Conflict / not_committed` | The checked batch applied no changes. |
+| `UnsupportedCapability / not_committed` | A shared-group cell refused an operation that has no shared owner, before any effect. |
+| `Overloaded / not_committed` | A shared-group cell refused WebSocket output beyond its per-invocation bound. |
 | `ValidationError / not_committed` | Validation refused the operation before effects. |
 | Synchronous `ContextExpired`, `ContextMismatch`, or another admission refusal with `not_committed` | The call was refused before submission. |
 | `Ambiguous / unknown` | A submitted mutation or its result failed; effects may have committed. |

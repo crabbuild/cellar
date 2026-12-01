@@ -13,6 +13,7 @@ mod request_body;
 mod rpc_control;
 pub mod rpc_failure;
 mod sandboxes;
+pub mod shared;
 mod storage;
 pub mod transport;
 pub mod values;

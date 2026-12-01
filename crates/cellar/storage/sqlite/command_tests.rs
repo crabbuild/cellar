@@ -90,3 +90,154 @@ fn binding_completion_preserves_only_an_already_clean_read_watermark() -> Result
     }
     Ok(())
 }
+
+/// A pending task that counts its polls and records its drop.
+struct Unreferenced {
+    polls: Arc<std::sync::atomic::AtomicUsize>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::future::Future for Unreferenced {
+    type Output = Result<()>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Result<()>> {
+        self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Poll::Pending
+    }
+}
+
+impl Drop for Unreferenced {
+    fn drop(&mut self) {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn refused(result: Result<()>, failure: crate::application::consensus::CommandFailure) -> bool {
+    result
+        .err()
+        .and_then(|error| error.downcast_ref().cloned())
+        .is_some_and(|refusal: crate::application::consensus::CommandFailure| refusal == failure)
+}
+
+#[test]
+fn unreferenced_work_runs_parked_never_extends_the_command_and_ends_with_its_root() -> Result<()> {
+    use crate::application::consensus::CommandFailure;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let root = tempfile::tempdir()?;
+    let mut database =
+        CommandDatabase::open(&root.path().join("unreferenced.sqlite"), None, 16 << 20)?;
+    let inputs = CommandInputs {
+        now_unix_millis: 1000,
+        random: [3; 32],
+    };
+    database.transaction(inputs, |tx| tx.storage().map(drop))?;
+    let active = database.begin(inputs, 2)?;
+    let authority = active.turn(|tx| tx.storage()?.raft_command_authority())?;
+    let polls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let task = Unreferenced {
+        polls: polls.clone(),
+        dropped: dropped.clone(),
+    };
+    active.turn(|_| schedule_unreferenced(&authority, Box::pin(task)))?;
+    let mut cx = TaskContext::from_waker(futures_util::task::noop_waker_ref());
+    // Polled with the command's work, but it is not work: nothing is active.
+    assert!(!active.poll_work(&mut cx)?);
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    assert!(active.can_park()?, "an unreferenced task kept the writer");
+
+    // Proven external I/O lets the writer park; the task still runs there.
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    active.turn(|_| {
+        schedule_dispatch_work(
+            &authority,
+            Box::pin(async move { finished.await.map_err(anyhow::Error::from) }),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            false,
+        )
+    })?;
+    assert!(active.poll_work(&mut cx)?);
+    database.park(&active)?;
+    assert!(active.can_poll_parked_io());
+    assert!(active.poll_parked_io(&mut cx)?);
+    assert_eq!(polls.load(Ordering::SeqCst), 3);
+    finish
+        .send(())
+        .map_err(|_| anyhow::anyhow!("external work closed"))?;
+    // Once the I/O ends, the pending task does not keep the command active.
+    assert!(!active.poll_parked_io(&mut cx)?);
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+    database.continue_checkpoint(&active)?;
+
+    // The command's work bound also bounds pending unreferenced tasks.
+    active.turn(|_| schedule_unreferenced(&authority, Box::pin(std::future::pending())))?;
+    let overloaded = active.turn(|_| {
+        Ok(schedule_unreferenced(
+            &authority,
+            Box::pin(std::future::pending()),
+        ))
+    })?;
+    assert!(refused(overloaded, CommandFailure::Overloaded));
+
+    // The root returned: its tasks drop, and none can start afterwards.
+    active.close_unreferenced()?;
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(!active.poll_work(&mut cx)?);
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+    let closed = active.turn(|_| {
+        Ok(schedule_unreferenced(
+            &authority,
+            Box::pin(async { Ok(()) }),
+        ))
+    })?;
+    assert!(refused(closed, CommandFailure::UnsupportedCapability));
+    database.settle(active, Ok(()))
+}
+
+#[test]
+fn unreferenced_work_needs_an_asynchronous_command_and_its_failure_fails_it() -> Result<()> {
+    use crate::application::consensus::CommandFailure;
+    let root = tempfile::tempdir()?;
+    let mut database = CommandDatabase::open(
+        &root.path().join("unreferenced-fail.sqlite"),
+        None,
+        16 << 20,
+    )?;
+    let inputs = CommandInputs {
+        now_unix_millis: 1000,
+        random: [4; 32],
+    };
+    database.transaction(inputs, |tx| tx.storage().map(drop))?;
+    // A synchronous command cannot own asynchronous work of any kind.
+    let synchronous = database.begin(inputs, 0)?;
+    let authority = synchronous.turn(|tx| tx.storage()?.raft_command_authority())?;
+    let refusal = synchronous.turn(|_| {
+        Ok(schedule_unreferenced(
+            &authority,
+            Box::pin(async { Ok(()) }),
+        ))
+    })?;
+    assert!(refused(refusal, CommandFailure::UnsupportedCapability));
+    database.settle(synchronous, Ok(()))?;
+
+    let active = database.begin(inputs, 1)?;
+    let authority = active.turn(|tx| tx.storage()?.raft_command_authority())?;
+    active.turn(|_| {
+        schedule_unreferenced(
+            &authority,
+            Box::pin(async { Err(anyhow::anyhow!("injected unreferenced failure")) }),
+        )
+    })?;
+    let mut cx = TaskContext::from_waker(futures_util::task::noop_waker_ref());
+    let failure = active
+        .poll_work(&mut cx)
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a failed unreferenced task was ignored"))?;
+    assert!(format!("{failure:#}").contains("injected unreferenced failure"));
+    // The failed task was removed; cancelling the command drops the rest.
+    assert!(!active.poll_work(&mut cx)?);
+    active.cancel_work()?;
+    database.abort(active)
+}

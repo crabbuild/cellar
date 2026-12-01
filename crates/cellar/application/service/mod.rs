@@ -122,7 +122,16 @@ impl Fetcher {
         })
     }
 
-    pub fn fetch(&self, context: &Context, mut request: Request) -> HandlerFuture<HttpResponse> {
+    pub fn fetch(&self, context: &Context, request: Request) -> HandlerFuture<HttpResponse> {
+        self.fetch_scoped(context, request, None)
+    }
+
+    fn fetch_scoped(
+        &self,
+        context: &Context,
+        mut request: Request,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<HttpResponse> {
         if let Err(error) = self.check_context(context) {
             return Box::pin(async move { Err(error) });
         }
@@ -133,6 +142,27 @@ impl Fetcher {
             return worker
                 .routed_entrypoint(self.entrypoint.as_ref())
                 .fetch(context, request);
+        }
+        if context.raft_storage.is_some() && matches!(request.body, RequestBody::Stream(_)) {
+            // Read a shared request's stream inside the invocation, within the
+            // checkpoint bound, before the call proves its source.
+            let prepared = (|| -> Result<_> {
+                context.check_binding_turn()?;
+                request.method = super::http::normalize_method(&request.method)?;
+                shared::body_budget(
+                    context,
+                    &request.method,
+                    &request.url,
+                    &request.headers,
+                    self.shared_route_bytes()?,
+                )
+            })();
+            let fetcher = self.clone();
+            let context = context.clone();
+            return Box::pin(async move {
+                request.body = super::http::materialize(&context, request.body, prepared?).await?;
+                fetcher.fetch_scoped(&context, request, signal).await
+            });
         }
         let prepared = (|| -> Result<_> {
             context.check_binding_turn()?;
@@ -153,17 +183,19 @@ impl Fetcher {
             ))
         })();
         match prepared {
-            Ok((guard, gate)) => self.fetch_prepared(context, request, guard, gate),
+            Ok((guard, gate)) => self.fetch_prepared(context, request, guard, gate, signal),
             Err(error) => Box::pin(async move { Err(error) }),
         }
     }
 
+    /// `signal` lets a shared group's owned I/O end the call on abort.
     pub(crate) fn fetch_prepared(
         &self,
         context: &Context,
         request: Request,
         guard: RequestBodyGuard,
         gate: EgressGate,
+        signal: Option<cellar_native::web::AbortSignal>,
     ) -> HandlerFuture<HttpResponse> {
         if let Err(error) = self.check_context(context) {
             return Box::pin(async move { Err(error) });
@@ -175,7 +207,7 @@ impl Fetcher {
         }
         let fetcher = self.clone();
         let context = context.clone();
-        shared::call(&context.clone(), move |limit| async move {
+        shared::call(&context.clone(), signal.as_ref(), move |limit| async move {
             let (_, cancel, mut cancellation) = begin_call_cancellation();
             let (reply, receive) = oneshot::channel();
             let result = crate::host_service::fetch(
@@ -206,6 +238,15 @@ impl Fetcher {
         context: &Context,
         operation: crate::WorkerRpcOperation,
     ) -> HandlerFuture<Vec<u8>> {
+        self.rpc_scoped(context, operation, None)
+    }
+
+    fn rpc_scoped(
+        &self,
+        context: &Context,
+        operation: crate::WorkerRpcOperation,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<Vec<u8>> {
         if let Err(error) = self.check_context(context) {
             return Box::pin(async move { Err(error) });
         }
@@ -225,7 +266,7 @@ impl Fetcher {
         };
         let fetcher = self.clone();
         let context = context.clone();
-        shared::call(&context.clone(), move |limit| async move {
+        shared::call(&context.clone(), signal.as_ref(), move |limit| async move {
             let (reply, receive) = oneshot::channel();
             let entry = fetcher.entrypoint.unwrap_or(crate::WorkerFetchEntrypoint {
                 name: "default".into(),
@@ -264,7 +305,7 @@ impl Fetcher {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.rpc(context, operation);
+        let call = self.rpc_scoped(context, operation, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "a service RPC caller abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()),result=call=>result,
@@ -281,7 +322,7 @@ impl Fetcher {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.fetch(context, request);
+        let call = self.fetch_scoped(context, request, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "a service caller abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()),result=call=>result,
@@ -409,7 +450,38 @@ impl Context {
 
     /// Perform SDK outbound HTTP through this worker's configured authority.
     /// This policy does not sandbox arbitrary Rust network access.
-    pub fn fetch(&self, mut request: super::http::OutboundRequest) -> HandlerFuture<HttpResponse> {
+    ///
+    /// On a shared group a streamed request body is read inside the
+    /// invocation, within the source checkpoint bound and the original
+    /// deadline, before the call proves its source.
+    pub fn fetch(&self, request: super::http::OutboundRequest) -> HandlerFuture<HttpResponse> {
+        self.fetch_scoped(request, None)
+    }
+
+    fn fetch_scoped(
+        &self,
+        mut request: super::http::OutboundRequest,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<HttpResponse> {
+        if self.raft_storage.is_some() && matches!(request.body, Some(RequestBody::Stream(_))) {
+            let prepared = (|| -> Result<_> {
+                self.check_binding_turn()?;
+                request.method = super::http::normalize_method(&request.method)?;
+                let limit =
+                    shared::body_budget(self, &request.method, &request.url, &request.headers, 0)?;
+                let body = request
+                    .body
+                    .take()
+                    .ok_or(consensus::CommandFailure::UnsupportedCapability)?;
+                Ok((body, limit))
+            })();
+            let context = self.clone();
+            return Box::pin(async move {
+                let (body, limit) = prepared?;
+                request.body = Some(super::http::materialize(&context, body, limit).await?);
+                context.fetch_scoped(request, signal).await
+            });
+        }
         let prepared = (|| -> Result<_> {
             self.check_binding_turn()?;
             request.method = super::http::normalize_method(&request.method)?;
@@ -445,10 +517,11 @@ impl Context {
                 },
                 guard,
                 gate,
+                signal,
             );
         }
         let context = self.clone();
-        shared::call(&context.clone(), move |limit| async move {
+        shared::call(&context.clone(), signal.as_ref(), move |limit| async move {
             let (_, cancel, mut cancellation) = begin_call_cancellation();
             let result = match context.worker_config.egress.clone() {
                 EgressPolicy::Broker(broker) => {
@@ -506,7 +579,9 @@ impl Context {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.fetch(request);
+        // On a shared group the owned I/O also observes the signal, so an
+        // abort ends a call whose writer is parked.
+        let call = self.fetch_scoped(request, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "an outbound caller abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()),result=call=>result,

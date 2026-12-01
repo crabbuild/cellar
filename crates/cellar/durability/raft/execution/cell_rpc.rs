@@ -138,7 +138,14 @@ impl CellRpcTurn {
                 .transaction
                 .turn(|_| Ok(RaftClass::poll_cell_rpc(&mut self.future, cx)))
             {
-                Ok(Poll::Ready(result)) => self.output = Some(result),
+                Ok(Poll::Ready(result)) => {
+                    self.output = Some(result);
+                    // Unreferenced tasks, such as abort timers, end with the
+                    // root callback; referenced work still joins below.
+                    if let Err(error) = self.transaction.close_unreferenced() {
+                        return Poll::Ready(Err(error));
+                    }
+                }
                 Ok(Poll::Pending) => (),
                 Err(error) => return Poll::Ready(Err(error)),
             }

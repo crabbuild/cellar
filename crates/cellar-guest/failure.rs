@@ -84,7 +84,61 @@ fn encode(value: &Value, limit: usize) -> anyhow::Result<String> {
 /// Proven pre-effect container and guest validation refusal.
 pub use cellar_container::Validation;
 
+/// A shared-group cell refused a guest operation before dispatching it.
+#[derive(Debug)]
+pub struct SharedRefusal;
+
+impl std::fmt::Display for SharedRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("operation is unsupported on shared-group cells")
+    }
+}
+
+impl std::error::Error for SharedRefusal {}
+
+/// Operations whose effects stay inside the invocation. Shared-group refusals
+/// of these happen at entry, so their typed codes prove nothing committed.
+/// A binding's refusal can follow committed work in another cell instead.
+fn invocation_local(name: &str) -> bool {
+    [
+        "websocket.",
+        "response.",
+        "storage.",
+        "alarm.",
+        "request.body.",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+fn refused(code: &str) -> Value {
+    json!({"ok":false,"error":code,"code":code,"outcome":"not_committed"})
+}
+
 pub fn envelope(name: &str, error: &Error) -> Value {
+    if error.is::<SharedRefusal>() {
+        return refused("UnsupportedCapability");
+    }
+    if invocation_local(name) {
+        use cellar::sdk::consensus::CommandFailure;
+        match error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<CommandFailure>())
+        {
+            Some(CommandFailure::UnsupportedCapability) => return refused("UnsupportedCapability"),
+            // Session staging and id allocation refuse before a frame or row
+            // exists. A dial can fail after its connection opened, so it stays.
+            Some(CommandFailure::Overloaded)
+                if matches!(
+                    name,
+                    "websocket.pair" | "websocket.send" | "websocket.close"
+                ) =>
+            {
+                return refused("Overloaded")
+            }
+            _ => {}
+        }
+    }
     if name.starts_with("sandbox.") {
         if let Some(failure) = error.downcast_ref::<cellar::sdk::containers::SandboxFailure>() {
             use cellar::sdk::containers::SandboxFailureKind;
@@ -447,5 +501,43 @@ mod tests {
             super::envelope("container.exec_output", &error),
             serde_json::json!({"ok":false,"error":"ResourceExpired","code":"ResourceExpired","outcome":"not_committed"})
         );
+    }
+
+    #[test]
+    fn shared_group_refusals_are_typed_not_committed() {
+        use cellar::sdk::consensus::CommandFailure;
+        let unsupported = json!({"ok":false,"error":"UnsupportedCapability",
+            "code":"UnsupportedCapability","outcome":"not_committed"});
+        // An adapter refusal happens before dispatch, whatever the operation.
+        for name in [
+            "workers.rpc",
+            "container.start",
+            "response.start",
+            "sandbox.get",
+        ] {
+            let refused = Error::new(SharedRefusal).context("private input");
+            assert_eq!(envelope(name, &refused), unsupported);
+        }
+        let native = Error::new(CommandFailure::UnsupportedCapability).context("private path");
+        for name in [
+            "websocket.accept",
+            "websocket.next",
+            "storage.apply",
+            "alarm.get",
+        ] {
+            assert_eq!(envelope(name, &native), unsupported);
+        }
+        // A binding's refusal can follow committed work in another cell.
+        assert_eq!(envelope("cell.fetch", &native)["outcome"], "unknown");
+        assert_eq!(envelope("kv.put", &native)["code"], "Ambiguous");
+        let staging = Error::new(CommandFailure::Overloaded);
+        assert_eq!(
+            envelope("websocket.send", &staging),
+            json!({"ok":false,"error":"Overloaded","code":"Overloaded","outcome":"not_committed"})
+        );
+        // A dial and a checkpoint can fail after their effect began.
+        for name in ["websocket.connect", "storage.sync"] {
+            assert_eq!(envelope(name, &staging)["outcome"], "unknown");
+        }
     }
 }

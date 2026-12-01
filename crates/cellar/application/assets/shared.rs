@@ -117,7 +117,7 @@ pub(super) fn fetch(
     })();
     match prepared {
         Err(error) => Box::pin(async move { Err(error) }),
-        Ok(owner) => shared::call(context, move |limit| async move {
+        Ok(owner) => shared::call(context, None, move |limit| async move {
             let resolver = owner.resolve()?;
             let response = resolver
                 .binding_response(&request.url, &request.method, &request.headers)
