@@ -31,6 +31,26 @@ pub(super) struct Configuration {
     pub certificate: PathBuf,
     pub key: PathBuf,
     pub fence_public: [u8; 32],
+    /// Fixture capacities unless the CG-13 campaign selects its own.
+    #[serde(default)]
+    pub capacity: Capacity,
+    /// Run the SDK's node-owned transition service for consented operations.
+    #[serde(default)]
+    pub transition_service: bool,
+    /// Entries between automatic checkpoints, which let group logs be reclaimed.
+    #[serde(default)]
+    pub checkpoint_entries: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Capacity {
+    /// The managed fixture's functional envelope: two groups, four-cell restores.
+    #[default]
+    Fixture,
+    /// The rustfs_disaster layout: one 256-cell group split into four of 64,
+    /// a further split of group 0, and sustained open-loop load.
+    Cg13,
 }
 
 impl Configuration {
@@ -123,16 +143,69 @@ impl Configuration {
     }
 }
 
-pub(super) fn recovery_pool() -> Result<CellGroupRecoveryPool> {
+/// Groups one voter may host: the fixture's two, or every CG-13 group a slot
+/// carries through four groups, a split of group 0 and its recovery.
+pub(super) fn group_slots(capacity: Capacity) -> usize {
+    match capacity {
+        Capacity::Fixture => 2,
+        Capacity::Cg13 => 8,
+    }
+}
+
+pub(super) fn recovery_pool(capacity: Capacity) -> Result<CellGroupRecoveryPool> {
+    // A CG-13 transfer partitions the whole 256-cell first group.
+    // Admission accounting, not allocation: the pool must budget roughly one
+    // MiB of workspace per cell, so 256 cells need more than the default.
+    let (max_cells, max_image_bytes, max_restore_bytes, max_retained_bytes) = match capacity {
+        Capacity::Fixture => (4, 1024 * 1024, 4 * 1024 * 1024, None),
+        Capacity::Cg13 => (256, 1024 * 1024, 256 * 1024 * 1024, Some(384 * 1024 * 1024)),
+    };
+    let defaults = CellGroupRecoveryLimits::default();
     Ok(CellGroupRecoveryPool::new(CellGroupRecoveryLimits {
-        max_cells: 4,
-        max_image_bytes: 1024 * 1024,
-        max_restore_bytes: 4 * 1024 * 1024,
-        ..Default::default()
+        max_cells,
+        max_image_bytes,
+        max_restore_bytes,
+        max_retained_bytes: max_retained_bytes.unwrap_or(defaults.max_retained_bytes),
+        ..defaults
     })?)
 }
 
-pub(super) fn limits() -> CellGroupNodeLimits {
+pub(super) fn limits(config: &Configuration) -> CellGroupNodeLimits {
+    let limits = fixture_limits();
+    match config.capacity {
+        Capacity::Fixture => limits,
+        Capacity::Cg13 => cg13_limits(limits, config.checkpoint_entries),
+    }
+}
+
+fn cg13_limits(
+    mut limits: CellGroupNodeLimits,
+    checkpoint_entries: Option<u64>,
+) -> CellGroupNodeLimits {
+    limits.controller.max_groups = group_slots(Capacity::Cg13);
+    limits.controller.max_commands = 32;
+    limits.controller.max_callbacks = 8;
+    limits.controller.checkpoints =
+        checkpoint_entries.map(|interval_entries| CellGroupCheckpointPolicy {
+            interval_entries,
+            max_parallel: 1,
+        });
+    limits.sql.queue_per_worker = 16;
+    limits.sql.max_pending_cells = 64;
+    limits.sql.group_pending_cells = 64;
+    limits.dispatch.max_invocations = 64;
+    limits.dispatch.retained_bytes = 8 * 1024 * 1024;
+    limits.manifest.max_cells = 256;
+    // A 256-cell checkpoint of this Counter is a few MiB; the fixture's byte
+    // bounds, which the archive limits must also admit, stay unchanged.
+    if let Some(checkpoints) = limits.checkpoints.as_mut() {
+        checkpoints.max_cells = 256;
+    }
+    limits.provisioning.max_waiters = 8;
+    limits
+}
+
+fn fixture_limits() -> CellGroupNodeLimits {
     CellGroupNodeLimits {
         payloads: None,
         namespaces: CellGroupHostLimits {

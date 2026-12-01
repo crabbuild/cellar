@@ -61,7 +61,8 @@ class Driver:
     def build(self):
         cohort, scenario, cells = self.cohort, self.scenario, self.cells
         occupancy, nodes = cohort['occupancy'], cohort['nodes']
-        groups = [{'history': f'source-{index}', 'cells': cells[index * occupancy:(index + 1) * occupancy],
+        ordered = disaster.routing_order(cells)
+        groups = [{'history': f'source-{index}', 'cells': ordered[index * occupancy:(index + 1) * occupancy],
                    'voters': [1 + (index + k) % nodes for k in range(3)]} for index in range(len(cells) // occupancy)]
         transition, sources = None, list(groups)
         if scenario['publication'] != 'none':
@@ -74,6 +75,7 @@ class Driver:
             if transition['published']:
                 sources = [row for row in groups if row is not parent] + children
         owner = {cell: row['history'] for row in groups for cell in row['cells']}
+        self.event(event='platform', platform='docker')
         for cell in cells:
             self.event(event='enroll', cell=cell, outcome='acknowledged', value=0)
             self.state[cell] = 0
@@ -131,7 +133,7 @@ class Driver:
             self.witness(event='restart', container=f'new-{index}')
         new = [f'new-{n}' for n in range(1, nodes + 1)]
         record = {
-            'format': 1, 'scenario': scenario['name'], 'namespace': scenario['namespace'],
+            'format': 1, 'platform': 'docker', 'scenario': scenario['name'], 'namespace': scenario['namespace'],
             'publication': scenario['publication'], 'image_mode': cohort['image_mode'], 'owner': scenario['owner'],
             'network': scenario['subnet'], 'executable_sha256': EXECUTABLE, 'groups': groups, 'transition': transition,
             'archive': [{'history': row['history'], 'acknowledged_index': 40, 'archived_index': 41,
@@ -170,7 +172,11 @@ class Plan(unittest.TestCase):
         self.assertEqual({(spec['load_seconds'], spec['arrivals']) for spec in scenarios}, {(150, 3000)})
         self.assertEqual(len({spec['owner'] for spec in scenarios}), 36)
         self.assertEqual(len({spec['subnet'] for spec in scenarios}), 36)
-        self.assertEqual({row['split']['pivot'] for row in rows}, {'Counter:c00032'})
+        # Ranges follow routing order, so group 0 is the first 64 routed cells
+        # and splits at the 33rd of them, never at a name-ordered boundary.
+        ordered = disaster.routing_order(disaster.cell_names(256))
+        self.assertEqual({row['split']['pivot'] for row in rows}, {ordered[32]})
+        self.assertNotEqual(ordered[:64], disaster.cell_names(64))
         self.assertEqual(sum(spec['reclaimed'] for spec in rows[0]['scenarios']), 2)
 
     def test_unfinished_drivers_refuse_after_planning_without_any_engine_call(self):

@@ -115,10 +115,12 @@ pub(super) async fn cells(
         peer.process,
         mode,
     );
-    log.max_groups = 2;
+    // Every group bound follows one capacity, as host registration requires.
+    let slots = configuration::group_slots(config.capacity);
+    log.max_groups = slots;
     let images = 256 * 1024 * 1024;
     let mut host = RaftHostOptions {
-        max_groups: 2,
+        max_groups: slots,
         max_input_bytes: 1024,
         ..Default::default()
     };
@@ -128,10 +130,10 @@ pub(super) async fn cells(
         pool: "qualification".into(),
         region: "local".into(),
         zone: "node".into(),
-        group_capacity: 2,
-        byte_capacity: images * 2,
+        group_capacity: slots as u32,
+        byte_capacity: images * slots as u64,
         bytes_per_group: images,
-        leader_capacity: 2,
+        leader_capacity: slots as u32,
         draining: false,
     });
     host.node_directory = Some(Default::default());
@@ -151,7 +153,7 @@ pub(super) async fn cells(
             infrastructure: NodeRaftConfig {
                 log,
                 consensus: RaftRuntimeOptions {
-                    max_groups: 2,
+                    max_groups: slots,
                     ..Default::default()
                 },
                 transport: Default::default(),
@@ -170,7 +172,7 @@ pub(super) async fn cells(
             query_origins: vec![],
             command_origins: vec![],
             host,
-            shared: configuration::limits(),
+            shared: configuration::limits(config),
         },
         RaftCellsServices {
             recovery: None,

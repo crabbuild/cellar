@@ -117,6 +117,18 @@ pub(super) fn sql_options(
     schema: [u8; 32],
     source: bool,
 ) -> Result<CellSqlOptions> {
+    sql_options_with_retry_window(images, base, schema, source, None)
+}
+
+/// As `sql_options`, with an explicit command retry window instead of the
+/// SDK default.
+pub(super) fn sql_options_with_retry_window(
+    images: CellGroupApplyImages,
+    base: PathBuf,
+    schema: [u8; 32],
+    source: bool,
+    max_retry_window_ms: Option<u64>,
+) -> Result<CellSqlOptions> {
     let host = cellar_ltx::LtxHost::new(
         cellar::asyncrt::wall_ms,
         |_| Ok(Duration::ZERO),
@@ -134,6 +146,10 @@ pub(super) fn sql_options(
         },
         max_retained_receipts: if source { 2 } else { 4096 },
         ..Default::default()
+    };
+    let limits = ExecutionLimits {
+        max_retry_window_ms: max_retry_window_ms.unwrap_or(limits.max_retry_window_ms),
+        ..limits
     };
     Ok(match images {
         CellGroupApplyImages::Materialized { images, services } => {

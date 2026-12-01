@@ -191,8 +191,10 @@ fresh deployment with its own owner, run label and /24 network:
 | `managed-unpublished`, `unmanaged-unpublished` | managed / unmanaged | Split admitted and sealed, not published |
 | `managed-published`, `unmanaged-published` | managed / unmanaged | Split published, with child S3 tails |
 
-The frozen profile gives 256 cells (`Counter:c00000` onward) in four contiguous
-groups of 64 on five nodes, RF3 per group. Group 0 splits at its middle cell.
+The frozen profile gives 256 cells (`Counter:c00000` onward) in four groups of
+64 on five nodes, RF3 per group. Each group is a contiguous run in routing order:
+the SHA-256 of each cell's routing preimage under the frozen namespace ID
+`[2; 16]`, not name order. Group 0 splits at its middle cell in that order.
 Each scenario receives one sixth of the measured duration: 150 seconds at
 20 offered requests per second, which is 3,000 arrivals. The cohort's measured
 time is the sum, at least the profile's 900 seconds. A seeded hash fixes every
@@ -206,6 +208,9 @@ Each `cohort-NNN/scenario-NAME/` directory holds `ledger.jsonl` and
 `evidence.json`. Ledger events carry a gapless `order` and a nondecreasing
 `monotonic_ns`, stamped under the ledger lock on the driver's single clock:
 
+- `platform` comes first and names the deployment platform, as the evidence
+  record's `platform` field does. Only `docker` qualifies; the verifier refuses
+  a development platform's run.
 - `enroll` acknowledges each planned cell at value zero before any load.
 - One `window` start and one stop bound the measured load. Every load operation
   completes before the stop.

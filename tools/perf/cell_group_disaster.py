@@ -19,8 +19,10 @@ import json
 import math
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
 
 import cell_group_campaign as campaign
+from cell_group_resources import Engine, save
 from raft_run import decode_json, read_json, require
 
 PROFILE = 'rustfs_disaster'
@@ -32,9 +34,21 @@ SCENARIOS = (
     {'name': 'unmanaged-unpublished', 'namespace': 'unmanaged', 'publication': 'unpublished'},
     {'name': 'unmanaged-published', 'namespace': 'unmanaged', 'publication': 'published'},
 )
-# Scenario drivers own provisioning, fencing and erasure. None is delivered
-# yet, so preflight refuses after validating the frozen plan.
+# Scenario drivers own provisioning, fencing and erasure. Each takes the
+# scenario context and writes evidence.json and ledger.jsonl into its
+# directory. Preflight refuses, after validating the frozen plan, until every
+# scenario has one.
 DRIVERS = {}
+# Every driver-owned container carries this label; an active one refuses preflight.
+DRIVER_LABEL = 'io.cellar.dr.run'
+
+
+def register_drivers():
+    """Delivered drivers, imported lazily because they import this module."""
+    import cell_group_disaster_unmanaged as unmanaged
+    from cell_group_disaster_docker import DockerPlatform
+    for name in ('unmanaged-reclaimed', 'unmanaged-unpublished', 'unmanaged-published'):
+        DRIVERS[name] = unmanaged.drive(DockerPlatform)
 WRITE_FRACTION = 0.8
 OUTCOMES = {'acknowledged', 'refused', 'ambiguous', 'failed'}
 SUMMED = ('lost_acknowledged_effects', 'duplicate_mutations', 'stale_strong_reads', 'double_writers',
@@ -44,8 +58,12 @@ MINIMUM = ('erased_voter_disks', 'restored_cells')
 MAXIMUM = ('peak_rss_limit_ratio',)
 SCOPE = ('Local containers on one Docker host. Containers do not establish independent hosts, '
          'zones or Amazon S3 behavior; recovery time is not a service-level claim.')
-EVIDENCE = ('format scenario namespace publication image_mode owner network executable_sha256 groups '
+EVIDENCE = ('format platform scenario namespace publication image_mode owner network executable_sha256 groups '
             'transition archive authority restore resources stops errors')
+# Only Docker deployments qualify. Development platforms simulate hosts and
+# declare budgets, so their runs are never campaign evidence.
+PLATFORM = 'docker'
+DEVELOPMENT_PLATFORMS = ('native-development',)
 
 
 def fields(value, names, label):
@@ -85,9 +103,26 @@ def validate_profile(profile):
     return profile
 
 
+# Cell-group ranges partition cells by the SHA-256 of their routing preimage,
+# not by name (`cellar_logic::cell_group::CellId::routing_preimage`). Every
+# driver deploys this frozen namespace, so the layout below is the one its
+# directory routes, as `raft_groups.Layout` models for occupancy campaigns.
+ROUTE_DOMAIN = b'cellar-cell-route-1\0'
+NAMESPACE = bytes([2] * 16)
+
+
 def cell_names(cells):
-    # Fixed-width names keep lexicographic range order equal to numeric order.
     return [f'Counter:c{index:05}' for index in range(cells)]
+
+
+def routing_key(cell):
+    name = cell.encode()
+    return hashlib.sha256(ROUTE_DOMAIN + NAMESPACE + len(name).to_bytes(4, 'big') + name).digest()
+
+
+def routing_order(cells):
+    """The order in which cell-group ranges partition these cells."""
+    return sorted(cells, key=routing_key)
 
 
 def plan(settings, profile):
@@ -98,7 +133,7 @@ def plan(settings, profile):
     subnets = list(campaign.network_pool(settings['network_cidr']).subnets(new_prefix=24))
     total = profile['repetitions'] * len(profile['image_modes']) * len(SCENARIOS)
     require(len(subnets) >= total, 'network pool cannot cover every fresh scenario deployment')
-    cells = cell_names(profile['cells'])
+    cells = routing_order(cell_names(profile['cells']))
     result = []
     # Repetitions are one-based, matching the acceptance report's cohort keys.
     for repetition in range(1, profile['repetitions'] + 1):
@@ -118,13 +153,63 @@ def plan(settings, profile):
     return result
 
 
-def preflight(settings, profile):
-    """Validate the complete plan, then refuse until every driver exists."""
+def preflight(settings, profile, engine=None):
+    """Validate the plan and every driver, then the engine, the source and the image.
+
+    Nothing is created. The result keeps what `verify` and `export` read.
+    """
     planned = plan(settings, profile)
+    if not DRIVERS:
+        register_drivers()
     missing = [spec['name'] for spec in SCENARIOS if spec['name'] not in DRIVERS]
     require(not missing, 'rustfs_disaster scenario drivers are unfinished (' + ', '.join(missing)
             + '); the plan is valid and no resources were created')
-    return planned
+    require(all(getattr(DRIVERS[spec['name']], 'platform', None) == PLATFORM for spec in SCENARIOS),
+            'every campaign driver must deploy on the Docker platform; development platforms never qualify')
+    engine = engine or Engine(settings['context'], settings['engine_id'])
+    vm = campaign.engine_info(engine, profile['nodes'], settings['network_cidr'],
+                              labels=('io.cellar.mr14.run', DRIVER_LABEL))
+    build = campaign.image_build(settings, engine, 'cellar-perf-cell-group')
+    return {'profile': profile, 'cohorts': planned, 'build': build, 'vm': vm,
+            'source_manifest': campaign.source_manifest(), 'profiles_sha256': settings['profiles_sha256']}
+
+
+def run(settings, checked, output, record):
+    """Run every planned scenario on its own fresh deployment; stop at the first failure.
+
+    A failed scenario keeps its directory and its cohort stays in the record,
+    which remains incomplete. `verify` refuses such a run; nothing is deleted.
+    """
+    def persist():
+        save(output / 'campaign.json', record)
+
+    try:
+        for cohort in checked['cohorts']:
+            require(checked['source_manifest'] == campaign.source_manifest(), 'source changed between cohorts')
+            directory = output / f"cohort-{cohort['ordinal']:03}"
+            directory.mkdir(mode=0o700)
+            row = {'plan': cohort, 'completed': False, 'scenarios': {}}
+            record['cohorts'].append(row)
+            persist()
+            for spec in cohort['scenarios']:
+                target = directory / f"scenario-{spec['name']}"
+                target.mkdir(mode=0o700)
+                row['scenarios'][spec['name']] = 'started'
+                persist()
+                DRIVERS[spec['name']](SimpleNamespace(settings=settings, preflight=checked, cohort=cohort,
+                                                      scenario=spec, directory=target))
+                row['scenarios'][spec['name']] = 'completed'
+                persist()
+            row['completed'] = True
+            persist()
+        record['completed'] = True
+    except BaseException as error:
+        record['failure_type'] = type(error).__name__
+        raise
+    finally:
+        persist()
+        save(output / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(output)})
+    return verify(output)
 
 
 def trace(seed, name, arrivals, cells):
@@ -152,13 +237,13 @@ def read_ledger(path):
 
 
 def layout(cohort, scenario, record):
-    """Validate source and split ranges.
+    """Validate source and split ranges, listed in routing order.
 
     Returns the fenced source histories, the old histories allowed to
     acknowledge each cell's load writes and every old history. An unpublished
     child never serves application writes; a published child may.
     """
-    cells = cell_names(cohort['cells'])
+    cells = routing_order(cell_names(cohort['cells']))
     occupancy, nodes = cohort['occupancy'], range(1, cohort['nodes'] + 1)
 
     def group(row, expected, label):
@@ -268,14 +353,19 @@ def authority(events, cohort):
             'old_host_restart_acceptances': sum(probes.values())}
 
 
-def ledger_history(events, cohort, scenario, first_new):
+def ledger_history(events, cohort, scenario, first_new, platform):
     """Validate the offered history and return its invocations and completions."""
     cells = cell_names(cohort['cells'])
     known, enrolled, invoked, completed = set(cells), set(), {}, {}
     windows, offered, unexpected = [], {}, 0
+    require(events and events[0].get('event') == 'platform', 'ledger does not declare its platform')
     for event in events:
         kind = event.get('event')
-        if kind == 'enroll':
+        if kind == 'platform':
+            fields(event, 'order monotonic_ns event platform', 'ledger platform')
+            require(event['order'] == 1 and event['platform'] == platform,
+                    'ledger platform differs from its evidence')
+        elif kind == 'enroll':
             fields(event, 'order monotonic_ns event cell outcome value', 'enrollment')
             require(event['cell'] in known and event['cell'] not in enrolled and not invoked,
                     'enrollment outside setup')
@@ -456,8 +546,27 @@ def counters(cell, operations, invoked, completed, restored, writers, first, fin
 
 
 def verify_scenario(directory, cohort, scenario, executable):
+    """Campaign verification: only a Docker deployment's evidence qualifies."""
+    return measure(directory, cohort, scenario, executable, PLATFORM)
+
+
+def measure_development(directory, cohort, scenario, executable):
+    """The same oracle over a development platform's run, marked development-only.
+
+    The campaign never calls this; `verify_scenario` refuses such evidence.
+    """
+    platform = read_json(Path(directory) / 'evidence.json').get('platform')
+    require(platform in DEVELOPMENT_PLATFORMS, 'not a development platform run')
+    metrics = measure(directory, cohort, scenario, executable, platform)
+    return {'development_only': True, 'platform': platform, 'metrics': metrics}
+
+
+def measure(directory, cohort, scenario, executable, platform):
     directory = Path(directory)
     record = fields(read_json(directory / 'evidence.json'), EVIDENCE, 'scenario evidence')
+    require(record['platform'] == platform,
+            'scenario evidence comes from a development platform; it is never campaign evidence'
+            if platform == PLATFORM else 'scenario evidence names another platform')
     require(record['format'] == 1 and record['scenario'] == scenario['name']
             and all(record[key] == scenario[key] for key in ('namespace', 'publication'))
             and record['image_mode'] == cohort['image_mode'], 'scenario evidence names another scenario or image mode')
@@ -478,7 +587,7 @@ def verify_scenario(directory, cohort, scenario, executable):
     witness = authority(record['authority'], cohort)
     restored, data, tokens = restoration(record['restore'], sources, old_histories, witness['new'])
     invoked, completed, seconds, failed = ledger_history(read_ledger(directory / 'ledger.jsonl'),
-                                                         cohort, scenario, witness['first_new'])
+                                                         cohort, scenario, witness['first_new'], platform)
     first = replicas(data['replicas'], restored, 'restored')
     final = replicas(data['retained'], restored, 'retained')
     totals = dict.fromkeys(('lost', 'duplicates', 'stale', 'double_writers', 'downgraded'), 0)

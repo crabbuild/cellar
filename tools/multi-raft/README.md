@@ -1385,6 +1385,68 @@ stop, plus stale capacity refusal and public qualification/activation admission.
 Full managed Docker seed-to-serving orchestration and the six-case disk-loss gate
 remain required for CG-13 acceptance.
 
+## CG-13 unmanaged scenario roles
+
+The `rustfs_disaster` campaign's unmanaged drivers run
+`cellar-perf-cell-group` in two roles. Each process reads `config.json` (the
+deployment) and `step.json` (its role) from `/config`. The campaign copies both
+into the stopped container with exact byte readback. The
+[driver design](../../docs/design/multi-raft/cell-groups/rustfs-disaster-drivers.md)
+describes the scenarios.
+
+`CELLAR_GROUP_ACTION=cg13-node` starts a voter for one of five slots. Source
+group `g` owns the `g`-th run of cells in routing order, on slots `g` through
+`g+2` (zero-based). The voter hosts every group whose roster names its slot.
+Generation 1 hosts the replacement of every published recovery request in the
+configuration. Each group checkpoints every 32 entries, so its Raft log is
+reclaimed. The authenticated `/control` endpoint accepts these actions:
+
+- `status`: for each hosted group, the leader, readiness, applied and committed
+  indexes, the archived index and the reclaimed index (the group's first
+  retained local log index minus one). It also reports the process's
+  application callbacks and `recovery_peer_received_bytes`. The reclaimed
+  index is a local observation that grants no authority.
+- `archive`: registers the archive owner of every hosted group.
+- `hold`: returns a group's idle local archive journal head, which a recovery
+  plan selects.
+- `enroll`, `command` and `query`: S3-durable enrollment, unit commands under an
+  explicit client identity, and reads. Commands and reads report the history of
+  the group they were routed to.
+- `activate`: activates and completes one hosted replacement.
+- Split execution for `published`:
+  - `seal`: seals the parent on its leader.
+  - `install`: verifies the sealed parent from its archive, using the recorded
+    hold once any voter recorded one, and installs this voter's children.
+  - `attach_children`: starts the pending children once an install quorum
+    exists, and registers them with the running controller.
+  - `campaign`: moves a group's leadership to this voter.
+  - `child_quorums` and `activate_children`: record the children's committed
+    barriers and their activations. Only the children's Raft leader can
+    construct those proofs, so one voter leads both children.
+  - `retire_parent`: retires the parent, verifies each child's archive,
+    settles the retirement and releases the parent's holds. The children are
+    then static groups.
+
+`CELLAR_GROUP_ACTION=cg13-operator` runs one step and prints one JSON line:
+
+- `init`: creates the namespace, then publishes and binds every source group.
+- `split`: plans, prepares and authorizes the seal of group 0's split at the
+  pivot.
+- `plan`: prepares a group's recovery from its hold. With `transition`, it binds
+  the split's only parent.
+- `fence`: verifies the selected archive closure and enters the fence with the
+  controller's certificate.
+- `seed`: restores one replacement onto this slot's disk.
+- `publish`: publishes a recovery.
+- `target-archive`: binds the replacement's archive.
+- `transfer-archive`, `publish-transfer` and `bind-archive`: record the split's
+  transfer archive from the sealed parent and the installed children, publish
+  the split, and bind each child's archive.
+
+Recoveries run one at a time, because the directory holds a single recovery
+lock. The controller owns the launch ledger and signing key; neither enters a
+container. This is a qualification deployment, not production policy.
+
 ## Cell-group transition contracts
 
 CG-09 uses `native_cell_groups_transitions`. Its current required cases cover

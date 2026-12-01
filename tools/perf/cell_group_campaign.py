@@ -164,7 +164,7 @@ def preflight(settings, identifier, engine=None):
     profile = selected_profile(settings, identifier)
     if identifier in LIFECYCLE:
         import cell_group_disaster
-        return {'profile': profile, 'cohorts': cell_group_disaster.preflight(settings, profile)}
+        return cell_group_disaster.preflight(settings, profile, engine)
     planned = cohorts(settings, profile)  # Refuse unsupported capability before any external call.
     schedule = settings.get('fault_schedule', {'scenario': 'healthy', 'config': None})
     require(isinstance(schedule, dict) and set(schedule) == {'scenario', 'config'}, 'invalid fault schedule')
@@ -175,26 +175,7 @@ def preflight(settings, identifier, engine=None):
     for row in planned:
         validate_scenario(schedule['scenario'], schedule['config'], row['workload'])
     engine = engine or Engine(settings['context'], settings['engine_id'])
-    engine.bind()
-    info = read_json_text(engine.invoke('info', '--format',
-        '{"os":{{json .OSType}},"cpus":{{.NCPU}},"memory":{{.MemTotal}},'
-        '"memory_limit":{{json .MemoryLimit}},"cpu_quota":{{json .CPUCfsQuota}}}'))
-    minimum = vm_requirements(profile['nodes'])
-    require(info['os'] == 'linux' and info['memory_limit'] is True and info['cpu_quota'] is True,
-            'CPU and memory limits must be enforced by Linux')
-    require(info['cpus'] >= minimum['cpus'] and info['memory'] >= minimum['memory_bytes'],
-            'dedicated VM has insufficient CPU or memory; resource bounds are unchanged')
-    require(not engine.invoke('ps', '-q', '--filter', 'label=io.cellar.mr14.run'),
-            'another workload is active; stop only its recorded owner')
-    identifiers = engine.invoke('network', 'ls', '--format', '{{.ID}}').splitlines()
-    if identifiers:
-        allocated = engine.invoke('network', 'inspect', '--format', '{{json .IPAM.Config}}', *identifiers)
-        pool = network_pool(settings['network_cidr'])
-        for line in allocated.splitlines():
-            for row in read_json_text(line) or []:
-                existing = ipaddress.ip_network(row['Subnet'], strict=True)
-                require(existing.version != 4 or not pool.overlaps(existing),
-                        'configured network pool overlaps a retained Engine network')
+    info = engine_info(engine, profile['nodes'], settings['network_cidr'])
     from cell_group_controls import validate as validate_control
     controls = []
     for control in settings.get('historical_controls', []):
@@ -204,20 +185,52 @@ def preflight(settings, identifier, engine=None):
     require(len({(row['repetition'], row['image_mode']) for row in controls}) == len(controls), 'duplicate historical control')
     disk_bytes = len(planned) * (profile['nodes'] * settings['storage']['node_bytes'] + settings['storage']['object_store_bytes'])
     disks = Disks(engine, settings['storage']).preflight(disk_bytes)
-    require(source_manifest() == committed_manifest(settings['source_revision']), 'runtime inputs differ from the committed source')
-    build = verify_image(settings['image'], engine.invoke)
-    build['source_revision'] = settings['source_revision']
-    build['compiler'] = engine.invoke('run', '--rm', '--network', 'none', '--entrypoint', 'cat',
-                                      settings['image'], '/usr/local/bin/raft-rustc.txt')
-    require(build['compiler'].startswith('rustc 1.98.1 '), 'benchmark compiler differs from the frozen toolchain')
-    build['command'] = engine.invoke('run', '--rm', '--network', 'none', '--entrypoint', 'cat',
-                                     settings['image'], '/usr/local/bin/raft-build-command.txt')
+    build = image_build(settings, engine)
     fault_engine = discover(engine.invoke, settings['context']) if schedule['config'] is not None else None
     capability = preflight_pause(engine.invoke, settings['image'],
         lambda node, owner: BoundContainer(**fault_engine, node=node, owner=owner)) if fault_engine else None
     return {'profile': profile, 'cohorts': planned, 'build': build, 'vm': info,
             'source_manifest': source_manifest(), 'profiles_sha256': settings['profiles_sha256'],
             'disks': disks, 'historical_controls': controls, 'fault_schedule': schedule, 'fault_engine': fault_engine, 'fault_capability': capability}
+
+
+def engine_info(engine, nodes, cidr, labels=('io.cellar.mr14.run',)):
+    """Bind a dedicated engine, then refuse missing Linux limits, capacity, idleness or a free pool."""
+    engine.bind()
+    info = read_json_text(engine.invoke('info', '--format',
+        '{"os":{{json .OSType}},"cpus":{{.NCPU}},"memory":{{.MemTotal}},'
+        '"memory_limit":{{json .MemoryLimit}},"cpu_quota":{{json .CPUCfsQuota}}}'))
+    minimum = vm_requirements(nodes)
+    require(info['os'] == 'linux' and info['memory_limit'] is True and info['cpu_quota'] is True,
+            'CPU and memory limits must be enforced by Linux')
+    require(info['cpus'] >= minimum['cpus'] and info['memory'] >= minimum['memory_bytes'],
+            'dedicated VM has insufficient CPU or memory; resource bounds are unchanged')
+    for label in labels:
+        require(not engine.invoke('ps', '-q', '--filter', 'label=' + label),
+                'another workload is active; stop only its recorded owner')
+    identifiers = engine.invoke('network', 'ls', '--format', '{{.ID}}').splitlines()
+    if identifiers:
+        allocated = engine.invoke('network', 'inspect', '--format', '{{json .IPAM.Config}}', *identifiers)
+        pool = network_pool(cidr)
+        for line in allocated.splitlines():
+            for row in read_json_text(line) or []:
+                existing = ipaddress.ip_network(row['Subnet'], strict=True)
+                require(existing.version != 4 or not pool.overlaps(existing),
+                        'configured network pool overlaps a retained Engine network')
+    return info
+
+
+def image_build(settings, engine, binary_name='cellar-perf-raft'):
+    """Refuse uncommitted inputs, a stale image or another compiler before any resource exists."""
+    require(source_manifest() == committed_manifest(settings['source_revision']), 'runtime inputs differ from the committed source')
+    build = verify_image(settings['image'], engine.invoke, binary_name=binary_name)
+    build['source_revision'] = settings['source_revision']
+    build['compiler'] = engine.invoke('run', '--rm', '--network', 'none', '--entrypoint', 'cat',
+                                      settings['image'], '/usr/local/bin/raft-rustc.txt')
+    require(build['compiler'].startswith('rustc 1.98.1 '), 'benchmark compiler differs from the frozen toolchain')
+    build['command'] = engine.invoke('run', '--rm', '--network', 'none', '--entrypoint', 'cat',
+                                     settings['image'], '/usr/local/bin/raft-build-command.txt')
+    return build
 
 
 def read_json_text(text):
@@ -414,6 +427,9 @@ def run(settings, identifier, output):
     record = {'format': 1, 'settings': settings, 'profile': identifier,
               'preflight': checked, 'completed': False, 'cohorts': []}
     save(output / 'campaign.json', record)
+    if identifier in LIFECYCLE:
+        import cell_group_disaster
+        return cell_group_disaster.run(settings, checked, output, record)
     try:
         for plan in checked['cohorts']:
             require(checked['source_manifest'] == source_manifest(), 'source changed between cohorts')

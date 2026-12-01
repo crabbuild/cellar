@@ -17,8 +17,8 @@ import tempfile
 FILES = ('config.json', 'ledger.json')
 
 
-def read_copy(context, identifier, name):
-    if re.fullmatch('[0-9a-f]{64}', identifier) is None or name not in FILES:
+def read_copy(context, identifier, name, files=FILES):
+    if re.fullmatch('[0-9a-f]{64}', identifier) is None or name not in files:
         raise ValueError('invalid configuration copy identity')
     result = subprocess.run(['docker', '--context', context, 'cp', identifier+':/config/'+name, '-'],
                             capture_output=True, timeout=240)
@@ -31,7 +31,7 @@ def read_copy(context, identifier, name):
         return archive.extractfile(members[0]).read()
 
 
-def copy_configuration(context, identifier, directory):
+def copy_configuration(context, identifier, directory, files=FILES):
     """Only configuration and verification tokens enter the container.
 
     The authority key and durable launcher ledger stay on the controller host.
@@ -39,7 +39,7 @@ def copy_configuration(context, identifier, directory):
     """
     if re.fullmatch('[0-9a-f]{64}', identifier) is None:
         raise ValueError('invalid configuration copy identity')
-    contents = {name: (Path(directory)/name).read_bytes() for name in FILES}
+    contents = {name: (Path(directory)/name).read_bytes() for name in files}
     with tempfile.TemporaryDirectory(prefix='cellar-config-snapshot-') as temporary:
         snapshot = Path(temporary)/'config'
         snapshot.mkdir(mode=0o700)
@@ -52,6 +52,6 @@ def copy_configuration(context, identifier, directory):
         if result.returncode:
             raise RuntimeError('Docker configuration copy failed')
     for name, expected in contents.items():
-        if read_copy(context, identifier, name) != expected:
+        if read_copy(context, identifier, name, files) != expected:
             raise ValueError('Docker configuration snapshot differs from controller bytes')
     return {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}

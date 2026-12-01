@@ -3,6 +3,7 @@
 //! Disposable shared-group voters/operator for the Docker disaster drill.
 //! This is qualification infrastructure, not production deployment policy.
 #![allow(clippy::disallowed_methods)]
+mod cg13;
 mod config;
 mod managed_bootstrap;
 mod managed_operator;
@@ -32,8 +33,15 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
-    let options = Options::load()?;
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
+    // CG-13 roles carry five slots and their own private inputs.
+    let action = std::env::var("CELLAR_GROUP_ACTION").unwrap_or_default();
+    if action.starts_with("cg13-") {
+        let result = domain.run(cg13::run(domain.clone(), &action)).await?;
+        domain.shutdown().await;
+        return result;
+    }
+    let options = Options::load()?;
     let result = domain
         .run(async {
             if options.action == "managed-node" {

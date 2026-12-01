@@ -210,7 +210,17 @@ impl State {
                     "profile_digest":hex::encode(fleet_capacity_profile_digest(&view.node.profile)?),
                     "group_capacity":view.node.profile.group_capacity,
                     "byte_capacity":view.node.profile.byte_capacity,
-                    "bytes_per_group":view.node.profile.bytes_per_group}),
+                    "bytes_per_group":view.node.profile.bytes_per_group,
+                    "transition_service":self.transitions.lock().unwrap().as_ref().map(|service| {
+                        let status = service.status();
+                        json!({"running":status.running, "rounds":status.rounds,
+                            "operation_id":status.operation_id,
+                            "phase":status.phase.map(|phase| format!("{phase:?}")),
+                            "last_action":status.last_action,
+                            "last_failure":status.last_failure.map(|failure| format!("{failure:?}")),
+                            "consecutive_failures":status.consecutive_failures,
+                            "needs_operator":status.needs_operator})
+                    })}),
                 )
             }
             Action::Stop => {
