@@ -231,6 +231,10 @@ python3 tools/multi-raft/primitive_coverage.py check-run \
 checks. It admits nothing: acceptance still needs a reviewed inventory, every
 cell, the exact command and its unmodified log.
 
+The [runner design](../../docs/design/multi-raft/cell-groups/primitive-runner.md)
+proposes how executions, plans, faults, drivers and report assembly fit this
+contract. Its plan, `platform` and journal changes are not implemented yet.
+
 ## Cache and response-body conformance
 
 `--suite ordinary-cache` runs the existing always-miss Cache contract through

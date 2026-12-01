@@ -329,6 +329,7 @@ deliverable, not those implementation or deployment gates.
 | `rustfs-disaster-drivers.md` | The six CG-13 `rustfs_disaster` scenario drivers, their Docker steps, campaign run and delivery increments |
 | `auxiliary-apis.md` | Shared-group critical sections, HTML rewriting, abort timers, streams, Worker Loader, TCP sockets and facets, with delivery increments |
 | `sdk-export-classification.md` | Assignment of compiled SDK exports to primitive inventory entries, and the options for those still unclassified |
+| `primitive-runner.md` | How CG-17 runs exact cases against constrained voter processes: executions, plans, faults, drivers and report assembly, with the first SQL slice |
 
 The complete scope includes managed fleet integration, effect identity preservation
 through split/merge, disaster recovery while a transfer is incomplete, and full
