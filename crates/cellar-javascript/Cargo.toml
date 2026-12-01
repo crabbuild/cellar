@@ -42,6 +42,7 @@ tempfile.workspace = true
 tracing-subscriber.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
 [[bin]]
 name = "cellar-javascript-example"
 path = "../../examples/javascript/main.rs"

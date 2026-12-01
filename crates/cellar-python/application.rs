@@ -10,6 +10,7 @@ use cellar::sdk::rpc::{Catalog, Contract, Prepared};
 use cellar::sdk::{
     queue, Application, Cell, CellIdentity, Context, HandlerFuture, Invocation, Output,
 };
+use cellar_guest::shared::{self, RpcRegistration, SharedCell};
 use futures_util::{stream::FuturesUnordered, Future, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -67,6 +68,10 @@ pub struct Source {
     pub(crate) initial_reads:
         std::collections::BTreeMap<String, std::collections::BTreeMap<EventKind, Vec<String>>>,
     pub(crate) distributions: Vec<(String, String)>,
+    /// Typed RPC registrations in call order, replayed into the shared-group
+    /// Registry so that both catalogs hold the same contracts.
+    rpc_registrations: Vec<RpcRegistration>,
+    shared: std::collections::BTreeMap<String, SharedCell>,
 }
 
 impl Source {
@@ -84,6 +89,8 @@ impl Source {
             events: Vec::new(),
             cell_events: Default::default(),
             initial_reads: Default::default(),
+            rpc_registrations: Vec::new(),
+            shared: Default::default(),
         }
     }
 
@@ -136,7 +143,12 @@ impl Source {
 
     /// Register unary business methods without requiring an HTTP fetch handler.
     pub fn cell_rpc(mut self, class: &str, service: &str, contract: Arc<Contract>) -> Result<Self> {
-        self.rpc.register(class, service, contract)?;
+        self.rpc.register(class, service, contract.clone())?;
+        self.rpc_registrations.push(RpcRegistration::Service {
+            class: class.into(),
+            service: service.into(),
+            contract,
+        });
         if !self.classes.iter().any(|name| name == class) {
             self.classes.push(class.into());
             self.cell_events.insert(class.into(), Vec::new());
@@ -146,8 +158,81 @@ impl Source {
 
     /// Install an interface used by generated callers, without exposing methods.
     pub fn rpc_contract(mut self, contract: Arc<Contract>) -> Result<Self> {
-        self.rpc.add_contract(contract)?;
+        self.rpc.add_contract(contract.clone())?;
+        self.rpc_registrations
+            .push(RpcRegistration::Contract(contract));
         Ok(self)
+    }
+
+    /// Serve a registered class from a shared-group Raft namespace. Register
+    /// its events first: they select the class's fetch, callback and WebSocket
+    /// commands. A source with shared classes declares no Fleet classes, and
+    /// sandboxes and containers are unavailable to it.
+    pub fn shared_cell(mut self, class: &str, declaration: SharedCell) -> Result<Self> {
+        ensure!(
+            self.classes.iter().any(|name| name == class),
+            "shared cell class must be registered first"
+        );
+        ensure!(
+            !self.shared.contains_key(class),
+            "duplicate shared cell class"
+        );
+        self.shared.insert(class.into(), declaration);
+        Ok(self)
+    }
+
+    /// The declared shared classes with the events each registered.
+    fn shared_classes(&self) -> Result<Vec<shared::Class<'_>>> {
+        self.shared
+            .iter()
+            .map(|(name, declaration)| {
+                let mut events = shared::Events {
+                    rpc: self.rpc.classes().any(|class| class == name),
+                    ..Default::default()
+                };
+                for event in self.cell_events.get(name).into_iter().flatten() {
+                    match event {
+                        EventKind::Fetch => events.fetch = true,
+                        EventKind::Alarm => events.alarm = true,
+                        EventKind::WebSocketOpen => events.websocket_open = true,
+                        EventKind::WebSocketMessage => events.websocket_message = true,
+                        EventKind::WebSocketClose => events.websocket_close = true,
+                        EventKind::Queue | EventKind::Scheduled => anyhow::bail!(
+                            "shared cell {name} cannot register {} handlers",
+                            event.name()
+                        ),
+                    }
+                }
+                Ok(shared::Class {
+                    name,
+                    declaration,
+                    events,
+                    filesystem: self.filesystems.get(name).copied(),
+                })
+            })
+            .collect()
+    }
+
+    fn validate_shared(&self) -> Result<()> {
+        if self.shared.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.sandbox_executors.is_empty(),
+            "sandbox execution classes are unavailable with shared-group cells"
+        );
+        // In shared mode every class a deployment names must be a Raft cell
+        // class, so a Fleet class beside a shared one could never serve.
+        for class in &self.classes {
+            ensure!(
+                self.shared.contains_key(class),
+                "a source with shared-group cells cannot declare Fleet class {class}"
+            );
+        }
+        for class in self.shared_classes()? {
+            shared::definition(&class, shared::Backend::Python)?;
+        }
+        Ok(())
     }
 
     pub fn events(mut self, events: impl IntoIterator<Item = EventKind>) -> Self {
@@ -305,7 +390,7 @@ impl Source {
                 "empty or duplicate Python distribution pin"
             );
         }
-        Ok(())
+        self.validate_shared()
     }
 }
 
@@ -313,14 +398,58 @@ impl Source {
 pub struct PythonApplication {
     runtime: Arc<Runtime>,
     source: Arc<Source>,
+    /// Shared-group classes and their configuration admission. Cells and the
+    /// application handler that the Registry owns use a proxy without it, so
+    /// the Registry never owns itself.
+    raft: Option<Arc<cellar::sdk::Registry>>,
 }
 
 impl PythonApplication {
-    pub(crate) fn new(runtime: Arc<Runtime>, source: Source) -> Self {
-        Self {
+    pub(crate) fn new(runtime: Arc<Runtime>, source: Source) -> Result<Self> {
+        let proxy = Arc::new(Self {
             runtime,
             source: Arc::new(source),
-        }
+            raft: None,
+        });
+        let raft = if proxy.source.shared.is_empty() {
+            None
+        } else {
+            let cells = proxy.clone();
+            let factory: shared::Factory =
+                Arc::new(move |_, identity| Self::cell(cells.clone(), identity, true));
+            let handler = proxy.clone();
+            Some(Arc::new(shared::registry(
+                shared::Backend::Python,
+                proxy.source.shared_classes()?,
+                &proxy.source.rpc_registrations,
+                move |context, invocation| handler.clone().invoke(context, invocation),
+                factory,
+            )?))
+        };
+        Ok(Self {
+            runtime: proxy.runtime.clone(),
+            source: proxy.source.clone(),
+            raft,
+        })
+    }
+
+    fn cell(
+        application: Arc<Self>,
+        identity: &CellIdentity,
+        shared: bool,
+    ) -> Result<Arc<dyn Cell>> {
+        ensure!(
+            application.source.classes.contains(&identity.class)
+                && application.source.shared.contains_key(&identity.class) == shared,
+            "unknown Python cell class"
+        );
+        Ok(Arc::new(PythonCell {
+            object: application.runtime.id()?,
+            application,
+            class: identity.class.clone(),
+            life: Arc::new(AtomicBool::new(true)),
+            shared,
+        }))
     }
 
     /// A live, nonblocking snapshot of native bridge resource accounting.
@@ -541,6 +670,30 @@ impl PythonApplication {
                     if !active.active() {
                         continue;
                     }
+                    // Shared cells refuse operations without a shared-group owner, and
+                    // a dial whose class cannot handle the session's first (open) event.
+                    if state.shared
+                        && (shared::refuses(&name)
+                            || (name == "websocket.connect"
+                                && !self.source.supports(class.as_deref(), "websocket_open")))
+                    {
+                        // Refused before dispatch, so this operation affected nothing.
+                        observation.begin();
+                        observation.complete(false);
+                        let encoded = crate::failure::result(
+                            &name,
+                            Err(anyhow::Error::new(cellar_guest::failure::SharedRefusal)),
+                            self.runtime.options.max_value_bytes,
+                        );
+                        self.runtime.reply(
+                            invocation,
+                            id,
+                            encoded?,
+                            observation,
+                            name == "cell.call",
+                        )?;
+                        continue;
+                    }
                     let context = &context;
                     let state = &state;
                     let mut operation = Box::pin(async move {
@@ -695,32 +848,54 @@ impl Application for PythonApplication {
         Some(&self.source.rpc)
     }
 
+    fn uses_raft_primitives(&self) -> bool {
+        self.raft
+            .as_deref()
+            .is_some_and(Application::uses_raft_primitives)
+    }
+
+    fn raft_event_definitions(&self) -> &[cellar::sdk::event_stream::Definition] {
+        self.raft
+            .as_deref()
+            .map_or(&[], Application::raft_event_definitions)
+    }
+
+    fn resolve_raft_class(
+        &self,
+        class: &str,
+    ) -> std::result::Result<Arc<cellar::sdk::RaftClass>, cellar::sdk::RegistrationError> {
+        match &self.raft {
+            Some(registry) => registry.resolve_raft_class(class),
+            None if self.supports_cell(class) => Err(
+                cellar::sdk::RegistrationError::UnsupportedFactory(class.into()),
+            ),
+            None => Err(cellar::sdk::RegistrationError::UnknownClass(class.into())),
+        }
+    }
+
     fn validate_configuration(
         &self,
         options: &cellar::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
-        ensure!(
-            options.queue_consumers.is_empty() || self.source.supports(None, "queue"),
-            "Python queue consumers require a declared queue handler"
-        );
-        for class in &options.do_classes {
-            ensure!(
-                cellar::deploy::is_reserved_class(class)
-                    || self.supports_cell(class)
-                    || self.sandbox_executor(class).is_some(),
-                "Python deployment names an unregistered cell class"
-            );
+        self.check_configuration(options)?;
+        match &self.raft {
+            Some(registry) => registry.validate_configuration(options),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn validate_deployment(&self, deployment: &cellar::fleet::LoadedDeployment) -> Result<()> {
-        self.validate_configuration(&deployment.options)?;
+        // The Registry admits its own configuration: validating its options
+        // first would install a digest without the deployment's services.
+        self.check_configuration(&deployment.options)?;
         ensure!(
             deployment.crons.is_empty() || self.source.supports(None, "scheduled"),
             "Python cron declarations require a declared scheduled handler"
         );
-        Ok(())
+        match &self.raft {
+            Some(registry) => registry.validate_deployment(deployment),
+            None => Ok(()),
+        }
     }
 
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
@@ -768,24 +943,43 @@ impl Application for PythonApplication {
         self.source.filesystems.get(class).copied()
     }
 
+    /// Fleet classes only. Provisioning refuses a class that reports both a
+    /// Fleet factory and a Raft definition.
     fn supports_cell(&self, class: &str) -> bool {
         self.source.classes.iter().any(|name| name == class)
+            && !self.source.shared.contains_key(class)
     }
 
     fn create_cell(&self, _context: Context, identity: &CellIdentity) -> Result<Arc<dyn Cell>> {
-        ensure!(
-            self.supports_cell(&identity.class),
-            "unknown Python cell class"
-        );
-        Ok(Arc::new(PythonCell {
-            application: Arc::new(Self {
+        Self::cell(
+            Arc::new(Self {
                 runtime: self.runtime.clone(),
                 source: self.source.clone(),
+                raft: None,
             }),
-            object: self.runtime.id()?,
-            class: identity.class.clone(),
-            life: Arc::new(AtomicBool::new(true)),
-        }))
+            identity,
+            false,
+        )
+    }
+}
+
+impl PythonApplication {
+    /// Validate application-level handlers and the classes a deployment names.
+    fn check_configuration(&self, options: &cellar::engine_api::WorkerConfigOptions) -> Result<()> {
+        ensure!(
+            options.queue_consumers.is_empty() || self.source.supports(None, "queue"),
+            "Python queue consumers require a declared queue handler"
+        );
+        for class in &options.do_classes {
+            ensure!(
+                cellar::deploy::is_reserved_class(class)
+                    || self.supports_cell(class)
+                    || self.source.shared.contains_key(class)
+                    || self.sandbox_executor(class).is_some(),
+                "Python deployment names an unregistered cell class"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -794,6 +988,9 @@ struct PythonCell {
     object: u64,
     class: String,
     life: Life,
+    /// Created by the shared-group Registry; its invocations refuse operations
+    /// that have no shared-group owner.
+    shared: bool,
 }
 
 impl Drop for PythonCell {
@@ -816,6 +1013,7 @@ impl Cell for PythonCell {
                         transport: Default::default(),
                         queue: None,
                         scheduled: None,
+                        shared: self.shared,
                         ..Default::default()
                     },
                 )

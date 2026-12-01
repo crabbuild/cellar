@@ -53,3 +53,55 @@ fn initial_reads_require_registered_events_unique_keys_and_bounded_count() {
     );
     assert!(declared.validate_initial_reads(1).is_err());
 }
+
+fn declaration() -> SharedCell {
+    SharedCell {
+        schema_version: 1,
+        schema_digest: [5; 32],
+        initializer: "CREATE TABLE IF NOT EXISTS visits(id INTEGER PRIMARY KEY);".into(),
+    }
+}
+
+fn shared_room(events: Vec<EventKind>) -> Source {
+    Source::new("class Room: pass", "room.py")
+        .cell_events("Room", events)
+        .shared_cell("Room", declaration())
+        .unwrap()
+}
+
+#[test]
+fn shared_cells_must_be_registered_once() {
+    assert!(Source::new("x=1", "app.py")
+        .shared_cell("Room", declaration())
+        .is_err());
+    assert!(shared_room(vec![EventKind::Fetch])
+        .shared_cell("Room", declaration())
+        .is_err());
+    shared_room(vec![EventKind::Fetch, EventKind::Alarm])
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn shared_sources_refuse_what_shared_groups_cannot_serve() {
+    let refused = [
+        // In shared mode a Fleet class could never serve.
+        shared_room(vec![EventKind::Fetch]).cell("Ledger"),
+        // Lease work runs the close callback for every lost session.
+        shared_room(vec![EventKind::Fetch, EventKind::WebSocketMessage]),
+        // Queue batches and cron occurrences are application-level events.
+        shared_room(vec![EventKind::Fetch, EventKind::Queue]),
+        // A class with no handler has no shared operation.
+        shared_room(vec![]),
+    ];
+    for source in refused {
+        assert!(source.validate().is_err());
+    }
+    shared_room(vec![
+        EventKind::Fetch,
+        EventKind::WebSocketMessage,
+        EventKind::WebSocketClose,
+    ])
+    .validate()
+    .unwrap();
+}
