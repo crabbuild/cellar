@@ -42,16 +42,7 @@ pub(super) struct Configuration {
     pub checkpoint_entries: Option<u64>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Capacity {
-    /// The managed fixture's functional envelope: two groups, four-cell restores.
-    #[default]
-    Fixture,
-    /// The rustfs_disaster layout: one 256-cell group split into four of 64,
-    /// a further split of group 0, and sustained open-loop load.
-    Cg13,
-}
+pub(super) use crate::managed_operator::Capacity;
 
 impl Configuration {
     pub fn load(path: &std::path::Path, class: &RaftClass) -> Result<Self> {
@@ -150,24 +141,6 @@ pub(super) fn group_slots(capacity: Capacity) -> usize {
         Capacity::Fixture => 2,
         Capacity::Cg13 => 8,
     }
-}
-
-pub(super) fn recovery_pool(capacity: Capacity) -> Result<CellGroupRecoveryPool> {
-    // A CG-13 transfer partitions the whole 256-cell first group.
-    // Admission accounting, not allocation: the pool must budget roughly one
-    // MiB of workspace per cell, so 256 cells need more than the default.
-    let (max_cells, max_image_bytes, max_restore_bytes, max_retained_bytes) = match capacity {
-        Capacity::Fixture => (4, 1024 * 1024, 4 * 1024 * 1024, None),
-        Capacity::Cg13 => (256, 1024 * 1024, 256 * 1024 * 1024, Some(384 * 1024 * 1024)),
-    };
-    let defaults = CellGroupRecoveryLimits::default();
-    Ok(CellGroupRecoveryPool::new(CellGroupRecoveryLimits {
-        max_cells,
-        max_image_bytes,
-        max_restore_bytes,
-        max_retained_bytes: max_retained_bytes.unwrap_or(defaults.max_retained_bytes),
-        ..defaults
-    })?)
 }
 
 pub(super) fn limits(config: &Configuration) -> CellGroupNodeLimits {

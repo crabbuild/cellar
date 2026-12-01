@@ -14,6 +14,10 @@ use std::sync::Mutex;
 use tokio::net::TcpListener;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Application requests under CG-13 capacity wait for S3 durability under load.
+const DATA_TIMEOUT: Duration = Duration::from_secs(15);
+/// Concurrent application requests under CG-13 capacity; more are refused.
+const DATA_PERMITS: usize = 32;
 
 #[derive(Clone)]
 struct Recovery {
@@ -47,6 +51,7 @@ struct State {
     // Exact local release receipts only; live history owners remain in the SDK.
     released_seeds: Mutex<std::collections::BTreeMap<GroupHistory, SeedRelease>>,
     lane: tokio::sync::Mutex<()>,
+    data: tokio::sync::Semaphore,
     stop: tokio::sync::watch::Sender<bool>,
     add: OperationContract,
     get: OperationContract,
@@ -66,7 +71,7 @@ pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Resu
         &config.connection.coordination_prefix,
     )?;
     // Open existing roots before creating a node or touching its engine.
-    let recovery_pool = configuration::recovery_pool(config.capacity)?;
+    let recovery_pool = crate::managed_operator::recovery_pool(config.capacity)?;
     let control =
         RaftFleetControl::connect(&domain, bucket.clone(), config.connection.clone(), TIMEOUT)
             .await?
@@ -75,6 +80,7 @@ pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Resu
                     &domain,
                     options.data.join("verification"),
                     config.rooted(),
+                    config.capacity,
                 )
                 .await?,
                 recovery_pool.clone(),
@@ -130,6 +136,7 @@ pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Resu
         seed: Mutex::new(None),
         released_seeds: Mutex::new(Default::default()),
         lane: tokio::sync::Mutex::new(()),
+        data: tokio::sync::Semaphore::new(DATA_PERMITS),
         stop,
         add,
         get,

@@ -345,6 +345,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<LocalObservation, TransportError> {
             applied: body.root.position(),
             committed: LogIndex::new(positive(&body.committed)?),
             ready: body.ready,
+            // The wire carries no local log bound.
+            reclaimed: None,
         },
         root: body.root,
         partition,

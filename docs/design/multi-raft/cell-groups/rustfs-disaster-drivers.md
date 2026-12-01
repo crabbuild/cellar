@@ -113,27 +113,36 @@ replacement engine launches any voter.
 2. **Enroll.** Create the four groups and enroll every cell with S3
    durability at value 0.
 3. **Topology.** For `unpublished`, plan, prepare and authorize the seal of
-   the group 0 split. Then seal, install and archive the children, and stop
-   before publication. For `published`, publish the split before the load
+   the group 0 split, then stop before sealing. The parent keeps serving and
+   no child is installed. For `published`, publish the split before the load
    window. Then let it retire, so the parent's archive holds are released
-   before the fence.
+   before the fence. A managed `published` split runs consented: the voters'
+   transition service executes and retires it.
 4. **Load.** Open the window, offer the frozen trace open-loop at the planned
    rate, drain every invocation, then close the window. It must stay open for
    at least the planned 150 seconds.
 5. **Archive drain.** Wait until each source's archive coverage reaches its
    acknowledged index. For `reclaimed`, also wait until its Raft log is
-   reclaimed past index 1. Record the boundary.
+   reclaimed past its genesis snapshot. Record the boundary. A managed driver
+   records, as the archived index, the cut that the recovery's fence pins.
 6. **Fence.** Record each old voter's memory peak. Revoke the old generation,
    delete every old container and disk, confirm their absence and sign the
    recovery request. Probe a restart of every old container; each probe must
-   fail.
+   fail. A managed fence binds the SDK's challenge. Binding the first one
+   revokes the whole old generation, so every old voter is erased once,
+   before any new voter launches. A later recovery signs its own challenge
+   over the same erased inventory.
 7. **Restore.** Restore each fenced source onto the new generation:
    - **Unmanaged:** the static recovery for a stable group, and the bound
      sealed-split recovery for the `unpublished` parent.
-   - **Managed:** the stable recovery for a stable group, and the transition
-     recovery for the `unpublished` parent or the `published` children.
+   - **Managed:** the transition recovery for the `unpublished` parent, then
+     one stable recovery of every other group. The split owns the topology
+     until its recovery settles, and the Fleet admits one recovery at a time.
+     A retired `published` split leaves its children as stable groups, so
+     they restore with the others in one stable recovery.
 
-   One recovery runs at a time.
+   One recovery runs at a time. A managed recovery's replacements then
+   restart on their retained disks before they serve.
 8. **Restored phase.**
    - Observe every restored voter's cell values. Every acknowledged cell then
      replays one acknowledged load write under its original identity, and its
@@ -205,9 +214,16 @@ the campaign stays incomplete.
   (`prepare_transition_group_recovery`), which
   [unmanaged sealed-split recovery](unmanaged-sealed-split-recovery.md) left
   without a Docker step.
-- **Managed voter.** The fixture limits rise to four groups plus a split and
-  64-cell recovery images. SDK bounds are unchanged. The stable recovery steps
-  already exist in the operator.
+- **Managed voter.** A `cg13` capacity raises the fixture limits to eight
+  group slots, for the four groups and a split, and to 256-cell recovery
+  images. It enables checkpoints and the node-owned transition service. It
+  also admits up to 32 concurrent application requests beside the serialized
+  control lane, refusing the rest, and keeps command receipts retryable for
+  two hours. Status reports the archive owner's published cut and the reclaimed
+  index. A read can serve the local replica's own image for replica
+  observations, and a failed command reports whether the SDK classified it
+  as ambiguous. SDK bounds are unchanged. The stable recovery steps already
+  exist in the operator.
 - **Split execution.** `unpublished` needs only the directory steps through
   `authorize_transition_seal`. `published` needs the whole split in the voter
   processes, as the native
@@ -216,14 +232,24 @@ the campaign stays incomplete.
   `observe_transfer_install_quorum`, `publish_transfer`, `retire_source` and
   `release_retired_parent_holds`.
 
+## Reclaimed index
+
+An unmanaged voter reads the public `ReplicaLog::cell_group(history)`. Its Raft
+`Storage::first_index` is one past the last compacted entry, so the voter
+reports `first_index - 1`. A managed voter cannot reach the replica log, so
+`CellGroupStatus` gains `reclaimed: Option<LogIndex>`, the index of the local
+snapshot. It is `None` for a status decoded from a peer, because the wire
+does not carry it. Both values are local observations. They grant no
+authority and prove no archive coverage. Both voters enable checkpoints, so
+their logs compact.
+
 ## Open decisions
 
-- **Reclaimed index.** `CellGroupStatus` reports no log bound. The existing
-  public `ReplicaLog::cell_group(history)` returns the group's `GroupLog`,
-  whose Raft `Storage::first_index` is one past its last compacted entry. The
-  voter reports `first_index - 1` as a local observation that grants no
-  authority. It also enables checkpoints, so its log compacts. No SDK change
-  is needed.
+- **Managed replacement engine.** A managed Docker scenario needs the second
+  engine described under [Deployment](#deployment). The campaign settings need
+  its context and engine ID, and RustFS must stay reachable through the S3
+  relay. The Docker steps for it are not yet written, so preflight still
+  reports the managed drivers as unfinished.
 - **Run capacity.** No Docker run fits on the shared Mac while other
   sessions' VMs hold their memory. Managed scenarios need more than the 20-GiB
   headroom; see [Resources](#resources).
@@ -294,7 +320,8 @@ replacement engine is a second VM on the same physical machine.
    drivers, including the voters' cross-process execution of the published
    split through parent retirement. Delivered; each passes the verifier in a
    native development run.
-3. Managed fixture limits, the replacement engine and the three managed
-   drivers.
+3. Managed voter capacity and protocol, and the three managed drivers on the
+   native development platform. Each passes the verifier's development measure
+   in a native run. The Docker replacement engine remains open.
 4. Development runs on a reduced catalog in both image modes, then the
    campaign, its verification and export, and the CG-13 evidence record.

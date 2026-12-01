@@ -1487,6 +1487,29 @@ Recoveries run one at a time, because the directory holds a single recovery
 lock. The controller owns the launch ledger and signing key; neither enters a
 container. This is a qualification deployment, not production policy.
 
+## CG-13 managed scenario roles
+
+The managed drivers run the existing `managed-node`, `managed-bootstrap` and
+`managed-recovery` roles. A voter's `"capacity": "cg13"` selects the
+`rustfs_disaster` envelope:
+
+- eight group slots, 256-cell recovery and verification limits, and
+  checkpoints every `checkpoint_entries` entries, so group logs are reclaimed;
+- the node-owned transition service, for the consented splits that build the
+  four-group layout;
+- `status`, `write` and `read` beside the serialized control lane, with at
+  most 32 in flight and the rest refused as `not_submitted`;
+- command receipts that stay retryable for two hours.
+
+`status` also reports the archive owner's last published cut (`archived`) and
+the locally reclaimed index (`reclaimed`), from `CellGroupStatus`. Both are
+local observations that grant no authority. `read` with `"stale": true` serves
+the local replica's own image and reports the member that served it, and every
+read reports the history of its commit witness. A failed `write` carries the
+SDK's `ambiguous` classification. A `managed-recovery` operator with
+`"capacity": "cg13"` verifies up to eight archives of 256 cells at once, for
+the stable recovery of every group.
+
 ## Cell-group transition contracts
 
 CG-09 uses `native_cell_groups_transitions`. Its current required cases cover
