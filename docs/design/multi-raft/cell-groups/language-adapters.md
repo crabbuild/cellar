@@ -5,8 +5,10 @@
 Purpose: Define how JavaScript and Python cells are declared, admitted, executed and qualified on shared-group Raft durability.
 
 Status: design for CG17-07 and formal cases 1, 10, 13 and 19, proposed on
-2026-12-01. Nothing here is implemented. No JavaScript or Python cell can run on
-a shared group today, so the JavaScript path of the
+2026-12-01. The user accepted every recommendation the same day; see
+[Decisions](#decisions). Nothing here is implemented yet; increment 1 is the
+current implementation target. No JavaScript or Python cell can run on a shared
+group today, so the JavaScript path of the
 [WebSocket design](websocket-sessions.md) cannot start. The
 [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)
 schedules JavaScript cells after the work already started that day. No
@@ -65,11 +67,12 @@ deployment configuration.
 
 ### Compiled declaration
 
-The proposed adapter API (decision 1) adds one declaration per shared class.
+The accepted adapter API (decision 1) adds one declaration per shared class.
 The class's events must already be registered:
 
 ```rust
-// Proposed; not implemented. Python's Source takes the same declaration.
+// Accepted on 2026-12-01; not yet implemented. Python's Source takes the
+// same declaration.
 let source = Source::new(include_str!("app.bundle.js"), "app.ts")
     .events([EventKind::Fetch])
     .cell_events("Room", [
@@ -147,17 +150,16 @@ Unlike Rust, the adapter can compute a code digest: the bundle bytes for V8,
 the packaged inventory hash for Node
 (`crates/cellar-javascript/runtime/node/package.rs:11-27`), and for Python the
 source, its distribution pins and the verified inventory
-(`crates/cellar-python/runtime/inventory.rs:14-21`). Decision 2 asks whether
-that digest joins the voting identity. The recommendation is to leave it out
-for ordinary cells, as Rust cells do, and to require it for any future
-JavaScript or Python Workflow.
+(`crates/cellar-python/runtime/inventory.rs:14-21`). Decision 2 leaves that
+digest out of the voting identity for ordinary cells, as Rust cells do, and
+requires it for any future JavaScript or Python Workflow.
 
 ### Initializer
 
 The initializer runs once per cell, in a private SQL transaction, under the
 framework callback guard (`class.rs:713-770`). It is synchronous and runs on a
 shared SQL worker, so it cannot call into a language runtime without blocking
-that worker. The recommended form (decision 3) is declarative: SQL text run
+that worker. The accepted form (decision 3) is declarative: SQL text run
 with `execute_batch`, whose content digest is the initializer digest. The
 built-in Queue service already digests its schema text this way
 (`crates/cellar/application/consensus/native_services.rs:128-134`). A class
@@ -190,7 +192,7 @@ therefore reports Fleet classes only from `supports_cell`.
 
 ## Mechanism
 
-### Composed Registry (recommended)
+### Composed Registry (accepted)
 
 At runtime start, after `Source::validate`, the adapter builds one `Registry`:
 
@@ -244,7 +246,7 @@ caveats are those the table handles: delegate `uses_raft_primitives`, mirror the
 RPC catalog, forward Queue and cron batches, keep `supports_cell` for Fleet
 classes and avoid reference cycles.
 
-### New public binding API (alternative)
+### New public binding API (not chosen)
 
 The alternative exposes enough of `cellar` for an adapter to build its own
 definitions: a public cell factory on `RaftClass` and public configuration
@@ -260,8 +262,8 @@ that declares Raft classes is admitted the same way.
 | Partial delegation, such as Axum's | Unchanged | Host-owned admission would remove it |
 | Size | Two adapter changes | A cross-cutting core change |
 
-Recommendation: compose a Registry. Reconsider host-owned admission only if a
-third adapter needs the same delegation.
+Decision, accepted on 2026-12-01: compose a Registry. Reconsider host-owned
+admission only if a third adapter needs the same delegation.
 
 ### Configuration admission and the route
 
@@ -390,7 +392,7 @@ error as `HostError/unknown` for a known read and `Ambiguous/unknown` otherwise
 (`crates/cellar-guest/failure.rs:182-199`). A refused `websocket.accept`
 therefore reaches the application as an ambiguous mutation.
 
-Decision 4 proposes a fixed mapping for invocation-local operations
+Decision 4 adopts a fixed mapping for invocation-local operations
 (`websocket.*`, `response.*`, `storage.*` and `alarm.*`):
 `UnsupportedCapability`, and `Overloaded` from WebSocket staging, become their
 own codes with outcome `not_committed`. Binding operations keep their current
@@ -575,58 +577,63 @@ forms and both minima. None qualifies a formal case.
    Node worker stops the application
    (`crates/cellar-javascript/README.md:567-571`). The voter process then
    stops, and every group it leads changes leader.
-8. **Coverage.** Without decision 6, CG-17 can be accepted with no language
-   cell on a shared group.
+8. **Coverage.** Until decision 6's requirement change lands, CG-17 can be
+   accepted with no language cell on a shared group.
 9. **Sibling delegation.** `AxumApplication` does not delegate
    `uses_raft_primitives`. Its default resolves the EventStream class
    (`mod.rs:171-176`), so an Axum application whose delegate has shared cells
    but owns no stream reports false. The flag routes stateless EventStream calls
    (`native_ingress.rs:19-24`); the effect on such calls is *inferred*.
 
-## Open decisions
+## Decisions
 
-1. **Declaration surface.** (a) An adapter `SharedCell` declaration from which
-   the adapter derives the Raft class, as above. (b) A caller-built `RaftClass`,
-   passed to the Source through a builder closure. (c) A new `Application` hook
-   in `cellar`. Recommendation: (a). It is an adapter-crate API, keeps the Raft
-   class consistent with the registered handlers, and needs no `cellar` change.
-   (b) cannot check that consistency, because class capabilities are
-   crate-private.
-2. **Code digest.** (a) Bind the adapter contract only: backend, bridge format,
-   initializer and the commands derived from events. A code change keeps its
-   namespace, as with Rust cells. (b) Also bind the code digest, as
-   `raft_workflow` does. Every code change then needs a fresh namespace, since
-   no schema change protocol exists (case 29). Recommendation: (a) for ordinary
-   cells, and (b) for any future JavaScript or Python Workflow.
-3. **Initializer.** (a) Declarative SQL, digested by content. (b) A Rust closure
-   with an explicit digest, as `RaftClass::initializer` takes. (c) A guest
-   initializer. Recommendation: (a). Refuse (c), because it would block a
-   shared SQL worker on the runtime.
-4. **Refusal codes.** Map invocation-local `UnsupportedCapability` and staging
-   `Overloaded` to their own `not_committed` codes in `cellar-guest`, and add
-   both codes to `@cellar/sdk` and the Python facade. This changes errors that
-   existing applications observe. Recommendation: adopt.
-5. **Workers profile.** Refuse it on shared classes, or move callbacks and
-   lifetimes onto joined framework work. Recommendation: refuse until the
+The user accepted every recommendation below on 2026-12-01. Each entry keeps
+the options that were considered.
+
+1. **Declaration surface.** Options: (a) an adapter `SharedCell` declaration
+   from which the adapter derives the Raft class, as above; (b) a caller-built
+   `RaftClass`, passed to the Source through a builder closure; (c) a new
+   `Application` hook in `cellar`. **Accepted: (a).** It is an adapter-crate
+   API, keeps the Raft class consistent with the registered handlers, and needs
+   no `cellar` change. (b) cannot check that consistency, because class
+   capabilities are crate-private. Each adapter composes an internal Registry;
+   no new `cellar` API is added.
+2. **Code digest.** Options: (a) bind the adapter contract only: backend,
+   bridge format, initializer and the commands derived from events; (b) also
+   bind the code digest, as `raft_workflow` does, so that every code change
+   needs a fresh namespace, since no schema change protocol exists (case 29).
+   **Accepted: (a) for ordinary cells.** A code change keeps its namespace, as
+   with Rust cells. Any future JavaScript or Python Workflow binds its code
+   digest, as in (b).
+3. **Initializer.** Options: (a) declarative SQL, digested by content; (b) a
+   Rust closure with an explicit digest, as `RaftClass::initializer` takes;
+   (c) a guest initializer. **Accepted: (a).** (c) is refused, because it would
+   block a shared SQL worker on the runtime.
+4. **Refusal codes.** **Accepted:** invocation-local `UnsupportedCapability`
+   and staging `Overloaded` are reported with their own codes and outcome
+   `not_committed`, in `cellar-guest`, `@cellar/sdk` and the Python facade.
+   This changes errors that existing applications observe.
+5. **Workers profile.** Options: refuse it on shared classes, or move callbacks
+   and lifetimes onto joined framework work. **Accepted: refuse** until the
    Cloudflare profile has its own shared-group design.
-6. **Coverage scope.** Counts are for both languages together. (a) New language
-   inventory entries with language symbols, on the full matrix: 1,600 cells.
-   (b) The same entries on `retry`, `leader` and `shutdown` only: 864 cells.
-   (c) Language features stay in Fleet and bucket compatibility, and
-   shared-group language support is recorded as outside CG-17. Recommendation:
-   (a) for WebSockets, cell storage, alarms and the filesystem, where the bridge
-   adds its own code, and (b) for the bindings it only forwards: 1,184 cells.
-   With one public path per language entry, the runner's default batching makes
-   each cell its own execution. At the runner's assumed three to five minutes
-   per execution ([capacity](primitive-runner.md#capacity)), 1,184 executions
-   take about 59 to 99 hours on the single serial host.
-7. **RF3 harness.** (a) A harness in the adapter crates, built on the public
-   node and Raft startup APIs, as `examples/raft-counter/main.rs` is. (b) A
-   shared test-support crate extracted from the managed fixture. (c) The runner
-   only. Recommendation: (a) for development, and (c) for acceptance.
+6. **Coverage scope.** Counts are for both languages together. Options: (a) new
+   language inventory entries with language symbols, on the full matrix: 1,600
+   cells; (b) the same entries on `retry`, `leader` and `shutdown` only: 864
+   cells; (c) language features stay in Fleet and bucket compatibility, and
+   shared-group language support is recorded as outside CG-17. **Accepted: the
+   hybrid, 1,184 cells:** (a) for WebSockets, cell storage, alarms and the
+   filesystem, where the bridge adds its own code, and (b) for the bindings it
+   only forwards. With one public path per language entry, the runner's default
+   batching makes each cell its own execution. At the runner's assumed three to
+   five minutes per execution ([capacity](primitive-runner.md#capacity)), 1,184
+   executions take about 59 to 99 hours on the single serial host.
+7. **RF3 harness.** Options: (a) a harness in the adapter crates, built on the
+   public node and Raft startup APIs, as `examples/raft-counter/main.rs` is;
+   (b) a shared test-support crate extracted from the managed fixture; (c) the
+   runner only. **Accepted: (a) for development, and (c) for acceptance.**
 8. **Bridge limits.** The adapter cannot see the Raft host's limits when it
    validates a deployment, because `validate_shared_host` is crate-private
-   (`class.rs:1006-1115`). (a) Keep typed runtime refusals and document the
-   effective limits. (b) Add a host hook that exposes those limits to
-   applications, which is a new public API. Recommendation: (a), with case 1's
+   (`class.rs:1006-1115`). Options: (a) keep typed runtime refusals and
+   document the effective limits; (b) add a host hook that exposes those limits
+   to applications, which is a new public API. **Accepted: (a)**, with case 1's
    deployment bounds tracked separately.
