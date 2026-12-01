@@ -26781,3 +26781,128 @@ uploaded most. Archive throughput was the same with and without reuse: about
   `chunks_exact_to_as_chunks` findings in `session_transport.rs`.
 - Not run: the RustFS-only archive tests, `cellar_internal_tests`, and Clippy
   over every target.
+
+## P0 gate reruns and leaderless name-discovery probes — 2026-11-30
+
+Source: main `cf2bfdb25` plus this change. Every run below used a shared macOS
+host and `cargo nextest run --test-threads=1`, one gate per run.
+
+### The two open failures
+
+Reruns of the seven original native P0 gates on main `e4abaa676` (shared host,
+load 9–17; the records were in closed #238) failed two gates once each. Each
+passed on its one repeat:
+
+- **EventStream initial activation.** Node 0's first activation, with
+  materialized images, exceeded its 3 s operation deadline. Its catalog
+  configure logged the `prepared` ingress phase and then nothing for 3 s. The
+  next phase enrolls the catalog cell; it took 56 ms in the passing runs below.
+- **Axum SQL managed startup.** The materialized half failed managed startup
+  with `Raft storage: Closed` after every startup owner joined. The error named
+  no startup step.
+
+### Reproduction attempts
+
+| Condition | 1-minute load | EventStream gate | Axum SQL gate |
+| --- | --- | --- | --- |
+| Natural | 3.5–5 | 3 of 3 pass | 3 of 3 pass |
+| Ten busy loops, before the change | 10–34 | 15 of 15 pass | 2 of 3 pass |
+| Ten busy loops, after the change | 9–28 | 7 of 8 pass | Not run |
+
+Neither original failure reproduced. Node 0's first activation took 245–324 ms
+at natural load and at most 573 ms under induced load. Both failures remain
+open, and these runs qualify neither gate.
+
+Two loaded runs failed in new ways:
+
+- **Axum SQL public read timeout.** A public `ReadOnlyReject` request on node 0
+  received no HTTP response within the client's 6 s, the fixture's 5 s
+  `TIMEOUT` plus 1 s. Meanwhile two shared query connections on a peer ended
+  with transport `Timeout`. This remains open.
+- **EventStream canonical replay.** `Emit`'s replay, under the same command
+  identity, was refused with a definite `Overloaded` before admission. The gate
+  did not resend it; it now does (see below).
+
+### Retained activation lost 1.5 s to a stale vote hint
+
+In 13 of the 15 loaded runs before the change, one retained activation after the
+gate's restart took 1.3–1.8 s of its 3 s budget. At natural load the same
+activation took about 95 ms. Traces showed why:
+
+- After a restart only a startup candidate campaigns when an admitted read
+  reaches it. A candidate is a replica whose durable vote names itself, or the
+  genesis minimum voter. Other followers wait for some election.
+- Automatic name discovery tries the local replica's last durable vote first,
+  as a liveness hint. Each attempt gets the remaining deadline divided by the
+  attempts left: 750 ms of 3 s for the first.
+- In the traced runs the catalog group elected member 3 in term 3 during
+  shutdown, and member 2 voted for it. Node 0 kept term 2 with its vote on
+  member 2. After the restart only member 3 was a candidate. Discovery tried
+  member 2, which timed out after 750 ms, then the local replica, another
+  750 ms, and only then member 3. Member 3 campaigned and answered in 72–90 ms.
+
+The change: while the local replica's group status reports no leader, Automatic
+name discovery bounds each attempt but the last to 250 ms. An election that an
+attempt began continues after the attempt gives up, and the final attempt keeps
+the whole remainder. The overall deadline, the attempt count, every authority
+check and explicit `Local` and `Replicas` routing are unchanged.
+
+After the change, the same stale hint cost two 250 ms probes and a 53–56 ms
+answer from the candidate, about 0.56 s instead of 1.58 s. The slowest retained
+activation in five loaded runs was 558–703 ms. A group that has lost quorum,
+during the gate's final teardown, still fails each discovery at its deadline as
+before; its rounds now cycle faster within that deadline.
+
+### Other changes
+
+- **Startup failure evidence.** A failed managed startup now names its step and
+  node: start, configuration, Raft cells, the empty-node observation, capacity,
+  first-group publication, archive initialization or activation. The
+  `Raft storage: Closed` failure carried none of this.
+- **Definite refusals in the EventStream gate.** The gate resends its canonical
+  `Emit` only after a definite `Overloaded` refusal before admission, which
+  neither commits nor consumes the client sequence. An ambiguous failure keeps
+  its error, and the exact-replay oracle is unchanged.
+- **Debug targets.** `cellar::raft::name_discovery` logs each discovery attempt.
+  `cellar::raft::startup_election` logs each replica's restart candidacy, each
+  change of its term or leader, each election timeout and each startup election
+  begun. [Observability](../../../15-observability.md) describes both.
+
+### The seven gates on this source
+
+At load 2.4–3.2, one run each:
+
+| Gate | Result |
+| --- | --- |
+| `ordinary_http_services_and_generated_rpc_use_shared_quorum` | Pass, 60.2 s |
+| `ordinary_cache_and_response_bodies_use_shared_quorum` | Pass, 39.0 s |
+| `ordinary_assets_use_shared_quorum_and_retained_receipts` | Pass, 50.7 s |
+| `ordinary_event_streams_activate_deliver_and_recover_through_shared_quorum` | Pass, 40.8 s |
+| `ordinary_alarms_recover_through_shared_quorum` | Pass, 71.9 s |
+| `ordinary_sql_bindings_use_managed_shared_groups` | Pass, 116.0 s |
+| `axum_sql_bindings_and_operators_use_managed_shared_groups` | Pass, 117.6 s |
+
+Three more EventStream runs at load 9–17 also passed.
+
+### Not closed
+
+- Both original failures, and the loaded public SQL read timeout. They need
+  failure rates from an unshared host or Linux CI. The original failures
+  occurred while other builds ran, so I/O and memory pressure are untested;
+  synthetic CPU load did not reproduce them.
+- One passing run per gate does not qualify a gate that failed before.
+
+### Verification
+
+- Three new `names` unit tests cover the attempt shares, the leaderless probe
+  and explicit routing; with the existing `names` and `startup` tests, 8 pass.
+- The seven gates above. `cargo clippy -p cellar --all-targets --all-features
+  -- -D warnings --force-warn dead_code` passes after fixing two errors that
+  #239 left in `managed_recovery_admission_tests.rs` and
+  `native_configuration_tests.rs`. `cargo format --check`,
+  `cargo check-layout`, `tools/check_native_dependencies.py` and
+  `tools/docs/check.py` pass.
+- Incremental rebuilds of `cellar` in this checkout repeatedly hit a rustc
+  internal compiler error (unstable fingerprints in `evaluate_obligation`, for
+  a closure at `execution/domain.rs:281`). Builds here used
+  `--config build.incremental=false`.

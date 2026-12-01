@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{asyncrt::ExecutionDomain, bucket::StorageBackend};
-use cellar_logic::consensus::{ClusterId, NamespaceId};
+use cellar_logic::consensus::ClusterId;
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 
 struct NoListing;

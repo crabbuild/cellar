@@ -364,23 +364,26 @@ impl Resolution {
                 .checked_sub(now)
                 .filter(|n| *n != 0)
                 .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
-            let slice = match self.options.routing {
-                QueryRouting::Local => remaining,
-                QueryRouting::Replicas {
-                    attempt_timeout, ..
-                } => (attempt_timeout.as_millis() as u64).min(remaining),
-                QueryRouting::Automatic => {
-                    remaining
-                        / u64::from(
-                            self.options
-                                .max_attempts
-                                .saturating_sub(attempt.ordinal())
-                                .saturating_add(1),
-                        )
-                        .max(1)
-                }
-            }
-            .max(1);
+            // A local replica that knows no leader is the retained-restart
+            // case, where the routing hint may name a member that will not
+            // campaign. Only a group status read decides this; it grants nothing.
+            let leaderless = matches!(self.options.routing, QueryRouting::Automatic)
+                && local.is_some()
+                && self
+                    .owner
+                    .handle
+                    .core
+                    .runtime
+                    .status(route.history)
+                    .await
+                    .is_ok_and(|status| status.leader.is_none());
+            let slice = attempt_slice(
+                &self.options.routing,
+                remaining,
+                self.options.max_attempts,
+                attempt.ordinal(),
+                leaderless,
+            );
             let deadline = now.saturating_add(slice).min(self.deadline);
             attempt
                 .limit_query_deadline(deadline)
@@ -405,6 +408,19 @@ impl Resolution {
                     .map(|response| response.record().cloned())
                     .map_err(|error| CellDispatchError::Transport(error.for_read()))
             };
+            tracing::debug!(
+                target: "cellar::raft::name_discovery",
+                group = %hex::encode(&route.history.group.bytes()[..4]),
+                cell = %self.candidate.cell.as_str(),
+                ordinal = attempt.ordinal(),
+                member = member.get(),
+                local = local == Some(member),
+                preferred = preferred == Some(member),
+                slice_ms = slice,
+                elapsed_ms = self.owner.handle.domain.mono_ms().ok().map(|end| end.saturating_sub(now)),
+                outcome = ?selected.as_ref().map(Option::is_some),
+                "name discovery attempt"
+            );
             match selected {
                 Ok(record) => {
                     self.live()?;
@@ -493,6 +509,42 @@ impl Resolution {
     }
 }
 
+/// Bound on each non-final attempt while the local replica knows no leader.
+/// After a restart only a startup candidate campaigns when a read reaches it;
+/// a follower that is not one waits for another member's election. A stale
+/// vote hint can therefore name a member that answers only once its slice
+/// expires. Probing briefly lets the read reach the candidate, and an election
+/// a probe began continues after the probe gives up.
+const LEADERLESS_PROBE_MS: u64 = 250;
+
+/// The deadline share of one discovery attempt. Automatic routing divides the
+/// remaining time across the attempts left; the final attempt always keeps the
+/// whole remainder, so a slow election can still finish within the deadline.
+fn attempt_slice(
+    routing: &QueryRouting,
+    remaining: u64,
+    max_attempts: u8,
+    ordinal: u8,
+    leaderless: bool,
+) -> u64 {
+    let slice = match routing {
+        QueryRouting::Local => remaining,
+        QueryRouting::Replicas {
+            attempt_timeout, ..
+        } => (attempt_timeout.as_millis() as u64).min(remaining),
+        QueryRouting::Automatic => {
+            let share = remaining
+                / u64::from(max_attempts.saturating_sub(ordinal).saturating_add(1)).max(1);
+            if leaderless && ordinal < max_attempts {
+                share.min(LEADERLESS_PROBE_MS)
+            } else {
+                share
+            }
+        }
+    };
+    slice.max(1)
+}
+
 fn name_retryable(error: &CellDispatchError) -> bool {
     matches!(
         error,
@@ -522,6 +574,45 @@ fn name_routing_failure(error: CellRoutingError) -> CellDispatchError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_attempts_share_the_remaining_deadline() {
+        let routing = QueryRouting::Automatic;
+        assert_eq!(attempt_slice(&routing, 3000, 4, 1, false), 750);
+        assert_eq!(attempt_slice(&routing, 2250, 4, 2, false), 750);
+        assert_eq!(attempt_slice(&routing, 1500, 4, 3, false), 750);
+        assert_eq!(attempt_slice(&routing, 750, 4, 4, false), 750);
+        assert_eq!(attempt_slice(&routing, 0, 4, 1, false), 1);
+    }
+
+    #[test]
+    fn leaderless_probes_bound_only_non_final_automatic_attempts() {
+        let routing = QueryRouting::Automatic;
+        for ordinal in 1..4 {
+            assert_eq!(
+                attempt_slice(&routing, 3000, 4, ordinal, true),
+                LEADERLESS_PROBE_MS
+            );
+        }
+        // The final attempt keeps the whole remainder for a slow election.
+        assert_eq!(attempt_slice(&routing, 2250, 4, 4, true), 2250);
+        // A share already below the probe is unchanged.
+        assert_eq!(attempt_slice(&routing, 400, 4, 1, true), 100);
+        // One attempt is always final.
+        assert_eq!(attempt_slice(&routing, 3000, 1, 1, true), 3000);
+    }
+
+    #[test]
+    fn explicit_routing_ignores_the_leaderless_probe() {
+        assert_eq!(attempt_slice(&QueryRouting::Local, 3000, 4, 1, true), 3000);
+        let replicas = QueryRouting::Replicas {
+            members: vec![MemberId::new(1).unwrap()],
+            attempt_timeout: Duration::from_millis(900),
+            leader_fallback: false,
+        };
+        assert_eq!(attempt_slice(&replicas, 3000, 4, 1, true), 900);
+        assert_eq!(attempt_slice(&replicas, 600, 4, 1, true), 600);
+    }
 
     #[test]
     fn name_session_deadline_retains_the_public_deadline_type() {

@@ -117,6 +117,15 @@ reserve their own control credit and found the bank full. Debug targets
 read attempt and refused SQL reservation, with the bank's usage; ordinary reads
 log nothing.
 
+Debug target `cellar::raft::name_discovery` logs each attempt of a cell-name or
+resource-history discovery: its group prefix, ordinal, member, whether the
+member was local or the routing hint, its share of the deadline, the time it
+took and its outcome. Debug target `cellar::raft::startup_election` logs each
+group replica's restart state (term, vote, commit and whether it is a startup
+candidate), each change of its term or known leader, each election timeout, and
+each startup election an admitted read began. Both describe attempts and
+protocol state; neither grants or proves authority.
+
 ## Event-delivery observations
 
 ### Host counters and histograms

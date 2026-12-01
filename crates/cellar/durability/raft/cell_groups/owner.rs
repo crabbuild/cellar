@@ -442,6 +442,16 @@ impl CellGroupOwner {
             &cache.conf_state,
             current.marker().position(),
         ) == Some(group.identity().member);
+        tracing::debug!(
+            target: "cellar::raft::startup_election",
+            group = %hex::encode(&group.identity().scope.group.bytes()[..4]),
+            member = group.identity().member.get(),
+            term = cache.hard_state.term,
+            vote = cache.hard_state.vote,
+            commit = cache.hard_state.commit,
+            startup_candidate,
+            "group owner opened"
+        );
         drop(cache);
         current
             .require_checkpoint(&group)
@@ -580,6 +590,16 @@ impl CellGroupOwner {
         }
         let source = (self.node.raft.term, self.node.raft.leader_id);
         if source != self.source_identity {
+            tracing::debug!(
+                target: "cellar::raft::startup_election",
+                group = %hex::encode(&self.group.identity().scope.group.bytes()[..4]),
+                member = self.group.identity().member.get(),
+                term = self.node.raft.term,
+                leader = self.node.raft.leader_id,
+                state = ?self.node.raft.state,
+                vote = self.node.raft.vote,
+                "group source changed"
+            );
             self.source_identity = source;
             self.source_observed = None;
             self.advance_source_epoch();
@@ -1842,6 +1862,15 @@ impl CellGroupOwner {
         performance.increment(Counter::CellGroupTicksExecuted, 1);
         if election_tick && ready {
             performance.increment(Counter::CellGroupElectionTimeouts, 1);
+            tracing::debug!(
+                target: "cellar::raft::startup_election",
+                group = %hex::encode(&self.group.identity().scope.group.bytes()[..4]),
+                member = self.group.identity().member.get(),
+                term = self.node.raft.term,
+                state = ?self.node.raft.state,
+                startup_candidate = self.startup_candidate,
+                "election timeout"
+            );
         }
         self.refresh_execution_fence();
         self.finish_log_admission(admission)?;
@@ -2557,6 +2586,13 @@ impl CellGroupOwner {
             return Ok(false);
         }
         self.startup_candidate = false;
+        tracing::debug!(
+            target: "cellar::raft::startup_election",
+            group = %hex::encode(&self.group.identity().scope.group.bytes()[..4]),
+            member = self.group.identity().member.get(),
+            term = self.node.raft.term,
+            "startup election begun"
+        );
         self.campaign()?;
         Ok(true)
     }
