@@ -1,0 +1,286 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! The application-owned listener for canonical commands and observation.
+//!
+//! `POST /sdk/{cell}/{operation}` sends one canonical command to a probe cell
+//! with the caller's command identity and optional budget: a lost reply is
+//! reconciled by sending the same identity again, which replays the original
+//! receipt. `POST
+//! /enroll/{cell}` creates a probe cell, and `GET /observe` reports this
+//! voter's replica of each namespace group.
+use crate::configuration::{Config, Namespace, PROBE, TIMEOUT};
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use cellar::sdk::consensus::*;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use subtle::ConstantTimeEq as _;
+
+pub struct Ingress {
+    pub cells: Mutex<Option<RaftCells>>,
+    token: Arc<str>,
+    durability: Durability,
+    slot: usize,
+    deployment: Value,
+}
+
+type Reply = (StatusCode, Json<Value>);
+
+impl Ingress {
+    pub fn new(config: &Config, token: Arc<str>) -> anyhow::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            cells: Mutex::new(None),
+            token,
+            durability: config.durability()?,
+            slot: config.slot,
+            deployment: json!({
+                "mode": match config.mode {
+                    crate::configuration::Mode::Managed => "managed",
+                    crate::configuration::Mode::Unmanaged => "unmanaged",
+                },
+                "image": config.image,
+                "minimum": config.minimum,
+            }),
+        }))
+    }
+
+    fn service(&self, headers: &HeaderMap) -> Result<RaftCells, Reply> {
+        let mut values = headers.get_all("authorization").iter();
+        let authorized = match (values.next(), values.next()) {
+            (Some(value), None) => bool::from(
+                value
+                    .as_bytes()
+                    .ct_eq(format!("Bearer {}", self.token).as_bytes()),
+            ),
+            _ => false,
+        };
+        if !authorized {
+            return Err(failure(StatusCode::UNAUTHORIZED, "unauthorized", false));
+        }
+        match self.cells.lock().ok().and_then(|cells| cells.clone()) {
+            Some(service) if !service.is_closed() => Ok(service),
+            _ => Err(failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Raft groups are starting",
+                false,
+            )),
+        }
+    }
+}
+
+fn failure(status: StatusCode, message: &str, ambiguous: bool) -> Reply {
+    (
+        status,
+        Json(json!({"failure": message, "ambiguous": ambiguous})),
+    )
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok();
+    values.next().is_none().then_some(value).flatten()
+}
+
+/// The probe cell's logical history. Names are restricted to `p0` and `p1`.
+pub fn probe(name: &str) -> anyhow::Result<CellHistory> {
+    anyhow::ensure!(matches!(name, "p0" | "p1"), "unknown probe cell");
+    Ok(CellHistory {
+        cluster: crate::configuration::cluster()?,
+        namespace: Namespace::Probe.id()?,
+        cell: CellId::new(format!("{PROBE}:{name}"))?,
+        incarnation: IncarnationId::new([9; 16])?,
+    })
+}
+
+/// The caller's total budget for one command, `x-command-timeout-ms`, at
+/// most a minute. Without it the SDK's default applies. A command to an
+/// S3-minimum namespace waits for archive coverage of its source checkpoint,
+/// each dependent binding call and its own receipt.
+fn budget(headers: &HeaderMap) -> anyhow::Result<Option<Duration>> {
+    header(headers, "x-command-timeout-ms")
+        .map(|value| -> anyhow::Result<Duration> {
+            let millis: u64 = value.parse()?;
+            anyhow::ensure!(
+                (1..=60_000).contains(&millis),
+                "command timeout out of range"
+            );
+            Ok(Duration::from_millis(millis))
+        })
+        .transpose()
+}
+
+fn command_id(headers: &HeaderMap) -> anyhow::Result<(CommandId, u64)> {
+    let id = header(headers, "x-command-id").ok_or_else(|| anyhow::anyhow!("x-command-id"))?;
+    let (client, sequence) = id
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("command ID is CLIENT_HEX:SEQUENCE"))?;
+    let mut bytes = [0; 16];
+    hex::decode_to_slice(client, &mut bytes)?;
+    let retry = header(headers, "x-retry-until-ms")
+        .ok_or_else(|| anyhow::anyhow!("x-retry-until-ms"))?
+        .parse()?;
+    Ok((
+        CommandId::new(ClientId::new(bytes)?, sequence.parse()?)?,
+        retry,
+    ))
+}
+
+fn durability(value: Durability) -> &'static str {
+    match value {
+        Durability::Quorum => "quorum",
+        Durability::S3 => "s3",
+    }
+}
+
+async fn command(
+    State(ingress): State<Arc<Ingress>>,
+    Path((name, operation)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let prepared = (|| -> anyhow::Result<_> {
+        let cell = service.cell(probe(&name)?)?;
+        let contract = cell.contract(&operation)?;
+        let (id, retry) = command_id(&headers)?;
+        let mut options = CommandOptions::new(id, retry);
+        options.durability = ingress.durability;
+        if let Some(timeout) = budget(&headers)? {
+            options.timeout = timeout;
+        }
+        Ok((cell, contract, options))
+    })();
+    let (cell, contract, options) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
+    };
+    match cell.command(&contract, body.to_vec(), options).await {
+        Ok(receipt) => match serde_json::from_slice::<Value>(&receipt.result) {
+            Ok(result) => (
+                StatusCode::OK,
+                Json(json!({
+                    "result": result,
+                    "durability": durability(receipt.durability),
+                    "sequence": receipt.version.sequence.get(),
+                })),
+            ),
+            Err(error) => failure(StatusCode::BAD_GATEWAY, &error.to_string(), false),
+        },
+        Err(error) => failure(
+            if error.ambiguous {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            &format!("{:?}", error.cause),
+            error.ambiguous,
+        ),
+    }
+}
+
+async fn enroll(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let prepared = (|| -> anyhow::Result<_> {
+        let creation =
+            header(&headers, "x-creation-id").ok_or_else(|| anyhow::anyhow!("x-creation-id"))?;
+        let mut bytes = [0; 16];
+        hex::decode_to_slice(creation, &mut bytes)?;
+        let timeout = budget(&headers)?.unwrap_or(TIMEOUT);
+        Ok((
+            service.cell(probe(&name)?)?,
+            ProposalId::new(bytes)?,
+            timeout,
+        ))
+    })();
+    let (cell, creation, timeout) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
+    };
+    let request = CellEnrollmentRequest {
+        creation,
+        durability: ingress.durability,
+    };
+    match cell.enroll(request, timeout).await {
+        Ok(_) => (StatusCode::OK, Json(json!({"enrolled": name}))),
+        Err(error) => failure(
+            if error.ambiguous {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            &format!("{:?}", error.cause),
+            error.ambiguous,
+        ),
+    }
+}
+
+async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let mut groups = Vec::new();
+    for namespace in Namespace::ALL {
+        let observed = async {
+            let history = namespace.group()?;
+            let observed = service.group(history)?.observe(TIMEOUT).await?;
+            Ok::<_, anyhow::Error>(json!({
+                "namespace": namespace.name(),
+                "class": namespace.class(),
+                "group": hex::encode(history.group.bytes()),
+                "incarnation": hex::encode(history.incarnation.bytes()),
+                "member": observed.replica.member.get(),
+                "term": observed.status.term.get(),
+                "leader": observed.status.leader,
+                "ready": observed.status.ready,
+                "applied": observed.status.applied.index.get(),
+                "committed": observed.status.committed.get(),
+                "cells": observed.cells,
+            }))
+        }
+        .await;
+        match observed {
+            Ok(group) => groups.push(group),
+            Err(error) => {
+                return failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("{error:#}"),
+                    false,
+                )
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "slot": ingress.slot,
+            "deployment": ingress.deployment,
+            "node": hex::encode(service.identity().node.bytes()),
+            "groups": groups,
+        })),
+    )
+}
+
+pub fn router(ingress: Arc<Ingress>) -> Router {
+    Router::new()
+        .route("/sdk/{cell}/{operation}", post(command))
+        .route("/enroll/{cell}", post(enroll))
+        .route("/observe", get(observe))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .with_state(ingress)
+}

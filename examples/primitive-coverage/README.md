@@ -1,0 +1,84 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Primitive coverage application
+
+This is the representative application for CG-17 primitive coverage. It is an
+ordinary compiled daemon: one `Host` registration, the public SDK, and two
+cell-group Raft namespaces on three voters. The
+[primitive runner](../../docs/design/multi-raft/cell-groups/primitive-runner.md)
+starts it as every voter of an execution, and the
+`native_cell_groups_primitives` test drives it. It grows one family at a time;
+today it serves the SQL binding (`sql-binding`).
+
+## What it serves
+
+Each voter hosts two namespaces, each with one all-range RF3 group:
+
+- **`Probe`**, a registered Raft class. Each of its JSON cell RPC operations
+  calls the SQL binding, so its result is retained in the command receipt.
+- **The runtime's SQL database class**, holding the bound databases
+  `primitive/d0` and `primitive/d1` (bindings `DB0` and `DB1`).
+
+Every public path calls the same scripted operations in
+[`sql.rs`](sql.rs), with its own tables in the shared database:
+
+| Path | Route | Identity |
+| --- | --- | --- |
+| `sdk` | `POST /sdk/{p0,p1}/{operation}` on the ingress listener: a canonical command to a probe cell | The `x-command-id` command ID; a retry replays the receipt |
+| `native` | `POST /native/sql/{operation}` on the public listener, served by the native fetch handler | The request's operation key, recorded in the same batch as a write |
+| `axum` | `POST /axum/sql/{operation}` on the same listener, served by `AxumApplication` | As `native` |
+
+A typed SQL failure answers 422 on the HTTP paths and is the committed result
+of a probe command. Results carry only values a caller can predict: rows,
+change counts, bookmarks and error families. The ingress listener also serves
+`POST /enroll/{p0,p1}` to create probe cells and `GET /observe`, which reports
+this voter's replica of each group. Every route needs the bearer token.
+
+## Configuration
+
+`CELLAR_PRIMITIVE_COVERAGE` names a JSON file the runner writes for each
+voter. It holds the voter's slot, the namespace mode (`managed` or
+`unmanaged`), image form, durability minimum, the three voters' identities and
+peer endpoints, the RustFS bucket and prefix, and the paths of the private
+bearer-token and version-key files. S3 credentials come from
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The daemon's own options
+select its data directory, listeners and node bucket.
+
+Provision once, before any voter starts:
+
+```sh
+CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json \
+  cellar-primitive-coverage provision /private/provision
+```
+
+- **Managed** declares the fleet, both namespaces and the three nodes. The
+  first voter then admits each node's capacity and reserves, publishes and
+  archives each namespace's first group through `RaftFleetControl`. Every
+  voter starts both groups and grants its peers their namespace origins.
+- **Unmanaged** publishes each namespace's group and initializes its archive.
+  Each voter lists its peers and their namespace origins in its configuration.
+
+Then start each voter:
+
+```sh
+CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json CELLAR_NODE=primitive-0 \
+  cellar-primitive-coverage --data-dir /private/slot-0 \
+  --listen 127.0.0.1:PUBLIC --internal-listen 127.0.0.1:PEER \
+  --bucket s3://BUCKET/run/node --endpoint http://127.0.0.1:RUSTFS --region us-east-1
+```
+
+Build it with the workspace:
+
+```sh
+cargo build --locked -p cellar-primitive-coverage
+```
+
+## Limits
+
+The runner's development platform uses the public loopback TLS fixtures in
+`crates/cellar/transport/tcp/fixtures`. Its managed capacity attestation
+declares the requested one-CPU and 3-GiB budget, which nothing enforces on
+native processes. Development runs therefore check flow and evidence shape
+only, and are never primitive evidence. Managed provisioning here calls the
+fleet control API directly; the Docker platform will provision through the
+compiled CLI.

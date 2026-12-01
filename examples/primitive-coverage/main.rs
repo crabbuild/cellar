@@ -1,0 +1,152 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! The representative application for CG-17 primitive coverage: an ordinary
+//! compiled daemon that serves the public SQL binding on every public path.
+//!
+//! Usage, with `CELLAR_PRIMITIVE_COVERAGE` naming the runner's configuration:
+//!
+//! ```text
+//! cellar-primitive-coverage provision PRIVATE_DIRECTORY
+//! cellar-primitive-coverage --data-dir DIR --listen ADDR --bucket s3://... [NODE OPTIONS]
+//! ```
+// The runner's configuration and private files live on the host filesystem.
+#![allow(clippy::disallowed_methods)]
+mod application;
+mod configuration;
+mod ingress;
+mod managed;
+mod sql;
+mod unmanaged;
+
+use anyhow::{Context as _, Result};
+use cellar::sdk::{ExecutionDomain, Host};
+use configuration::{Config, Mode, SCRIPT, VERSION};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+fn main() -> Result<()> {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments
+        .next()
+        .is_some_and(|argument| argument == "provision")
+    {
+        let directory = arguments
+            .next()
+            .context("provision needs a private directory")?;
+        anyhow::ensure!(arguments.next().is_none(), "provision takes one directory");
+        return provision(PathBuf::from(directory));
+    }
+    serve()
+}
+
+/// Create the deployment's namespaces once, before any voter starts.
+fn provision(directory: PathBuf) -> Result<()> {
+    let config = Config::from_env()?;
+    let application = application::application(config.token()?.into())?;
+    application.validate_deployment(&application::deployment().primary)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        match config.mode {
+            Mode::Managed => managed::provision(&config, application).await,
+            Mode::Unmanaged => unmanaged::provision(&config, application, &directory).await,
+        }
+    })
+}
+
+fn serve() -> Result<()> {
+    let config = Arc::new(Config::from_env()?);
+    let token: Arc<str> = config.token()?.into();
+    let ingress = ingress::Ingress::new(&config, token.clone())?;
+    // Fleet operator work and the ingress server outlive the daemon's own
+    // runtime, which `run_until` owns, so they run on this one.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
+    let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let server = Arc::new(Mutex::new(None));
+    let declarations = Arc::new(Mutex::new(Vec::new()));
+    let factory = token.clone();
+    let host = Host::local(application::deployment()).register(SCRIPT, VERSION, move || {
+        application::application(factory.clone())
+    })?;
+    let prepare = {
+        let (config, domain, declarations) = (config.clone(), domain.clone(), declarations.clone());
+        move |native| async move {
+            match config.mode {
+                Mode::Managed => {
+                    let (cells, bound) = managed::prepare(config, domain, native).await?;
+                    *declarations
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("startup state poisoned"))? = bound;
+                    Ok(cells)
+                }
+                Mode::Unmanaged => unmanaged::prepare(config, native).await,
+            }
+        }
+    };
+    let bind = {
+        let (config, domain, server) = (config.clone(), domain.clone(), server.clone());
+        let handle = runtime.handle().clone();
+        move |service: cellar::sdk::consensus::RaftCells| async move {
+            // The host has started and rooted this boot. The ingress answers
+            // 503 until every group is served, which tells the runner it may
+            // start the next voter without racing this boot's catalog update.
+            let listener = std::net::TcpListener::bind(config.ingress)?;
+            listener.set_nonblocking(true)?;
+            let router = ingress::router(ingress.clone());
+            let task = handle.spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = stopping.changed().await;
+                    })
+                    .await
+            });
+            *server
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ingress state poisoned"))? = Some(task);
+            if config.mode == Mode::Managed {
+                let declarations = declarations
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("startup state poisoned"))?
+                    .clone();
+                managed::start(&config, &domain, &service, &declarations).await?;
+            }
+            *ingress
+                .cells
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ingress state poisoned"))? = Some(service);
+            Ok(())
+        }
+    };
+    let result = host
+        .raft_cells_with_startup(SCRIPT, prepare, bind)?
+        .run_until(std::future::pending());
+    let _ = stop.send(true);
+    let task = server
+        .lock()
+        .map_err(|_| anyhow::anyhow!("ingress state poisoned"))?
+        .take();
+    let joined = runtime.block_on(async {
+        let joined = match task {
+            Some(task) => task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|served| served.map_err(anyhow::Error::from)),
+            None => Ok(()),
+        };
+        domain.shutdown().await;
+        joined
+    });
+    result.and(joined)
+}

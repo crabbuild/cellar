@@ -1,0 +1,381 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! The scripted SQL binding operations. The `sdk` cell handler, the native
+//! fetch handler and the Axum handler all call [`execute`], so every public
+//! path exercises the same `cellar::sdk::sql` symbols.
+//!
+//! Results keep only values the caller can predict: row contents, change
+//! counts, bookmarks and typed error families. Timing and placement metadata
+//! never appear in a result.
+use cellar::sdk::{
+    consensus::{CellCommandError, CellDispatchError, CommandFailure, RuntimeError},
+    sql::{self, BindValue, Database, ExecResult, ReadMeta, ReadResultSet, ResultSet},
+    Context, SqlResult,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+/// One operation request. `path` names the public path, so each path owns its
+/// own tables and migration ledger in the shared database.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub path: String,
+    pub database: String,
+    pub operation: String,
+    /// The application operation key a stateless write records with its effect.
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub input: Value,
+}
+
+type Result<T> = std::result::Result<T, sql::Error>;
+
+fn invalid(message: impl Into<String>) -> sql::Error {
+    sql::Error::new("SQL_TYPE_ERROR", message)
+}
+
+/// A mutation's result. `changes` belongs to the statement that just ran.
+fn written(results: &ResultSet) -> Value {
+    json!({"success": results.success, "changes": results.meta.changes, "results": results.results})
+}
+
+/// A query's rows. SQLite's change count is connection-wide, so a read
+/// reports none.
+fn rows(results: &ResultSet) -> Value {
+    json!({"success": results.success, "results": results.results})
+}
+
+fn read_rows(results: &ReadResultSet) -> Value {
+    json!({"success": results.success, "results": results.results})
+}
+
+fn changed(results: &[ResultSet], expected: usize) -> Result<()> {
+    if results.len() == expected && results.iter().all(|result| result.meta.changes == 1) {
+        Ok(())
+    } else {
+        Err(sql::Error::new("SQL_ERROR", "unexpected batch changes"))
+    }
+}
+
+impl Request {
+    fn tables(&self) -> Result<(String, String, String)> {
+        if !matches!(self.path.as_str(), "sdk" | "native" | "axum") {
+            return Err(invalid("unknown public path"));
+        }
+        Ok((
+            format!("items_{}", self.path),
+            format!("ops_{}", self.path),
+            format!("__sys_sql_migrations_{}", self.path),
+        ))
+    }
+
+    fn binding(&self) -> Result<&'static str> {
+        match self.database.as_str() {
+            "d0" => Ok("DB0"),
+            "d1" => Ok("DB1"),
+            _ => Err(invalid("unknown database")),
+        }
+    }
+
+    fn integer(&self, name: &str) -> Result<i64> {
+        self.input[name]
+            .as_i64()
+            .ok_or_else(|| invalid(format!("integer {name} required")))
+    }
+
+    fn text(&self, name: &str) -> Result<String> {
+        self.input[name]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| invalid(format!("text {name} required")))
+    }
+}
+
+/// Run one scripted operation through the public SQL binding.
+pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
+    let (items, ops, ledger) = request.tables()?;
+    let database: Database = context
+        .sql(request.binding()?)
+        .map_err(sql::Error::from_error)?;
+    match request.operation.as_str() {
+        "migrate" => {
+            let schema = format!(
+                "CREATE TABLE {items}(id INTEGER PRIMARY KEY, v TEXT NOT NULL, \
+                 n INTEGER NOT NULL DEFAULT 0, b BLOB); \
+                 CREATE TABLE {ops}(key TEXT PRIMARY KEY, result TEXT NOT NULL);"
+            );
+            let result: ExecResult = database.migrate(context, "init", &schema, &ledger).await?;
+            Ok(json!({"count": result.count}))
+        }
+        "migrations" => Ok(json!(database.migrations(context, &ledger).await?)),
+        "write" => {
+            // The key and the effect commit in one batch, so a retry with the
+            // same key returns the recorded result and never repeats the effect.
+            let key = request
+                .key
+                .clone()
+                .ok_or_else(|| invalid("operation key required"))?;
+            let recorded = database
+                .prepare(format!("SELECT result FROM {ops} WHERE key = ?1"))
+                .bind([BindValue::from(key.as_str())])
+                .first(context, Some("result"))
+                .await?;
+            if let Some(Value::String(recorded)) = recorded {
+                return serde_json::from_str(&recorded).map_err(|error| invalid(error.to_string()));
+            }
+            let (id, value) = (request.integer("id")?, request.text("v")?);
+            let result = json!({"id": id, "v": value});
+            let applied = database
+                .batch(
+                    context,
+                    &[
+                        database
+                            .prepare(format!("INSERT INTO {items}(id, v) VALUES(?1, ?2)"))
+                            .bind_json([json!(id), json!(value)])?,
+                        database
+                            .prepare(format!("INSERT INTO {ops}(key, result) VALUES(?1, ?2)"))
+                            .bind([BindValue::from(key), BindValue::from(result.to_string())]),
+                    ],
+                )
+                .await?;
+            changed(&applied, 2)?;
+            Ok(result)
+        }
+        "run" => {
+            let result = database
+                .prepare(format!("UPDATE {items} SET n = n + ?1 WHERE id = ?2"))
+                .bind([
+                    BindValue::from(1i64),
+                    BindValue::from(request.integer("id")?),
+                ])
+                .run(context)
+                .await?;
+            Ok(written(&result))
+        }
+        "exec" => {
+            let result: ExecResult = database
+                .exec(
+                    context,
+                    format!(
+                        "INSERT INTO {items}(id, v) VALUES(10, 'ten'); \
+                         INSERT INTO {items}(id, v) VALUES(11, 'eleven');"
+                    ),
+                )
+                .await?;
+            Ok(json!({"count": result.count}))
+        }
+        "batch_refused" => {
+            // The second statement conflicts, so the whole batch refuses.
+            database
+                .batch(
+                    context,
+                    &[
+                        database
+                            .prepare(format!("INSERT INTO {items}(id, v) VALUES(20, 'twenty')")),
+                        database.prepare(format!(
+                            "INSERT INTO {items}(id, v) VALUES(10, 'duplicate')"
+                        )),
+                    ],
+                )
+                .await
+                .map(|results| json!(results.len()))
+        }
+        "session" => {
+            let session = database.with_session(Some("first-primary"))?;
+            let before = session.get_bookmark();
+            let updated = session
+                .batch(
+                    context,
+                    &[session.prepare(format!("UPDATE {items} SET n = n + 1 WHERE id = 10"))],
+                )
+                .await?;
+            changed(&updated, 1)?;
+            let rows = session
+                .prepare(format!("SELECT id, v, n FROM {items} ORDER BY id"))
+                .all(context)
+                .await?;
+            Ok(json!({"before": before, "rows": rows.results, "bookmark": session.get_bookmark()}))
+        }
+        "reads" => {
+            let statement = database.prepare(format!("SELECT id, v, n FROM {items} ORDER BY id"));
+            let all = statement.all(context).await?;
+            let first = statement.first(context, Some("v")).await?;
+            let raw = statement.raw(context, true).await?;
+            Ok(json!({"all": rows(&all), "first": first, "raw": raw}))
+        }
+        "read_only" => {
+            let statement = database.prepare_read_only(format!(
+                "SELECT id, v FROM {items} WHERE id >= ?1 ORDER BY id"
+            ));
+            let all = statement
+                .bind([BindValue::from(10i64)])
+                .all(context)
+                .await?;
+            // The image's timing and size vary; report which metadata it carries.
+            let meta: &ReadMeta = &all.meta;
+            let fields = serde_json::to_value(meta)
+                .map_err(|error| invalid(error.to_string()))?
+                .as_object()
+                .map(|fields| {
+                    fields
+                        .keys()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                })
+                .unwrap_or_default();
+            let first = statement
+                .bind_json([json!(11)])?
+                .first(context, Some("v"))
+                .await?;
+            let raw = statement
+                .bind([BindValue::from(10i64)])
+                .raw(context, false)
+                .await?;
+            Ok(json!({"all": read_rows(&all), "meta_fields": fields, "first": first, "raw": raw}))
+        }
+        "dump" => database.dump().await.map(|bytes| json!(bytes.len())),
+        "errors" => {
+            let failure = database
+                .prepare(format!("SELECT * FROM missing_{}", request.path))
+                .all(context)
+                .await
+                .err()
+                .ok_or_else(|| sql::Error::new("SQL_ERROR", "missing table was readable"))?;
+            let constructed = sql::Error::new("SQL_TYPE_ERROR", "constructed");
+            let parsed = sql::Error::from_message("SQL_EXEC_ERROR: parsed");
+            let wrapped = sql::Error::from_error(anyhow::anyhow!("wrapped"));
+            Ok(json!({
+                "failure": [failure.family, failure.cause().contains("no such table")],
+                "new": [constructed.family, constructed.cause()],
+                "from_message": [parsed.family, parsed.cause()],
+                "from_error": [wrapped.family, wrapped.cause()],
+            }))
+        }
+        "bind_values" => {
+            let inserted = database
+                .prepare(format!(
+                    "INSERT INTO {items}(id, v, n, b) VALUES(30, ?1, ?2, ?3)"
+                ))
+                .bind([
+                    BindValue::from_json(json!("bound"))?,
+                    BindValue::from_json(json!(42))?,
+                    BindValue::typed_elements([1.0, 256.0, -1.0]),
+                ])
+                .run(context)
+                .await?;
+            let bound_null = database
+                .prepare("SELECT ?1 IS NULL AS null_bound")
+                .bind([BindValue::null()])
+                .first(context, Some("null_bound"))
+                .await?;
+            let row = database
+                .prepare(format!(
+                    "SELECT id, v, n, hex(b) AS b FROM {items} WHERE id = 30"
+                ))
+                .raw(context, false)
+                .await?;
+            Ok(json!({
+                "changes": inserted.meta.changes,
+                "null_bound": bound_null,
+                "into_json": BindValue::from_json(json!(7))?.into_json(),
+                "row": row,
+            }))
+        }
+        "limits" => {
+            let sql: cellar::sdk::SqlLimits = cellar::sdk::limits::SqlLimits::default();
+            let sqlite: cellar::sdk::SqliteLimits = cellar::sdk::limits::SqliteLimits::default();
+            let raw = database
+                .prepare("SELECT 1 AS one")
+                .raw(context, true)
+                .await?;
+            let (columns, rows) = raw
+                .split_first()
+                .map(|(columns, rows)| (columns.clone(), rows.to_vec()))
+                .ok_or_else(|| sql::Error::new("SQL_ERROR", "missing column names"))?;
+            let names = columns
+                .iter()
+                .map(|name| {
+                    name.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("column name"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let count = rows.len() as u64;
+            let result: SqlResult = (names, rows, count);
+            Ok(json!({
+                "sql_max_rows": sql::SQL_MAX_ROWS,
+                "sql_max_result_bytes": sql::SQL_MAX_RESULT_BYTES,
+                "configured": {
+                    "max_rows": sql.max_rows,
+                    "max_result_bytes": sql.max_result_bytes,
+                    "max_compound_selects": sqlite.max_compound_selects,
+                    "max_bind_parameters": sqlite.max_bind_parameters,
+                },
+                "sql_result": [result.0, result.1, result.2],
+            }))
+        }
+        // An independent observation: linearizable read-only queries of the
+        // path's rows and keys, and its migration ledger.
+        "state" => {
+            let rows = database
+                .prepare_read_only(format!("SELECT id, v, n, hex(b) FROM {items} ORDER BY id"))
+                .raw(context, false)
+                .await?;
+            let keys = database
+                .prepare_read_only(format!("SELECT key, result FROM {ops} ORDER BY key"))
+                .raw(context, false)
+                .await?;
+            let migrations = database.migrations(context, &ledger).await?;
+            Ok(json!({"items": rows, "ops": keys, "migrations": migrations}))
+        }
+        _ => Err(invalid("unknown operation")),
+    }
+}
+
+/// Every operation the probe class registers for the `sdk` path.
+pub const OPERATIONS: [&str; 14] = [
+    "migrate",
+    "migrations",
+    "write",
+    "run",
+    "exec",
+    "batch_refused",
+    "session",
+    "reads",
+    "read_only",
+    "dump",
+    "errors",
+    "bind_values",
+    "limits",
+    "state",
+];
+
+/// How a failed operation ended.
+pub enum Failure {
+    /// The database or the binding refused with a typed SQL error.
+    Refused(Value),
+    /// Dispatch failed, so whether a mutation committed is unknown. The
+    /// caller must reconcile with the original identity, never as a refusal.
+    Unresolved(String),
+}
+
+/// Only an answer from the database is a typed refusal. Consensus and
+/// dispatch failures in the error's source chain leave the outcome unknown.
+pub fn classify(error: sql::Error) -> Failure {
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        if cause.is::<RuntimeError>()
+            || cause.is::<CommandFailure>()
+            || cause.is::<CellDispatchError>()
+            || cause.is::<CellCommandError>()
+        {
+            return Failure::Unresolved(format!("{error}"));
+        }
+        source = cause.source();
+    }
+    Failure::Refused(
+        json!({"family": error.family, "message": error.message, "cause": error.cause()}),
+    )
+}
