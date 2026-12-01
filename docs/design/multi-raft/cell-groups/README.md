@@ -330,6 +330,7 @@ deliverable, not those implementation or deployment gates.
 | `auxiliary-apis.md` | Shared-group critical sections, HTML rewriting, abort timers, streams, Worker Loader, TCP sockets and facets, with delivery increments |
 | `sdk-export-classification.md` | Assignment of compiled SDK exports to primitive inventory entries, and the options for those still unclassified |
 | `primitive-runner.md` | How CG-17 runs exact cases against constrained voter processes: executions, plans, faults, drivers and report assembly, with the first SQL slice |
+| `language-adapters.md` | JavaScript and Python cells on shared groups: declaration, composed `Registry` admission, bridge API mapping, execution model and delivery increments |
 
 The complete scope includes managed fleet integration, effect identity preservation
 through split/merge, disaster recovery while a transfer is incomplete, and full

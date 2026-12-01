@@ -1216,6 +1216,9 @@ impl NativeCellFactory {
                 let Output::Http(response) = output else {
                     anyhow::bail!(CommandFailure::UnsupportedCapability);
                 };
+                // A streamed body drains into this receipt within the result
+                // bound and the original deadline, so no byte leaves first.
+                let response = crate::application::http::drain_receipt(response, limit).await?;
                 return super::native_fetch::encode_response(&response, limit);
             }
             let Output::Rpc(result) = output else {

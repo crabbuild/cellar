@@ -830,6 +830,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/language-adapters.md",
+      "title": "JavaScript and Python cells on shared groups",
+      "summary": "Define how JavaScript and Python cells are declared, admitted, executed and qualified on shared-group Raft durability.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/progress.md",
       "title": "Cell-group implementation progress",
       "summary": "Source-pinned cell-group implementation checkpoints and qualification limits.",

@@ -108,6 +108,9 @@ pub async fn call_response_bytes_in_budget(
 pub struct State {
     /// This event has a native-owned Workers background driver.
     pub workers_lifetimes: bool,
+    /// This event belongs to a shared-group cell. Adapters refuse the
+    /// operations that [`crate::shared::refuses`] names before dispatch.
+    pub shared: bool,
     pub workers: crate::workers::State,
     pub containers: crate::containers::Session,
     pub container_bindings: crate::containers::BindingSessions,

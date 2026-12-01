@@ -673,6 +673,7 @@ or application errors may have neither `code` nor `outcome`.
 | --- | --- | --- |
 | `Conflict` + `not_committed` | A checked batch refused before applying its changes | Read fresh state, then decide whether to try a new batch |
 | `ValidationError` + `not_committed` | The operation was refused before execution | Correct the input |
+| `UnsupportedCapability` + `not_committed` | A shared-group cell refused an operation that has no shared owner, before any effect | Use the shared-group form, such as hibernating WebSockets and buffered responses |
 | `unknown` | The error does not prove whether the submitted mutation committed | Reconcile durable state or use an application receipt before retrying |
 
 Keep these invocation rules in mind:
