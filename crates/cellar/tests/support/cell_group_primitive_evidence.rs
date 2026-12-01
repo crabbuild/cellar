@@ -1,20 +1,22 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! CG-17 evidence for one primitive coverage cell.
+//! CG-17 evidence for the primitive coverage cells of one execution.
 //!
-//! One test execution covers exactly one cell. The runner owns the physical
-//! facts: it starts the constrained voter processes, hashes the executables and
-//! names the cell. It writes a format-1 run context, passes its path in
-//! [`RUN_ENV`] and an empty output directory in [`DIR_ENV`]. The test exercises
-//! the cell's public operations, reconciles each in the ledger, records its
-//! groups and fault events, and calls [`Evidence::finish`]. That writes
-//! `observations.json`, `ledger.json` and restored payloads, then prints the
-//! `cellar_primitive_evidence` marker binding their hashes. The runner cites
-//! those files in its report; `primitive_coverage.py check-run` verifies one
-//! run before assembly.
+//! An execution runs one exact case once, on one deployment, and covers every
+//! cell its plan lists. The runner owns the physical facts: it creates the
+//! constrained voter processes, hashes the executables and names the cells. It
+//! writes a format-1 [`Plan`] and one [`RunContext`] per cell, then passes the
+//! plan's path in [`PLAN_ENV`] and the report root in [`REPORT_ENV`]. The test
+//! exercises each cell's public operations, reconciles them in that cell's
+//! ledger, records groups and fault events, and calls [`Execution::finish`].
+//! That writes each cell's `observations.json`, `ledger.json` and restored
+//! payloads under its artifact prefix, then prints one
+//! `cellar_primitive_evidence` marker per cell binding their hashes. The
+//! runner cites those files in its report; `primitive_coverage.py check-run`
+//! verifies each cell before assembly.
 //!
-//! Without a run context the test still runs and emits nothing, so a named pass
-//! alone never becomes evidence.
+//! Without a plan the test still runs and emits nothing, so a named pass alone
+//! never becomes evidence.
 // The artifacts live in the runner's report directory, not in cellar node
 // storage, so they use the host filesystem directly.
 #![allow(clippy::disallowed_methods)]
@@ -26,10 +28,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Path of the runner's format-1 run context.
-pub const RUN_ENV: &str = "CELLAR_PRIMITIVE_RUN";
-/// Empty directory for this run's artifacts.
-pub const DIR_ENV: &str = "CELLAR_PRIMITIVE_EVIDENCE_DIR";
+/// Absolute path of the runner's format-1 execution plan.
+pub const PLAN_ENV: &str = "CELLAR_PRIMITIVE_PLAN";
+/// Absolute report root; each cell writes under its context's artifact prefix.
+pub const REPORT_ENV: &str = "CELLAR_PRIMITIVE_REPORT";
+/// Private directory of the execution's credentials, outside the report root.
+pub const SECRETS_ENV: &str = "CELLAR_PRIMITIVE_SECRETS";
 /// Prefix of the provenance line the independent verifier reads.
 pub const MARKER: &str = "cellar_primitive_evidence";
 
@@ -37,6 +41,15 @@ const OBSERVATIONS: &str = "observations.json";
 const LEDGER: &str = "ledger.json";
 const ROLES: [&str; 4] = ["application", "cli", "test", "voter"];
 const PROOFS: [&str; 6] = ["none", "quorum", "s3", "fleet", "bucket", "provider"];
+
+/// Where the voters ran. Only constrained Docker voters are evidence; the
+/// development platform checks a driver's flow and artifact shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Docker,
+    Development,
+}
 
 /// One coverage configuration, exactly as the reviewed matrix names it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,11 +77,12 @@ pub struct Process {
     pub voter_sha256: String,
 }
 
-/// The runner's description of the one cell this execution covers.
+/// The runner's description of one cell an execution covers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunContext {
     pub format: u64,
+    pub platform: Platform,
     pub cell: String,
     pub entry: String,
     pub scenario: String,
@@ -111,34 +125,78 @@ impl RunContext {
             "run context cell {} does not match its entry, scenario and configuration",
             self.cell
         );
+        validate_shared(&self.source_revision, &self.binaries, &self.processes)?;
         ensure!(
-            is_revision(&self.source_revision),
-            "invalid source revision"
-        );
-        ensure!(
-            self.binaries.keys().map(String::as_str).eq(ROLES)
-                && self.binaries.values().all(|digest| is_sha256(digest)),
-            "run context must hash exactly the application, cli, test and voter executables"
-        );
-        let mut ids = BTreeSet::new();
-        for process in &self.processes {
-            ensure!(
-                is_sha256(&process.id) && ids.insert(process.id.as_str()),
-                "invalid or duplicate voter process"
-            );
-            ensure!(
-                process.voter_sha256 == self.binaries["voter"],
-                "voter process runs an unlisted executable"
-            );
-        }
-        ensure!(
-            !self.artifact_prefix.is_empty()
-                && !Path::new(&self.artifact_prefix).is_absolute()
-                && !self.artifact_prefix.split('/').any(|part| part == ".."),
+            report_relative(&self.artifact_prefix),
             "artifact prefix must be report-relative"
         );
         Ok(())
     }
+}
+
+/// The runner's description of one execution: one exact case on one fresh
+/// deployment, covering every cell whose context it lists. Every context
+/// repeats the plan's platform, source, executables and processes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub format: u64,
+    pub execution: String,
+    pub platform: Platform,
+    pub case: String,
+    pub source_revision: String,
+    pub binaries: BTreeMap<String, String>,
+    pub processes: Vec<Process>,
+    /// Report-relative paths of the cells' run contexts.
+    pub cells: Vec<String>,
+}
+
+impl Plan {
+    fn validate(&self, case: &str) -> Result<()> {
+        ensure!(self.format == 1, "unsupported primitive plan format");
+        ensure!(self.case == case, "primitive plan names case {}", self.case);
+        ensure!(
+            (1..=64).contains(&self.execution.len())
+                && self
+                    .execution
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "invalid execution identity"
+        );
+        validate_shared(&self.source_revision, &self.binaries, &self.processes)?;
+        ensure!(!self.cells.is_empty(), "primitive plan names no cells");
+        Ok(())
+    }
+}
+
+/// Checks a plan and each of its contexts make about the same facts.
+fn validate_shared(
+    source_revision: &str,
+    binaries: &BTreeMap<String, String>,
+    processes: &[Process],
+) -> Result<()> {
+    ensure!(is_revision(source_revision), "invalid source revision");
+    ensure!(
+        binaries.keys().map(String::as_str).eq(ROLES)
+            && binaries.values().all(|digest| is_sha256(digest)),
+        "primitive run must hash exactly the application, cli, test and voter executables"
+    );
+    let mut ids = BTreeSet::new();
+    for process in processes {
+        ensure!(
+            is_sha256(&process.id) && ids.insert(process.id.as_str()),
+            "invalid or duplicate voter process"
+        );
+        ensure!(
+            process.voter_sha256 == binaries["voter"],
+            "voter process runs an unlisted executable"
+        );
+    }
+    Ok(())
+}
+
+fn report_relative(path: &str) -> bool {
+    !path.is_empty() && !Path::new(path).is_absolute() && !path.split('/').any(|part| part == "..")
 }
 
 /// A primitive operation's outcome as its contract defines it.
@@ -217,6 +275,7 @@ struct Event {
 #[derive(Serialize)]
 struct Observations<'a> {
     format: u64,
+    platform: Platform,
     source_revision: &'a str,
     case: &'a str,
     configuration: &'a Configuration,
@@ -252,7 +311,96 @@ impl Marker {
     }
 }
 
-/// Evidence for the one cell named by the runner's context.
+/// Evidence for every cell of one execution.
+pub struct Execution {
+    plan: Plan,
+    cells: Vec<Evidence>,
+}
+
+impl Execution {
+    /// Load the runner's plan for `case`. Returns `None` when no runner started
+    /// this execution; a plan naming another case is an error.
+    pub fn from_env(case: &str) -> Result<Option<Self>> {
+        let Some(plan) = std::env::var_os(PLAN_ENV) else {
+            return Ok(None);
+        };
+        let report =
+            std::env::var_os(REPORT_ENV).context("primitive plan without a report root")?;
+        Self::open(Path::new(&plan), Path::new(&report), case).map(Some)
+    }
+
+    /// Open every cell the plan at `plan` lists, resolving context paths and
+    /// artifact prefixes against `report`.
+    pub fn open(plan: &Path, report: &Path, case: &str) -> Result<Self> {
+        let plan: Plan =
+            serde_json::from_slice(&std::fs::read(plan).context("read the primitive plan")?)?;
+        plan.validate(case)?;
+        let (mut cells, mut names, mut prefixes) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+        for path in &plan.cells {
+            ensure!(
+                report_relative(path),
+                "cell context path {path} must be report-relative"
+            );
+            let context: RunContext = serde_json::from_slice(
+                &std::fs::read(report.join(path))
+                    .with_context(|| format!("read the run context {path}"))?,
+            )?;
+            ensure!(
+                context.platform == plan.platform
+                    && context.source_revision == plan.source_revision
+                    && context.binaries == plan.binaries
+                    && context.processes == plan.processes,
+                "run context {path} differs from its execution plan"
+            );
+            ensure!(
+                names.insert(context.cell.clone())
+                    && prefixes.insert(context.artifact_prefix.clone()),
+                "execution plan repeats cell {} or its artifact prefix",
+                context.cell
+            );
+            let directory = report.join(&context.artifact_prefix);
+            cells.push(Evidence::open(context, case, directory)?);
+        }
+        Ok(Self { plan, cells })
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    pub fn cells_mut(&mut self) -> &mut [Evidence] {
+        &mut self.cells
+    }
+
+    /// Append one fault the execution caused to every cell, in order.
+    pub fn event(&mut self, kind: &str, subjects: &[&str]) -> Result<()> {
+        self.cells
+            .iter_mut()
+            .try_for_each(|cell| cell.event(kind, subjects))
+    }
+
+    /// Write every cell's artifacts and return their provenance without
+    /// printing it. Fails if any cell's ledger or fault schedule is incomplete.
+    pub fn seal(self) -> Result<Vec<Marker>> {
+        self.cells.into_iter().map(Evidence::seal).collect()
+    }
+
+    /// Seal every cell, then print one marker per cell. A cell that cannot
+    /// seal fails the execution before any marker is printed.
+    pub fn finish(self) -> Result<Vec<Marker>> {
+        let markers = self.seal()?;
+        let mut lines = String::new();
+        for marker in &markers {
+            lines.push_str(&marker.line()?);
+            lines.push('\n');
+        }
+        // The verifier reads these exact lines from the test's own output.
+        std::io::Write::write_all(&mut std::io::stdout(), lines.as_bytes())?;
+        Ok(markers)
+    }
+}
+
+/// Evidence for one cell named by the runner's context.
 pub struct Evidence {
     context: RunContext,
     directory: PathBuf,
@@ -265,20 +413,6 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    /// Load the runner's context for `case`. Returns `None` when no runner
-    /// started this execution; a context naming another case is an error.
-    pub fn from_env(case: &str) -> Result<Option<Self>> {
-        let Some(context) = std::env::var_os(RUN_ENV) else {
-            return Ok(None);
-        };
-        let directory =
-            std::env::var_os(DIR_ENV).context("primitive run without an evidence directory")?;
-        let context: RunContext = serde_json::from_slice(
-            &std::fs::read(&context).context("read the primitive run context")?,
-        )?;
-        Self::open(context, case, PathBuf::from(directory)).map(Some)
-    }
-
     /// Open evidence for `context`, writing into the empty `directory`.
     pub fn open(context: RunContext, case: &str, directory: PathBuf) -> Result<Self> {
         context.validate(case)?;
@@ -398,18 +532,8 @@ impl Evidence {
         Ok(())
     }
 
-    /// Write the artifacts and print the provenance marker for the runner.
-    pub fn finish(self) -> Result<Marker> {
-        let marker = self.seal()?;
-        // The verifier reads this exact line from the test's own output.
-        std::io::Write::write_all(
-            &mut std::io::stdout(),
-            format!("{}\n", marker.line()?).as_bytes(),
-        )?;
-        Ok(marker)
-    }
-
-    /// Write the artifacts and return their provenance without printing it.
+    /// Write the artifacts and return their provenance without printing it;
+    /// [`Execution::finish`] prints every cell's marker.
     /// Refuses a ledger that omits a symbol of the entry or misses a required
     /// fault, so an incomplete run fails here instead of producing evidence.
     pub fn seal(self) -> Result<Marker> {
@@ -434,6 +558,7 @@ impl Evidence {
         let c = &self.context;
         let observations = serde_json::to_vec(&Observations {
             format: 1,
+            platform: c.platform,
             source_revision: &c.source_revision,
             case: &c.case,
             configuration: &c.configuration,

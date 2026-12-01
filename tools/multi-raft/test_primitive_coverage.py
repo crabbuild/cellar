@@ -52,7 +52,8 @@ class CoverageTests(unittest.TestCase):
             raft = config["backend"] == "cell-group-raft"
             header = {"format": 1, "source_revision": cls.revision, "case": case, "configuration": config}
             observations = {
-                **header, "binaries": {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
+                **header, "platform": "docker",
+                "binaries": {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
                 "groups": [{"history": "range-a/initial", "voters": process_ids[:3], "cells": config["occupancy"]},
                            {"history": "range-b/initial", "voters": process_ids[2:], "cells": config["occupancy"]}]
                 if raft else [],
@@ -201,6 +202,13 @@ class CoverageTests(unittest.TestCase):
         self.mutate_artifact(run, "observations", lambda value: next(event for event in value["events"]
                              if event["kind"] == "voter-disk-erased")["subjects"].pop())
         with self.assertRaisesRegex(coverage.CoverageError, "omits source voter"):
+            self.verify(report)
+
+    def test_development_observations_cannot_qualify(self):
+        report = self.report()
+        run = self.edit_run(report, lambda row: "/leader/" in row["cell"])
+        self.mutate_artifact(run, "observations", lambda value: value.update(platform="development"))
+        with self.assertRaisesRegex(coverage.CoverageError, "Only constrained Docker observations"):
             self.verify(report)
 
     def test_missing_api_wrong_result_and_weaker_proof_refuse(self):
@@ -656,16 +664,21 @@ class RunCheckTests(unittest.TestCase):
         processes = [{"id": f"{n:064x}", "disk": f"disk-{n}", "cgroup": f"cgroup-{n}", "cpu_millis": 1000,
                       "memory_bytes": 1024**3, "voter_sha256": voter} for n in range(1, 5)]
         ids = [process["id"] for process in processes]
-        self.context = {"format": 1, "cell": self.cell, "entry": self.entry["id"], "scenario": self.scenario,
-                        "case": case, "source_revision": self.revision, "configuration": self.config,
-                        "faults": sorted(faults), "processes": processes, "artifact_prefix": "runs/0",
+        self.context = {"format": 1, "platform": "docker", "cell": self.cell, "entry": self.entry["id"],
+                        "scenario": self.scenario, "case": case, "source_revision": self.revision,
+                        "configuration": self.config, "faults": sorted(faults), "processes": processes,
+                        "artifact_prefix": "runs/0",
                         "binaries": {"application": "a" * 64, "cli": "b" * 64, "test": "c" * 64, "voter": voter}}
         header = {"format": 1, "source_revision": self.revision, "case": case, "configuration": self.config}
-        self.observations = {**header, "binaries": self.context["binaries"], "processes": processes,
+        self.observations = {**header, "platform": "docker", "binaries": self.context["binaries"],
+                             "processes": processes,
                              "groups": [{"history": "range-a", "voters": ids[:3], "cells": self.config["occupancy"]},
                                         {"history": "range-b", "voters": ids[1:], "cells": self.config["occupancy"]}],
                              "events": [{"sequence": n, "kind": kind, "subjects": ids[:1]}
                                         for n, kind in enumerate(sorted(faults), 1)]}
+        # Docker's own record of each physical fault, in the observed order.
+        self.journal = [line for event in self.observations["events"] for subject in event["subjects"]
+                        for line in self.actions(event["kind"], subject)]
         records = []
         for number, symbol in enumerate(self.entry["symbols"]):
             error = self.entry["refusals"].get(symbol)
@@ -676,7 +689,28 @@ class RunCheckTests(unittest.TestCase):
                             "proof": self.config["minimum"] if durable else "none", "duplicate_commits": 0})
         self.ledger = {**header, "records": records, "payloads": []}
 
-    def check(self, marker=None):
+    @staticmethod
+    def event(kind, action, subject, **attributes):
+        """One `docker events --format '{{json .}}'` line."""
+        if kind == "network":
+            actor = {"ID": "f" * 64, "Attributes": {"container": subject, "name": "execution", **attributes}}
+        else:
+            actor = {"ID": subject, "Attributes": {"image": "sha256:" + "9" * 64, **attributes}}
+        return json.dumps({"Type": kind, "Action": action, "Actor": actor, "scope": "local",
+                           "time": 1, "timeNano": 1})
+
+    def actions(self, fault, subject):
+        canonical = {
+            "follower-caught-up": [("container", "start", {})],
+            "leader-killed": [("container", "kill", {"signal": "9"}), ("container", "die", {"exitCode": "137"})],
+            "quorum-refused": [("network", "disconnect", {})],
+            "retained-restart": [("container", "start", {})],
+            "voter-replaced": [("container", "start", {})],
+        }
+        return [self.event(kind, action, subject, **attributes)
+                for kind, action, attributes in canonical.get(fault, [])]
+
+    def check(self, marker=None, journal=True, development=False):
         directory = self.root / self.context["artifact_prefix"]
         directory.mkdir(parents=True, exist_ok=True)
         observed = json.dumps(self.observations).encode()
@@ -687,11 +721,63 @@ class RunCheckTests(unittest.TestCase):
                             "observations_sha256": coverage.sha(observed), "ledger_sha256": coverage.sha(recorded)}
         (self.root / "context.json").write_text(json.dumps(self.context))
         (self.root / "output.log").write_text(f"running 1 test\ncellar_primitive_evidence {json.dumps(marker)}\n")
-        return coverage.check_run(self.root, self.root / "context.json", self.root / "output.log")
+        (self.root / "journal.jsonl").write_text("".join(f"{line}\n" for line in self.journal))
+        return coverage.check_run(self.root, self.root / "context.json", self.root / "output.log",
+                                  journal_path=self.root / "journal.jsonl" if journal else None,
+                                  development=development)
 
     def test_complete_run_passes(self):
         result = self.check()
-        self.assertEqual((result["cell"], result["records"]), (self.cell, len(self.entry["symbols"])))
+        self.assertEqual((result["cell"], result["platform"], result["records"]),
+                         (self.cell, "docker", len(self.entry["symbols"])))
+
+    def test_docker_run_needs_its_docker_journal(self):
+        with self.assertRaisesRegex(coverage.CoverageError, "needs its Docker event journal"):
+            self.check(journal=False)
+
+    def test_journal_must_record_each_physical_fault(self):
+        self.journal = [line for line in self.journal if json.loads(line)["Action"] != "kill"]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks leader-killed"):
+            self.check()
+
+    def test_journal_must_keep_the_observed_fault_order(self):
+        # Docker started the voter before it was killed, so the observed
+        # restart after the kill never happened.
+        restart = self.journal.pop(next(index for index, line in enumerate(self.journal) if index > 0
+                                        and json.loads(line)["Action"] == "start"))
+        self.journal.insert(1, restart)
+        with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks"):
+            self.check()
+
+    def test_development_run_is_never_evidence(self):
+        self.context["platform"] = self.observations["platform"] = "development"
+        with self.assertRaisesRegex(coverage.CoverageError, "not primitive evidence"):
+            self.check(journal=False)
+        self.assertEqual(self.check(journal=False, development=True)["platform"], "development")
+        with self.assertRaisesRegex(coverage.CoverageError, "only a Docker run has one"):
+            self.check(development=True)
+
+    def test_observed_platform_must_be_the_runners(self):
+        self.context["platform"] = "development"
+        with self.assertRaisesRegex(coverage.CoverageError, "another platform"):
+            self.check(journal=False, development=True)
+        self.context["platform"], self.observations["platform"] = "docker", "development"
+        with self.assertRaisesRegex(coverage.CoverageError, "Only constrained Docker observations"):
+            self.check()
+
+    def test_rustfs_outage_needs_the_rustfs_containers_events(self):
+        rustfs = "7" * 64
+        observation = {"processes": self.observations["processes"],
+                       "events": [{"sequence": 1, "kind": "rustfs-unavailable", "subjects": ["rustfs"]},
+                                  {"sequence": 2, "kind": "rustfs-returned", "subjects": ["rustfs"]}]}
+        role = {coverage.ROLE_LABEL: "rustfs"}
+        outage = [self.event("container", "die", rustfs, exitCode="0", **role),
+                  self.event("container", "start", rustfs, **role)]
+        coverage.check_journal(coverage.read_journal("\n".join(outage).encode()), observation)
+        voter = self.observations["processes"][0]["id"]
+        wrong = [self.event("container", "die", voter, exitCode="0"), self.event("container", "start", voter)]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks rustfs-unavailable"):
+            coverage.check_journal(coverage.read_journal("\n".join(wrong).encode()), observation)
 
     def test_omitted_operation_refuses(self):
         self.ledger["records"].pop()

@@ -7,8 +7,10 @@ executions against constrained voter processes, and how their evidence becomes
 an acceptance report.
 
 Status: design for CG17-01 and CG17-08, proposed on 2026-11-30. The per-cell
-evidence library and `check-run` exist (#246). Everything else is planned in the
-increments under [Delivery](#delivery). No cell has evidence yet.
+evidence library and `check-run` exist (#246). The first increment under
+[Delivery](#delivery), covering plans, `platform` and the journal check, is
+implemented. The runner, platforms and drivers are planned. No cell has
+evidence yet.
 
 ## Summary
 
@@ -490,8 +492,8 @@ scenarios, entries and feature modes stay open.
 
 ## Delivery
 
-1. **Contract.** Plans, `platform` and `check-run --journal`, in the evidence
-   library and the verifier, with refusal tests.
+1. **Contract**, implemented. Plans, `platform` and `check-run --journal`, in
+   the evidence library and the verifier, with refusal tests.
 2. **Runner and development platform.** Planning, contexts, the development
    platform, and the SQL `retry` driver against native processes.
 3. **Docker platform.** The image, lab, provisioning and journal. Then the first
