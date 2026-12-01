@@ -4,7 +4,8 @@
 //! provider; see docs/design/multi-raft/cell-groups/container-sessions.md.
 //! Normal SDK calls run on actual RF3 groups in both image modes and both
 //! minima. RF3 shares one native process, so stopping the leader's node stands
-//! in for SIGKILL. This is component evidence toward formal case 11 only.
+//! in for SIGKILL. This is component evidence toward formal case 11 only. The
+//! port suite in `ports` reuses this profile, observer and driver.
 use super::{catalog_fault, configuration, docker_execution, managed_fixture};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
@@ -24,36 +25,69 @@ use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
 
-const SCRIPT: &str = "container-exec-sessions";
+#[path = "cell_group_docker_port_sessions.rs"]
+pub(super) mod ports;
+
+type Exercised<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
+/// One RF3 suite on this profile: its deployment script, its cell and the
+/// exercise that drives it through normal SDK calls.
+struct Suite {
+    script: &'static str,
+    cell: fn(Context) -> Result<Arc<dyn Cell>>,
+    exercise: for<'a> fn(&'a mut ManagedCluster, &'a Profile, Durability) -> Exercised<'a>,
+}
+
+const EXEC: Suite = Suite {
+    script: "container-exec-sessions",
+    cell: |context| {
+        Ok(Arc::new(Root {
+            storage: Some(context.storage()?),
+            container: Some(context.container()?),
+            held: Mutex::new(None),
+        }))
+    },
+    exercise: |cluster, profile, minimum| Box::pin(exercise(cluster, profile, minimum)),
+};
 /// Invocation and so session-custody budget. The Docker profile admits it.
 const CALLBACK_MS: u64 = 8000;
 /// A held process. Revocation must stop it; outliving custody, it must not.
 const HEARTBEAT: &str = "while :; do printf x >> /workspace/heartbeat; sleep 0.05; done";
 
-/// One exec opening the controller submitted, with its original receipt.
+/// Provider operations the observer records: session openings and port
+/// fetches, the receipted calls whose replies a suite may lose.
+const RECORDED: &[&str] = &[
+    "container.exec",
+    "container.port.connect",
+    "container.port.fetch",
+];
+
+/// One recorded operation the controller submitted, with its original receipt.
 #[derive(Clone)]
 struct Opening {
+    name: String,
     claim: ExecutionClaim,
     operation: ExecutionOperation,
     payload: Vec<u8>,
     outcome: Option<ExecutionOutcome>,
 }
 
-/// Delegates unchanged, except that it records exec openings, can lose one
-/// opening's reply after its real effect, and checks at every revocation,
-/// before the controller activates the successor, that only the scaffold runs.
+/// Delegates unchanged, except that it records the `RECORDED` operations, can
+/// lose one named operation's reply after its real effect, and checks at every
+/// revocation, before the controller activates the successor, that only the
+/// scaffold runs.
 struct Observed {
     backend: Arc<DockerBackend>,
     socket: PathBuf,
     openings: Mutex<Vec<Opening>>,
     sessions: AtomicUsize,
-    lose: AtomicBool,
+    lose: Mutex<Option<&'static str>>,
     revocations: AtomicUsize,
     survivors: Mutex<Vec<String>>,
 }
@@ -64,9 +98,22 @@ impl Observed {
     }
 
     fn last(&self) -> Result<Opening> {
+        self.last_of("container.exec")
+    }
+
+    fn last_of(&self, name: &str) -> Result<Opening> {
         self.openings()
-            .pop()
-            .context("no exec opening was submitted")
+            .into_iter()
+            .rev()
+            .find(|opening| opening.name == name)
+            .with_context(|| format!("no {name} was submitted"))
+    }
+
+    fn count(&self, name: &str) -> usize {
+        self.openings()
+            .iter()
+            .filter(|opening| opening.name == name)
+            .count()
     }
 
     /// Processes still running in the successor's container. The scaffold's
@@ -145,21 +192,30 @@ impl ExecutionControllerBackend for Observed {
     ) -> HandlerFuture<ExecutionOutcome> {
         Box::pin(async move {
             let request: Value = serde_json::from_slice(&payload)?;
-            let opening = request["operation"] == "container.exec";
+            let name = request["operation"].as_str().unwrap_or_default().to_owned();
             let outcome = self
                 .backend
                 .clone()
                 .execute(claim.clone(), operation.clone(), payload.clone())
                 .await;
-            if opening {
+            if RECORDED.contains(&name.as_str()) {
+                let lose = {
+                    let mut lose = self.lose.lock().unwrap();
+                    let matched = *lose == Some(name.as_str());
+                    if matched {
+                        *lose = None;
+                    }
+                    matched
+                };
                 self.openings.lock().unwrap().push(Opening {
+                    name,
                     claim,
                     operation,
                     payload,
                     outcome: outcome.as_ref().ok().cloned(),
                 });
-                if self.lose.swap(false, Ordering::AcqRel) {
-                    // The process started and its receipt is durable at the
+                if lose {
+                    // The effect happened and its receipt is durable at the
                     // backend; only the reply into the controller is lost.
                     return std::future::pending().await;
                 }
@@ -233,7 +289,7 @@ impl Profile {
             socket,
             openings: Mutex::new(Vec::new()),
             sessions: AtomicUsize::new(0),
-            lose: AtomicBool::new(false),
+            lose: Mutex::new(None),
             revocations: AtomicUsize::new(0),
             survivors: Mutex::new(Vec::new()),
         });
@@ -518,24 +574,18 @@ async fn start(
     rooted: bool,
     minimum: Durability,
     adapter: Arc<NativeContainerAdapter>,
+    suite: &Suite,
 ) -> Result<ManagedCluster> {
     let class = RaftClass::new("Counter", 1, [221; 32])?
         .initializer([222; 32], |_, _| Ok(()))?
         .json_cell_rpc("Run", [224; 32])?
         .container_adapter(adapter)?;
+    let cell = suite.cell;
     let application = Arc::new(
-        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
-            class,
-            move |context, _| {
-                Ok(Arc::new(Root {
-                    storage: Some(context.storage()?),
-                    container: Some(context.container()?),
-                    held: Mutex::new(None),
-                }))
-            },
-        )?,
+        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
+            .raft_cell(class, move |context, _| cell(context))?,
     );
-    let mut options = configuration::options(SCRIPT);
+    let mut options = configuration::options(suite.script);
     options.do_classes = vec!["Counter".into()];
     application.validate_deployment(&configuration::deployment(options.clone()))?;
     let definition = application.resolve_raft_class("Counter")?;
@@ -795,7 +845,7 @@ async fn exercise(
 
     // An unknown opening is reconciled from its original receipt and never
     // replayed: its process ran exactly once.
-    observed.lose.store(true, Ordering::Release);
+    *observed.lose.lock().unwrap() = Some("container.exec");
     let lost = calls
         .call(cluster, "Lost")
         .await
@@ -854,7 +904,7 @@ async fn exercise(
     Ok(())
 }
 
-async fn run(rooted: bool, minimum: Durability) -> Result<()> {
+async fn run(rooted: bool, minimum: Durability, suite: &Suite) -> Result<()> {
     let profile = Profile::create().await?;
     let adapter = match ControllerProvider::new(profile.controller.clone()).and_then(|provider| {
         NativeContainerAdapter::new(
@@ -870,16 +920,16 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
             return Err(error);
         }
     };
-    let mut cluster = match start(rooted, minimum, adapter).await {
+    let mut cluster = match start(rooted, minimum, adapter, suite).await {
         Ok(cluster) => cluster,
         Err(error) => {
             profile.shutdown().await?;
-            return Err(error.context("container exec-session startup"));
+            return Err(error.context(format!("{} startup", suite.script)));
         }
     };
     let execution = cluster.fixtures[0].domain.clone();
     let result = execution
-        .run(exercise(&mut cluster, &profile, minimum))
+        .run((suite.exercise)(&mut cluster, &profile, minimum))
         .await
         .map_err(anyhow::Error::from)
         .and_then(std::convert::identity);
@@ -893,13 +943,15 @@ async fn run(rooted: bool, minimum: Durability) -> Result<()> {
 
 /// Both image modes and both durability minima, through normal SDK calls.
 pub(super) async fn qualify() -> Result<()> {
+    qualify_suite(&EXEC, "CG17_CONTAINER_EXEC_SESSION_PASS").await
+}
+
+async fn qualify_suite(suite: &Suite, marker: &str) -> Result<()> {
     let mut failures = Vec::new();
     for rooted in [false, true] {
         for minimum in [Durability::Quorum, Durability::S3] {
-            match Box::pin(run(rooted, minimum)).await {
-                Ok(()) => eprintln!(
-                    "CG17_CONTAINER_EXEC_SESSION_PASS extents={rooted} minimum={minimum:?}"
-                ),
+            match Box::pin(run(rooted, minimum, suite)).await {
+                Ok(()) => eprintln!("{marker} extents={rooted} minimum={minimum:?}"),
                 Err(error) => {
                     failures.push(format!("extents={rooted} minimum={minimum:?}: {error:#}"))
                 }
@@ -908,7 +960,8 @@ pub(super) async fn qualify() -> Result<()> {
     }
     ensure!(
         failures.is_empty(),
-        "container exec sessions failed: {}",
+        "{} failed: {}",
+        suite.script,
         failures.join("; ")
     );
     Ok(())

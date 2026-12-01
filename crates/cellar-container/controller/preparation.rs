@@ -43,11 +43,12 @@ impl ControllerProvider {
         }))
     }
 
-    /// Stage the claim for an Exec opening as for any other mutation; the
+    /// Stage the claim for a session opening as for any other mutation; the
     /// ordinary gate proves it with the invocation's writes before any I/O.
     pub(super) fn prepare_session(
         &self,
         context: &Context,
+        operation: Operation,
         input: &Value,
         lifecycle: &BindingLifecycleGuard,
     ) -> Result<()> {
@@ -55,7 +56,7 @@ impl ControllerProvider {
             self.supports_sessions(),
             cellar::sdk::consensus::CommandFailure::UnsupportedCapability
         );
-        super::docker::validate_parameters(Operation::Exec, input)?;
+        super::docker::validate_parameters(operation, input)?;
         let journal = BindingJournal::open(context, &self.identity.binding)?;
         if journal
             .load(context)?

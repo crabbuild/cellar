@@ -70,11 +70,14 @@ impl DockerBackend {
                 .get(&journal::key(&claim))
                 .is_some_and(|slot| slot.operations.contains_key(&hex(&operation.id))))
         })?;
-        let session = if Operation::parse(&request.operation)? == Operation::Exec && !recorded {
-            Some(self.sessions.reserve(&journal::key(&claim))?)
-        } else {
-            None
-        };
+        let session =
+            if super::super::protocol::opens_session(Operation::parse(&request.operation)?)
+                && !recorded
+            {
+                Some(self.sessions.reserve(&journal::key(&claim))?)
+            } else {
+                None
+            };
         let observation = if matches!(
             operation.kind,
             ExecutionOperationKind::Inspect | ExecutionOperationKind::Read

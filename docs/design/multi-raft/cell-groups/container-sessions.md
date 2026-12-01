@@ -6,10 +6,11 @@ Purpose: Define provider-owned process, port and egress sessions for shared-grou
 
 Status: design for CG17-07 and
 [formal case 11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing),
-`primitives_container_restart_and_fencing`. Increment 1, interactive exec, is
-implemented on the Docker profile; see [Increment 1](#increment-1-interactive-exec).
-Ports and outbound interception still refuse before any effect, as does `exec`
-through an adapter without sessions. Fleet containers keep their existing
+`primitives_container_restart_and_fencing`. Increment 1, interactive exec, and
+increment 2, ports without WebSockets, are implemented on the Docker profile; see
+[Increment 1](#increment-1-interactive-exec) and [Increment 2](#increment-2-ports).
+Port WebSockets and outbound interception still refuse before any effect, as do
+`exec` and ports through an adapter without sessions. Fleet containers keep their existing
 contract and implementation. Bounded `Container::exec_output` and the other
 shared Container calls are unchanged.
 
@@ -22,8 +23,9 @@ port connection or egress route that spans several provider calls. It follows th
 | Public API | Fleet | Shared group, designed | Shared group, today |
 | --- | --- | --- | --- |
 | `Container::exec`, `Exec` methods | Activation- and run-owned process | Invocation-scoped provider session | Docker profile: invocation-scoped provider session; other adapters refuse |
-| `Container::port`, `Port::connect`, `connect_websocket`, `upgrade_websocket` | Direct engine address | Invocation-scoped provider session | Refuses |
-| `Port::fetch`, `Port::wait_ready` | Direct engine address | One bounded mutation, or one observation | Refuses |
+| `Container::port`, `Port::connect` | Direct engine address | Invocation-scoped provider session | Docker profile: invocation-scoped provider session through the port relay; other adapters refuse |
+| `Port::connect_websocket`, `upgrade_websocket` | Direct engine address | Invocation-scoped provider session | Refuses |
+| `Port::fetch`, `Port::wait_ready` | Direct engine address | One bounded mutation, or one observation | Docker profile: one bounded mutation through the port relay, or one observation; other adapters refuse |
 | `intercept_outbound_http`, `intercept_all_outbound_http`, `intercept_outbound_https` | Run-owned route through the `runc` network helper | Claim-bound provider route and replicated route row | Refuses |
 | `supports_outbound_http`, `supports_outbound_https` | Engine configuration | Provider capability | `false` |
 
@@ -150,6 +152,26 @@ namespace. It returns redirects without following them. The provider must reach
 that port without exposing it on a shared network. Options are a backend-owned
 relay inside the namespace, or a private network that only the backend can route.
 
+The Docker profile uses the relay. `NetworkMode: none` leaves the container only
+its loopback interface, so the backend starts a relay inside the container's
+namespace through the Engine's exec API. The relay connects to `127.0.0.1` on the
+granted port, and its stdin and stdout travel on the backend's own exec stream.
+Nothing listens on any host or container network. The relay is an ordinary process
+of the container, so revocation stops it with the rest of the namespace, and the
+existing fencing applies unchanged. It works the same through a local or a remote
+Engine socket.
+
+A private network would need the backend to route into a Docker network from
+wherever it runs. Behind a remote Engine or a VM-hosted daemon, such as colima on
+macOS, that bridge is not routable from the backend's host. Keeping other tenants
+off it would need host firewall rules that the backend does not own, and
+revocation would have to remove routes as well as processes.
+
+The relay's cost is an image requirement: `/bin/busybox` with `nc` and `cat`, as
+in the scaffold's Alpine base. Without it, `wait_ready` and `fetch` refuse with
+`UnsupportedCapability` before any effect, as signals do without `/bin/sh`, and
+a connection fails to open for the same reason.
+
 `Port::wait_ready` is an observation. `Port::fetch` is one bounded mutation with
 a receipt, since an HTTP request may have effects. A lost reply reconciles from
 that receipt and is never resent. `connect`, `connect_websocket` and
@@ -179,7 +201,8 @@ deduplication.
 
 The only fenced shared provider is the
 [Docker controller profile](../../../../crates/cellar-container/docker.md),
-`docker-exec`. It implements process sessions, not ports or interception:
+`docker-exec`. It implements process sessions and ports, not port WebSockets or
+interception:
 
 | Requirement | `docker-exec` today |
 | --- | --- |
@@ -187,7 +210,8 @@ The only fenced shared provider is the
 | Receipt-free, claim-checked session calls through the controller, its endpoints and the TLS wire | `ExecutionControllerBackend::session`, `ExecutionController::session`, `ControllerEndpoint::session` and the `session` TLS action |
 | Interactive process I/O | Stdin, separate or combined output and terminals with resize |
 | Per-process signals | Only to a PID verified by the native shell handshake. The scaffold guarantees only `/bin/sleep`; an image without `/bin/sh` has no verified PID, and signals refuse |
-| Port reachability | `NetworkMode: none` and no relay |
+| Port reachability | `NetworkMode: none` and a relay inside the container's network namespace; see [Increment 2](#increment-2-ports) |
+| Port WebSockets | None |
 | Egress rule, proxy, per-run CA and provider-to-cell requests | None |
 
 CG-17's stop condition applies: a provider that cannot enforce execution fencing
@@ -197,18 +221,19 @@ or reconcile ambiguous operations keeps admission refused.
 
 On a shared-group `Container`, after the handle's ownership check:
 
-- `port` and the three `intercept_*` methods refuse with
-  `CommandFailure::UnsupportedCapability`, as does `exec` when the adapter's
-  `ContainerAdapter::supports_sessions` is false. They refuse before any source
-  proof, lifecycle admission, adapter preparation, route capture or provider
-  I/O. Interception refuses before parsing its target. The invocation continues
-  if application code handles the error, and its writes commit normally.
+- The three `intercept_*` methods and a port's `connect_websocket` and
+  `upgrade_websocket` refuse with `CommandFailure::UnsupportedCapability`, as do
+  `exec` and `port` when the adapter's `ContainerAdapter::supports_sessions` is
+  false. They refuse before any source proof, lifecycle admission, adapter
+  preparation, route capture or provider I/O. Interception refuses before
+  parsing its target. The invocation continues if application code handles the
+  error, and its writes commit normally.
 - `supports_outbound_http` and `supports_outbound_https` return `false`.
 - No Fleet engine, native activation or local network is consulted.
 - `exec_output` remains the bounded command path.
 
 Named provider sessions, which the language facades use, refuse in the same way,
-including `exec`: they have no session-call path. `ControllerProvider` does not
+including `exec` and port calls: they have no session-call path. `ControllerProvider` does not
 advertise these operations, so `Session::execute` refuses them with `Validation`
 before authority or effects.
 
@@ -228,6 +253,7 @@ refusal as their final behavior, and CG-17 stays open.
    Implemented; see [Increment 1](#increment-1-interactive-exec).
 2. **Ports.** Add a fenced port path to the provider's isolation profile. Then
    add bounded `fetch` and `wait_ready`, and TCP and WebSocket sessions.
+   Implemented except WebSockets; see [Increment 2](#increment-2-ports).
 3. **Interception.** Add replicated route rows, a provider egress proxy and CA,
    and the authenticated provider-to-cell framework command.
 
@@ -291,6 +317,61 @@ session tests, and the RF3 driver
 [`cell_group_docker_exec_sessions.rs`](../../../../crates/cellar/tests/support/cell_group_docker_exec_sessions.rs).
 Their results are recorded in [progress](progress.md); none accepts formal case 11.
 
+## Increment 2: ports
+
+These are its concrete boundaries on the Docker profile, through the relay
+described in [Ports](#ports).
+
+**Relay.** Before any port effect, the backend inspects the image for
+`/bin/busybox` through the Engine's archive API. Without it, the operation's
+receipt records `relay`, which the adapter reports as `UnsupportedCapability`.
+A socket reports a failed opening as text, as it does for a failed dial.
+
+**Observation.** `Port::wait_ready` sends `ContainerRequest::WaitPort` as one
+`Inspect` operation. The backend reads `/proc/net/tcp` and `/proc/net/tcp6` in
+the container's namespace through short execs, without connecting to the
+application. It answers once a listener on the port appears, or `false` at the
+requested timeout or the operation's deadline, whichever comes first.
+
+**Fetch.** `Port::fetch` sends `ContainerRequest::FetchPort` as one `Execute`
+mutation under lifecycle admission, proven with the invocation's writes. The
+request body must already be in hand; a request stream refuses with
+`UnsupportedCapability` before any effect. The backend starts a relay and runs
+one HTTP/1.1 exchange over it, with `Host: 127.0.0.1:<port>` and
+`Connection: close`. Redirects are returned, never followed. Response headers
+and body together are bounded by `max_body_bytes`. The exchange ends 500 ms
+before the operation's deadline, so its outcome is always a value, recorded as
+the receipt: the response, or the failure `oversized`, `timeout` or `transport`.
+The adapter reports a failure as an error that says the request may have
+arrived. A lost reply reconciles from the receipt, and the request is never sent
+again.
+
+**Connections.** `Port::connect` returns an ordinary socket that opens without
+an explicit wait, as a dial does. Its opening is `ContainerRequest::Connect`, one
+`Execute` mutation like an exec opening. The backend first reads the socket
+tables and records `refused` when nothing listens, which fails the socket's
+opening as a refused dial would. Otherwise it opens a session
+of the relay, behind the PID handshake where the image has `/bin/sh`. The
+connection's bytes are the session's stdout and stdin, so custody, windows,
+sequenced writes, revocation and the opening deadline are those of
+[Increment 1](#increment-1-interactive-exec). Socket reads are positional stdout
+reads, writes are sequenced, and ending the socket's writes closes the relay's
+stdin. Each call passes the opening invocation's handle checks, so every other
+invocation refuses the socket. TLS, including `startTls`, runs over the relay as
+over a dial. Dropping or closing the socket releases nothing at the provider,
+which ends the session at the opening deadline or on revocation.
+
+**WebSockets.** `connect_websocket` and `upgrade_websocket` still refuse. The
+WebSocket host dials its own transport and would need to accept a provider
+stream instead. `upgrade_websocket` also hands its socket to a client that can
+outlive the opening invocation, while provider custody ends at the opening
+deadline; compare [WebSocket sessions](websocket-sessions.md).
+
+The owning tests are the relay unit tests, the provider-profile test and the RF3
+driver
+[`cell_group_docker_port_sessions.rs`](../../../../crates/cellar/tests/support/cell_group_docker_port_sessions.rs).
+Their results are recorded in [progress](progress.md); none accepts formal case 11.
+
 ## Qualification
 
 Each increment needs public SDK paths on actual RF3 with the real Docker provider,
@@ -300,7 +381,9 @@ in both image modes and both durability minima. The evidence must show:
 - processes stopped and joined before the successor's claim activates;
 - custody ending at the opening deadline;
 - reconnect through a new session under the new claim;
-- an unknown opening operation reconciled without replay.
+- an unknown opening operation reconciled without replay;
+- for ports, a redirect returned rather than followed, and a lost fetch reply
+  reconciled without a resend.
 
 The CG17-08 lifecycle matrix and the coverage ledger are also required. The
 refusal tests for the current contract are component evidence. They accept no

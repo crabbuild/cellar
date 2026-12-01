@@ -330,6 +330,42 @@ pub(crate) async fn connect_in(
     request: ConnectArgs,
     gate: EgressGate,
 ) -> Result<SocketInfo, String> {
+    let secure = request.secure.then(|| {
+        request
+            .expected_host
+            .clone()
+            .unwrap_or_else(|| request.hostname.clone())
+    });
+    let dial = async move {
+        let stream = tokio::net::TcpStream::connect((unbracket(&request.hostname), request.port))
+            .await
+            .map_err(|error| {
+                format!(
+                    "connection to {}:{} failed: {error}",
+                    request.hostname, request.port
+                )
+            })?;
+        let info = SocketInfo {
+            id,
+            remote_address: stream.peer_addr().map(|address| address.to_string()).ok(),
+            local_address: stream.local_addr().map(|address| address.to_string()).ok(),
+        };
+        Ok((Box::new(stream) as Duplex, info))
+    };
+    attach_in(service, id, gate, secure, dial).await
+}
+
+/// Publish the stream an opening produces under the socket's reserved
+/// lifetime, after a TLS handshake with `secure` as the server name. A dial
+/// and a container provider's relay share this path; closing the socket
+/// cancels an unfinished opening.
+pub(crate) async fn attach_in(
+    service: Arc<TcpService>,
+    id: u64,
+    gate: EgressGate,
+    secure: Option<String>,
+    opening: impl std::future::Future<Output = Result<(Duplex, SocketInfo), String>>,
+) -> Result<SocketInfo, String> {
     let mut guard = Opening {
         service: service.clone(),
         id,
@@ -339,30 +375,10 @@ pub(crate) async fn connect_in(
     let result = owner
         .run(async {
             await_egress_gate(gate).await?;
-            let stream =
-                tokio::net::TcpStream::connect((unbracket(&request.hostname), request.port))
-                    .await
-                    .map_err(|error| {
-                        format!(
-                            "connection to {}:{} failed: {error}",
-                            request.hostname, request.port
-                        )
-                    })?;
-            let info = SocketInfo {
-                id,
-                remote_address: stream.peer_addr().map(|address| address.to_string()).ok(),
-                local_address: stream.local_addr().map(|address| address.to_string()).ok(),
-            };
-            let stream: Duplex = Box::new(stream);
-            let stream = if request.secure {
-                handshake(
-                    &service,
-                    stream,
-                    request.expected_host.unwrap_or(request.hostname),
-                )
-                .await?
-            } else {
-                stream
+            let (stream, info) = opening.await?;
+            let stream = match secure {
+                Some(host) => handshake(&service, stream, host).await?,
+                None => stream,
             };
             publish_in(&service, id, &owner, stream)?;
             Ok(info)

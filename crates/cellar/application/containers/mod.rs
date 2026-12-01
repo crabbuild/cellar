@@ -4,6 +4,7 @@
 pub(crate) mod backend;
 mod lifecycle;
 mod native;
+mod port;
 mod session;
 mod values;
 pub use crate::application::container_bindings::{
@@ -136,8 +137,8 @@ enum Owner {
 #[derive(Clone)]
 pub struct Container(Owner);
 
-/// No shared-group provider owns a fenced port or egress session yet, and an
-/// adapter without `supports_sessions` owns no process session; see
+/// No shared-group provider owns a port connection or egress session yet, and
+/// an adapter without `supports_sessions` owns no process or port session; see
 /// `docs/design/multi-raft/cell-groups/container-sessions.md`. Callers run
 /// the handle's ownership check first. The typed refusal then precedes every
 /// source proof, lifecycle admission, adapter preparation, route capture and
@@ -365,15 +366,25 @@ impl Container {
         }
     }
 
-    /// Obtain a capability for one container port. Shared-group cells refuse
-    /// with `UnsupportedCapability` before any effect: no provider owns a fenced
-    /// port session yet.
+    /// Obtain a capability for one container port. On shared groups the
+    /// provider reaches the port through a fenced relay inside the container:
+    /// `wait_ready` is one observation, `fetch` one receipted mutation and
+    /// `connect` a provider session of the opening invocation. WebSockets
+    /// still refuse there, as does every port call through an adapter without
+    /// sessions, with `UnsupportedCapability`.
     pub fn port(&self, context: &Context, port: u16) -> Result<Port> {
         match &self.0 {
-            Owner::Native(native) => Ok(Port(native.port(context, port)?)),
+            Owner::Native(native) => Ok(Port(PortOwner::Native(native.port(context, port)?))),
             Owner::Shared(shared) => {
                 shared.check(context)?;
-                Err(CommandFailure::UnsupportedCapability.into())
+                if !shared.supports_sessions() {
+                    return Err(CommandFailure::UnsupportedCapability.into());
+                }
+                Ok(Port(PortOwner::Shared(port::Port::new(
+                    context,
+                    shared.clone(),
+                    port,
+                )?)))
             }
         }
     }
@@ -456,10 +467,17 @@ impl Container {
     }
 }
 
-/// Native port capability. Shared-group cells cannot obtain one; their port
-/// sessions need the provider owner described for `Container::port`.
+/// Port capability. A native port addresses the engine directly. A
+/// shared-group port is reached through the provider's relay; its
+/// WebSockets refuse with `UnsupportedCapability`. See `Container::port`.
 #[derive(Clone)]
-pub struct Port(native::Port);
+pub struct Port(PortOwner);
+
+#[derive(Clone)]
+enum PortOwner {
+    Native(native::Port),
+    Shared(port::Port),
+}
 
 impl Port {
     pub fn connect(
@@ -467,19 +485,31 @@ impl Port {
         context: &Context,
         options: sockets::SocketOptions,
     ) -> Result<sockets::Socket> {
-        self.0.connect(context, options)
+        match &self.0 {
+            PortOwner::Native(native) => native.connect(context, options),
+            PortOwner::Shared(shared) => shared.connect(context, options),
+        }
     }
 
     pub fn wait_ready(&self, context: &Context, timeout: Duration) -> HandlerFuture<()> {
-        self.0.wait_ready(context, timeout)
+        match &self.0 {
+            PortOwner::Native(native) => native.wait_ready(context, timeout),
+            PortOwner::Shared(shared) => shared.wait_ready(context, timeout),
+        }
     }
 
+    /// Redirects are returned, never followed. On shared groups the request
+    /// body must be in hand, and the response is read whole within the
+    /// provider's body bound.
     pub fn fetch(
         &self,
         context: &Context,
         request: http::OutboundRequest,
     ) -> HandlerFuture<crate::engine_api::HttpResponse> {
-        self.0.fetch(context, request)
+        match &self.0 {
+            PortOwner::Native(native) => native.fetch(context, request),
+            PortOwner::Shared(shared) => shared.fetch(context, request),
+        }
     }
 
     pub fn connect_websocket(
@@ -488,7 +518,10 @@ impl Port {
         url: &str,
         headers: http::Headers,
     ) -> HandlerFuture<websocket::UpgradeResponse> {
-        self.0.connect_websocket(context, url, headers)
+        match &self.0 {
+            PortOwner::Native(native) => native.connect_websocket(context, url, headers),
+            PortOwner::Shared(shared) => port::refused(shared.unsupported(context)),
+        }
     }
 
     pub fn upgrade_websocket(
@@ -497,7 +530,10 @@ impl Port {
         url: &str,
         headers: http::Headers,
     ) -> HandlerFuture<websocket::UpgradeResponse> {
-        self.0.upgrade_websocket(context, url, headers)
+        match &self.0 {
+            PortOwner::Native(native) => native.upgrade_websocket(context, url, headers),
+            PortOwner::Shared(shared) => port::refused(shared.unsupported(context)),
+        }
     }
 }
 

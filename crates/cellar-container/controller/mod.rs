@@ -111,13 +111,15 @@ impl ControllerProvider {
         Ok(record)
     }
 
-    /// Open one provider process session as a single Execute mutation with
-    /// the invocation's next automatic operation ID. A same-ID retry or receipt
-    /// lookup returns the original session and never starts a second process.
-    /// An unknown outcome stays pending for reconciliation; it is not replayed.
+    /// Open one provider session, a process or a port connection, as a single
+    /// Execute mutation with the invocation's next automatic operation ID. A
+    /// same-ID retry or receipt lookup returns the original session and never
+    /// starts a second process or connection. An unknown outcome stays pending
+    /// for reconciliation; it is not replayed.
     pub(super) async fn open_session(
         &self,
         context: &Context,
+        operation: Operation,
         input: serde_json::Value,
         lifecycle: &BindingLifecycleGuard,
     ) -> Result<(Reply, ExecutionGrant, ExecutionOperation)> {
@@ -125,7 +127,7 @@ impl ControllerProvider {
         journal.check_retention(context)?;
         Self::confirmed(journal.load(context)?)?;
         let grant = self.fence(context, &journal, Some(lifecycle)).await?;
-        let bytes = serde_json::to_vec(&Request::new(Operation::Exec, input))?;
+        let bytes = serde_json::to_vec(&Request::new(operation, input))?;
         let request = grant.next_operation(context, ExecutionOperationKind::Execute, &bytes)?;
         let opening = request.clone();
         let controller = self.controller.clone();
@@ -134,7 +136,7 @@ impl ControllerProvider {
                 Self::submit(controller, claim, request, bytes)
             })
             .await?;
-        let reply = Self::reply(outcome, grant.claim(), Operation::Exec)?;
+        let reply = Self::reply(outcome, grant.claim(), operation)?;
         // The application keeps the session after this call returns. It must
         // not keep the binding's lifecycle, which Destroy and Start need.
         Ok((reply, grant.release_lifecycle(context)?, opening))

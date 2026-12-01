@@ -77,10 +77,10 @@ native/RustFS coverage. The complete gate remains failed by completion and
 autonomous S3 cleanup deadlines; see the source-pinned
 [qualification checkpoint](../../docs/design/multi-raft/cell-groups/progress.md#cg-17-native-replacement-deadline-custody-and-original-create-sealing).
 The typed mappings for stat/list, signal, monitor and inactivity configuration
-still need owning behavior qualification. Interactive `Container::exec` runs as
-a provider-owned session where the provider declares sessions, today only the
-Docker profile. Port/HTTP/WebSocket sessions and egress interception remain
-unfinished and refuse before any effect; the
+still need owning behavior qualification. Interactive `Container::exec` and
+container ports run through provider-owned sessions and a port relay where the
+provider declares sessions, today only the Docker profile. Port WebSockets and
+egress interception remain unfinished and refuse before any effect; the
 [container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md)
 defines their provider-owned contract and the session calls below. Shared Sandbox dispatch and autonomous cleanup use
 an explicit bounded execution class; their current-source results and limits
