@@ -703,7 +703,9 @@ protocol, add old format readers or waive pending obligations after undeploy.
 CG17-01 owns the following outputs. The starter catalog, report schema,
 independent gate and compiled export audit are present. The catalog's `partial`
 status and its `unclassified` export list block acceptance until every compiled
-export is classified and real evidence producers are delivered:
+export is classified and real evidence producers are delivered.
+[SDK export classification](sdk-export-classification.md) records how exports
+were assigned to entries, and the options for those still unclassified:
 
 - `primitive-inventory.json`: fully qualified public operations, built-in resource
   classes, symbols/examples, feature conditions, owners and schemas, persistent
