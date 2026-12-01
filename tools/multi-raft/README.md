@@ -158,8 +158,11 @@ feature conditions.
 The audit fails on inventory symbols the compiler no longer exports. It also
 fails on exports that neither an entry nor the inventory's `unclassified` list
 names, and on list entries that are classified or absent. The list only records
-exports that predate the audit; classify a new export into its entry. A
-`reviewed` inventory must have an empty list. To audit the same source again
+exports that predate the audit; classify a new export into its entry. The one
+exception is a module whose placement awaits an owner decision, currently
+`consensus::verification` and `fleet_operations`. Its new exports join its
+other exports in the list until that decision. A `reviewed` inventory must have
+an empty list. To audit the same source again
 without rebuilding, keep the JSON with `--save-rustdoc DIR` and pass
 `--rustdoc DIR`.
 
