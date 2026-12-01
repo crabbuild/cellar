@@ -1,0 +1,880 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! The `sql-binding` family driver for the retry scenario.
+//!
+//! Every public path runs the same scripted workload against the
+//! representative application, in its own tables of one shared database.
+//! Expected results and states come from the driver's model, computed before
+//! each call. Observed results come from the response; observed states come
+//! from an independent read through another voter. In the retry phase a relay
+//! loses one committed write's reply per path, and a retry with the original
+//! identity must return the original result with a single effect.
+// The driver runs in the test process, outside every node's execution domain.
+#![allow(clippy::disallowed_methods)]
+use super::evidence::{Outcome, OutcomeKind};
+use super::primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record};
+use super::primitive_relay::Relay;
+use anyhow::{bail, ensure, Context as _, Result};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+const ENTRY: &str = "sql-binding";
+const PROBE: &str = "p0";
+const DATABASE: &str = "d0";
+
+/// Each scripted operation and the public symbols it exercises.
+pub const OPERATIONS: [(&str, &[&str]); 13] = [
+    (
+        "migrate",
+        &[
+            "cellar::sdk::Context::sql",
+            "cellar::sdk::sql",
+            "cellar::sdk::sql::Database",
+            "cellar::sdk::sql::Database::migrate",
+            "cellar::sdk::sql::ExecResult",
+        ],
+    ),
+    ("migrations", &["cellar::sdk::sql::Database::migrations"]),
+    (
+        "write",
+        &[
+            "cellar::sdk::sql::Database::prepare",
+            "cellar::sdk::sql::PreparedStatement",
+            "cellar::sdk::sql::PreparedStatement::bind",
+            "cellar::sdk::sql::PreparedStatement::bind_json",
+            "cellar::sdk::sql::Database::batch",
+        ],
+    ),
+    (
+        "run",
+        &[
+            "cellar::sdk::sql::PreparedStatement::run",
+            "cellar::sdk::sql::ResultSet",
+        ],
+    ),
+    ("exec", &["cellar::sdk::sql::Database::exec"]),
+    ("batch_refused", &["cellar::sdk::sql::Database::batch"]),
+    (
+        "session",
+        &[
+            "cellar::sdk::sql::Database::with_session",
+            "cellar::sdk::sql::Session",
+            "cellar::sdk::sql::Session::prepare",
+            "cellar::sdk::sql::Session::batch",
+            "cellar::sdk::sql::Session::get_bookmark",
+        ],
+    ),
+    (
+        "reads",
+        &[
+            "cellar::sdk::sql::PreparedStatement::all",
+            "cellar::sdk::sql::PreparedStatement::first",
+            "cellar::sdk::sql::PreparedStatement::raw",
+        ],
+    ),
+    (
+        "read_only",
+        &[
+            "cellar::sdk::sql::Database::prepare_read_only",
+            "cellar::sdk::sql::ReadOnlyStatement",
+            "cellar::sdk::sql::ReadOnlyStatement::all",
+            "cellar::sdk::sql::ReadOnlyStatement::bind",
+            "cellar::sdk::sql::ReadOnlyStatement::bind_json",
+            "cellar::sdk::sql::ReadOnlyStatement::first",
+            "cellar::sdk::sql::ReadOnlyStatement::raw",
+            "cellar::sdk::sql::ReadResultSet",
+            "cellar::sdk::sql::ReadMeta",
+        ],
+    ),
+    ("dump", &["cellar::sdk::sql::Database::dump"]),
+    (
+        "errors",
+        &[
+            "cellar::sdk::sql::Error",
+            "cellar::sdk::sql::Error::new",
+            "cellar::sdk::sql::Error::from_message",
+            "cellar::sdk::sql::Error::from_error",
+            "cellar::sdk::sql::Error::cause",
+        ],
+    ),
+    (
+        "bind_values",
+        &[
+            "cellar::sdk::sql::BindValue",
+            "cellar::sdk::sql::BindValue::from_json",
+            "cellar::sdk::sql::BindValue::into_json",
+            "cellar::sdk::sql::BindValue::null",
+            "cellar::sdk::sql::BindValue::typed_elements",
+        ],
+    ),
+    (
+        "limits",
+        &[
+            "cellar::sdk::SqlLimits",
+            "cellar::sdk::SqliteLimits",
+            "cellar::sdk::limits::SqlLimits",
+            "cellar::sdk::limits::SqliteLimits",
+            "cellar::sdk::sql::SQL_MAX_ROWS",
+            "cellar::sdk::sql::SQL_MAX_RESULT_BYTES",
+            "cellar::sdk::SqlResult",
+        ],
+    ),
+];
+
+/// One path's SQL state: its rows, recorded operation keys and migrations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Model {
+    /// id -> (v, n, hex(b)); SQLite renders `hex(NULL)` as an empty string.
+    items: BTreeMap<i64, (String, i64, String)>,
+    ops: BTreeMap<String, String>,
+    migrations: Vec<String>,
+}
+
+/// What the driver predicts for one operation before calling it.
+#[derive(Debug, PartialEq)]
+pub struct Expected {
+    pub kind: OutcomeKind,
+    pub result: Value,
+    pub error: Option<&'static str>,
+}
+
+impl Model {
+    /// The state exactly as the application's `state` operation reports it.
+    pub fn state(&self) -> Value {
+        json!({
+            "items": self.items.iter().map(|(id, (v, n, b))| json!([id, v, n, b])).collect::<Vec<_>>(),
+            "ops": self.ops.iter().map(|(key, result)| json!([key, result])).collect::<Vec<_>>(),
+            "migrations": self.migrations,
+        })
+    }
+
+    fn rows(&self, minimum: i64) -> Vec<Value> {
+        self.items
+            .range(minimum..)
+            .map(|(id, (v, n, _))| json!({"id": id, "v": v, "n": n}))
+            .collect()
+    }
+
+    fn insert(&mut self, id: i64, v: &str) {
+        self.items.insert(id, (v.into(), 0, String::new()));
+    }
+
+    fn increment(&mut self, id: i64) -> u64 {
+        self.items.get_mut(&id).map_or(0, |item| {
+            item.1 += 1;
+            1
+        })
+    }
+
+    /// Apply one operation to the model and return its predicted outcome.
+    pub fn expect(&mut self, operation: &str, input: &Value, key: &str) -> Result<Expected> {
+        let committed = |result| Expected {
+            kind: OutcomeKind::Committed,
+            result,
+            error: None,
+        };
+        let observed = |result| Expected {
+            kind: OutcomeKind::Observed,
+            result,
+            error: None,
+        };
+        let refused = |code| Expected {
+            kind: OutcomeKind::Refused,
+            result: json!({"refused": code}),
+            error: Some(code),
+        };
+        Ok(match operation {
+            "migrate" => {
+                self.migrations.push("init".into());
+                committed(json!({"count": 2}))
+            }
+            "migrations" => observed(json!(self.migrations)),
+            "write" => {
+                let id = input["id"].as_i64().context("write id")?;
+                let v = input["v"].as_str().context("write value")?;
+                let result = json!({"id": id, "v": v});
+                self.insert(id, v);
+                self.ops.insert(key.into(), result.to_string());
+                committed(result)
+            }
+            "run" => {
+                let changes = self.increment(input["id"].as_i64().context("run id")?);
+                committed(json!({"success": true, "changes": changes, "results": []}))
+            }
+            "exec" => {
+                self.insert(10, "ten");
+                self.insert(11, "eleven");
+                committed(json!({"count": 2}))
+            }
+            // The duplicate key refuses the whole batch; nothing changes.
+            "batch_refused" => refused("SQL_ERROR"),
+            "session" => {
+                self.increment(10);
+                committed(
+                    json!({"before": null, "rows": self.rows(i64::MIN), "bookmark": "cellar:primary"}),
+                )
+            }
+            "reads" => {
+                let rows = self.rows(i64::MIN);
+                let mut raw = vec![json!(["id", "v", "n"])];
+                raw.extend(
+                    rows.iter()
+                        .map(|row| json!([row["id"], row["v"], row["n"]])),
+                );
+                observed(json!({
+                    "all": {"success": true, "results": rows},
+                    "first": rows.first().map(|row| row["v"].clone()),
+                    "raw": raw,
+                }))
+            }
+            "read_only" => {
+                let tail = |minimum| {
+                    self.items
+                        .range(minimum..)
+                        .map(|(id, (v, _, _))| (*id, v.clone()))
+                        .collect::<Vec<_>>()
+                };
+                observed(json!({
+                    "all": {
+                        "success": true,
+                        "results": tail(10).iter().map(|(id, v)| json!({"id": id, "v": v})).collect::<Vec<_>>(),
+                    },
+                    "meta_fields": ["duration", "rows_read", "size_after"],
+                    "first": tail(11).first().map(|(_, v)| v.clone()),
+                    "raw": tail(10).iter().map(|(id, v)| json!([id, v])).collect::<Vec<_>>(),
+                }))
+            }
+            "dump" => refused("SQL_ERROR"),
+            "errors" => observed(json!({
+                "failure": ["SQL_ERROR", true],
+                "new": ["SQL_TYPE_ERROR", "constructed"],
+                "from_message": ["SQL_EXEC_ERROR", "parsed"],
+                "from_error": ["SQL_ERROR", "wrapped"],
+            })),
+            "bind_values" => {
+                self.items.insert(30, ("bound".into(), 42, "0100FF".into()));
+                committed(json!({
+                    "changes": 1,
+                    "null_bound": 1,
+                    "into_json": 7,
+                    "row": [[30, "bound", 42, "0100FF"]],
+                }))
+            }
+            "limits" => observed(json!({
+                "sql_max_rows": 100_000,
+                "sql_max_result_bytes": 32 * 1024 * 1024,
+                "configured": {
+                    "max_rows": 100_000,
+                    "max_result_bytes": 32 * 1024 * 1024,
+                    "max_compound_selects": 5,
+                    "max_bind_parameters": 100,
+                },
+                "sql_result": [["one"], [[1]], 1],
+            })),
+            _ => bail!("unknown SQL operation {operation}"),
+        })
+    }
+
+    /// Effects observed more than once, counted from independent state.
+    pub fn duplicates(&self, operation: &str, input: &Value, key: &str, state: &Value) -> u64 {
+        let items = state["items"].as_array().cloned().unwrap_or_default();
+        let count = |id: i64| items.iter().filter(|row| row[0] == id).count() as u64;
+        let n = |id: i64| {
+            items
+                .iter()
+                .find(|row| row[0] == id)
+                .and_then(|row| row[2].as_i64())
+                .unwrap_or_default()
+        };
+        let expected_n = |id: i64| self.items.get(&id).map_or(0, |item| item.1);
+        match operation {
+            "migrate" => (state["migrations"].as_array().map_or(0, |names| {
+                names.iter().filter(|name| *name == "init").count()
+            }) as u64)
+                .saturating_sub(1),
+            "write" => (state["ops"]
+                .as_array()
+                .map_or(0, |ops| ops.iter().filter(|op| op[0] == key).count())
+                as u64)
+                .saturating_sub(1),
+            "run" => input["id"]
+                .as_i64()
+                .map_or(0, |id| n(id).saturating_sub(expected_n(id)) as u64),
+            "session" => n(10).saturating_sub(expected_n(10)) as u64,
+            "exec" => (count(10) + count(11)).saturating_sub(2),
+            "bind_values" => count(30).saturating_sub(1),
+            _ => 0,
+        }
+    }
+}
+
+/// Hash input with object keys sorted, so results compare by value.
+pub fn canonical(value: &Value) -> Vec<u8> {
+    fn sort(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let sorted: BTreeMap<_, _> = map
+                    .iter()
+                    .map(|(key, value)| (key.clone(), sort(value)))
+                    .collect();
+                Value::Object(sorted.into_iter().collect())
+            }
+            Value::Array(values) => Value::Array(values.iter().map(sort).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&sort(value)).unwrap_or_default()
+}
+
+/// One operation's response, normalized across paths.
+#[derive(Debug)]
+struct Response {
+    result: Value,
+    kind: OutcomeKind,
+    error: Option<String>,
+    proof: String,
+}
+
+struct PathState {
+    path: Path,
+    model: Model,
+    records: Vec<Record>,
+    sequence: u64,
+}
+
+#[derive(Default)]
+pub struct SqlBinding {
+    paths: Vec<PathState>,
+    minimum: String,
+}
+
+/// One request, resent unchanged by a same-identity retry.
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    path: Path,
+    operation: &'a str,
+    identity: &'a str,
+    body: &'a Value,
+    retry_until: u64,
+}
+
+/// One operation's prediction and observation, before it becomes records.
+struct Exchange<'a> {
+    operation: &'a str,
+    identity: &'a str,
+    expected: &'a Expected,
+    expected_state: &'a Value,
+    observed: &'a Response,
+    observed_state: &'a Value,
+    duplicates: u64,
+}
+
+fn mutates(operation: &str) -> bool {
+    matches!(
+        operation,
+        "migrate" | "write" | "run" | "exec" | "batch_refused" | "session" | "bind_values"
+    )
+}
+
+/// How long an unresolved request is resent with its original identity. It
+/// stays well inside the command's two-minute retry horizon.
+const RECONCILE: Duration = Duration::from_secs(60);
+/// One probe command's total budget. In an S3-minimum namespace it waits for
+/// archive coverage of the probe's checkpoint, of each dependent binding call
+/// and of its own receipt, each about two seconds on a loaded development host.
+const COMMAND_BUDGET: Duration = Duration::from_secs(30);
+
+/// Whether an unresolved request may be sent again with the same identity.
+/// A command ID replays its receipt, and a keyed write returns its recorded
+/// result. A stateless mutation without a key may already have committed, so
+/// it is never resent: its execution fails instead.
+fn resendable(path: Path, operation: &str) -> bool {
+    path == Path::Sdk || !mutates(operation) || matches!(operation, "write" | "batch_refused")
+}
+
+fn address(url: &str) -> Result<std::net::SocketAddr> {
+    let rest = url.strip_prefix("http://").context("plain HTTP endpoint")?;
+    Ok(rest.split('/').next().unwrap_or(rest).parse()?)
+}
+
+/// A command's retry horizon, within the receipt retention window.
+fn retry_until() -> Result<u64> {
+    Ok(u64::try_from(cellar::asyncrt::wall_ms())? + 120_000)
+}
+
+/// A fresh command identity: one client per operation, sequence 1.
+fn command_id() -> Result<String> {
+    let mut client = [0; 16];
+    getrandom::fill(&mut client).map_err(|error| anyhow::anyhow!("command identity: {error}"))?;
+    Ok(format!("{}:1", hex::encode(client)))
+}
+
+impl SqlBinding {
+    /// Send one request through its path to `base`, a slot's endpoint or a relay.
+    async fn send(&self, deployment: &Deployment, base: &str, call: &Call<'_>) -> Result<Response> {
+        let Call {
+            path,
+            operation,
+            identity,
+            body,
+            retry_until,
+        } = *call;
+        let request = match path {
+            Path::Sdk => deployment
+                .client
+                .post(format!("{base}/sdk/{PROBE}/{operation}"))
+                .header("x-command-id", identity)
+                .header("x-retry-until-ms", retry_until.to_string())
+                .header(
+                    "x-command-timeout-ms",
+                    COMMAND_BUDGET.as_millis().to_string(),
+                ),
+            Path::Native | Path::Axum => deployment
+                .client
+                .post(format!("{base}/{}/sql/{operation}", path.name())),
+        };
+        let response = request
+            .bearer_auth(&deployment.token)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body)?)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        let reply: Value = response.json().await?;
+        let (outcome, proof) = match (path, status) {
+            (Path::Sdk, 200) => (
+                reply["result"].clone(),
+                reply["durability"]
+                    .as_str()
+                    .context("receipt durability")?
+                    .to_owned(),
+            ),
+            (Path::Native | Path::Axum, 200 | 422) => (reply, self.minimum.clone()),
+            _ => bail!("{} {operation}: {status} {reply}", path.name()),
+        };
+        Ok(if let Some(refused) = outcome.get("refused") {
+            let code = refused["family"]
+                .as_str()
+                .context("refusal family")?
+                .to_owned();
+            Response {
+                result: json!({"refused": code}),
+                kind: OutcomeKind::Refused,
+                error: Some(code),
+                proof: "none".into(),
+            }
+        } else {
+            Response {
+                result: outcome.get("ok").cloned().context("operation result")?,
+                kind: if mutates(operation) {
+                    OutcomeKind::Committed
+                } else {
+                    OutcomeKind::Observed
+                },
+                error: None,
+                proof,
+            }
+        })
+    }
+
+    /// Send a call and, while its outcome is unresolved and it may be resent,
+    /// resend it unchanged. Every resend is reported in the test's output.
+    async fn reconcile(
+        &self,
+        deployment: &Deployment,
+        base: &str,
+        call: &Call<'_>,
+    ) -> Result<Response> {
+        let deadline = Instant::now() + RECONCILE;
+        let mut attempt = 1;
+        loop {
+            match self.send(deployment, base, call).await {
+                Ok(response) => return Ok(response),
+                Err(error)
+                    if Instant::now() < deadline && resendable(call.path, call.operation) =>
+                {
+                    eprintln!(
+                        "primitive driver: {} {} unresolved on attempt {attempt}; resending {}: {error:#}",
+                        call.path.name(),
+                        call.operation,
+                        call.identity
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The path's state, read through the native handler on another voter.
+    async fn state(&self, deployment: &Deployment, path: Path, slot: usize) -> Result<Value> {
+        let body = json!({"path": path.name(), "database": DATABASE, "operation": "state"});
+        let deadline = Instant::now() + RECONCILE;
+        loop {
+            let response = deployment
+                .client
+                .post(format!(
+                    "{}/native/sql/state",
+                    deployment.slots[slot % 3].public
+                ))
+                .bearer_auth(&deployment.token)
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&body)?)
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            let reply: Value = response.json().await?;
+            if status == 200 {
+                return reply.get("ok").cloned().context("state result");
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "state read through slot {slot}: {status} {reply}"
+            );
+            eprintln!(
+                "primitive driver: state read through slot {slot} unresolved: {status} {reply}"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    fn identity(
+        &mut self,
+        index: usize,
+        deployment: &Deployment,
+        operation: &str,
+    ) -> Result<String> {
+        let state = &mut self.paths[index];
+        state.sequence += 1;
+        Ok(match state.path {
+            Path::Sdk => command_id()?,
+            Path::Native | Path::Axum => format!(
+                "{}/{}/{}-{operation}",
+                deployment.execution,
+                state.path.name(),
+                state.sequence
+            ),
+        })
+    }
+
+    /// Every path records its operation identity with its effect: the
+    /// command ID on `sdk`, the application operation key elsewhere.
+    fn body(path: Path, operation: &str, identity: &str, input: &Value) -> Value {
+        json!({"path": path.name(), "database": DATABASE, "operation": operation,
+               "key": identity, "input": input})
+    }
+
+    /// Record every symbol of one operation with its expected and observed outcome.
+    fn record(&mut self, index: usize, exchange: Exchange<'_>) -> Result<()> {
+        let symbols = OPERATIONS
+            .iter()
+            .find(|(name, _)| *name == exchange.operation)
+            .map(|(_, symbols)| *symbols)
+            .context("unlisted operation")?;
+        let proof = if exchange.expected.kind == OutcomeKind::Committed {
+            exchange.observed.proof.clone()
+        } else {
+            "none".into()
+        };
+        for symbol in symbols {
+            self.paths[index].records.push(Record {
+                symbol,
+                identity: format!("{}/{symbol}", exchange.identity),
+                expected: Outcome::new(
+                    exchange.expected.kind,
+                    &canonical(&exchange.expected.result),
+                    &canonical(exchange.expected_state),
+                    exchange.expected.error,
+                ),
+                observed: Outcome::new(
+                    exchange.observed.kind,
+                    &canonical(&exchange.observed.result),
+                    &canonical(exchange.observed_state),
+                    exchange.observed.error.as_deref(),
+                ),
+                proof: proof.clone(),
+                duplicate_commits: exchange.duplicates,
+            });
+        }
+        Ok(())
+    }
+
+    async fn operation(
+        &mut self,
+        deployment: &Deployment,
+        index: usize,
+        slot: usize,
+        operation: &str,
+        input: Value,
+    ) -> Result<()> {
+        let path = self.paths[index].path;
+        let identity = self.identity(index, deployment, operation)?;
+        let expected = self.paths[index]
+            .model
+            .expect(operation, &input, &identity)?;
+        let expected_state = self.paths[index].model.state();
+        let body = Self::body(path, operation, &identity, &input);
+        let base = match path {
+            Path::Sdk => deployment.slots[slot % 3].command.clone(),
+            Path::Native | Path::Axum => deployment.slots[slot % 3].public.clone(),
+        };
+        let call = Call {
+            path,
+            operation,
+            identity: &identity,
+            body: &body,
+            retry_until: retry_until()?,
+        };
+        let observed = self
+            .reconcile(deployment, &base, &call)
+            .await
+            .with_context(|| format!("{} {operation}", path.name()))?;
+        let observed_state = self.state(deployment, path, slot + 1).await?;
+        let duplicates =
+            self.paths[index]
+                .model
+                .duplicates(operation, &input, &identity, &observed_state);
+        self.record(
+            index,
+            Exchange {
+                operation,
+                identity: &identity,
+                expected: &expected,
+                expected_state: &expected_state,
+                observed: &observed,
+                observed_state: &observed_state,
+                duplicates,
+            },
+        )
+    }
+
+    /// Lose one committed write's reply, verify the commit independently,
+    /// then retry with the original identity through another voter.
+    async fn retry(
+        &mut self,
+        deployment: &Deployment,
+        index: usize,
+        faults: &mut Faults,
+    ) -> Result<()> {
+        let path = self.paths[index].path;
+        let slot = index % 3;
+        let upstream = match path {
+            Path::Sdk => &deployment.slots[slot].command,
+            Path::Native | Path::Axum => &deployment.slots[slot].public,
+        };
+        let relay = Relay::start(address(upstream)?).await?;
+        let identity = self.identity(index, deployment, "write")?;
+        let input = json!({"id": 2, "v": "two"});
+        let before = self.paths[index].model.clone();
+        let expected = self.paths[index].model.expect("write", &input, &identity)?;
+        let expected_state = self.paths[index].model.state();
+        let body = Self::body(path, "write", &identity, &input);
+        // A retry resends the original command ID, input and retry deadline.
+        let call = Call {
+            path,
+            operation: "write",
+            identity: &identity,
+            body: &body,
+            retry_until: retry_until()?,
+        };
+        relay.arm();
+        let through = format!("http://{}", relay.address());
+        let deadline = Instant::now() + RECONCILE;
+        let mut attempt = 1;
+        loop {
+            let outcome = self.send(deployment, &through, &call).await;
+            if relay.dropped() == 1 {
+                ensure!(outcome.is_err(), "the relay forwarded a reply it lost");
+                break;
+            }
+            // Only a successful reply is lost. Anything else came back, so the
+            // write is resent with its original identity until one commits.
+            let error = match outcome {
+                Ok(response) => bail!("the faulted write was refused: {response:?}"),
+                Err(error) => error,
+            };
+            ensure!(
+                Instant::now() < deadline,
+                "the faulted write never committed: {error:#}"
+            );
+            eprintln!(
+                "primitive driver: {} faulted write unresolved on attempt {attempt}; resending {identity}: {error:#}",
+                path.name()
+            );
+            attempt += 1;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        relay.settled(1)?;
+        // The commit is verified independently before any retry.
+        let committed = self.state(deployment, path, slot + 2).await?;
+        ensure!(
+            before.duplicates("write", &input, &identity, &committed) == 0
+                && committed["ops"]
+                    .as_array()
+                    .is_some_and(|ops| ops.iter().any(|op| op[0] == identity.as_str())),
+            "the write whose reply was lost did not commit: {committed}"
+        );
+        faults.push("commit-reply-lost", &identity);
+        let base = match path {
+            Path::Sdk => deployment.slots[(slot + 1) % 3].command.clone(),
+            Path::Native | Path::Axum => deployment.slots[(slot + 1) % 3].public.clone(),
+        };
+        let observed = self
+            .reconcile(deployment, &base, &call)
+            .await
+            .with_context(|| format!("{} same-identity retry", path.name()))?;
+        let observed_state = self.state(deployment, path, slot + 2).await?;
+        ensure!(
+            observed.result == expected.result,
+            "the retry returned {} instead of the original {}",
+            observed.result,
+            expected.result
+        );
+        faults.push("same-id-reconciled", &identity);
+        let duplicates =
+            self.paths[index]
+                .model
+                .duplicates("write", &input, &identity, &observed_state);
+        self.record(
+            index,
+            Exchange {
+                operation: "write",
+                identity: &identity,
+                expected: &expected,
+                expected_state: &expected_state,
+                observed: &observed,
+                observed_state: &observed_state,
+                duplicates,
+            },
+        )
+    }
+
+    async fn baseline(&mut self, deployment: &Deployment, index: usize) -> Result<()> {
+        let script: [(&str, Value); 13] = [
+            ("migrate", Value::Null),
+            ("migrations", Value::Null),
+            ("write", json!({"id": 1, "v": "one"})),
+            ("run", json!({"id": 1})),
+            ("exec", Value::Null),
+            ("batch_refused", Value::Null),
+            ("session", Value::Null),
+            ("reads", Value::Null),
+            ("read_only", Value::Null),
+            ("dump", Value::Null),
+            ("errors", Value::Null),
+            ("bind_values", Value::Null),
+            ("limits", Value::Null),
+        ];
+        for (step, (operation, input)) in script.into_iter().enumerate() {
+            self.operation(deployment, index, index + step, operation, input)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Enroll the probe cells and create the databases the occupancy needs.
+    async fn create(&mut self, deployment: &Deployment) -> Result<()> {
+        let cells = deployment.configuration.occupancy;
+        ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
+        for cell in 0..cells {
+            let mut enrolled = false;
+            for attempt in 0..30 {
+                let slot = &deployment.slots[attempt % 3];
+                let response = deployment
+                    .client
+                    .post(format!("{}/enroll/p{cell}", slot.command))
+                    .bearer_auth(&deployment.token)
+                    .header("x-creation-id", hex::encode([0x30 + cell as u8; 16]))
+                    .header(
+                        "x-command-timeout-ms",
+                        COMMAND_BUDGET.as_millis().to_string(),
+                    )
+                    .send()
+                    .await?;
+                if response.status() == 200 {
+                    enrolled = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            ensure!(enrolled, "probe cell p{cell} did not enroll");
+            // A binding call creates its database cell. Reading the migration
+            // ledger is idempotent, so an unresolved attempt is simply resent.
+            let body = json!({"path": "native", "database": format!("d{cell}"), "operation": "migrations"});
+            let call = Call {
+                path: Path::Native,
+                operation: "migrations",
+                identity: "create",
+                body: &body,
+                retry_until: retry_until()?,
+            };
+            self.reconcile(deployment, &deployment.slots[0].public, &call)
+                .await
+                .with_context(|| format!("create database d{cell}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl FamilyDriver for SqlBinding {
+    fn entries(&self) -> &'static [&'static str] {
+        &[ENTRY]
+    }
+
+    fn coverage(&self) -> Vec<(&'static str, Vec<Path>)> {
+        OPERATIONS
+            .iter()
+            .flat_map(|(_, symbols)| symbols.iter().map(|symbol| (*symbol, Path::ALL.to_vec())))
+            .collect()
+    }
+
+    fn prepare<'a>(&'a mut self, deployment: &'a Deployment) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.minimum = deployment.configuration.minimum.clone();
+            ensure!(
+                matches!(self.minimum.as_str(), "quorum" | "s3"),
+                "unknown durability minimum {}",
+                self.minimum
+            );
+            self.paths = Path::ALL
+                .into_iter()
+                .map(|path| PathState {
+                    path,
+                    model: Model::default(),
+                    records: Vec::new(),
+                    sequence: 0,
+                })
+                .collect();
+            self.create(deployment).await
+        })
+    }
+
+    fn phase<'a>(
+        &'a mut self,
+        phase: Phase,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for index in 0..self.paths.len() {
+                match phase {
+                    Phase::Baseline => self.baseline(deployment, index).await?,
+                    Phase::Retry => self.retry(deployment, index, faults).await?,
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn records(&mut self, path: Path) -> Result<Vec<Record>> {
+        let state = self
+            .paths
+            .iter_mut()
+            .find(|state| state.path == path)
+            .context("no records for this path")?;
+        Ok(std::mem::take(&mut state.records))
+    }
+}
