@@ -513,12 +513,13 @@ impl SqlBinding {
     async fn state(&self, deployment: &Deployment, path: Path, slot: usize) -> Result<Value> {
         let body = json!({"path": path.name(), "database": DATABASE, "operation": "state"});
         let deadline = Instant::now() + RECONCILE;
+        let slot = slot % 3;
         loop {
             let response = deployment
                 .client
                 .post(format!(
                     "{}/native/sql/state",
-                    deployment.slots[slot % 3].public
+                    deployment.slots[slot].public
                 ))
                 .bearer_auth(&deployment.token)
                 .header("content-type", "application/json")

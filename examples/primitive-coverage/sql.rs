@@ -10,7 +10,7 @@
 use cellar::sdk::{
     consensus::{CellCommandError, CellDispatchError, CommandFailure, RuntimeError},
     sql::{self, BindValue, Database, ExecResult, ReadMeta, ReadResultSet, ResultSet},
-    Context, SqlResult,
+    CellBindingCallError, CellBindingEnrollmentError, Context, SqlResult,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -378,11 +378,15 @@ pub fn classify(error: sql::Error) -> Failure {
 }
 
 /// Whether a consensus or dispatch failure in the error's source chain left
-/// the call's outcome unknown.
+/// the call's outcome unknown. A failed binding call holds its command error
+/// behind an `Arc`, so match the call itself: otherwise a commit whose reply
+/// was lost reads as a typed SQL refusal.
 fn unresolved(error: &sql::Error) -> bool {
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
-        if cause.is::<RuntimeError>()
+        if cause.is::<CellBindingCallError>()
+            || cause.is::<CellBindingEnrollmentError>()
+            || cause.is::<RuntimeError>()
             || cause.is::<CommandFailure>()
             || cause.is::<CellDispatchError>()
             || cause.is::<CellCommandError>()
@@ -392,4 +396,41 @@ fn unresolved(error: &sql::Error) -> bool {
         source = cause.source();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cellar::sdk::consensus::{ClientId, CommandId};
+    use std::sync::Arc;
+
+    /// A binding call that lost its leader after submitting the command, so
+    /// the command may have committed, in the shape the host returns it.
+    fn lost_reply() -> anyhow::Result<sql::Error> {
+        let command = CommandId::new(ClientId::new([1; 16])?, 1)?;
+        let committed = CellCommandError {
+            command,
+            ambiguous: true,
+            cause: Box::new(CellDispatchError::Runtime(RuntimeError::NotLeader)),
+        };
+        let call = CellBindingCallError {
+            command,
+            target: None,
+            ambiguous: true,
+            cause: anyhow::Error::new(Arc::new(committed)),
+        };
+        Ok(sql::Error::from_error(call.into()))
+    }
+
+    #[test]
+    fn only_host_failures_leave_a_call_unresolved() -> anyhow::Result<()> {
+        let answer = anyhow::anyhow!("SQL_ERROR: no such table: missing");
+        for (error, expected) in [
+            (lost_reply()?, true),
+            (sql::Error::from_error(answer), false),
+        ] {
+            anyhow::ensure!(unresolved(&error) == expected, "{error}");
+        }
+        Ok(())
+    }
 }
