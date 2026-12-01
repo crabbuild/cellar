@@ -32,6 +32,61 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group WebSocket sessions, increment 4
+
+This follow-up implements increment 4 of the
+[session design](websocket-sessions.md): the
+[node-level prober](websocket-sessions.md#node-level-prober), and resolution of
+unknown event outcomes by command identity. **It is a component delivery, not
+acceptance of formal case 10 or of the WebSocket family.**
+
+- Each leader process indexes the cells it leads that have sessions, per
+  owner, under the leader term that read the rows. Every 10 seconds it sends
+  each indexed owner a `Renew` control exchange without a command. A renewal
+  adopts the term, renews the owner's lease and reports held ids and
+  auto-response times. It never resolves a pending batch, revokes an unlisted
+  transport or changes the pair.
+- A missing id, a replaced owner process or a failed renewal submits a
+  session-free lease event, which arms the cell's lease work for now. A renewal
+  this process could not send, for lack of transport capacity or while
+  closing, wakes nothing.
+- The lease command runs every 60 seconds, every 10 seconds while an owner has
+  failed probes, and at once on a lease event. Owners keep a 90-second lease.
+  An owner receiving a session open also receives the replicated pair.
+- A session event whose outcome is unknown, or that a leadership or readiness
+  refusal proved uncommitted, is retried under its original command identity
+  and input until its original deadline. An earlier ambiguous attempt keeps the
+  final error ambiguous. Overload still closes the session.
+- `tools/multi-raft/cell_groups.py --suite shared-websockets` runs the RustFS
+  function against an owned backend.
+
+Results at source `e98366df4`, local only. The RF3 builds use CI's test
+settings: opt-level 1, debug assertions, overflow checks and no debuginfo, with
+Rust 1.98.1. Host load from other agents' builds was 13–17 when the RF3 run
+started and 8–15 when it ended.
+
+| Check | Result |
+| --- | --- |
+| `cellar` library type-check, all features | **PASS** |
+| Affected unit tests: owner renewals, renewal and probe wire, lease event codec, renewal verdicts, event retry classification, failure records and the existing session tests | **PASS**: 41/41 and 6/6 in two filtered runs |
+| Strict Clippy (`-D warnings --force-warn dead_code`) on the library, its unit tests and `native_cell_groups_primitives` | **PASS**, with no warnings in changed files |
+| `cargo format --check`, `cargo check-layout`, native dependency guard, docs check, coverage catalog, `tools/multi-raft` tests (48) | **PASS** |
+| RF3 `shared_group_websocket_sessions_survive_leader_moves` (native ingress) | **PASS: 4/4** (both image modes, Quorum and S3), 225.4 s |
+| RF3 `axum_shared_group_websocket_sessions_survive_leader_moves` (Axum ingress) | **PASS: 4/4**, 218.8 s |
+| `rustfs_shared_group_websocket_sessions_survive_leader_moves` through `cell_groups.py --suite shared-websockets` | **PASS: 4/4**, 217.5 s, against an owned loopback RustFS (pinned image `sha256:bffcab0c9d64…`, one CPU and 2 GiB) in a dedicated Colima VM; record status PASSED |
+
+The RF3 scenario now requires two consecutive renewal reports of owners'
+auto-response times, each within 20 seconds of its ping, after the leader move.
+An auto-response invokes nothing, so only a renewal or a lease probe can carry a
+remote owner's time, and the 60-second lease command cannot produce both. A
+stopped owner's session still receives its 1006 close callback within the
+fixture's 90-second budget.
+
+Stale-term refusal of renewals is covered by the owner state machine's unit
+tests only. Owner partitions, independent voter processes, the JavaScript and
+Python paths (neither adapter can declare a `RaftClass`), the CG17-08 lifecycle
+matrix and the coverage ledger remain open.
+
 ### CG-17 shared-group WebSocket sessions, increment 3
 
 This follow-up builds on
