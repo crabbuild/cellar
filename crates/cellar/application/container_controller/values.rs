@@ -277,4 +277,23 @@ pub trait ExecutionControllerBackend: Send + Sync + 'static {
         current: ExecutionClaim,
         original: ExecutionPendingOperation,
     ) -> crate::application::HandlerFuture<Option<ExecutionOutcome>>;
+
+    /// One receipt-free call on the provider-owned session that the completed
+    /// Execute operation `opening` opened under this exact claim. Check the
+    /// active high-water claim and the session's opening claim on every call;
+    /// any other claim fails with `StaleClaim`. Nothing is journaled: a lost
+    /// reply is retried with the payload's own offset or sequence, and a lost
+    /// session is a transport loss. `revoke` closes older sessions, then stops
+    /// and joins their processes and custody, before a higher claim activates.
+    /// The default refuses: a provider without session custody has none.
+    fn session(
+        self: std::sync::Arc<Self>,
+        _claim: ExecutionClaim,
+        _opening: [u8; 16],
+        _payload: Vec<u8>,
+    ) -> crate::application::HandlerFuture<Vec<u8>> {
+        Box::pin(async {
+            Err(crate::application::consensus::CommandFailure::UnsupportedCapability.into())
+        })
+    }
 }

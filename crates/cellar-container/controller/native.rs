@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Host registration for Context.container on a shared-group class.
-/// Interactive execution, port sessions and interception require
-/// provider-owned sessions and remain refused by this bounded adapter; see
+/// Interactive execution uses provider-owned sessions where the provider
+/// owns them; port sessions and interception remain refused. See
 /// `docs/design/multi-raft/cell-groups/container-sessions.md`.
 pub struct NativeContainerAdapter {
     provider: Arc<ControllerProvider>,
@@ -30,6 +30,41 @@ impl NativeContainerAdapter {
             "native container bounds exceed the controller contract"
         );
         Ok(Self { provider, limits })
+    }
+
+    /// Opening is one Execute mutation under lifecycle admission, proven with
+    /// the invocation's writes. The returned session holds no lifecycle.
+    fn prepare_session<'a>(
+        &'a self,
+        context: &'a Context,
+        input: Value,
+        lifecycle: Option<&'a BindingLifecycleGuard>,
+    ) -> Result<PreparedContainerCall<'a>> {
+        let lifecycle = lifecycle.context("container exec requires lifecycle admission")?;
+        values::check_depth(&input)?;
+        native::validate(Operation::Exec.name(), &input, &self.limits)?;
+        ensure!(
+            serde_json::to_vec(&super::Request::new(Operation::Exec, input.clone()))?.len()
+                <= self.provider.controller.limits().max_payload_bytes,
+            "native container request exceeds the controller payload bound"
+        );
+        self.provider.prepare_session(context, &input, lifecycle)?;
+        Ok(Box::new(move || {
+            Box::pin(async move {
+                let (reply, grant, opening) = self
+                    .provider
+                    .open_session(context, input, lifecycle)
+                    .await?;
+                let session = super::session::ControllerSession::new(
+                    self.provider.controller.clone(),
+                    grant,
+                    opening,
+                    &reply.value,
+                    self.limits.max_body_bytes,
+                )?;
+                Ok(ContainerReply::Session(Arc::new(session)))
+            })
+        }))
     }
 
     fn prepare_operation<'a>(
@@ -134,6 +169,11 @@ fn encode(request: ContainerRequest) -> Result<(Operation, Value)> {
             Operation::ListFiles,
             json!({"path":path.as_str(),"max_bytes":max_bytes,"max_entries":max_entries}),
         ),
+        ContainerRequest::Exec(options) => (
+            Operation::Exec,
+            json!({"options":{"cmd":options.cmd,"env":options.env,"cwd":options.cwd,"user":options.user,
+                "combined":options.combined,"pty":options.pty.map(|size|json!({"cols":size.cols(),"rows":size.rows()}))}}),
+        ),
     })
 }
 
@@ -196,6 +236,10 @@ impl ContainerAdapter for NativeContainerAdapter {
         self.provider.identity.provider == super::docker::PROVIDER
     }
 
+    fn supports_sessions(&self) -> bool {
+        self.provider.supports_sessions()
+    }
+
     fn identity(&self) -> BackendIdentity {
         self.provider.identity()
     }
@@ -217,6 +261,9 @@ impl ContainerAdapter for NativeContainerAdapter {
             );
         }
         let (operation, input) = encode(request)?;
+        if operation == Operation::Exec {
+            return self.prepare_session(context, input, lifecycle);
+        }
         ensure!(
             crate::Provider::operations(self.provider.as_ref()).contains(&operation),
             cellar::sdk::consensus::CommandFailure::UnsupportedCapability
@@ -307,11 +354,12 @@ mod tests {
     }
 
     #[test]
-    fn shared_profiles_advertise_and_classify_only_bounded_operations() {
-        // Interactive, port and egress sessions need provider-owned custody
-        // (docs/design/multi-raft/cell-groups/container-sessions.md). Until a
-        // provider implements it, no shared profile may advertise a session
-        // operation or journal it as a controller receipt.
+    fn shared_profiles_journal_exec_openings_and_refuse_other_session_operations() {
+        // Session calls need provider-owned custody
+        // (docs/design/multi-raft/cell-groups/container-sessions.md). Only an
+        // Exec opening is a controller receipt, and only the Docker profile
+        // admits it, for the native adapter. Named provider sessions advertise
+        // no session operation: they have no session-call path.
         const BOUNDED: &[Operation] = &[
             Operation::Start,
             Operation::Destroy,
@@ -353,6 +401,16 @@ mod tests {
                 !super::super::docker::OPERATIONS.contains(&operation),
                 "{operation:?}"
             );
+            if operation == Operation::Exec {
+                assert_eq!(
+                    super::super::protocol::kind(operation).ok(),
+                    Some(ExecutionOperationKind::Execute)
+                );
+                let options = json!({"options":{"cmd":["/bin/cat"],"pty":{"cols":80,"rows":24}}});
+                assert!(super::super::docker::validate_parameters(operation, &options).is_ok());
+                continue;
+            }
+            // Stream calls, ports and interception never become receipts.
             assert!(
                 super::super::protocol::kind(operation).is_err(),
                 "{operation:?}"

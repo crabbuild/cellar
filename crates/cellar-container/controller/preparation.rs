@@ -4,7 +4,7 @@
 //! constructing this call and fence_execution still activates the exact claim.
 use super::{ControllerProvider, PreparedProviderCall};
 use crate::Operation;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use cellar::sdk::{containers::*, Context};
 use serde_json::Value;
 
@@ -41,6 +41,29 @@ impl ControllerProvider {
         Ok(Box::new(move || {
             Box::pin(self.execute(context, operation, input, lifecycle, start))
         }))
+    }
+
+    /// Stage the claim for an Exec opening as for any other mutation; the
+    /// ordinary gate proves it with the invocation's writes before any I/O.
+    pub(super) fn prepare_session(
+        &self,
+        context: &Context,
+        input: &Value,
+        lifecycle: &BindingLifecycleGuard,
+    ) -> Result<()> {
+        ensure!(
+            self.supports_sessions(),
+            cellar::sdk::consensus::CommandFailure::UnsupportedCapability
+        );
+        super::docker::validate_parameters(Operation::Exec, input)?;
+        let journal = BindingJournal::open(context, &self.identity.binding)?;
+        if journal
+            .load(context)?
+            .is_some_and(|current| !current.record.is_retired())
+        {
+            journal.prepare_execution_claim(context, lifecycle, self.controller.as_ref())?;
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_delete_intent(

@@ -33,6 +33,25 @@ pub(super) enum Action {
     SealUnsubmitted {
         operation: ExecutionOperation,
     },
+    Session {
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    },
+}
+
+impl Action {
+    /// Observations and session calls share capacity that leaves one slot for
+    /// lifecycle control; a held read or stream cannot prevent revocation.
+    pub fn reserves_control(&self) -> bool {
+        match self {
+            Self::Execute { operation, .. } => matches!(
+                operation.kind,
+                ExecutionOperationKind::Read | ExecutionOperationKind::Inspect
+            ),
+            Self::Session { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +69,7 @@ pub(super) enum Value {
     Pending(Vec<ExecutionPendingOperation>),
     Lifecycle(Option<ExecutionPendingOperation>),
     Sealed(ExecutionPendingOperation),
+    Session(Vec<u8>),
 }
 
 /// Finite errors only: never forward backend messages, credentials or payloads.

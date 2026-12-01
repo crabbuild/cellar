@@ -38,6 +38,20 @@ pub trait ControllerEndpoint: ExecutionFenceAuthority {
         claim: ExecutionClaim,
         request: ExecutionOperation,
     ) -> HandlerFuture<ExecutionPendingOperation>;
+
+    /// One receipt-free call on a provider session; see
+    /// `ExecutionController::session`. A transport failure leaves the call's
+    /// outcome unknown. The default refuses: the endpoint carries no sessions.
+    fn session(
+        self: Arc<Self>,
+        _claim: ExecutionClaim,
+        _opening: [u8; 16],
+        _payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async {
+            Err(cellar::sdk::consensus::CommandFailure::UnsupportedCapability.into())
+        })
+    }
 }
 
 impl ControllerEndpoint for ExecutionController {
@@ -85,5 +99,14 @@ impl ControllerEndpoint for ExecutionController {
         request: ExecutionOperation,
     ) -> HandlerFuture<ExecutionPendingOperation> {
         Box::pin(async move { ExecutionController::seal_unsubmitted(&self, claim, request).await })
+    }
+
+    fn session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move { ExecutionController::session(&self, claim, opening, payload).await })
     }
 }

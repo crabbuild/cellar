@@ -234,6 +234,28 @@ impl ExecutionGrant {
         F: FnOnce(ExecutionClaim) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<T>> + Send + 'static,
     {
+        self.schedule(context, action, false)
+    }
+
+    /// Run a provider observation, such as a session read, under this
+    /// original invocation. It may reuse the invocation's unchanged source
+    /// proof and authorizes no provider mutation; effects use `dispatch`.
+    /// The provider still enforces the supplied claim at its own boundary.
+    pub fn observe<T, F, Fut>(&self, context: &Context, action: F) -> HandlerFuture<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(ExecutionClaim) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        self.schedule(context, action, true)
+    }
+
+    fn schedule<T, F, Fut>(&self, context: &Context, action: F, read: bool) -> HandlerFuture<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(ExecutionClaim) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
         let prepared = (|| -> Result<_> {
             self.check(context)?;
             ensure!(
@@ -251,10 +273,12 @@ impl ExecutionGrant {
         let context = context.clone();
         Box::pin(async move {
             let claim = grant.claim.clone();
-            let result = dispatch
-                .schedule_effect(move |_| action(claim))
-                .future
-                .await??;
+            let call = if read {
+                dispatch.schedule_read(move |_| action(claim))
+            } else {
+                dispatch.schedule_effect(move |_| action(claim))
+            };
+            let result = call.future.await??;
             grant.check(&context)?;
             Ok(result)
         })

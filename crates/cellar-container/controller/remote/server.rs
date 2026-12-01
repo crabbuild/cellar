@@ -170,9 +170,7 @@ fn admission<'a>(
     // Reservations must span all trusted hosts, not merely one client's pool.
     // Refuse excess authenticated observations before entering the controller,
     // leaving room for lifecycle control while earlier reads await their result.
-    let observation = if matches!(&request.action, Action::Execute { operation, .. }
-        if matches!(operation.kind, ExecutionOperationKind::Read | ExecutionOperationKind::Inspect))
-    {
+    let observation = if request.action.reserves_control() {
         Some(
             observations
                 .try_acquire()
@@ -203,6 +201,9 @@ async fn dispatch(controller: Arc<ExecutionController>, request: Request) -> Res
         }
         Action::SealUnsubmitted { operation } => Value::Sealed(
             ExecutionController::seal_unsubmitted(&controller, claim, operation).await?,
+        ),
+        Action::Session { opening, payload } => Value::Session(
+            ExecutionController::session(&controller, claim, opening, payload).await?,
         ),
     })
 }

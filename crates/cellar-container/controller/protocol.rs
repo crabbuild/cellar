@@ -2,6 +2,7 @@
 
 use crate::{native, values, Limits, Operation};
 use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::containers::{
     BindingIntent, BindingObservation, ExecutionClaim, ExecutionOperation, ExecutionOperationKind,
 };
@@ -43,9 +44,11 @@ impl Request {
         );
         let request: Self = serde_json::from_slice(payload)?;
         let method = Operation::parse(&request.operation)?;
+        // Exec opens a provider session for the native adapter. Named provider
+        // sessions do not advertise it: they have no session-call path.
         ensure!(
             request.format == 1
-                && super::OPERATIONS.contains(&method)
+                && (super::OPERATIONS.contains(&method) || method == Operation::Exec)
                 && kind(method)? == operation.kind,
             "invalid controller request contract"
         );
@@ -145,7 +148,7 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
         | Operation::ReadFile
         | Operation::StatFile
         | Operation::ListFiles => ExecutionOperationKind::Inspect,
-        Operation::ExecOutput => ExecutionOperationKind::Execute,
+        Operation::ExecOutput | Operation::Exec => ExecutionOperationKind::Execute,
         Operation::Signal => ExecutionOperationKind::Signal,
         Operation::WriteFile => ExecutionOperationKind::Write,
         Operation::SetInactivityTimeout => ExecutionOperationKind::Configure,
@@ -155,4 +158,183 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
 
 pub(super) fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Version-1 receipt-free call on a provider process session. The controller
+/// carries it opaquely; offsets and sequences belong to the provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SessionRequest {
+    pub format: u8,
+    pub call: SessionCall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum SessionCall {
+    /// Bytes from `offset`. Reading at an offset releases the bytes below it;
+    /// the same offset returns the same bytes while they remain retained.
+    Read {
+        stream: OutputStream,
+        offset: u64,
+        max_bytes: u32,
+        wait_ms: u32,
+    },
+    /// Applied at most once; a duplicate receives the original answer.
+    Control { sequence: u64, control: Control },
+    /// Observe the exit status, waiting at most `wait_ms`.
+    Wait { wait_ms: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Control {
+    /// Base64 stdin bytes, at most the provider's body limit.
+    Write {
+        data: String,
+    },
+    CloseStdin,
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Signal {
+        signal: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SessionReply {
+    pub format: u8,
+    pub result: SessionResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum SessionResult {
+    /// Base64 bytes at the requested offset. Empty without `eof` means none
+    /// arrived within the wait; empty with `eof` is the end of the stream.
+    Output {
+        data: String,
+        eof: bool,
+    },
+    /// The offset is below the retained window, which starts at `base`.
+    /// Released bytes are never read again from any other source.
+    Released {
+        base: u64,
+    },
+    /// The provider lost the stream's framing; later bytes are unknown.
+    Failed,
+    Answer {
+        answer: Answer,
+    },
+    /// None while the process is still running.
+    Exit {
+        code: Option<i64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Answer {
+    Applied,
+    /// Proven not applied. The sequence is still consumed.
+    Refused {
+        reason: Refusal,
+    },
+    /// Possibly partly applied: the stream failed or the session closed
+    /// while the provider applied it.
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Refusal {
+    StdinClosed,
+    NoTerminal,
+    NoVerifiedPid,
+    Exited,
+}
+
+impl Refusal {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::StdinClosed => "exec stdin is closed",
+            Self::NoTerminal => "exec process has no pseudo-terminal",
+            Self::NoVerifiedPid => "exec signalling requires /bin/sh and a verified container PID",
+            Self::Exited => "exec process has exited",
+        }
+    }
+}
+
+impl SessionRequest {
+    pub(super) fn encode(call: SessionCall) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&Self { format: 1, call })?)
+    }
+
+    /// Decode a bounded call before any session effect.
+    pub(super) fn decode(
+        payload: &[u8],
+        max_body_bytes: usize,
+        max_wait_ms: u64,
+    ) -> Result<SessionCall> {
+        ensure!(
+            payload.len() <= max_body_bytes.div_ceil(3) * 4 + 1024,
+            "session call exceeds bound"
+        );
+        let request: Self = serde_json::from_slice(payload)?;
+        ensure!(request.format == 1, "invalid session call format");
+        match &request.call {
+            SessionCall::Read {
+                max_bytes, wait_ms, ..
+            } => ensure!(
+                (1..=max_body_bytes as u64).contains(&u64::from(*max_bytes))
+                    && u64::from(*wait_ms) <= max_wait_ms,
+                "session read exceeds bound"
+            ),
+            SessionCall::Wait { wait_ms } => ensure!(
+                u64::from(*wait_ms) <= max_wait_ms,
+                "session wait exceeds bound"
+            ),
+            SessionCall::Control { sequence, control } => {
+                ensure!(*sequence != 0, "session sequences start at one");
+                match control {
+                    Control::Write { data } => ensure!(
+                        !data.is_empty()
+                            && data.len() <= max_body_bytes.div_ceil(3) * 4
+                            && STANDARD.decode(data)?.len() <= max_body_bytes,
+                        "session write exceeds bound"
+                    ),
+                    Control::Resize { cols, rows } => {
+                        cellar::sdk::containers::TerminalSize::new(*cols, *rows)?;
+                    }
+                    Control::Signal { signal } => {
+                        ensure!((1..=64).contains(signal), "invalid exec signal")
+                    }
+                    Control::CloseStdin => {}
+                }
+            }
+        }
+        Ok(request.call)
+    }
+}
+
+impl SessionReply {
+    pub(super) fn encode(result: SessionResult) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&Self { format: 1, result })?)
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<SessionResult> {
+        let reply: Self = serde_json::from_slice(bytes)?;
+        ensure!(reply.format == 1, "invalid session reply format");
+        Ok(reply.result)
+    }
 }

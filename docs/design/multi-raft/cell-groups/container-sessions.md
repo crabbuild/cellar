@@ -6,10 +6,12 @@ Purpose: Define provider-owned process, port and egress sessions for shared-grou
 
 Status: design for CG17-07 and
 [formal case 11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing),
-`primitives_container_restart_and_fencing`. No shared provider implements this
-contract yet, so the shared-group APIs below keep refusing before any effect.
-Fleet containers keep their existing contract and implementation. Bounded
-`Container::exec_output` and the other shared Container calls are unchanged.
+`primitives_container_restart_and_fencing`. Increment 1, interactive exec, is
+implemented on the Docker profile; see [Increment 1](#increment-1-interactive-exec).
+Ports and outbound interception still refuse before any effect, as does `exec`
+through an adapter without sessions. Fleet containers keep their existing
+contract and implementation. Bounded `Container::exec_output` and the other
+shared Container calls are unchanged.
 
 ## Contract
 
@@ -19,7 +21,7 @@ port connection or egress route that spans several provider calls. It follows th
 
 | Public API | Fleet | Shared group, designed | Shared group, today |
 | --- | --- | --- | --- |
-| `Container::exec`, `Exec` methods | Activation- and run-owned process | Invocation-scoped provider session | Refuses |
+| `Container::exec`, `Exec` methods | Activation- and run-owned process | Invocation-scoped provider session | Docker profile: invocation-scoped provider session; other adapters refuse |
 | `Container::port`, `Port::connect`, `connect_websocket`, `upgrade_websocket` | Direct engine address | Invocation-scoped provider session | Refuses |
 | `Port::fetch`, `Port::wait_ready` | Direct engine address | One bounded mutation, or one observation | Refuses |
 | `intercept_outbound_http`, `intercept_all_outbound_http`, `intercept_outbound_https` | Run-owned route through the `runc` network helper | Claim-bound provider route and replicated route row | Refuses |
@@ -175,16 +177,16 @@ deduplication.
 
 ## Current provider
 
-No shared provider implements these contracts. The only fenced shared provider is
-the [Docker controller profile](../../../../crates/cellar-container/docker.md),
-`docker-exec`:
+The only fenced shared provider is the
+[Docker controller profile](../../../../crates/cellar-container/docker.md),
+`docker-exec`. It implements process sessions, not ports or interception:
 
 | Requirement | `docker-exec` today |
 | --- | --- |
-| Session custody across calls, closed and joined on revocation, expiry and shutdown | Each physical call is a job whose Engine I/O is joined within its own deadline; no stream outlives it |
-| Receipt-free, claim-checked session calls through the controller, its endpoints and the TLS wire | Not in `ExecutionControllerBackend`, `ControllerEndpoint` or the remote protocol |
-| Interactive process I/O | Execs attach stdout and stderr only, without stdin or a terminal; terminal options refuse |
-| Per-process signals | The Engine API has no exec kill. The scaffold guarantees only `/bin/sleep`, not the shell and verified PID that native signalling uses |
+| Session custody across calls, closed and joined on revocation, expiry and shutdown | One custody task per exec session; see [Increment 1](#increment-1-interactive-exec) |
+| Receipt-free, claim-checked session calls through the controller, its endpoints and the TLS wire | `ExecutionControllerBackend::session`, `ExecutionController::session`, `ControllerEndpoint::session` and the `session` TLS action |
+| Interactive process I/O | Stdin, separate or combined output and terminals with resize |
+| Per-process signals | Only to a PID verified by the native shell handshake. The scaffold guarantees only `/bin/sleep`; an image without `/bin/sh` has no verified PID, and signals refuse |
 | Port reachability | `NetworkMode: none` and no relay |
 | Egress rule, proxy, per-run CA and provider-to-cell requests | None |
 
@@ -195,18 +197,20 @@ or reconcile ambiguous operations keeps admission refused.
 
 On a shared-group `Container`, after the handle's ownership check:
 
-- `exec`, `port` and the three `intercept_*` methods refuse with
-  `CommandFailure::UnsupportedCapability`. They refuse before any source proof,
-  lifecycle admission, adapter preparation, route capture or provider I/O.
-  Interception refuses before parsing its target. The invocation continues if
-  application code handles the error, and its writes commit normally.
+- `port` and the three `intercept_*` methods refuse with
+  `CommandFailure::UnsupportedCapability`, as does `exec` when the adapter's
+  `ContainerAdapter::supports_sessions` is false. They refuse before any source
+  proof, lifecycle admission, adapter preparation, route capture or provider
+  I/O. Interception refuses before parsing its target. The invocation continues
+  if application code handles the error, and its writes commit normally.
 - `supports_outbound_http` and `supports_outbound_https` return `false`.
 - No Fleet engine, native activation or local network is consulted.
-- `exec_output` remains the supported command path.
+- `exec_output` remains the bounded command path.
 
-Named provider sessions, which the language facades use, refuse in the same way.
-`ControllerProvider` does not advertise these operations, so `Session::execute`
-refuses them with `Validation` before authority or effects.
+Named provider sessions, which the language facades use, refuse in the same way,
+including `exec`: they have no session-call path. `ControllerProvider` does not
+advertise these operations, so `Session::execute` refuses them with `Validation`
+before authority or effects.
 
 These are missing adapters, not documented unsupported methods. The `container`
 entry of [`primitive-inventory.json`](primitive-inventory.json) lists them with
@@ -221,10 +225,71 @@ refusal as their final behavior, and CG-17 stays open.
    positional output windows, sequenced writes, resize, wait, deadline-bounded
    streams, and close-and-join on revocation and shutdown. Add shared `Exec`
    handles to the SDK. Signals require a verified PID, as in native.
+   Implemented; see [Increment 1](#increment-1-interactive-exec).
 2. **Ports.** Add a fenced port path to the provider's isolation profile. Then
    add bounded `fetch` and `wait_ready`, and TCP and WebSocket sessions.
 3. **Interception.** Add replicated route rows, a provider egress proxy and CA,
    and the authenticated provider-to-cell framework command.
+
+## Increment 1: interactive exec
+
+The implementation follows the rules above. These are its concrete boundaries.
+
+**Calls.** `ExecutionControllerBackend::session` and `ControllerEndpoint::session`
+take the exact claim, the opening operation ID and an opaque payload, and refuse
+by default with `UnsupportedCapability`. `ExecutionController::session` requires
+that ID to name a completed `Execute` receipt of this exact active claim, and the
+call to arrive before that operation's original deadline; otherwise it returns
+`StaleClaim`. It records nothing, shares the observations' reserved capacity and
+releases the binding's admission before backend entry, so a waiting call cannot
+delay revocation. Typed backend refusals pass through; any other failure makes
+the call's outcome unknown. The TLS protocol carries the same call as its
+`session` action.
+
+**Opening.** `ContainerAdapter::supports_sessions` opts an adapter in; the native
+adapter does so only for `docker-exec`. `Container::exec` then sends
+`ContainerRequest::Exec` through the ordinary gate and lifecycle admission as one
+`Execute` mutation. Its receipt holds the session's name, the verified PID and
+the terminal flag. The returned `ContainerSession` keeps a grant without
+lifecycle admission, so Destroy and Start stay available. The Docker backend
+charges `DockerOptions::max_sessions` per binding before journaling the opening.
+
+**Custody.** One task per session owns the Engine stream. It alone reads output,
+writes stdin and applies resize and signals, so joining it ends every effect of
+the session. It ends at the opening deadline, on close, or once both streams
+were read to their end and the exit was observed. A consumed session holds no
+stream or charge but still answers retries until its deadline. Revocation of
+the binding, history revocation and backend shutdown close sessions, stop and
+join the process namespace, join any opening still in flight and then join
+custody, before a successor can activate. A failed mutation's quarantine closes
+them and stops the namespace; the next revocation joins them.
+
+**Windows and controls.** Each stream retains at most `max_body_bytes` of unread
+output; a full window stops reading the Engine stream, which blocks the process.
+Only the PID handshake's remainder can exceed it once. A read at an offset
+releases the bytes below it and returns the same bytes for a repeated offset;
+an offset below the window returns `Released`, which the handle reports as
+`SessionFailure::Released`. Controls carry the next sequence, starting at 1.
+The provider applies each at most once, queues it to custody and answers a
+duplicate with the original `Applied`, `Refused` or `Uncertain` answer. A
+control interrupted by closure is `Uncertain`; one custody never started had no
+effect and refuses with `StaleClaim`.
+
+**Handles.** The SDK `Exec` checks the container handle and the opening
+invocation's authority on every call, so every other invocation refuses it
+without contacting the provider. Writes, stdin closure, resize and signals first
+pass `ProviderAuthority::before_effect`. Reads and waits use the invocation's
+observation dispatch. A handle retries a lost reply only with the same offset or
+sequence. If the session is gone after an unknown outcome, the call fails with
+`SessionFailure::Ambiguous` and later controls refuse. Signals without a verified
+PID refuse with `UnsupportedCapability` before any effect. Output and controls
+are bounded by the adapter's `max_body_bytes` and the controller's payload and
+result limits; a larger write is split into sequenced chunks.
+
+The owning tests are the Docker session custody tests, the controller and TLS
+session tests, and the RF3 driver
+[`cell_group_docker_exec_sessions.rs`](../../../../crates/cellar/tests/support/cell_group_docker_exec_sessions.rs).
+Their results are recorded in [progress](progress.md); none accepts formal case 11.
 
 ## Qualification
 

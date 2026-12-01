@@ -3,6 +3,7 @@
 //! A PID observed inside the container, before exec replaces the POSIX shell.
 //! Docker's exec-inspect PID belongs to the daemon namespace and is never a
 //! valid substitute for this handshake when signalling inside the container.
+//! The shared-group Docker provider uses the same handshake for its sessions.
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -10,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 const PREFIX: &[u8] = b"cellar-exec-pid:";
 const MAX_HEADER: usize = 64;
 
-pub(super) fn command(argv: &[String]) -> Result<Vec<String>> {
+pub fn command(argv: &[String]) -> Result<Vec<String>> {
     ensure!(
         argv.first()
             .is_some_and(|value| !value.is_empty() && !value.starts_with('-'))
@@ -30,13 +31,13 @@ pub(super) fn command(argv: &[String]) -> Result<Vec<String>> {
 
 /// Read the private prelude before spawning a pump. Cancellation during admission
 /// then drops the socket directly, without leaving an unregistered reader task.
-pub(super) struct Identity {
+pub struct Identity {
     pub pid: i64,
     pub stdout: Bytes,
     pub stderr: Vec<Bytes>,
 }
 
-pub(super) async fn receive(read: &mut (impl AsyncRead + Unpin)) -> Result<Identity> {
+pub async fn receive(read: &mut (impl AsyncRead + Unpin)) -> Result<Identity> {
     let mut decoder = Header::default();
     let mut stderr = Vec::new();
     let mut stderr_bytes = 0;
@@ -70,7 +71,7 @@ pub(super) async fn receive(read: &mut (impl AsyncRead + Unpin)) -> Result<Ident
     }
 }
 
-pub(super) async fn receive_terminal(read: &mut (impl AsyncRead + Unpin)) -> Result<Identity> {
+pub async fn receive_terminal(read: &mut (impl AsyncRead + Unpin)) -> Result<Identity> {
     let mut decoder = Header::default();
     let mut chunk = vec![0; 64 * 1024];
     loop {
@@ -90,10 +91,10 @@ pub(super) async fn receive_terminal(read: &mut (impl AsyncRead + Unpin)) -> Res
 }
 
 #[derive(Default)]
-pub(super) struct Header(Vec<u8>);
+struct Header(Vec<u8>);
 
 impl Header {
-    pub fn push(&mut self, payload: Bytes) -> Result<Option<(i64, Bytes)>> {
+    fn push(&mut self, payload: Bytes) -> Result<Option<(i64, Bytes)>> {
         let newline = payload.iter().position(|byte| *byte == b'\n');
         let length = newline.map_or(payload.len(), |index| index + 1);
         ensure!(

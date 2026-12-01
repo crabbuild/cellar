@@ -2,8 +2,8 @@
 
 //! Bounded submission custody spans reservation and physical-job installation.
 //! Caller cancellation cannot strand a joined, never-entered reservation.
-use super::{hex, journal, DockerBackend, Job, PhysicalOperation, Request};
-use crate::Limits;
+use super::{hex, journal, session::Reservation, DockerBackend, Job, PhysicalOperation, Request};
+use crate::{Limits, Operation};
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::containers::{
     ExecutionClaim, ExecutionControllerFailure, ExecutionOperation, ExecutionOperationKind,
@@ -21,6 +21,7 @@ pub(super) struct Submission {
     deadline: u64,
     capacity: OwnedSemaphorePermit,
     observation: Option<OwnedSemaphorePermit>,
+    session: Option<Reservation>,
 }
 
 impl DockerBackend {
@@ -60,6 +61,20 @@ impl DockerBackend {
             },
         )?;
         self.engine.validate(&request)?;
+        // An opening charges its binding's session bound before anything is
+        // journaled, so exhausted capacity refuses before any effect. A
+        // duplicate of a recorded opening returns its receipt instead.
+        let recorded = self.journal.view(|state| {
+            Ok(state
+                .slots
+                .get(&journal::key(&claim))
+                .is_some_and(|slot| slot.operations.contains_key(&hex(&operation.id))))
+        })?;
+        let session = if Operation::parse(&request.operation)? == Operation::Exec && !recorded {
+            Some(self.sessions.reserve(&journal::key(&claim))?)
+        } else {
+            None
+        };
         let observation = if matches!(
             operation.kind,
             ExecutionOperationKind::Inspect | ExecutionOperationKind::Read
@@ -85,6 +100,7 @@ impl DockerBackend {
             deadline,
             capacity: _capacity,
             observation,
+            session,
         })
     }
 
@@ -99,6 +115,7 @@ impl DockerBackend {
             deadline,
             capacity: _capacity,
             observation,
+            session,
         } = submission;
         let key = journal::key(&claim);
         let admission = self.admission.resource(&key).await?;
@@ -171,7 +188,7 @@ impl DockerBackend {
             .spawn(async move {
                 let _capacity = _capacity;
                 let _observation = observation;
-                job.run(claim, operation, request, deadline).await
+                job.run(claim, operation, request, deadline, session).await
             })?
             .await?
     }
