@@ -8,7 +8,56 @@ Machine-readable qualification and benchmark outputs are retained separately.
 Keep generated run outputs outside this documentation tree; the prose summaries
 preserve their source, scope and unresolved failures.
 
-Current main `b61c9c84f` includes shared Assets (#220), the shared-build and
+## Audit on main `4135487d6` — 2026-12-01
+
+Main `4135487d6` adds the runner contract (#251) to `2b52606d6`. CG-01–12 and
+CG-14 are DONE at their scoped gates. CG-13, CG-15 and CG-17 are IN_PROGRESS;
+CG-16 is TODO. CG-17 accepts **0/32** formal cases. The declared target holds
+one of the 32 entry points, case 31 `primitives_coverage_manifest_and_rejection`.
+`primitive_coverage.py check-catalog` reports a partial inventory: 18 entries,
+2,249 classified public symbols, 2,795 unclassified compiled exports and 4,872
+required cells for the listed entries. No cell has evidence. `plan.py validate`,
+`preflight`, `ready` and `show` each refuse first on the missing CG-01 record
+under `.cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/`. No copy of
+any DONE-task evidence directory exists on the development machine, including
+the workspace volume and every checkout, so custody can return only by
+rerunning the unchanged gates; `plan.py release` cannot pass until then. Four
+anchored source files had also drifted from `baseline.json`; this audit reviews
+their diffs and re-pins them at `4135487d6`.
+
+| Item | Delivered on main | Remaining |
+| --- | --- | --- |
+| WebSocket sessions | Increments 1–3 (#215, #228, #242): ingress-owned sessions survive leader moves, fenced two-phase output, leases with 1006 close callbacks, cell-dialed sessions and typed refusals for polled endpoints. Native and Axum RF3 pass 4/4 locally. | Increment 4, the designed [node-level prober](websocket-sessions.md#node-level-prober). Reconciling ambiguous event outcomes: an event that commits but loses its reply under S3 closes its session today. `rustfs_shared_group_websocket_sessions_survive_leader_moves` has never run. Stale-term refusal has unit coverage only. The JavaScript path is absent: `cellar-javascript` implements the generic `Application` and `Cell` traits and cannot declare a `RaftClass`, so no JavaScript cell runs on a shared group. |
+| Assets, loaders, facets and HTML | Assets (#220) resolve through a fenced deployment owner; four real RustFS profiles pass at `16d93a907`, and the first native materialized/S3 `Post` 4 deadline miss is retained. Critical sections and HTML rewriting (#229, fixture #236) pass native RF3 in all four configurations. | Assets ownership units and direct native/Axum Assets ingress; the RustFS variant of the critical-section and HTML test. Worker Loader is [auxiliary increment 3](auxiliary-apis.md#contract) and refuses. Facets refuse until a reviewed layout places child databases inside the replicated image, archive and recovery closure. |
+| Container interactive, port and volume contracts | The [session design](container-sessions.md) (#231). Interactive, port and interception APIs refuse before any effect (#233); bounded `exec_output` and the provider lifecycle are supported. | Increment 1, interactive exec on `docker-exec`; increment 2, ports; increment 3, outbound interception. Provider-volume recovery has no shared-group design; native Docker volumes remain ephemeral. |
+| Auxiliary and streamed HTTP | Increment 1 only: critical sections and HTML rewriting (#229). | Increment 2: `abort_timeout`, request byte streams and streamed responses. By user decision on 2026-12-01, a shared invocation drains a streamed response before its receipt, within the result bound and original deadline; long-lived streams such as SSE remain a follow-up. Increment 4, TCP `Context::connect`. |
+| SQL sessions, KV TTL and revisions | Sessions use one primary bookmark through the ordinary binding. Shared KV expiry commits through `kv/raft_expiry.rs`. Real RustFS SQL 3/3 and KV 2/2 functions passed at `1b6dfb3f7`. | Case 26 through the [runner](primitive-runner.md)'s first slice, `sql-binding` under `retry`, then KV under `retry` and both under `leader`. Case 30's clock discontinuities. The unmerged `codex/cg17-atomic-kv-expiry` branch (40 commits, about 2,500 lines, based on #187, no PR) needs triage against main's expiry owner. |
+| Filesystem GC | Shared filesystem and payload roots pass their scoped checkpoints. | Case 27's conformance profile through shared storage: descriptors, rename and unlink with open handles, quotas, bounded revision-aware GC and `delete_all` refusals. Case 25's collection against retained cuts, readers, transfers and pending uploads. |
+| Queue batches and DLQ | `queue-primitives` passed 12/12 real RustFS configurations at `a5f65e79`, including ack/retry/DLQ, purge, retention replay and lost inter-group S3-DLQ completion. | Partial batch acknowledgement across failover and delayed old lease settlement. The failed load cohorts: extent producer 15's ambiguous expiry and cold S3-minimum DLQ onboarding. `max_concurrency` remains one retained callback per broker per node. Clocks, deployments, movement and wake. `codex/queue-c16-qualification` holds five unmerged evidence commits. |
+| EventStream replay and pruning | Publication, subscriptions and the outbox run through the [shared adapter](event-stream-durable-work.md). | Initial activation within its three-second deadline. Checkpoint and receipt pruning, delete and recreate, slow consumers, retained-reader GC, name-only selectors, operator catalog routing and cross-deployment grant changes (cases 5 and 28). |
+| Workflow compensation | The lifecycle fixture passes eight configurations at `c6e9f7e95`, including compensation, retries, streams, voter replacement and park/wake. | Cancellation and compensation across leader kill with stale settlement refused; unknown external step reconciliation (case 23); definition and deployment changes with pending work (case 29). |
+| Combined recovery | Component drills per family, and the runner design and contract (#250, #251). | Runner increments 2–5: the development platform and SQL `retry` driver, the Docker platform, SQL and KV under `retry` and `leader`, then each family's scenarios. Cases 14–18 then take every stateful family through leader kill, quorum loss, replacement, split/merge, park/wake, archive outage and zero-quorum restoration. |
+| CG-13 | Six formal cases pass in memory and against real RustFS. [Stable managed recovery](stable-managed-recovery.md) (#237, #239), [sealed split recovery](unmanaged-sealed-split-recovery.md) (#240), the unmanaged drivers (#244) and the managed drivers on the native development platform (#249). | The managed Docker replacement engine; development runs on a reduced catalog in both image modes; the 36-deployment campaign, its verification and its evidence record. Restore DONE-task evidence custody or rerun the unchanged gates. |
+
+Qualification runs on the development Mac, one campaign at a time, by user
+decision on 2026-12-01. The host has 12 CPUs and 32 GiB shared with other work.
+CG-13's managed scenarios need about 28 GiB of guest memory, and its full
+campaign about six to nine hours, so it runs only with other VMs stopped.
+CG-17's full matrix is 1,736 executions at the runner's default batching.
+These runs cannot establish independent hosts or zones, which CG-15's
+domain-loss profiles still require.
+
+Delivery order from this audit: auxiliary increment 2, Container increment 1,
+runner increment 2, and WebSocket increment 4 with ambiguous-outcome
+reconciliation started on 2026-12-01. Next come JavaScript cells on shared
+groups, Worker Loader, Container ports, the facets design, and SQL/KV with
+clocks. After them come filesystem and payload GC, Queue, EventStream,
+Workflow, Container interception and volume recovery, and TCP sockets. Then the
+runner's Docker platform and family drivers, combined recovery, the CG-13
+campaign, the priority-0 RustFS reruns and the DONE-task gate reruns that
+restore evidence custody. CG-15 and CG-16 follow.
+
+Earlier main `b61c9c84f` includes shared Assets (#220), the shared-build and
 toolchain instructions (#222), and the WebSocket fixture/qualification update
 (#221). The [Assets checkpoint](progress.md#cg-17-deployment-owned-assets) on
 runtime `16d93a907` passes all four real RustFS profiles, an unchanged four-profile
@@ -98,13 +147,12 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 CG-13 is still an acceptance dependency: its six formal cases passed at their
 recorded source, but the required 256-cell `rustfs_disaster` profile has no run.
 Its [plan, verifier and report exporter](../../../../tools/perf/cell_groups.md#disaster-profile-adapter)
-now exist; the managed and unmanaged scenario drivers at 256 cells, four groups
-and five nodes do not. The unmanaged Docker node serves three fixed cells in one
-group, and the managed drill covers three cells in up to two groups. Managed
-disaster recovery also needs SDK work first: it resolves only an interrupted
-split or merge, so a stable managed group has no recovery entry point. The
-[stable managed-group recovery design](stable-managed-recovery.md) defines that
-work. Historical
+exist, and so do the [scenario drivers](rustfs-disaster-drivers.md) at 256 cells,
+four groups and five nodes: the three unmanaged drivers (#244) and the three
+managed drivers on the native development platform (#249). Stable managed groups
+now recover under a Fleet `Recovery` slot ([design](stable-managed-recovery.md),
+#237 and #239). The managed Docker replacement engine, development runs on a
+reduced catalog, the six-cohort campaign and its evidence record remain. Historical
 DONE-task evidence custody must also be restored or the unchanged gates rerun.
 Full plan validation refuses the unavailable CG-01 record first, but none of the
 13 recorded DONE-task evidence paths is present in the development machine's
@@ -2742,9 +2790,9 @@ inspection. See [progress](progress.md) for exact artifacts and limits.
 | --- | --- | --- |
 | CG-11 | **Accepted: 5/5 cases and ten commands at `ddb545e4`.** Six focused regressions and the full 64-cell/seven-group native/RustFS workflow pass in both image modes. | Functional acceptance is closed. Release-scale profiles remain CG-15/16. |
 | CG-12 | **Accepted: 5/5 native cases and ten commands at `2cd71d32`.** Five cases cover both image modes; seven additional protocol/routing regressions pass. Includes all-voter eligibility, interrupted delivery, first read/write wake, retained restart and leader loss. | Functional acceptance is closed. RustFS, physical/load and wake-latency profiles remain CG-15/16. |
-| CG-13 | All six formal cases have entry points in `native_cell_groups_disaster` and pass in memory and against real RustFS ([record](progress.md#all-six-formal-cg-13-cases-wired-and-passing--2026-11-28)). The `rustfs_disaster` plan, independent verifier and `plan.py` report exporter exist; no run does. Earlier Docker permanent-fence/disk-erasure results retain `320a40ce`. | Stable managed-group recovery admission and selection in the SDK, without a staged transition; managed and unmanaged scenario drivers at 256 cells/four groups/five nodes; the six-cohort run; and one evidence record with the six exact gates and the exported report at one source. Scoped native or Docker drills do not accept the complete recovery gate. |
+| CG-13 | All six formal cases have entry points in `native_cell_groups_disaster` and pass in memory and against real RustFS ([record](progress.md#all-six-formal-cg-13-cases-wired-and-passing--2026-11-28)). The `rustfs_disaster` plan, independent verifier, `plan.py` report exporter and all six scenario drivers exist (#244, #249); stable managed groups recover under a Fleet `Recovery` slot (#237, #239). No campaign run exists. Earlier Docker permanent-fence/disk-erasure results retain `320a40ce`. | The managed Docker replacement engine; development runs on a reduced catalog in both image modes; the six-cohort run; and one evidence record with the six exact gates and the exported report at one source. Scoped native or Docker drills do not accept the complete recovery gate. |
 | CG-14 | **Accepted: 5/5 cases at `23414b47`.** Owned, source-pinned serial campaigns now enforce disk bounds and retain operation, replica, archive-lag, file/engine, kernel and joined native-close evidence. The five-process Quorum matrix passes both modes at occupancies 1/2. | Harness implementation is closed. CG-15 must qualify full profiles, complete historical controls and authority/lifecycle adapters, and resolve the retained S3 deadline miss; a passing reduced reproduction does not waive it. |
-| CG-17 | In progress. Candidate `8e3dafe0a`: 18 owning tests pass; real RustFS is FAILED, 4/10 whole functions. Physical Container/Sandbox has a separate failed 3/6-function source boundary. | Close original S3 completion deadlines and the deterministic public handoff gate; qualify integrated physical Container/Sandbox; finish public drivers, GC/WebSockets and the full 32-case matrix. See the [current checkpoint](progress.md#cg-17-cooperative-inspection-handoff-candidate). |
+| CG-17 | In progress. 0/32 formal cases are accepted; only case 31 has an entry point. The inventory is partial: 4,872 required cells, none with evidence. See the [audit on `4135487d6`](#audit-on-main-4135487d6--2026-12-01). | Finish the public adapters and family semantics in that audit, the runner's platforms and drivers, and the full 32-case matrix on one source. |
 | CG-15 | Checkpoints cover individual public faults and archive recovery. | Run the history oracle, full crash and transition matrix, archive reclamation under load, wake profiles, soak and independent-domain loss. |
 | CG-16 | Public shared-group SQL has scoped coverage. The per-cell host and its seed, archive and inspection wire adapters are retired. | Audit the remaining low-level verification surface, prove full public operations and joined shutdown in all modes, and bind release evidence to one source. |
 
