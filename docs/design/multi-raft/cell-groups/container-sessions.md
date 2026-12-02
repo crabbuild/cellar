@@ -149,6 +149,8 @@ A port session forwards only to the granted port inside the container's network
 namespace. It returns redirects without following them. The provider must reach
 that port without exposing it on a shared network. Options are a backend-owned
 relay inside the namespace, or a private network that only the backend can route.
+[Long-lived port sessions](container-port-sessions.md) design how
+`upgrade_websocket` outlives its opening invocation and leader moves.
 
 `Port::wait_ready` is an observation. `Port::fetch` is one bounded mutation with
 a receipt, since an HTTP request may have effects. A lost reply reconciles from

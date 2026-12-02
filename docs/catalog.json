@@ -1034,6 +1034,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/container-port-sessions.md",
+      "title": "Long-lived container port sessions on shared groups",
+      "summary": "Define an owner that keeps a container port WebSocket open beyond its opening invocation and across leader moves, and how dialed WebSockets and TCP connections share its provider path.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/sdk-export-classification.md",
       "title": "SDK export classification",
       "summary": "Record how CG17-01 assigned compiled SDK exports to primitive inventory entries, and the options for those still unclassified.",
