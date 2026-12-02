@@ -15,6 +15,7 @@ mod application;
 mod configuration;
 mod ingress;
 mod managed;
+mod replacement;
 mod sql;
 mod unmanaged;
 

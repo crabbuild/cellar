@@ -146,6 +146,9 @@ pub struct Endpoints {
     pub observation: String,
     /// The node's peer listener.
     pub peer: String,
+    /// The managed operator listener, on the first initial voter only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<String>,
 }
 
 /// One process slot the runner created before the test started.

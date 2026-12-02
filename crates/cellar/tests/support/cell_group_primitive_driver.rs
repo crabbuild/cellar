@@ -10,7 +10,7 @@
 // Runner-owned host paths and the test process's own clock, outside every
 // node's execution domain.
 #![allow(clippy::disallowed_methods)]
-use super::{evidence, primitive_lab, primitive_sql};
+use super::{evidence, primitive_lab, primitive_replacement, primitive_sql};
 use anyhow::{ensure, Context as _, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -151,6 +151,18 @@ pub struct Slot {
     pub observation: String,
 }
 
+impl From<&evidence::Slot> for Slot {
+    fn from(slot: &evidence::Slot) -> Self {
+        Self {
+            index: slot.slot as usize,
+            process: slot.process.clone(),
+            public: slot.endpoints.public.clone(),
+            command: slot.endpoints.command.clone(),
+            observation: slot.endpoints.observation.clone(),
+        }
+    }
+}
+
 /// The deployment an execution runs against, and its shared configuration.
 pub struct Deployment {
     pub slots: Vec<Slot>,
@@ -158,6 +170,8 @@ pub struct Deployment {
     pub client: reqwest::Client,
     pub configuration: evidence::Configuration,
     pub execution: String,
+    pub(super) standby: Option<Slot>,
+    pub(super) admin: Option<String>,
 }
 
 /// One replicated group as every voter observes it.
@@ -166,11 +180,11 @@ pub struct ObservedGroup {
     pub history: String,
     pub voters: Vec<String>,
     pub cells: u64,
-    namespace: String,
-    leader_slot: usize,
+    pub(super) namespace: String,
+    pub(super) leader_slot: usize,
     term: u64,
-    membership_revision: u64,
-    members: BTreeMap<usize, u64>,
+    pub(super) membership_revision: u64,
+    pub(super) members: BTreeMap<usize, u64>,
     caught_up: bool,
 }
 
@@ -186,13 +200,7 @@ impl Deployment {
             .slots
             .iter()
             .filter(|slot| slot.role == "voter")
-            .map(|slot| Slot {
-                index: slot.slot as usize,
-                process: slot.process.clone(),
-                public: slot.endpoints.public.clone(),
-                command: slot.endpoints.command.clone(),
-                observation: slot.endpoints.observation.clone(),
-            })
+            .map(Slot::from)
             .collect();
         slots.sort_by_key(|slot| slot.index);
         ensure!(
@@ -222,6 +230,16 @@ impl Deployment {
                 .build()?,
             configuration: shared,
             execution: plan.execution.clone(),
+            standby: plan
+                .slots
+                .iter()
+                .find(|slot| slot.role == "standby")
+                .map(Slot::from),
+            admin: plan
+                .slots
+                .iter()
+                .find(|slot| slot.slot == 0)
+                .and_then(|slot| slot.endpoints.admin.clone()),
         })
     }
 
@@ -329,15 +347,19 @@ impl Deployment {
     /// Both survivors must agree, then catch the follower up to their leader's
     /// observed commit index. An HTTP response alone proves no replicated state.
     async fn caught_up(&self, stopped: Option<usize>) -> Result<Vec<ObservedGroup>> {
-        let deadline = Instant::now() + Duration::from_secs(60);
         let slots: Vec<_> = self
             .slots
             .iter()
             .filter(|slot| Some(slot.index) != stopped)
             .collect();
+        self.caught_up_on(&slots).await
+    }
+
+    pub(super) async fn caught_up_on(&self, slots: &[&Slot]) -> Result<Vec<ObservedGroup>> {
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let mut observed = Vec::new();
-            for slot in &slots {
+            for slot in slots {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if let Ok(Ok((200, body))) =
                     tokio::time::timeout(remaining, self.get(&slot.observation)).await
@@ -351,7 +373,7 @@ impl Deployment {
                 }
             }
             if observed.len() == slots.len() {
-                if let Some(groups) = settled(&observed, &slots, self.configuration.occupancy)? {
+                if let Some(groups) = settled(&observed, slots, self.configuration.occupancy)? {
                     if groups.iter().all(|group| group.caught_up) {
                         return Ok(groups);
                     }
@@ -368,11 +390,10 @@ impl Deployment {
 
 /// Exercise the pre-replacement steps on a runner-owned deployment without
 /// minting evidence for the full leader scenario.
-pub(super) async fn probe_leader_minority() -> Result<()> {
+pub(super) async fn probe_leader(case: &str, replace: bool) -> Result<()> {
     let mut sql = primitive_sql::SqlBinding::default();
     check_coverage(&sql)?;
-    let Some(execution) = evidence::Execution::from_env("primitive_sql_leader_minority_probe")?
-    else {
+    let Some(execution) = evidence::Execution::from_env(case)? else {
         return Ok(());
     };
     ensure!(
@@ -382,6 +403,10 @@ pub(super) async fn probe_leader_minority() -> Result<()> {
         "the minority probe requires SQL leader cells"
     );
     let deployment = Deployment::open(&execution)?;
+    ensure!(
+        !replace || deployment.configuration.namespace == "managed",
+        "the replacement probe requires a managed namespace"
+    );
     let lab = primitive_lab::Lab::new(execution.plan())?;
     sql.prepare(&deployment).await?;
     sql.phase(Phase::Baseline, &deployment, &mut Faults::default())
@@ -405,6 +430,12 @@ pub(super) async fn probe_leader_minority() -> Result<()> {
         "every group needs a successor term after physical leader loss"
     );
     sql.assert_recovered_state(&deployment, follower).await?;
+    if replace {
+        primitive_replacement::replace(&deployment, &lab, leader, follower, &caught_up).await?;
+        sql.assert_recovered_state(&deployment, leader).await?;
+        eprintln!("managed SQL replacement preserved both groups and their original state");
+        return Ok(());
+    }
     lab.act(leader, primitive_lab::Action::Start).await?;
     require_same_groups(&aligned, &deployment.caught_up(None).await?)?;
     sql.assert_recovered_state(&deployment, leader).await?;

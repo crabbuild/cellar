@@ -399,6 +399,8 @@ done''', timeout=20)
             "command": f"http://{self.address(voter['slot'], 'ingress')}",
             "observation": f"http://{self.address(voter['slot'], 'ingress')}/observe",
             "peer": self.address(voter["slot"], "internal")}} for voter, process in zip(self.voters, processes)]
+        if self.mode == "managed":
+            records[0]["endpoints"]["admin"] = f"http://{self.address(0, 'admin')}"
         return processes, records, {"container": self.containers["rustfs"], **store}
 
     def run_test(self, report, ident, argv, timeout):
@@ -476,10 +478,10 @@ done''', timeout=20)
         return results
 
 
-def preflight(lab, image, revision, manifest):
+def preflight(lab, image, revision, manifest, *, voter_slots=3):
     """Check the lab and the image before any resource exists.
 
-    The lab is Linux with cgroup v2 and room for three voters, RustFS, the test
+    The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
     and the CLI. No other execution's container is live. The image was built
     from this committed source, and its embedded manifest matches it.
     Returns each role's executable digest inside the image.
@@ -487,8 +489,10 @@ def preflight(lab, image, revision, manifest):
     os_type, cgroups, cpus, memory = lab.docker(
         "info", "--format", "{{.OSType}} {{.CgroupVersion}} {{.NCPU}} {{.MemTotal}}").split()
     require(os_type == "linux" and cgroups == "2", "The lab needs Linux with cgroup v2")
-    require(int(cpus) >= 5 and int(memory) >= 3 * MEMORY_BYTES + 2 * GIB + GIB // 2,
-            "The lab needs five CPUs and 11.5 GiB for three voters, RustFS, the test and the CLI")
+    required_cpus = voter_slots + 2
+    required_gib = 3 * voter_slots + 2.5
+    require(int(cpus) >= required_cpus and int(memory) >= voter_slots * MEMORY_BYTES + 2 * GIB + GIB // 2,
+            f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
     require(lab.docker("image", "inspect", "--format",

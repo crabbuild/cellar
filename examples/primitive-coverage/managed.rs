@@ -289,7 +289,7 @@ pub async fn operator(
         Permission::FleetCapacity,
         Permission::FleetTopology,
     ];
-    cellar_admin::router(Console {
+    let router = cellar_admin::router(Console {
         domain: domain.clone(),
         fleets: BTreeMap::from([(
             FLEET.to_owned(),
@@ -311,7 +311,13 @@ pub async fn operator(
         audit: AuditStore::open(&admin.state.join("audit.sqlite"))?,
         assets: admin.state.join("assets"),
         origins: vec![],
-    })
+    })?;
+    if config.voters.len() > crate::configuration::INITIAL_VOTERS {
+        return Ok(
+            router.merge(crate::replacement::router(config, domain, service, declarations).await?)
+        );
+    }
+    Ok(router)
 }
 
 /// Wait for the operator to create both first groups, start them on this

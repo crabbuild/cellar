@@ -58,6 +58,18 @@ struct Attachment {
 type Labels = BTreeMap<String, String>;
 type Attachments = BTreeMap<String, Attachment>;
 
+#[derive(serde::Serialize)]
+pub(super) struct CapacityEvidence {
+    pub container: String,
+    pub disk: String,
+    pub cgroup: String,
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    pub memory_swap_disabled: bool,
+    pub used_memory_bytes: u64,
+    pub used_durable_bytes: u64,
+}
+
 impl<'a> Lab<'a> {
     pub(super) fn new(plan: &'a Plan) -> Result<Self> {
         ensure!(
@@ -70,7 +82,7 @@ impl<'a> Lab<'a> {
         })
     }
 
-    pub(super) async fn act(&self, index: usize, action: Action) -> Result<()> {
+    fn voter(&self, index: usize) -> Result<(&Slot, &Process)> {
         let slot = self
             .plan
             .slots
@@ -83,6 +95,47 @@ impl<'a> Lab<'a> {
             .iter()
             .find(|process| process.id == slot.process)
             .context("Docker slot has no planned process")?;
+        Ok((slot, process))
+    }
+
+    pub(super) async fn measure_capacity(&self, index: usize) -> Result<CapacityEvidence> {
+        let (slot, process) = self.voter(index)?;
+        let (state, _) = self.inspect(slot, process).await?;
+        require_limits(process, &state)?;
+        let memory =
+            std::fs::read_to_string(format!("/sys/fs/cgroup{}/memory.current", process.cgroup))?;
+        let mut du = tokio::process::Command::new("du");
+        du.args(["--summarize", "--block-size=1", "--", &process.disk])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(DOCKER_TIMEOUT, du.output()).await??;
+        ensure!(
+            output.status.success(),
+            "could not measure standby disk allocation"
+        );
+        let used_durable_bytes = String::from_utf8(output.stdout)?
+            .split_whitespace()
+            .next()
+            .context("disk allocation was empty")?
+            .parse()?;
+        let (after, _) = self.inspect(slot, process).await?;
+        ensure!(
+            after.running && state.pid == after.pid,
+            "standby process changed during capacity measurement"
+        );
+        Ok(CapacityEvidence {
+            container: process.id.clone(),
+            disk: process.disk.clone(),
+            cgroup: process.cgroup.clone(),
+            cpu_millis: process.cpu_millis,
+            memory_bytes: process.memory_bytes,
+            memory_swap_disabled: true,
+            used_memory_bytes: memory.trim().parse()?,
+            used_durable_bytes,
+        })
+    }
+
+    pub(super) async fn act(&self, index: usize, action: Action) -> Result<()> {
+        let (slot, process) = self.voter(index)?;
         let (state, attached) = self.inspect(slot, process).await?;
         let id = process.id.as_str();
         match action {

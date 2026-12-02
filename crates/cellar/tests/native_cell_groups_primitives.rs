@@ -34,6 +34,8 @@ mod primitive_driver;
 mod primitive_lab;
 #[path = "support/cell_group_primitive_relay.rs"]
 mod primitive_relay;
+#[path = "support/cell_group_primitive_replacement.rs"]
+mod primitive_replacement;
 #[path = "support/cell_group_primitive_sql.rs"]
 mod primitive_sql;
 
@@ -131,6 +133,7 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
                 command: format!("http://10.0.0.{slot}:8081"),
                 observation: format!("http://10.0.0.{slot}:8081/observe"),
                 peer: format!("10.0.0.{slot}:7000"),
+                admin: None,
             },
         })
         .collect();
@@ -348,7 +351,14 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
 /// This probe emits no acceptance evidence. Voter replacement has its own gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitive_sql_leader_minority_probe() -> Result<()> {
-    primitive_driver::probe_leader_minority().await
+    primitive_driver::probe_leader("primitive_sql_leader_minority_probe", false).await
+}
+
+/// Qualify the standby and reconcile managed replacement on both groups.
+/// This diagnostic separates replacement from the full leader acceptance gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_sql_managed_replacement_probe() -> Result<()> {
+    primitive_driver::probe_leader("primitive_sql_managed_replacement_probe", true).await
 }
 
 /// A driver that omits one public symbol of its entry fails the coverage

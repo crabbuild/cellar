@@ -264,6 +264,16 @@ class DockerContractTests(unittest.TestCase):
     LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
               "memory.current": "1"}
 
+    def test_live_replacement_overlap_charges_four_voters(self):
+        class Lab:
+            def docker(self, *args):
+                if args[0] != "info":
+                    raise AssertionError("preflight must refuse before opening the lab")
+                return f"linux 2 6 {12 * 1024 ** 3}"
+
+        with self.assertRaisesRegex(lab.RunnerError, "14.5 GiB for 4 voters"):
+            docker.preflight(Lab(), "unused", "unused", {}, voter_slots=4)
+
     def test_the_record_names_the_container_its_disk_and_its_cgroup(self):
         record = docker.docker_process(self.CONTAINER, "/guest/slot-0", f"/system.slice/docker-{self.CONTAINER}.scope",
                                        self.LIMITS, "v" * 64)

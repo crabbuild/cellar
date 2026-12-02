@@ -85,6 +85,10 @@ work in the host. The language lifecycle increment can exercise that path
 with guest invocations in flight. The [remaining sequence](#remaining-work-in-the-users-order)
 tracks the changes in this worktree and their open qualification.
 
+Main `6b3c200b3` adds the bounded TLA+ models in [qualification](qualification.md#bounded-tla-model-checking).
+The branch includes that revision. The Docker minority probe retains its
+earlier pinned source `35ce038d9`.
+
 ### Evidence from the #273 branch
 
 - Docker term fencing passed the native exec fixture in both image modes and
@@ -269,8 +273,9 @@ native RF3 test target type-checked with the source-side changes. The target
 can prove an existing terminal receipt with a private linearizable read and
 archive coverage at the S3 minimum. A seal for an untouched sequence may
 still need two ordinary receipts, and recovery must fit the byte quota. The
-four focused source claim and recovery tests passed. The target read and wire
-rejection tests are queued.
+four focused source claim and recovery tests passed, along with ten retention
+tests and three owner-capacity tests. The target read and wire rejection tests
+are queued.
 
 ### Language adapter bindings and services checkpoint
 
@@ -330,8 +335,12 @@ The smoke used no Raft group. The record and ordered Docker journal are under
 replacement standby's labelled start after the follower has caught up. The
 SQL minority probe now drives the leadership handoff, process kill and network
 partition, then checks all three public paths for refusal and unchanged state
-after catch-up and retained restart. This probe is separate from `leader`
-acceptance. The standby membership transition remains open.
+after catch-up and retained restart. The managed replacement probe qualifies
+the measured standby and replaces the reconnected follower through the
+public fleet APIs. It restarts and requalifies the killed voter after the
+first stable roster changes, so settlement can observe that retained seed
+owner. Neither probe emits an acceptance marker. The managed movement still
+needs its physical run, and unmanaged replacement remains open.
 
 ### Remaining work, in the user's order
 

@@ -506,7 +506,16 @@ API and cuts it and a second voter from the quorum. It checks that the
 remaining voter refuses writes and strong reads, reconnects the follower,
 waits for fresh terms and catch-up, then checks the original state before and
 after the killed voter's retained restart. It emits no acceptance marker.
-The full `leader` scenario still requires the standby membership transition.
+
+`primitive_sql_managed_replacement_probe` also measures and qualifies the
+standby, then uses fleet reserve and reconcile operations for each namespace.
+It replaces the reconnected follower. After a fresh quorum read shows the
+standby in the first stable roster, the driver restarts and requalifies the
+killed voter. The fleet needs live closure probes from former seed owners
+before it settles the movement. The probe rechecks both original group
+histories and the SQL state after both moves complete. The overlap needs six
+CPUs and at least 14.5 GiB in the Linux lab. The probe still needs a Docker
+run. Unmanaged membership and full `leader` acceptance remain open.
 
 The second increment delivers the slice in development form:
 
