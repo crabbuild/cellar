@@ -4,14 +4,13 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current CG-17 handoff at main `4ce2ba59d`
+## Current CG-17 handoff through main `f10a22fbf`
 
 Written on 2026-12-02 for the next session. Next focus: finish CG-17, then
 CG-13, CG-15 and CG-16.
 
-- No CG pull request is open, and no worker is running.
-- The lab lock is free.
-- The runner's lab VM is stopped, with its disk and Docker build cache kept.
+- The invocation-port campaign stopped its lab VM and released its lock. The
+  VM's disk and Docker build cache were kept.
 - Main CI for `4ce2ba59d` was queued or pending at this checkpoint. #271 also
   merged while its pull-request checks were pending.
 - CG-17 accepts **0/32** formal cases. The runs below are implementation
@@ -43,6 +42,7 @@ Merged since the [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2
     `RaftFleetNamespace` (#271).
 - The unfinished-invocation design (#267), its decisions (#268), and retrying
   dependent calls with their original identity (#273).
+- Joined managed-stop ownership and gate diagnostics (#274).
 - CI and test budget fixes (#260, #261).
 
 ### Read first
@@ -74,15 +74,14 @@ These sources are canonical. This handoff does not repeat them.
 ### Current audit
 
 The [remaining-work audit](remaining-work.md) reflects the adapter and runner
-updates through main `c8eaf3af2`. The local `codex/cg17-atomic-kv-expiry`
+updates through main `4ce2ba59d`. The local `codex/cg17-atomic-kv-expiry`
 worktree is superseded by main.
 
-The fast-forward pull of `origin/main` confirmed `4ce2ba59d` as the base for
-this follow-up. The P0 implementation resumes with invocation-scoped port
-connections, outbound interception, the unfinished receipt owner and its
-public outcome, then language adapters 4–6. The provider-volume recovery
-design is already present and requires review. The 1,184-cell hybrid and all
-formal acceptance oracles remain in scope.
+The branch pulled main `f10a22fbf` after the invocation-port campaign on
+`eb69666a4`. The latest main change covers managed stop and diagnostics. The
+next public-adapter implementation is outbound interception. The
+provider-volume recovery design, unfinished receipt owner and public outcome,
+and language adapters 4–6 with the 1,184-cell hybrid remain in the P0 scope.
 
 ### Evidence from the #273 branch
 
@@ -127,8 +126,15 @@ checks read EOF and explicitly closes the half-open socket. The native rerun
 passed all four configurations in 83.8 s, including the polled WebSocket
 exchange and refusal when a later invocation tried to reuse either handle.
 Both native fixtures used the in-memory object store and a real Docker
-Engine. The real RustFS fixture remains a qualification gate for this
-increment.
+Engine.
+
+The `native-docker-sessions` campaign on `eb69666a4` passed both real RustFS
+fixtures and all eight configurations. The exec case took 98.7 s and the port
+case took 90.4 s. The run record, native logs and original RustFS output are
+retained under `cg17-invocation-ports.kE4WzN` on the workspace volume. The
+campaign used one host-native process for three voters. The full lease and
+owner lifecycle, independent-voter failure and formal acceptance gates remain
+open.
 
 ### Evidence still owed on merged work
 
@@ -181,9 +187,9 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
      reruns passed. The remaining qualification covers the full lease and
      owner lifecycle with RustFS, independent voters, and a real SIGKILL.
    - Increment 4 implements invocation-scoped `Port::connect` and
-     `connect_websocket` over a claim-bound relay. The native RF3 rerun passed
-     both image modes and both durability minima. Qualify the same fixture
-     with real RustFS.
+     `connect_websocket` over a claim-bound relay. The native and real RustFS
+     RF3 fixtures passed both image modes and both durability minima at
+     `eb69666a4`.
 
    After them:
    - [container sessions](container-sessions.md#increments) increment 3,
