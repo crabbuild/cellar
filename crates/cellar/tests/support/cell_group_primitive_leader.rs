@@ -288,6 +288,9 @@ pub(super) async fn run(
         faults,
     )
     .await?;
+    for driver in &mut *drivers {
+        driver.hold_child(deployment, REMOVED, faults).await?;
+    }
     // Sample the commit cuts after the driver has independently seen its writes.
     for leader in &mut leaders {
         let cut = view(deployment, REMOVED, &leader.namespace).await?;
@@ -316,6 +319,17 @@ pub(super) async fn run(
         })
         .await?;
         successor_cuts.push(successor);
+    }
+    let probe_leader = successor_cuts
+        .iter()
+        .find(|cut| cut.namespace == "probe")
+        .context("probe leader after owner failure")?
+        .member
+        - 1;
+    for driver in &mut *drivers {
+        driver
+            .recover_child(deployment, probe_leader, faults)
+            .await?;
     }
     match plan.platform {
         Platform::Docker => {

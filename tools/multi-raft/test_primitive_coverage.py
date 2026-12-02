@@ -114,6 +114,19 @@ class CoverageTests(unittest.TestCase):
                 records.append({"symbol": symbol, "identity": f"original-{index}-{number}",
                                 "expected": recorded, "observed": recorded,
                                 "proof": config["minimum"] if durable else "none", "duplicate_commits": 0})
+            if (entry["id"], scenario, config["path"]) == ("sql-binding", "leader", "sdk"):
+                parent = f"held-sql-parent-{index}"
+                interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 1,
+                               "result_sha256": coverage.sha(b""), "state_sha256": coverage.sha(b"1")}
+                records.append({"symbol": "cellar::sdk::sql::PreparedStatement::run", "identity": parent,
+                                "expected": interrupted, "observed": interrupted,
+                                "proof": config["minimum"], "duplicate_commits": 0})
+                ordered = observations["events"]
+                kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
+                ordered.insert(kill, {"kind": "dependent-commit-observed", "subjects": [parent]})
+                ordered.insert(kill + 2, {"kind": "parent-interrupted", "subjects": [parent]})
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
             ledger = {**header, "records": records,
                       "payloads": [{"expected_sha256": cls.payload["sha256"], "restored": cls.payload}]
                       if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster")
@@ -845,6 +858,34 @@ class RunCheckTests(unittest.TestCase):
     def test_docker_run_needs_its_docker_journal(self):
         with self.assertRaisesRegex(coverage.CoverageError, "needs its Docker event journal"):
             self.check(journal=False)
+
+    def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
+        outcome = {"outcome": "interrupted", "checkpoints": 1, "state_sha256": coverage.sha(b"1")}
+        records = [{"identity": "original-parent", "expected": outcome,
+                    "symbol": "cellar::sdk::sql::PreparedStatement::run"}]
+        events = [{"kind": "dependent-commit-observed", "subjects": ["original-parent"]},
+                  {"kind": "leader-killed", "subjects": ["owner"]},
+                  {"kind": "parent-interrupted", "subjects": ["original-parent"]}]
+
+        def check():
+            coverage.check_held_sql_child({"records": records}, {"events": events},
+                                          {"id": "sql-binding"}, "leader", {"path": "sdk"})
+
+        check()
+        events[2]["subjects"] = ["new-parent"]
+        with self.assertRaisesRegex(coverage.CoverageError, "same parent interruption"):
+            check()
+        events[2]["subjects"] = ["original-parent"]
+        events[0], events[1] = events[1], events[0]
+        with self.assertRaisesRegex(coverage.CoverageError, "same parent interruption"):
+            check()
+        events[0], events[1] = events[1], events[0]
+        outcome["state_sha256"] = coverage.sha(b"2")
+        with self.assertRaisesRegex(coverage.CoverageError, "one dependent SQL commit"):
+            check()
+        records.clear()
+        with self.assertRaisesRegex(coverage.CoverageError, "one interrupted parent"):
+            check()
 
     def test_journal_must_record_each_physical_fault(self):
         self.journal = [line for line in self.journal if json.loads(line)["Action"] != "kill"]

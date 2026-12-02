@@ -135,6 +135,24 @@ pub trait FamilyDriver: Send {
         faults: &'a mut Faults,
     ) -> BoxFuture<'a, Result<()>>;
 
+    fn hold_child<'a>(
+        &'a mut self,
+        _deployment: &'a Deployment,
+        _leader: usize,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recover_child<'a>(
+        &'a mut self,
+        _deployment: &'a Deployment,
+        _leader: usize,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn clock<'a>(
         &'a mut self,
         _plan: &'a evidence::Plan,

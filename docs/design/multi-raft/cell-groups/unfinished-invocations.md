@@ -464,10 +464,14 @@ which `check-run` refuses for a `retry` cell. Under `leader`, which kills the
 probe cell's leader during a dependent call, every resend must end in the
 original result or *Interrupted* within the owner's bound, and independent
 state must show the committed checkpoints once and no second child mutation.
-The `leader` scenario needs the owner: without it, an operation pending across
-the kill stays unknown until its receipt expires. Development runs remain
-non-evidence; evidence needs the runner's Docker platform. No increment accepts
-a formal case.
+The SQL SDK driver holds an unfinished probe after a dependent SQL update.
+An independent read on a different voter must see the committed increment
+before the runner kills the parent leader. The original connection must close
+without a response. After election, the original command must return a typed
+`Interrupted` with one checkpoint and the counter must still equal one. The
+independent verifier binds these observations to the same command identity
+around the journaled kill. The constrained run and the separately injected
+loss of a child reply remain open. Development runs remain non-evidence.
 
 ## Risks
 

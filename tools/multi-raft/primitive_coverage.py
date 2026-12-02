@@ -543,6 +543,23 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
         require(payload["restored"]["sha256"] == payload["expected_sha256"], "Restored payload bytes differ")
 
 
+def check_held_sql_child(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["path"]) != ("sql-binding", "leader", "sdk"):
+        return
+    interrupted = [row for row in ledger["records"] if row["expected"]["outcome"] == "interrupted"]
+    require(len(interrupted) == 1, "SQL leader scenario needs one interrupted parent")
+    parent = interrupted[0]
+    require(parent["symbol"] == "cellar::sdk::sql::PreparedStatement::run"
+            and parent["expected"]["checkpoints"] == 1
+            and parent["expected"]["state_sha256"] == sha(b"1"),
+            "Interrupted parent must retain its checkpoint and one dependent SQL commit")
+    required = ["dependent-commit-observed", "leader-killed", "parent-interrupted"]
+    events = [event for event in observations["events"] if event["kind"] in required]
+    require([event["kind"] for event in events] == required
+            and events[0]["subjects"] == events[2]["subjects"] == [parent["identity"]],
+            "SQL owner loss must fall between the child's commit and the same parent interruption")
+
+
 def verify_report(root, report_item, contract_bytes, cases, revision, source_inputs, test_sha256):
     inventory = load_contracts(contract_bytes, cases)
     require(inventory["status"] == "reviewed", "Primitive API inventory is incomplete")
@@ -600,6 +617,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_observations(observations, config, selected, revision, case, faults)
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
+        check_held_sql_child(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
@@ -744,6 +762,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     if journal_path is not None:
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
+    check_held_sql_child(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
         "cell": context["cell"], "source_revision": revision, "configuration": config,

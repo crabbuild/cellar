@@ -20,6 +20,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+#[path = "cell_group_primitive_sql_child.rs"]
+mod child;
+
 const ENTRY: &str = "sql-binding";
 const PROBE: &str = "p0";
 const DATABASE: &str = "d0";
@@ -394,6 +397,7 @@ pub struct SqlBinding {
     paths: Vec<PathState>,
     minimum: String,
     pending: BTreeMap<usize, LostWrite>,
+    child: Option<child::HeldChild>,
 }
 
 struct LostWrite {
@@ -473,6 +477,15 @@ impl SqlBinding {
         base: &str,
         call: &Call<'_>,
     ) -> Result<(u16, Value)> {
+        let response = Self::wire_request(deployment, base, call)?.send().await?;
+        Ok((response.status().as_u16(), response.json().await?))
+    }
+
+    fn wire_request(
+        deployment: &Deployment,
+        base: &str,
+        call: &Call<'_>,
+    ) -> Result<reqwest::RequestBuilder> {
         let Call {
             path,
             operation,
@@ -494,13 +507,10 @@ impl SqlBinding {
                 .client
                 .post(format!("{base}/{}/sql/{operation}", path.name())),
         };
-        let response = request
+        Ok(request
             .bearer_auth(&deployment.token)
             .header("content-type", "application/json")
-            .body(serde_json::to_vec(body)?)
-            .send()
-            .await?;
-        Ok((response.status().as_u16(), response.json().await?))
+            .body(serde_json::to_vec(body)?))
     }
 
     /// Send one request through its path to `base`, a slot's endpoint or a relay.
@@ -1079,5 +1089,36 @@ impl FamilyDriver for SqlBinding {
             .find(|state| state.path == path)
             .context("no records for this path")?;
         Ok(std::mem::take(&mut state.records))
+    }
+
+    fn hold_child<'a>(
+        &'a mut self,
+        deployment: &'a Deployment,
+        leader: usize,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.child = Some(child::HeldChild::start(deployment, leader, faults).await?);
+            Ok(())
+        })
+    }
+
+    fn recover_child<'a>(
+        &'a mut self,
+        deployment: &'a Deployment,
+        leader: usize,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let child = self.child.take().context("missing held SQL child")?;
+            let record = child.recover(self, deployment, leader, faults).await?;
+            self.paths
+                .iter_mut()
+                .find(|state| state.path == Path::Sdk)
+                .context("missing SDK path")?
+                .records
+                .push(record);
+            Ok(())
+        })
     }
 }

@@ -111,6 +111,42 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
             Ok(json!({"count": result.count}))
         }
         "migrations" => Ok(json!(database.migrations(context, &ledger).await?)),
+        "prepare-held-child" => {
+            database
+                .exec(
+                    context,
+                    "CREATE TABLE held_child(id INTEGER PRIMARY KEY, commits INTEGER NOT NULL); \
+                     INSERT INTO held_child VALUES(1, 0);",
+                )
+                .await?;
+            Ok(Value::Null)
+        }
+        "held-child-state" => database
+            .prepare_read_only("SELECT commits FROM held_child WHERE id = 1")
+            .first(context, Some("commits"))
+            .await?
+            .ok_or_else(|| invalid("held child counter missing")),
+        "hold-child" => {
+            if request.path != "sdk" {
+                return Err(invalid("holding a child requires the probe cell"));
+            }
+            let storage = context.storage().map_err(sql::Error::from_error)?;
+            storage
+                .put_json("held-child-parent", &json!(request.key))
+                .map_err(sql::Error::from_error)?;
+            // The dependent binding's first source checkpoint admits the
+            // intent and the private parent write before it sends the child.
+            let committed = database
+                .prepare("UPDATE held_child SET commits = commits + 1 WHERE id = 1")
+                .run(context)
+                .await?;
+            if committed.meta.changes != 1 {
+                return Err(invalid("held child failed to commit once"));
+            }
+            // The fixture kills the parent leader after an independent read
+            // sees the dependent commit. This handler never returns a result.
+            std::future::pending().await
+        }
         "write" => {
             // The key and the effect commit in one batch, so a retry with the
             // same key returns the recorded result and never repeats the effect.
@@ -442,7 +478,7 @@ fn check_receipt(recorded: &Value, expected: &Value) -> Result<Value> {
 }
 
 /// Every operation the probe class registers for the `sdk` path.
-pub const OPERATIONS: [&str; 17] = [
+pub const OPERATIONS: [&str; 18] = [
     "migrate",
     "migrations",
     "write",
@@ -460,6 +496,7 @@ pub const OPERATIONS: [&str; 17] = [
     "bind_values",
     "limits",
     "state",
+    "hold-child",
 ];
 
 /// How a failed operation ended.
