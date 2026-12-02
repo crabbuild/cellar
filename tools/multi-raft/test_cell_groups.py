@@ -53,7 +53,7 @@ class SqlCampaignTests(unittest.TestCase):
                                  features)
                 selection = argv[argv.index("--") + 1]
                 env = kwargs["env"]
-                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "javascript-websockets"):
+                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "javascript-websockets", "python-websockets"):
                     self.assertEqual(env["CARGO_PROFILE_TEST_OPT_LEVEL"], "1")
                     self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG_ASSERTIONS"], "true")
                     self.assertEqual(env["CARGO_PROFILE_TEST_OVERFLOW_CHECKS"], "true")
@@ -68,7 +68,7 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertEqual("--nocapture" in argv,
                                      selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                                                    "rustfs_queue_four_in_flight_preserves_acknowledged_messages"))
-                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "javascript-websockets"):
+                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "javascript-websockets", "python-websockets"):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
                 if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
@@ -472,6 +472,20 @@ class JavaScriptWebSocketCampaignTests(unittest.TestCase):
 
     def test_preserves_every_failure(self):
         self.campaign("zero", "javascript-websockets", keep_going=True)
+
+
+class PythonWebSocketCampaignTests(unittest.TestCase):
+    campaign = SqlCampaignTests.campaign
+
+    def test_runs_the_python_room_from_the_adapter_crate(self):
+        target, cases, _, _ = cell_groups.SUITES["python-websockets"]
+        self.assertEqual(target, "shared_websockets")
+        self.assertEqual(cases, ("rustfs_python_websocket_sessions_survive_leader_moves",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES["python-websockets"], ("cellar-python", "embed"))
+        self.campaign(suite="python-websockets")
+
+    def test_refuses_zero_selection(self):
+        self.campaign("zero", "python-websockets")
 
 
 class CacheEvidenceTests(unittest.TestCase):
