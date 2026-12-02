@@ -2,7 +2,7 @@
 
 //! Shared HTTP result-byte bounds, independent of dispatch and SQL owners.
 use crate::application::consensus;
-use crate::engine_api::HttpResponse;
+use crate::engine_api::{HttpChunkStream, HttpResponse};
 use anyhow::Result;
 use futures_util::StreamExt;
 
@@ -34,38 +34,53 @@ pub(crate) async fn buffer(
         .checked_sub(headers)
         .and_then(|n| n.checked_sub(64))
         .ok_or(consensus::CommandFailure::Overloaded)?;
+    if let Some(stream) = response.stream.take() {
+        response.body = collect(stream, std::mem::take(&mut response.body), maximum).await?;
+    }
     anyhow::ensure!(
         response.body.len() <= maximum,
         consensus::CommandFailure::Overloaded
     );
-    if let Some(mut stream) = response.stream.take() {
-        let mut chunks = 0;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(anyhow::Error::msg)?;
-            anyhow::ensure!(
-                chunk.len() <= maximum - response.body.len(),
-                consensus::CommandFailure::Overloaded
-            );
-            response.body.extend_from_slice(&chunk);
-            chunks += 1;
-            if chunks == 32 {
-                // The byte bound does not limit ready empty chunks. Return
-                // control to the enclosing deadline/cancellation owner even
-                // when the producer never yields, without spawning more work.
-                let mut yielded = false;
-                std::future::poll_fn(|cx| {
-                    if yielded {
-                        std::task::Poll::Ready(())
-                    } else {
-                        yielded = true;
-                        cx.waker().wake_by_ref();
-                        std::task::Poll::Pending
-                    }
-                })
-                .await;
-                chunks = 0;
-            }
+    Ok(response)
+}
+
+/// Append a stream to `bytes`, refusing with `Overloaded` once the total
+/// would exceed `maximum`. The stream drops as soon as either bound fails.
+pub(crate) async fn collect(
+    mut stream: HttpChunkStream,
+    mut bytes: Vec<u8>,
+    maximum: usize,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        bytes.len() <= maximum,
+        consensus::CommandFailure::Overloaded
+    );
+    let mut chunks = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            chunk.len() <= maximum - bytes.len(),
+            consensus::CommandFailure::Overloaded
+        );
+        bytes.extend_from_slice(&chunk);
+        chunks += 1;
+        if chunks == 32 {
+            // The byte bound does not limit ready empty chunks. Return
+            // control to the enclosing deadline/cancellation owner even
+            // when the producer never yields, without spawning more work.
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if yielded {
+                    std::task::Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            chunks = 0;
         }
     }
-    Ok(response)
+    Ok(bytes)
 }

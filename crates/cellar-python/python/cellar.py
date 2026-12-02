@@ -117,7 +117,7 @@ class SDKError(Exception):
     def __init__(self, message: str, code: str = "HostError", outcome: str | None = None) -> None:
         super().__init__(message)
         self.code = code
-        self.outcome = outcome or ("not_committed" if code in ("Conflict", "ContextExpired", "ContextMismatch", "NotSubmitted", "ValidationError") else "unknown")
+        self.outcome = outcome or ("not_committed" if code in ("Conflict", "ContextExpired", "ContextMismatch", "NotSubmitted", "UnsupportedCapability", "ValidationError") else "unknown")
 
 
 class ValidationError(SDKError, ValueError):
@@ -157,6 +157,13 @@ class ContextMismatch(SDKError):
 
 class Conflict(SDKError):
     """A checked storage batch failed without applying its mutations."""
+
+
+class UnsupportedCapability(SDKError):
+    """A shared-group cell refused an operation with no shared owner before any effect."""
+
+    def __init__(self, message: str = "Cellar operation is unsupported on shared-group cells", code: str = "UnsupportedCapability", outcome: str | None = None) -> None:
+        super().__init__(message, code, outcome)
 
 
 @dataclass(frozen=True)
@@ -1409,7 +1416,8 @@ class Context:
                 # A valid native envelope owns its evidenced outcome and cause.
                 error_type = {"Conflict": Conflict, "ValidationError": ValidationError,
                               "Overloaded": Overloaded, "Ambiguous": Ambiguous,
-                              "OwnershipLost": OwnershipLost}.get(code, SDKError)
+                              "OwnershipLost": OwnershipLost,
+                              "UnsupportedCapability": UnsupportedCapability}.get(code, SDKError)
                 failure = error_type(error, code, outcome)
                 failure.errno = value.get("errno")
                 failure.operation = value.get("operation")

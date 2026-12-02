@@ -14,8 +14,12 @@ use fastwebsockets::{Frame, OpCode, Role, WebSocket};
 
 const SCRIPT: &str = "cell-websocket-service";
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
-/// Three failed lease probes at a 10 second interval, plus scheduling slack.
+/// A failed renewal wakes the lease within 10 seconds; three failed lease
+/// probes 10 seconds apart and scheduling slack follow.
 const LOSS_TIMEOUT: Duration = Duration::from_secs(90);
+/// One 10 second renewal round, plus scheduling slack. Two such reports in a
+/// row cannot both come from the 60 second lease command.
+const RENEWAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Client = WebSocket<reqwest::Upgraded>;
 
@@ -155,6 +159,20 @@ impl Cell for SocketCell {
                         + 1;
                     self.storage.put_json("synced", &json!(synced))?;
                     Ok(Output::Http(text_response(json!({"synced": true}))))
+                }
+                Invocation::Fetch(request) if request.url.ends_with("/stamps") => {
+                    // Each room session's auto-response time as the leader
+                    // knows it; remote owners report theirs to the leader.
+                    let mut stamps = serde_json::Map::new();
+                    for socket in context.websockets(Some("room"))? {
+                        stamps.insert(
+                            socket.id().to_string(),
+                            json!(socket.auto_response_timestamp(&context)?),
+                        );
+                    }
+                    Ok(Output::Http(text_response(serde_json::Value::Object(
+                        stamps,
+                    ))))
                 }
                 Invocation::WebSocketOpen { id, protocol } => {
                     self.track.opens.fetch_add(1, Ordering::AcqRel);
@@ -551,6 +569,45 @@ async fn dialed_after_move(
     Ok(())
 }
 
+type Stamps = serde_json::Map<String, serde_json::Value>;
+
+async fn stamps(cluster: &ManagedCluster, via: usize) -> Result<Stamps> {
+    get(cluster, via, "/stamps")
+        .await?
+        .as_object()
+        .cloned()
+        .context("auto-response stamps")
+}
+
+/// Wait until the leader knows a newer auto-response time for every session
+/// in `before`.
+async fn renewed(cluster: &ManagedCluster, via: usize, before: &Stamps) -> Result<()> {
+    let newer = |now: &Stamps| {
+        before.iter().all(|(id, old)| {
+            match (old.as_f64(), now.get(id).and_then(|time| time.as_f64())) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(old), Some(new)) => new > old,
+            }
+        })
+    };
+    let mut last = Stamps::new();
+    let reached = cellar::asyncrt::timeout(RENEWAL_TIMEOUT, async {
+        loop {
+            last = stamps(cluster, via).await?;
+            if newer(&last) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    match reached {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("auto-response times were not renewed: {before:?} -> {last:?}"),
+    }
+}
+
 async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
     let mut members: Vec<u64> = (1..=cluster.hosts.len() as u64).collect();
     let leader = self::leader(cluster, &members).await?;
@@ -617,6 +674,22 @@ async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
         text(&mut a).await? == "pong",
         "the owner kept the replicated pair"
     );
+
+    // Renewals report owners' auto-response times to the new leader without
+    // a command. An auto-response invokes nothing, so only a renewal or a
+    // lease probe can carry a remote owner's time.
+    let via = self::leader(cluster, &members).await?;
+    for round in 0..2 {
+        let before = stamps(cluster, via).await?;
+        ensure!(before.len() == 2, "room sessions: {before:?}");
+        send(&mut a, "ping").await?;
+        ensure!(text(&mut a).await? == "pong");
+        send(&mut b, "ping").await?;
+        ensure!(text(&mut b).await? == "pong");
+        renewed(cluster, via, &before)
+            .await
+            .with_context(|| format!("renewal round {round}"))?;
+    }
     dialed_after_move(cluster, &members, track, follower)
         .await
         .context("dialed session after the move")?;

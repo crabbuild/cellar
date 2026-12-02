@@ -2,9 +2,9 @@
 
 //! Bounded HTTP body reads owned by the original shared-group invocation.
 
-use super::buffer::buffer;
+use super::buffer::{buffer, collect};
 use crate::application::{consensus, Context};
-use crate::engine_api::{HttpChunkStream, HttpResponse};
+use crate::engine_api::{HttpChunkStream, HttpResponse, RequestBody};
 use anyhow::{anyhow, Result};
 
 pub(super) async fn read(
@@ -38,4 +38,50 @@ pub(super) async fn read(
     let response = call.future.await??;
     context.check_binding_turn()?;
     Ok(response.body)
+}
+
+/// Read an owned request body stream inside the shared invocation, with its
+/// writer held and before the call's source proof, so the proof covers every
+/// write its producer made. The body is bounded by `limit` (`Overloaded`) and
+/// by the original deadline (`DeadlineExceeded`). Byte bodies pass through.
+pub(in crate::application) async fn materialize(
+    context: &Context,
+    body: RequestBody,
+    limit: usize,
+) -> Result<RequestBody> {
+    let RequestBody::Stream(id) = body else {
+        return Ok(body);
+    };
+    context.check_binding_turn()?;
+    let remaining = crate::storage::capture_raft_dispatch()?
+        .ok_or(consensus::CommandFailure::UnsupportedCapability)?
+        .remaining_timeout()?;
+    let stream = context
+        .io
+        .transfer_body_stream(id)
+        .ok_or_else(|| anyhow!("fetch: body stream is not owned"))?
+        .take_stream(id)
+        .map_err(anyhow::Error::msg)?;
+    let bytes = crate::asyncrt::timeout(remaining, collect(stream, Vec::new(), limit))
+        .await
+        .map_err(|_| consensus::RuntimeError::DeadlineExceeded)??;
+    context.check_binding_turn()?;
+    Ok(RequestBody::Bytes(bytes.into()))
+}
+
+/// Drain a shared fetch handler's streamed response into its command receipt.
+/// No byte leaves before that receipt. The body must fit the result bound
+/// (`Overloaded`) and finish by the invocation's original deadline
+/// (`DeadlineExceeded`); either failure fails the invocation, as a buffered
+/// response over the bound already does.
+pub(crate) async fn drain_receipt(response: HttpResponse, limit: usize) -> Result<HttpResponse> {
+    if response.stream.is_none() {
+        return Ok(response);
+    }
+    let remaining = crate::storage::capture_raft_dispatch()?
+        .ok_or(consensus::CommandFailure::UnsupportedCapability)?
+        .remaining_timeout()?;
+    crate::asyncrt::timeout(remaining, buffer(response, Some(limit)))
+        .await
+        .map_err(|_| consensus::RuntimeError::DeadlineExceeded)?
 }

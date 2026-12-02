@@ -121,3 +121,53 @@ fn oversized_body_preserves_typed_refusal() {
         Some(&consensus::CommandFailure::Overloaded)
     );
 }
+
+/// An endless producer of equal chunks, as from a stream that never closes.
+struct Endless {
+    signals: Arc<Signals>,
+    chunk: usize,
+}
+
+impl Stream for Endless {
+    type Item = std::result::Result<Vec<u8>, String>;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.signals.polls.fetch_add(1, Ordering::AcqRel);
+        Poll::Ready(Some(Ok(vec![7; self.chunk])))
+    }
+}
+
+impl Drop for Endless {
+    fn drop(&mut self) {
+        self.signals.dropped.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn request_bodies_fill_their_bound_exactly_and_stop_at_the_first_excess() {
+    let wake = Waker::from(Arc::new(Signals::default()));
+    let fits = futures_util::stream::iter([Ok(vec![1; 600]), Ok(vec![2; 424])]);
+    let mut collected = Box::pin(collect(Box::pin(fits), Vec::new(), 1024));
+    let Poll::Ready(Ok(bytes)) = collected.as_mut().poll(&mut Context::from_waker(&wake)) else {
+        panic!("a body at its bound did not complete");
+    };
+    assert_eq!(bytes.len(), 1024);
+    assert_eq!((bytes[599], bytes[600]), (1, 2));
+
+    let signals = Arc::new(Signals::default());
+    let endless = Endless {
+        signals: signals.clone(),
+        chunk: 512,
+    };
+    let mut collected = Box::pin(collect(Box::pin(endless), Vec::new(), 1024));
+    let Poll::Ready(Err(error)) = collected.as_mut().poll(&mut Context::from_waker(&wake)) else {
+        panic!("an endless body did not refuse at its bound");
+    };
+    assert_eq!(
+        error.downcast_ref::<consensus::CommandFailure>(),
+        Some(&consensus::CommandFailure::Overloaded)
+    );
+    // Two chunks fill the bound; the third exceeds it and nothing more is read.
+    assert_eq!(signals.polls.load(Ordering::Acquire), 3);
+    assert!(signals.dropped.load(Ordering::Acquire));
+}

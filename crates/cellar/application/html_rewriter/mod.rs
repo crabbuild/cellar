@@ -541,7 +541,8 @@ impl HtmlRewriter {
     }
 
     /// On a shared group the pump is joined invocation work. Read the rewritten
-    /// body inside the invocation; a streamed shared response still refuses.
+    /// body inside the invocation, or return it from a fetch handler, which
+    /// drains it into the receipt.
     pub fn transform(&self, context: &Context, response: Response) -> Result<Response> {
         context.check_binding_turn()?;
         let config = host::RewriterConfig {

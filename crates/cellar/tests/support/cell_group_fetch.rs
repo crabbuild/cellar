@@ -54,12 +54,16 @@ impl Cell for FetchCell {
                             .as_deref()
                             == Some("target")
                     );
-                    let refused =
+                    // A shared fetch drains a streamed body into its receipt,
+                    // so the conversion is admitted. This handler still returns
+                    // its buffered response below.
+                    let streamed =
                         Response::streaming(200, Box::pin(futures_util::stream::empty()), vec![])
-                            .into_http(&context)
-                            .err()
-                            .context("streaming needs its own session owner")?;
-                    ensure!(refused.is::<CommandFailure>());
+                            .into_http(&context)?;
+                    ensure!(
+                        streamed.stream.is_some() && streamed.websocket.is_none(),
+                        "a streamed response lost its body"
+                    );
                     let value = self
                         .0
                         .get_json("value")?

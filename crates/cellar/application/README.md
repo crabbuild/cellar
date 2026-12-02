@@ -125,11 +125,15 @@ For ordinary shared-group cells, `Context::fetch`, declared
 `Context::service` Fetch/RPC, and generated `sdk::rpc` clients and routers use the
 same original invocation. HTTP and service I/O first prove the source checkpoint
 at its requested Quorum or S3 minimum. Replies are buffered within the cell's
-result bound; request streams and WebSocket upgrades require their separate
-session adapters. The original deadline includes checkpoint preparation, network
-work and body collection. Expiry or leader revocation cancels owned I/O;
-external effects with a lost reply remain uncertain. Arbitrary HTTP providers
-must supply application idempotency and reconciliation when required.
+result bound. A streamed request body is read inside the invocation, within the
+checkpoint bound, before that proof; a fetch handler's streamed response drains
+into its receipt. WebSocket upgrades use their separate session owner. The
+original deadline includes checkpoint preparation, network work and body
+collection. Expiry, leader revocation or a caller's abort signal cancels owned
+I/O; external effects with a lost reply remain uncertain. Arbitrary HTTP
+providers must supply application idempotency and reconciliation when required.
+See [auxiliary APIs](../../../docs/design/multi-raft/cell-groups/auxiliary-apis.md)
+for abort timers and stream bounds.
 
 Service declarations and RPC exposure/codec policy participate in the immutable
 namespace definition. Provisioning accepts the deployment's `services` tuples.

@@ -1504,7 +1504,8 @@
       ],
       "owners": [
         "crates/cellar/application/websocket.rs",
-        "crates/cellar/application/websocket_shared.rs",
+        "crates/cellar/application/websocket_shared/mod.rs",
+        "crates/cellar/application/websocket_shared/prober.rs",
         "crates/cellar/storage/sqlite/websocket_sessions.rs",
         "crates/cellar/transport/websocket/shared.rs",
         "crates/cellar/application/consensus/native_websocket.rs",
@@ -2281,7 +2282,7 @@
       ],
       "permission": "Invocation, loader and resource policy",
       "proof": "Disposable resources do not imply durability",
-      "ordering": "Streaming, cancellation and ownership; critical sections hold the cell writer as joined invocation work",
+      "ordering": "Streaming, cancellation and ownership; critical sections and stream producers hold the cell writer as joined invocation work; abort timers are unreferenced invocation work; shared request streams are read before the source proof and fetch response streams drain into the receipt",
       "recovery": "Recreate disposable resources and join old owners",
       "case": "primitives_stateless_bindings_and_ephemeral_resources",
       "refusals": {}

@@ -3,10 +3,11 @@
 //! Leader-to-owner exchanges of shared-group WebSocket sessions.
 //!
 //! The leader replica of a cell's group prepares, releases or aborts an output
-//! batch, or probes a lease, at the exact process that owns the session. The
-//! owner accepts an exchange only for its own process and only from a replica
-//! that its routing view lists for that group. Bodies carry frames and ids;
-//! the authenticated head binds their digest to the TLS session. See
+//! batch, probes a lease or renews it, at the exact process that owns the
+//! session. The owner accepts an exchange only for its own process and only
+//! from a replica that its routing view lists for that group. Bodies carry
+//! frames and ids; the authenticated head binds their digest to the TLS
+//! session. See
 //! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
 use super::snapshots::{read_bulk_head, Wire};
 use super::*;
@@ -128,6 +129,8 @@ enum Head {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pair: Option<(String, String)>,
     },
+    /// Ids travel in the body.
+    Renew,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -208,16 +211,24 @@ fn encode_action(action: Action) -> Result<(Head, Vec<u8>), TransportError> {
         }
         Action::Release(batch) => (Head::Release { batch }, Vec::new()),
         Action::Abort(batch, close) => (Head::Abort { batch, close }, Vec::new()),
-        Action::Probe(ids, pair) => {
-            if ids.len() > crate::ws_shared::MAX_BATCH_IDS {
-                return Err(TransportError::Limit);
-            }
-            (
-                Head::Probe { pair },
-                ids.iter().flat_map(|id| id.to_be_bytes()).collect(),
-            )
-        }
+        Action::Probe(ids, pair) => (Head::Probe { pair }, encode_ids(&ids)?),
+        Action::Renew(ids) => (Head::Renew, encode_ids(&ids)?),
     })
+}
+
+fn encode_ids(ids: &[u64]) -> Result<Vec<u8>, TransportError> {
+    if ids.len() > crate::ws_shared::MAX_BATCH_IDS {
+        return Err(TransportError::Limit);
+    }
+    Ok(ids.iter().flat_map(|id| id.to_be_bytes()).collect())
+}
+
+fn decode_ids(body: &[u8]) -> Result<Vec<u64>, TransportError> {
+    if !body.len().is_multiple_of(8) || body.len() / 8 > crate::ws_shared::MAX_BATCH_IDS {
+        return Err(TransportError::Protocol);
+    }
+    let (ids, _) = body.as_chunks::<8>();
+    Ok(ids.iter().map(|id| u64::from_be_bytes(*id)).collect())
 }
 
 fn take<'a>(body: &mut &'a [u8], len: usize) -> Result<&'a [u8], TransportError> {
@@ -286,16 +297,14 @@ fn decode_action(head: Head, mut body: &[u8]) -> Result<Action, TransportError> 
         Head::Release { batch } if body.is_empty() => Action::Release(batch),
         Head::Abort { batch, close } if body.is_empty() => Action::Abort(batch, close),
         Head::Probe { pair } => {
-            if !body.len().is_multiple_of(8) || body.len() / 8 > crate::ws_shared::MAX_BATCH_IDS {
-                return Err(TransportError::Protocol);
-            }
+            let ids = decode_ids(body)?;
             if let Some((request, response)) = &pair {
                 crate::storage::websocket_sessions::validate_auto_response(request, response)
                     .map_err(|_| TransportError::Protocol)?;
             }
-            let (ids, _) = body.as_chunks::<8>();
-            Action::Probe(ids.iter().map(|id| u64::from_be_bytes(*id)).collect(), pair)
+            Action::Probe(ids, pair)
         }
+        Head::Renew => Action::Renew(decode_ids(body)?),
         Head::Release { .. } | Head::Abort { .. } => return Err(TransportError::Protocol),
     })
 }
