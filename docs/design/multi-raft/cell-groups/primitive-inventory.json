@@ -2258,7 +2258,8 @@
         "crates/cellar/application/http/buffer.rs",
         "crates/cellar/application/loader.rs",
         "crates/cellar/application/facets.rs",
-        "crates/cellar/application/sockets.rs",
+        "crates/cellar/application/sockets/mod.rs",
+        "crates/cellar/application/sockets/shared.rs",
         "crates/cellar/application/streams.rs",
         "crates/cellar/application/html_rewriter/mod.rs",
         "crates/cellar/application/concurrency.rs",
@@ -2282,7 +2283,7 @@
       ],
       "permission": "Invocation, loader and resource policy",
       "proof": "Disposable resources do not imply durability",
-      "ordering": "Streaming, cancellation and ownership; critical sections and stream producers hold the cell writer as joined invocation work; abort timers are unreferenced invocation work; shared request streams are read before the source proof and fetch response streams drain into the receipt",
+      "ordering": "Streaming, cancellation and ownership; critical sections and stream producers hold the cell writer as joined invocation work; abort timers are unreferenced invocation work; shared request streams are read before the source proof and fetch response streams drain into the receipt; shared sockets belong to their invocation, send after its source proof and close when it ends or its fence changes",
       "recovery": "Recreate disposable resources and join old owners",
       "case": "primitives_stateless_bindings_and_ephemeral_resources",
       "refusals": {}

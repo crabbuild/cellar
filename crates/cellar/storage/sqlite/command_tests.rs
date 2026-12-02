@@ -241,3 +241,52 @@ fn unreferenced_work_needs_an_asynchronous_command_and_its_failure_fails_it() ->
     active.cancel_work()?;
     database.abort(active)
 }
+
+#[test]
+fn owned_resources_drop_when_their_command_ends_or_is_cancelled() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(std::sync::Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let mut database = CommandDatabase::open(&root.path().join("owned.sqlite"), None, 16 << 20)?;
+    let inputs = CommandInputs {
+        now_unix_millis: 1000,
+        random: [5; 32],
+    };
+    database.transaction(inputs, |tx| tx.storage().map(drop))?;
+    let dropped = std::sync::Arc::new(AtomicUsize::new(0));
+
+    // A committed command keeps its resources until it is settled.
+    let committed = database.begin(inputs, 1)?;
+    let authority = committed.turn(|tx| tx.storage()?.raft_command_authority())?;
+    committed.turn(|_| own_resource(&authority, Box::new(Counted(dropped.clone()))))?;
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    database.settle(committed, Ok(()))?;
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+    // Cancelling a command drops its resources before it is aborted.
+    let cancelled = database.begin(inputs, 1)?;
+    let authority = cancelled.turn(|tx| tx.storage()?.raft_command_authority())?;
+    cancelled.turn(|_| own_resource(&authority, Box::new(Counted(dropped.clone()))))?;
+    cancelled.cancel_work()?;
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    database.abort(cancelled)?;
+
+    // Another command's storage authority cannot attach a resource here.
+    let first = database.begin(inputs, 1)?;
+    let stale = first.turn(|tx| tx.storage()?.raft_command_authority())?;
+    database.abort(first)?;
+    let second = database.begin(inputs, 1)?;
+    assert!(second
+        .turn(|_| own_resource(&stale, Box::new(Counted(dropped.clone()))))
+        .is_err());
+    database.abort(second)?;
+    assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    Ok(())
+}

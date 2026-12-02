@@ -25,6 +25,7 @@ pub(crate) use command::commit_work as commit_raft_work;
 pub(crate) use command::confirm_checkpoint_work as confirm_raft_checkpoint_work;
 pub(crate) use command::confirm_read_work as confirm_raft_read_work;
 pub(crate) use command::dispatch_has_writer as raft_dispatch_has_writer;
+pub(crate) use command::own_resource as own_raft_resource;
 pub(crate) use command::require_dispatch_storage as require_raft_dispatch_storage;
 pub(crate) use command::require_storage as require_raft_command_storage;
 pub(crate) use command::schedule_dispatch_work as schedule_raft_dispatch_work;
