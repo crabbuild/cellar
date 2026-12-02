@@ -607,7 +607,10 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
         None => catalog_fault::Store::default(),
     });
     let signals = Arc::new(contract::Signals::default());
-    let (app, config) = application(signals.clone(), scheduled)?;
+    let (app, mut config) = application(signals.clone(), scheduled)?;
+    if matches!(scenario, Scenario::Compensation) {
+        config.workflow_bindings[0].settings.definition = Some(compensation::original_definition());
+    }
     let mut fixture = Fixture::with_namespaces(
         extents,
         &[

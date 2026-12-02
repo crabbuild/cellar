@@ -216,6 +216,11 @@ attempts to open the retained voter with a changed definition, checks the typed
 contract mismatch and restarts the original deployment. The completed
 compensation keeps its original effect and the pending step resumes under its
 original identity.
+The fixture also compares a bounded operator history page during the hold,
+after the refused startup and retained restart, and after completion. These
+checks bind the resumed attempt to the original definition, generation and
+event prefix, and require the rejected deployment to enter zero callbacks.
+
 The common callback budget is bounded to 300 seconds; long sleeps and event
 waits release that owner, but continuous callback work must fit its admitted
 budget. Full Workflow/CG-17 acceptance remains open until its complete public

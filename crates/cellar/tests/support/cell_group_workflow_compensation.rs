@@ -4,14 +4,39 @@
 use super::*;
 
 const INSTANCE: &str = "cancel-restart";
+const DEFINITION_VERSION: &str = "cancel-restart-v1";
+
+pub(super) fn original_definition() -> cellar::sdk::workflow::Definition {
+    definition(DEFINITION_VERSION)
+}
+
+fn definition(version: &str) -> cellar::sdk::workflow::Definition {
+    use cellar::sdk::workflow::{Definition, DefinitionEdge, DefinitionKind, DefinitionNode};
+    Definition {
+        version: version.into(),
+        nodes: ["reserve", "charge"]
+            .into_iter()
+            .map(|name| DefinitionNode {
+                id: name.into(),
+                label: name.into(),
+                kind: DefinitionKind::Activity,
+                step: Some(name.into()),
+                description: String::new(),
+            })
+            .collect(),
+        edges: vec![DefinitionEdge {
+            from: "reserve".into(),
+            to: "charge".into(),
+            label: String::new(),
+        }],
+    }
+}
 
 async fn refuse_changed_definition(cluster: &ManagedCluster, generation: u8) -> Result<()> {
-    let (application, configuration) = application_with_sink(
-        Arc::new(contract::Signals::default()),
-        false,
-        true,
-        [95; 32],
-    )?;
+    let signals = Arc::new(contract::Signals::default());
+    let (application, mut configuration) =
+        application_with_sink(signals.clone(), false, true, [95; 32])?;
+    configuration.workflow_bindings[0].settings.definition = Some(definition("replacement"));
     let mut candidate = cluster.fixtures[0].clone();
     candidate.application = application;
     candidate.configuration = Some(configuration);
@@ -36,6 +61,11 @@ async fn refuse_changed_definition(cluster: &ManagedCluster, generation: u8) -> 
         ),
         "changed Workflow definition refused for another reason: {error:#}"
     );
+    ensure!(
+        signals.v2_forward.load(Ordering::SeqCst) == 0
+            && signals.v2_rollback.lock().unwrap().is_empty(),
+        "the refused deployment entered an original Workflow callback"
+    );
     Ok(())
 }
 
@@ -56,6 +86,22 @@ async fn generation(cluster: &ManagedCluster) -> Result<String> {
         .as_str()
         .context("Workflow compensation generation")?
         .to_owned())
+}
+
+async fn history_page(cluster: &ManagedCluster) -> Result<serde_json::Value> {
+    let (status, body) = operator(
+        cluster,
+        INSTANCE,
+        json!({"operation":"history","cursor":0}),
+        None,
+        true,
+    )
+    .await?;
+    ensure!(
+        status == 200 && body["result"]["events"].is_array(),
+        "Workflow compensation history page: {status} {body}"
+    );
+    Ok(body["result"].clone())
 }
 
 pub(super) async fn exercise(
@@ -84,6 +130,32 @@ pub(super) async fn exercise(
     ];
     ensure!(signals.v2_rollback.lock().unwrap().as_slice() == first);
     ensure!(sink_effects(cluster, 149).await? == json!(["undo-charge"]));
+    let pending = history_page(cluster).await?;
+    let prefix = pending["events"].as_array().context("pending history")?;
+    let definition = original_definition();
+    let expected_definition =
+        json!({"definition": &definition, "revision": definition.revision()?});
+    ensure!(
+        pending["done"] == false
+            && pending["definitions"][original.as_str()] == expected_definition
+            && prefix.iter().all(|event| event["generation"] == original),
+        "pending history lost its original Workflow definition or generation"
+    );
+    for (kind, step, attempt) in [
+        ("rollback_step_completed", "charge", 2.0),
+        ("rollback_attempt_started", "reserve", 1.0),
+    ] {
+        ensure!(
+            prefix
+                .iter()
+                .filter(|event| event["type"] == kind
+                    && event["stepName"] == step
+                    && event["attempt"].as_f64() == Some(attempt))
+                .count()
+                == 1,
+            "missing or repeated Workflow event {kind} for {step} attempt {attempt}"
+        );
+    }
 
     let old_leader = managed_fixture::leader(&cluster.hosts, group).await?;
     let old_term = cluster.hosts[old_leader]
@@ -123,6 +195,10 @@ pub(super) async fn exercise(
     expected.push(("reserve".into(), 1));
     ensure!(signals.v2_rollback.lock().unwrap().as_slice() == expected);
     ensure!(sink_effects(cluster, 150).await? == json!(["undo-charge"]));
+    ensure!(
+        history_page(cluster).await? == pending,
+        "refused deployment or resumed callback changed the proven history prefix"
+    );
 
     signals.release_rollback.notify_one();
     let final_status = state(cluster, INSTANCE, "terminated").await?;
@@ -131,6 +207,22 @@ pub(super) async fn exercise(
         "{final_status}"
     );
     ensure!(sink_effects(cluster, 151).await? == json!(["undo-charge", "undo-reserve"]));
+    let terminal = history_page(cluster).await?;
+    let events = terminal["events"].as_array().context("terminal history")?;
+    ensure!(
+        terminal["done"] == true
+            && terminal["definitions"] == pending["definitions"]
+            && events.starts_with(prefix)
+            && events[prefix.len()..]
+                .iter()
+                .filter(|event| event["type"] == "rollback_step_completed"
+                    && event["stepName"] == "reserve"
+                    && event["attempt"].as_f64() == Some(1.0)
+                    && event["generation"] == original)
+                .count()
+                == 1,
+        "completion changed prior history or did not settle the retained reserve attempt"
+    );
     let history = call_at(cluster, leader, "history", INSTANCE).await?;
     let completed: Vec<_> = history
         .as_array()
