@@ -510,34 +510,41 @@ impl SqlBinding {
     }
 
     /// The path's state, read through the native handler on another voter.
+    /// The read changes nothing, so a refusal or a lost connection is read
+    /// again until the reconcile window closes.
     async fn state(&self, deployment: &Deployment, path: Path, slot: usize) -> Result<Value> {
-        let body = json!({"path": path.name(), "database": DATABASE, "operation": "state"});
+        let body = serde_json::to_vec(
+            &json!({"path": path.name(), "database": DATABASE, "operation": "state"}),
+        )?;
         let deadline = Instant::now() + RECONCILE;
         let slot = slot % 3;
         loop {
-            let response = deployment
-                .client
-                .post(format!(
-                    "{}/native/sql/state",
-                    deployment.slots[slot].public
-                ))
-                .bearer_auth(&deployment.token)
-                .header("content-type", "application/json")
-                .body(serde_json::to_vec(&body)?)
-                .send()
-                .await?;
-            let status = response.status().as_u16();
-            let reply: Value = response.json().await?;
-            if status == 200 {
-                return reply.get("ok").cloned().context("state result");
-            }
+            let read = async {
+                let response = deployment
+                    .client
+                    .post(format!(
+                        "{}/native/sql/state",
+                        deployment.slots[slot].public
+                    ))
+                    .bearer_auth(&deployment.token)
+                    .header("content-type", "application/json")
+                    .body(body.clone())
+                    .send()
+                    .await?;
+                let status = response.status().as_u16();
+                let reply: Value = response.json().await?;
+                ensure!(status == 200, "{status} {reply}");
+                reply.get("ok").cloned().context("state result")
+            };
+            let error = match read.await {
+                Ok(state) => return Ok(state),
+                Err(error) => error,
+            };
             ensure!(
                 Instant::now() < deadline,
-                "state read through slot {slot}: {status} {reply}"
+                "state read through slot {slot}: {error:#}"
             );
-            eprintln!(
-                "primitive driver: state read through slot {slot} unresolved: {status} {reply}"
-            );
+            eprintln!("primitive driver: state read through slot {slot} unresolved: {error:#}");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }

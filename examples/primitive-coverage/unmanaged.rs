@@ -96,7 +96,7 @@ pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<Nati
         local.node,
         local.disk,
         local.process,
-        LogOpenMode::Create,
+        crate::configuration::log_mode(&native.data_dir),
     );
     log.max_groups = shared.controller.max_groups;
     let mut host = RaftHostOptions {

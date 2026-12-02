@@ -285,6 +285,16 @@ pub fn cluster() -> Result<ClusterId> {
     Ok(ClusterId::new([1; 16])?)
 }
 
+/// A first boot creates the voter's replica log; a retained restart, which
+/// the runner gives a voter that exits before it serves, resumes it.
+pub fn log_mode(data_dir: &Path) -> LogOpenMode {
+    if data_dir.join("raft").exists() {
+        LogOpenMode::Resume
+    } else {
+        LogOpenMode::Create
+    }
+}
+
 /// The deployment's two namespaces, in the order the observation reports them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Namespace {

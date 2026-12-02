@@ -136,7 +136,7 @@ pub async fn prepare(
         peer.node,
         peer.disk,
         peer.process,
-        LogOpenMode::Create,
+        crate::configuration::log_mode(&native.data_dir),
     );
     log.max_groups = shared.controller.max_groups;
     let mut host = RaftHostOptions {
@@ -320,11 +320,24 @@ pub async fn operator(
 /// that peer's current boot.
 pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCells) -> Result<()> {
     let cluster = crate::configuration::cluster()?;
+    let deadline = Instant::now() + PROVISIONING;
     for namespace in Namespace::ALL {
-        let started = service
-            .start_managed_namespace_first_group(cluster, namespace.id()?, PROVISIONING)
-            .await
-            .with_context(|| format!("start the {} first group", namespace.name()))?;
+        // One startup call waits at most a minute for the operator's first
+        // group; until it exists the call refuses at its deadline.
+        let started = loop {
+            match service
+                .start_managed_namespace_first_group(cluster, namespace.id()?, STARTUP)
+                .await
+            {
+                Err(CellGroupStartupError::Refused(CellGroupControllerError::Runtime(
+                    RuntimeError::DeadlineExceeded,
+                ))) if Instant::now() < deadline => continue,
+                started => {
+                    break started
+                        .with_context(|| format!("start the {} first group", namespace.name()))?
+                }
+            }
+        };
         ensure!(
             started == namespace.group()?,
             "managed namespace {} started another group",

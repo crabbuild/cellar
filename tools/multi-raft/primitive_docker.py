@@ -363,7 +363,8 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
                   f"CELLAR_PRIMITIVE_SECRETS={shlex.quote(self.root)}/secrets RUST_BACKTRACE=1 "
                   f"timeout --signal=TERM --kill-after=10s {int(timeout)} "
                   + " ".join(map(shlex.quote, argv))
-                  + f" > {shlex.quote(self.root)}/logs/output.log 2> {shlex.quote(self.root)}/logs/stderr.log; echo $?")
+                  + f" < /dev/null > {shlex.quote(self.root)}/logs/output.log"
+                  + f" 2> {shlex.quote(self.root)}/logs/stderr.log; echo $?")
         self.lab.run(f"mkdir -p -m 700 {shlex.quote(self.root)}/logs")
         code = int(self.lab.run(script, timeout=timeout + 120).strip())
         for name, data in self.lab.pull(guest).items():
