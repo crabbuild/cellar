@@ -572,6 +572,8 @@ SUITES = {
         "native_cell_groups_primitives",
         ("rustfs_queue_transfer_receipts_bind_payload_after_purge_and_restart",
          "rustfs_axum_queue_transfer_receipts_bind_payload_after_purge_and_restart",
+         "rustfs_queue_transfer_receipt_expires_after_purge_without_traffic",
+         "rustfs_axum_queue_transfer_receipt_expires_after_purge_without_traffic",
          "rustfs_queue_cross_deployment_faults_preserve_quorum",
          "rustfs_queue_axum_cross_deployment_faults_preserve_quorum"),
         "Queue transfer payload identity through public SDK/native/Axum and retained RF3 restart",
@@ -579,7 +581,9 @@ SUITES = {
         "creates a DLQ receipt; purge removes its message, archive catch-up precedes retained "
         "restart, and exact replay must not resurrect it. Changed bytes, content type, message "
         "identity and provenance refuse; a mixed batch rolls back its preceding message and "
-        "receipt. Native and Axum cross-deployment faults cover partial retries, stale generations, "
+        "receipt. The retention check verifies idle receipt expiry after purge and a new delivery "
+        "under the original transfer identity. Native and Axum cross-deployment faults cover partial retries, "
+        "stale generations, "
         "active purge, a lost cross-group S3 DLQ reply, retained restart and retention. "
         "Native voters share one process. Independent voter crashes, "
         "clock/deployment changes, load and disk-loss recovery remain separate gates.",
