@@ -331,6 +331,7 @@ deliverable, not those implementation or deployment gates.
 | `sdk-export-classification.md` | Assignment of compiled SDK exports to primitive inventory entries, and the options for those still unclassified |
 | `primitive-runner.md` | How CG-17 runs exact cases against constrained voter processes: executions, plans, faults, drivers and report assembly, with the first SQL slice |
 | `language-adapters.md` | JavaScript and Python cells on shared groups: declaration, composed `Registry` admission, bridge API mapping, execution model and delivery increments |
+| `unfinished-invocations.md` | The durable owner that settles unfinished cell invocations, what a same-identity resend returns at each stage, dependent-call retry by identity and delivery increments |
 
 The complete scope includes managed fleet integration, effect identity preservation
 through split/merge, disaster recovery while a transfer is incomplete, and full

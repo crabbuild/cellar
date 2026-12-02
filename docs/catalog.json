@@ -842,6 +842,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/unfinished-invocations.md",
+      "title": "Unfinished invocations on shared groups",
+      "summary": "Define the durable owner that drives every unfinished cell invocation to a settled outcome, and what a same-identity resend returns at each stage.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/progress.md",
       "title": "Cell-group implementation progress",
       "summary": "Source-pinned cell-group implementation checkpoints and qualification limits.",
