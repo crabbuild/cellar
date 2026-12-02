@@ -304,8 +304,8 @@ label into `journal.jsonl`. `check-run --journal` refuses a run whose physical
 fault events lack their matching Docker events, each found after those of the
 fault before it. A Docker run must supply its journal. The journal comes from
 the Docker daemon, not from the test, so a test cannot claim a fault that did
-not happen. A later report format can carry the journal, so that the report
-verifier checks it too.
+not happen. The assembled report retains the hashed journal and the independent
+report verifier checks it again.
 
 Fencing uses the CG-13 launcher's ledger and signing key. As in CG-13, both stay
 on the lab host and never enter a container. The launcher is Python, so the
@@ -415,7 +415,7 @@ and `leader` refuse unresolved operations.
 - the source revision and source input digest;
 - the contract digests;
 - one executable manifest per role and feature;
-- one run per cell, with its command, output, observations and ledger.
+- one run per cell, with its command, output, Docker journal, observations and ledger.
 
 The report's status is `acceptance` only when the inventory is reviewed and every
 cell has a passing run; otherwise it is `failed` or `diagnostic`.

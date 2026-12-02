@@ -81,6 +81,7 @@ class CoverageTests(unittest.TestCase):
             run = {"cell": cell, "case": case, "configuration": config,
                    "binaries": {role: binary["id"] for role, binary in binaries.items()},
                    "command": {"argv": [test, case, "--exact", "--test-threads=1", "--nocapture"], "exit_code": 0},
+                   "journal": cls.put(f"journals/{index}.jsonl", cls.journal(observations)),
                    "observations": cls.put(f"observations/{index}.json", cls.encode(observations)),
                    "ledger": cls.put(f"ledgers/{index}.json", cls.encode(ledger))}
             run["command"]["output"] = cls.put(f"logs/{index}.log", cls.pass_log(run))
@@ -89,6 +90,25 @@ class CoverageTests(unittest.TestCase):
     @staticmethod
     def encode(value):
         return json.dumps(value, separators=(",", ":")).encode()
+
+    @classmethod
+    def journal(cls, observations):
+        events = [{"Type": "container", "Action": "start", "Actor": {"ID": "a" * 64}}]
+        for event in observations["events"]:
+            fault = event["kind"]
+            if fault in coverage.RUSTFS_RULES:
+                events.append({"Type": "container", "Action": coverage.RUSTFS_RULES[fault],
+                               "Actor": {"ID": "b" * 64, "Attributes": {coverage.ROLE_LABEL: "rustfs"}}})
+            elif fault in coverage.JOURNAL_RULES:
+                _, alternatives = coverage.JOURNAL_RULES[fault]
+                for subject in event["subjects"]:
+                    for kind, action, attribute, values in alternatives[0]:
+                        attrs = {"container": subject} if kind == "network" else {}
+                        if attribute is not None:
+                            attrs[attribute] = sorted(values)[0]
+                        events.append({"Type": kind, "Action": action,
+                                       "Actor": {"ID": subject, "Attributes": attrs}})
+        return b"\n".join(map(cls.encode, events)) + b"\n"
 
     @classmethod
     def pass_log(cls, run):
@@ -139,6 +159,33 @@ class CoverageTests(unittest.TestCase):
         contracts["primitive-inventory.json"] = (coverage.ROOT / coverage.PACKAGE / "primitive-inventory.json").read_bytes()
         with self.assertRaisesRegex(coverage.CoverageError, "inventory is incomplete"):
             self.verify(self.report(), contracts)
+
+    def test_final_report_requires_a_hashed_journal_for_every_run(self):
+        report = self.report()
+        del report["runs"][0]["journal"]
+        with self.assertRaisesRegex(coverage.CoverageError, "primitive run"):
+            self.verify(report)
+        report = self.report()
+        report["runs"][0]["journal"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(coverage.CoverageError, "different hash"):
+            self.verify(report)
+
+    def test_final_report_replays_physical_faults_in_order(self):
+        for scenario, action in (("leader", "kill"), ("shutdown", "die")):
+            with self.subTest(scenario=scenario):
+                report = self.report()
+                run = self.edit_run(report, lambda run: f"/{scenario}/" in run["cell"])
+                entries = (self.root / run["journal"]["path"]).read_bytes().splitlines()
+                without_fault = [entry for entry in entries if json.loads(entry)["Action"] != action]
+                run["journal"] = self.put("missing-fault.jsonl", b"\n".join(without_fault))
+                with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks"):
+                    self.verify(report)
+        report = self.report()
+        run = self.edit_run(report, lambda run: "/leader/" in run["cell"])
+        entries = (self.root / run["journal"]["path"]).read_bytes().splitlines()
+        run["journal"] = self.put("reordered-faults.jsonl", b"\n".join(reversed(entries)))
+        with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks"):
+            self.verify(report)
 
     def test_removing_a_required_cell_never_redefines_applicability(self):
         for fragment in ("queue/leader", "/extents/", "/unmanaged/", "/s3/", "/python/", "/javascript/",

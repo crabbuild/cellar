@@ -254,9 +254,22 @@ voters reported no ready leader before the deadline. Its other three
 configurations passed. The SQL recovery fixture reached settlement but still
 expected an ambiguous retry in all eight profiles. It now checks the typed
 `Interrupted` result from both receipt lookup and resend and keeps its
-independent SQL row and callback counts. The corrected fixture is rebuilding.
-The original failures are in `nextest-retry.log`. The same-identity retry fault
-cases and runner campaigns still need evidence.
+independent SQL row and callback counts. The corrected SQL fixture passed all
+eight configurations in 243.78 s. The separate S3 EventStream Ack rerun passed
+all four configurations in 86.15 s. Both reruns used three voters in one
+process and the in-memory object store. `corrected-sql-and-ack.json` binds the
+results and their logs. The original failures remain in `nextest-retry.log`.
+
+The published cell summary now separates unresolved child intents, which block
+parking, from unfinished parents, which contribute a wake deadline. Receipt
+lookup and re-execution can resolve an earlier ambiguous result using a
+definite `Interrupted` proof for the original command ID. Dependent retries
+also handle a forwarded `NotLeader` as retryable and preserve a definite
+pre-entry origin refusal. The same-identity fault cases, park and wake with
+RustFS, and the runner campaigns still need evidence. Settlement currently
+allocates an ordinary maintenance receipt and can be starved by exhausted
+receipt or client capacity. A target-side seal may need two receipts, so
+reserving space solely for parent settlement would leave an unresolved child.
 
 ### Language adapter bindings and services checkpoint
 
@@ -273,13 +286,23 @@ The typed RPC fixtures use the existing generated Counter clients and provider
 registrations. They exercise exact i64 values, replay and conflict behavior at
 the new leader, and an independent read. `javascript-typed-rpc` and
 `python-typed-rpc` select those real RustFS cases. The V8, Node and CPython
-library feature checks and the typed RPC target check passed. The first
-native binding runs refused startup in every configuration because the node
-used the default payload budget. The fixture now uses the native KV suite's
-wire and decode capacity. The original runs are in
-`native-language-bindings-direct.json` and its case logs. The corrected binding
-and typed RPC builds are running. Lifecycle qualification and the 1,184-cell
-hybrid remain open.
+library feature checks and the typed RPC target check passed. The three typed
+RPC fixtures also passed all twelve native configurations, with three voters
+in one process and the in-memory object store. The binding fixtures still
+refused startup after applying the KV wire and decode budgets. They open five
+namespaces but the node's retained metadata budget covered one. The fixture
+now budgets retained metadata for all five. The original two runs and their
+logs are retained as `native-language-bindings-direct.json` and
+`native-language-adapters-corrected.json`. The five-namespace rerun, RustFS,
+lifecycle qualification and the 1,184-cell hybrid remain open.
+
+### Runner verification checkpoint
+
+Assembled reports bind and replay the raw Docker journal as part of final
+verification. The verifier checks the observed process and provider faults
+and rejects a missing or altered journal. The image manifest is compared with
+the committed Git archive of the named source revision, so generated local
+guest bundles cannot change the source hash.
 
 ### Remaining work, in the user's order
 

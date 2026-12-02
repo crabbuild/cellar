@@ -1050,10 +1050,12 @@ impl RaftCells {
                     }
                     return cause;
                 };
-                let ambiguous = cause.downcast_ref::<Arc<CellCommandError>>().map_or_else(
-                    || submitted.load(Ordering::Acquire),
-                    |error| error.ambiguous,
-                ) || uncertain.load(Ordering::Acquire);
+                let error = cause.downcast_ref::<Arc<CellCommandError>>();
+                let ambiguous = !error.is_some_and(|error| error.proves_interruption(command))
+                    && (error.map_or_else(
+                        || submitted.load(Ordering::Acquire),
+                        |error| error.ambiguous,
+                    ) || uncertain.load(Ordering::Acquire));
                 CallError {
                     command,
                     target: selected.into_inner().unwrap(),
@@ -1176,15 +1178,21 @@ fn dispatch_failure(error: Arc<CellCommandError>, attempt: u64, budget_ms: u128)
 /// outcome is unknown, or a leadership or readiness refusal proves that this
 /// attempt did not commit. Overload still fails, so a session is shed.
 pub(crate) fn retry_command(error: &CellCommandError) -> bool {
-    error.ambiguous
+    !matches!(
+        error.cause.as_ref(),
+        CellDispatchError::Transport(crate::raft::transport::TransportError::CommandOriginRefused)
+    ) && (error.ambiguous
         || matches!(
             error.cause.as_ref(),
             CellDispatchError::Runtime(RuntimeError::NotLeader)
         )
         || matches!(
             error.cause.refusal(),
-            Some(super::super::CommandFailure::Unavailable)
-        )
+            Some(
+                super::super::CommandFailure::Unavailable
+                    | super::super::CommandFailure::NotLeader { .. }
+            )
+        ))
 }
 
 pub(super) fn retry_unsubmitted_enrollment(error: &CellEnrollmentError) -> bool {
@@ -1261,6 +1269,13 @@ mod tests {
             (CellDispatchError::Runtime(RuntimeError::NotLeader), true),
             (CellDispatchError::Runtime(RuntimeError::NotReady), true),
             (refused(CommandFailure::Unavailable), true),
+            (refused(CommandFailure::NotLeader { leader: None }), true),
+            (
+                CellDispatchError::Transport(
+                    crate::raft::transport::TransportError::CommandOriginRefused,
+                ),
+                false,
+            ),
             (CellDispatchError::Runtime(RuntimeError::Overloaded), false),
             (refused(CommandFailure::Overloaded), false),
             (refused(CommandFailure::UnsupportedCapability), false),
@@ -1278,6 +1293,28 @@ mod tests {
             )?),
             "an unknown outcome is resolved by its own identity"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_original_definite_interruption_resolves_ambiguity() -> anyhow::Result<()> {
+        use super::super::super::CommandFailure;
+        let original = CommandId::new(sql_ingress_identity::client(), 7)?;
+        let foreign = CommandId::new(sql_ingress_identity::client(), 8)?;
+        let error = |command, interrupted, ambiguous| CellCommandError {
+            command,
+            ambiguous,
+            cause: Box::new(CellDispatchError::Execution(
+                crate::raft::execution::ExecutionError::Refused(CommandFailure::Interrupted {
+                    command: interrupted,
+                    checkpoints: 1,
+                }),
+            )),
+        };
+        assert!(error(original, original, false).proves_interruption(original));
+        assert!(!error(original, original, true).proves_interruption(original));
+        assert!(!error(foreign, original, false).proves_interruption(original));
+        assert!(!error(original, foreign, false).proves_interruption(original));
         Ok(())
     }
 

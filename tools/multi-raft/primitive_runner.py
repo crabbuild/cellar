@@ -23,10 +23,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 
 import primitive_coverage as coverage
@@ -34,8 +36,6 @@ from primitive_docker import Colima, Docker, preflight, stage_image
 from primitive_lab import Development, RunnerError, redact, require, write_json
 
 ROOT = coverage.ROOT
-sys.path.insert(0, str(ROOT / "tools/perf"))
-from raft_run import source_manifest  # noqa: E402
 
 TEST = "native_cell_groups_primitives"
 # Process slots and initial voters per scenario. Every slot exists, with its
@@ -51,6 +51,39 @@ ROLES = ("application", "cli", "test", "voter")
 def sha_file(path):
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def source_manifest(repository=ROOT, revision="HEAD"):
+    """Hash the committed inputs copied into the primitive Docker image."""
+    command = ["git", "archive", revision, "--", "Cargo.toml", "Cargo.lock", "crates", "vendor",
+               "examples", "tools"]
+    inputs = {}
+    links = {}
+    with subprocess.Popen(command, cwd=repository, stdout=subprocess.PIPE) as archive:
+        with tarfile.open(fileobj=archive.stdout, mode="r|") as files:
+            for entry in files:
+                if entry.isfile():
+                    with files.extractfile(entry) as stream:
+                        inputs[entry.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                elif entry.issym():
+                    links[entry.name] = posixpath.normpath(posixpath.join(posixpath.dirname(entry.name), entry.linkname))
+        require(archive.wait() == 0 and inputs, "Could not read primitive source from Git archive")
+
+    def staged(name):
+        path = Path(name)
+        return (not set(path.parts) & {".git", ".cellar", "node_modules", "__pycache__"}
+                and path.name != ".DS_Store" and path.suffix != ".pyc")
+
+    for name in links:
+        if staged(name):
+            target = links[name]
+            seen = {name}
+            while target in links and target not in seen:
+                seen.add(target)
+                target = links[target]
+            require(target in inputs, f"Could not hash primitive source link {name}")
+            inputs[name] = inputs[target]
+    return {name: digest for name, digest in inputs.items() if staged(name)}
 
 
 def load_inventory(repository=ROOT):
@@ -255,6 +288,7 @@ def assemble(report, repository=ROOT):
     runs, cited = [], set()
     for attempt in passing:
         directory = report / "executions" / attempt["execution"]
+        journal = artifact(report, directory / "journal.jsonl")
         for context_path in sorted(attempt["checks"]):
             context = json.loads((report / context_path).read_text())
             if context["cell"] in cited:
@@ -265,6 +299,7 @@ def assemble(report, repository=ROOT):
                          "binaries": {binary["role"]: binary["id"] for binary in binaries},
                          "command": {"argv": attempt["argv"], "exit_code": attempt["exit_code"],
                                      "output": artifact(report, directory / "output.log")},
+                         "journal": journal,
                          "observations": artifact(report, artifacts / "observations.json"),
                          "ledger": artifact(report, artifacts / "ledger.json")})
     attempted = {cell for attempt in attempts for cell in attempt["cells"]}
@@ -276,10 +311,12 @@ def assemble(report, repository=ROOT):
         status = "diagnostic"
     # The source inputs are the image's embedded manifest, which preflight
     # matched to this checkout; a task evidence record carries the same list.
-    inputs = [{"path": path, "sha256": digest} for path, digest in sorted(source_manifest(repository).items())]
+    revision = next(iter(revisions), None)
+    manifest = source_manifest(repository, revision or "HEAD")
+    inputs = [{"path": path, "sha256": digest} for path, digest in sorted(manifest.items())]
     write_json(report / "source-inputs.json", inputs)
     package = repository / coverage.PACKAGE
-    value = {"format": 1, "status": status, "source_revision": next(iter(revisions), None),
+    value = {"format": 1, "status": status, "source_revision": revision,
              "source_inputs_sha256": coverage.source_digest(inputs),
              "contracts": {name: coverage.sha((package / name).read_bytes()) for name in coverage.CONTRACTS},
              "binaries": binaries, "runs": sorted(runs, key=lambda run: run["cell"])}
@@ -347,7 +384,7 @@ def main():
             lab = Colima(args.colima_profile, args.colima_home)
             guest = lab.run('printf %s "$HOME"') + f"/cellar-primitive/{report.name}"
             binaries = stage_image(lab, args.image, report, f"{guest}/report",
-                                   preflight(lab, args.image, revision, source_manifest()))
+                                   preflight(lab, args.image, revision, source_manifest(revision=revision)))
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):

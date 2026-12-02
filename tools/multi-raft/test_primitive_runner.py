@@ -6,6 +6,7 @@ No process or container starts here."""
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -13,6 +14,32 @@ import primitive_coverage as coverage
 import primitive_docker as docker
 import primitive_lab as lab
 import primitive_runner as runner
+
+
+class SourceManifestTests(unittest.TestCase):
+    def test_manifest_hashes_archived_sources_and_follows_tracked_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=repository, check=True)
+            for name in ["Cargo.toml", "Cargo.lock", "crates/source", "vendor/source",
+                         "examples/source", "tools/source"]:
+                path = repository / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(name.encode())
+            (repository / "examples/link").symlink_to("../crates/source")
+            (repository / ".gitignore").write_text("*.bundle.js\n")
+            subprocess.run(["git", "add", "."], cwd=repository, check=True)
+            subprocess.run(["git", "-c", "user.name=Cellar Test", "-c",
+                            "user.email=cellar-test@example.invalid", "-c", "commit.gpgsign=false",
+                            "commit", "-qm", "source"], cwd=repository, check=True)
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip()
+            (repository / "crates/source").write_bytes(b"local change")
+            (repository / "examples/generated.bundle.js").write_bytes(b"generated")
+
+            manifest = runner.source_manifest(repository, revision)
+            self.assertEqual(manifest["crates/source"], coverage.sha(b"crates/source"))
+            self.assertEqual(manifest["examples/link"], manifest["crates/source"])
+            self.assertNotIn("examples/generated.bundle.js", manifest)
 
 
 class PlanningTests(unittest.TestCase):
@@ -307,6 +334,7 @@ class AssemblyTests(unittest.TestCase):
                 (report / prefix / "context.json").write_text(json.dumps(context))
                 contexts.append(f"{prefix}/context.json")
             (report / "executions/x-1/output.log").write_text("ok\n")
+            (report / "executions/x-1/journal.jsonl").write_text("{\"Action\":\"start\"}\n")
             attempt = {"execution": "x-1", "cells": [cell["cell"] for cell in planned["cells"]], "passed": True,
                        "evidence": True, "source_revision": "a" * 40, "exit_code": 0,
                        "argv": ["binaries/native/test", planned["case"], "--exact", "--test-threads=1",
@@ -314,14 +342,16 @@ class AssemblyTests(unittest.TestCase):
             failed = {**attempt, "execution": "y-1", "cells": ["sql-binding/never-passed"], "passed": False,
                       "evidence": False}
             (report / "attempts.json").write_text(json.dumps([attempt, attempt, failed]))
-            summary = runner.assemble(report)
+            with unittest.mock.patch.object(runner, "source_manifest", return_value={"Cargo.toml": "a" * 64}):
+                summary = runner.assemble(report)
             value = json.loads((report / "report.json").read_text())
         self.assertEqual(set(value), set("format status source_revision source_inputs_sha256 contracts binaries "
                                          "runs".split()))
         self.assertEqual((summary["status"], summary["cited_cells"]), ("failed", 3))
         self.assertEqual(sorted(run["cell"] for run in value["runs"]), sorted(attempt["cells"]))
         for run in value["runs"]:
-            self.assertEqual(set(run), set("cell case configuration binaries command observations ledger".split()))
+            self.assertEqual(set(run), set("cell case configuration binaries command journal observations ledger".split()))
+            self.assertEqual(run["journal"]["path"], "executions/x-1/journal.jsonl")
             self.assertEqual(set(run["binaries"]), set(runner.ROLES))
         self.assertEqual({binary["role"] for binary in value["binaries"]}, set(runner.ROLES))
 

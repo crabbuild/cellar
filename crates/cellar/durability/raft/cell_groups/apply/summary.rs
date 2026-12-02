@@ -52,8 +52,7 @@ pub(super) fn read(
         }
         (pending, next)
     };
-    let (invocations, invocation_due) =
-        crate::raft::receipts::invocation_summary(connection, max as usize)?;
+    let (_, invocation_due) = crate::raft::receipts::invocation_summary(connection, max as usize)?;
     let next_call_unix_millis = next_call.into_iter().chain(invocation_due).min();
     let next_outbox_unix_millis = outbox_front(connection, pending_outbox)?;
     Ok(EffectSummary {
@@ -64,7 +63,9 @@ pub(super) fn read(
         // The current inbox is synchronous receipt/deduplication state, not an
         // asynchronous work queue. Retained inbox receipts cannot prevent parking.
         pending_inbox: 0,
-        pending_calls: pending_calls + invocations,
+        // Unresolved bindings prevent parking. An unfinished parent with no
+        // unresolved child instead retains its deadline in the wake hint.
+        pending_calls,
     })
 }
 

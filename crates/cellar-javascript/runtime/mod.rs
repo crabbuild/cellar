@@ -189,7 +189,9 @@ impl Runtime {
             .clone()
             .try_acquire_owned()
             .map_err(|error| match error {
-                tokio::sync::TryAcquireError::NoPermits => cellar::sdk::ApplicationOverloaded.into(),
+                tokio::sync::TryAcquireError::NoPermits => {
+                    cellar::sdk::ApplicationOverloaded.into()
+                }
                 tokio::sync::TryAcquireError::Closed => {
                     anyhow::anyhow!("JavaScript runtime admission is closed")
                 }

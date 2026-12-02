@@ -184,7 +184,8 @@ fn limits(groups: usize, kv: bool) -> CellGroupNodeLimits {
         }),
         namespaces: CellGroupHostLimits {
             max_namespaces: groups,
-            namespace_bytes: 32 * 1024 * 1024,
+            // Each registration reserves its dispatcher and directory capacity.
+            namespace_bytes: groups * 32 * 1024 * 1024,
         },
         controller: CellGroupControllerLimits {
             max_groups: groups,

@@ -1177,10 +1177,8 @@ async fn run(
         Err(cause) => {
             *source.hint.lock().unwrap() = None;
             let command_error = cause.downcast_ref::<Arc<CellCommandError>>();
-            let interrupted = command_error.is_some_and(|error| {
-                matches!(error.cause.refusal(), Some(CommandFailure::Interrupted { command, .. })
-                    if *command == intent.child)
-            });
+            let interrupted =
+                command_error.is_some_and(|error| error.proves_interruption(intent.child));
             let known =
                 interrupted || (!uncertain && command_error.is_some_and(|error| !error.ambiguous));
             if known && !interrupted {

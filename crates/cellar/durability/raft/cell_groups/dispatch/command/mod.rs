@@ -58,6 +58,14 @@ impl fmt::Display for CellCommandError {
 
 impl std::error::Error for CellCommandError {}
 
+impl CellCommandError {
+    pub(crate) fn proves_interruption(&self, original: CommandId) -> bool {
+        !self.ambiguous
+            && self.command == original
+            && matches!(self.cause.refusal(), Some(CommandFailure::Interrupted { command, .. }) if *command == original)
+    }
+}
+
 pub enum CellCommandPreparation {
     Prepared,
     Committed(CellCommandResponse),
