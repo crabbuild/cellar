@@ -36,7 +36,9 @@ their earlier delivery, causal controls and qualification boundaries.
 
 Source: commit `99f1b6088` of [#PR](https://github.com/crabbuild/cellar/pull/PR):
 the increment's commit `56cda4e4f`, a merge of main `61cbc1aee` and the
-refusal-test fix below.
+refusal-test fix below. The branch then merged main `cf08a4c92` (#253, #259
+and #261), which touches none of this increment's files; the merged tree
+type-checks and passes formatting, layout, docs, catalog and tool tests.
 This delivers increment 3 of the [auxiliary API design](auxiliary-apis.md#increment-3-worker-loader).
 **It is a component delivery toward formal case 12, not acceptance of that
 case or of any family.**
