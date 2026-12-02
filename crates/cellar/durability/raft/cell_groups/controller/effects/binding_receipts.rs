@@ -91,13 +91,16 @@ pub(super) async fn resume(
     };
     let minimum = recovery::durability(receipt.durability)
         .map_err(|_| turn::Error::Invalid("binding receipt policy"))?;
-    if minimum
-        < pending
-            .minimum()
-            .map_err(|_| turn::Error::Invalid("source recovery policy"))?
-    {
-        return Err(turn::Error::Invalid("downgraded binding receipt reference"));
-    }
+    recovery::validate_source(
+        pending,
+        cell,
+        recovery::Origin {
+            group: route.history,
+            term: term.get(),
+        },
+        minimum,
+    )
+    .map_err(turn::effect)?;
     let id = CommandId::new(
         ClientId::new(receipt.client)
             .map_err(|_| turn::Error::Invalid("binding receipt client"))?,

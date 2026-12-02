@@ -95,7 +95,7 @@ pub(super) fn wall() -> Result<u64, Error> {
     u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| Error::Runtime(RuntimeError::Closed))
 }
 
-fn effect(error: anyhow::Error) -> Error {
+pub(super) fn effect(error: anyhow::Error) -> Error {
     Error::Effect(
         error
             .downcast_ref::<CommandFailure>()

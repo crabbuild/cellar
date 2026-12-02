@@ -144,6 +144,10 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     db.execute_batch("COMMIT; BEGIN")?;
     let rediscovered = due(&db, 3000)?.unwrap();
     assert_eq!(rediscovered.digest, pending.digest);
+    let mut fresh = scope.clone();
+    fresh.incarnation = IncarnationId::new([20; 16])?;
+    assert!(validate_source(&rediscovered, &fresh, origin, Durability::S3).is_err());
+    assert!(validate_source(&rediscovered, &scope, origin, Durability::S3).is_ok());
     assert!(
         crate::raft::effects::scan::DueEffect::Binding(Box::new(rediscovered.clone()))
             .command()

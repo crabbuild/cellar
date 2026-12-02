@@ -256,7 +256,7 @@ pub(crate) fn due(connection: &Connection, now: u64) -> Result<Option<Pending>> 
     })
 }
 
-fn source(
+pub(crate) fn validate_source(
     pending: &Pending,
     history: &CellHistory,
     origin: Origin,
@@ -302,7 +302,7 @@ pub(crate) fn claim(
         let Some((pending, phase)) = read(connection, key)? else {
             return Ok(None);
         };
-        source(&pending, history, origin, request.durability)?;
+        validate_source(&pending, history, origin, request.durability)?;
         if matches!(phase, 3 | 5) {
             // Only receipt confirmation may retire this row. A stale claim
             // must not erase the durable rediscovery obligation.
@@ -338,7 +338,7 @@ pub(crate) fn settle(
         let Some((pending, phase)) = read(connection, &settlement.key)? else {
             return Ok(());
         };
-        source(&pending, history, origin, policy)?;
+        validate_source(&pending, history, origin, policy)?;
         ensure!(
             matches!(phase, 4 | 5) && pending.digest == settlement.digest,
             CommandFailure::CommandConflict
@@ -391,7 +391,7 @@ pub(crate) fn confirm(
         let Some((pending, phase)) = read(connection, &confirmation.key)? else {
             return Ok(());
         };
-        source(&pending, history, origin, policy)?;
+        validate_source(&pending, history, origin, policy)?;
         ensure!(
             phase == 5
                 && pending.digest == confirmation.digest
