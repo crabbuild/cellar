@@ -50,6 +50,23 @@ pub enum ContainerRequest {
     /// Open an interactive process as one provider mutation. Only adapters
     /// whose `supports_sessions` is true receive it; the reply is `Session`.
     Exec(ExecOptions),
+    /// Wait until the container listens on `port`, at most `timeout`. One
+    /// observation; the reply is `Running`, false when the wait elapsed.
+    WaitPort {
+        port: u16,
+        timeout: Duration,
+    },
+    /// One bounded HTTP exchange with `port` as one provider mutation. The
+    /// provider returns redirects without following them. A lost reply is
+    /// reconciled from its receipt; the request is never sent again.
+    FetchPort {
+        port: u16,
+        method: String,
+        /// Origin-form target: the path and query.
+        target: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
 }
 
 /// Typed results retain the native SDK's values and byte ownership.
@@ -64,6 +81,12 @@ pub enum ContainerReply {
     Execution(ExecOutput),
     /// A provider-owned process that only the opening invocation may use.
     Session(Arc<dyn ContainerSession>),
+    /// A bounded HTTP response, with its body fully read.
+    Response {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
 }
 
 pub type ContainerFuture<'a> = Pin<Box<dyn Future<Output = Result<ContainerReply>> + Send + 'a>>;
@@ -124,10 +147,11 @@ pub trait ContainerSession: Send + Sync {
 /// before constructing the returned call. The adapter must additionally enforce
 /// actual execution fencing and preserve original uncertain-operation identities.
 /// Identity and body limits are immutable and participate in the class schema.
-/// Interactive processes need provider-owned sessions
+/// Interactive processes and ports need provider-owned sessions
 /// (`docs/design/multi-raft/cell-groups/container-sessions.md`); only an
-/// adapter declaring `supports_sessions` receives `Exec`. Ports and egress
-/// interception have no request here, so shared groups refuse them.
+/// adapter declaring `supports_sessions` receives `Exec`, `WaitPort` or
+/// `FetchPort`. Port connections, WebSockets and egress interception have no
+/// request here, so shared groups refuse them.
 pub trait ContainerAdapter: Send + Sync {
     fn identity(&self) -> BackendIdentity;
 
@@ -140,10 +164,12 @@ pub trait ContainerAdapter: Send + Sync {
         false
     }
 
-    /// Opt in to `Exec` process sessions. The provider must own the session's
-    /// streams, check every call against the opening claim and close and join
-    /// sessions before a higher claim activates. Without this, `Container::exec`
-    /// refuses before preparation or any provider I/O.
+    /// Opt in to provider-owned sessions: `Exec` processes and the bounded
+    /// port calls `WaitPort` and `FetchPort`. The provider must own session
+    /// streams, reach ports only through a fenced path, check every call
+    /// against the claim and close and join sessions before a higher claim
+    /// activates. Without this, `Container::exec` and `Container::port`
+    /// refuse before preparation or any provider I/O.
     fn supports_sessions(&self) -> bool {
         false
     }
@@ -284,7 +310,10 @@ impl Handle {
         Box::pin(async move {
             owner.check(&context)?;
             authority.check(&context)?;
-            let observation = matches!(request, ContainerRequest::Monitor);
+            let observation = matches!(
+                request,
+                ContainerRequest::Monitor | ContainerRequest::WaitPort { .. }
+            );
             let changes_running = matches!(
                 request,
                 ContainerRequest::Start(_)

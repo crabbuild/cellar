@@ -323,6 +323,7 @@ deliverable, not those implementation or deployment gates.
 | `initial-range-pages.md` | Paged initial range maps up to the directory's group bound, and their one-pass first publication |
 | `websocket-sessions.md` | Shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments |
 | `container-sessions.md` | Provider-owned process, port and egress sessions for shared-group containers, and their current admission refusal |
+| `container-port-sessions.md` | Long-lived container port WebSockets that outlive their invocation and leader moves, and how dialed WebSockets and TCP share the provider relay |
 | `stable-managed-recovery.md` | Zero-quorum recovery of stable managed groups under the Fleet `Recovery` slot |
 | `archive-verification-reuse.md` | Archive cut verification that reuses objects the node's own completed verification read, under its still-held coverage hold |
 | `unmanaged-sealed-split-recovery.md` | Zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split |
@@ -331,6 +332,7 @@ deliverable, not those implementation or deployment gates.
 | `sdk-export-classification.md` | Assignment of compiled SDK exports to primitive inventory entries, and the options for those still unclassified |
 | `primitive-runner.md` | How CG-17 runs exact cases against constrained voter processes: executions, plans, faults, drivers and report assembly, with the first SQL slice |
 | `language-adapters.md` | JavaScript and Python cells on shared groups: declaration, composed `Registry` admission, bridge API mapping, execution model and delivery increments |
+| `unfinished-invocations.md` | The durable owner that settles unfinished cell invocations, what a same-identity resend returns at each stage, dependent-call retry by identity and delivery increments |
 
 The complete scope includes managed fleet integration, effect identity preservation
 through split/merge, disaster recovery while a transfer is incomplete, and full

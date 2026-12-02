@@ -78,6 +78,12 @@ async fn docker_exec_sessions_fence_custody_and_reconcile_openings() -> anyhow::
     docker_exec_sessions::qualify().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker and a pinned local scaffold image with busybox nc"]
+async fn docker_ports_relay_fence_and_reconcile_fetches() -> anyhow::Result<()> {
+    docker_exec_sessions::ports::qualify().await
+}
+
 #[path = "support/cell_group_sandbox_execution.rs"]
 mod sandbox_execution;
 

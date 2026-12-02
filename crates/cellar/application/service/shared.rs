@@ -60,7 +60,7 @@ pub(in crate::application) fn body_budget(
         .ok_or_else(|| consensus::CommandFailure::Overloaded.into())
 }
 
-pub(super) fn rpc_request(
+pub(in crate::application) fn rpc_request(
     context: &Context,
     operation: &crate::WorkerRpcOperation,
     route_bytes: usize,

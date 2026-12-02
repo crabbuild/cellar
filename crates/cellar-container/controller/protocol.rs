@@ -44,11 +44,9 @@ impl Request {
         );
         let request: Self = serde_json::from_slice(payload)?;
         let method = Operation::parse(&request.operation)?;
-        // Exec opens a provider session for the native adapter. Named provider
-        // sessions do not advertise it: they have no session-call path.
         ensure!(
             request.format == 1
-                && (super::OPERATIONS.contains(&method) || method == Operation::Exec)
+                && (super::OPERATIONS.contains(&method) || session(method))
                 && kind(method)? == operation.kind,
             "invalid controller request contract"
         );
@@ -148,12 +146,25 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
         | Operation::ReadFile
         | Operation::StatFile
         | Operation::ListFiles => ExecutionOperationKind::Inspect,
-        Operation::ExecOutput | Operation::Exec => ExecutionOperationKind::Execute,
+        Operation::ExecOutput | Operation::Exec | Operation::Fetch => {
+            ExecutionOperationKind::Execute
+        }
+        Operation::WaitPort => ExecutionOperationKind::Inspect,
         Operation::Signal => ExecutionOperationKind::Signal,
         Operation::WriteFile => ExecutionOperationKind::Write,
         Operation::SetInactivityTimeout => ExecutionOperationKind::Configure,
         _ => anyhow::bail!("unsupported controller operation"),
     })
+}
+
+/// Operations the native adapter sends only to a provider declaring sessions.
+/// Named provider sessions do not advertise them: an exec needs session
+/// calls, and port calls come as a family with connections.
+pub(super) fn session(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Exec | Operation::WaitPort | Operation::Fetch
+    )
 }
 
 pub(super) fn hex_digest(bytes: &[u8]) -> String {

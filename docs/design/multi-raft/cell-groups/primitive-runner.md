@@ -528,7 +528,7 @@ Development runs differ from the Docker design in these ways:
   successful reply; any other reply returns, and the faulted write is resent
   with its identity.
 
-Development runs also found one behavior that the Docker increment must
+Development runs also found two behaviors that the Docker increment must
 resolve before its runs can pass reliably:
 
 - **Unfinished invocations.** When a probe command fails during a dependent
@@ -538,6 +538,12 @@ resolve before its runs can pass reliably:
   dependent call that loses its reply after committing also fails the probe
   command this way. Other unresolved probe commands were refused `Unavailable`
   on every resend for the same window.
+- **Startup refusals.** On a loaded host, a first-group publication, a cold
+  boot's fleet catalog write or a provisioning catalog write came back
+  unconfirmed, or a node lease expired during startup. The voter then refused
+  startup, or provisioning failed, so the execution stopped before its case.
+  The example does not reconcile an unconfirmed request with its exact
+  identity, and the runner retries neither step.
 
 These runs are never evidence, and no cell has evidence. Their results are in
 [progress](progress.md#cg-17-primitive-runner-and-development-platform).

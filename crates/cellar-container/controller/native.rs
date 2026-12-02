@@ -174,6 +174,35 @@ fn encode(request: ContainerRequest) -> Result<(Operation, Value)> {
             json!({"options":{"cmd":options.cmd,"env":options.env,"cwd":options.cwd,"user":options.user,
                 "combined":options.combined,"pty":options.pty.map(|size|json!({"cols":size.cols(),"rows":size.rows()}))}}),
         ),
+        ContainerRequest::WaitPort { port, timeout } => (
+            Operation::WaitPort,
+            json!({"port":port,"timeout_ms":u64::try_from(timeout.as_millis())?}),
+        ),
+        ContainerRequest::FetchPort {
+            port,
+            method,
+            target,
+            headers,
+            body,
+        } => (
+            Operation::Fetch,
+            json!({"port":port,"request":{"url":target,"method":method,"headers":headers,"body":STANDARD.encode(body)}}),
+        ),
+    })
+}
+
+/// A port call that ended without its result, recorded as its receipt. An
+/// image without the relay refuses before any effect; a failed exchange may
+/// have reached the application.
+fn port_failure(value: &Value) -> Option<anyhow::Error> {
+    let reason = value.get("failure")?.as_str().unwrap_or_default();
+    Some(match reason {
+        "relay" => cellar::sdk::consensus::CommandFailure::UnsupportedCapability.into(),
+        "oversized" => anyhow::anyhow!("container port response exceeds the body bound"),
+        "timeout" => {
+            anyhow::anyhow!("container port exchange timed out; the request may have arrived")
+        }
+        _ => anyhow::anyhow!("container port exchange failed; the request may have arrived"),
     })
 }
 
@@ -212,6 +241,20 @@ fn decode(operation: Operation, value: Value) -> Result<ContainerReply> {
         ),
         Operation::StatFile => ContainerReply::Metadata(serde_json::from_value(value)?),
         Operation::ListFiles => ContainerReply::Entries(serde_json::from_value(value)?),
+        Operation::WaitPort => ContainerReply::Running(
+            value
+                .as_bool()
+                .context("invalid container port observation")?,
+        ),
+        Operation::Fetch => ContainerReply::Response {
+            status: u16::try_from(
+                value["status"]
+                    .as_u64()
+                    .context("invalid response status")?,
+            )?,
+            headers: serde_json::from_value(value["headers"].clone())?,
+            body: STANDARD.decode(value["body"].as_str().context("missing response body")?)?,
+        },
         Operation::ExecOutput => ContainerReply::Execution(ExecOutput {
             exit_code: value["exit_code"]
                 .as_i64()
@@ -265,7 +308,11 @@ impl ContainerAdapter for NativeContainerAdapter {
             return self.prepare_session(context, input, lifecycle);
         }
         ensure!(
-            crate::Provider::operations(self.provider.as_ref()).contains(&operation),
+            if super::protocol::session(operation) {
+                self.provider.supports_sessions()
+            } else {
+                crate::Provider::operations(self.provider.as_ref()).contains(&operation)
+            },
             cellar::sdk::consensus::CommandFailure::UnsupportedCapability
         );
         values::check_depth(&input)?;
@@ -297,6 +344,11 @@ impl ContainerAdapter for NativeContainerAdapter {
             Box::pin(async move {
                 let result = call().await?;
                 values::check_depth(&result)?;
+                if matches!(operation, Operation::Fetch | Operation::WaitPort) {
+                    if let Some(failure) = port_failure(&result) {
+                        return Err(failure);
+                    }
+                }
                 results::validate(operation, &result, result_limit)?;
                 if let Some(entries) = entry_limit {
                     files::validate_listing(&result, result_limit, entries)?;
@@ -354,12 +406,12 @@ mod tests {
     }
 
     #[test]
-    fn shared_profiles_journal_exec_openings_and_refuse_other_session_operations() {
+    fn shared_profiles_journal_exec_and_port_calls_and_refuse_other_session_operations() {
         // Session calls need provider-owned custody
-        // (docs/design/multi-raft/cell-groups/container-sessions.md). Only an
-        // Exec opening is a controller receipt, and only the Docker profile
-        // admits it, for the native adapter. Named provider sessions advertise
-        // no session operation: they have no session-call path.
+        // (docs/design/multi-raft/cell-groups/container-sessions.md). An Exec
+        // opening, a port wait and a port fetch are controller receipts, and
+        // only the Docker profile admits them, for the native adapter. Named
+        // provider sessions advertise none of them.
         const BOUNDED: &[Operation] = &[
             Operation::Start,
             Operation::Destroy,
@@ -401,16 +453,31 @@ mod tests {
                 !super::super::docker::OPERATIONS.contains(&operation),
                 "{operation:?}"
             );
-            if operation == Operation::Exec {
+            if super::super::protocol::session(operation) {
+                let (kind, input) = match operation {
+                    Operation::Exec => (
+                        ExecutionOperationKind::Execute,
+                        json!({"options":{"cmd":["/bin/cat"],"pty":{"cols":80,"rows":24}}}),
+                    ),
+                    Operation::WaitPort => (
+                        ExecutionOperationKind::Inspect,
+                        json!({"port":8080,"timeout_ms":100}),
+                    ),
+                    _ => (ExecutionOperationKind::Execute, json!({"port":8080})),
+                };
                 assert_eq!(
                     super::super::protocol::kind(operation).ok(),
-                    Some(ExecutionOperationKind::Execute)
+                    Some(kind),
+                    "{operation:?}"
                 );
-                let options = json!({"options":{"cmd":["/bin/cat"],"pty":{"cols":80,"rows":24}}});
-                assert!(super::super::docker::validate_parameters(operation, &options).is_ok());
+                assert!(super::super::docker::validate_parameters(operation, &input).is_ok());
                 continue;
             }
-            // Stream calls, ports and interception never become receipts.
+            assert!(
+                ![Operation::Exec, Operation::WaitPort, Operation::Fetch].contains(&operation),
+                "{operation:?}"
+            );
+            // Stream calls, connections and interception never become receipts.
             assert!(
                 super::super::protocol::kind(operation).is_err(),
                 "{operation:?}"
