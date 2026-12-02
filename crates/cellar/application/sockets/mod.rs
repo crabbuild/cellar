@@ -23,6 +23,8 @@
 //!     Ok(response)
 //! }
 //! ```
+//!
+//! On a shared group the invocation owns its sockets instead; see `shared`.
 use super::{Context, HandlerFuture};
 use crate::{host_gates, host_tcp as host, worker_config::EgressPolicy};
 use anyhow::{anyhow, Result};
@@ -33,6 +35,8 @@ use std::sync::{
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+
+mod shared;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SocketAddress {
@@ -162,7 +166,7 @@ impl State {
     }
 
     fn check(&self, context: &Context) -> Result<()> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         anyhow::ensure!(
             self.owner
                 .upgrade()
@@ -170,6 +174,16 @@ impl State {
             "TCP socket belongs to another or retired event"
         );
         Ok(())
+    }
+
+    /// The check inside a scheduled operation. A shared invocation's owned I/O
+    /// can run while its writer is parked; its dispatch checks the fence and the
+    /// deadline on every poll, and the caller checks ownership around the wait.
+    fn check_scheduled(&self, caller: &Context) -> Result<()> {
+        if caller.raft_storage.is_some() {
+            return Ok(());
+        }
+        self.check(caller)
     }
 }
 
@@ -254,11 +268,17 @@ fn ready<T: Send + 'static>(error: anyhow::Error) -> HandlerFuture<T> {
 
 /// Operations are driven by the original event without retaining residency.
 /// The answer retains its handle, and abandoning the event drops pending I/O.
+/// A shared invocation runs them as its owned I/O instead; `send` marks the
+/// ones that need the source proof of the invocation's preceding writes.
 fn schedule<T: Send + 'static>(
     context: &Context,
     state: Arc<State>,
+    send: bool,
     future: impl std::future::Future<Output = Result<T>> + Send + 'static,
 ) -> HandlerFuture<T> {
+    if context.raft_storage.is_some() {
+        return shared::schedule(context, state, send, future);
+    }
     let (answer, receive) = oneshot::channel();
     context
         .state
@@ -288,7 +308,14 @@ fn socket(
     options: SocketOptions,
     lifetime: Arc<host::Lifetime>,
     operation: BoxFuture<'static, std::result::Result<host::SocketInfo, String>>,
-) -> Socket {
+) -> Result<Socket> {
+    let service = context.io.host_services().tcp();
+    if context.raft_storage.is_some() {
+        let opening = shared::open(context, &service, id, operation)?;
+        return Ok(handles(
+            context, service, id, address, options, lifetime, opening,
+        ));
+    }
     // The event owns transport work. Handles share only its result receiver;
     // retaining a handle must not retain a suspended dial/TLS handshake after
     // the event retires and drops its pending operations.
@@ -300,8 +327,31 @@ fn socket(
     }
     .boxed()
     .shared();
+    context
+        .state
+        .unrefed
+        .lock()
+        .unwrap()
+        .push(Box::pin(async move {
+            let _ = answer.send(operation.await);
+            Ok(())
+        }));
+    Ok(handles(
+        context, service, id, address, options, lifetime, opening,
+    ))
+}
+
+fn handles(
+    context: &Context,
+    service: Arc<host::TcpService>,
+    id: u64,
+    address: SocketAddress,
+    options: SocketOptions,
+    lifetime: Arc<host::Lifetime>,
+    opening: Opening,
+) -> Socket {
     let state = Arc::new(State {
-        service: context.io.host_services().tcp(),
+        service,
         id,
         owner: Arc::downgrade(&context.io),
         opening,
@@ -314,15 +364,6 @@ fn socket(
         read_tail: Mutex::new(None),
         write_tail: Mutex::new(None),
     });
-    context
-        .state
-        .unrefed
-        .lock()
-        .unwrap()
-        .push(Box::pin(async move {
-            let _ = answer.send(operation.await);
-            Ok(())
-        }));
     Socket {
         readable: Readable(state.clone()),
         writable: Writable(state.clone()),
@@ -334,12 +375,14 @@ impl Context {
     /// Open an event-owned socket through the configured outbound authority.
     /// The opening begins without an explicit `opened` wait; no reads run ahead
     /// of the application. This policy does not sandbox arbitrary Rust I/O.
+    /// In a shared-group cell the invocation owns the socket, which closes
+    /// when that invocation ends or its fence changes.
     pub fn connect<A>(&self, address: A, options: SocketOptions) -> Result<Socket>
     where
         A: TryInto<SocketAddress>,
         A::Error: std::fmt::Display,
     {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         let address = address
             .try_into()
             .map_err(|error| anyhow!(error.to_string()))?;
@@ -366,7 +409,7 @@ impl Context {
         address: SocketAddress,
         options: SocketOptions,
     ) -> Result<Socket> {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         address.validate()?;
         let service = self.io.host_services().tcp();
         let id = service.next_id();
@@ -380,7 +423,7 @@ impl Context {
             expected_host: None,
         };
         let opening = host::connect_in(service, id, request, gate).boxed();
-        Ok(socket(self, id, address, options, lifetime, opening))
+        socket(self, id, address, options, lifetime, opening)
     }
 }
 
@@ -415,7 +458,7 @@ impl Socket {
         self.state.flags.lock().unwrap().closing = true;
         let state = self.state.clone();
         let gate = host_gates::egress_gate_request(&context.io, cellar_logic::Channel::Tcp);
-        schedule(context, state.clone(), async move {
+        schedule(context, state.clone(), true, async move {
             let result = host_gates::await_egress_gate(gate).await;
             host::free_in(&state.service, state.id);
             result.map_err(anyhow::Error::msg)
@@ -463,7 +506,7 @@ impl Socket {
             result
         }
         .boxed();
-        Ok(socket(
+        socket(
             context,
             id,
             self.state.address.clone(),
@@ -473,7 +516,7 @@ impl Socket {
             },
             lifetime,
             opening,
-        ))
+        )
     }
 }
 
@@ -527,14 +570,14 @@ impl Reader {
         let state = self.state.clone();
         let lease = self.lease.clone();
         let caller = context.clone();
-        schedule(context, state.clone(), async move {
+        schedule(context, state.clone(), false, async move {
             let _done = done;
             let read = async {
                 if let Some(previous) = previous {
                     previous.await;
                 }
                 state.opening.clone().await.map_err(anyhow::Error::msg)?;
-                state.check(&caller)?;
+                state.check_scheduled(&caller)?;
                 let (ended, error) = {
                     let flags = state.flags.lock().unwrap();
                     (
@@ -665,13 +708,13 @@ impl Writer {
         };
         let state = self.state.clone();
         let caller = context.clone();
-        schedule(context, state.clone(), async move {
+        schedule(context, state.clone(), true, async move {
             let _done = done;
             if let Some(previous) = previous {
                 previous.await;
             }
             state.opening.clone().await.map_err(anyhow::Error::msg)?;
-            state.check(&caller)?;
+            state.check_scheduled(&caller)?;
             anyhow::ensure!(
                 !state.flags.lock().unwrap().detached,
                 "This socket was upgraded."

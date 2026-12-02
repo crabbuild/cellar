@@ -4201,3 +4201,17 @@ async fn shared_worker_loads_and_calls_are_owned_io_of_the_activation() -> Resul
 async fn rustfs_shared_worker_loads_and_calls_are_owned_io_of_the_activation() -> Result<()> {
     worker_loader::qualify(true).await
 }
+
+#[path = "support/cell_group_sockets.rs"]
+mod sockets;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_tcp_sockets_belong_to_their_invocation_and_send_after_proof() -> Result<()> {
+    sockets::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_shared_tcp_sockets_belong_to_their_invocation_and_send_after_proof() -> Result<()> {
+    sockets::qualify(true).await
+}

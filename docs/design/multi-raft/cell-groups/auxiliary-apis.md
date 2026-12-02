@@ -14,6 +14,9 @@ Increment 2, abort timers and streams, is delivered in
 Increment 3, the Worker Loader, is delivered in
 [#263](https://github.com/crabbuild/cellar/pull/263); see its
 [checkpoint](progress.md#cg-17-shared-group-worker-loader-auxiliary-increment-3).
+Increment 4, TCP sockets, is delivered in
+[#270](https://github.com/crabbuild/cellar/pull/270); see its
+[checkpoint](progress.md#cg-17-shared-group-tcp-sockets-auxiliary-increment-4).
 No increment qualifies the formal case or any complete primitive family.
 Ordinary Fleet behavior is unchanged.
 
@@ -50,7 +53,7 @@ path:
 | `Request::with_byte_stream`, `Context::wait_until_byte_stream`, `write_stream_chunk`, `finish_stream` | The producer is joined work. The sending call reads the whole request body before its source proof, within the checkpoint bound. | 2 |
 | `Response::into_http` with a streamed body | Admitted. A fetch invocation drains the body into its receipt, within the result bound and the original deadline. | 2 |
 | `Context::loader` and Worker Loader calls | An activation-owned loader on the shared activation, admitted by deployment validation. Every load, `fetch` and RPC enters through proven owned I/O, as service bindings do. Loaded workers retire with their activation. | 3 |
-| `Context::connect` (TCP) | An invocation-owned transport that closes when the invocation ends or its fence changes. Each write leaves only after the invocation's preceding writes are proven. There is no continuity across leader moves. | 4 |
+| `Context::connect` (TCP) | An invocation-owned transport that closes when the invocation ends or its fence changes. Each write leaves only after the invocation's preceding writes are proven. There is no continuity across leader moves. A provider-backed byte stream can sit behind the same `Socket` later. | 4 |
 | `Context::facets` | Facets own separate SQLite databases. Shared groups need a reviewed layout for child databases inside the replicated cell image, its archive and its recovery closure. Refused until that design is accepted. | Design |
 | `Context::assets` | Delivered in [#220](https://github.com/crabbuild/cellar/pull/220) by the shared Assets owner. | — |
 | Server-sent events and other long-lived streams | Unsupported: no response stream outlives its invocation. A stream that does not end fails at the deadline. | Follow-up |
@@ -189,6 +192,55 @@ transaction. Because the load's owned I/O starts from joined work after its
 callback, a load whose callback finishes while the root holds a transaction
 open fails, and later calls to that worker report the failure.
 
+## Increment 4: TCP sockets
+
+The invocation owns every socket it opens. Its command holds each transport
+and closes it when the command ends: after it commits, when it fails or is
+cancelled, and when its fence changes, which fails the invocation. A socket
+handle that outlives its invocation refuses later use with an ownership error,
+also in another invocation of the same activation. Nothing continues across a
+leader move: the new leader's invocations connect anew.
+
+| Operation | Shared-group behavior |
+| --- | --- |
+| `Context::connect` | Egress policy as on Fleet. The dial and any TLS handshake run as owned I/O after the source proof of the invocation's preceding writes. |
+| Writer `write` and `close`, `Socket::close`, `start_tls` | Owned I/O after a proven checkpoint of the invocation's preceding writes; an unchanged proof is reused. Accepted and ordered at call time, they run even if their answers are dropped, as on Fleet. |
+| Reader `read` and `read_into` | Owned I/O that may reuse an unchanged source proof. A pending read lets the writer park. A read whose answer is dropped ends without taking bytes, so it cannot keep the command open. |
+| `opened`, `closed`, locks and half-open behavior | As on Fleet. |
+
+Every operation keeps the invocation's original deadline and fails with
+`DeadlineExceeded` past it. Like other owned I/O, socket operations refuse
+inside an open Storage transaction. Application bytes reach the peer only
+behind the proof. Closing at the end of the invocation or at a fence change
+sends no application bytes; after a failed invocation, the peer only sees the
+connection end, as it would after a leader loss.
+
+### Provider streams behind a socket
+
+The owner does not depend on where the bytes travel. It owns a socket ID in
+the host TCP registry, proves sends, orders operations and closes the ID with
+the invocation. Only the opening is transport-specific: this increment's
+opening dials TCP or TLS and publishes the stream under the ID.
+
+A container port connection can open a relay session instead and publish a
+stream adapter under the same `Socket`. The
+[long-lived port session design](container-port-sessions.md#dialed-and-tcp-variants)
+plans this for `Port::connect`, and for `Port::connect_websocket` with a polled
+WebSocket on top. The opening is one `Execute` mutation that starts the
+[port relay](container-sessions.md#increment-2-ports) as a session. The
+adapter's writes are session calls with the next per-session sequence, its reads
+are offset reads within the relay's window, and its shutdown and close are the
+session's close and release calls, reusing the custody, windows and sequencing
+of [interactive exec](container-sessions.md#increment-1-interactive-exec). The
+owner's proof precedes each sending call, which is what the provider's
+`ProviderAuthority::before_effect` requires. The provider's custody ends at the
+opening operation's deadline, and a leader move closes the session; the handle
+still closes with its invocation. A write whose reply is lost becomes the
+socket's write error, which refuses later writes, as the session design
+requires. The registry needs one addition: a sibling of `host_tcp::connect_in`
+that publishes any byte stream under the socket's ID. Nothing else in the owner
+changes.
+
 ## Qualification
 
 Increment 1 requires owning unit tests and native RF3 tests in both image modes
@@ -225,3 +277,19 @@ in both image modes and both durability minima. It covers:
   call reaches loaded code;
 - leader moves: each new activation loads again, and a retired activation's
   loaded worker is released.
+
+Increment 4 adds an owning unit test for resources that a command owns until it
+ends, and the native RF3 test
+`shared_tcp_sockets_belong_to_their_invocation_and_send_after_proof` in both
+image modes and both durability minima, against a local plaintext TCP peer. It
+covers:
+
+- an exchange after a Storage write, then an explicit close;
+- a socket kept past its invocation, which closes when that invocation ends
+  and refuses a later invocation's write;
+- a pending read that parks the writer while another invocation of the cell
+  runs;
+- a leader move that closes a waiting invocation's socket at the fence change;
+- at the S3 minimum, an archive outage that refuses before the dial.
+
+TLS and STARTTLS keep their Fleet tests only.

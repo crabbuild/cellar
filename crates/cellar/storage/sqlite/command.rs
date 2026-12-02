@@ -147,6 +147,9 @@ struct Work {
     // but never active: they cannot extend the command or keep its writer.
     // None once the root callback has returned; nothing outlives it.
     unreferenced: Option<Vec<HandlerFuture<()>>>,
+    // Resources the invocation owns, such as its sockets. They drop with the
+    // command, whether it commits, fails or is cancelled.
+    owned: Vec<Box<dyn Send>>,
 }
 
 struct WorkTask {
@@ -494,13 +497,18 @@ impl ActiveCommand {
     pub(crate) fn cancel_work(&self) -> Result<()> {
         self.frame.checkpoint_base.set(None);
         self.frame.s3_read_base.borrow_mut().take();
-        let (tasks, unreferenced) = {
+        let (tasks, unreferenced, owned) = {
             let mut work = self.frame.work.borrow_mut();
             work.active = 0;
-            (std::mem::take(&mut work.tasks), work.unreferenced.take())
+            (
+                std::mem::take(&mut work.tasks),
+                work.unreferenced.take(),
+                std::mem::take(&mut work.owned),
+            )
         };
         let dropped = drop_tasks(tasks);
-        dropped.and(drop_tasks(unreferenced.into_iter().flatten()))
+        let dropped = dropped.and(drop_tasks(unreferenced.into_iter().flatten()));
+        dropped.and(drop_tasks(owned))
     }
 }
 
@@ -754,6 +762,23 @@ pub(crate) fn schedule_work(
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         false,
     )
+}
+
+/// Keep `resource` until this invocation's command ends, whether it commits,
+/// fails or is cancelled. Its destructor runs on the SQL owner's thread.
+pub(crate) fn own_resource(
+    resources: &RaftStorageAuthority,
+    resource: Box<dyn Send>,
+) -> Result<()> {
+    require_storage(resources, true)?;
+    CURRENT_COMMAND.with(|current| {
+        let current = current.borrow();
+        let frame = current
+            .as_ref()
+            .context("storage is outside its Raft command")?;
+        frame.work.borrow_mut().owned.push(resource);
+        Ok(())
+    })
 }
 
 /// Schedule a task that the SQL owner polls with this invocation's work,
@@ -1136,6 +1161,7 @@ impl CommandDatabase {
                     serial: 0,
                     checkpoint: None,
                     unreferenced: Some(Vec::new()),
+                    owned: Vec::new(),
                 }),
                 dispatch: OnceCell::new(),
                 binding_serial: Cell::new(0),

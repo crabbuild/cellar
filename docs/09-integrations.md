@@ -17,7 +17,7 @@ consistency with each external system.
 | Assets and cache | Stage assets with the package; define cache freshness and rebuild behavior | [assets/cache](../crates/cellar/application/assets/mod.rs), [counter](../examples/native-counter/project.json) |
 | HTML rewriting | Transform streaming markup within the event lifetime | [rewriter](../crates/cellar/application/html_rewriter/mod.rs) |
 | WebSockets | Authenticate upgrades; define reconnect/replay and bounded fanout | [WebSocket example](../examples/native-websocket/main.rs) |
-| TCP/TLS | Select transport explicitly; own readers/writers, close and handle cancellation | [sockets](../crates/cellar/application/sockets.rs) |
+| TCP/TLS | Select transport explicitly; own readers/writers, close and handle cancellation | [sockets](../crates/cellar/application/sockets/mod.rs) |
 | Containers | A cell owns the lifecycle; wait for port readiness and budget resource use | [container example](../examples/native-container/README.md) |
 | Facets | Use cell-owned facet lifecycle and properties; test parent cancellation | [facets](../crates/cellar/application/facets.rs) |
 | Compiled loader | Load registered native application objects with host quotas | [loader](../crates/cellar/application/loader/mod.rs) |
