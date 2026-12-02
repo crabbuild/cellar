@@ -39,7 +39,10 @@ namespace a probe command waits for archive coverage of its checkpoint, of each
 dependent binding call and of its own receipt, which can exceed the SDK's
 five-second default. The ingress listener also serves `POST /enroll/{p0,p1}` to
 create probe cells and `GET /observe`, which reports this voter's deployment and
-its replica of each group. During managed startup, `POST /capacity` returns this
+its replica of each group. `POST /leadership/{probe,sql}` accepts a target
+member, expected term and membership revision from that observation. Check
+`/observe` again to confirm an election after a handoff is accepted. During
+managed startup, `POST /capacity` returns this
 voter's capacity attestation: the runner supplies the limits it verified and the
 evidence naming them, and the voter supplies its observed boot and profile.
 Every route needs the bearer token.

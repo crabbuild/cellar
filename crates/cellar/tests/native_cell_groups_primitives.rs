@@ -30,6 +30,8 @@ mod acceptance;
 mod evidence;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_lab.rs"]
+mod primitive_lab;
 #[path = "support/cell_group_primitive_relay.rs"]
 mod primitive_relay;
 #[path = "support/cell_group_primitive_sql.rs"]
@@ -207,8 +209,8 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         ("leader-killed", &ids[..1]),
         ("quorum-refused", &ids[1..2]),
         ("follower-caught-up", &ids[1..2]),
-        ("retained-restart", &ids[..1]),
         ("voter-replaced", &[ids[0], ids[3]]),
+        ("retained-restart", &ids[..1]),
     ];
     let symbols = evidence::inventory_symbols("cell-storage")?;
     let first_symbol = symbols.first().context("cell-storage symbols")?;
@@ -292,8 +294,13 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         event("container", "die", ids[0], json!({"exitCode": "137"})),
         event("network", "disconnect", ids[1], json!({})),
         event("network", "connect", ids[1], json!({})),
+        event(
+            "container",
+            "start",
+            ids[3],
+            json!({"io.cellar.primitive.slot-role": "standby"}),
+        ),
         event("container", "start", ids[0], json!({})),
-        event("container", "start", ids[3], json!({})),
     ];
     std::fs::write(
         root.join("executions/leader-0/journal.jsonl"),
@@ -335,6 +342,13 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
         vec![Box::new(primitive_sql::SqlBinding::default())],
     )
     .await
+}
+
+/// Develop the leader slice through minority refusal and follower catch-up.
+/// This probe emits no acceptance evidence. Voter replacement has its own gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_sql_leader_minority_probe() -> Result<()> {
+    primitive_driver::probe_leader_minority().await
 }
 
 /// A driver that omits one public symbol of its entry fails the coverage

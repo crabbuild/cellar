@@ -413,7 +413,12 @@ fn command_id() -> Result<String> {
 
 impl SqlBinding {
     /// Send one request through its path to `base`, a slot's endpoint or a relay.
-    async fn send(&self, deployment: &Deployment, base: &str, call: &Call<'_>) -> Result<Response> {
+    async fn send_raw(
+        &self,
+        deployment: &Deployment,
+        base: &str,
+        call: &Call<'_>,
+    ) -> Result<(u16, Value)> {
         let Call {
             path,
             operation,
@@ -443,6 +448,14 @@ impl SqlBinding {
             .await?;
         let status = response.status().as_u16();
         let reply: Value = response.json().await?;
+        Ok((status, reply))
+    }
+
+    async fn send(&self, deployment: &Deployment, base: &str, call: &Call<'_>) -> Result<Response> {
+        let (status, reply) = self.send_raw(deployment, base, call).await?;
+        let Call {
+            path, operation, ..
+        } = *call;
         let (outcome, proof) = match (path, status) {
             (Path::Sdk, 200) => (
                 reply["result"].clone(),
@@ -779,6 +792,64 @@ impl SqlBinding {
         for (step, (operation, input)) in script.into_iter().enumerate() {
             self.operation(deployment, index, index + step, operation, input)
                 .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn assert_minority_refuses(
+        &mut self,
+        deployment: &Deployment,
+        slot: usize,
+    ) -> Result<()> {
+        for index in 0..self.paths.len() {
+            let path = self.paths[index].path;
+            let base = match path {
+                Path::Sdk => &deployment.slots[slot].command,
+                Path::Native | Path::Axum => &deployment.slots[slot].public,
+            };
+            for (operation, input) in [
+                ("state", Value::Null),
+                ("write", json!({"id": 97, "v": "minority"})),
+            ] {
+                let identity = self.identity(index, deployment, operation)?;
+                let body = Self::body(path, operation, &identity, &input);
+                let call = Call {
+                    path,
+                    operation,
+                    identity: &identity,
+                    body: &body,
+                    retry_until: retry_until()?,
+                };
+                let (status, reply) = self
+                    .send_raw(deployment, base, &call)
+                    .await
+                    .with_context(|| format!("minority {} {operation}", path.name()))?;
+                let refused = match path {
+                    Path::Sdk => matches!(status, 503 | 504) && reply["failure"].is_string(),
+                    Path::Native | Path::Axum => status == 503 && reply["unresolved"].is_string(),
+                };
+                ensure!(
+                    refused,
+                    "minority {} {operation} returned {status}: {reply}",
+                    path.name()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn assert_recovered_state(
+        &self,
+        deployment: &Deployment,
+        slot: usize,
+    ) -> Result<()> {
+        for path in &self.paths {
+            let observed = self.state(deployment, path.path, slot).await?;
+            ensure!(
+                observed == path.model.state(),
+                "{} changed during minority: {observed}",
+                path.path.name()
+            );
         }
         Ok(())
     }

@@ -328,7 +328,10 @@ container. The daemon reached its configuration check with an empty disk.
 The smoke used no Raft group. The record and ordered Docker journal are under
 `cg17-standby.zncm9tkm` on the workspace volume. The verifier requires the
 replacement standby's labelled start after the follower has caught up. The
-`leader` workload still needs its fault and membership driver.
+SQL minority probe now drives the leadership handoff, process kill and network
+partition, then checks all three public paths for refusal and unchanged state
+after catch-up and retained restart. This probe is separate from `leader`
+acceptance. The standby membership transition remains open.
 
 ### Remaining work, in the user's order
 

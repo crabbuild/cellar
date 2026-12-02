@@ -278,15 +278,15 @@ count. The plan maps a leader to its process identity.
 
 ## Faults
 
-The driver causes every fault at the point its oracle needs. A lab handle in
-test support, `cell_group_primitive_lab.rs`, loads the plan. It offers `kill`,
-`stop`, `start`, `disconnect`, `connect` and `erase` for slots, and `stop` and
-`start` for the execution's RustFS. Each action:
+The driver causes every fault at the point its oracle needs. The lab handle
+in `cell_group_primitive_lab.rs` checks the execution, role, slot and retained
+disk before it kills, starts, disconnects or reconnects a voter. A reconnect
+restores the slot's original address, and a restart checks the effective
+cgroup limits. The later fault drivers also need these controls:
 
-- names a container from the plan and checks its labels before acting, and
-  refuses anything else;
-- for `erase`, refuses a running slot;
-- for `start`, checks the effective limits, as the runner does.
+- Stop a voter with SIGTERM and verify the joined exit.
+- Erase a stopped voter's disk.
+- Stop and start the execution's RustFS.
 
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
@@ -499,6 +499,14 @@ containers and real RustFS in both namespace modes, image modes, durability
 minima and occupancies. The assembled report has diagnostic status. The
 [handoff checkpoint](handoff.md#runner-verification-checkpoint) records the
 source and evidence location.
+
+The diagnostic `primitive_sql_leader_minority_probe` prepares all three SQL
+paths, places both group leaders on one voter through the public transfer
+API and cuts it and a second voter from the quorum. It checks that the
+remaining voter refuses writes and strong reads, reconnects the follower,
+waits for fresh terms and catch-up, then checks the original state before and
+after the killed voter's retained restart. It emits no acceptance marker.
+The full `leader` scenario still requires the standby membership transition.
 
 The second increment delivers the slice in development form:
 
