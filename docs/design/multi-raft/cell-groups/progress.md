@@ -32,6 +32,103 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group Worker Loader, auxiliary increment 3
+
+Source: commit `99f1b6088` of [#263](https://github.com/crabbuild/cellar/pull/263):
+the increment's commit `56cda4e4f`, a merge of main `61cbc1aee` and the
+refusal-test fix below. The branch then merged main `cf08a4c92` (#253, #259
+and #261), which touches none of this increment's files; the merged tree
+type-checks and passes formatting, layout, docs, catalog and tool tests.
+This delivers increment 3 of the [auxiliary API design](auxiliary-apis.md#increment-3-worker-loader).
+**It is a component delivery toward formal case 12, not acceptance of that
+case or of any family.**
+
+- Deployment validation admits a deployment's `worker_loaders` bindings for
+  shared classes. Names are checked against the class's other bindings and
+  vars, and the sorted names join the configuration digest; a configuration
+  without loaders keeps its digest.
+- `Context::loader` works in shared-group cells. The cell's shared activation
+  owns the loader, created on first use; its loaded workers retire with the
+  activation, and a new activation loads again.
+- A load's code callback runs as joined invocation work, with the writer and
+  Storage. The worker is admitted and started as owned I/O after the source
+  proof of every preceding write, including the callback's.
+- Loaded-worker fetch, fetch with tail and RPC run as owned I/O after the
+  source proof, like service bindings: requests within the checkpoint bound
+  (streamed bodies are read first), responses and RPC results within the
+  result bound, and the original deadline. `rpc_with_signal` passes its signal
+  into the owned I/O; ending a call cancels the loaded event.
+- Environment and outbound service fetchers route through the generation that
+  serves the invocation's own service bindings (`Context::service_generation`,
+  shared with `Context::service`).
+- Fleet behavior is unchanged; its loaded fetch and RPC share the new call
+  helpers. `application/loader.rs` moved to `application/loader/mod.rs`.
+
+The adapter refusal test in `native_raft_host` stopped at its oversized
+variable case: that variable was 64 KiB, under the 256-KiB configuration bound
+that [#207](https://github.com/crabbuild/cellar/pull/207) set, so the case
+was admitted on main as well and the later cases, including the new Worker
+Loader case, never ran. The variable now exceeds the bound.
+
+**Results** at `99f1b6088`, with Rust 1.98.1 and non-incremental builds. The
+RF3 executable used CI's test settings (opt-level 1, debug assertions,
+overflow checks, no debuginfo). The lab lock was held from 01:13:04Z to
+01:18:07Z at host load 4.1–6.5, with the owned Colima profile
+`cellar-multi-raft-aux` and one RustFS backend
+(`ghcr.io/rustfs/rustfs@sha256:bffcab0c9d64…`), stopped after the run.
+
+| Check at `99f1b6088` | Executable SHA-256 | Result |
+| --- | --- | --- |
+| RF3 `shared_worker_loads_and_calls_are_owned_io_of_the_activation` (new) | `db325082e696…` | **PASS: 4/4**, 68.2 s |
+| RF3 `ordinary_http_services_and_generated_rpc_use_shared_quorum` | `db325082e696…` | **PASS: 4/4**, 56.0 s |
+| `shared-worker-loader` RustFS campaign: the two tests' RustFS variants | `db325082e696…` | **PASSED** (record `45517a874ff7…`): loader 4/4 in 75.2 s, HTTP/service/RPC 4/4 in 67.2 s |
+| `cellar` library unit tests, serial, including the new loader admission test | — | **PASS: 1,551/1,551**, 2 skipped, 164.2 s |
+| Fleet `native_loader`, `native_loader_policy`, `native_egress`, `native_loopback`, `native_domains`, `native_sockets`, `native_websocket_opening` | — | **PASS: 31/31** |
+| `native_raft_host`, after the refusal-test fix | — | **PASS: 15/15**; before it, 14/15, with the refusal test failing at its oversized-variable case |
+| Strict Clippy, all features (`-D warnings --force-warn dead_code`): library, test-profile library, and `native_cell_groups_primitives`, `native_raft_host`, `native_loader` | — | **PASS**; only force-warned dead code already on main, none in changed files |
+| `cargo format --check`, `cargo check-layout` | — | **PASS**, 2,625 files |
+| Native dependency guard, docs check, coverage catalog, `tools/multi-raft` tests | — | **PASS**; 147 documents; 18 entries, 2,249 symbols, 2,795 unclassified exports, 4,872 required cells; 249 tests, 1 skipped |
+
+The new RF3 test covers, in both image modes and both durability minima:
+
+- a named load whose callback writes Storage, its environment and entrypoint
+  properties, and its reuse by a later invocation of the same activation;
+- fetch, fetch with tail, RPC and a streamed request body;
+- a request over the checkpoint bound, refused before loaded code runs, and a
+  response and an RPC result over the result bound;
+- an abort that ends a parked loaded RPC and cancels its event;
+- disposal, which releases the loaded application before the next load;
+- two leader moves: each new activation loads again, and the first leader's
+  retired activation releases its loaded worker;
+- at the S3 minimum, an archive outage that refuses before a load starts or a
+  call reaches loaded code;
+- after node shutdown, the release of every loaded application.
+
+**Earlier runs at `56cda4e4f`**, before main's #255, #258 and #260 were
+merged. All used the executable `7c37e279f8cb…`, built with the harness's
+test profile, and the owned Colima profile `cellar-multi-raft-aux`.
+
+- The lock session from 21:10:28Z to 21:14:15Z ran no test. A paused build of
+  this agent held the checkout's build directory, and the preceding rebase
+  had made the qualification build stale; the session released the lock to
+  rebuild outside it.
+- The session from 21:19:11Z to 21:25:02Z, at host load 10.9–14.7: native RF3
+  `shared_worker_loads_and_calls_are_owned_io_of_the_activation` **PASS 4/4**
+  in 68.9 s and `ordinary_http_services_and_generated_rpc_use_shared_quorum`
+  **PASS 4/4** in 59.3 s. The `shared-worker-loader` RustFS campaign
+  **FAILED** (record `844450a0f597…`): the loader case passed 4/4 in 89.5 s,
+  but the HTTP/service/RPC case **failed** in its extents/S3 configuration,
+  where a retained typed command (sequence 7) exceeded its 5-s deadline with
+  an ambiguous `Runtime(DeadlineExceeded)`. Its other three configurations
+  passed. The case's voter disks were retained.
+- The session from 21:25:50Z to 21:29:43Z, at load 8.3–10.8, reran that
+  campaign: **PASSED** (record `4d507c62874a…`), the loader case in 93.9 s
+  and the HTTP/service/RPC case in 84.1 s.
+
+This increment changes the HTTP/service path only by extracting
+`Context::service_generation` from `Context::service`; the failed
+configuration passed natively and in the rerun, and is recorded as a failure.
+
 ### CG-17 primitive runner and development platform
 
 The second [runner increment](primitive-runner.md#development-status) adds the
