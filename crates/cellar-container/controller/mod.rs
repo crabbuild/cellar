@@ -8,6 +8,7 @@ mod native;
 mod preparation;
 mod protocol;
 pub mod remote;
+mod session;
 use crate::{
     Environment, Fencing, Limits, Operation, PreparedProviderCall, Provider, ProviderFuture,
     ProviderSession,
@@ -18,6 +19,7 @@ pub use endpoint::ControllerEndpoint;
 pub use lifecycle::OperationRefused;
 pub use native::NativeContainerAdapter;
 pub use protocol::{Reply, Request};
+pub use session::SessionFailure;
 use std::sync::Arc;
 
 const OPERATIONS: &[Operation] = &[
@@ -91,6 +93,51 @@ impl ControllerProvider {
                     .await
             }
         }
+    }
+
+    /// Only the Docker execution profile owns process streams and closes and
+    /// joins them before a higher claim activates.
+    pub(super) fn supports_sessions(&self) -> bool {
+        self.identity.provider == docker::PROVIDER
+    }
+
+    fn confirmed(record: Option<BindingCheckpoint>) -> Result<BindingCheckpoint> {
+        let record = record.context("controller resource is unbound")?;
+        ensure!(
+            record.record.intent == BindingIntent::Running
+                && record.record.observation == BindingObservation::Confirmed,
+            "controller resource requires lifecycle reconciliation"
+        );
+        Ok(record)
+    }
+
+    /// Open one provider process session as a single Execute mutation with
+    /// the invocation's next automatic operation ID. A same-ID retry or receipt
+    /// lookup returns the original session and never starts a second process.
+    /// An unknown outcome stays pending for reconciliation; it is not replayed.
+    pub(super) async fn open_session(
+        &self,
+        context: &Context,
+        input: serde_json::Value,
+        lifecycle: &BindingLifecycleGuard,
+    ) -> Result<(Reply, ExecutionGrant, ExecutionOperation)> {
+        let journal = BindingJournal::open(context, &self.identity.binding)?;
+        journal.check_retention(context)?;
+        Self::confirmed(journal.load(context)?)?;
+        let grant = self.fence(context, &journal, Some(lifecycle)).await?;
+        let bytes = serde_json::to_vec(&Request::new(Operation::Exec, input))?;
+        let request = grant.next_operation(context, ExecutionOperationKind::Execute, &bytes)?;
+        let opening = request.clone();
+        let controller = self.controller.clone();
+        let outcome = grant
+            .dispatch(context, move |claim| {
+                Self::submit(controller, claim, request, bytes)
+            })
+            .await?;
+        let reply = Self::reply(outcome, grant.claim(), Operation::Exec)?;
+        // The application keeps the session after this call returns. It must
+        // not keep the binding's lifecycle, which Destroy and Start need.
+        Ok((reply, grant.release_lifecycle(context)?, opening))
     }
 
     async fn reconcile_pending(
@@ -247,12 +294,7 @@ impl ControllerProvider {
                 {
                     return Ok(serde_json::json!(false));
                 }
-                let record = record.context("controller resource is unbound")?;
-                ensure!(
-                    record.record.intent == BindingIntent::Running
-                        && record.record.observation == BindingObservation::Confirmed,
-                    "controller resource requires lifecycle reconciliation"
-                );
+                Self::confirmed(record)?;
                 if let Some(lifecycle) = lifecycle.filter(|_| {
                     matches!(
                         operation,

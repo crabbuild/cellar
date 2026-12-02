@@ -1,17 +1,25 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Physical operations use full immutable IDs and independently checked labels.
-use super::{journal, DockerBackend, DockerOptions, Reply, Request};
+use super::{
+    journal,
+    session::{self, Reservation},
+    DockerBackend, DockerOptions, Reply, Request,
+};
 use crate::Operation;
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
-    container::{EngineFiles, FilePath},
+    container::{exec_identity, EngineFiles, FilePath},
     docker::{ContainerId, Docker},
-    sdk::containers::{ExecutionClaim, ExecutionOperation},
+    sdk::{
+        containers::{ExecutionClaim, ExecutionControllerFailure, ExecutionOperation},
+        HandlerFuture,
+    },
 };
 use serde_json::{json, Value};
-use std::sync::{Arc, OnceLock};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::io::AsyncReadExt;
 
 const OWNER: &str = "cellar.execution.owner";
@@ -469,27 +477,28 @@ impl Engine {
         })
     }
 
-    async fn exec(
+    /// Re-enter only the fixed idle scaffold after a joined fence, then create
+    /// one exec with the admitted command and the resource's bound environment.
+    /// The command is always a new, source-proven operation; neither an
+    /// application entrypoint nor an old command is replayed.
+    async fn create_exec(
         &self,
         backend: &DockerBackend,
         claim: &ExecutionClaim,
         operation: &ExecutionOperation,
-        id: &ContainerId,
-        state: &Value,
-        input: &Value,
-    ) -> Result<Value> {
-        // Re-enter only the fixed idle scaffold after a joined fence. The
-        // application command below is always a new, source-proven operation;
-        // neither an application entrypoint nor an old command is replayed.
+        (id, state): &(ContainerId, Value),
+        options: &Value,
+        interactive: bool,
+    ) -> Result<ContainerId> {
         if state["State"]["Running"].as_bool() != Some(true) {
             self.before(backend, claim, operation)?;
             self.call("POST", &format!("/containers/{id}/start"), None)
                 .await?;
         }
         self.before(backend, claim, operation)?;
-        let options = &input["options"];
+        let terminal = &options["pty"];
         ensure!(
-            options["pty"].is_null(),
+            interactive || terminal.is_null(),
             "buffered Docker profile has no interactive terminal"
         );
         let mut env: Vec<String> = serde_json::from_str(
@@ -514,11 +523,32 @@ impl Engine {
             .transpose()?
             .unwrap_or_default();
         env.extend(overrides);
-        let created = self.call("POST", &format!("/containers/{id}/exec"), Some(json!({
-            "AttachStdout":true,"AttachStderr":true,"AttachStdin":false,"Tty":false,
+        let mut body = json!({
+            "AttachStdout":true,"AttachStderr":true,"AttachStdin":interactive,"Tty":!terminal.is_null(),
             "Cmd":options["cmd"],"Env":env,"WorkingDir":options["cwd"].as_str().unwrap_or(""),"User":options["user"].as_str().unwrap_or("")
-        }))).await?;
-        let exec = ContainerId::new(created["Id"].as_str().context("Docker exec ID missing")?)?;
+        });
+        if !terminal.is_null() {
+            body["ConsoleSize"] = json!([terminal["rows"], terminal["cols"]]);
+        }
+        let created = self
+            .call("POST", &format!("/containers/{id}/exec"), Some(body))
+            .await?;
+        ContainerId::new(created["Id"].as_str().context("Docker exec ID missing")?)
+    }
+
+    async fn exec(
+        &self,
+        backend: &DockerBackend,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+        resource: &(ContainerId, Value),
+        input: &Value,
+    ) -> Result<Value> {
+        let options = &input["options"];
+        let id = &resource.0;
+        let exec = self
+            .create_exec(backend, claim, operation, resource, options, false)
+            .await?;
         self.before(backend, claim, operation)?;
         let mut stream = self
             .docker
@@ -576,12 +606,121 @@ impl Engine {
         )
     }
 
+    async fn has_shell(&self, id: &ContainerId) -> Result<bool> {
+        self.check_identity().await?;
+        let reply = self
+            .docker
+            .call_bounded(
+                "HEAD",
+                &format!("/containers/{id}/archive?path=/bin/sh"),
+                None,
+                CONTROL_BYTES,
+            )
+            .await?;
+        if reply.status.is_success() {
+            return Ok(true);
+        }
+        ensure!(
+            reply.status.as_u16() == 404,
+            "Docker shell inspection refused: {}",
+            reply.message()
+        );
+        Ok(false)
+    }
+
+    /// Open an interactive exec whose streams the backend keeps in custody
+    /// until the opening operation's original deadline. Where the image has
+    /// `/bin/sh`, a shell handshake verifies the PID inside the container that
+    /// signals use; the scaffold guarantees only `/bin/sleep`.
+    async fn open_session(
+        &self,
+        backend: &Arc<DockerBackend>,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+        resource: &(ContainerId, Value),
+        input: &Value,
+        reservation: Reservation,
+    ) -> Result<Value> {
+        let deadline = backend.job_deadline(claim, operation)?;
+        let id = &resource.0;
+        let mut options = input["options"].clone();
+        let terminal = !options["pty"].is_null();
+        let combined = terminal || options["combined"].as_bool() == Some(true);
+        let tracked = self.has_shell(id).await?;
+        if tracked {
+            let argv: Vec<String> = serde_json::from_value(options["cmd"].clone())?;
+            options["cmd"] = json!(exec_identity::command(&argv)?);
+        }
+        let exec = self
+            .create_exec(backend, claim, operation, resource, &options, true)
+            .await?;
+        self.before(backend, claim, operation)?;
+        let mut start = json!({"Detach":false,"Tty":terminal});
+        if terminal {
+            start["ConsoleSize"] = json!([options["pty"]["rows"], options["pty"]["cols"]]);
+        }
+        let mut stream = self
+            .docker
+            .hijack(&format!("/exec/{exec}/start"), start)
+            .await?;
+        let identity = match (tracked, terminal) {
+            (false, _) => None,
+            (true, false) => Some(exec_identity::receive(&mut stream).await?),
+            (true, true) => Some(exec_identity::receive_terminal(&mut stream).await?),
+        };
+        let pid = identity
+            .as_ref()
+            .map(|identity| u32::try_from(identity.pid))
+            .transpose()?;
+        let (mut stdout, stderr) = match identity {
+            Some(identity) => (identity.stdout.to_vec(), identity.stderr.concat()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let stderr = if combined {
+            stdout.splice(0..0, stderr);
+            Vec::new()
+        } else {
+            stderr
+        };
+        let process = Arc::new(ExecProcess {
+            backend: Arc::downgrade(backend),
+            claim: claim.clone(),
+            resource: id.clone(),
+            exec,
+        });
+        let opened = session::Opened {
+            claim: claim.clone(),
+            key: journal::key(claim),
+            opening: operation.id,
+            pid,
+            terminal,
+            combined,
+            deadline,
+            stdout,
+            stderr,
+        };
+        backend
+            .sessions
+            .start(&backend.domain, reservation, opened, process, stream)
+            .await?;
+        let mut session = Sha256::new();
+        session.update(b"cellar-docker-session-1");
+        session.update(claim.resource_key());
+        session.update(operation.id);
+        Ok(json!({
+            "session": super::hex(&session.finalize()[..16]),
+            "pid": pid,
+            "terminal": terminal,
+        }))
+    }
+
     pub async fn execute(
         &self,
         backend: &Arc<DockerBackend>,
         claim: &ExecutionClaim,
         operation: &ExecutionOperation,
         request: Request,
+        session: Option<Reservation>,
     ) -> Result<Reply> {
         let method = Operation::parse(&request.operation)?;
         if method == Operation::Start {
@@ -636,7 +775,8 @@ impl Engine {
                 value: Value::Null,
             });
         }
-        let (id, state) = self.resource(claim).await?;
+        let resource = self.resource(claim).await?;
+        let (id, state) = &resource;
         self.before(backend, claim, operation)?;
         let files = EngineFiles::new(self.docker.clone(), id.clone());
         let input = &request.input;
@@ -671,7 +811,12 @@ impl Engine {
                 Value::Null
             }
             Operation::ExecOutput => {
-                self.exec(backend, claim, operation, &id, &state, input)
+                self.exec(backend, claim, operation, &resource, input)
+                    .await?
+            }
+            Operation::Exec => {
+                let reservation = session.context("Docker session reservation missing")?;
+                self.open_session(backend, claim, operation, &resource, input, reservation)
                     .await?
             }
             Operation::ReadFile => json!(STANDARD.encode(files.read(path()?, max()?).await?)),
@@ -707,6 +852,125 @@ impl Engine {
             format: 1,
             resource_id: id.to_string(),
             value,
+        })
+    }
+}
+
+/// Engine access for one session's exec process. Effects recheck the
+/// backend's fence first; custody applies them and revocation joins it.
+struct ExecProcess {
+    backend: Weak<DockerBackend>,
+    claim: ExecutionClaim,
+    resource: ContainerId,
+    exec: ContainerId,
+}
+
+impl ExecProcess {
+    fn parts(
+        &self,
+    ) -> (
+        Weak<DockerBackend>,
+        ExecutionClaim,
+        ContainerId,
+        ContainerId,
+    ) {
+        (
+            self.backend.clone(),
+            self.claim.clone(),
+            self.resource.clone(),
+            self.exec.clone(),
+        )
+    }
+
+    async fn exited(
+        backend: &DockerBackend,
+        resource: &ContainerId,
+        exec: &ContainerId,
+    ) -> Result<Option<i64>> {
+        let value = backend
+            .engine
+            .call("GET", &format!("/exec/{exec}/json"), None)
+            .await?;
+        ensure!(
+            value["ContainerID"].as_str() == Some(resource.as_str()),
+            "Docker exec belongs to another resource"
+        );
+        match value["Running"].as_bool() {
+            Some(true) => Ok(None),
+            Some(false) => Ok(Some(
+                value["ExitCode"]
+                    .as_i64()
+                    .context("Docker exec exit missing")?,
+            )),
+            None => anyhow::bail!("Docker exec running state missing"),
+        }
+    }
+}
+
+fn upgrade(backend: &Weak<DockerBackend>) -> Result<Arc<DockerBackend>> {
+    backend
+        .upgrade()
+        .ok_or_else(|| ExecutionControllerFailure::Unavailable.into())
+}
+
+impl session::Process for ExecProcess {
+    fn exit(&self) -> HandlerFuture<Option<i64>> {
+        let (backend, _, resource, exec) = self.parts();
+        Box::pin(async move {
+            let backend = upgrade(&backend)?;
+            Self::exited(&backend, &resource, &exec).await
+        })
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> HandlerFuture<()> {
+        let (backend, claim, _, exec) = self.parts();
+        Box::pin(async move {
+            let backend = upgrade(&backend)?;
+            backend.journal.check(&claim)?;
+            backend
+                .engine
+                .call(
+                    "POST",
+                    &format!("/exec/{exec}/resize?h={rows}&w={cols}"),
+                    None,
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    /// The Engine API has no exec kill; the image's POSIX shell delivers the
+    /// signal to the verified PID inside the container's namespace.
+    fn signal(&self, pid: u32, signal: u32) -> HandlerFuture<()> {
+        let (backend, claim, resource, exec) = self.parts();
+        Box::pin(async move {
+            let backend = upgrade(&backend)?;
+            if Self::exited(&backend, &resource, &exec).await?.is_some() {
+                return Ok(());
+            }
+            backend.journal.check(&claim)?;
+            let created = backend
+                .engine
+                .call(
+                    "POST",
+                    &format!("/containers/{resource}/exec"),
+                    Some(json!({
+                        "AttachStdin": false, "AttachStdout": false, "AttachStderr": false,
+                        "Cmd": ["/bin/sh", "-c", "kill -\"$1\" \"$2\"", "cellar-exec-signal", signal.to_string(), pid.to_string()],
+                    })),
+                )
+                .await?;
+            let id = ContainerId::new(created["Id"].as_str().context("Docker exec ID missing")?)?;
+            backend.journal.check(&claim)?;
+            backend
+                .engine
+                .call(
+                    "POST",
+                    &format!("/exec/{id}/start"),
+                    Some(json!({"Detach": true})),
+                )
+                .await?;
+            Ok(())
         })
     }
 }

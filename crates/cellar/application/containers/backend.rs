@@ -2,8 +2,8 @@
 
 //! Host-selected container adapters and exact invocation observations.
 use super::{
-    BackendIdentity, BindingJournal, BindingLifecycleGuard, ExecOptions, ExecOutput, FileMetadata,
-    FilePath, StartOptions,
+    BackendIdentity, BindingJournal, BindingLifecycleGuard, ExecInfo, ExecOptions, ExecOutput,
+    FileMetadata, FilePath, StartOptions, TerminalSize,
 };
 use crate::application::{
     consensus::CommandFailure, storage::RaftStorageAuthority, Context, HandlerFuture,
@@ -47,6 +47,9 @@ pub enum ContainerRequest {
         max_bytes: usize,
         max_entries: usize,
     },
+    /// Open an interactive process as one provider mutation. Only adapters
+    /// whose `supports_sessions` is true receive it; the reply is `Session`.
+    Exec(ExecOptions),
 }
 
 /// Typed results retain the native SDK's values and byte ownership.
@@ -59,11 +62,59 @@ pub enum ContainerReply {
     Metadata(FileMetadata),
     Entries(Vec<FileMetadata>),
     Execution(ExecOutput),
+    /// A provider-owned process that only the opening invocation may use.
+    Session(Arc<dyn ContainerSession>),
 }
 
 pub type ContainerFuture<'a> = Pin<Box<dyn Future<Output = Result<ContainerReply>> + Send + 'a>>;
 /// Construct external work only after its prepared metadata passes the source gate.
 pub type PreparedContainerCall<'a> = Box<dyn FnOnce() -> ContainerFuture<'a> + Send + 'a>;
+
+/// One call on an opened process session.
+pub enum ContainerSessionRequest {
+    /// Next stdout bytes; an empty reply is the end of the stream.
+    ReadStdout,
+    /// Next stderr bytes; an empty reply is the end of the stream.
+    ReadStderr,
+    Write(Vec<u8>),
+    CloseStdin,
+    Resize(TerminalSize),
+    /// Signal the process's verified PID; the framework refuses without one.
+    Kill(u32),
+    /// The process's exit status.
+    Wait,
+}
+
+impl ContainerSessionRequest {
+    /// Calls that send bytes or signals. The framework proves the opening
+    /// invocation's writes at the namespace minimum before constructing one.
+    pub(super) fn effect(&self) -> bool {
+        matches!(
+            self,
+            Self::Write(_) | Self::CloseStdin | Self::Resize(_) | Self::Kill(_)
+        )
+    }
+}
+
+/// Provider-owned interactive process opened by one invocation; see
+/// `docs/design/multi-raft/cell-groups/container-sessions.md`. The provider
+/// keeps the process streams and ends them at the opening deadline and on
+/// revocation. Nothing reconnects: a later invocation opens a new session.
+pub trait ContainerSession: Send + Sync {
+    /// Metadata fixed when the provider opened the session.
+    fn info(&self) -> ExecInfo;
+
+    /// Prepare one call without provider I/O. The framework first checks the
+    /// opening invocation and its container handle, and proves the
+    /// invocation's writes before constructing an effect. Reads return
+    /// `Bytes`, Wait returns `Exited` and the other calls return `Done`.
+    /// Retry a lost reply only with the provider's same offset or sequence.
+    fn prepare<'a>(
+        &'a self,
+        context: &'a Context,
+        request: ContainerSessionRequest,
+    ) -> Result<PreparedContainerCall<'a>>;
+}
 
 /// Trusted host adapter for ordinary native container calls on shared groups.
 ///
@@ -73,9 +124,10 @@ pub type PreparedContainerCall<'a> = Box<dyn FnOnce() -> ContainerFuture<'a> + S
 /// before constructing the returned call. The adapter must additionally enforce
 /// actual execution fencing and preserve original uncertain-operation identities.
 /// Identity and body limits are immutable and participate in the class schema.
-/// Interactive processes, ports and egress interception have no request here:
-/// they need provider-owned sessions, which shared groups refuse until a
-/// provider implements `docs/design/multi-raft/cell-groups/container-sessions.md`.
+/// Interactive processes need provider-owned sessions
+/// (`docs/design/multi-raft/cell-groups/container-sessions.md`); only an
+/// adapter declaring `supports_sessions` receives `Exec`. Ports and egress
+/// interception have no request here, so shared groups refuse them.
 pub trait ContainerAdapter: Send + Sync {
     fn identity(&self) -> BackendIdentity;
 
@@ -85,6 +137,14 @@ pub trait ContainerAdapter: Send + Sync {
     /// process fencing and retained original outcomes. Port/interactive APIs
     /// remain outside this profile; metadata durability alone is insufficient.
     fn supports_bounded_sandbox(&self) -> bool {
+        false
+    }
+
+    /// Opt in to `Exec` process sessions. The provider must own the session's
+    /// streams, check every call against the opening claim and close and join
+    /// sessions before a higher claim activates. Without this, `Container::exec`
+    /// refuses before preparation or any provider I/O.
+    fn supports_sessions(&self) -> bool {
         false
     }
 
@@ -105,6 +165,10 @@ pub(crate) struct Binding {
 impl Binding {
     pub(crate) fn supports_bounded_sandbox(&self) -> bool {
         self.adapter.supports_bounded_sandbox()
+    }
+
+    fn supports_sessions(&self) -> bool {
+        self.adapter.supports_sessions()
     }
 
     pub(crate) fn new(adapter: Arc<dyn ContainerAdapter>) -> Result<Arc<Self>> {
@@ -171,6 +235,10 @@ impl Handle {
             scope: identity.scope.clone().into(),
             epoch: identity.epoch,
         })
+    }
+
+    pub(super) fn supports_sessions(&self) -> bool {
+        self.binding.supports_sessions()
     }
 
     pub(super) fn check(&self, context: &Context) -> Result<()> {
