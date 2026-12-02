@@ -67,7 +67,9 @@ fn provision(directory: PathBuf) -> Result<()> {
 fn serve() -> Result<()> {
     let config = Arc::new(Config::from_env()?);
     let token: Arc<str> = config.token()?.into();
-    let ingress = ingress::Ingress::new(&config, token.clone())?;
+    let observed =
+        (config.target == Target::Queue).then(|| Arc::new(queue::Observations::default()));
+    let ingress = ingress::Ingress::new(&config, token.clone(), observed.clone())?;
     // Fleet operator work and the ingress server outlive the daemon's own
     // runtime, which `run_until` owns, so they run on this one.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -84,9 +86,12 @@ fn serve() -> Result<()> {
         Host::local(application::deployment(target)).register(SCRIPT, VERSION, move || {
             application::application(factory.clone(), target)
         })?;
-    if target == Target::Queue {
+    if let Some(observed) = observed {
         for script in [queue::SOURCE_SCRIPT, queue::DESTINATION_SCRIPT] {
-            host = host.register(script, VERSION, || Ok(Arc::new(queue::broker()?)))?;
+            let observed = observed.clone();
+            host = host.register(script, VERSION, move || {
+                Ok(Arc::new(queue::broker(observed.clone())?))
+            })?;
         }
     }
     let prepare = {

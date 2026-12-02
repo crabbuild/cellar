@@ -37,6 +37,7 @@ pub struct Ingress {
     namespaces: &'static [Namespace],
     deployment: Value,
     started_at: Instant,
+    queue: Option<Arc<crate::queue::Observations>>,
 }
 
 type Reply = (StatusCode, Json<Value>);
@@ -52,7 +53,11 @@ pub(crate) fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
 }
 
 impl Ingress {
-    pub fn new(config: &Config, token: Arc<str>) -> anyhow::Result<Arc<Self>> {
+    pub fn new(
+        config: &Config,
+        token: Arc<str>,
+        queue: Option<Arc<crate::queue::Observations>>,
+    ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             cells: Mutex::new(None),
             startup: Mutex::new(None),
@@ -63,6 +68,7 @@ impl Ingress {
             standby: config.is_standby(),
             namespaces: config.target.namespaces(),
             started_at: Instant::now(),
+            queue,
             deployment: json!({
                 "mode": match config.mode {
                     crate::configuration::Mode::Managed => "managed",
@@ -521,12 +527,26 @@ async fn observe_clock(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) 
     )
 }
 
+async fn observe_queue(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(observed) = &ingress.queue else {
+        return failure(StatusCode::NOT_FOUND, "Queue target required", false);
+    };
+    match observed.snapshot() {
+        Ok(batches) => (StatusCode::OK, Json(batches)),
+        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
+    }
+}
+
 pub fn router(ingress: Arc<Ingress>) -> Router {
     Router::new()
         .route("/sdk/{cell}/{operation}", post(command))
         .route("/enroll/{cell}", post(enroll))
         .route("/observe", get(observe))
         .route("/observe-clock", get(observe_clock))
+        .route("/observe-queue", get(observe_queue))
         .route("/observe/{namespace}", get(observe_namespace))
         .route("/membership/{namespace}", get(membership))
         .route("/transfer/{namespace}", post(transfer))

@@ -22,6 +22,26 @@ use subtle::ConstantTimeEq as _;
 /// Request bodies stay small; every operation is a short scripted step.
 const MAX_BODY: usize = 16 * 1024;
 
+pub fn worker_options(script: &str) -> WorkerConfigOptions {
+    WorkerConfigOptions {
+        src: String::new(),
+        script_name: script.into(),
+        do_classes: vec![],
+        bindings: vec![],
+        blob_bindings: vec![],
+        sql_bindings: vec![],
+        kv_bindings: vec![],
+        queue_bindings: vec![],
+        stream_bindings: vec![],
+        queue_consumers: vec![],
+        workflow_bindings: vec![],
+        vars: vec![],
+        node: script.into(),
+        modules: vec![],
+        compat: Default::default(),
+    }
+}
+
 pub fn deployment(target: Target) -> DeploymentGraph {
     let (sql_bindings, kv_bindings) = match target {
         Target::Sql => (
@@ -47,11 +67,7 @@ pub fn deployment(target: Target) -> DeploymentGraph {
         version: crate::configuration::VERSION.into(),
         prefix: SCRIPT.into(),
         options: WorkerConfigOptions {
-            src: String::new(),
-            script_name: SCRIPT.into(),
             do_classes: vec![PROBE.into(), target.namespace().class().into()],
-            bindings: vec![],
-            blob_bindings: vec![],
             sql_bindings,
             kv_bindings,
             queue_bindings: if target == Target::Queue {
@@ -59,13 +75,7 @@ pub fn deployment(target: Target) -> DeploymentGraph {
             } else {
                 vec![]
             },
-            stream_bindings: vec![],
-            queue_consumers: vec![],
-            workflow_bindings: vec![],
-            vars: vec![],
-            node: SCRIPT.into(),
-            modules: vec![],
-            compat: Default::default(),
+            ..worker_options(SCRIPT)
         },
         asset_binding: None,
         loader_bindings: vec![],

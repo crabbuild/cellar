@@ -212,7 +212,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     kv_clock = (planned["scenario"] == "clock" and planned["entry"] == "kv-binding"
                 and platform.name == "docker")
     retry = (planned["scenario"] == "retry" and slots == initial
-             and planned["entry"] in {"sql-binding", "kv-binding", "kv-stateless-identity"})
+             and planned["entry"] in {"sql-binding", "kv-binding", "kv-stateless-identity", "queue"})
     require(retry or managed_leader or kv_clock,
             f"No deployed driver for {planned['name']}")
     ident = platform.ident

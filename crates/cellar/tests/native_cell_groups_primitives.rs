@@ -38,6 +38,8 @@ mod primitive_kv_identity;
 mod primitive_lab;
 #[path = "support/cell_group_primitive_leader.rs"]
 mod primitive_leader;
+#[path = "support/cell_group_primitive_queue.rs"]
+mod primitive_queue;
 #[path = "support/cell_group_primitive_relay.rs"]
 mod primitive_relay;
 #[path = "support/cell_group_primitive_sql.rs"]
@@ -353,6 +355,16 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
         ],
+    )
+    .await
+}
+
+/// CG-17 case 4's Queue retry execution through all three public producer paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
+    primitive_driver::run_case(
+        "primitives_queue_leases_ack_retry_and_dead_letter",
+        vec![Box::new(primitive_queue::Queue::default())],
     )
     .await
 }

@@ -560,6 +560,16 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
             "SQL owner loss must fall between the child's commit and the same parent interruption")
 
 
+def check_queue_retry_groups(observations, entry, scenario, config):
+    if (entry["id"], scenario, config["backend"]) != ("queue", "retry", "cell-group-raft"):
+        return
+    groups = [group["history"].split("/") for group in observations["groups"]]
+    require(len(groups) == 3 and all(len(group) == 3 and all(group) for group in groups)
+            and {group[0] for group in groups} == {"probe", "queue", "dlq"}
+            and len({group[1] for group in groups}) == 3,
+            "Queue retry needs separate probe, source and dead-letter histories")
+
+
 def verify_report(root, report_item, contract_bytes, cases, revision, source_inputs, test_sha256):
     inventory = load_contracts(contract_bytes, cases)
     require(inventory["status"] == "reviewed", "Primitive API inventory is incomplete")
@@ -618,6 +628,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_held_sql_child(ledger, observations, entry, scenario, config)
+        check_queue_retry_groups(observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
@@ -763,6 +774,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_held_sql_child(ledger, observations, entry, scenario, config)
+    check_queue_retry_groups(observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
         "cell": context["cell"], "source_revision": revision, "configuration": config,

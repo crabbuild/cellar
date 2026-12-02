@@ -10,13 +10,14 @@ use cellar::{
     sdk::{
         clone::StructuredValue,
         consensus::RaftClass,
-        queue::{self, BatchEntry, Body, QueueMetrics, SendOptions},
-        Application, Context, Invocation, Registry,
+        decode_rpc_result, encode_rpc,
+        queue::{self, BatchEntry, Body, Event, QueueMetrics, SendOptions},
+        Application, Context, Invocation, Output, QueueLimits, Registry,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const SOURCE_SCRIPT: &str = "primitive-queue-consumer";
 pub const DESTINATION_SCRIPT: &str = "primitive-queue-dlq";
@@ -27,6 +28,7 @@ pub const OPERATIONS: &[&str] = &[
     "queue-send-value",
     "queue-send-batch",
     "queue-metrics",
+    "queue-transfer",
 ];
 
 fn binding(environment: &str, queue: &str) -> QueueBinding {
@@ -57,9 +59,7 @@ pub fn deployment(namespace: Namespace) -> LoadedDeployment {
         DESTINATION_SCRIPT
     };
     let options = WorkerConfigOptions {
-        script_name: script.into(),
         do_classes: vec![cellar::deploy::QUEUE_CLASS.into()],
-        node: script.into(),
         queue_consumers: if primary {
             SOURCE
                 .into_iter()
@@ -82,7 +82,7 @@ pub fn deployment(namespace: Namespace) -> LoadedDeployment {
         } else {
             vec![binding("D0", DEAD[0]), binding("D1", DEAD[1])]
         },
-        ..Default::default()
+        ..crate::application::worker_options(script)
     };
     LoadedDeployment {
         native: None,
@@ -103,36 +103,150 @@ pub fn deployment(namespace: Namespace) -> LoadedDeployment {
     }
 }
 
-pub fn broker() -> Result<Registry> {
-    Registry::new(|context, invocation| {
+#[derive(Default)]
+pub struct Observations(Mutex<Vec<DeliveredBatch>>);
+
+#[derive(Serialize)]
+struct DeliveredBatch {
+    queue: String,
+    wall_ms: i64,
+    backlog_count: f64,
+    messages: Vec<DeliveredMessage>,
+    settlement: &'static str,
+    stale_refused: bool,
+}
+
+#[derive(Serialize)]
+struct DeliveredMessage {
+    identity: String,
+    body: Value,
+    content_type: &'static str,
+    timestamp_ms: i64,
+    attempts: u16,
+}
+
+impl Observations {
+    pub fn snapshot(&self) -> Result<Value> {
+        let batches = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Queue observation lock poisoned"))?;
+        Ok(serde_json::to_value(&*batches)?)
+    }
+
+    fn record(&self, batch: DeliveredBatch) -> Result<()> {
+        let mut batches = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Queue observation lock poisoned"))?;
+        ensure!(
+            batches.len() < 512,
+            "Queue fixture exceeded its observation bound"
+        );
+        batches.push(batch);
+        Ok(())
+    }
+}
+
+fn text(body: &Body) -> Option<&str> {
+    match body {
+        Body::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn settle(event: &Event) -> Result<&'static str> {
+    ensure!(SOURCE.contains(&event.queue()) && !event.messages().is_empty());
+    if event
+        .messages()
+        .iter()
+        .all(|message| text(&message.body).is_some_and(|body| body.starts_with("retry-all/")))
+    {
+        if event.messages().iter().any(|message| message.attempts == 1) {
+            event.retry_all(Some(1))?;
+            return Ok("retry-all");
+        }
+        event.ack_all()?;
+        return Ok("ack-all");
+    }
+    for message in event.messages() {
+        if text(&message.body).is_some_and(|body| {
+            body.starts_with("dead/") || (body.starts_with("retry/") && message.attempts == 1)
+        }) {
+            message.retry(Some(1))?;
+        } else {
+            message.ack()?;
+        }
+    }
+    Ok("per-message")
+}
+
+async fn dispatch(invocation: Invocation, observed: Arc<Observations>) -> Result<Output> {
+    let Invocation::Queue(batch) = invocation else {
+        anyhow::bail!("expected the broker's Queue callback");
+    };
+    let types: Vec<_> = batch
+        .messages
+        .iter()
+        .map(|message| message.content_type.as_str())
+        .collect();
+    let wall_ms = cellar::asyncrt::wall_ms();
+    let (report, delivered) = tokio::sync::oneshot::channel();
+    let output = queue::dispatch(batch, |event| async move {
+        let decision = settle(&event)?;
+        ensure!(
+            report.send((event, decision)).is_ok(),
+            "Queue observation receiver closed"
+        );
+        Ok(())
+    })
+    .await?;
+    let (event, settlement) = delivered.await.context("Queue handler did not settle")?;
+    let stale_refused = event.ack_all().is_err();
+    let messages = event
+        .messages()
+        .iter()
+        .zip(types)
+        .map(|(message, content_type)| {
+            let body = match &message.body {
+                Body::Text(value) => json!(value),
+                Body::Json(value) => value.clone(),
+                Body::Structured(value) | Body::JsonValue(value) => value.to_json()?,
+                Body::Bytes(value) => json!(value),
+            };
+            Ok(DeliveredMessage {
+                identity: message.id.clone(),
+                body,
+                content_type,
+                timestamp_ms: message.timestamp_ms,
+                attempts: message.attempts,
+            })
+        })
+        .collect::<Result<_>>()?;
+    observed.record(DeliveredBatch {
+        queue: event.queue().into(),
+        wall_ms,
+        backlog_count: event.metrics().backlog_count,
+        messages,
+        settlement,
+        stale_refused,
+    })?;
+    Ok(output)
+}
+
+pub fn broker(observed: Arc<Observations>) -> Result<Registry> {
+    Registry::new(move |context, invocation| {
+        let observed = observed.clone();
         Box::pin(async move {
             ensure!(context.identity().is_none() && context.storage().is_err());
-            let Invocation::Queue(batch) = invocation else {
-                anyhow::bail!("expected the broker's Queue callback");
-            };
-            queue::dispatch(batch, |event| async move {
-                ensure!(SOURCE.contains(&event.queue()));
-                for message in event.messages() {
-                    match &message.body {
-                        Body::Text(text)
-                            if text.starts_with("dead/")
-                                || (text.starts_with("retry/") && message.attempts == 1) =>
-                        {
-                            message.retry(Some(1))?;
-                        }
-                        _ => message.ack()?,
-                    }
-                }
-                Ok(())
-            })
-            .await
+            dispatch(invocation, observed).await
         })
     })
     .raft_primitives()
 }
 
 pub fn definition(namespace: Namespace) -> Result<Arc<RaftClass>> {
-    let broker = broker()?;
+    let broker = broker(Arc::new(Observations::default()))?;
     broker.validate_deployment(&deployment(namespace))?;
     Ok(broker.resolve_raft_class(cellar::deploy::QUEUE_CLASS)?)
 }
@@ -183,9 +297,32 @@ pub async fn execute(context: &Context, request: Request) -> Result<Value> {
                 .metrics
         }
         "metrics" => producer.metrics(context).await?,
+        "transfer" => {
+            ensure!(
+                DEAD.contains(&producer.name()),
+                "fixture transfer route requires a DLQ binding"
+            );
+            let arguments = StructuredValue::from_json(json!([{"transfers":request.input}]))?;
+            let reply = context
+                .rpc_cell(
+                    cellar::engine_api::queue_cell_scope(producer.name()),
+                    Some(producer.name().into()),
+                    "__queueDlqAcceptBatch".into(),
+                    encode_rpc(&arguments)?,
+                )
+                .await?;
+            let accepted = decode_rpc_result(&reply)?.to_json()?;
+            ensure!(
+                accepted["backlogCount"].is_number(),
+                "DLQ acceptance omitted metrics"
+            );
+            return Ok(json!({"queue":producer.name(),"accepted":true}));
+        }
         _ => anyhow::bail!("unknown Queue operation"),
     };
-    Ok(json!({"queue":producer.name(),"metrics":metrics(result)}))
+    let limits = QueueLimits::unrestricted();
+    limits.validate()?;
+    Ok(json!({"queue":producer.name(),"metrics":metrics(result),"limits_validated":true}))
 }
 
 #[cfg(test)]

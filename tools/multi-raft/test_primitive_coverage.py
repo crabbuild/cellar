@@ -101,6 +101,12 @@ class CoverageTests(unittest.TestCase):
                     if event["kind"] in coverage.CLOCK_DIRECTIONS:
                         event["subjects"] = process_ids[:1]
                         event["clock"] = clock_cut(0, -200) if event["kind"] == "clock-backward" else clock_cut(-200, 0)
+            if (entry["id"], scenario, config["backend"]) == ("queue", "retry", "cell-group-raft"):
+                observations["groups"] = [
+                    {"history": f"{name}/group-{index}/initial", "voters": process_ids[:3],
+                     "cells": config["occupancy"]}
+                    for index, name in enumerate(("probe", "queue", "dlq"))
+                ]
             if "voter-replaced" in faults:
                 for group in observations["groups"]:
                     group["voters"] = process_ids[:3]
@@ -858,6 +864,18 @@ class RunCheckTests(unittest.TestCase):
     def test_docker_run_needs_its_docker_journal(self):
         with self.assertRaisesRegex(coverage.CoverageError, "needs its Docker event journal"):
             self.check(journal=False)
+
+    def test_queue_retry_cannot_reuse_the_source_as_the_dead_letter_history(self):
+        observations = {"groups": [{"history": name} for name in
+                                   ("probe/a/1", "queue/b/1", "dlq/c/1")]}
+        entry, config = {"id": "queue"}, {"backend": "cell-group-raft"}
+        coverage.check_queue_retry_groups(observations, entry, "retry", config)
+        observations["groups"][2]["history"] = "dlq/b/2"
+        with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
+            coverage.check_queue_retry_groups(observations, entry, "retry", config)
+        observations["groups"].pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
+            coverage.check_queue_retry_groups(observations, entry, "retry", config)
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
         outcome = {"outcome": "interrupted", "checkpoints": 1, "state_sha256": coverage.sha(b"1")}

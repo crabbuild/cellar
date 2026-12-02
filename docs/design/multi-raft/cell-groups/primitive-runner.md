@@ -704,5 +704,9 @@ The retained attempt manifest has SHA-256
    broker as separate RF3 namespaces. The broker schemas bind the consumer
    and the storage-only destination to their respective deployments. The
    application exposes producer sends, batches and metrics through SDK,
-   Native HTTP and Axum. The Queue case driver still needs to exercise and
-   verify the delivery, settlement and receipt history.
+   Native HTTP and Axum. The case 4 retry driver checks delayed visibility,
+   partial settlement, batch retries, retired callback handles and normal
+   delivery to the DLQ. It loses a test client's successful transfer reply
+   and uses the original transfer ID to reconcile against the independent
+   destination. Constrained runs, lost replies during broker-owned transfer,
+   physical lease failover and the full receipt-retention schedule remain open.

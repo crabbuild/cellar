@@ -331,9 +331,14 @@ impl Deployment {
         Ok((response.status().as_u16(), response.json().await?))
     }
 
-    /// Observe every slot until both groups have one ready leader in one term
+    /// Observe every slot until each planned group has one ready leader in one term
     /// and every replica holds exactly `cells` cells.
-    pub async fn groups(&self, cells: u64, timeout: Duration) -> Result<Vec<ObservedGroup>> {
+    pub async fn groups(
+        &self,
+        namespaces: &[&str],
+        cells: u64,
+        timeout: Duration,
+    ) -> Result<Vec<ObservedGroup>> {
         let deadline = Instant::now() + timeout;
         loop {
             let mut observed = Vec::new();
@@ -354,7 +359,7 @@ impl Deployment {
                 );
                 observed.push(body);
             }
-            if let Some(groups) = settled(&observed, &self.slots[..3], cells)? {
+            if let Some(groups) = settled(&observed, &self.slots[..3], namespaces, cells)? {
                 return Ok(groups);
             }
             ensure!(
@@ -367,7 +372,12 @@ impl Deployment {
 }
 
 /// Every group with one agreed ready leader and `cells` cells on each replica.
-fn settled(observed: &[Value], slots: &[Slot], cells: u64) -> Result<Option<Vec<ObservedGroup>>> {
+fn settled(
+    observed: &[Value],
+    slots: &[Slot],
+    namespaces: &[&str],
+    cells: u64,
+) -> Result<Option<Vec<ObservedGroup>>> {
     let mut histories: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     for body in observed {
         for group in body["groups"].as_array().context("observed groups")? {
@@ -380,7 +390,14 @@ fn settled(observed: &[Value], slots: &[Slot], cells: u64) -> Result<Option<Vec<
             histories.entry(history).or_default().push(group);
         }
     }
-    ensure!(histories.len() == 2, "expected two groups: {histories:?}");
+    let seen: BTreeSet<_> = histories
+        .keys()
+        .filter_map(|history| history.split_once('/').map(|(name, _)| name))
+        .collect();
+    ensure!(
+        histories.len() == namespaces.len() && seen == namespaces.iter().copied().collect(),
+        "expected groups {namespaces:?}: {histories:?}"
+    );
     let mut groups = Vec::new();
     for (history, replicas) in histories {
         ensure!(replicas.len() == slots.len(), "{history} lacks a replica");
@@ -457,8 +474,19 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
         driver.prepare(&deployment).await?;
     }
     // Occupancy is verified by observation before any scenario step.
+    let namespaces: &[&str] = if entries.contains("queue") {
+        &["probe", "queue", "dlq"]
+    } else if entries.contains("sql-binding") {
+        &["probe", "sql"]
+    } else {
+        &["probe", "kv"]
+    };
     let groups = deployment
-        .groups(deployment.configuration.occupancy, Duration::from_secs(60))
+        .groups(
+            namespaces,
+            deployment.configuration.occupancy,
+            Duration::from_secs(60),
+        )
         .await?;
     phase(&mut drivers, Phase::Baseline, &deployment, &mut faults).await?;
     let replacements = if leader {
