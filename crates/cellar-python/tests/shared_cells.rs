@@ -48,6 +48,9 @@ fn main() -> Result<()> {
             })
         })
     }?;
-    ensure!(report.complete(), "Python shared counter teardown incomplete");
+    ensure!(
+        report.complete(),
+        "Python shared counter teardown incomplete"
+    );
     Ok(())
 }

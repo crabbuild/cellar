@@ -27,7 +27,10 @@ mod shared_sessions;
 /// Each case and whether libtest would ignore it by default.
 const CASES: [(&str, bool); 2] = [
     ("python_websocket_sessions_survive_leader_moves", false),
-    ("rustfs_python_websocket_sessions_survive_leader_moves", true),
+    (
+        "rustfs_python_websocket_sessions_survive_leader_moves",
+        true,
+    ),
 ];
 
 fn qualify(real_rustfs: bool) -> Result<()> {
@@ -73,7 +76,8 @@ fn qualify(real_rustfs: bool) -> Result<()> {
                     store,
                 );
                 runtime.block_on(async {
-                    let mut cluster = shared_cluster::start(application.clone(), deployment).await?;
+                    let mut cluster =
+                        shared_cluster::start(application.clone(), deployment).await?;
                     let exercised = shared_sessions::sessions(&mut cluster).await;
                     let closed = cluster.close().await;
                     exercised.and(closed)
@@ -81,7 +85,10 @@ fn qualify(real_rustfs: bool) -> Result<()> {
             })
         })
     }?;
-    ensure!(report.complete(), "Python shared WebSocket teardown incomplete");
+    ensure!(
+        report.complete(),
+        "Python shared WebSocket teardown incomplete"
+    );
     Ok(())
 }
 
@@ -139,7 +146,12 @@ fn main() -> Result<()> {
         "CPython starts once per process: select one case"
     );
     let skipped = CASES.len() - runnable.len();
-    writeln!(stdout, "\nrunning {} test{}", runnable.len(), if runnable.len() == 1 { "" } else { "s" })?;
+    writeln!(
+        stdout,
+        "\nrunning {} test{}",
+        runnable.len(),
+        if runnable.len() == 1 { "" } else { "s" }
+    )?;
     let Some((name, _)) = runnable.first() else {
         writeln!(stdout, "\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; {skipped} filtered out; finished in 0.00s\n")?;
         return Ok(());
