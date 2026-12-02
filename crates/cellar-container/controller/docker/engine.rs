@@ -2,7 +2,7 @@
 
 //! Physical operations use full immutable IDs and independently checked labels.
 use super::{
-    journal,
+    journal, relay,
     session::{self, Reservation},
     DockerBackend, DockerOptions, Reply, Request,
 };
@@ -29,6 +29,8 @@ const REQUEST: &str = "cellar.execution.request";
 const VOLUME: &str = "cellar.execution.volume";
 const ENVIRONMENT: &str = "cellar.execution.environment";
 const CONTROL_BYTES: usize = 1024 * 1024;
+/// A port exchange ends this long before its operation's deadline.
+const EXCHANGE_MARGIN_MS: u64 = 500;
 
 pub(super) struct Engine {
     docker: Docker,
@@ -607,12 +609,16 @@ impl Engine {
     }
 
     async fn has_shell(&self, id: &ContainerId) -> Result<bool> {
+        self.has_file(id, "/bin/sh").await
+    }
+
+    async fn has_file(&self, id: &ContainerId, path: &str) -> Result<bool> {
         self.check_identity().await?;
         let reply = self
             .docker
             .call_bounded(
                 "HEAD",
-                &format!("/containers/{id}/archive?path=/bin/sh"),
+                &format!("/containers/{id}/archive?path={path}"),
                 None,
                 CONTROL_BYTES,
             )
@@ -622,7 +628,7 @@ impl Engine {
         }
         ensure!(
             reply.status.as_u16() == 404,
-            "Docker shell inspection refused: {}",
+            "Docker file inspection refused: {}",
             reply.message()
         );
         Ok(false)
@@ -712,6 +718,118 @@ impl Engine {
             "pid": pid,
             "terminal": terminal,
         }))
+    }
+
+    /// Observe whether the container listens on the port: one observation,
+    /// polled until the requested timeout or the operation's deadline. It
+    /// reads the socket tables in the container's own network namespace and
+    /// never connects to the application.
+    async fn wait_port(
+        &self,
+        backend: &Arc<DockerBackend>,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+        resource: &(ContainerId, Value),
+        input: &Value,
+    ) -> Result<Value> {
+        let port = u16::try_from(input["port"].as_u64().context("container port missing")?)?;
+        let timeout = input["timeout_ms"]
+            .as_u64()
+            .context("container port timeout missing")?;
+        let until = cellar::asyncrt::mono_ms()
+            .saturating_add(timeout)
+            .min(backend.job_deadline(claim, operation)?);
+        if !self.has_file(&resource.0, relay::RELAY).await? {
+            return Ok(relay::failure("relay"));
+        }
+        // An observation never starts the container; a stopped one has no
+        // listener.
+        if resource.1["State"]["Running"].as_bool() != Some(true) {
+            return Ok(json!(false));
+        }
+        loop {
+            let table = self
+                .exec_text(backend, claim, operation, resource, &relay::sockets())
+                .await?;
+            if relay::listening(&table, port) {
+                return Ok(json!(true));
+            }
+            let now = cellar::asyncrt::mono_ms();
+            if now >= until {
+                return Ok(json!(false));
+            }
+            cellar::asyncrt::sleep(std::time::Duration::from_millis((until - now).min(100))).await;
+        }
+    }
+
+    /// Run a short fixed command and return its bounded stdout as text.
+    async fn exec_text(
+        &self,
+        backend: &DockerBackend,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+        resource: &(ContainerId, Value),
+        options: &Value,
+    ) -> Result<String> {
+        let exec = self
+            .create_exec(backend, claim, operation, resource, options, false)
+            .await?;
+        self.before(backend, claim, operation)?;
+        let stream = self
+            .docker
+            .hijack(
+                &format!("/exec/{exec}/start"),
+                json!({"Detach":false,"Tty":false}),
+            )
+            .await?;
+        let mut text = Vec::new();
+        relay::Demux::new(stream)
+            .take(CONTROL_BYTES as u64)
+            .read_to_end(&mut text)
+            .await?;
+        Ok(String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// One bounded HTTP exchange with the granted port through a relay inside
+    /// the container. The receipt records every exchange outcome; a lost reply
+    /// is reconciled from it and the request is never sent again.
+    async fn fetch_port(
+        &self,
+        backend: &DockerBackend,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+        resource: &(ContainerId, Value),
+        input: &Value,
+    ) -> Result<Value> {
+        let port = u16::try_from(input["port"].as_u64().context("container port missing")?)?;
+        let request = crate::values::input(&input["request"], self.options.max_body_bytes)?;
+        if !self.has_file(&resource.0, relay::RELAY).await? {
+            return Ok(relay::failure("relay"));
+        }
+        let exec = self
+            .create_exec(
+                backend,
+                claim,
+                operation,
+                resource,
+                &relay::relay(port),
+                true,
+            )
+            .await?;
+        self.before(backend, claim, operation)?;
+        let stream = self
+            .docker
+            .hijack(
+                &format!("/exec/{exec}/start"),
+                json!({"Detach":false,"Tty":false}),
+            )
+            .await?;
+        // End the exchange before the operation's deadline, so its outcome
+        // is recorded instead of left unknown by the deadline's fence.
+        let until = backend
+            .job_deadline(claim, operation)?
+            .saturating_sub(EXCHANGE_MARGIN_MS);
+        relay::exchange(stream, port, &request, self.options.max_body_bytes, until).await
     }
 
     pub async fn execute(
@@ -812,6 +930,14 @@ impl Engine {
             }
             Operation::ExecOutput => {
                 self.exec(backend, claim, operation, &resource, input)
+                    .await?
+            }
+            Operation::WaitPort => {
+                self.wait_port(backend, claim, operation, &resource, input)
+                    .await?
+            }
+            Operation::Fetch => {
+                self.fetch_port(backend, claim, operation, &resource, input)
                     .await?
             }
             Operation::Exec => {

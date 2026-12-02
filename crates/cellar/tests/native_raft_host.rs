@@ -408,7 +408,8 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
                 ]
             }
             1 => options.vars = vec![(String::new(), "secret-one".into())],
-            2 => options.vars = vec![("A".into(), "x".repeat(64 * 1024))],
+            // With the script and variable names, over the 256-KiB bound.
+            2 => options.vars = vec![("A".into(), "x".repeat(256 * 1024))],
             3 => options.vars = (0..257).map(|n| (n.to_string(), String::new())).collect(),
             4 => options.sql_bindings.push(("DB".into(), String::new())),
             5 => options.kv_bindings.push(("KV".into(), String::new())),
@@ -432,7 +433,7 @@ fn raft_cell_configuration_refuses_missing_adapters_before_activation() -> Resul
             13 => deployment
                 .services
                 .push(("SERVICE".into(), String::new(), None)),
-            14 => deployment.loader_bindings.push("LOADER".into()),
+            14 => deployment.loader_bindings = vec!["LOADER".into(), "LOADER".into()],
             15 => deployment.crons.push("not-a-cron".into()),
             16 => deployment.script_name = "different-script".into(),
             17 => {

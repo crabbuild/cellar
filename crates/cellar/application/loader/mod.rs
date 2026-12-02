@@ -2,6 +2,7 @@
 
 //! Dynamically loaded compiled applications using host admission and turns.
 //! A named load shares its startup and lifetime with all derived handles.
+//! On a shared group the loader belongs to the cell's activation; see `shared`.
 
 use super::concurrency::{CallTask, Cancellation};
 use super::*;
@@ -17,6 +18,8 @@ use futures_util::FutureExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Weak;
 use tokio::sync::{oneshot, watch};
+
+mod shared;
 
 static NEXT_LOAD: AtomicU64 = AtomicU64::new(1);
 
@@ -112,7 +115,7 @@ pub struct Loader(Arc<Manager>);
 
 impl Context {
     pub fn loader(&self, binding: &str) -> Result<Loader> {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         anyhow::ensure!(
             self.worker_config
                 .loader_bindings
@@ -121,19 +124,34 @@ impl Context {
             "no Worker Loader binding named {binding}"
         );
         let owner = self
-            .loader_owner
-            .as_ref()
+            .current_loader_owner()
             .ok_or_else(|| anyhow!("no Worker Loader owner"))?;
         let mut managers = owner.managers.lock().unwrap();
         let manager = managers.get(binding).cloned().unwrap_or_else(|| {
             let manager = Arc::new(Manager {
-                owner: Arc::downgrade(owner),
+                owner: Arc::downgrade(&owner),
                 names: Mutex::new(HashMap::new()),
             });
             managers.insert(binding.into(), manager.clone());
             manager
         });
         Ok(Loader(manager))
+    }
+
+    /// The owner of this context's loads: its worker's on Fleet. On a shared
+    /// group it is the cell's activation's, created on first use, so loaded
+    /// workers retire with that activation.
+    fn current_loader_owner(&self) -> Option<Arc<Owner>> {
+        match &self.raft_storage {
+            Some(storage) => Some(
+                storage
+                    .resources
+                    .loader
+                    .get_or_init(|| Owner::new(&self.worker_config))
+                    .clone(),
+            ),
+            None => self.loader_owner.clone(),
+        }
     }
 
     /// A copied graph, available to a loaded worker and its facet constructors.
@@ -197,7 +215,7 @@ pub struct Worker(Arc<Load>);
 
 impl Loader {
     fn check(&self, context: &Context) -> Result<Arc<Owner>> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         let owner = self
             .0
             .owner
@@ -213,9 +231,8 @@ impl Loader {
         );
         anyhow::ensure!(
             context
-                .loader_owner
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(&owner, current)),
+                .current_loader_owner()
+                .is_some_and(|current| Arc::ptr_eq(&owner, &current)),
             "worker loader belongs to another worker"
         );
         anyhow::ensure!(
@@ -278,11 +295,14 @@ impl Loader {
         }
         let producer = load.clone();
         let context_copy = context.clone();
-        context.wait_until(async move {
+        let work = async move {
             let loading = async {
-                context_copy.check_turn()?;
+                context_copy.check_binding_turn()?;
                 let code = callback(context_copy.clone()).await?;
-                context_copy.check_turn()?;
+                context_copy.check_binding_turn()?;
+                // Loaded code routes services through the generation that
+                // serves this invocation's own service bindings.
+                let generation = context_copy.service_generation()?;
                 anyhow::ensure!(
                     owner.active.load(Ordering::Acquire),
                     "worker loader owner has retired"
@@ -314,7 +334,7 @@ impl Loader {
                         for fetcher in &environment_fetchers {
                             fetcher.check_context(&context_copy)?;
                             anyhow::ensure!(
-                                fetcher.generation == context_copy.generation,
+                                fetcher.generation == generation,
                                 "worker loader: environment fetcher belongs to another generation"
                             );
                             routes.push(fetcher.route(&mut remaining)?);
@@ -334,7 +354,7 @@ impl Loader {
                     Outbound::Broker(fetcher) => {
                         fetcher.check_context(&context_copy)?;
                         anyhow::ensure!(
-                            fetcher.generation == context_copy.generation,
+                            fetcher.generation == generation,
                             "worker loader: outbound fetcher belongs to another generation"
                         );
                         (
@@ -343,47 +363,60 @@ impl Loader {
                         )
                     }
                 };
-                let (loaded, state) = watch::channel(LoaderState::Loading);
-                let id = host_loader::admit_loaded_worker(owner.host.clone(), state)
-                    .map_err(anyhow::Error::msg)?;
                 let mut compat = code.compat;
                 compat.js_rpc = true;
-                let config = Arc::new(
-                    WorkerConfig::new(WorkerConfigOptions {
-                        stream_bindings: Vec::new(),
-                        src: String::new(),
-                        script_name: format!("__loader:{id}"),
-                        do_classes: Vec::new(),
-                        bindings: Vec::new(),
-                        blob_bindings: Vec::new(),
-                        sql_bindings: Vec::new(),
-                        kv_bindings: Vec::new(),
-                        queue_bindings: Vec::new(),
-                        queue_consumers: Vec::new(),
-                        workflow_bindings: Vec::new(),
-                        vars: Vec::new(),
-                        node: String::new(),
-                        modules: Vec::new(),
-                        compat,
-                    })
-                    .into_dynamic_worker()
-                    .with_generation(context_copy.generation)
-                    .with_egress(egress)
-                    .with_resource_limits(code.limits)
-                    .with_loader_env(environment)
-                    .with_native_load(
-                        Arc::downgrade(&producer),
-                        environment_fetchers,
-                        native_outbound,
-                    )
-                    .with_native_application(code.application),
-                );
-                drop(host_loader::spawn_loaded_worker(
-                    crate::asyncrt::op_handle(),
-                    loaded,
-                    config.clone(),
-                )?);
-                Ok::<_, anyhow::Error>(Ready { id })
+                let origin = Arc::downgrade(&producer);
+                let spawn = move || {
+                    // A shared activation can retire while its load waits for
+                    // the source proof; its retired owner never admits a child.
+                    anyhow::ensure!(
+                        owner.active.load(Ordering::Acquire),
+                        "worker loader owner has retired"
+                    );
+                    let (loaded, state) = watch::channel(LoaderState::Loading);
+                    let id = host_loader::admit_loaded_worker(owner.host.clone(), state)
+                        .map_err(anyhow::Error::msg)?;
+                    let config = Arc::new(
+                        WorkerConfig::new(WorkerConfigOptions {
+                            stream_bindings: Vec::new(),
+                            src: String::new(),
+                            script_name: format!("__loader:{id}"),
+                            do_classes: Vec::new(),
+                            bindings: Vec::new(),
+                            blob_bindings: Vec::new(),
+                            sql_bindings: Vec::new(),
+                            kv_bindings: Vec::new(),
+                            queue_bindings: Vec::new(),
+                            queue_consumers: Vec::new(),
+                            workflow_bindings: Vec::new(),
+                            vars: Vec::new(),
+                            node: String::new(),
+                            modules: Vec::new(),
+                            compat,
+                        })
+                        .into_dynamic_worker()
+                        .with_generation(generation)
+                        .with_egress(egress)
+                        .with_resource_limits(code.limits)
+                        .with_loader_env(environment)
+                        .with_native_load(origin, environment_fetchers, native_outbound)
+                        .with_native_application(code.application),
+                    );
+                    drop(host_loader::spawn_loaded_worker(
+                        crate::asyncrt::op_handle(),
+                        loaded,
+                        config,
+                    )?);
+                    Ok::<_, anyhow::Error>(Ready { id })
+                };
+                if context_copy.raft_storage.is_none() {
+                    return spawn();
+                }
+                // Loaded code can reach outside the group, so a shared load
+                // starts only after the source proof of every preceding
+                // write, including the code callback's own.
+                super::service::shared::call(&context_copy, None, move |_| async move { spawn() })
+                    .await
             };
             let result = std::panic::AssertUnwindSafe(loading)
                 .catch_unwind()
@@ -397,7 +430,14 @@ impl Loader {
                 producer.release();
             }
             Ok(())
-        })?;
+        };
+        if context.raft_storage.is_some() {
+            // The command joins the load before its receipt. Its callback
+            // keeps the cell writer and storage, as other joined work does.
+            super::concurrency_shared::schedule_joined(context, Box::pin(work))?;
+        } else {
+            context.wait_until(work)?;
+        }
         Ok(Worker(load))
     }
 }
@@ -470,7 +510,7 @@ impl Worker {
     }
 
     pub fn dispose(&self, context: &Context) -> Result<()> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         self.check_host()?;
         self.0.release();
         Ok(())
@@ -709,11 +749,13 @@ impl Entrypoint {
         mut request: Request,
         tail_report: Option<oneshot::Sender<String>>,
     ) -> HandlerFuture<HttpResponse> {
+        if context.raft_storage.is_some() {
+            return self.shared_fetch(context, request, tail_report);
+        }
         let prepared = (|| -> Result<_> {
             context.check_turn()?;
             request.method = super::http::normalize_method(&request.method)?;
             context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
-            request.entrypoint = None;
             let body_guard = match request.body.stream_id() {
                 Some(id) => context
                     .io
@@ -721,12 +763,7 @@ impl Entrypoint {
                     .ok_or_else(|| anyhow!("worker loader: body stream is not owned"))?,
                 None => RequestBodyGuard::of(&request.body),
             };
-            if self.name != "default" || !self.props.is_empty() {
-                request.entrypoint = Some(crate::WorkerFetchEntrypoint {
-                    name: self.name.clone(),
-                    props: self.props.clone(),
-                });
-            }
+            request.entrypoint = self.dispatch();
             Ok((
                 body_guard,
                 egress_gate_request(&context.io, cellar_logic::Channel::Service),
@@ -748,14 +785,8 @@ impl Entrypoint {
     ) -> HandlerFuture<HttpResponse> {
         let prepared = (|| -> Result<_> {
             context.check_turn()?;
-            request.entrypoint = None;
             request.method = super::http::normalize_method(&request.method)?;
-            if self.name != "default" || !self.props.is_empty() {
-                request.entrypoint = Some(crate::WorkerFetchEntrypoint {
-                    name: self.name.clone(),
-                    props: self.props.clone(),
-                });
-            }
+            request.entrypoint = self.dispatch();
             Ok((guard, gate, self.origin.capture()?))
         })();
         self.fetch_job(context, request, None, prepared)
@@ -778,34 +809,14 @@ impl Entrypoint {
         Box::pin(async move {
             let (guard, gate, captured) = prepared?;
             let lifetime = cancellation.lifetime.clone();
-            let task = crate::asyncrt::spawn(async move {
-                let slot = match captured {
-                    Some(captured) => captured.slot().await?,
-                    None => entrypoint.origin.slot().await?,
-                };
-                await_egress_gate(gate).await.map_err(anyhow::Error::msg)?;
-                entrypoint.origin.check()?;
-                host_loader::calls::fetch(
-                    slot,
-                    |reply| crate::WorkerJob::Fetch {
-                        queued_at: crate::asyncrt::instant(),
-                        entrypoint: request.entrypoint,
-                        invocation_limits: entrypoint.limits,
-                        url: request.url,
-                        method: request.method,
-                        body: request.body,
-                        headers: request.headers,
-                        request_id: None,
-                        tail_report,
-                        reply,
-                    },
-                    guard,
-                    lifetime,
-                    None,
-                )
-                .await
-                .map_err(anyhow::Error::msg)
-            });
+            let task = crate::asyncrt::spawn(entrypoint.call_fetch(
+                captured,
+                gate,
+                request,
+                guard,
+                tail_report,
+                lifetime,
+            ));
             let result = CallTask {
                 task,
                 lifetime: cancellation.lifetime.clone(),
@@ -823,6 +834,19 @@ impl Entrypoint {
         context: &Context,
         operation: crate::WorkerRpcOperation,
     ) -> HandlerFuture<Vec<u8>> {
+        self.rpc_scoped(context, operation, None)
+    }
+
+    /// `signal` lets a shared group's owned I/O end the call on abort.
+    fn rpc_scoped(
+        &self,
+        context: &Context,
+        operation: crate::WorkerRpcOperation,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<Vec<u8>> {
+        if context.raft_storage.is_some() {
+            return self.shared_rpc(context, operation, signal);
+        }
         let prepared = context
             .check_turn()
             .and_then(|_| context.io.charge_subrequest().map_err(anyhow::Error::msg))
@@ -836,25 +860,81 @@ impl Entrypoint {
         let context = context.clone();
         Box::pin(async move {
             let (gate, captured) = prepared?;
-            let slot = match captured {
-                Some(captured) => captured.slot().await?,
-                None => entrypoint.origin.slot().await?,
-            };
-            await_egress_gate(gate).await.map_err(anyhow::Error::msg)?;
-            entrypoint.origin.check()?;
-            let result = host_loader::calls::rpc(slot, |reply| crate::WorkerJob::Rpc {
-                entrypoint: entrypoint.name,
-                operation,
-                props: entrypoint.props,
-                request_id: None,
-                invocation_limits: entrypoint.limits,
-                reply,
-            })
-            .await
-            .map_err(anyhow::Error::msg)?;
+            let result = entrypoint.call_rpc(captured, gate, operation).await?;
             context.check_turn()?;
             Ok(result)
         })
+    }
+
+    /// Dispatch metadata for a named entrypoint or one with properties.
+    fn dispatch(&self) -> Option<crate::WorkerFetchEntrypoint> {
+        (self.name != "default" || !self.props.is_empty()).then(|| crate::WorkerFetchEntrypoint {
+            name: self.name.clone(),
+            props: self.props.clone(),
+        })
+    }
+
+    /// Wait for the loaded worker, then run one fetch on it.
+    async fn call_fetch(
+        self,
+        captured: Option<CallCapture>,
+        gate: EgressGate,
+        request: Request,
+        guard: RequestBodyGuard,
+        tail_report: Option<oneshot::Sender<String>>,
+        lifetime: Arc<crate::runtime::RequestCancellationLifetime>,
+    ) -> Result<HttpResponse> {
+        let slot = match captured {
+            Some(captured) => captured.slot().await?,
+            None => self.origin.slot().await?,
+        };
+        await_egress_gate(gate).await.map_err(anyhow::Error::msg)?;
+        self.origin.check()?;
+        host_loader::calls::fetch(
+            slot,
+            |reply| crate::WorkerJob::Fetch {
+                queued_at: crate::asyncrt::instant(),
+                entrypoint: request.entrypoint,
+                invocation_limits: self.limits,
+                url: request.url,
+                method: request.method,
+                body: request.body,
+                headers: request.headers,
+                request_id: None,
+                tail_report,
+                reply,
+            },
+            guard,
+            lifetime,
+            None,
+        )
+        .await
+        .map_err(anyhow::Error::msg)
+    }
+
+    /// Wait for the loaded worker, then run one RPC on it.
+    async fn call_rpc(
+        self,
+        captured: Option<CallCapture>,
+        gate: EgressGate,
+        operation: crate::WorkerRpcOperation,
+    ) -> Result<Vec<u8>> {
+        let slot = match captured {
+            Some(captured) => captured.slot().await?,
+            None => self.origin.slot().await?,
+        };
+        await_egress_gate(gate).await.map_err(anyhow::Error::msg)?;
+        self.origin.check()?;
+        host_loader::calls::rpc(slot, |reply| crate::WorkerJob::Rpc {
+            entrypoint: self.name,
+            operation,
+            props: self.props,
+            request_id: None,
+            invocation_limits: self.limits,
+            reply,
+        })
+        .await
+        .map_err(anyhow::Error::msg)
     }
 
     /// Cancel one loaded RPC while retaining the entrypoint's loader lifetime.
@@ -867,7 +947,7 @@ impl Entrypoint {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.rpc(context, operation);
+        let call = self.rpc_scoped(context, operation, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "a loaded RPC caller abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()),result=call=>result,
