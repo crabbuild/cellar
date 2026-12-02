@@ -142,11 +142,11 @@ async fn exercise_receipt_expiry(s: &Scenario) -> Result<()> {
     );
     s.empty(DEAD).await?;
 
-    // With the purged destination empty, wait for the scheduler to commit a
-    // claim and a completed turn. Observe the group without any Queue calls.
+    // In an empty destination the scheduler can sweep and complete in a
+    // single commit. Observe that advance without issuing any Queue calls.
     let leader = managed_fixture::leader(&s.cluster.hosts, s.dead).await?;
     let group = s.cluster.hosts[leader].group(s.dead)?;
-    let before = group.status().await?.applied.index.get();
+    let before = group.status().await?;
     ensure!(
         cellar::asyncrt::wall_ms() < earliest_expiry,
         "the pre-expiry controls missed the original receipt horizon"
@@ -155,7 +155,12 @@ async fn exercise_receipt_expiry(s: &Scenario) -> Result<()> {
     cellar::asyncrt::sleep(Duration::from_millis(u64::try_from(until_expiry.max(0))?)).await;
     cellar::asyncrt::timeout(TIMEOUT, async {
         loop {
-            if group.status().await?.applied.index.get() >= before + 2 {
+            let after = group.status().await?;
+            ensure!(
+                after.term == before.term && after.leader == before.leader,
+                "DLQ leadership changed during the idle receipt observation"
+            );
+            if after.ready && after.applied.index > before.applied.index {
                 return Ok::<_, anyhow::Error>(());
             }
             cellar::asyncrt::sleep(Duration::from_millis(20)).await;
