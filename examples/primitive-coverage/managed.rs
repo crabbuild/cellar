@@ -1,20 +1,20 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Fleet-managed namespaces. `provision` declares both namespaces and the three
-//! nodes. The first voter then admits each node's capacity and creates each
-//! namespace's first group through the fleet control API, which is the API the
-//! operator CLI reaches through the management server. Every voter then starts
-//! both first groups and grants its peers their namespace origins.
-use crate::configuration::{id, limits, Config, Namespace, STARTUP, TIMEOUT};
+//! nodes. One voter serves the fleet operator API, through which the runner's
+//! compiled CLI admits each node's capacity and creates each namespace's first
+//! group. Every voter then starts both first groups and grants its peers their
+//! namespace origins.
+use crate::configuration::{
+    id, limits, Admin, Config, Namespace, FLEET, PROVISIONING, STARTUP, TIMEOUT,
+};
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
-    consensus::{verification::cell_groups::RangeDirectory, *},
-    fleet_operations::*,
-    Application, ExecutionDomain, NativeRaftCells, NativeRaftNode, NodeRaftConfig,
-    NodeRaftListeners,
+    consensus::*, fleet_operations::*, Application, ExecutionDomain, NativeRaftCells,
+    NativeRaftNode, NodeRaftConfig, NodeRaftListeners,
 };
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -25,10 +25,6 @@ fn request(id: u8, operation: u8, revision: u64) -> FleetRequestIdentity {
         principal: "primitive-coverage-operator".into(),
         expected_revision: revision,
     }
-}
-
-fn hex16(byte: u8) -> String {
-    hex::encode([byte; 16])
 }
 
 /// Each namespace at the runner's image form and durability minimum, bound to
@@ -222,148 +218,111 @@ async fn inspect(service: &RaftCells, node: NodeId, revision: u64) -> Result<Raf
     }
 }
 
-/// An operator's capacity assertion. On the development platform nothing
-/// enforces these budgets, so its runs are never primitive evidence.
-fn attestation(observed: &RaftHostObservation) -> Result<FleetCapacityAttestation> {
+/// The deployment authority's limits for one voter, and the evidence that
+/// names how it verified them. The runner supplies these.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityRequest {
+    revision: u64,
+    cpu_millis: u32,
+    memory_bytes: u64,
+    memory_swap_disabled: bool,
+    used_memory_bytes: u64,
+    used_durable_bytes: u64,
+    evidence_sha256: String,
+    evidence_reference: String,
+}
+
+/// This voter's capacity attestation. The voter supplies only its observed
+/// boot and placement profile; the limits and evidence are the runner's.
+pub async fn attestation(
+    service: &RaftCells,
+    node: NodeId,
+    request: CapacityRequest,
+) -> Result<FleetCapacityAttestation> {
+    let observed = inspect(service, node, request.revision).await?;
+    let profile = &observed.node.profile;
+    let mut evidence_digest = [0; 32];
+    hex::decode_to_slice(&request.evidence_sha256, &mut evidence_digest)
+        .context("capacity evidence digest")?;
     Ok(FleetCapacityAttestation {
         boot: observed.fleet_boot.clone().context("capacity boot")?,
         profile_revision: 1,
-        profile_digest: fleet_capacity_profile_digest(&observed.node.profile)?,
-        cpu_millis: 1000,
-        memory_bytes: 3 * GIB,
-        durable_bytes: observed.node.profile.byte_capacity.max(GIB),
-        engine_slots: observed.node.profile.group_capacity.max(2),
-        memory_swap_disabled: true,
-        used_memory_bytes: 64 * 1024 * 1024,
-        used_durable_bytes: 1024 * 1024,
-        evidence_digest: Sha256::digest(b"cellar-primitive-coverage/declared-capacity").into(),
-        evidence_reference: "declared-only/primitive-coverage-voter".into(),
+        profile_digest: fleet_capacity_profile_digest(profile)?,
+        cpu_millis: request.cpu_millis,
+        memory_bytes: request.memory_bytes,
+        durable_bytes: profile.byte_capacity.max(GIB),
+        engine_slots: profile.group_capacity.max(2),
+        memory_swap_disabled: request.memory_swap_disabled,
+        used_memory_bytes: request.used_memory_bytes,
+        used_durable_bytes: request.used_durable_bytes,
+        evidence_digest,
+        evidence_reference: request.evidence_reference,
     })
 }
 
-/// Admit every node's capacity, then reserve, publish and archive each
-/// namespace's first group on all three voters.
-async fn first_groups(
+/// The fleet operator API on this voter. The management server's
+/// existing-root connection names each namespace's durability minimum, and
+/// this running node is the observer that capacity admission needs. The
+/// compiled CLI admits each node's capacity and creates the first groups.
+pub async fn operator(
     config: &Config,
-    domain: &ExecutionDomain,
+    admin: &Admin,
+    domain: &Arc<ExecutionDomain>,
     service: &RaftCells,
     declarations: &[RaftNamespaceRegistration],
-) -> Result<()> {
-    let fleet = config.fleet(domain)?;
-    // `RaftFleetConnection` cannot name a namespace's durability minimum, so
-    // `RaftFleetControl::connect` refuses an S3-minimum namespace. Open the
-    // declared namespaces, which carry their minimum, as the operator fixture
-    // does.
-    let adapter = Catalog::new(config.store()?, config.catalog())?;
-    let mut directories = Vec::new();
-    for declaration in declarations {
-        let selected = domain
-            .run(adapter.existing_namespace(declaration.namespace.clone()))
-            .await??;
-        directories.push(RangeDirectory::new(selected, DirectoryLimits::default())?);
-    }
-    let control = RaftFleetControl::new(domain, fleet.clone(), directories)
-        .context("open the fleet control")?
-        .with_node_observer(service.clone());
-    let catalog = control.catalog_id().to_owned();
-    let principal = config.principal();
-    // Each cold boot roots itself and advances the fleet revision. Observe
-    // every voter before the first capacity CAS, as the operator does.
-    let cut = fleet.read(TIMEOUT).await?.revision();
-    for index in 0..config.voters.len() {
-        inspect(service, config.node(index)?, cut).await?;
-    }
-    for (index, _) in (0u8..).zip(&config.voters) {
-        let node = config.node(usize::from(index))?;
-        for (offset, activate) in [(0, false), (1, true)] {
-            let revision = fleet.read(TIMEOUT).await?.revision();
-            let observed = inspect(service, node, revision).await?;
-            ensure!(
-                observed.node.groups == 0,
-                "capacity must observe an empty voter"
-            );
-            let request = RaftFleetNodeCapacity {
-                catalog_id: catalog.clone(),
-                request_id: hex16(30 + 2 * index + offset),
-                expected_revision: revision,
-                attestation: attestation(&observed)?,
-            };
-            let node = hex::encode(node.bytes());
-            if activate {
-                control
-                    .activate_node(principal, &node, request, STARTUP)
-                    .await
-                    .with_context(|| format!("activate node {index} at revision {revision}"))?;
-            } else {
-                control
-                    .qualify_node(principal, &node, request, STARTUP)
-                    .await
-                    .with_context(|| format!("qualify node {index} at revision {revision}"))?;
-            }
-        }
-    }
-    for (index, namespace) in (0u8..).zip(Namespace::ALL) {
-        let namespace_id = hex::encode(namespace.id()?.bytes());
-        let standby = control.first_group_standby(&namespace_id, STARTUP).await?;
-        let group = namespace.group()?;
-        let tag = 40 + 10 * index;
-        let plan = RaftFleetFirstGroupPlan {
-            catalog_id: catalog.clone(),
-            namespace_id: namespace_id.clone(),
-            standby: standby.standby,
-            request_id: hex16(tag),
-            operation_id: hex16(tag + 1),
-            expected_revision: fleet.read(TIMEOUT).await?.revision(),
-            publication_id: hex16(tag + 2),
-            group_id: hex::encode(group.group.bytes()),
-            incarnation_id: hex::encode(group.incarnation.bytes()),
-            creation_id: hex16(tag + 3),
-            voters: [0u8, 1, 2].map(|member| RaftFleetFirstGroupVoter {
-                node_id: config.voters[usize::from(member)].node.clone(),
-                member_id: u64::from(member) + 1,
-            }),
-        };
-        control
-            .reserve_first_group(principal, &namespace_id, &plan, STARTUP)
-            .await
-            .with_context(|| format!("reserve the {} first group", namespace.name()))?;
-        let publication = RaftFleetFirstGroupMutation {
-            plan: plan.clone(),
-            request_id: hex16(tag + 4),
-            expected_revision: plan.expected_revision + 1,
-        };
-        control
-            .publish_first_group(principal, &namespace_id, &publication, STARTUP)
-            .await
-            .with_context(|| format!("publish the {} first group", namespace.name()))?;
-        let archive = RaftFleetFirstGroupMutation {
-            plan: plan.clone(),
-            request_id: hex16(tag + 5),
-            expected_revision: plan.expected_revision + 2,
-        };
-        control
-            .initialize_first_group_archive(principal, &namespace_id, &archive, STARTUP)
-            .await
-            .with_context(|| format!("archive the {} first group", namespace.name()))?;
-    }
-    Ok(())
+) -> Result<axum::Router> {
+    use cellar_admin::{AuditStore, Console, Fleet, FleetInfo, Permission, Principal};
+    let bucket = config.bucket()?;
+    let control = RaftFleetControl::connect(
+        domain,
+        bucket.clone(),
+        config.connection(declarations)?,
+        STARTUP,
+    )
+    .await
+    .context("connect the operator API to the fleet")?
+    .with_node_observer(service.clone());
+    std::fs::create_dir_all(&admin.state)?;
+    let grants = vec![
+        Permission::MetadataRead,
+        Permission::FleetRegister,
+        Permission::FleetCapacity,
+        Permission::FleetTopology,
+    ];
+    cellar_admin::router(Console {
+        domain: domain.clone(),
+        fleets: BTreeMap::from([(
+            FLEET.to_owned(),
+            Fleet {
+                info: FleetInfo {
+                    id: FLEET.into(),
+                    name: FLEET.into(),
+                    environment: "primitive-coverage".into(),
+                },
+                client: cellar::management::FleetClient::new(bucket, false)
+                    .with_raft_fleet(control),
+            },
+        )]),
+        principals: vec![Principal::new(
+            config.principal().into(),
+            &config.token()?,
+            BTreeMap::from([(FLEET.to_owned(), grants)]),
+        )?],
+        audit: AuditStore::open(&admin.state.join("audit.sqlite"))?,
+        assets: admin.state.join("assets"),
+        origins: vec![],
+    })
 }
 
-/// Start both first groups on this voter, then grant each peer its explicit
-/// namespace origins after observing that peer's current boot.
-pub async fn start(
-    config: &Config,
-    domain: &ExecutionDomain,
-    service: &RaftCells,
-    declarations: &[RaftNamespaceRegistration],
-) -> Result<()> {
-    if config.slot == 0 {
-        first_groups(config, domain, service, declarations).await?;
-    }
+/// Wait for the operator to create both first groups, start them on this
+/// voter, then grant each peer its explicit namespace origins after observing
+/// that peer's current boot.
+pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCells) -> Result<()> {
     let cluster = crate::configuration::cluster()?;
     for namespace in Namespace::ALL {
         let started = service
-            .start_managed_namespace_first_group(cluster, namespace.id()?, STARTUP)
+            .start_managed_namespace_first_group(cluster, namespace.id()?, PROVISIONING)
             .await
             .with_context(|| format!("start the {} first group", namespace.name()))?;
         ensure!(

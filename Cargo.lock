@@ -658,6 +658,7 @@ dependencies = [
  "anyhow",
  "axum",
  "cellar",
+ "cellar-admin",
  "cellar-axum",
  "futures-util",
  "hex",

@@ -39,7 +39,10 @@ namespace a probe command waits for archive coverage of its checkpoint, of each
 dependent binding call and of its own receipt, which can exceed the SDK's
 five-second default. The ingress listener also serves `POST /enroll/{p0,p1}` to
 create probe cells and `GET /observe`, which reports this voter's deployment and
-its replica of each group. Every route needs the bearer token.
+its replica of each group. During managed startup, `POST /capacity` returns this
+voter's capacity attestation: the runner supplies the limits it verified and the
+evidence naming them, and the voter supplies its observed boot and profile.
+Every route needs the bearer token.
 
 ## Configuration
 
@@ -47,9 +50,10 @@ its replica of each group. Every route needs the bearer token.
 voter. It holds the voter's slot, the namespace mode (`managed` or
 `unmanaged`), image form, durability minimum, the three voters' identities and
 peer endpoints, the RustFS bucket and prefix, and the paths of the private
-bearer-token and version-key files. S3 credentials come from
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The daemon's own options
-select its data directory, listeners and node bucket.
+bearer-token and version-key files. In managed mode, one voter's `admin`
+names the fleet operator API's listener and its private state directory. S3
+credentials come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
+daemon's own options select its data directory, listeners and node bucket.
 
 Provision once, before any voter starts:
 
@@ -59,9 +63,14 @@ CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json \
 ```
 
 - **Managed** declares the fleet, both namespaces and the three nodes. The
-  first voter then admits each node's capacity and reserves, publishes and
-  archives each namespace's first group through `RaftFleetControl`. Every
-  voter starts both groups and grants its peers their namespace origins.
+  voter with `admin` serves the fleet operator API: the management server's
+  existing-root connection, which names each namespace's durability minimum,
+  with that running voter as its node observer. Once every voter has started,
+  the runner's compiled CLI admits each node's capacity
+  (`cellar raft fleet nodes qualify` and `activate`) and creates each
+  namespace's first group (`cellar raft fleet first-group apply`), replaying
+  any request whose outcome is unknown. Every voter waits for both groups,
+  starts them and grants its peers their namespace origins.
 - **Unmanaged** publishes each namespace's group and initializes its archive.
   Each voter lists its peers and their namespace origins in its configuration.
 
@@ -82,10 +91,11 @@ cargo build --locked -p cellar-primitive-coverage
 
 ## Limits
 
-The runner's development platform uses the public loopback TLS fixtures in
-`crates/cellar/transport/tcp/fixtures`. Its managed capacity attestation
-declares the requested one-CPU and 3-GiB budget, which nothing enforces on
-native processes. Development runs therefore check flow and evidence shape
-only, and are never primitive evidence. Managed provisioning here calls the
-fleet control API directly; the Docker platform will provision through the
-compiled CLI.
+The runner uses the public TLS fixtures in
+`crates/cellar/transport/tcp/fixtures`. On the Docker platform, each capacity
+attestation carries the limits the runner read from that voter's cgroup. On
+the development platform it declares the requested one-CPU and 3-GiB budget,
+which nothing enforces on native processes, so development runs check flow and
+evidence shape only and are never primitive evidence. The Docker image builds
+this application with the CLI and test executable; see
+[the runner's Docker platform](../../tools/multi-raft/README.md#primitive-runner-docker-platform).
