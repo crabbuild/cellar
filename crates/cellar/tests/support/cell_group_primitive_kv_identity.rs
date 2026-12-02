@@ -26,6 +26,18 @@ const TEXT: &str = "one original KV write";
 #[derive(Default)]
 pub struct KvIdentity {
     records: BTreeMap<Path, Vec<Record>>,
+    pending: BTreeMap<Path, LostPut>,
+}
+
+pub(super) struct LostPut {
+    path: Path,
+    source: usize,
+    history: Value,
+    independent_history: Value,
+    key: String,
+    command: String,
+    mutation: Value,
+    committed: Value,
 }
 
 pub(super) async fn call(
@@ -122,20 +134,17 @@ impl KvIdentity {
         )
     }
 
-    pub(super) async fn retry(
+    pub(super) async fn lose_reply(
         deployment: &Deployment,
         path: Path,
         slot: usize,
+        leader: bool,
         faults: &mut Faults,
-    ) -> Result<Vec<Record>> {
-        let observed_slot = &deployment.slots[(slot + 2) % deployment.slots.len()].public;
+    ) -> Result<LostPut> {
+        let observer = (slot + 2) % 3;
+        let observed_slot = &deployment.slots[observer].public;
         let history = Self::history(deployment, path, slot).await?;
-        let independent_history = Self::history(
-            deployment,
-            Path::Native,
-            (slot + 2) % deployment.slots.len(),
-        )
-        .await?;
+        let independent_history = Self::history(deployment, Path::Native, observer).await?;
         ensure!(
             history.is_object() && history == independent_history,
             "KV history changed between voters"
@@ -149,12 +158,12 @@ impl KvIdentity {
             .map_err(|error| anyhow::anyhow!("KV command client: {error}"))?;
         let command = format!("{}{}:1", hex::encode(b"KVI1"), hex::encode(client));
         let metadata = json!({"identity":command});
-        let mut mutation = json!({
+        let mutation = json!({
             "name": "put-text", "key": key, "text": TEXT,
             "options": {"expiration_ttl": TTL, "metadata": metadata},
             "identity": {
                 "target": history, "client": client, "sequence": 1,
-                "retry_until_ms": u64::try_from(cellar::asyncrt::wall_ms())? + 120_000,
+                "retry_until_ms": u64::try_from(cellar::asyncrt::wall_ms())? + if leader { 600_000 } else { 120_000 },
             },
         });
         let upstream = deployment.slots[slot]
@@ -194,11 +203,43 @@ impl KvIdentity {
                 && committed["list"]["list_complete"] == true
         );
         faults.push(path, "commit-reply-lost", &command);
+        Ok(LostPut {
+            path,
+            source: slot,
+            history,
+            independent_history,
+            key,
+            command,
+            mutation,
+            committed,
+        })
+    }
+}
+
+impl LostPut {
+    pub(super) async fn recover_reply(
+        self,
+        deployment: &Deployment,
+        joined: Option<usize>,
+        faults: &mut Faults,
+    ) -> Result<Vec<Record>> {
+        let Self {
+            path,
+            source,
+            history,
+            independent_history,
+            key,
+            command,
+            mut mutation,
+            committed,
+        } = self;
+        let observer = joined.map_or((source + 2) % 3, |_| 0);
+        let observed_slot = &deployment.slots[observer].public;
 
         // Expiration is exposed in seconds, so move into a later sampled
         // second before proving that replay kept the original expiry.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let destination = &deployment.slots[(slot + 1) % deployment.slots.len()].public;
+        let destination = &deployment.slots[joined.unwrap_or((source + 1) % 3)].public;
         let predicted_reply = json!({"command":command});
         let reply = value(call(deployment, destination, path, "KV0", mutation.clone()).await?)?;
         ensure!(
@@ -240,6 +281,47 @@ impl KvIdentity {
         }
         Ok(records)
     }
+}
+
+pub(super) async fn minority(deployment: &Deployment, survivor: usize) -> Result<()> {
+    let base = &deployment.slots[survivor].public;
+    let (read, write) = tokio::try_join!(
+        call(
+            deployment,
+            base,
+            Path::Native,
+            "KV0",
+            json!({"name":"get","key":"warm"})
+        ),
+        call(
+            deployment,
+            base,
+            Path::Native,
+            "KV0",
+            json!({"name":"put-text","key":"case14/refused","text":"minority"})
+        ),
+    )?;
+    for (status, reply) in [read, write] {
+        ensure!(
+            status == 503 && reply["unresolved"].is_string(),
+            "minority KV response: {status} {reply}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_minority_refusal(deployment: &Deployment, joined: usize) -> Result<()> {
+    let state = observe(
+        deployment,
+        &deployment.slots[joined].public,
+        "case14/refused",
+    )
+    .await?;
+    ensure!(
+        state["value"].is_null() && state["list"]["keys"] == json!([]),
+        "minority KV mutation survived recovery: {state}"
+    );
+    Ok(())
 }
 
 pub(super) async fn prepare(deployment: &Deployment) -> Result<()> {
@@ -285,10 +367,32 @@ impl FamilyDriver for KvIdentity {
         faults: &'a mut Faults,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if phase == Phase::Retry {
-                for (slot, path) in PATHS.into_iter().enumerate() {
-                    let records = Self::retry(deployment, path, slot, faults).await?;
-                    self.records.insert(path, records);
+            match phase {
+                Phase::Baseline => (),
+                Phase::LoseReplies { leader } => {
+                    for (slot, path) in PATHS.into_iter().enumerate() {
+                        let pending = Self::lose_reply(
+                            deployment,
+                            path,
+                            leader.unwrap_or(slot),
+                            leader.is_some(),
+                            faults,
+                        )
+                        .await?;
+                        self.pending.insert(path, pending);
+                    }
+                }
+                Phase::Minority { survivor } => minority(deployment, survivor).await?,
+                Phase::Reconcile { joined } => {
+                    if let Some(slot) = joined {
+                        verify_minority_refusal(deployment, slot).await?;
+                    }
+                    for (path, pending) in std::mem::take(&mut self.pending) {
+                        self.records.insert(
+                            path,
+                            pending.recover_reply(deployment, joined, faults).await?,
+                        );
+                    }
                 }
             }
             Ok(())

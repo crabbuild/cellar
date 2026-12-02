@@ -6,7 +6,8 @@
 use super::evidence::OutcomeKind;
 use super::primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record};
 use super::primitive_kv_identity::{
-    call, observe, outcome, prepare, record, value, wall_seconds, KvIdentity,
+    call, minority, observe, outcome, prepare, record, value, verify_minority_refusal,
+    wall_seconds, KvIdentity, LostPut,
 };
 use super::primitive_relay::Relay;
 use anyhow::{ensure, Context, Result};
@@ -74,6 +75,8 @@ const OPERATIONS: &[(&str, &[&str])] = &[
 #[derive(Default)]
 pub struct KvBinding {
     records: BTreeMap<Path, Vec<Record>>,
+    pending_sdk: Option<LostSdkPut>,
+    pending_http: Vec<LostPut>,
 }
 
 struct Command {
@@ -176,7 +179,7 @@ impl Baseline<'_> {
     }
 
     async fn independent(&self, operation: Value) -> Result<Value> {
-        let peer = &self.deployment.slots[(self.slot + 1) % self.deployment.slots.len()];
+        let peer = &self.deployment.slots[(self.slot + 1) % 3];
         value(
             call(
                 self.deployment,
@@ -288,7 +291,7 @@ impl Baseline<'_> {
 
         // Resume the original opaque cursor through a different voter via
         // the same public binding path.
-        self.slot = (self.slot + 1) % self.deployment.slots.len();
+        self.slot = (self.slot + 1) % 3;
         let last = self
             .send(json!({"name":"list","prefix":prefix,"limit":3,"cursor":cursor}))
             .await?;
@@ -401,11 +404,27 @@ fn listing(keys: &[Value]) -> Value {
     json!({"keys":keys,"list_complete":true,"cursor":null,"cache_status":null})
 }
 
-async fn sdk_retry(deployment: &Deployment, faults: &mut Faults) -> Result<Record> {
-    let source = &deployment.slots[0].command;
-    let observer = &deployment.slots[2].public;
-    let key = "case26/ordinary/sdk-retry";
-    let command = Command::new(client_id()?, 1)?;
+const SDK_KEY: &str = "case26/ordinary/sdk-retry";
+
+struct LostSdkPut {
+    command: Command,
+    mutation: Value,
+    state: Value,
+}
+
+async fn lose_sdk_reply(
+    deployment: &Deployment,
+    leader: Option<usize>,
+    faults: &mut Faults,
+) -> Result<LostSdkPut> {
+    let slot = leader.unwrap_or(0);
+    let source = &deployment.slots[slot].command;
+    let observer = &deployment.slots[(slot + 2) % 3].public;
+    let key = SDK_KEY;
+    let mut command = Command::new(client_id()?, 1)?;
+    if leader.is_some() {
+        command.horizon += 480_000;
+    }
     let mutation = json!({"name":"put-text","key":key,"text":TEXT,
         "options":{"expiration_ttl":TTL,"metadata":{"command":command.id}}});
     ensure!(observe(deployment, observer, key).await?["value"].is_null());
@@ -443,14 +462,36 @@ async fn sdk_retry(deployment: &Deployment, faults: &mut Faults) -> Result<Recor
         "KV SDK write did not commit its exact value and TTL: {state}"
     );
     faults.push(Path::Sdk, "commit-reply-lost", &command.id);
+    Ok(LostSdkPut {
+        command,
+        mutation,
+        state,
+    })
+}
 
+async fn recover_sdk_reply(
+    deployment: &Deployment,
+    pending: LostSdkPut,
+    joined: Option<usize>,
+    faults: &mut Faults,
+) -> Result<Record> {
+    let LostSdkPut {
+        command,
+        mutation,
+        state,
+    } = pending;
     tokio::time::sleep(Duration::from_secs(1)).await;
+    let observer = &deployment.slots[joined.map_or(2, |_| 0)].public;
     let receipt = command
-        .send(deployment, &deployment.slots[1].command, &mutation)
+        .send(
+            deployment,
+            &deployment.slots[joined.unwrap_or(1)].command,
+            &mutation,
+        )
         .await?;
     let reply = Command::receipt(deployment, receipt)?;
     ensure!(reply.is_null());
-    let replayed = observe(deployment, observer, key).await?;
+    let replayed = observe(deployment, observer, SDK_KEY).await?;
     ensure!(
         replayed == state,
         "KV SDK retry changed the original value or expiry"
@@ -504,13 +545,35 @@ impl FamilyDriver for KvBinding {
                         self.records.insert(path, baseline.records);
                     }
                 }
-                Phase::Retry => {
+                Phase::LoseReplies { leader } => {
+                    self.pending_sdk = Some(lose_sdk_reply(deployment, leader, faults).await?);
+                    for (slot, path) in [Path::Native, Path::Axum].into_iter().enumerate() {
+                        let pending = KvIdentity::lose_reply(
+                            deployment,
+                            path,
+                            leader.unwrap_or(slot),
+                            leader.is_some(),
+                            faults,
+                        )
+                        .await?;
+                        self.pending_http.push(pending);
+                    }
+                }
+                Phase::Minority { survivor } => minority(deployment, survivor).await?,
+                Phase::Reconcile { joined } => {
+                    if let Some(slot) = joined {
+                        verify_minority_refusal(deployment, slot).await?;
+                    }
+                    let pending = self
+                        .pending_sdk
+                        .take()
+                        .context("missing ordinary KV lost SDK reply")?;
                     self.records
                         .get_mut(&Path::Sdk)
                         .context("missing ordinary KV SDK baseline")?
-                        .push(sdk_retry(deployment, faults).await?);
-                    for (slot, path) in [Path::Native, Path::Axum].into_iter().enumerate() {
-                        KvIdentity::retry(deployment, path, slot, faults).await?;
+                        .push(recover_sdk_reply(deployment, pending, joined, faults).await?);
+                    for pending in std::mem::take(&mut self.pending_http) {
+                        pending.recover_reply(deployment, joined, faults).await?;
                     }
                 }
             }

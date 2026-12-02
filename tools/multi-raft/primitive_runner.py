@@ -202,7 +202,10 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
     slots, initial = SLOTS[planned["scenario"]]
-    require(slots == initial, f"The exact {planned['scenario']} driver is not wired to standby controls")
+    managed_leader = (planned["scenario"] == "leader" and planned["deployment"]["namespace"] == "managed"
+                      and planned["entry"] in {"sql-binding", "kv-binding"})
+    require((planned["scenario"] == "retry" and slots == initial) or managed_leader,
+            f"No deployed driver for {planned['name']}")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,
@@ -265,6 +268,7 @@ def assemble(report, repository=ROOT):
     runs, cited = [], set()
     for attempt in passing:
         directory = report / "executions" / attempt["execution"]
+        journal = artifact(report, directory / "journal.jsonl")
         for context_path in sorted(attempt["checks"]):
             context = json.loads((report / context_path).read_text())
             if context["cell"] in cited:
@@ -276,6 +280,7 @@ def assemble(report, repository=ROOT):
                          "command": {"argv": attempt["argv"], "exit_code": attempt["exit_code"],
                                      "output": artifact(report, directory / "output.log")},
                          "observations": artifact(report, artifacts / "observations.json"),
+                         "journal": journal,
                          "ledger": artifact(report, artifacts / "ledger.json")})
     attempted = {cell for attempt in attempts for cell in attempt["cells"]}
     if inventory["status"] == "reviewed" and cited == set(expected):

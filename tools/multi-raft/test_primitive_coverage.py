@@ -15,6 +15,15 @@ import unittest.mock
 import primitive_coverage as coverage
 
 
+def docker_event(kind, action, subject, **attributes):
+    if kind == "network":
+        actor = {"ID": "f" * 64, "Attributes": {"container": subject, **attributes}}
+    else:
+        actor = {"ID": subject, "Attributes": attributes}
+    return json.dumps({"Type": kind, "Action": action, "Actor": actor, "scope": "local",
+                       "time": 1, "timeNano": 1})
+
+
 class CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -79,10 +88,23 @@ class CoverageTests(unittest.TestCase):
                       if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster")
                       else []}
             test = binaries["test"]["artifact"]["path"]
+            events = [docker_event("container", "create", process_ids[0])]
+            for event in observations["events"]:
+                kind = event["kind"]
+                if kind in coverage.RUSTFS_RULES:
+                    events.append(docker_event("container", coverage.RUSTFS_RULES[kind], "9" * 64,
+                                               **{coverage.ROLE_LABEL: "rustfs"}))
+                elif kind in coverage.JOURNAL_RULES:
+                    subjects = event["subjects"][1:] if kind == "voter-replaced" else event["subjects"]
+                    for subject in subjects:
+                        for event_type, action, attribute, values in coverage.JOURNAL_RULES[kind][0]:
+                            extras = {attribute: sorted(values)[0]} if values else {}
+                            events.append(docker_event(event_type, action, subject, **extras))
             run = {"cell": cell, "case": case, "configuration": config,
                    "binaries": {role: binary["id"] for role, binary in binaries.items()},
                    "command": {"argv": [test, case, "--exact", "--test-threads=1", "--nocapture"], "exit_code": 0},
                    "observations": cls.put(f"observations/{index}.json", cls.encode(observations)),
+                   "journal": cls.put(f"journals/{index}.jsonl", ("\n".join(events) + "\n").encode()),
                    "ledger": cls.put(f"ledgers/{index}.json", cls.encode(ledger))}
             run["command"]["output"] = cls.put(f"logs/{index}.log", cls.pass_log(run))
             cls.runs.append(run)
@@ -134,6 +156,15 @@ class CoverageTests(unittest.TestCase):
     def test_complete_reviewed_fixture(self):
         result = self.verify(self.report())
         self.assertEqual(result["covered_cells"], len(self.expected))
+
+    def test_final_report_rejects_a_journal_that_omits_the_recorded_kill(self):
+        report = self.report()
+        run = self.edit_run(report, lambda row: "/leader/" in row["cell"])
+        journal = (self.root / run["journal"]["path"]).read_bytes().splitlines(keepends=True)
+        run["journal"] = self.put("changed-journal.jsonl", b"".join(
+            line for line in journal if json.loads(line)["Action"] != "kill"))
+        with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks leader-killed"):
+            self.verify(report)
 
     def test_partial_inventory_cannot_qualify(self):
         contracts = dict(self.contracts)

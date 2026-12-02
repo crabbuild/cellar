@@ -288,7 +288,7 @@ class Development:
         log.close()
         voter["started_ns"] = time.time_ns()
 
-    def wait(self, voter, deadline, ready):
+    def wait(self, voter, deadline, ready, restart_exits=True):
         """Wait until the voter's ingress answers, or answers 200 when `ready`.
 
         A voter that exits first gets a retained restart on the same disk.
@@ -296,6 +296,7 @@ class Development:
         while True:
             code = voter["process"].poll()
             if code is not None:
+                require(restart_exits, f"Voter slot {voter['slot']} exited with {code} after controlled start")
                 restarts = self.restarts.get(voter["slot"], 0)
                 require(restarts < RESTARTS, f"voter slot {voter['slot']} exited with {code}")
                 self.restarts[voter["slot"]] = restarts + 1
@@ -396,6 +397,10 @@ class Development:
                 path = self.private / "operator" / f"capacity-{slot}.json"
                 return {"process": process, "capacity": json.loads(path.read_text()), "admin": self.operator.admin}
             self.start(voter)
+            # Ingress opens after the boot has been rooted, even when the
+            # group still needs another voter for quorum. This sequences the
+            # fleet catalog writes without waiting for the group to serve.
+            self.wait(voter, time.monotonic() + 120, ready=False, restart_exits=False)
             return {"process": process}
         require(action in ("kill", "stop"), f"Unsupported development control action {action}")
         require(child is not None and child.poll() is None, f"Slot {slot} is not running")

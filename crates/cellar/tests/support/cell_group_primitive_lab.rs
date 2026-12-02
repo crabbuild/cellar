@@ -217,7 +217,7 @@ async fn check_running_lab() -> Result<()> {
     ensure!(killed.exit_code == Some(expected));
     let restarted = lab.action(Action::Start, slot.slot).await?;
     ensure!(restarted.process == slot.process && restarted.exit_code.is_none());
-    // A controlled start confirms the launch. Wait until the daemon is
+    // A controlled start confirms the rooted boot. Wait until the daemon is
     // serving before permitting the runner to join it during teardown.
     let token = fs::read_to_string(
         PathBuf::from(std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets")?)

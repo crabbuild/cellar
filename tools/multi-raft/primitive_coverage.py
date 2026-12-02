@@ -494,7 +494,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
     runs = array(report["runs"], len(expected), "primitive runs")
     covered = set()
     for run in runs:
-        fields(run, "cell case configuration binaries command observations ledger", "primitive run")
+        fields(run, "cell case configuration binaries command observations journal ledger", "primitive run")
         cell = run["cell"]
         require(text(cell) and cell in expected and cell not in covered, "Unknown/duplicate primitive coverage cell")
         covered.add(cell)
@@ -520,6 +520,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         ledger = artifacts.json(run["ledger"])
         exact_test(artifacts.bytes(command["output"]).decode(), case, run_provenance(run, revision))
         check_observations(observations, config, selected, revision, case, faults)
+        check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
@@ -561,6 +562,7 @@ def read_journal(data):
         # Network events name the container in their attributes.
         subject = attributes.get("container") if event["Type"] == "network" else actor.get("ID")
         entries.append((event["Type"], event["Action"], subject, attributes))
+    require(entries, "Empty Docker event journal")
     return entries
 
 

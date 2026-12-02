@@ -328,16 +328,31 @@ pub async fn operator(
     Ok(admin.merge(replacements))
 }
 
-/// Wait for the operator to create both first groups, start them on this
-/// voter, then grant each peer its explicit namespace origins after observing
-/// that peer's current boot.
+/// Start the first groups on the initial voters. Every host grants its
+/// configured peers explicit namespace origins after observing their boots.
 pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCells) -> Result<()> {
     // The standby roots a host boot without starting an initial replica.
     // Joining either group requires its own fleet membership authorization.
-    if config.is_standby() {
-        return Ok(());
+    if !config.is_standby() {
+        start_first_groups(config, service).await?;
     }
+    // Origin grants are host policy, independent of group membership. The
+    // standby must install them on each boot so the surviving voters can
+    // forward ordinary binding calls if it becomes their new leader.
     let cluster = crate::configuration::cluster()?;
+    let revision = config.fleet(domain)?.read(TIMEOUT).await?.revision();
+    for peer in (0..INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
+        let node = config.node(peer)?;
+        inspect(service, node, revision).await?;
+        for namespace in config.target.namespaces() {
+            service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
+            service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
+        }
+    }
+    Ok(())
+}
+
+async fn start_first_groups(config: &Config, service: &RaftCells) -> Result<()> {
     let deadline = Instant::now() + PROVISIONING;
     for namespace in config.target.namespaces() {
         let history = namespace.group()?;
@@ -368,15 +383,6 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
                         .with_context(|| format!("start the {} first group", namespace.name()))
                 }
             }
-        }
-    }
-    let revision = config.fleet(domain)?.read(TIMEOUT).await?.revision();
-    for peer in (0..INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
-        let node = config.node(peer)?;
-        inspect(service, node, revision).await?;
-        for namespace in config.target.namespaces() {
-            service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
-            service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
         }
     }
     Ok(())

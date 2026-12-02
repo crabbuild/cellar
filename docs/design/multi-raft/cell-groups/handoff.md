@@ -373,9 +373,7 @@ replies on SDK, Native and Axum before killing the leader. On the joined
 voter and after its retained restart, the SDK replay returned the original
 receipt. Both HTTP adapters recovered their original write identity, value,
 metadata and absolute expiry. Changed input under the original identity
-returned `CommandConflict`. The exact case still needs this membership flow
-wired into the runner's physical fault schedule and constrained Docker
-execution.
+returned `CommandConflict`.
 
 The runner now accepts numbered physical actions from the test's private
 mailbox. A native RustFS drill refused an unplanned process identity, killed
@@ -388,6 +386,20 @@ mailbox, replaced both groups' member, and replayed the original receipt
 after a controlled joined restart. The Docker path checks container and
 network labels, restores the slot's original bridge address, and remeasures
 the started voter's effective cgroup limits.
+
+The exact case 14 driver now uses these controls for managed SQL and KV. It
+holds successful replies across leader failure, checks minority refusal and
+post-election catch-up, and reads the finished replacement membership through
+the joined voter before and after restart. Controlled retained starts wait for
+the host's rooted ingress before starting the next voter. Group readiness is
+checked after the retained voters can reach each other. This keeps concurrent
+boot registrations from racing on the fleet catalog revision. The report
+verifier now checks each cited execution's Docker journal independently.
+The real RustFS trace reproduced a post-restart KV list timeout through an
+original voter. The joined leader returned `CommandOriginRefused` because the
+standby's startup skipped its configured namespace origin grants. The fixture
+now observes each configured peer's current boot and installs the same explicit
+grants on the standby, including when it restarts as a joined voter.
 
 The case 30 embedded clock drill injects distinct UTC samples at the caller
 and receiver, moves leadership to a voter with an earlier clock, and checks

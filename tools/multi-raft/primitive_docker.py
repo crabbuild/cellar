@@ -422,6 +422,7 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
             require(record == voter["plan"], f"Slot {slot} started with different effective limits or identity")
             if state == "created":
                 return self.admit_standby(voter, record)
+            self.wait(voter, 120, ready=False, restart_exits=False)
             return {"process": process}
         require(state == "running", f"Slot {slot} is not running")
         if action in ("connect", "disconnect"):

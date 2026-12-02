@@ -469,6 +469,7 @@ class AssemblyTests(unittest.TestCase):
                 (report / prefix / "context.json").write_text(json.dumps(context))
                 contexts.append(f"{prefix}/context.json")
             (report / "executions/x-1/output.log").write_text("ok\n")
+            (report / "executions/x-1/journal.jsonl").write_text("observed Docker events\n")
             attempt = {"execution": "x-1", "cells": [cell["cell"] for cell in planned["cells"]], "passed": True,
                        "evidence": True, "source_revision": "a" * 40, "exit_code": 0,
                        "argv": ["binaries/native/test", planned["case"], "--exact", "--test-threads=1",
@@ -483,7 +484,8 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual((summary["status"], summary["cited_cells"]), ("failed", 3))
         self.assertEqual(sorted(run["cell"] for run in value["runs"]), sorted(attempt["cells"]))
         for run in value["runs"]:
-            self.assertEqual(set(run), set("cell case configuration binaries command observations ledger".split()))
+            self.assertEqual(set(run), set("cell case configuration binaries command observations journal ledger".split()))
+            self.assertEqual(run["journal"]["path"], "executions/x-1/journal.jsonl")
             self.assertEqual(set(run["binaries"]), set(runner.ROLES))
         self.assertEqual({binary["role"] for binary in value["binaries"]}, set(runner.ROLES))
 

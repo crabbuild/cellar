@@ -290,8 +290,10 @@ Both platforms handle `kill`, `stop` and `start` for voter slots. Docker also
 handles `disconnect` and `connect` using the execution's labelled bridge
 and the slot's original IP address. Before acting it checks the container
 identity and run, role and slot labels. A kill or joined stop returns the
-measured exit code. A successful first standby start returns the capacity
-attestation and operator endpoint for the membership step.
+measured exit code. A retained start waits for the rooted host to open its
+ingress. It can confirm the boot before the group has quorum. A successful
+first standby start returns the capacity attestation and operator endpoint
+for the membership step.
 
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
@@ -314,10 +316,9 @@ them.
 During the execution, the runner streams `docker events` for the execution's
 label into `journal.jsonl`. `check-run --journal` refuses a run whose physical
 fault events lack their matching Docker events, each found after those of the
-fault before it. A Docker run must supply its journal. The journal comes from
-the Docker daemon, not from the test, so a test cannot claim a fault that did
-not happen. A later report format can carry the journal, so that the report
-verifier checks it too.
+fault before it. The assembled report cites the same journal by content hash.
+The independent verifier repeats the journal check against the voter processes
+and fault sequence in each cited observation.
 
 Fencing uses the CG-13 launcher's ledger and signing key. As in CG-13, both stay
 on the lab host and never enter a container. The launcher is Python, so the
@@ -621,8 +622,14 @@ These runs are never evidence, and no cell has evidence. Their results are in
    fixture drives the fleet reservation and reconciliation APIs with a
    caller-retained request. A RustFS development drill confirmed that the
    joining voter held both groups and could replay the original KV receipt
-   after a retained restart. The `leader` driver still needs the complete
-   fault schedule and replacement wired into the exact case. Platform controls
-   and the Rust lab handle now carry the planned identities through process
-   actions. The constrained Docker path still needs qualification.
+   after a retained restart. The managed SQL and KV `leader` driver uses the
+   exact case 14 command. It aligns both leaders on the slot to kill, loses
+   each public path's successful reply, verifies the original effects and
+   observes read and write refusal with one voter. The Docker path disconnects
+   the second voter, and the development path kills it. Both paths wait for
+   catch-up before admitting the standby through the public fleet APIs. The
+   joined voter proves both memberships before and after its retained restart.
+   The original SQL writes and KV puts reconcile through that voter, and SQL
+   resumes the original session bookmark. Constrained Docker runs, unmanaged
+   replacement, and the remaining `leader` entries still need qualification.
 5. **Remaining scenarios and families**, as their CG-17 packages land.

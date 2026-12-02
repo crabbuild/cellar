@@ -10,7 +10,7 @@
 // Runner-owned host paths and the test process's own clock, outside every
 // node's execution domain.
 #![allow(clippy::disallowed_methods)]
-use super::evidence;
+use super::{evidence, primitive_leader};
 use anyhow::{ensure, Context as _, Result};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -47,14 +47,17 @@ impl Path {
     }
 }
 
-/// The scenario steps a family driver runs. Retry is the only scenario with
-/// a delivered driver; physical scenarios add their phases with their slices.
+/// Steps around a reply loss, with an optional physical fault between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// Create resources and run every symbol's baseline operation.
     Baseline,
-    /// Lose a committed reply and reconcile it with the original identity.
-    Retry,
+    /// Lose a committed reply. The leader scenario supplies the serving slot.
+    LoseReplies { leader: Option<usize> },
+    /// Observe refusal before either of the unavailable voters returns.
+    Minority { survivor: usize },
+    /// Reconcile the original identity. After replacement, use the joined voter.
+    Reconcile { joined: Option<usize> },
 }
 
 /// One ledger record, before it is written into its cell.
@@ -68,18 +71,33 @@ pub struct Record {
     pub duplicate_commits: u64,
 }
 
-/// Reply cuts made by the driver on a particular public path.
+/// Faults in execution order. Process controls affect all public paths.
 #[derive(Default)]
 pub struct Faults {
-    events: BTreeMap<Path, Vec<(&'static str, String)>>,
+    events: Vec<Fault>,
+}
+
+struct Fault {
+    path: Option<Path>,
+    kind: &'static str,
+    subjects: Vec<String>,
 }
 
 impl Faults {
     pub fn push(&mut self, path: Path, kind: &'static str, subject: &str) {
-        self.events
-            .entry(path)
-            .or_default()
-            .push((kind, subject.to_owned()));
+        self.events.push(Fault {
+            path: Some(path),
+            kind,
+            subjects: vec![subject.to_owned()],
+        });
+    }
+
+    pub(super) fn physical(&mut self, kind: &'static str, subjects: &[&Slot]) {
+        self.events.push(Fault {
+            path: None,
+            kind,
+            subjects: subjects.iter().map(|slot| slot.process.clone()).collect(),
+        });
     }
 }
 
@@ -178,7 +196,7 @@ impl Deployment {
         for cell in 0..cells {
             let mut enrolled = false;
             for attempt in 0..30 {
-                let slot = &self.slots[attempt % self.slots.len()];
+                let slot = &self.slots[attempt % 3];
                 let response = self
                     .client
                     .post(format!("{}/enroll/p{cell}", slot.command))
@@ -198,7 +216,7 @@ impl Deployment {
         Ok(())
     }
 
-    fn open(execution: &evidence::Execution) -> Result<Self> {
+    fn open(execution: &evidence::Execution, leader: bool) -> Result<Self> {
         let plan = execution.plan();
         let secrets =
             std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets directory")?;
@@ -208,7 +226,6 @@ impl Deployment {
         let mut slots: Vec<_> = plan
             .slots
             .iter()
-            .filter(|slot| slot.role == "voter")
             .map(|slot| Slot {
                 index: slot.slot as usize,
                 process: slot.process.clone(),
@@ -219,8 +236,13 @@ impl Deployment {
             .collect();
         slots.sort_by_key(|slot| slot.index);
         ensure!(
-            slots.len() == 3 && slots.iter().enumerate().all(|(n, slot)| slot.index == n),
-            "the retry scenario needs three voter slots"
+            slots.len() == (if leader { 4 } else { 3 })
+                && slots.iter().enumerate().all(|(n, slot)| slot.index == n)
+                && plan
+                    .slots
+                    .iter()
+                    .all(|slot| slot.role == if slot.slot < 3 { "voter" } else { "standby" }),
+            "invalid initial voters or standby for the scenario"
         );
         let mut configurations = execution.cells().iter().map(|cell| cell.configuration());
         let first = configurations.next().context("execution without cells")?;
@@ -254,13 +276,24 @@ impl Deployment {
         Ok((status, response.json().await.unwrap_or(Value::Null)))
     }
 
+    pub(super) async fn post(&self, url: &str, body: &Value) -> Result<(u16, Value)> {
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await?;
+        Ok((response.status().as_u16(), response.json().await?))
+    }
+
     /// Observe every slot until both groups have one ready leader in one term
     /// and every replica holds exactly `cells` cells.
     pub async fn groups(&self, cells: u64, timeout: Duration) -> Result<Vec<ObservedGroup>> {
         let deadline = Instant::now() + timeout;
         loop {
             let mut observed = Vec::new();
-            for slot in &self.slots {
+            for slot in &self.slots[..3] {
                 let (status, body) = self.get(&slot.observation).await?;
                 ensure!(
                     status == 200,
@@ -277,7 +310,7 @@ impl Deployment {
                 );
                 observed.push(body);
             }
-            if let Some(groups) = settled(&observed, &self.slots, cells)? {
+            if let Some(groups) = settled(&observed, &self.slots[..3], cells)? {
                 return Ok(groups);
             }
             ensure!(
@@ -357,12 +390,12 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     );
     let scenario = execution.cells()[0].context().scenario.clone();
     ensure!(
-        scenario == "retry"
+        matches!(scenario.as_str(), "retry" | "leader")
             && execution
                 .cells()
                 .iter()
                 .all(|cell| cell.context().scenario == scenario),
-        "only the retry scenario has delivered drivers"
+        "expected a single retry or leader scenario"
     );
     drivers.retain(|driver| {
         driver
@@ -373,7 +406,8 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     for driver in &drivers {
         check_coverage(driver.as_ref())?;
     }
-    let deployment = Deployment::open(&execution)?;
+    let leader = scenario == "leader";
+    let deployment = Deployment::open(&execution, leader)?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
         driver.prepare(&deployment).await?;
@@ -382,10 +416,24 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     let groups = deployment
         .groups(deployment.configuration.occupancy, Duration::from_secs(60))
         .await?;
-    for phase in [Phase::Baseline, Phase::Retry] {
-        for driver in &mut drivers {
-            driver.phase(phase, &deployment, &mut faults).await?;
-        }
+    phase(&mut drivers, Phase::Baseline, &deployment, &mut faults).await?;
+    if leader {
+        primitive_leader::run(execution.plan(), &deployment, &mut drivers, &mut faults).await?;
+    } else {
+        phase(
+            &mut drivers,
+            Phase::LoseReplies { leader: None },
+            &deployment,
+            &mut faults,
+        )
+        .await?;
+        phase(
+            &mut drivers,
+            Phase::Reconcile { joined: None },
+            &deployment,
+            &mut faults,
+        )
+        .await?;
     }
     for cell in execution.cells_mut() {
         for group in &groups {
@@ -393,10 +441,13 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
             cell.group(&group.history, &voters, group.cells)?;
         }
         let path = Path::parse(&cell.configuration().path)?;
-        if let Some(events) = faults.events.get(&path) {
-            for (kind, subject) in events {
-                cell.event(kind, &[subject.as_str()])?;
-            }
+        for event in faults
+            .events
+            .iter()
+            .filter(|event| event.path.is_none_or(|other| other == path))
+        {
+            let subjects: Vec<_> = event.subjects.iter().map(String::as_str).collect();
+            cell.event(event.kind, &subjects)?;
         }
         let entry = cell.context().entry.clone();
         let driver = drivers
@@ -415,5 +466,17 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
         }
     }
     execution.finish()?;
+    Ok(())
+}
+
+pub(super) async fn phase(
+    drivers: &mut [Box<dyn FamilyDriver>],
+    phase: Phase,
+    deployment: &Deployment,
+    faults: &mut Faults,
+) -> Result<()> {
+    for driver in drivers {
+        driver.phase(phase, deployment, faults).await?;
+    }
     Ok(())
 }

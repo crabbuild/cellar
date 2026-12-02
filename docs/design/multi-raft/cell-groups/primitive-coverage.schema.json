@@ -272,6 +272,7 @@
         "binaries",
         "command",
         "observations",
+        "journal",
         "ledger"
       ],
       "properties": {
@@ -319,6 +320,9 @@
           "$ref": "#/$defs/command"
         },
         "observations": {
+          "$ref": "#/$defs/artifact"
+        },
+        "journal": {
           "$ref": "#/$defs/artifact"
         },
         "ledger": {

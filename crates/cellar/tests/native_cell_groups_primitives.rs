@@ -36,6 +36,8 @@ mod primitive_kv;
 mod primitive_kv_identity;
 #[path = "support/cell_group_primitive_lab.rs"]
 mod primitive_lab;
+#[path = "support/cell_group_primitive_leader.rs"]
+mod primitive_leader;
 #[path = "support/cell_group_primitive_relay.rs"]
 mod primitive_relay;
 #[path = "support/cell_group_primitive_sql.rs"]
@@ -350,6 +352,19 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
             Box::new(primitive_sql::SqlBinding::default()),
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
+        ],
+    )
+    .await
+}
+
+/// CG-17 case 14 currently delivers the managed SQL and KV leader slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
+    primitive_driver::run_case(
+        "primitives_leader_loss_quorum_refusal_and_restart",
+        vec![
+            Box::new(primitive_sql::SqlBinding::default()),
+            Box::new(primitive_kv::KvBinding::default()),
         ],
     )
     .await
