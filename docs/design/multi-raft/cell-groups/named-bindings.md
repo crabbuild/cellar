@@ -316,15 +316,13 @@ checkpoint. Enrollment and business dispatch may both wait on a typed local
 overload refusal that proves no admission occurred. Enrollment keeps the durable
 source intent, candidate and creation ID; business dispatch keeps its input,
 history and command ID. Both consume the original deadline through the existing
-parked binding task. Transmitted/ambiguous requests, initializer failures and
-application failures are not automatically retried.
-
-That no-retry rule changes for business dispatch when increment 1 of the
-[unfinished-invocation design](unfinished-invocations.md#decisions) lands, by user
-decision on 2026-12-02. The binding task then retries its child command under the
-same identity, history and input until the parent's original deadline, and an
-earlier ambiguous attempt keeps the call's outcome ambiguous. Initializer and
-application failures are still not retried.
+parked binding task. A child command can retry the same identity after an
+ambiguous result or a transient leadership or availability refusal. The task
+keeps its target history, input and minimum durability. It stops retrying at the
+parent's original deadline, on fence loss or on abort. An earlier ambiguous
+attempt keeps the outcome ambiguous until the original receipt proves it.
+Initializer and application failures retain their existing settlement rules.
+See [unfinished invocations](unfinished-invocations.md#dependent-call-retry-by-identity).
 
 Within an admitted enrollment, a refused logical writer or SQL byte reservation
 may wait only with the SQL pool's explicit pre-enqueue proof. It retains the

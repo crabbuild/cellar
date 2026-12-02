@@ -5,8 +5,8 @@
 //! through a relay it starts inside the container's own network namespace:
 //! the image's busybox `nc`, connected to 127.0.0.1 on the granted port, with
 //! its stdin and stdout carried by the backend's own Engine exec stream.
-//! Nothing is exposed on any network, and revocation stops the relay with
-//! every other process of the container.
+//! Nothing is exposed on any network. A leased relay survives owner-term
+//! changes and closes when custody ends or the binding is revoked.
 use anyhow::{Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;

@@ -57,7 +57,7 @@ const EXEC: Suite = Suite {
 };
 /// Invocation and so session-custody budget. The Docker profile admits it.
 const CALLBACK_MS: u64 = 8000;
-/// A held process. Revocation must stop it; outliving custody, it must not.
+/// A held process that outlives invocation custody and leader terms.
 const HEARTBEAT: &str = "while :; do printf x >> /workspace/heartbeat; sleep 0.05; done";
 
 /// Provider operations the observer records: exec openings and port
@@ -75,9 +75,8 @@ struct Opening {
 }
 
 /// Delegates unchanged, except that it records the `RECORDED` operations, can
-/// lose one named operation's reply after its real effect, and checks at every
-/// revocation, before the controller activates the successor, that only the
-/// scaffold runs.
+/// lose one named operation's reply after its real effect. Generation
+/// revocations are checked before the controller activates the successor.
 struct Observed {
     backend: Arc<DockerBackend>,
     socket: PathBuf,
@@ -112,11 +111,10 @@ impl Observed {
             .count()
     }
 
-    /// Processes still running in the successor's container. The scaffold's
-    /// init and idle root both run `/bin/sleep 2147483647`; anything else is
-    /// a session process that outlived revocation.
-    async fn survivors(&self, successor: &ExecutionClaim) -> Result<Vec<String>> {
-        let Some(id) = successor.checkpoint().record.resource_id.clone() else {
+    /// Exact Engine PIDs and commands in the claim's container, excluding
+    /// the fixed scaffold and short-lived helper processes.
+    async fn application_processes(&self, claim: &ExecutionClaim) -> Result<Vec<(String, String)>> {
+        let Some(id) = &claim.checkpoint().record.resource_id else {
             return Ok(Vec::new());
         };
         let reply = cellar::docker::Docker::new(self.socket.clone())
@@ -127,18 +125,30 @@ impl Observed {
         }
         ensure!(reply.status.is_success(), "Docker top refused");
         let top = reply.json()?;
-        let column = top["Titles"]
+        let titles = top["Titles"]
             .as_array()
-            .and_then(|titles| titles.iter().position(|title| title == "CMD"))
-            .context("Docker top lacks a command column")?;
-        Ok(top["Processes"]
+            .context("Docker top lacks titles")?;
+        let command = titles
+            .iter()
+            .position(|title| title == "CMD")
+            .context("Docker top lacks CMD")?;
+        let pid = titles
+            .iter()
+            .position(|title| title == "PID")
+            .context("Docker top lacks PID")?;
+        let mut processes: Vec<_> = top["Processes"]
             .as_array()
             .context("Docker top lacks processes")?
             .iter()
-            .filter_map(|process| process[column].as_str())
-            .filter(|command| !command.contains("2147483647"))
-            .map(str::to_owned)
-            .collect())
+            .filter_map(|process| {
+                let command = process[command].as_str()?;
+                let pid = process[pid].as_str()?;
+                (command.contains(HEARTBEAT) || command.contains("nc -lk -p 8080"))
+                    .then(|| (pid.to_owned(), command.to_owned()))
+            })
+            .collect();
+        processes.sort_unstable();
+        Ok(processes)
     }
 }
 
@@ -154,14 +164,20 @@ impl ExecutionControllerBackend for Observed {
         unresolved: Vec<ExecutionPendingOperation>,
     ) -> HandlerFuture<()> {
         Box::pin(async move {
+            let old_record = previous.as_ref().map(|claim| &claim.checkpoint().record);
+            let new_record = successor.as_ref().map(|claim| &claim.checkpoint().record);
             self.backend
                 .clone()
-                .revoke(previous, successor.clone(), unresolved)
+                .revoke(previous.clone(), successor.clone(), unresolved)
                 .await?;
             // The controller has not yet activated the successor.
-            if let Some(successor) = successor {
-                let survivors = self.survivors(&successor).await?;
-                self.survivors.lock().unwrap().extend(survivors);
+            if let Some(previous) = previous.as_ref().filter(|_| old_record != new_record) {
+                let survivors = self.application_processes(previous).await?;
+                self.survivors.lock().unwrap().extend(
+                    survivors
+                        .into_iter()
+                        .map(|(pid, command)| format!("{pid} {command}")),
+                );
             }
             self.revocations.fetch_add(1, Ordering::AcqRel);
             Ok(())
@@ -236,6 +252,18 @@ impl ExecutionControllerBackend for Observed {
     ) -> HandlerFuture<Vec<u8>> {
         self.sessions.fetch_add(1, Ordering::AcqRel);
         self.backend.clone().session(claim, opening, payload)
+    }
+
+    fn leased_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        token: [u8; 32],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        self.backend
+            .clone()
+            .leased_session(claim, opening, token, payload)
     }
 }
 
@@ -368,7 +396,20 @@ impl Profile {
         let survivors = self.observed.survivors.lock().unwrap().clone();
         ensure!(
             survivors.is_empty(),
-            "session processes outlived revocation: {survivors:?}"
+            "application processes outlived generation revocation: {survivors:?}"
+        );
+        Ok(())
+    }
+
+    async fn checked_term_move(
+        &self,
+        previous: &Opening,
+        expected: &[(String, String)],
+    ) -> Result<()> {
+        let actual = self.observed.application_processes(&previous.claim).await?;
+        ensure!(
+            !expected.is_empty() && actual == expected,
+            "application processes changed across terms: {expected:?} -> {actual:?}"
         );
         Ok(())
     }
@@ -542,7 +583,6 @@ impl Cell for Root {
                 "Interactive" => self.interactive(&context).await?,
                 "Hold" => self.hold(&context).await?,
                 "Stale" => self.stale(&context).await?,
-                "Fenced" => self.moving(&context, false).await?,
                 "Detached" => self.moving(&context, true).await?,
                 "Lost" => {
                     self.container()?
@@ -576,6 +616,21 @@ async fn start(
         .initializer([222; 32], |_, _| Ok(()))?
         .json_cell_rpc("Run", [224; 32])?
         .container_adapter(adapter)?;
+    let class = if suite.script == "container-ports" {
+        class
+            .cell_fetch([231; 32])?
+            .durable_callbacks()?
+            .cell_websockets()?
+            .query("PortState", [232; 32], |query, _| {
+                let opened = query.storage().get_json("port-open")?;
+                let dialed = query.storage().get_json("port-dial")?;
+                let message = query.storage().get_json("port-message")?;
+                let ready = opened.is_some() && opened == dialed && message == Some(json!("hello"));
+                Ok(serde_json::to_vec(&ready)?)
+            })?
+    } else {
+        class
+    };
     let cell = suite.cell;
     let application = Arc::new(
         Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
@@ -777,8 +832,7 @@ async fn exercise(
         "a backend duplicate changed the receipt"
     );
 
-    // Leader transfer: the successor's first fenced call activates a higher
-    // claim, which stops and joins the old session's process first.
+    // The new term revokes the old session without stopping its process.
     calls.call(cluster, "Hold").await?;
     let held = observed.last()?;
     let live = profile.read(&held, false).await?;
@@ -792,14 +846,15 @@ async fn exercise(
         observed.sessions.load(Ordering::Acquire) == sessions,
         "a stale handle reached the provider"
     );
+    let processes = observed.application_processes(&held.claim).await?;
     calls.transfer_leadership(cluster).await?;
     let revocations = observed.revocations.load(Ordering::Acquire);
-    calls.call(cluster, "Fenced").await?;
+    calls.call(cluster, "Detached").await?;
     ensure!(
         observed.revocations.load(Ordering::Acquire) > revocations,
         "the new leader's claim never revoked the old one"
     );
-    profile.checked_revocations()?;
+    profile.checked_term_move(&held, &processes).await?;
     profile.stale(&held, "after transfer").await?;
     // Reconnect through a new session under the new claim.
     calls.call(cluster, "Interactive").await?;
@@ -819,18 +874,18 @@ async fn exercise(
         .await?;
     calls.call(cluster, "Detached").await?;
 
-    // Leader stop: a live session and the detached process both stop and
-    // join before the successor's claim activates.
+    // Leader stop fences the next live session and preserves the same PIDs.
     calls.call(cluster, "Hold").await?;
     let killed = observed.last()?;
+    let processes = observed.application_processes(&killed.claim).await?;
     calls.stop_leader(cluster).await?;
     let revocations = observed.revocations.load(Ordering::Acquire);
-    calls.call(cluster, "Fenced").await?;
+    calls.call(cluster, "Detached").await?;
     ensure!(
         observed.revocations.load(Ordering::Acquire) > revocations,
         "the new leader's claim never revoked the stopped leader's"
     );
-    profile.checked_revocations()?;
+    profile.checked_term_move(&killed, &processes).await?;
     profile.stale(&killed, "after leader stop").await?;
     profile.stale(&expiring, "after leader stop").await?;
     calls.call(cluster, "Interactive").await?;
@@ -886,6 +941,13 @@ async fn exercise(
         .await?;
     calls.call(cluster, "Opened").await?;
 
+    ensure!(
+        !observed
+            .application_processes(&killed.claim)
+            .await?
+            .is_empty(),
+        "the process was gone before testing destruction"
+    );
     calls.call(cluster, "Destroy").await?;
     ensure!(
         docker_execution::physical_resources(&profile.domain, &profile.policy).await? == 0,

@@ -324,6 +324,8 @@ deliverable, not those implementation or deployment gates.
 | `websocket-sessions.md` | Shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments |
 | `container-sessions.md` | Provider-owned process, port and egress sessions for shared-group containers, and their current admission refusal |
 | `container-port-sessions.md` | Long-lived container port WebSockets that outlive their invocation and leader moves, and how dialed WebSockets and TCP share the provider relay |
+| `provider-volume-recovery.md` | Proposed provider checkpoint, archive closure and recovery for container workspace volumes |
+| `facets.md` | Proposed compound cell images, execution ownership and recovery for nested facet databases |
 | `stable-managed-recovery.md` | Zero-quorum recovery of stable managed groups under the Fleet `Recovery` slot |
 | `archive-verification-reuse.md` | Archive cut verification that reuses objects the node's own completed verification read, under its still-held coverage hold |
 | `unmanaged-sealed-split-recovery.md` | Zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split |

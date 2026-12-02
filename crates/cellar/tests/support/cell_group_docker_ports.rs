@@ -6,6 +6,7 @@
 //! both image modes and both minima. The scaffold has busybox but no HTTP
 //! server, so `nc -lk -e` serves a script that records every request.
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::application::http::OutboundRequest;
 
 const HTTP: u16 = 8080;
@@ -18,10 +19,17 @@ mkdir -p /workspace/bin
 cat > /workspace/bin/http <<'EOF'
 CR=$(printf '\r')
 read -r method target version
-while read -r line && [ "$line" != "$CR" ] && [ -n "$line" ]; do :; done
+key=''
+while read -r line && [ "$line" != "$CR" ] && [ -n "$line" ]; do
+  case "$line" in sec-websocket-key:*) key=${line#*: }; key=${key%"$CR"};; esac
+done
 printf x >> "/workspace/hits$(printf %s "$target" | tr / -)"
 case "$target" in
 /dir) printf 'HTTP/1.1 302 Found\r\nLocation: /dir/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' ;;
+/upgrade|/ws)
+  accept=$(printf '%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11' "$key" | sha1sum | cut -d ' ' -f 1 | xxd -r -p | base64)
+  printf 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: cellar.test\r\n\r\n' "$accept"
+  if [ "$target" = /upgrade ]; then printf hello; cat; else printf '\201\005hello'; cat >/dev/null; fi ;;
 *) printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello' ;;
 esac
 EOF
@@ -117,12 +125,28 @@ impl Ports {
 impl Cell for Ports {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
-            let Invocation::CellRpc {
-                args: RpcData::Json(args),
-                ..
-            } = invocation
-            else {
-                anyhow::bail!("container port RPC required");
+            let args = match invocation {
+                Invocation::CellRpc {
+                    args: RpcData::Json(args),
+                    ..
+                } => args,
+                Invocation::WebSocketOpen { id, protocol } => {
+                    ensure!(
+                        protocol == "cellar.test" && context.websocket(id)?.protocol() == protocol
+                    );
+                    self.storage.put_json("port-open", &json!(id))?;
+                    return Ok(Output::Done);
+                }
+                Invocation::WebSocketMessage {
+                    id,
+                    data: cellar::application::websocket::Message::Text(text),
+                } => {
+                    ensure!(self.storage.get_json("port-open")? == Some(json!(id)));
+                    self.storage.put_json("port-message", &json!(text))?;
+                    return Ok(Output::Done);
+                }
+                Invocation::WebSocketClose { .. } => return Ok(Output::Done),
+                _ => anyhow::bail!("container port RPC or WebSocket event required"),
             };
             let operation: String = serde_json::from_str(&args)?;
             self.storage.put_json("last", &json!(operation))?;
@@ -143,15 +167,6 @@ impl Cell for Ports {
                         "fetch retries reached the application: index {index}, dir {dir}"
                     );
                 }
-                // Revocation stopped the server with every other process.
-                "Fenced" => {
-                    let ready = self
-                        .container
-                        .port(&context, HTTP)?
-                        .wait_ready(&context, Duration::from_millis(300))
-                        .await;
-                    ensure!(ready.is_err(), "a port server outlived revocation");
-                }
                 "Lost" => {
                     self.container
                         .port(&context, HTTP)?
@@ -165,6 +180,22 @@ impl Cell for Ports {
                         "the lost fetch reached the application {hits} times"
                     );
                 }
+                "UpgradeOnce" => ensure!(self.hits(&context, "upgrade").await? == 1),
+                "PublicUpgrade" => {
+                    let headers = cellar::application::http::Headers::new();
+                    headers.set("sec-websocket-protocol", "cellar.test")?;
+                    let port = self.container.port(&context, HTTP)?;
+                    let response = port
+                        .upgrade_websocket(&context, "ws://container/ws", headers)
+                        .await?;
+                    let cellar::application::websocket::UpgradeResponse::Upgraded(socket) =
+                        response
+                    else {
+                        anyhow::bail!("public port upgrade declined");
+                    };
+                    ensure!(socket.protocol() == "cellar.test");
+                    self.storage.put_json("port-dial", &json!(socket.id()))?;
+                }
                 "Destroy" => self.container.destroy(&context).await?,
                 _ => anyhow::bail!("unknown container port operation"),
             }
@@ -176,6 +207,61 @@ impl Cell for Ports {
 }
 
 impl Profile {
+    async fn port_upgrade(
+        &self,
+        claim: &ExecutionClaim,
+        path: &str,
+        id: u8,
+    ) -> Result<(ExecutionOperation, Value)> {
+        let payload = serde_json::to_vec(
+            &json!({"format": 1, "operation": "container.port.connect_websocket", "input": {
+                "port": HTTP, "url": format!("ws://example.test/{path}"), "headers": [["sec-websocket-protocol", "cellar.test"]], "custody": "leased",
+            }}),
+        )?;
+        self.domain
+            .run(async {
+                let operation = ExecutionOperation::new(
+                    [id; 16],
+                    ExecutionOperationKind::Execute,
+                    &payload,
+                    u64::try_from(cellar::asyncrt::wall_ms())? + 2500,
+                )?;
+                let response = self
+                    .controller
+                    .execute(claim.clone(), operation.clone(), payload.clone())
+                    .await?;
+                let duplicate = self
+                    .controller
+                    .execute(claim.clone(), operation.clone(), payload)
+                    .await?;
+                ensure!(
+                    duplicate == response,
+                    "the upgrade's duplicate changed its original receipt"
+                );
+                let ExecutionOutcome::Completed(response) = response else {
+                    anyhow::bail!("port upgrade did not complete");
+                };
+                let response: Value = serde_json::from_slice(&response)?;
+                Ok((operation, response["value"].clone()))
+            })
+            .await?
+    }
+
+    async fn relay_call(
+        &self,
+        claim: &ExecutionClaim,
+        opening: [u8; 16],
+        token: [u8; 32],
+        call: Value,
+    ) -> Result<Value> {
+        let payload = serde_json::to_vec(&json!({"format": 1, "call": call}))?;
+        let bytes = self
+            .controller
+            .leased_session(claim.clone(), opening, token, payload)
+            .await?;
+        Ok(serde_json::from_slice::<Value>(&bytes)?["result"].clone())
+    }
+
     /// A trusted host submits a recorded fetch's request again under its old
     /// claim, with a new operation ID: the controller and the backend must
     /// both refuse it with `StaleClaim` before any relay starts.
@@ -289,41 +375,107 @@ async fn exercise(
     );
     calls.call(cluster, "Once").await?;
 
-    // Leader transfer: the successor's first fenced call activates a higher
-    // claim, which stops the server and joins it before activation.
+    let (_, declined) = profile.port_upgrade(&fetched.claim, "dir", 233).await?;
+    ensure!(
+        declined["upgraded"] == false && declined["response"]["status"] == 302,
+        "declined upgrade did not return its redirect: {declined}"
+    );
+    let (opening, head) = profile.port_upgrade(&fetched.claim, "upgrade", 234).await?;
+    ensure!(
+        head["upgraded"] == true && head["protocol"] == "cellar.test",
+        "relay did not upgrade"
+    );
+    ensure!(head["id"] == hex::encode(opening.id));
+    let token: [u8; 32] = hex::decode(
+        head["lease_token"]
+            .as_str()
+            .context("relay lease token missing")?,
+    )?
+    .try_into()
+    .map_err(|_| anyhow::anyhow!("invalid relay token length"))?;
+    let wrong = profile
+        .relay_call(
+            &fetched.claim,
+            opening.id,
+            [0; 32],
+            json!({"method": "renew"}),
+        )
+        .await;
+    ensure!(
+        wrong
+            .err()
+            .and_then(|error| error.downcast::<ExecutionControllerFailure>().ok())
+            == Some(ExecutionControllerFailure::StaleClaim)
+    );
+    let read = |offset| json!({"method": "read", "stream": "stdout", "offset": offset, "max_bytes": 128, "wait_ms": 1000});
+    let hello = profile
+        .relay_call(&fetched.claim, opening.id, token, read(0))
+        .await?;
+    ensure!(
+        hello["data"] == STANDARD.encode(b"hello"),
+        "relay dropped bytes buffered after 101"
+    );
+    past(&Opening {
+        operation: opening.clone(),
+        ..fetched.clone()
+    })
+    .await?;
+
+    // The successor fetches from the original server under a higher claim.
+    let processes = observed.application_processes(&fetched.claim).await?;
     calls.transfer_leadership(cluster).await?;
     let revocations = observed.revocations.load(Ordering::Acquire);
-    calls.call(cluster, "Fenced").await?;
+    calls.call(cluster, "Fetches").await?;
     ensure!(
         observed.revocations.load(Ordering::Acquire) > revocations,
         "the new leader's claim never revoked the old one"
     );
-    profile.checked_revocations()?;
+    profile.checked_term_move(&fetched, &processes).await?;
     profile.stale_fetch(&fetched, 230, "after transfer").await?;
-    // Reconnect: serve again and fetch under the new claim.
-    calls.call(cluster, "Serve").await?;
-    calls.call(cluster, "Fetches").await?;
+    let control = json!({"method": "control", "sequence": 1, "control": {"kind": "write", "data": STANDARD.encode(b"across terms")}});
+    let first = profile
+        .relay_call(&fetched.claim, opening.id, token, control.clone())
+        .await?;
+    let duplicate = profile
+        .relay_call(&fetched.claim, opening.id, token, control)
+        .await?;
+    ensure!(first == duplicate && first["answer"]["answer"] == "applied");
+    let echo = profile
+        .relay_call(&fetched.claim, opening.id, token, read(5))
+        .await?;
+    ensure!(
+        echo["data"] == STANDARD.encode(b"across terms"),
+        "relay lost or duplicated bytes during the move"
+    );
     let transferred = observed.last_of("container.port.fetch")?;
     ensure!(
         transferred.claim.sequence() > fetched.claim.sequence(),
         "the reconnected fetch reused the old claim"
     );
 
-    // Leader stop: the server stops and joins before the successor's claim
-    // activates.
+    // Stopping the leader also keeps the server running at the same PID.
     calls.stop_leader(cluster).await?;
     let revocations = observed.revocations.load(Ordering::Acquire);
-    calls.call(cluster, "Fenced").await?;
+    calls.call(cluster, "Fetches").await?;
     ensure!(
         observed.revocations.load(Ordering::Acquire) > revocations,
         "the new leader's claim never revoked the stopped leader's"
     );
-    profile.checked_revocations()?;
+    profile.checked_term_move(&transferred, &processes).await?;
+    ensure!(
+        profile
+            .relay_call(
+                &fetched.claim,
+                opening.id,
+                token,
+                json!({"method": "renew"})
+            )
+            .await?["result"]
+            == "renewed"
+    );
     profile
         .stale_fetch(&transferred, 231, "after leader stop")
         .await?;
-    calls.call(cluster, "Serve").await?;
-    calls.call(cluster, "Fetches").await?;
     ensure!(
         observed.last_of("container.port.fetch")?.claim.sequence() > transferred.claim.sequence(),
         "the reconnected fetch reused the stopped leader's claim"
@@ -354,6 +506,7 @@ async fn exercise(
         "the lost fetch was not left pending"
     );
     calls.call(cluster, "Counted").await?;
+    calls.call(cluster, "UpgradeOnce").await?;
     ensure!(
         observed.count("container.port.fetch") == fetches,
         "reconciliation resent the fetch"
@@ -367,7 +520,50 @@ async fn exercise(
         "the lost fetch stayed pending after reconciliation"
     );
 
+    calls.call(cluster, "PublicUpgrade").await?;
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        let mut sequence = 0u64;
+        loop {
+            sequence += 1;
+            let mut request = [232; 16];
+            request[..8].copy_from_slice(&sequence.to_be_bytes());
+            let leader = calls.leader(cluster).await?;
+            let cell = cluster.hosts[leader].cell(calls.history.clone())?;
+            let result = cell
+                .query(
+                    ProposalId::new(request)?,
+                    &cell.contract("PortState")?,
+                    Vec::new(),
+                    QueryOptions {
+                        consistency: QueryConsistency::Linearizable,
+                        timeout: TIMEOUT,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if serde_json::from_slice::<bool>(&result.result)? {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    profile.checked_term_move(&transferred, &processes).await?;
     calls.call(cluster, "Destroy").await?;
+    let ended = profile
+        .relay_call(
+            &fetched.claim,
+            opening.id,
+            token,
+            json!({"method": "renew"}),
+        )
+        .await;
+    ensure!(
+        ended
+            .err()
+            .and_then(|error| error.downcast::<ExecutionControllerFailure>().ok())
+            == Some(ExecutionControllerFailure::StaleClaim)
+    );
     ensure!(
         docker_execution::physical_resources(&profile.domain, &profile.policy).await? == 0,
         "Docker resource survived"

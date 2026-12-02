@@ -7,9 +7,8 @@ Purpose: Define the durable owner that drives every unfinished cell invocation t
 Status: design for CG17-03 and CG17-04 and formal cases 3, 9, 22 and 23,
 proposed on 2026-12-02, when the user chose to design an owner first. The user
 decided every open question the same day and accepted each recommendation; see
-[Decisions](#decisions). Nothing is implemented: increment 1 comes first, then
-the owner. No increment below qualifies a formal case or a complete primitive
-family.
+[Decisions](#decisions). Dependent-call retries are implemented. The receipt
+owner and public outcome remain open.
 References are `path:line` at `main` revision `9d6107c0b`. Statements marked
 *inferred* follow from reading the code and are not covered by a test.
 
@@ -298,7 +297,7 @@ during an archive outage it stays ambiguous.
 **Decided on 2026-12-02 ([decision 2](#decisions)): yes, as increment 1. It
 does not replace the owner.**
 
-Today a binding task retries only a typed refusal before admission
+Before increment 1, a binding task retried only a typed refusal before admission
 (`cell_bindings.rs:1095-1134`). Any other failure returns `CallError`
 (`cell_bindings.rs:1166-1186`), and until increment 1 lands the binding
 contract does not retry transmitted or ambiguous requests
@@ -307,15 +306,15 @@ dispatcher's own repair for forwarded public commands reads receipts only
 (`reconcile.rs:15-113`): it returns a committed receipt but never resubmits, so
 a child whose entry a newer term excluded stays unknown (*inferred*).
 
-Increment 1 makes the binding task retry its child as #255 retries a WebSocket
+Increment 1 lets the binding task retry its child as #255 retries a WebSocket
 event (`crates/cellar/application/consensus/group_client/sql_ingress.rs:924-941`,
 `sql_ingress.rs:1177-1190`):
 
 - with the same child identity, target history, contract, input and options;
 - after an ambiguous outcome, `NotLeader` or an `Unavailable` refusal, and
   after the refusals before admission that it retries today;
-- every controller retry interval, until the parent's original deadline, its
-  continuation fence or its abort signal, whichever comes first;
+- at the existing admission retry interval, until the parent's original
+  deadline, its continuation fence or its abort signal, whichever comes first;
 - with sticky ambiguity: the intent is recorded as refused, and `CallError`
   reports a known outcome, only if no attempt was ambiguous.
 
@@ -416,8 +415,8 @@ EventStream ingress are cell RPCs and settle the same way.
 
 ## Increments
 
-1. **Dependent calls retry their identity.** No format change. `run` in
-   `cell_bindings.rs`, `retry_event` for every origin in `sql_ingress.rs`, and
+1. **Dependent calls retry their identity** (implemented). No format change. `run` in
+   `cell_bindings.rs`, `retry_command` for every origin in `sql_ingress.rs`, and
    the named-binding contract text.
 2. **The owner.** The receipt owner states and pinned due time, continuation
    writes that refuse *Interrupted*, the summary projection and admission

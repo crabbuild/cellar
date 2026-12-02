@@ -2,8 +2,9 @@
 
 //! Independently owned, bounded Docker execution. Application commands execute
 //! inside an isolated container; its root is a host-owned idle scaffold, never
-//! an application entrypoint. Every higher claim stops the entire old process
-//! tree before admission, including detached children. No mutation is replayed.
+//! an application entrypoint. Generation changes stop the old process tree.
+//! Changes of owner within a running generation fence invocation sessions
+//! and keep the process namespace. No mutation is replayed.
 mod admission;
 mod engine;
 mod journal;
@@ -13,6 +14,7 @@ mod receipt_tests;
 mod relay;
 mod session;
 mod submission;
+mod upgrade;
 mod work;
 use super::{Reply, Request};
 use admission::Admission;
@@ -24,6 +26,7 @@ use cellar::{
 use engine::Engine;
 use journal::{Journal, PhysicalOperation, Slot};
 use serde::{Deserialize, Serialize};
+use session::Scope;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -88,6 +91,10 @@ pub(super) fn validate_parameters(
                 .is_some_and(|command| !command.is_empty() && !command.starts_with('-')),
             "exec requires a nonempty executable without a leading hyphen"
         );
+    }
+    if operation == crate::Operation::ConnectWebSocket {
+        ensure!(input["custody"] == "leased", "leased port custody required");
+        upgrade::request(input, "cellar-handshake-validation")?;
     }
     Ok(())
 }
@@ -204,6 +211,13 @@ struct Job {
     backend: Arc<DockerBackend>,
     key: String,
     operation: [u8; 16],
+}
+
+#[derive(PartialEq, Eq)]
+enum FenceTransition {
+    Active,
+    SameGeneration,
+    StopNamespace,
 }
 
 impl Drop for Job {
@@ -406,7 +420,7 @@ impl DockerBackend {
         // Attempt physical termination even if durable storage failed. That
         // failure still refuses subsequent admission through the journal.
         // The next revocation joins the closed sessions' custody.
-        let closed = self.sessions.close(Some(key));
+        let closed = self.sessions.close(Scope::Binding(key));
         let stopped = self.engine.stop_all(Some(key)).await;
         inactive?;
         closed?;
@@ -438,11 +452,11 @@ impl DockerBackend {
         // remaining cleanup. Joining covers entered jobs; the final stop also
         // covers a Create that completed after the first inventory. Return the
         // original failure even when the process namespace has been stopped.
-        let closed = self.sessions.close(None);
+        let closed = self.sessions.close(Scope::All);
         let stopped = self.engine.stop_all(None).await;
         let joined = self.wait_jobs(None).await;
         // Openings joined above may have started custody after the close.
-        let sessions = self.sessions.join(None).await;
+        let sessions = self.sessions.join(Scope::All).await;
         let stopped_after_join = self.engine.stop_all(None).await;
         inactive
             .and(closed)
@@ -452,14 +466,13 @@ impl DockerBackend {
             .and(stopped_after_join)
     }
 
-    async fn revoke_to(&self, successor: ExecutionClaim) -> Result<()> {
+    async fn revoke_to(self: &Arc<Self>, successor: ExecutionClaim) -> Result<()> {
         ensure!(
             !self.closed.load(Ordering::Acquire),
             ExecutionControllerFailure::Unavailable
         );
-        let claim = successor.clone();
-        let key = journal::key(&claim);
-        let _admission = self.admission.resource(&key).await?;
+        let key = journal::key(&successor);
+        let admission = self.admission.resource(&key).await?;
         // Shutdown closes before waiting for exclusive admission. A revocation
         // queued earlier must recheck after entering, before any journal/Engine
         // mutation can reactivate its scaffold.
@@ -467,65 +480,97 @@ impl DockerBackend {
             !self.closed.load(Ordering::Acquire),
             ExecutionControllerFailure::Unavailable
         );
-        self.update(move |state| {
-            ensure!(
-                !state.revoked.contains(&journal::history(&claim)?),
-                ExecutionControllerFailure::RevokedHistory
-            );
-            let logical = journal::logical(claim.history(), claim.binding())?;
-            let history = journal::history(&claim)?;
-            ensure!(
-                !state.recoveries.contains_key(&logical),
-                ExecutionControllerFailure::RecoveryPending
-            );
-            ensure!(
-                state
-                    .incarnations
-                    .get(&logical)
-                    .is_none_or(|current| *current == history),
-                ExecutionControllerFailure::RevokedHistory
-            );
-            state.incarnations.insert(logical, history);
-            if let Some(slot) = state.slots.get_mut(&journal::key(&claim)) {
+        let service = self.clone();
+        // Only an admitted fence owns work past cancellation. Keep admission
+        // through cleanup so a retry cannot interrupt an inactive transition.
+        self.domain
+            .spawn(async move {
+                let _admission = admission;
+                service.fence_claim(key, successor).await
+            })?
+            .await?
+    }
+
+    async fn fence_claim(&self, key: String, successor: ExecutionClaim) -> Result<()> {
+        let claim = successor.clone();
+        let transition = self
+            .update(move |state| {
                 ensure!(
-                    claim.sequence() >= slot.high.sequence(),
-                    ExecutionControllerFailure::StaleClaim
+                    !state.revoked.contains(&journal::history(&claim)?),
+                    ExecutionControllerFailure::RevokedHistory
+                );
+                let logical = journal::logical(claim.history(), claim.binding())?;
+                let history = journal::history(&claim)?;
+                ensure!(
+                    !state.recoveries.contains_key(&logical),
+                    ExecutionControllerFailure::RecoveryPending
                 );
                 ensure!(
-                    claim.sequence() != slot.high.sequence() || claim == slot.high,
-                    ExecutionControllerFailure::ConflictingRequest
+                    state
+                        .incarnations
+                        .get(&logical)
+                        .is_none_or(|current| *current == history),
+                    ExecutionControllerFailure::RevokedHistory
                 );
-                slot.high = claim;
-                slot.active = false;
-                slot.transition = slot
-                    .transition
-                    .checked_add(1)
-                    .context("Docker fence transition exhausted")?;
-            } else {
-                state.slots.insert(
-                    journal::key(&claim),
-                    Slot {
-                        high: claim,
-                        active: false,
-                        transition: 1,
-                        operations: BTreeMap::new(),
-                    },
-                );
-            }
-            Ok(())
-        })
-        .await?;
-        // Both scans are required: a Create which crossed its original gate can
-        // finish after the first scan. Its owned job never disappears on RPC
-        // cancellation, and no later step can pass the now-inactive fence.
-        // Sessions of older claims close first, their processes stop and join
-        // with the namespace, and then their custody joins. An opening joined
-        // with the jobs may have started custody after the first close.
-        self.sessions.close(Some(&key))?;
-        self.engine.stop_all(Some(&key)).await?;
+                state.incarnations.insert(logical, history);
+                if let Some(slot) = state.slots.get_mut(&journal::key(&claim)) {
+                    ensure!(
+                        claim.sequence() >= slot.high.sequence(),
+                        ExecutionControllerFailure::StaleClaim
+                    );
+                    ensure!(
+                        claim.sequence() != slot.high.sequence() || claim == slot.high,
+                        ExecutionControllerFailure::ConflictingRequest
+                    );
+                    if slot.active && claim == slot.high {
+                        return Ok(FenceTransition::Active);
+                    }
+                    let transition = if slot.active && claim.same_running_generation(&slot.high) {
+                        FenceTransition::SameGeneration
+                    } else {
+                        FenceTransition::StopNamespace
+                    };
+                    slot.high = claim;
+                    slot.active = false;
+                    slot.transition = slot
+                        .transition
+                        .checked_add(1)
+                        .context("Docker fence transition exhausted")?;
+                    Ok(transition)
+                } else {
+                    state.slots.insert(
+                        journal::key(&claim),
+                        Slot {
+                            high: claim,
+                            active: false,
+                            transition: 1,
+                            operations: BTreeMap::new(),
+                        },
+                    );
+                    Ok(FenceTransition::StopNamespace)
+                }
+            })
+            .await?;
+        if transition == FenceTransition::Active {
+            return Ok(());
+        }
+        let stop_namespace = transition == FenceTransition::StopNamespace;
+        let scope = if stop_namespace {
+            Scope::Binding(&key)
+        } else {
+            Scope::Invocations(&key)
+        };
+        self.sessions.close(scope)?;
+        if stop_namespace {
+            self.engine.stop_all(Some(&key)).await?;
+        }
         self.wait_jobs(Some(&key)).await?;
-        self.sessions.join(Some(&key)).await?;
-        self.engine.stop_all(Some(&key)).await?;
+        // An opening joined with the jobs may have installed custody after
+        // the first close. A generation change also rescans for late creates.
+        self.sessions.join(scope).await?;
+        if stop_namespace {
+            self.engine.stop_all(Some(&key)).await?;
+        }
         self.journal.view(|state| {
             let slot = state.slots.get(&key).context("Docker fence missing")?;
             ensure!(
@@ -538,7 +583,9 @@ impl DockerBackend {
             );
             Ok(())
         })?;
-        self.engine.resume_scaffold(self, &successor).await?;
+        self.engine
+            .resume_scaffold(self, &successor, !stop_namespace)
+            .await?;
         self.update(move |state| {
             let slot = state.slots.get_mut(&key).context("Docker fence missing")?;
             ensure!(
@@ -609,13 +656,18 @@ impl DockerBackend {
         &self,
         claim: ExecutionClaim,
         opening: [u8; 16],
+        token: Option<[u8; 32]>,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>> {
         ensure!(
             !self.closed.load(Ordering::Acquire),
             ExecutionControllerFailure::Unavailable
         );
-        self.journal.check(&claim)?;
+        let check = || match token {
+            Some(_) => self.journal.view(|state| state.check_generation(&claim)),
+            None => self.journal.check(&claim),
+        };
+        check()?;
         let session = self
             .sessions
             .get(&journal::key(&claim), &opening)?
@@ -627,7 +679,13 @@ impl DockerBackend {
             self.options.max_operation_ms,
         )
         .context(ExecutionControllerFailure::ConflictingRequest)?;
+        if let Some(token) = token {
+            session.renew(&token)?;
+        } else {
+            session.check_invocation()?;
+        }
         let result = session.call(call, self.options.max_operation_ms).await?;
+        check()?;
         super::protocol::SessionReply::encode(result)
     }
 }
@@ -700,7 +758,26 @@ impl ExecutionControllerBackend for DockerBackend {
         Box::pin(async move {
             let service = self.clone();
             self.domain
-                .run(async move { service.session_call(claim, opening, payload).await })
+                .run(async move { service.session_call(claim, opening, None, payload).await })
+                .await?
+        })
+    }
+
+    fn leased_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        token: [u8; 32],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            let service = self.clone();
+            self.domain
+                .run(async move {
+                    service
+                        .session_call(claim, opening, Some(token), payload)
+                        .await
+                })
                 .await?
         })
     }
@@ -767,10 +844,10 @@ impl ExecutionControllerBackend for DockerBackend {
                             .collect::<Vec<_>>())
                     })?;
                     for key in &keys {
-                        self.sessions.close(Some(key))?;
+                        self.sessions.close(Scope::Binding(key))?;
                         self.engine.stop_all(Some(key)).await?;
                         self.wait_jobs(Some(key)).await?;
-                        self.sessions.join(Some(key)).await?;
+                        self.sessions.join(Scope::Binding(key)).await?;
                         self.engine.stop_all(Some(key)).await?;
                     }
                     self.history_fence.clone().fence(old, successor).await?;

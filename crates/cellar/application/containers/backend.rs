@@ -67,6 +67,12 @@ pub enum ContainerRequest {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
+    /// A receipted HTTP upgrade whose relay can outlive this invocation.
+    UpgradePort {
+        port: u16,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
 }
 
 /// Typed results retain the native SDK's values and byte ownership.
@@ -87,6 +93,20 @@ pub enum ContainerReply {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
+    /// A negotiated WebSocket with an unused, provider-owned byte relay.
+    PortUpgrade {
+        protocol: String,
+        headers: Vec<(String, String)>,
+        relay: Box<dyn ContainerPortRelay>,
+    },
+}
+
+/// Host-side transport for a leased container port WebSocket. The framework
+/// hands over a bounded byte pipe only after the opening invocation commits.
+/// Dropping an unused relay releases its provider custody or lets it expire.
+pub trait ContainerPortRelay: Send + 'static {
+    /// Pump both sides of the byte stream and keep the provider lease alive.
+    fn run(self: Box<Self>, pipe: tokio::io::DuplexStream) -> HandlerFuture<()>;
 }
 
 pub type ContainerFuture<'a> = Pin<Box<dyn Future<Output = Result<ContainerReply>> + Send + 'a>>;
@@ -150,8 +170,8 @@ pub trait ContainerSession: Send + Sync {
 /// Interactive processes and ports need provider-owned sessions
 /// (`docs/design/multi-raft/cell-groups/container-sessions.md`); only an
 /// adapter declaring `supports_sessions` receives `Exec`, `WaitPort` or
-/// `FetchPort`. Port connections, WebSockets and egress interception have no
-/// request here, so shared groups refuse them.
+/// `FetchPort`. A provider with leased relay custody can also opt in to
+/// `UpgradePort` for the shared WebSocket owner.
 pub trait ContainerAdapter: Send + Sync {
     fn identity(&self) -> BackendIdentity;
 
@@ -171,6 +191,11 @@ pub trait ContainerAdapter: Send + Sync {
     /// activates. Without this, `Container::exec` and `Container::port`
     /// refuse before preparation or any provider I/O.
     fn supports_sessions(&self) -> bool {
+        false
+    }
+
+    /// Opt in to leased relay custody for `Port::upgrade_websocket`.
+    fn supports_port_websocket(&self) -> bool {
         false
     }
 
@@ -299,6 +324,12 @@ impl Handle {
     ) -> HandlerFuture<ContainerReply> {
         let prepared = (|| {
             self.check(context)?;
+            if matches!(request, ContainerRequest::UpgradePort { .. }) {
+                ensure!(
+                    self.binding.adapter.supports_port_websocket(),
+                    CommandFailure::UnsupportedCapability
+                );
+            }
             context.container_provider_authority()
         })();
         let authority = match prepared {

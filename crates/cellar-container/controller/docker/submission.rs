@@ -70,7 +70,11 @@ impl DockerBackend {
                 .get(&journal::key(&claim))
                 .is_some_and(|slot| slot.operations.contains_key(&hex(&operation.id))))
         })?;
-        let session = if Operation::parse(&request.operation)? == Operation::Exec && !recorded {
+        let session = if matches!(
+            Operation::parse(&request.operation)?,
+            Operation::Exec | Operation::ConnectWebSocket
+        ) && !recorded
+        {
             Some(self.sessions.reserve(&journal::key(&claim))?)
         } else {
             None

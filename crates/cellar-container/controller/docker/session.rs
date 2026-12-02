@@ -19,7 +19,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -31,6 +34,56 @@ use tokio_util::sync::CancellationToken;
 const CHUNK: usize = 64 * 1024;
 /// Engine polls for an exit whose streams a detached child may hold open.
 const EXIT_POLL_MS: u64 = 250;
+pub(super) const LEASE_MS: u64 = 90_000;
+
+pub(super) enum Custody {
+    Invocation(u64),
+    Leased {
+        token: [u8; 32],
+        expires: AtomicU64,
+        lifetime_ms: u64,
+    },
+}
+
+impl Custody {
+    pub fn leased(token: [u8; 32], lifetime_ms: u64) -> Self {
+        Self::Leased {
+            token,
+            expires: AtomicU64::new(cellar::asyncrt::mono_ms().saturating_add(lifetime_ms)),
+            lifetime_ms,
+        }
+    }
+
+    fn deadline(&self) -> u64 {
+        match self {
+            Self::Invocation(deadline) => *deadline,
+            Self::Leased { expires, .. } => expires.load(Ordering::Acquire),
+        }
+    }
+
+    fn is_leased(&self) -> bool {
+        matches!(self, Self::Leased { .. })
+    }
+
+    fn expire(&self) -> bool {
+        let now = cellar::asyncrt::mono_ms();
+        match self {
+            Self::Invocation(deadline) => now >= *deadline,
+            Self::Leased { expires, .. } => expires
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |deadline| {
+                    (now >= deadline).then_some(0)
+                })
+                .is_ok(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Scope<'a> {
+    All,
+    Binding(&'a str),
+    Invocations(&'a str),
+}
 
 /// Engine observations and effects for one exec process. Implementations
 /// recheck the provider fence before every effect.
@@ -42,6 +95,12 @@ pub(super) trait Process: Send + Sync {
 
     /// Signal the verified PID; a process that already exited is a no-op.
     fn signal(&self, pid: u32, signal: u32) -> HandlerFuture<()>;
+
+    /// Stop the privately identified relay if closing its Engine stream
+    /// leaves it waiting on the peer.
+    fn close_relay(&self) -> HandlerFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Every binding's live sessions, bounded by the provider's declared limit.
@@ -89,8 +148,7 @@ pub(super) struct Opened {
     pub pid: Option<u32>,
     pub terminal: bool,
     pub combined: bool,
-    /// Monotonic end of custody: the opening operation's original deadline.
-    pub deadline: u64,
+    pub custody: Custody,
     /// Output the PID handshake read past its header line.
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -113,9 +171,13 @@ impl Sessions {
         let entry = table.entry(key.to_owned()).or_default();
         let now = cellar::asyncrt::mono_ms();
         // Consumed sessions answer lost-reply retries until their deadline
-        // but hold no stream and no charge. Live custody removes itself.
+        // but hold no stream and no charge. Keep cancelled entries for join.
         entry.sessions.retain(|_, session| {
-            now < session.deadline || session.state().is_ok_and(|state| state.ended.is_none())
+            session.cancel.is_cancelled()
+                || now < session.custody_policy.deadline()
+                || session
+                    .state()
+                    .is_ok_and(|state| state.ended.is_none() || state.relay_unjoined)
         });
         ensure!(
             entry.reserved < self.max,
@@ -154,7 +216,7 @@ impl Sessions {
             pid: opened.pid,
             terminal: opened.terminal,
             combined: opened.combined,
-            deadline: opened.deadline,
+            custody_policy: opened.custody,
             window: self.window,
             state: Mutex::new(State {
                 stdout: Window::with(opened.stdout),
@@ -202,7 +264,7 @@ impl Sessions {
         Ok(table
             .get(key)
             .and_then(|entry| entry.sessions.get(opening))
-            .filter(|session| cellar::asyncrt::mono_ms() < session.deadline)
+            .filter(|session| cellar::asyncrt::mono_ms() < session.custody_policy.deadline())
             .cloned())
     }
 
@@ -223,19 +285,35 @@ impl Sessions {
         }
     }
 
-    fn matching(&self, key: Option<&str>, forget: bool) -> Result<Vec<Arc<Session>>> {
+    fn matching(&self, scope: Scope<'_>, forget: bool) -> Result<Vec<Arc<Session>>> {
         let mut table = self
             .table
             .lock()
             .map_err(|_| ExecutionControllerFailure::Unavailable)?;
         let mut found = Vec::new();
-        for (owner, entry) in table.iter_mut() {
-            if key.is_none_or(|key| key == owner) {
-                if forget {
-                    found.extend(std::mem::take(&mut entry.sessions).into_values());
-                } else {
-                    found.extend(entry.sessions.values().cloned());
+        for (key, entry) in table.iter_mut() {
+            let matches = |session: &Session| match scope {
+                Scope::All => true,
+                Scope::Binding(binding) => binding == key,
+                Scope::Invocations(binding) => {
+                    binding == key && !session.custody_policy.is_leased()
                 }
+            };
+            if forget {
+                found.extend(
+                    entry
+                        .sessions
+                        .extract_if(.., |_, session| matches(session))
+                        .map(|(_, session)| session),
+                );
+            } else {
+                found.extend(
+                    entry
+                        .sessions
+                        .values()
+                        .filter(|session| matches(session))
+                        .cloned(),
+                );
             }
         }
         table.retain(|_, entry| entry.reserved != 0 || !entry.sessions.is_empty());
@@ -244,18 +322,18 @@ impl Sessions {
 
     /// Refuse new calls on one binding's sessions, or all, and stop their
     /// custody. An interrupted control is answered as uncertain.
-    pub fn close(&self, key: Option<&str>) -> Result<()> {
-        for session in self.matching(key, false)? {
+    pub fn close(&self, scope: Scope<'_>) -> Result<()> {
+        for session in self.matching(scope, false)? {
             session.cancel.cancel();
         }
         Ok(())
     }
 
-    /// Close, forget and join the custody of every matching session. The
-    /// sessions' processes must already be stopped: custody joins its stream.
-    pub async fn join(&self, key: Option<&str>) -> Result<()> {
+    /// Close, forget and join custody. Closing a session releases its Engine
+    /// stream independently of the process that was using it.
+    pub async fn join(&self, scope: Scope<'_>) -> Result<()> {
         let mut result = Ok(());
-        for session in self.matching(key, true)? {
+        for session in self.matching(scope, true)? {
             result = result.and(session.join().await);
         }
         result
@@ -297,6 +375,7 @@ struct State {
     next: u64,
     pending: Option<(u64, [u8; 32])>,
     answered: Option<(u64, [u8; 32], Answer)>,
+    relay_unjoined: bool,
 }
 
 impl State {
@@ -310,11 +389,19 @@ impl State {
     fn consumed(&self) -> bool {
         self.stdout.drained && self.stderr.drained && self.exit.is_some()
     }
+
+    fn answer(&mut self, sequence: u64, answer: Answer) {
+        if let Some((pending, digest)) = self.pending.filter(|(pending, _)| *pending == sequence) {
+            self.pending = None;
+            self.answered = Some((pending, digest, answer));
+        }
+    }
 }
 
 enum Command {
     Write(Vec<u8>),
     CloseStdin,
+    Close,
     Resize { cols: u16, rows: u16 },
     Signal(u32),
 }
@@ -324,6 +411,7 @@ type Applying<S> = Pin<Box<dyn Future<Output = (Answer, Option<WriteHalf<S>>)> +
 struct Active<S> {
     sequence: u64,
     takes_stdin: bool,
+    closes: bool,
     future: Applying<S>,
 }
 
@@ -334,7 +422,7 @@ pub(super) struct Session {
     pid: Option<u32>,
     terminal: bool,
     combined: bool,
-    deadline: u64,
+    custody_policy: Custody,
     window: usize,
     state: Mutex<State>,
     changed: Notify,
@@ -346,6 +434,47 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub fn check_invocation(&self) -> Result<()> {
+        ensure!(
+            !self.custody_policy.is_leased(),
+            ExecutionControllerFailure::StaleClaim
+        );
+        Ok(())
+    }
+
+    /// An expired lease cannot be revived, even if its custody task has yet
+    /// to observe the deadline. Use a fresh monotonic observation on each CAS.
+    pub fn renew(&self, supplied: &[u8; 32]) -> Result<()> {
+        use subtle::ConstantTimeEq;
+        let Custody::Leased {
+            token,
+            expires,
+            lifetime_ms,
+        } = &self.custody_policy
+        else {
+            anyhow::bail!(ExecutionControllerFailure::StaleClaim);
+        };
+        ensure!(
+            bool::from(token.ct_eq(supplied)) && !self.cancel.is_cancelled(),
+            ExecutionControllerFailure::StaleClaim
+        );
+        let state = self.state()?;
+        if state.ended.is_some() {
+            ensure!(
+                cellar::asyncrt::mono_ms() < expires.load(Ordering::Acquire),
+                ExecutionControllerFailure::StaleClaim
+            );
+            return Ok(());
+        }
+        expires
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |deadline| {
+                let now = cellar::asyncrt::mono_ms();
+                (now < deadline).then(|| now.saturating_add(*lifetime_ms))
+            })
+            .map_err(|_| ExecutionControllerFailure::StaleClaim)?;
+        Ok(())
+    }
+
     fn state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
         self.state
             .lock()
@@ -370,6 +499,33 @@ impl Session {
     /// Serve one call. Reads and waits observe; controls are queued to
     /// custody, which alone applies them.
     pub async fn call(&self, call: SessionCall, max_wait_ms: u64) -> Result<SessionResult> {
+        if self.custody_policy.is_leased() {
+            ensure!(
+                matches!(
+                    call,
+                    SessionCall::Read {
+                        stream: OutputStream::Stdout,
+                        ..
+                    } | SessionCall::Control {
+                        control: Control::Write { .. } | Control::CloseStdin | Control::Close,
+                        ..
+                    } | SessionCall::Renew
+                ),
+                ExecutionControllerFailure::ConflictingRequest
+            );
+        } else {
+            ensure!(
+                !matches!(
+                    call,
+                    SessionCall::Renew
+                        | SessionCall::Control {
+                            control: Control::Close,
+                            ..
+                        }
+                ),
+                ExecutionControllerFailure::ConflictingRequest
+            );
+        }
         match call {
             SessionCall::Read {
                 stream,
@@ -387,6 +543,13 @@ impl Session {
             }
             SessionCall::Control { sequence, control } => self.control(sequence, control).await,
             SessionCall::Wait { wait_ms } => self.wait(u64::from(wait_ms).min(max_wait_ms)).await,
+            SessionCall::Renew => {
+                ensure!(
+                    self.state()?.ended.is_none(),
+                    ExecutionControllerFailure::StaleClaim
+                );
+                Ok(SessionResult::Renewed)
+            }
         }
     }
 
@@ -399,7 +562,7 @@ impl Session {
     ) -> Result<SessionResult> {
         let until = cellar::asyncrt::mono_ms()
             .saturating_add(wait_ms)
-            .min(self.deadline);
+            .min(self.custody_policy.deadline());
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -466,6 +629,10 @@ impl Session {
         let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&control)?).into();
         {
             let mut state = self.state()?;
+            ensure!(
+                !self.cancel.is_cancelled(),
+                ExecutionControllerFailure::StaleClaim
+            );
             if let Some((answered, original, answer)) = state.answered {
                 if answered == sequence {
                     ensure!(
@@ -492,6 +659,7 @@ impl Session {
                     let command = match control {
                         Control::Write { data } => Command::Write(STANDARD.decode(data)?),
                         Control::CloseStdin => Command::CloseStdin,
+                        Control::Close => Command::Close,
                         Control::Resize { cols, rows } => Command::Resize { cols, rows },
                         Control::Signal { signal } => Command::Signal(signal),
                     };
@@ -534,7 +702,7 @@ impl Session {
     async fn wait(&self, wait_ms: u64) -> Result<SessionResult> {
         let until = cellar::asyncrt::mono_ms()
             .saturating_add(wait_ms)
-            .min(self.deadline);
+            .min(self.custody_policy.deadline());
         loop {
             {
                 let state = self.state()?;
@@ -565,12 +733,7 @@ impl Session {
 
     fn answer(&self, sequence: u64, answer: Answer) {
         if let Ok(mut state) = self.state() {
-            if let Some((pending, digest)) =
-                state.pending.filter(|(pending, _)| *pending == sequence)
-            {
-                state.pending = None;
-                state.answered = Some((pending, digest, answer));
-            }
+            state.answer(sequence, answer);
         }
         self.changed.notify_waiters();
     }
@@ -602,7 +765,7 @@ impl Session {
     /// Demultiplex engine frames, or a raw terminal, into the windows.
     async fn pump<S: AsyncRead + Send>(self: Arc<Self>, mut read: ReadHalf<S>) -> Result<()> {
         let mut chunk = vec![0; CHUNK];
-        if self.terminal {
+        if self.terminal || self.custody_policy.is_leased() {
             loop {
                 let room = self.room(OutputStream::Stdout).await?.min(CHUNK);
                 let length = read.read(&mut chunk[..room]).await?;
@@ -653,6 +816,7 @@ impl Session {
             self.answer(sequence, answer);
             None
         };
+        let closes = matches!(command, Command::Close);
         let (takes_stdin, future): (bool, Applying<S>) = match command {
             Command::Write(data) => {
                 let Some(mut half) = stdin.take() else {
@@ -689,6 +853,7 @@ impl Session {
                     }),
                 )
             }
+            Command::Close => (false, Box::pin(async { (Answer::Applied, None) })),
             Command::Resize { cols, rows } => {
                 if !self.terminal {
                     return settle(Answer::Refused {
@@ -732,6 +897,7 @@ impl Session {
         Some(Active {
             sequence,
             takes_stdin,
+            closes,
             future,
         })
     }
@@ -749,8 +915,8 @@ impl Session {
         let mut pump = Box::pin(self.clone().pump(read));
         let mut pumping = true;
         let mut active: Option<Active<S>> = None;
-        let mut expiry = cellar::asyncrt::sleep_until(self.deadline);
         let mut expired = false;
+        let mut closed = None;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -761,9 +927,11 @@ impl Session {
             }
             cellar::asyncrt::select_biased! { "closing and expiry end custody before any further effect";
                 _ = self.cancel.cancelled() => break,
-                _ = &mut expiry => {
-                    expired = true;
-                    break;
+                _ = cellar::asyncrt::sleep_until(self.custody_policy.deadline()) => {
+                    if self.custody_policy.expire() {
+                        expired = true;
+                        break;
+                    }
                 },
                 result = &mut pump, if pumping => {
                     pumping = false;
@@ -783,6 +951,10 @@ impl Session {
                     }
                 }, if active.is_some() => {
                     if let Some(finished) = active.take() {
+                        if finished.closes {
+                            closed = Some(finished.sequence);
+                            break;
+                        }
                         if finished.takes_stdin {
                             stdin = returned;
                         }
@@ -799,28 +971,68 @@ impl Session {
                 _ = &mut changed, if idle => {},
             }
         }
-        // Interrupted mid-application: part of its effect may have happened.
-        if let Some(interrupted) = active.take() {
-            self.answer(interrupted.sequence, Answer::Uncertain);
-        }
+        let interrupted = active.take();
         commands.close();
         // Dropping both halves closes the engine connection: the provider
         // ends the session's streams here, never later.
         drop(stdin);
         drop(pump);
+        if let Some(interrupted) = interrupted {
+            let answer = if interrupted.takes_stdin {
+                // The stream closes here. Some of the bytes may have left.
+                Answer::Uncertain
+            } else {
+                // An Engine control may have crossed its last claim check.
+                // Join it before a new term can use this process namespace.
+                interrupted.future.await.0
+            };
+            self.answer(interrupted.sequence, answer);
+        }
+        let relay_exited = if self.custody_policy.is_leased() {
+            // Keep idle relays alive until the lease ends. Closing Engine
+            // stdin may leave nc waiting for an unresponsive peer.
+            let joined = cellar::asyncrt::timeout(Duration::from_secs(3), async {
+                if self.process.exit().await?.is_none() {
+                    self.process.close_relay().await?;
+                }
+                while self.process.exit().await?.is_none() {
+                    cellar::asyncrt::sleep(Duration::from_millis(EXIT_POLL_MS)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            matches!(joined, Ok(Ok(())))
+        } else {
+            true
+        };
         let consumed = !expired && self.state().is_ok_and(|state| state.consumed());
         if let Ok(mut state) = self.state() {
+            state.relay_unjoined = !relay_exited;
             state.ended = Some(if consumed {
                 Ended::Consumed
             } else {
                 Ended::Closed
             });
+            if let Some(sequence) = closed {
+                state.answer(
+                    sequence,
+                    if relay_exited {
+                        Answer::Applied
+                    } else {
+                        Answer::Uncertain
+                    },
+                );
+            }
         }
         self.changed.notify_waiters();
-        if let Ok(mut reservation) = self.reservation.lock() {
-            reservation.take();
+        // Keep the charge if physical cleanup could not be confirmed. A
+        // generation fence or shutdown owns namespace cleanup and forgets it.
+        if relay_exited {
+            if let Ok(mut reservation) = self.reservation.lock() {
+                reservation.take();
+            }
         }
-        if !consumed {
+        if relay_exited && !consumed && closed.is_none() && !self.cancel.is_cancelled() {
             sessions.remove(&self);
         }
     }

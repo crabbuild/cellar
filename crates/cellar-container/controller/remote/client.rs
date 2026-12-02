@@ -244,4 +244,29 @@ impl ControllerEndpoint for RemoteController {
             }
         })
     }
+
+    fn leased_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        token: [u8; 32],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            match self
+                .call(
+                    claim,
+                    Action::LeasedSession {
+                        opening,
+                        token,
+                        payload,
+                    },
+                )
+                .await?
+            {
+                Value::Session(value) => Ok(value),
+                _ => Err(ExecutionControllerFailure::UnknownOperation.into()),
+            }
+        })
+    }
 }

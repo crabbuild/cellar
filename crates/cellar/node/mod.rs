@@ -2982,6 +2982,7 @@ mod rpc_lease;
 mod rpc_upload;
 #[path = "network/shared_websocket.rs"]
 mod shared_websocket;
+pub(crate) use shared_websocket::PortDial;
 #[path = "network/websocket.rs"]
 mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};

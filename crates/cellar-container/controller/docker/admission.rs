@@ -8,20 +8,20 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::{
-    Mutex as AsyncMutex, OwnedMutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, RwLockWriteGuard,
 };
 
 #[derive(Default)]
 pub(super) struct Admission {
-    global: RwLock<()>,
+    global: Arc<RwLock<()>>,
     resources: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>,
     #[cfg(test)]
     attempts: std::sync::atomic::AtomicUsize,
 }
 
-pub(super) struct Resource<'a> {
+pub(super) struct Resource {
     _resource: OwnedMutexGuard<()>,
-    _global: RwLockReadGuard<'a, ()>,
+    _global: OwnedRwLockReadGuard<()>,
 }
 
 impl Admission {
@@ -29,11 +29,11 @@ impl Admission {
         self.global.write().await
     }
 
-    pub(super) async fn resource(&self, key: &str) -> Result<Resource<'_>> {
+    pub(super) async fn resource(&self, key: &str) -> Result<Resource> {
         #[cfg(test)]
         self.attempts
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        let global = self.global.read().await;
+        let global = self.global.clone().read_owned().await;
         let resource = {
             let mut resources = self
                 .resources

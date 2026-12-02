@@ -4,7 +4,8 @@
 
 Purpose: Define an owner that keeps a container port WebSocket open beyond its opening invocation and across leader moves, and how dialed WebSockets and TCP connections share its provider path.
 
-Status: design only, for CG17-07 and formal cases
+Status: generation and term fencing, leased relay custody and the shared
+`Port::upgrade_websocket` adapter implemented for CG17-07 and formal cases
 [10](primitive-acceptance-cases.md#10-primitives_websocket_reconnect_and_stale_owner)
 and [11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing).
 It follows the user's 2026-12-02 decision: on shared groups,
@@ -20,22 +21,20 @@ It builds on these designs:
   leases and renewals, from increments 2 to 4 (#228, #242, #255).
 
 On 2026-12-02 the user accepted this design and each recommendation as a
-[decision](#decisions), D1 to D6. Nothing here is implemented yet. Every port
-connection API still refuses with `UnsupportedCapability` before any effect.
+[decision](#decisions), D1 to D6. Invocation-scoped port connections remain
+increment 4.
 
-## Why a port connection cannot stay open today
+## What a long-lived port connection needs
 
-Two rules of the current contract end every port connection:
+Two rules of the original contract motivated this design:
 
 1. **Custody.** A provider session ends at its opening operation's original
    deadline; see [fencing and revocation](container-sessions.md#fencing-and-revocation).
    A long-lived session needs custody that outlives its opening invocation.
 2. **Fencing.** The execution claim's owner digest includes the group's leader
-   term, so every leader move activates a higher claim. On the Docker profile
-   that activation stops and joins the container's whole process namespace and
-   restarts only the scaffold. The server behind the port therefore dies at
-   every leader move, and no owner, wherever it runs, can keep a connection to
-   it.
+   term, so every leader move activates a higher claim. The original Docker
+   implementation stopped the namespace at each activation. Increment 1 keeps
+   the namespace on a term change so the server can keep its connections.
 
 The first rule is a custody change. The second changes the provider's fencing
 contract; [decision D1](#decisions) settles it.
@@ -196,7 +195,6 @@ specifies.
 | Opening invocation ends | Kept | Keeps the transport | Kept, leased | Runs |
 | Opening deadline passes | Kept | Unaffected | Kept: the lease replaces the opening deadline | Runs |
 | Leader move, a term-only claim change (D1) | Kept; the new leader's first release, probe or renewal carries the higher term | Refuses older-term output | Kept | Namespace kept |
-| Leader move before increment 1 lands, under today's fencing | Close callback with 1006 | Sees the session closed | Closed by revocation | Namespace stopped and joined |
 | Generation change: a replacing `start`, or `destroy` | Close callback with 1006 | Sees the session closed | Closed and joined | Stopped and joined |
 | History revocation or disaster fence | Ends with its incarnation | Gone or refused | Closed | Stopped |
 | Owner process lost | Marked lost by the lease probe; close callback with 1006 | Gone | Lease expires within 90 seconds; relay closed | Runs |
@@ -232,9 +230,6 @@ qualification require processes to be stopped and joined before a successor's
 claim activates. By decision D1, that requirement holds for generation changes.
 For leader moves it becomes: older-term sessions closed and joined, and
 older-term calls refused.
-
-Until increment 1 lands, every leader move still stops the namespace, as the
-table shows. Increment 3 therefore follows increment 1.
 
 ### Dialed and TCP variants
 
@@ -275,14 +270,14 @@ in each side's message invocations.
 
 ## Increments
 
-1. **Generation and term fencing** (D1). Leader moves keep the namespace and
+1. **Generation and term fencing** (D1, implemented). Leader moves keep the namespace and
    close older-term invocation-scoped sessions. Generation changes still stop
    and join. This updates #253's contract and its RF3 oracles.
-2. **Leased relay sessions.** The `container.port.connect_websocket` opening
+2. **Leased relay sessions** (provider path implemented). The `container.port.connect_websocket` opening
    carries the handshake in its receipt. Also: lease custody and generation-scoped calls,
    counted against `max_sessions`. Component tests cover lease expiry,
    reconciliation and backpressure.
-3. **Long-lived `Port::upgrade_websocket`.** The Cellar owner (B) bridges the
+3. **Long-lived `Port::upgrade_websocket`** (adapter implemented). The Cellar owner (B) bridges the
    relay to cell-dialed session machinery: `Open`, messages, close, attachments,
    tags, auto-responses, leases and renewals.
 4. **Invocation-scoped `Port::connect` and `connect_websocket`,** after

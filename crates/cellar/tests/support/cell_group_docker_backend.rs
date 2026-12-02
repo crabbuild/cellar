@@ -373,16 +373,20 @@ pub async fn qualify() -> Result<()> {
         detached,
     )
     .await?;
-    let successor = claim(&identity, 3, 3, Some(&resource), &parameters)?;
+    let mut successor =
+        serde_json::to_value(claim(&identity, 3, 3, Some(&resource), &parameters)?)?;
+    successor["owner"] = json!(hex::encode([33; 32]));
+    let successor: ExecutionClaim = serde_json::from_value(successor)?;
     controller.clone().activate(successor.clone()).await?;
     let before = read(&controller, &domain, &successor, 6, "/workspace/heartbeat").await?;
     ensure!(!before.is_empty());
     domain
         .run(async { cellar::asyncrt::sleep(Duration::from_millis(250)).await })
         .await?;
+    let after = read(&controller, &domain, &successor, 7, "/workspace/heartbeat").await?;
     ensure!(
-        read(&controller, &domain, &successor, 7, "/workspace/heartbeat").await? == before,
-        "old physical execution survived a fence"
+        after.starts_with(&before) && after.len() > before.len(),
+        "the original detached process did not continue across the term fence"
     );
     let body = payload(
         Operation::ExecOutput,

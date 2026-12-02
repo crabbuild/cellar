@@ -3,8 +3,8 @@
 //! Physical operations use full immutable IDs and independently checked labels.
 use super::{
     journal, relay,
-    session::{self, Reservation},
-    DockerBackend, DockerOptions, Reply, Request,
+    session::{self, Process as _, Reservation},
+    upgrade, DockerBackend, DockerOptions, Reply, Request,
 };
 use crate::Operation;
 use anyhow::{ensure, Context as _, Result};
@@ -17,6 +17,7 @@ use cellar::{
         HandlerFuture,
     },
 };
+use rand::RngCore as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock, Weak};
@@ -329,6 +330,7 @@ impl Engine {
         &self,
         backend: &DockerBackend,
         claim: &ExecutionClaim,
+        preserve_running: bool,
     ) -> Result<()> {
         let record = &claim.checkpoint().record;
         if record.resource_id.is_none()
@@ -337,6 +339,9 @@ impl Engine {
             return Ok(());
         }
         let (id, state) = self.resource(claim).await?;
+        if preserve_running && state["State"]["Running"].as_bool() == Some(true) {
+            return Ok(());
+        }
         ensure!(
             state["State"]["Running"].as_bool() == Some(false),
             "old Docker process tree remains running"
@@ -693,6 +698,7 @@ impl Engine {
             claim: claim.clone(),
             resource: id.clone(),
             exec,
+            relay: None,
         });
         let opened = session::Opened {
             claim: claim.clone(),
@@ -701,7 +707,7 @@ impl Engine {
             pid,
             terminal,
             combined,
-            deadline,
+            custody: session::Custody::Invocation(deadline),
             stdout,
             stderr,
         };
@@ -832,6 +838,91 @@ impl Engine {
         relay::exchange(stream, port, &request, self.options.max_body_bytes, until).await
     }
 
+    async fn upgrade_port(
+        &self,
+        backend: &Arc<DockerBackend>,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+        resource: &(ContainerId, Value),
+        input: &Value,
+        reservation: Reservation,
+    ) -> Result<Value> {
+        let port = u16::try_from(input["port"].as_u64().context("container port missing")?)?;
+        let mut rng = cellar::asyncrt::rng("docker-port-websocket");
+        let mut key_bytes = [0; 16];
+        rng.fill_bytes(&mut key_bytes);
+        let key = STANDARD.encode(key_bytes);
+        let outgoing = upgrade::request(input, &key)?;
+        if !self.has_file(&resource.0, relay::RELAY).await? || !self.has_shell(&resource.0).await? {
+            return Ok(relay::failure("relay"));
+        }
+        let relay_id = super::hex(&operation.id);
+        let marker = format!("CELLAR_PORT_RELAY={relay_id}");
+        let mut options = relay::relay(port);
+        let argv: Vec<String> = serde_json::from_value(options["cmd"].clone())?;
+        options["cmd"] = json!(exec_identity::command(&argv)?);
+        options["env"] = json!([["CELLAR_PORT_RELAY", relay_id]]);
+        let exec = self
+            .create_exec(backend, claim, operation, resource, &options, true)
+            .await?;
+        self.before(backend, claim, operation)?;
+        let mut stream = self
+            .docker
+            .hijack(
+                &format!("/exec/{exec}/start"),
+                json!({"Detach":false,"Tty":false}),
+            )
+            .await?;
+        let identity = exec_identity::receive(&mut stream).await?;
+        ensure!(
+            identity.stdout.is_empty(),
+            "relay sent bytes before the upgrade"
+        );
+        let process = Arc::new(ExecProcess {
+            backend: Arc::downgrade(backend),
+            claim: claim.clone(),
+            resource: resource.0.clone(),
+            exec,
+            relay: Some((u32::try_from(identity.pid)?, marker)),
+        });
+        let until = backend
+            .job_deadline(claim, operation)?
+            .saturating_sub(EXCHANGE_MARGIN_MS);
+        let (mut head, stream) =
+            match upgrade::open(stream, outgoing, &key, self.options.max_body_bytes, until).await {
+                upgrade::Opened::Ended(result) => {
+                    process.close_relay().await?;
+                    return Ok(result);
+                }
+                upgrade::Opened::Upgraded { head, stream } => (head, stream),
+            };
+        let mut token = [0; 32];
+        rng.fill_bytes(&mut token);
+        backend
+            .sessions
+            .start(
+                &backend.domain,
+                reservation,
+                session::Opened {
+                    claim: claim.clone(),
+                    key: journal::key(claim),
+                    opening: operation.id,
+                    pid: None,
+                    terminal: false,
+                    combined: false,
+                    custody: session::Custody::leased(token, session::LEASE_MS),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                },
+                process,
+                stream,
+            )
+            .await?;
+        head["id"] = json!(super::hex(&operation.id));
+        head["lease_token"] = json!(super::hex(&token));
+        Ok(head)
+    }
+
     pub async fn execute(
         &self,
         backend: &Arc<DockerBackend>,
@@ -907,6 +998,17 @@ impl Engine {
             )?)
         };
         let value = match method {
+            Operation::ConnectWebSocket => {
+                self.upgrade_port(
+                    backend,
+                    claim,
+                    operation,
+                    &resource,
+                    input,
+                    session.context("Docker relay session reservation missing")?,
+                )
+                .await?
+            }
             Operation::Running => json!(state["State"]["Running"]
                 .as_bool()
                 .context("Docker running state missing")?),
@@ -989,6 +1091,7 @@ struct ExecProcess {
     claim: ExecutionClaim,
     resource: ContainerId,
     exec: ContainerId,
+    relay: Option<(u32, String)>,
 }
 
 impl ExecProcess {
@@ -1065,6 +1168,41 @@ impl session::Process for ExecProcess {
         })
     }
 
+    fn close_relay(&self) -> HandlerFuture<()> {
+        let (backend, claim, resource, exec) = self.parts();
+        let relay = self.relay.clone();
+        Box::pin(async move {
+            let (pid, marker) = relay.context("relay process identity missing")?;
+            let backend = upgrade(&backend)?;
+            if Self::exited(&backend, &resource, &exec).await?.is_some() {
+                return Ok(());
+            }
+            backend.engine.resource(&claim).await?;
+            // This is cleanup of the original exec, including after a term
+            // change. Check its private environment marker in the namespace
+            // so a recycled PID cannot name another process.
+            let command = r#"if /bin/busybox tr '\000' '\n' < "/proc/$1/environ" | /bin/busybox grep -Fxq "$2"; then kill -KILL "$1"; fi"#;
+            let created = backend.engine.call("POST", &format!("/containers/{resource}/exec"), Some(json!({
+                "AttachStdin": false, "AttachStdout": false, "AttachStderr": false,
+                "Cmd": ["/bin/sh", "-c", command, "cellar-relay-close", &pid.to_string(), &marker],
+            }))).await?;
+            let id = ContainerId::new(
+                created["Id"]
+                    .as_str()
+                    .context("Docker cleanup exec ID missing")?,
+            )?;
+            backend
+                .engine
+                .call(
+                    "POST",
+                    &format!("/exec/{id}/start"),
+                    Some(json!({"Detach": false})),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
     /// The Engine API has no exec kill; the image's POSIX shell delivers the
     /// signal to the verified PID inside the container's namespace.
     fn signal(&self, pid: u32, signal: u32) -> HandlerFuture<()> {
@@ -1093,9 +1231,13 @@ impl session::Process for ExecProcess {
                 .call(
                     "POST",
                     &format!("/exec/{id}/start"),
-                    Some(json!({"Detach": true})),
+                    Some(json!({"Detach": false})),
                 )
                 .await?;
+            ensure!(
+                Self::exited(&backend, &resource, &id).await?.is_some(),
+                "Docker signal command did not exit"
+            );
             Ok(())
         })
     }

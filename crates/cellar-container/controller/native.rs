@@ -12,9 +12,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Host registration for Context.container on a shared-group class.
-/// Interactive execution uses provider-owned sessions where the provider
-/// owns them; port sessions and interception remain refused. See
-/// `docs/design/multi-raft/cell-groups/container-sessions.md`.
+/// The Docker profile supplies invocation-scoped exec custody and leased
+/// port WebSockets. See `docs/design/multi-raft/cell-groups/container-sessions.md`.
 pub struct NativeContainerAdapter {
     provider: Arc<ControllerProvider>,
     limits: Limits,
@@ -37,24 +36,49 @@ impl NativeContainerAdapter {
     fn prepare_session<'a>(
         &'a self,
         context: &'a Context,
+        operation: Operation,
         input: Value,
         lifecycle: Option<&'a BindingLifecycleGuard>,
     ) -> Result<PreparedContainerCall<'a>> {
         let lifecycle = lifecycle.context("container exec requires lifecycle admission")?;
         values::check_depth(&input)?;
-        native::validate(Operation::Exec.name(), &input, &self.limits)?;
+        native::validate(operation.name(), &input, &self.limits)?;
         ensure!(
-            serde_json::to_vec(&super::Request::new(Operation::Exec, input.clone()))?.len()
+            serde_json::to_vec(&super::Request::new(operation, input.clone()))?.len()
                 <= self.provider.controller.limits().max_payload_bytes,
             "native container request exceeds the controller payload bound"
         );
-        self.provider.prepare_session(context, &input, lifecycle)?;
+        self.provider
+            .prepare_session(context, operation, &input, lifecycle)?;
         Ok(Box::new(move || {
             Box::pin(async move {
                 let (reply, grant, opening) = self
                     .provider
-                    .open_session(context, input, lifecycle)
+                    .open_session(context, operation, input, lifecycle)
                     .await?;
+                if operation == Operation::ConnectWebSocket {
+                    if let Some(failure) = port_failure(&reply.value) {
+                        return Err(failure);
+                    }
+                    results::validate(operation, &reply.value, self.limits.max_body_bytes)?;
+                    if reply.value["upgraded"] == false {
+                        return decode(Operation::Fetch, reply.value["response"].clone());
+                    }
+                    let headers = serde_json::from_value(reply.value["headers"].clone())?;
+                    let protocol = values::field(&reply.value, "protocol")?.to_owned();
+                    let relay = super::leased_relay::Relay::new(
+                        self.provider.controller.clone(),
+                        grant.claim().clone(),
+                        opening.id,
+                        &reply.value,
+                        self.limits.max_body_bytes,
+                    )?;
+                    return Ok(ContainerReply::PortUpgrade {
+                        protocol,
+                        headers,
+                        relay: Box::new(relay),
+                    });
+                }
                 let session = super::session::ControllerSession::new(
                     self.provider.controller.clone(),
                     grant,
@@ -188,6 +212,10 @@ fn encode(request: ContainerRequest) -> Result<(Operation, Value)> {
             Operation::Fetch,
             json!({"port":port,"request":{"url":target,"method":method,"headers":headers,"body":STANDARD.encode(body)}}),
         ),
+        ContainerRequest::UpgradePort { port, url, headers } => (
+            Operation::ConnectWebSocket,
+            json!({"port": port, "url": url, "headers": headers, "custody": "leased"}),
+        ),
     })
 }
 
@@ -283,6 +311,10 @@ impl ContainerAdapter for NativeContainerAdapter {
         self.provider.supports_sessions()
     }
 
+    fn supports_port_websocket(&self) -> bool {
+        self.provider.supports_sessions()
+    }
+
     fn identity(&self) -> BackendIdentity {
         self.provider.identity()
     }
@@ -304,8 +336,8 @@ impl ContainerAdapter for NativeContainerAdapter {
             );
         }
         let (operation, input) = encode(request)?;
-        if operation == Operation::Exec {
-            return self.prepare_session(context, input, lifecycle);
+        if matches!(operation, Operation::Exec | Operation::ConnectWebSocket) {
+            return self.prepare_session(context, operation, input, lifecycle);
         }
         ensure!(
             if super::protocol::session(operation) {

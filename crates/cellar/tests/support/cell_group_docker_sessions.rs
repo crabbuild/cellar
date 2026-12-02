@@ -87,6 +87,7 @@ fn request_name(request: &ContainerRequest) -> &'static str {
         ContainerRequest::Exec(_) => "exec",
         ContainerRequest::WaitPort { .. } => "wait_port",
         ContainerRequest::FetchPort { .. } => "fetch_port",
+        ContainerRequest::UpgradePort { .. } => "upgrade_port",
     }
 }
 

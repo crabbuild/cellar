@@ -4,6 +4,7 @@
 //! see `docs/design/multi-raft/cell-groups/container-sessions.md#ports`.
 use super::backend::{ContainerReply, ContainerRequest, Handle};
 use crate::application::{consensus::CommandFailure, http, Context, HandlerFuture};
+use crate::application::{websocket, websocket_shared};
 use crate::engine_api::{HttpResponse, RequestBody};
 use anyhow::{anyhow, ensure, Result};
 use std::time::Duration;
@@ -21,16 +22,67 @@ pub(super) fn refused<T: Send + 'static>(error: anyhow::Error) -> HandlerFuture<
 }
 
 impl Port {
+    pub(super) fn upgrade_websocket(
+        &self,
+        context: &Context,
+        url: &str,
+        headers: http::Headers,
+    ) -> HandlerFuture<websocket::UpgradeResponse> {
+        let prepared = (|| -> Result<_> {
+            self.container.check(context)?;
+            websocket_shared::check_dial(context)?;
+            let mut url = url::Url::parse(url)?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https" | "ws" | "wss"),
+                "invalid container port URL scheme"
+            );
+            url.set_scheme("http")
+                .map_err(|_| anyhow!("invalid container port URL"))?;
+            context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+            Ok(ContainerRequest::UpgradePort {
+                port: self.port,
+                url: url.into(),
+                headers: headers.entries().collect(),
+            })
+        })();
+        let call = match prepared {
+            Ok(request) => self.container.call(context, request),
+            Err(error) => return refused(error),
+        };
+        let context = context.clone();
+        Box::pin(async move {
+            match call.await? {
+                ContainerReply::PortUpgrade {
+                    protocol,
+                    headers,
+                    relay,
+                } => websocket_shared::stage_port_dial(&context, protocol, headers, relay),
+                ContainerReply::Response {
+                    status,
+                    headers,
+                    body,
+                } => Ok(websocket::UpgradeResponse::Declined(HttpResponse {
+                    status,
+                    headers,
+                    body,
+                    stream: None,
+                    websocket: None,
+                    write_position: None,
+                    observed_position: None,
+                })),
+                _ => Err(anyhow!("invalid container port upgrade")),
+            }
+        })
+    }
+
     pub(super) fn new(context: &Context, container: Handle, port: u16) -> Result<Self> {
         container.check(context)?;
         ensure!(port != 0, "container port must be nonzero");
         Ok(Self { container, port })
     }
 
-    /// Connections and WebSockets refuse until the relay's byte stream can open
-    /// behind an invocation-owned socket and the WebSocket host has a
-    /// shared-group owner; see `container-sessions.md#increment-2-ports`. The
-    /// ownership check runs first; the refusal precedes any provider I/O.
+    /// Invocation-scoped port connects still require a transport adapter.
+    /// The ownership check runs before the typed capability refusal.
     pub(super) fn unsupported(&self, context: &Context) -> anyhow::Error {
         match self.container.check(context) {
             Ok(()) => CommandFailure::UnsupportedCapability.into(),

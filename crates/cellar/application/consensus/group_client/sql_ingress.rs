@@ -922,13 +922,10 @@ impl RaftCells {
                                 observed.next,
                             )?);
                         }
-                        // A session's next frame waits for this event's outcome.
-                        // Retrying the same identity and input returns the
-                        // original receipt if the event committed and runs it
-                        // once otherwise, so a leader move need not close the
-                        // session. An outcome still unknown at the original
-                        // deadline is returned as ambiguous.
-                        Err(error) if websocket && retry_event(&error) => {
+                        // Resolve the original identity and input for every
+                        // origin. An earlier ambiguous attempt remains unknown
+                        // until a receipt or a conflicting sequence is proven.
+                        Err(error) if retry_command(&error) => {
                             if error.ambiguous {
                                 uncertain.store(true, Ordering::Release);
                             }
@@ -1174,10 +1171,10 @@ fn dispatch_failure(error: Arc<CellCommandError>, attempt: u64, budget_ms: u128)
     anyhow::Error::from(error).context(message)
 }
 
-/// Whether a failed session event may be retried under its identity: its
+/// Whether a failed command may be retried under its identity: its
 /// outcome is unknown, or a leadership or readiness refusal proves that this
 /// attempt did not commit. Overload still fails, so a session is shed.
-fn retry_event(error: &CellCommandError) -> bool {
+pub(crate) fn retry_command(error: &CellCommandError) -> bool {
     error.ambiguous
         || matches!(
             error.cause.as_ref(),
@@ -1271,10 +1268,10 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(retry_event(&error(false, cause)?), retry);
+            assert_eq!(retry_command(&error(false, cause)?), retry);
         }
         assert!(
-            retry_event(&error(
+            retry_command(&error(
                 true,
                 CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
             )?),

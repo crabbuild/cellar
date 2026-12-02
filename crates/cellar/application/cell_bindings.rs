@@ -1090,48 +1090,51 @@ async fn run(
     *selected.lock().unwrap() = Some(history.clone());
     log_phase("target-submitting", &intent);
     let mut options = CommandOptions::new(intent.child, intent.retry_until_ms);
-    options.timeout = dispatch.remaining_timeout()?;
     options.durability = intent.route.durability;
-    let result = loop {
-        options.timeout = dispatch.remaining_timeout()?;
-        let result = admitted_wait(
-            signal,
-            &mut released,
-            &io,
-            source.host.command(
-                history.clone(),
-                intent.route.contract.clone(),
-                intent.input.clone(),
-                options.clone(),
-                intent.route.admission,
-            ),
-        )
-        .await;
-        let not_admitted = result
-            .as_ref()
-            .err()
-            .and_then(|cause| cause.downcast_ref::<Arc<CellCommandError>>())
-            .is_some_and(|error| {
-                !error.ambiguous
-                    && matches!(
-                        error.cause.as_ref(),
-                        CellDispatchError::Runtime(
-                            RuntimeError::Overloaded
-                                | RuntimeError::NotLeader
-                                | RuntimeError::NotReady
-                        )
-                    )
-            });
-        if !not_admitted {
-            break result;
+    let mut uncertain = false;
+    let result = async {
+        loop {
+            options.timeout = dispatch.remaining_timeout()?;
+            let result = admitted_wait(
+                signal,
+                &mut released,
+                &io,
+                source.host.command(
+                    history.clone(),
+                    intent.route.contract.clone(),
+                    intent.input.clone(),
+                    options.clone(),
+                    intent.route.admission,
+                ),
+            )
+            .await;
+            let Some(error) = result
+                .as_ref()
+                .err()
+                .and_then(|cause| cause.downcast_ref::<Arc<CellCommandError>>())
+            else {
+                break result;
+            };
+            uncertain |= error.ambiguous;
+            let retry = group_client::retry_command(error)
+                || matches!(
+                    error.cause.as_ref(),
+                    CellDispatchError::Runtime(RuntimeError::Overloaded)
+                );
+            if !retry || released || signal.is_some_and(|signal| signal.aborted()) {
+                break result;
+            }
+            log_phase("target-retry-identity", &intent);
+            if admitted_wait(signal, &mut released, &io, dispatch.wait_admission())
+                .await
+                .is_err()
+                || released
+            {
+                break result;
+            }
         }
-        tracing::trace!(target: "cellar::raft::binding", phase = "target-not-admitted",
-            parent = ?intent.parent, ordinal = intent.ordinal, child = ?intent.child,
-            at_ms = crate::asyncrt::mono_ms());
-        // Only a refusal before admission may retry. Preserve the complete
-        // child identity and input and consume the original deadline.
-        admitted_wait(signal, &mut released, &io, dispatch.wait_admission()).await?;
-    };
+    }
+    .await;
     log_phase(
         if result.is_ok() {
             "target-returned"
@@ -1165,9 +1168,10 @@ async fn run(
         }
         Err(cause) => {
             *source.hint.lock().unwrap() = None;
-            let known = cause
-                .downcast_ref::<Arc<CellCommandError>>()
-                .is_some_and(|error| !error.ambiguous);
+            let known = !uncertain
+                && cause
+                    .downcast_ref::<Arc<CellCommandError>>()
+                    .is_some_and(|error| !error.ambiguous);
             if known {
                 // Non-admission did not consume the target sequence. Preserve
                 // that reservation until target reconciliation can seal it.

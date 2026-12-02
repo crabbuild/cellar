@@ -59,6 +59,42 @@ impl crate::ws_shared::Dial for Dialed {
     }
 }
 
+/// A leased provider relay, held dormant until the cell releases its open.
+pub(crate) struct PortDial {
+    relay: Box<dyn crate::application::containers::ContainerPortRelay>,
+    protocol: String,
+}
+
+impl PortDial {
+    pub(crate) fn new(
+        relay: Box<dyn crate::application::containers::ContainerPortRelay>,
+        protocol: String,
+    ) -> Self {
+        Self { relay, protocol }
+    }
+}
+
+impl crate::ws_shared::Dial for PortDial {
+    fn start(self: Box<Self>, transport: Transport) {
+        let Self { relay, protocol } = *self;
+        let shared = SharedWebSocket {
+            session: transport.claimed.key.id,
+            transport: Some(transport),
+        };
+        let _ = crate::asyncrt::try_spawn(async move {
+            let (socket, pipe) = tokio::io::duplex(16 * 1024);
+            let socket =
+                fastwebsockets::WebSocket::after_handshake(socket, fastwebsockets::Role::Client);
+            let (_, transport) =
+                futures_util::future::join(run(shared, socket, Some(protocol)), relay.run(pipe))
+                    .await;
+            if let Err(error) = transport {
+                tracing::debug!(target: "cellar::websocket::shared", %error, "container port relay ended");
+            }
+        });
+    }
+}
+
 /// Submits a session's events with one ingress cursor, so consecutive frames
 /// reuse the previous receipt's sequence hint.
 struct Events {
