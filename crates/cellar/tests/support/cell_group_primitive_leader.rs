@@ -3,7 +3,7 @@
 //! Case 14's managed RF3 fault schedule. The runner owns the processes and
 //! the group and family APIs independently report the effects of each fault.
 use super::{
-    evidence::{Plan, Platform},
+    evidence::{MembershipCut, Plan, Platform, Replacement},
     primitive_driver::{phase, Deployment, FamilyDriver, Faults, Phase},
     primitive_lab::{Action, Lab},
 };
@@ -132,7 +132,7 @@ async fn membership(
     slot: usize,
     group: &Group,
     slots: &[usize],
-) -> Result<Value> {
+) -> Result<MembershipCut> {
     let (status, proof) = deployment
         .get(&format!(
             "{}/membership/{}",
@@ -158,7 +158,17 @@ async fn membership(
         "{} membership on slot {slot}: {status} {proof}",
         group.namespace
     );
-    Ok(proof)
+    Ok(MembershipCut {
+        history: format!("{}/{}/{}", group.namespace, group.group, group.incarnation),
+        responder: deployment.slots[slot].process.clone(),
+        voters: voters
+            .into_iter()
+            .map(|member| deployment.slots[member - 1].process.clone())
+            .collect(),
+        term: proof["term"].as_u64().context("membership term")?,
+        index: proof["index"].as_u64().context("membership index")?,
+        revision: proof["revision"].as_u64().context("membership revision")?,
+    })
 }
 
 async fn replace(
@@ -166,7 +176,7 @@ async fn replace(
     group: &Group,
     admin: &str,
     capacity: &Value,
-) -> Result<Value> {
+) -> Result<(MembershipCut, MembershipCut)> {
     let namespace = &group.namespace;
     let leader = settled(deployment, INITIAL, namespace, |_, _| true).await?;
     let source = if leader.member == REMOVED + 1 {
@@ -200,7 +210,7 @@ async fn replace(
     let reservation = identity()?;
     let argument = json!({"namespace":namespace,"source_slot":source,"removed_slot":REMOVED,
         "reservation":reservation,"operation":identity()?,"fleet_revision":revision,
-        "membership_revision":original["revision"],"attestation":attestation});
+        "membership_revision":original.revision,"attestation":attestation});
     let endpoint = format!("{admin}/primitive/replacement/reserve");
     let (status, reserved) = deployment.post(&endpoint, &argument).await?;
     ensure!(
@@ -242,12 +252,13 @@ async fn replace(
     select_leader(deployment, RECOVERED, namespace, JOINED).await?;
     let replaced = membership(deployment, JOINED, group, RECOVERED).await?;
     ensure!(
-        replaced["revision"].as_u64() > original["revision"].as_u64()
-            && replaced["index"].as_u64() >= original["index"].as_u64(),
-        "{namespace} replacement regressed: {original} => {replaced}"
+        replaced.revision > original.revision
+            && replaced.index > original.index
+            && replaced.term >= original.term,
+        "{namespace} replacement regressed: {original:?} => {replaced:?}"
     );
-    eprintln!("primitive driver: {namespace} membership {original} => {replaced}");
-    Ok(replaced)
+    eprintln!("primitive driver: {namespace} membership {original:?} => {replaced:?}");
+    Ok((original, replaced))
 }
 
 pub(super) async fn run(
@@ -255,7 +266,7 @@ pub(super) async fn run(
     deployment: &Deployment,
     drivers: &mut [Box<dyn FamilyDriver>],
     faults: &mut Faults,
-) -> Result<()> {
+) -> Result<Vec<Replacement>> {
     let mut lab = Lab::open(plan)?;
     let (status, observation) = deployment
         .get(&deployment.slots[SURVIVOR].observation)
@@ -362,13 +373,21 @@ pub(super) async fn run(
     );
     ensure!(lab.action(Action::Stop, JOINED as u64).await?.exit_code == Some(0));
     lab.action(Action::Start, JOINED as u64).await?;
-    for (group, before) in leaders.iter().zip(replaced) {
+    let mut replacements = Vec::with_capacity(replaced.len());
+    for (group, (initial, joined)) in leaders.iter().zip(replaced) {
         select_leader(deployment, RECOVERED, &group.namespace, JOINED).await?;
-        let after = membership(deployment, JOINED, group, RECOVERED).await?;
+        let retained = membership(deployment, JOINED, group, RECOVERED).await?;
         ensure!(
-            after["revision"] == before["revision"]
-                && after["index"].as_u64() >= before["index"].as_u64()
+            retained.revision == joined.revision
+                && retained.index >= joined.index
+                && retained.term >= joined.term,
+            "retained membership regressed: {joined:?} => {retained:?}"
         );
+        replacements.push(Replacement {
+            initial,
+            joined,
+            retained,
+        });
     }
     faults.physical("retained-restart", &[&deployment.slots[JOINED]]);
     phase(
@@ -379,5 +398,6 @@ pub(super) async fn run(
         deployment,
         faults,
     )
-    .await
+    .await?;
+    Ok(replacements)
 }

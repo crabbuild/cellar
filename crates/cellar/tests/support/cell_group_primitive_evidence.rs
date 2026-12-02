@@ -323,11 +323,30 @@ struct Payload {
     restored: Artifact,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct MembershipCut {
+    pub history: String,
+    pub responder: String,
+    pub voters: Vec<String>,
+    pub term: u64,
+    pub index: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Replacement {
+    pub initial: MembershipCut,
+    pub joined: MembershipCut,
+    pub retained: MembershipCut,
+}
+
 #[derive(Debug, Serialize)]
 struct Group {
     history: String,
     voters: Vec<String>,
     cells: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement: Option<Replacement>,
 }
 
 #[derive(Debug, Serialize)]
@@ -583,7 +602,20 @@ impl Evidence {
             history: history.to_owned(),
             voters: voters.iter().map(|voter| (*voter).to_owned()).collect(),
             cells,
+            replacement: None,
         });
+        Ok(())
+    }
+
+    /// Attach the three quorum membership observations to their group history.
+    pub(super) fn replacement(&mut self, proof: &Replacement) -> Result<()> {
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|group| group.history == proof.initial.history)
+            .context("replacement without an observed group")?;
+        ensure!(group.replacement.is_none(), "duplicate group replacement");
+        group.replacement = Some(proof.clone());
         Ok(())
     }
 

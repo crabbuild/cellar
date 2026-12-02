@@ -417,8 +417,8 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
         .groups(deployment.configuration.occupancy, Duration::from_secs(60))
         .await?;
     phase(&mut drivers, Phase::Baseline, &deployment, &mut faults).await?;
-    if leader {
-        primitive_leader::run(execution.plan(), &deployment, &mut drivers, &mut faults).await?;
+    let replacements = if leader {
+        primitive_leader::run(execution.plan(), &deployment, &mut drivers, &mut faults).await?
     } else {
         phase(
             &mut drivers,
@@ -434,11 +434,15 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
             &mut faults,
         )
         .await?;
-    }
+        Vec::new()
+    };
     for cell in execution.cells_mut() {
         for group in &groups {
             let voters: Vec<_> = group.voters.iter().map(String::as_str).collect();
             cell.group(&group.history, &voters, group.cells)?;
+        }
+        for replacement in &replacements {
+            cell.replacement(replacement)?;
         }
         let path = Path::parse(&cell.configuration().path)?;
         for event in faults

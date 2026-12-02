@@ -24,6 +24,21 @@ def docker_event(kind, action, subject, **attributes):
                        "time": 1, "timeNano": 1})
 
 
+def replacement_cuts(group, removed, joining):
+    original = group["voters"]
+    voters = [voter for voter in original if voter != removed] + [joining]
+    base = {"history": group["history"], "term": 4, "index": 21, "revision": 2}
+    return {
+        "initial": {**base, "responder": original[1], "voters": original},
+        "joined": {**base, "responder": joining, "voters": voters, "term": 5, "index": 25, "revision": 3},
+        "retained": {**base, "responder": joining, "voters": voters, "term": 6, "index": 29, "revision": 3},
+    }
+
+
+def fault_kinds(faults):
+    return sorted(faults, key=lambda kind: (kind == "retained-restart", kind))
+
+
 class CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -70,10 +85,15 @@ class CoverageTests(unittest.TestCase):
                                "cpu_millis": 1000, "memory_bytes": 3 * 1024**3,
                                "voter_sha256": binaries["voter"]["artifact"]["sha256"]}
                               for ident in process_ids] if raft else [],
-                "events": [{"sequence": number, "kind": kind,
-                            "subjects": [process_ids[0], process_ids[3]] if kind == "voter-replaced" else process_ids}
-                           for number, kind in enumerate(sorted(faults), 1)],
+                "events": [{"sequence": number, "kind": kind, "subjects": {
+                    "voter-replaced": [process_ids[0], process_ids[3]],
+                    "retained-restart": [process_ids[3]],
+                }.get(kind, process_ids)} for number, kind in enumerate(fault_kinds(faults), 1)],
             }
+            if "voter-replaced" in faults:
+                for group in observations["groups"]:
+                    group["voters"] = process_ids[:3]
+                    group["replacement"] = replacement_cuts(group, process_ids[0], process_ids[3])
             records = []
             for number, symbol in enumerate(entry["symbols"]):
                 error = entry["refusals"].get(symbol)
@@ -714,10 +734,13 @@ class RunCheckTests(unittest.TestCase):
         self.observations = {**header, "platform": "docker", "binaries": self.context["binaries"],
                              "processes": processes,
                              "groups": [{"history": "range-a", "voters": ids[:3], "cells": self.config["occupancy"]},
-                                        {"history": "range-b", "voters": ids[1:], "cells": self.config["occupancy"]}],
-                             "events": [{"sequence": n, "kind": kind,
-                                         "subjects": [ids[0], ids[3]] if kind == "voter-replaced" else ids[:1]}
-                                        for n, kind in enumerate(sorted(faults), 1)]}
+                                        {"history": "range-b", "voters": ids[:3], "cells": self.config["occupancy"]}],
+                             "events": [{"sequence": n, "kind": kind, "subjects": {
+                                 "voter-replaced": [ids[0], ids[3]],
+                                 "retained-restart": [ids[3]],
+                             }.get(kind, ids[:1])} for n, kind in enumerate(fault_kinds(faults), 1)]}
+        for group in self.observations["groups"]:
+            group["replacement"] = replacement_cuts(group, ids[0], ids[3])
         # Docker's own record of each physical fault, in the observed order.
         self.journal = [line for event in self.observations["events"]
                         for subject in (event["subjects"][1:] if event["kind"] == "voter-replaced" else event["subjects"])
@@ -747,7 +770,7 @@ class RunCheckTests(unittest.TestCase):
             "follower-caught-up": [("container", "start", {})],
             "leader-killed": [("container", "kill", {"signal": "9"}), ("container", "die", {"exitCode": "137"})],
             "quorum-refused": [("network", "disconnect", {})],
-            "retained-restart": [("container", "start", {})],
+            "retained-restart": [("container", "die", {"exitCode": "0"}), ("container", "start", {})],
             "voter-replaced": [("container", "start", {})],
         }
         return [self.event(kind, action, subject, **attributes)
@@ -821,6 +844,28 @@ class RunCheckTests(unittest.TestCase):
             self.check()
         replacement["subjects"] = [removed, self.observations["groups"][0]["voters"][1]]
         with self.assertRaisesRegex(coverage.CoverageError, "add a new member"):
+            self.check()
+
+    def test_both_group_histories_need_their_own_replacement_cuts(self):
+        first, second = self.observations["groups"]
+        second["replacement"] = first["replacement"]
+        with self.assertRaisesRegex(coverage.CoverageError, "Invalid quorum membership cut"):
+            self.check()
+        del second["replacement"]
+        with self.assertRaisesRegex(coverage.CoverageError, "replicated group fields"):
+            self.check()
+
+    def test_retained_voter_must_keep_the_joined_membership(self):
+        proof = self.observations["groups"][1]["replacement"]
+        proof["retained"]["index"] = proof["joined"]["index"] - 1
+        with self.assertRaisesRegex(coverage.CoverageError, "Retained voter lacks"):
+            self.check()
+
+    def test_retained_restart_requires_the_joined_process_to_stop(self):
+        joining = self.observations["groups"][0]["replacement"]["joined"]["responder"]
+        self.journal = [line for line in self.journal if not (
+            json.loads(line)["Action"] == "die" and json.loads(line)["Actor"]["ID"] == joining)]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks retained-restart"):
             self.check()
 
     def test_journal_must_keep_the_observed_fault_order(self):

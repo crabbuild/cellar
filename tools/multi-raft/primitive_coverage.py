@@ -333,6 +333,33 @@ def exact_test(output, case, expected):
             "Primitive test output lacks matching configuration and artifact provenance")
 
 
+def check_replacement(group, processes, replacements, restarts):
+    proof = group["replacement"]
+    fields(proof, "initial joined retained", "group replacement")
+    for cut in proof.values():
+        fields(cut, "history responder voters term index revision", "quorum membership cut")
+        voters = unique(array(cut["voters"], 3, "membership voters"), "membership voter")
+        require(cut["history"] == group["history"] and len(voters) == 3 and voters <= processes
+                and text(cut["responder"]) and cut["responder"] in voters
+                and all(type(cut[field]) is int and cut[field] > 0 for field in ("term", "index", "revision")),
+                "Invalid quorum membership cut")
+    initial, joined, retained = (proof[phase] for phase in ("initial", "joined", "retained"))
+    original = set(initial["voters"])
+    current = set(joined["voters"])
+    require(original == set(group["voters"]) and len(original - current) == len(current - original) == 1,
+            "Replacement must preserve two original voters in each group")
+    removed, = original - current
+    joining, = current - original
+    require((removed, joining) in replacements and joined["responder"] == joining
+            and joined["term"] >= initial["term"] and joined["index"] > initial["index"]
+            and joined["revision"] > initial["revision"], "Joined voter lacks an advanced membership cut")
+    require(restarts.get(joining, 0) > replacements[(removed, joining)]
+            and retained["responder"] == joining and set(retained["voters"]) == current
+            and retained["term"] >= joined["term"] and retained["index"] >= joined["index"]
+            and retained["revision"] == joined["revision"], "Retained voter lacks its joined membership cut")
+    return removed, joining
+
+
 def check_observations(observation, config, binaries, revision, case, faults, development=False):
     fields(observation, "format platform source_revision case configuration binaries groups processes events",
            "physical observations")
@@ -359,8 +386,10 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     unique([process["disk"] for process in processes], "voter disk")
     unique([process["cgroup"] for process in processes], "voter cgroup")
     histories, source_voters = [], set()
+    has_replacement = "voter-replaced" in faults
     for group in groups:
-        fields(group, "history voters cells", "replicated group")
+        fields(group, "history voters cells replacement" if has_replacement else "history voters cells",
+               "replicated group")
         require(text(group["history"]) and type(group["cells"]) is int and group["cells"] == config["occupancy"]
                 and len(unique(array(group["voters"], 3, "group voters"), "group voter")) == 3
                 and set(group["voters"]) <= voters, "Invalid RF3 group/occupancy proof")
@@ -370,6 +399,7 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     events = observation["events"]
     require(isinstance(events, list) and len(events) <= 16384, "Invalid observed fault schedule")
     seen, erased, fenced, lost_replies = set(), set(), set(), set()
+    replacements, restarts = {}, {}
     previous = 0
     for event in events:
         fields(event, "sequence kind subjects", "fault event")
@@ -386,6 +416,13 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             removed, joining = event["subjects"]
             require(any(removed in group["voters"] and joining not in group["voters"] for group in groups),
                     "Replacement must remove an initial voter and add a new member of its group")
+            pair = (removed, joining)
+            require(pair not in replacements, "Repeated replacement fault")
+            replacements[pair] = event["sequence"]
+        if event["kind"] == "retained-restart":
+            require(subjects and subjects <= voters, "Retained restart must name an observed voter process")
+            for process in subjects:
+                restarts[process] = event["sequence"]
         if event["kind"] == "voter-disk-erased":
             erased |= subjects
         if event["kind"] == "old-writers-fenced":
@@ -399,6 +436,9 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             lost_replies.difference_update(subjects)
         seen.add(event["kind"])
     require(faults <= seen, f"Missing physical fault observations: {sorted(faults - seen)}")
+    if has_replacement:
+        witnessed = {check_replacement(group, voters, replacements, restarts) for group in groups}
+        require(witnessed == set(replacements), "Replacement fault lacks matching group membership cuts")
     if "same-id-reconciled" in faults:
         require(not lost_replies, "Lost reply identities are still unreconciled")
     if "voter-disk-erased" in faults:
@@ -537,7 +577,7 @@ JOURNAL_RULES = {
                        ("container", "die", "exitCode", {"137"})),),
     "quorum-refused": ((("container", "die", None, None),), (("network", "disconnect", None, None),)),
     "follower-caught-up": ((("container", "start", None, None),), (("network", "connect", None, None),)),
-    "retained-restart": ((("container", "start", None, None),),),
+    "retained-restart": ((("container", "die", None, None), ("container", "start", None, None)),),
     "voter-replaced": ((("container", "start", None, None),),),
     "old-writers-fenced": ((("container", "destroy", None, None),),),
     "joined-close": ((("container", "die", "exitCode", {"0"}),),),

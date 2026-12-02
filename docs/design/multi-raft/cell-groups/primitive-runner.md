@@ -180,6 +180,15 @@ Observations also gain `platform`. Acceptance and `check-run` require `docker`.
 `check-run --development` applies every other check to a development run and
 reports it as development-only. Both changes are hard cutovers at format 1.
 
+For a replacement, each group in the observations carries three quorum
+membership cuts on the original history. They record the initial voters,
+membership on the joined voter after replacement, and membership on that
+voter after a retained restart. Each cut includes the responding process,
+term, barrier index and membership revision. The verifier compares the cuts
+with the original RF3 process set and the recorded removed and joining
+processes. The Docker journal must show the joining process start and then
+exit and start again for the retained restart.
+
 ## Lab and deployment
 
 ### Docker platform
