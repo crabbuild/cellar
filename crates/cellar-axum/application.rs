@@ -59,6 +59,16 @@ impl AxumApplication {
 }
 
 impl Application for AxumApplication {
+    // The delegate owns every Raft definition, so it also selects the shared
+    // primitive host; the default would see only an EventStream class.
+    fn uses_raft_primitives(&self) -> bool {
+        self.delegate.uses_raft_primitives()
+    }
+
+    fn raft_event_definitions(&self) -> &[cellar::sdk::event_stream::Definition] {
+        self.delegate.raft_event_definitions()
+    }
+
     fn validate_configuration(
         &self,
         options: &cellar::engine_api::WorkerConfigOptions,
