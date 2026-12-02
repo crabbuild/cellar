@@ -32,6 +32,62 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 JavaScript WebSocket sessions, language adapters increment 2
+
+This delivery implements increment 2 of the
+[language adapter design](language-adapters.md#increment-2-status): the
+JavaScript path of the [session design](websocket-sessions.md). **It is a
+component delivery, not acceptance of formal case 10 or of the WebSocket
+family.**
+
+- `crates/cellar-javascript/tests/shared_websockets.rs` runs the streaming
+  example's `Room` as a shared class. Its stateless handler forwards room
+  requests, upgrades included, with `fetchStream`. The scenario follows
+  `cell_group_websocket.rs`: follower- and leader-owned upgrades, an
+  attachment, tags, an auto-response pair, broadcasts, typed refusals of
+  `accept()` and `accept({polled: true})`, and a cell-dialed session. After a
+  leader move and two renewal rounds, the test stops the leader's voter while
+  it owns a session. Frames continue under the re-elected leader, the lost
+  session receives its 1006 close callback and a reconnect lists only live
+  sessions.
+- V8 and Node run through native ingress, and V8 also through an Axum router
+  that mounts `CellarService`. The `rustfs_` V8 and Node variants form the
+  `javascript-websockets` suite of `tools/multi-raft/cell_groups.py`, which now
+  builds an adapter crate's test target.
+- `AxumApplication` now delegates `uses_raft_primitives` and
+  `raft_event_definitions`.
+
+Results at source `c79b86322`, local only. Each RF3 run held the lab lock. The
+local runs used the default test profile; host load from other agents' builds
+was 5.5–7.0, with 29.5 of 30.7 GB of swap in use.
+
+| Check | Result |
+| --- | --- |
+| `cellar-axum` delegation unit tests | **PASS**: 2/2 |
+| `tools/multi-raft` harness tests | **PASS**: 54/54 |
+| Strict Clippy (`-D warnings --force-warn dead_code`) on `shared_websockets`, `shared_cells` and `cellar-axum` (all targets, all features) | **PASS**, with no warnings in changed files |
+| `cargo format --check`, `cargo check-layout`, docs check | **PASS** |
+| RF3 `javascript_websocket_sessions_survive_leader_moves` (V8, native ingress) | **PASS: 4/4** (both image modes, Quorum and S3) in two runs, 214.1 s and 224.7 s |
+| RF3 `axum_javascript_websocket_sessions_survive_leader_moves` (V8, Axum `CellarService`) | **PASS: 4/4**, 223.4 s |
+| RF3 `node_websocket_sessions_survive_leader_moves` (Node, native ingress) | **PASS: 4/4**, 228.5 s |
+| RF3 `shared_cells` counter, on the generalized harness | **PASS: 4/4** |
+| `rustfs_javascript_websocket_sessions_survive_leader_moves` and `rustfs_node_websocket_sessions_survive_leader_moves` through `cell_groups.py --suite javascript-websockets --keep-going` | **PASS: 4/4** each, 225.5 s and 226.0 s; record status PASSED (`record.json`, SHA-256 `bc2f2b34803c…`), executable SHA-256 `f0ba5f4374f3…` |
+
+The RustFS campaign held the lab lock from 01:52:20Z to 02:00:03Z on
+2026-12-02, at host load 6.0 at its start and 5.2 at its end. It used an owned
+Colima profile, `cellar-multi-raft-js` (3 CPUs, 5 GiB, 10 GiB disk, aarch64,
+kernel 6.8.0-117, Docker 29.5.2), with `COLIMA_HOME` at
+`/Volumes/Workspace/crabbuild-target/cj/c`; a first attempt under `cjsw/c`
+failed before creating the VM because Lima's SSH socket path reached the
+104-character Unix socket limit. One RustFS backend
+(`ghcr.io/rustfs/rustfs@sha256:bffcab0c9d64…`, one CPU and 2 GiB) was prepared
+and probed, then stopped with the VM after the run. The executable was built
+beforehand with the harness's test profile: opt-level 1, debug assertions,
+overflow checks and no debuginfo, with Rust 1.98.1.
+
+Not run: Python, process kills, owner partitions, Axum ingress on real
+RustFS, Linux, CI and the CG17-08 lifecycle matrix.
+
 ### CG-17 shared-group WebSocket sessions, increment 4
 
 This follow-up implements increment 4 of the
