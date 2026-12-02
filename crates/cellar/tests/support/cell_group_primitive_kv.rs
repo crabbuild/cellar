@@ -180,16 +180,27 @@ impl Baseline<'_> {
 
     async fn independent(&self, operation: Value) -> Result<Value> {
         let peer = &self.deployment.slots[(self.slot + 1) % 3];
-        value(
-            call(
-                self.deployment,
-                &peer.public,
-                Path::Native,
-                "KV0",
-                operation,
-            )
-            .await?,
+        let (name, kind) = (
+            operation["name"].as_str().unwrap_or_default().to_owned(),
+            operation["kind"].as_str().unwrap_or_default().to_owned(),
+        );
+        let observed = call(
+            self.deployment,
+            &peer.public,
+            Path::Native,
+            "KV0",
+            operation,
         )
+        .await
+        .and_then(value);
+        observed.with_context(|| {
+            format!(
+                "{} KV {name} (operation {}, read type {kind}) independent read on slot {}",
+                self.path.name(),
+                self.next,
+                peer.index,
+            )
+        })
     }
 
     fn record(
