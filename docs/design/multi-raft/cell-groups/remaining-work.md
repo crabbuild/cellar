@@ -154,7 +154,7 @@ and the infrastructure needed to prove it.
 | 1 | The first checkpoint reserves a receipt slot and the private owner identity for parent settlement. The source reserves the remaining claim, settlement and confirmation slots for each pending child. A target-side sequence seal may add both the sealed original and the maintenance receipt. Recovery also needs room under the byte quota. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
 | 2 | The Docker SQL `retry` campaign passed all 16 configurations on `8c0b576d3`. The `leader` scenario requires standby slots and a physical failure driver. | Repeat the retry slice with the integrated owner, then exercise real leader loss and joined shutdown using the same process, disk and RustFS evidence contracts. Record each failed startup at its original deadline. |
 | 3 | A crash between Docker `Configure` admission and its recorded outcome can leave the backend unable to reopen. The follow-up joins old processes and gates callbacks on the synced `Configure` receipt. The original outcome still needs provider proof, and the container lease and owner lifecycle needs independent voters. | Kill the owner after durable admission and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
-| 4 | Language bindings need V8, Node and CPython coverage through forwarded calls and real RustFS. Lifecycle also needs a typed adapter overload at the shared-group boundary and an outcome that preserves ambiguity after a durable checkpoint. The 1,184 language cells still need inventory and driver entries. | Prove guest expiry, cancellation, overload, leader loss and joined shutdown with park/resume and effect observations. Run the full matrix for guest-owned paths and the three reviewed scenarios for forwarded bindings. |
+| 4 | The rebuilt five-namespace fixture exposes a forwarded Queue delivery failure in all V8 and three configurations each for Node and CPython. Node and CPython also report a handler error in extent/S3. Lifecycle needs a typed adapter overload at the shared-group boundary and an outcome that preserves ambiguity after a durable checkpoint. The 1,184 language cells still need inventory and driver entries. | Use the broker state and callback outcomes to locate the first failed transition. Repeat V8, Node and CPython against RustFS after the native control passes. Prove guest expiry, cancellation, overload, leader loss and joined shutdown. Run the full matrix for guest-owned paths and the three reviewed scenarios for forwarded bindings. |
 | 5 | Formal closure still depends on classifying the remaining compiled exports, the broader native family drivers, CG-13's disaster gate and restoration of prior evidence custody. | A single source passes the reviewed inventory, every required cell and the unchanged prerequisite gates. |
 
 The capacity fix must account for work on both groups. A reservation on the
@@ -175,6 +175,24 @@ before trying the exact child sequence again. Test repeated target outages and
 source leader changes with the ordinary receipt budget full. The target must
 also be able to retire an admitted child sequence under its own capacity
 limits, including when the child request lost its reply.
+
+There are two target states to qualify. A target that already retained an
+exact terminal receipt can potentially prove that receipt using a private
+quorum read, with matching archive coverage at the S3 minimum. Today the
+retirement path allocates a new maintenance command before it examines that
+state. An untouched sequence needs a durable seal so a delayed request can
+never enter. That transition needs space for its receipt and any client row,
+including when a dependent request was delayed before target admission.
+Keep both paths bound to the original target history, command ID, request
+digest, retry horizon and durability minimum. Test full count and byte quotas
+with independent source and target outages before accepting the owner.
+
+Reuse the SQL `retry` campaign's process, disk, public-path and archive
+verification for the physical `leader` scenario. Provision three initial
+voters and a fourth standby with separate disk ownership. Record the leader's
+actual process exit, public quorum behavior, the replacement's catch-up and
+the affected identities' replies and durable state. This supplies one driver
+for subsequent KV and forwarded language cases.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |

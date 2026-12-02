@@ -30,6 +30,7 @@ const CASES: [(&str, bool); 2] = [
 ];
 
 fn qualify(real_rustfs: bool) -> Result<()> {
+    binding_fixture::enable_tracing()?;
     let source = Source::new(include_str!("shared_bindings.py"), "shared_bindings.py")
         .events([EventKind::Fetch, EventKind::Queue, EventKind::Scheduled])
         .cell_events("BindingProbe", [EventKind::Fetch])

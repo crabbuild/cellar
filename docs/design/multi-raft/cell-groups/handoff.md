@@ -260,10 +260,13 @@ lookup and re-execution can resolve an earlier ambiguous result using a
 definite `Interrupted` proof for the original command ID. Dependent retries
 also handle a forwarded `NotLeader` as retryable and preserve a definite
 pre-entry origin refusal. The same-identity fault cases, park and wake with
-RustFS, and the runner campaigns still need evidence. Settlement currently
-allocates an ordinary maintenance receipt and can be starved by exhausted
-receipt or client capacity. A target-side seal may need two receipts, so
-reserving space solely for parent settlement would leave an unresolved child.
+RustFS, and the `leader` runner scenario still need evidence. The first
+checkpoint now reserves a receipt slot and the private owner's client slot.
+Dependent recovery also reserves room for the source claim, settlement and
+confirmation. A failed target attempt retains the original claim receipt and
+its durability proof requirement for the next turn. The host library and
+native RF3 test target type-checked with these changes. A target-side seal may
+still need two ordinary receipts, and recovery must fit the byte quota.
 
 ### Language adapter bindings and services checkpoint
 
@@ -282,13 +285,17 @@ the new leader, and an independent read. `javascript-typed-rpc` and
 `python-typed-rpc` select those real RustFS cases. The V8, Node and CPython
 library feature checks and the typed RPC target check passed. The three typed
 RPC fixtures also passed all twelve native configurations, with three voters
-in one process and the in-memory object store. The binding fixtures still
-refused startup after applying the KV wire and decode budgets. They open five
-namespaces but the node's retained metadata budget covered one. The fixture
-now budgets retained metadata for all five. The original two runs and their
-logs are retained as `native-language-bindings-direct.json` and
-`native-language-adapters-corrected.json`. The five-namespace rerun, RustFS,
-lifecycle qualification and the 1,184-cell hybrid remain open.
+in one process and the in-memory object store. The first binding runs exposed
+insufficient KV wire, decode and retained metadata budgets in the fixture.
+In the corrected five-namespace run, V8 reached the Queue delivery oracle
+in all four native configurations and recorded zero deliveries. Node and
+CPython reached the same failure in three configurations each. Their extent/S3
+profiles returned a handler error on the write and state read, respectively.
+The fixture now captures a broker peek on delivery failure to distinguish
+visible, leased and missing messages, and supports callback tracing. The
+original runs and rebuilt native results are retained in
+`cg17-invocations.qg3t68` on the workspace volume. RustFS, lifecycle and the
+1,184-cell hybrid remain open.
 
 ### Runner verification checkpoint
 

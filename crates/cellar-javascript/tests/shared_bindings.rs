@@ -43,6 +43,7 @@ fn registrations(source: Source) -> Result<Source> {
 }
 
 fn qualify(backend: Backend, real_rustfs: bool) -> Result<()> {
+    binding_fixture::enable_tracing()?;
     let options = Options {
         turn_timeout: Duration::from_secs(2),
         ..Options::default()
