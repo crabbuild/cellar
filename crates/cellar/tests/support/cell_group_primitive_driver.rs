@@ -128,9 +128,7 @@ pub fn check_coverage(driver: &dyn FamilyDriver) -> Result<()> {
 }
 
 fn inventory_paths(entry: &str) -> Result<Vec<Path>> {
-    let path = super::acceptance::repository()
-        .join("docs/design/multi-raft/cell-groups/primitive-inventory.json");
-    let inventory: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let inventory: Value = serde_json::from_slice(evidence::INVENTORY)?;
     inventory["entries"]
         .as_array()
         .context("inventory entries")?

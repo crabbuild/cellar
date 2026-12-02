@@ -72,8 +72,8 @@ fn serve() -> Result<()> {
         .enable_all()
         .build()?;
     let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
-    let (stop, mut stopping) = tokio::sync::watch::channel(false);
-    let server = Arc::new(Mutex::new(None));
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let servers = Arc::new(Mutex::new(Vec::new()));
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
     let host = Host::local(application::deployment()).register(SCRIPT, VERSION, move || {
@@ -95,32 +95,47 @@ fn serve() -> Result<()> {
         }
     };
     let bind = {
-        let (config, domain, server) = (config.clone(), domain.clone(), server.clone());
+        let (config, domain, servers) = (config.clone(), domain.clone(), servers.clone());
         let handle = runtime.handle().clone();
         move |service: cellar::sdk::consensus::RaftCells| async move {
             // The host has started and rooted this boot. The ingress answers
             // 503 until every group is served, which tells the runner it may
             // start the next voter without racing this boot's catalog update.
-            let listener = std::net::TcpListener::bind(config.ingress)?;
-            listener.set_nonblocking(true)?;
-            let router = ingress::router(ingress.clone());
-            let task = handle.spawn(async move {
-                let listener = tokio::net::TcpListener::from_std(listener)?;
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(async move {
-                        let _ = stopping.changed().await;
-                    })
-                    .await
-            });
-            *server
-                .lock()
-                .map_err(|_| anyhow::anyhow!("ingress state poisoned"))? = Some(task);
+            let serve = |address, router: axum::Router| -> Result<()> {
+                let listener = std::net::TcpListener::bind(address)?;
+                listener.set_nonblocking(true)?;
+                let mut stopping = stopping.clone();
+                let task = handle.spawn(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener)?;
+                    axum::serve(listener, router)
+                        .with_graceful_shutdown(async move {
+                            let _ = stopping.changed().await;
+                        })
+                        .await
+                });
+                servers
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("server state poisoned"))?
+                    .push(task);
+                Ok(())
+            };
+            serve(config.ingress, ingress::router(ingress.clone()))?;
             if config.mode == Mode::Managed {
+                *ingress
+                    .startup
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("ingress state poisoned"))? =
+                    Some(service.clone());
                 let declarations = declarations
                     .lock()
                     .map_err(|_| anyhow::anyhow!("startup state poisoned"))?
                     .clone();
-                managed::start(&config, &domain, &service, &declarations).await?;
+                if let Some(admin) = &config.admin {
+                    let operator =
+                        managed::operator(&config, admin, &domain, &service, &declarations).await?;
+                    serve(admin.listen, operator)?;
+                }
+                managed::start(&config, &domain, &service).await?;
             }
             *ingress
                 .cells
@@ -133,18 +148,20 @@ fn serve() -> Result<()> {
         .raft_cells_with_startup(SCRIPT, prepare, bind)?
         .run_until(std::future::pending());
     let _ = stop.send(true);
-    let task = server
-        .lock()
-        .map_err(|_| anyhow::anyhow!("ingress state poisoned"))?
-        .take();
+    let tasks = std::mem::take(
+        &mut *servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("server state poisoned"))?,
+    );
     let joined = runtime.block_on(async {
-        let joined = match task {
-            Some(task) => task
+        let mut joined = Ok(());
+        for task in tasks {
+            let served = task
                 .await
                 .map_err(anyhow::Error::from)
-                .and_then(|served| served.map_err(anyhow::Error::from)),
-            None => Ok(()),
-        };
+                .and_then(|served| served.map_err(anyhow::Error::from));
+            joined = joined.and(served);
+        }
         domain.shutdown().await;
         joined
     });

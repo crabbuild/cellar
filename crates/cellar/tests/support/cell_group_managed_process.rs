@@ -112,6 +112,7 @@ async fn voter(
             scope: RaftFleetNamespaceScope::StoreRoot,
             managed: true,
             image_storage: f.declaration.namespace.image_storage,
+            minimum_durability: f.declaration.namespace.minimum_durability,
             group_directory: Default::default(),
         }],
     };

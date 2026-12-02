@@ -7,7 +7,9 @@
 //! reconciled by sending the same identity again, which replays the original
 //! receipt. `POST
 //! /enroll/{cell}` creates a probe cell, and `GET /observe` reports this
-//! voter's replica of each namespace group.
+//! voter's replica of each namespace group. During managed startup,
+//! `POST /capacity` returns this voter's capacity attestation for the limits
+//! the runner verified.
 use crate::configuration::{Config, Namespace, PROBE, TIMEOUT};
 use axum::{
     extract::{Path, State},
@@ -23,6 +25,10 @@ use subtle::ConstantTimeEq as _;
 
 pub struct Ingress {
     pub cells: Mutex<Option<RaftCells>>,
+    /// The started host, before its groups serve: capacity admission must
+    /// observe every voter before any first group exists.
+    pub startup: Mutex<Option<RaftCells>>,
+    node: NodeId,
     token: Arc<str>,
     durability: Durability,
     slot: usize,
@@ -35,6 +41,8 @@ impl Ingress {
     pub fn new(config: &Config, token: Arc<str>) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             cells: Mutex::new(None),
+            startup: Mutex::new(None),
+            node: config.node(config.slot)?,
             token,
             durability: config.durability()?,
             slot: config.slot,
@@ -49,7 +57,7 @@ impl Ingress {
         }))
     }
 
-    fn service(&self, headers: &HeaderMap) -> Result<RaftCells, Reply> {
+    fn authorized(&self, headers: &HeaderMap) -> Result<(), Reply> {
         let mut values = headers.get_all("authorization").iter();
         let authorized = match (values.next(), values.next()) {
             (Some(value), None) => bool::from(
@@ -59,9 +67,13 @@ impl Ingress {
             ),
             _ => false,
         };
-        if !authorized {
-            return Err(failure(StatusCode::UNAUTHORIZED, "unauthorized", false));
-        }
+        authorized
+            .then_some(())
+            .ok_or_else(|| failure(StatusCode::UNAUTHORIZED, "unauthorized", false))
+    }
+
+    fn service(&self, headers: &HeaderMap) -> Result<RaftCells, Reply> {
+        self.authorized(headers)?;
         match self.cells.lock().ok().and_then(|cells| cells.clone()) {
             Some(service) if !service.is_closed() => Ok(service),
             _ => Err(failure(
@@ -276,11 +288,40 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
     )
 }
 
+async fn capacity(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Json(request): Json<crate::managed::CapacityRequest>,
+) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(service) = ingress.startup.lock().ok().and_then(|cells| cells.clone()) else {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the host is starting",
+            false,
+        );
+    };
+    match crate::managed::attestation(&service, ingress.node, request).await {
+        Ok(attestation) => match serde_json::to_value(attestation) {
+            Ok(value) => (StatusCode::OK, Json(value)),
+            Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string(), false),
+        },
+        Err(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{error:#}"),
+            false,
+        ),
+    }
+}
+
 pub fn router(ingress: Arc<Ingress>) -> Router {
     Router::new()
         .route("/sdk/{cell}/{operation}", post(command))
         .route("/enroll/{cell}", post(enroll))
         .route("/observe", get(observe))
+        .route("/capacity", post(capacity))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(ingress)
 }
