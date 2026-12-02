@@ -36,6 +36,132 @@ The final release requires all profiles marked required in `profiles.json`.
 Container counts alone cannot satisfy the independent-domain profile. Million-cell
 and Q2–Q4 scale claims remain separate larger experiments from the parent roadmap.
 
+## Bounded TLA+ model checking
+
+The [runner](../../../../tools/multi-raft/tla/check.py) checks selected
+[protocol invariants](protocols.md#invariants) and separately reproduces open
+design findings. From the repository root, use Java 17 and
+[TLA+ tools 1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
+The checked jar's SHA-256 is
+`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`.
+
+```sh
+python3 tools/multi-raft/tla/check.py /path/to/tla2tools.jar --strict --output /tmp/cellar-tla-audit
+```
+
+Each case retains the module, effective `Model.cfg` and `tlc.log` in its own
+subdirectory. Omit `--output` for temporary storage. Strict mode exits with
+failure while open gaps reproduce. Without `--strict`, success means the
+regression suite matched expectations, **including the known failures**.
+Both modes fail on unexpected TLC results. `CHECK` requires complete exploration.
+`OPEN GAP` checks a stronger obligation with the current rules and no injected
+fault. `MUTATION` removes a guard to test an oracle. `WITNESS` negates a desired
+state to obtain a trace reaching it. When closing a gap, move its property to
+the current-policy configuration and remove its expected failure from `GAPS`.
+
+### Audit results
+
+On 2026-12-02, TLC 2.19 explored 163,459 distinct states summed across ten
+separate configurations of the design at `f10a22fbf`. All configured baseline
+and candidate properties passed. Four additional current-policy properties
+failed. TLC detected 33 weakened rules and reached 14 requested states.
+The counts below exclude counterexample searches.
+
+| Model and protocol scope | Configurations and distinct states | What the expanded checks exercise |
+| --- | --- | --- |
+| [Durability](../../../../tools/multi-raft/tla/CellGroupDurability.tla), I02–04, I06 | 133,773 | Two independent RF3 logs, two sibling cells and one outside cell. Out-of-order image sync and remote object upload, crash before publication, contiguous root and persisted majority. The S3 oracle independently reconstructs membership in the selected prefix and checks every dependency. It catches a missing sibling and a borrowed index from the other group. |
+| [Transfer](../../../../tools/multi-raft/tla/CellGroupTransfer.tla), I03, I07, I09 | Split 288, merge 368 | Two range slices, stale source addresses, independent seals, one route switch, child activation and preserved receipts. Reclamation now waits for each child's own archive through activation as well as transfer coverage and released reader pins. |
+| [Recovery](../../../../tools/multi-raft/tla/CellGroupRecovery.tla), I06, I11 | Current 376, frozen registry 254 | One resolved publication side, one possible late child tail, three old lineages and launch revocation. Distinct admission, versioned storage request, last verification and directory publication. Both policies preserve S3 effects under the fencing premise. An unarchived Quorum tail can be lost. |
+| [Archive collection](../../../../tools/multi-raft/tla/ArchiveCollection.tla), I07 | Current 81, cursor 388 | Five ordered keys, two scans and one deletion per call. Holds, pending parent, upload completion or abort and generation watermark interleave with mark, list and delayed delete. |
+| [Strong reads](../../../../tools/multi-raft/tla/ReadAuthority.tla), I03, I05, I08, I10 | 27,852 | One delayed read across a term change, joint configuration, source seal or park/wake. Check the pinned prefix, exact target minimum and intersection with every old and incoming majority during joint consensus. A sibling update cannot satisfy the minimum. |
+| [Invocation settlement](../../../../tools/multi-raft/tla/InvocationSettlement.tla), I03, I13 | Current 37, proposed owner 42 | One durable parent checkpoint, child delivery, same-ID retry or absence seal, deadline, continuation loss and a pending final transaction racing interruption. Check child uniqueness and a single terminal outcome. |
+
+### Recovery progress when the archive advances
+
+**P0 · Locked recovery.** `CellGroupRecovery-LateArchiveProgress` pins the child
+seed, locks recovery and admits a newer archive head before the last check.
+All old writers can be fenced while the original request remains locked
+indefinitely. The source retains the fence receipt before checking the exact
+hold again. Exact retry cannot choose a new cut. Dropping stale-cut checks
+loses an acknowledged child effect in the separate `IgnoreLateArchive` mutation.
+[Protocol](protocols.md#zero-quorum-recovery-and-transition-closure) ·
+[Fence confirmation](../../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_fence.rs)
+
+**P0 · Publication race.** The previous model made the head check and directory
+publication atomic. `CellGroupRecovery-LateArchiveCAS` completes a registry
+update between those steps. The model invalidates an earlier write version
+when taking the hold and permits a pending publication to send against the
+new version before permanent fencing. The replacement can publish from an
+older head. The trace violates freshness at publication. S3 preservation
+still holds because the model forbids issuing new S3 success after permanent
+fencing. Runtime reachability depends on whether outstanding storage writes
+can complete after the fence. The directory and registry have separate CAS
+operations. [Registry retry](../../../../crates/cellar/durability/raft/cell_groups/archive/ownership/mod.rs) ·
+[Final checks](../../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_quorum.rs) ·
+[Directory CAS](../../../../crates/cellar/durability/raft/cell_groups/directory/recovery/managed_publication.rs)
+
+The candidate `FrozenRecovery` serializes a durable freeze with publication
+in the archive registry **before** taking the recovery hold. Publication
+retries must respect that freeze. TLC checks freshness and eventual serving
+from the freeze, including a pending upload and an already advanced head.
+Freezing only new senders fails. This candidate needs a protocol for acquiring
+multiple freezes, abandoning or resuming partial acquisition and binding it
+to a durable operator request. Existing stale requests would still need a
+separately authorized successor with reverified cuts and fence evidence.
+
+Reproduce both schedules in the [native disaster harness](../../../../crates/cellar/tests/native_cell_groups_disaster.rs).
+Pause a registry update before fence confirmation and again after the last
+hold check. Record registry versions, directory selection, externally issued
+successes and the restored receipt ledger. Retry after controller restart and
+verify permanent launch refusal and eventual recovery.
+
+### Other progress failures
+
+**P0 · Unfinished parent.** `InvocationSettlement-UnfinishedParent` can remain
+unfinished after continuation loss, deadline and child settlement. Development
+runs already observed ambiguous resends. The proposed receipt owner passes
+conditional progress and uniqueness when the final transaction and interruption
+both check the durable row in apply order. Test leader loss with an outstanding
+final proposal, then retry the original ID and verify checkpoints survive and
+the handler never replays. [Approved design and implementation status](unfinished-invocations.md)
+
+**P1 · Collection starvation.** `ArchiveCollection-StarvedCollection` repeatedly
+lists a protected prefix while later unreachable objects remain. The
+[collector](../../../../crates/cellar/durability/raft/cell_groups/archive/collection.rs)
+starts each call at the same prefix and defaults to 4,096 scans. A stable
+listing suffices. The candidate cursor wraps and re-marks on each pass,
+preserving live dependencies and eventually deleting permanently unreachable
+keys. Test with more protected keys than the scan limit, a lost DELETE reply
+and a collector restart. Real listing order, cursor persistence and unbounded
+concurrent creation need separate qualification.
+
+### Bounds and use in design review
+
+These are finite protocol checks. The models share assumptions and run separately.
+Weak fairness means continuously enabled steps eventually run. Recovery and
+settlement assume reachable authorities, quorums and child targets. The models
+allow intentional idle or refused states. Most configurations disable generic
+deadlock detection and use explicit progress properties where specified.
+
+The write model has one command per cell and a fixed log per group. It assumes
+Raft log agreement and atomic root sync. Duplicate proposal suppression is an
+admission premise. The read model assumes an ordered configuration transition
+and same-context votes, and conservatively requires unchanged authority at
+output. It checks one read through the output gate. Native conformance needs
+delayed replies across membership changes and wake, including whether source
+epochs invalidate every affected pin. [Read cohorts](../../../../crates/cellar/durability/raft/cell_groups/runtime/reads.rs) ·
+[Output checks](../../../../crates/cellar/durability/raft/cell_groups/read_authority.rs)
+
+Open verification work includes elections and conflicting suffixes, joint
+configuration persistence, multiple concurrent commands and receipt pruning,
+full split/merge recovery across registries, storage corruption, physical
+fencing and external effects. Shared-store stalls and physical disk limits
+need load and fault tests. The [lease-stall measurements](progress.md#archive-adoption-reuses-verified-objects--2026-11-30)
+motivate isolating control traffic from archive pressure. Replay counterexamples
+on a single release executable through the [fault schedule](#required-fault-schedule).
+The candidate policies are model experiments. Deployment qualification and
+Rust conformance remain separate obligations.
+
 ## Managed S3 component verification
 
 The managed native target now implements these explicit backend cases:
