@@ -27,10 +27,10 @@ impl Port {
         Ok(Self { container, port })
     }
 
-    /// Connections and WebSockets need a shared-group owner for the socket
-    /// they return, which the socket and WebSocket hosts do not have yet; see
-    /// `container-sessions.md#increment-2-ports`. The ownership check runs
-    /// first; the refusal precedes any provider I/O.
+    /// Connections and WebSockets refuse until the relay's byte stream can open
+    /// behind an invocation-owned socket and the WebSocket host has a
+    /// shared-group owner; see `container-sessions.md#increment-2-ports`. The
+    /// ownership check runs first; the refusal precedes any provider I/O.
     pub(super) fn unsupported(&self, context: &Context) -> anyhow::Error {
         match self.container.check(context) {
             Ok(()) => CommandFailure::UnsupportedCapability.into(),

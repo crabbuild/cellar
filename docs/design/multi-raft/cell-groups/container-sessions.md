@@ -360,15 +360,16 @@ again.
 
 **Connections and WebSockets.** `connect`, `connect_websocket` and
 `upgrade_websocket` still refuse. `Port::connect` returns the ordinary `Socket`,
-and every socket operation passes the event-turn check that refuses in
-shared-group cells: TCP sockets have no shared-group owner until
-[auxiliary increment 4](auxiliary-apis.md#contract), the invocation-owned
-`Context::connect`. The WebSocket host likewise dials its own transport. With
-such an owner, a connection can be a session of the relay: its opening one
-`Execute` mutation, its bytes the session's stdout and stdin, with the custody,
-windows and sequenced writes of [Increment 1](#increment-1-interactive-exec).
-`upgrade_websocket` also hands its socket to a client that can outlive the
-opening invocation, while provider custody ends at the opening deadline; compare
+whose shared-group owner is the invocation since
+[auxiliary increment 4](auxiliary-apis.md#increment-4-tcp-sockets); that owner
+still dials only TCP and TLS. The WebSocket host likewise dials its own
+transport. Behind such an owner, a connection can be a session of the relay, as
+[provider streams behind a socket](auxiliary-apis.md#provider-streams-behind-a-socket)
+describes: its opening one `Execute` mutation, its bytes the session's stdout
+and stdin, with the custody, windows and sequenced writes of
+[Increment 1](#increment-1-interactive-exec). `upgrade_websocket` also hands its
+socket to a client that can outlive the opening invocation, while provider
+custody ends at the opening deadline; compare
 [WebSocket sessions](websocket-sessions.md).
 
 The owning tests are the relay unit tests, the provider-profile test and the RF3

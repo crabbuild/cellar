@@ -219,20 +219,24 @@ the host TCP registry, proves sends, orders operations and closes the ID with
 the invocation. Only the opening is transport-specific: this increment's
 opening dials TCP or TLS and publishes the stream under the ID.
 
-A container port connection, `Port::connect` in the
-[container session design](container-sessions.md#ports), can open a
-relay session instead and publish a stream adapter under the same `Socket`.
-The adapter's writes are session calls with the next per-session sequence, its
-reads are offset reads within the relay's window, and its shutdown and close
-are the session's close and release calls, reusing the custody, windows and
-sequencing of [interactive exec](container-sessions.md#increment-1-interactive-exec).
-The owner's proof precedes each sending call, which is what the provider's
-`ProviderAuthority::before_effect` requires. The provider keeps custody and
-ends it at the opening operation's deadline; the handle still closes with its
-invocation. A write whose reply is lost becomes the socket's write error, which
-refuses later writes, as the session design requires. The registry needs one
-addition: a sibling of `host_tcp::connect_in` that publishes any byte stream
-under the socket's ID. Nothing else in the owner changes.
+A container port connection can open a relay session instead and publish a
+stream adapter under the same `Socket`. The
+[long-lived port session design](container-port-sessions.md#dialed-and-tcp-variants)
+plans this for `Port::connect`, and for `Port::connect_websocket` with a polled
+WebSocket on top. The opening is one `Execute` mutation that starts the
+[port relay](container-sessions.md#increment-2-ports) as a session. The
+adapter's writes are session calls with the next per-session sequence, its reads
+are offset reads within the relay's window, and its shutdown and close are the
+session's close and release calls, reusing the custody, windows and sequencing
+of [interactive exec](container-sessions.md#increment-1-interactive-exec). The
+owner's proof precedes each sending call, which is what the provider's
+`ProviderAuthority::before_effect` requires. The provider's custody ends at the
+opening operation's deadline, and a leader move closes the session; the handle
+still closes with its invocation. A write whose reply is lost becomes the
+socket's write error, which refuses later writes, as the session design
+requires. The registry needs one addition: a sibling of `host_tcp::connect_in`
+that publishes any byte stream under the socket's ID. Nothing else in the owner
+changes.
 
 ## Qualification
 
