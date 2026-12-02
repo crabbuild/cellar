@@ -40,6 +40,13 @@ replacement the successor discovers the pending installation without client
 traffic. [SQLite collector](../../../../crates/cellar/storage/sqlite/filesystem/gc.rs),
 [filesystem maintenance entry point](../../../../crates/cellar/application/filesystem/mod.rs)
 
+The shared-group work invocation enters the retained storage authority and
+proves its claim before collecting. It can drain bounded batches even when the
+application constructor fails on cold activation. Completion clears only its
+own claimed installation, preserving a successor scheduled for remaining debt.
+The cold-constructor fixture observes group publications before its first read
+and then checks reclaimed quota, the surviving file and business state.
+
 Exercise `Storage::delete_all` with linked entries, open pins on unlinked
 inodes and unfinished reclamation in separate cuts. Each call refuses before
 changing business or framework state. After the final pin retires and

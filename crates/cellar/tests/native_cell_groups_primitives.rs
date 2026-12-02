@@ -1216,6 +1216,17 @@ async fn rustfs_axum_event_stream_publication_subscriptions_and_outbox_recover_t
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filesystem_maintenance_runs_without_business_constructor() -> Result<()> {
+    filesystem::qualify_cold_gc(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned RustFS qualification backend"]
+async fn rustfs_filesystem_maintenance_runs_without_business_constructor() -> Result<()> {
+    filesystem::qualify_cold_gc(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn filesystem_transactions_and_descriptors_recover_through_shared_quorum() -> Result<()> {
     filesystem::qualify(false).await
 }

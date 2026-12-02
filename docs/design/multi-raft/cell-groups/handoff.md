@@ -400,11 +400,17 @@ original voter. The joined leader returned `CommandOriginRefused` because the
 standby's startup skipped its configured namespace origin grants. The fixture
 now observes each configured peer's current boot and installs the same explicit
 grants on the standby, including when it restarts as a joined voter.
+The managed materialized/Quorum reruns at `313acc57b` passed all six
+case 14 development cells in real RustFS. Both groups caught up and held the
+replacement membership through a retained restart. The original voter passed
+its forwarded KV list, both families reconciled their exact request identities
+through the joined voter, and SQL resumed the original session bookmark. All
+four processes joined cleanly in each execution. Constrained Docker evidence
+and the other case 14 configurations remain open.
 
-At `313acc57b`, the managed materialized/Quorum exact SQL and KV leader
-drivers passed on native RustFS at occupancy one (six public-path cells).
-Both managed extent/S3 attempts failed at occupancy one. KV reached the Axum
-streamed put and its independent native read exceeded the original 15-second
+Both managed extent/S3 attempts at that source failed at occupancy one.
+KV reached the Axum streamed put and its independent native read exceeded
+the original 15-second
 binding deadline before fault injection. SQL reached minority operation
 refusal after the leader kill, but the fixture reported the pinned read's
 shared dispatch deadline as a typed SQL refusal. The fixture now classifies

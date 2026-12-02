@@ -418,6 +418,171 @@ async fn move_voter(cluster: &ManagedCluster, history: &CellHistory, retry: u64)
     Ok(())
 }
 
+pub async fn qualify_cold_gc(real_rustfs: bool) -> Result<()> {
+    for rooted in [false, true] {
+        for (minimum, case) in [
+            (Durability::Quorum, "filesystem-cold-gc-quorum"),
+            (Durability::S3, "filesystem-cold-gc-s3"),
+        ] {
+            let store = Arc::new(if real_rustfs {
+                catalog_fault::Store::around(rustfs::store(case, rooted)?)
+            } else {
+                catalog_fault::Store::default()
+            });
+            cold_gc(rooted, minimum, store).await.with_context(|| {
+                format!("cold filesystem GC extents={rooted} minimum={minimum:?}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn cold_gc(
+    rooted: bool,
+    minimum: Durability,
+    store: Arc<catalog_fault::Store>,
+) -> Result<()> {
+    const CHUNK: usize = 64 * 1024;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let factories = attempts.clone();
+    let class = RaftClass::new("Counter", 1, [201; 32])?
+        .filesystem(Policy::default())?
+        .initializer([202; 32], |_, transaction| {
+            let storage = transaction.storage()?;
+            let fs = storage.fs()?;
+            fs.write_file("/kept", b"keep")?;
+            fs.write_file("/orphan", &vec![7; 2 * CHUNK])?;
+            fs.unlink("/orphan")?;
+            ensure!(fs.statvfs()?.allocated_bytes == (3 * CHUNK) as u64);
+            storage.put_json("value", &json!("keep"))?;
+            Ok(())
+        })?
+        .query("Usage", [203; 32], |query, _| {
+            let storage = query.storage();
+            let fs = storage.fs()?;
+            let usage = fs.statvfs()?;
+            ensure!(fs.read_file("/kept")? == b"keep");
+            ensure!(storage.get_json("value")? == Some(json!("keep")));
+            Ok(serde_json::to_vec(&(usage.inodes, usage.allocated_bytes))?)
+        })?
+        .json_cell_rpc("Read", [204; 32])?;
+    let application = Arc::new(
+        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
+            class,
+            move |_, _| {
+                factories.fetch_add(1, Ordering::AcqRel);
+                anyhow::bail!("filesystem business constructor is unavailable")
+            },
+        )?,
+    );
+    let options = configuration::options("cold-filesystem-gc");
+    application.validate_configuration(&options)?;
+    let definition = application.resolve_raft_class("Counter")?;
+    let mut fixture =
+        Fixture::with_definition_policies(rooted, vec![(definition, minimum)], application, store)
+            .await?;
+    fixture.configuration = Some(options);
+    fixture.sql_workers = 1;
+    fixture.cell_limits.filesystem.gc_batch_chunks = 1;
+    fixture.effects = Some(RaftEffectOptions {
+        callback_timeout_ms: 5000,
+        ..Default::default()
+    });
+    let domain = fixture.domain.clone();
+    let mut cluster = Box::pin(ManagedCluster::start_with_applications(
+        fixture,
+        &[],
+        ArchiveSetup::Initialized,
+        false,
+        None,
+        FirstGroupSetup::Normal,
+    ))
+    .await?;
+    let work = domain
+        .run(async {
+            let group = cluster.history;
+            let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+            let group = cluster.hosts[leader].group(group)?;
+            let before = group.observe_partition(TIMEOUT).await?;
+            ensure!(before.cells == 0);
+            let history = CellHistory {
+                cluster: cluster.history.cluster,
+                namespace: cluster.history.namespace,
+                cell: CellId::new("Counter:cold-filesystem")?,
+                incarnation: IncarnationId::new([205; 16])?,
+            };
+            let cell = cluster.hosts[leader].cell(history)?;
+            let enrollment = cell
+                .enroll(
+                    CellEnrollmentRequest {
+                        creation: ProposalId::new([206; 16])?,
+                        durability: minimum,
+                    },
+                    TIMEOUT,
+                )
+                .await?;
+            ensure!(enrollment.durability() == minimum);
+            drop(enrollment);
+
+            // Sample group metadata only. One enrollment and three reclamation
+            // batches must publish a new leaf. Each batch removes one chunk or
+            // the now-empty inode and first publishes its independent claim.
+            let target = before.workload.applied_writes + 7;
+            cellar::asyncrt::timeout(Duration::from_secs(20), async {
+                loop {
+                    ensure!(
+                        attempts.load(Ordering::Acquire) == 0,
+                        "filesystem work entered the cold business constructor"
+                    );
+                    let observed = group.observe_partition(TIMEOUT).await?;
+                    if observed.workload.applied_writes >= target {
+                        ensure!(observed.cells == 1);
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("cold filesystem reclamation did not publish its batches")??;
+
+            let usage = cell
+                .query(
+                    ProposalId::new([207; 16])?,
+                    &cell.contract("Usage")?,
+                    Vec::new(),
+                    QueryOptions::default(),
+                )
+                .await?;
+            ensure!(serde_json::from_slice::<(u64, u64)>(&usage.result)? == (2, CHUNK as u64));
+            ensure!(attempts.load(Ordering::Acquire) == 0);
+
+            // Confirm the factory would refuse an actual business command.
+            // This request is issued only after the idle-recovery oracle.
+            let command = CommandOptions {
+                durability: minimum,
+                ..CommandOptions::new(
+                    CommandId::new(ClientId::new([208; 16])?, 1)?,
+                    u64::try_from(cellar::asyncrt::wall_ms())? + 60_000,
+                )
+            };
+            ensure!(cell
+                .command(&cell.contract("Read")?, b"[]".to_vec(), command)
+                .await
+                .is_err());
+            ensure!(attempts.load(Ordering::Acquire) > 0);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(std::convert::identity);
+    let joined =
+        managed_fixture::close_group_nodes(std::mem::take(&mut cluster.nodes), &cluster.hosts)
+            .await;
+    domain.shutdown().await;
+    work?;
+    joined
+}
+
 pub async fn qualify(real_rustfs: bool) -> Result<()> {
     qualify_mode(real_rustfs, false).await
 }
