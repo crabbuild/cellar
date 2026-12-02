@@ -86,6 +86,39 @@ async fn start_named_configuration(
     bindings: Vec<(String, String)>,
     configure: impl FnOnce(&mut NodeConfig, &mut NodeServices, &mut cellar::generation::DeploymentGraph),
 ) -> Result<(Node, String)> {
+    let Prepared {
+        mut config,
+        mut services,
+        mut graph,
+        applications,
+        url,
+    } = prepare_named(path, application, name, classes, bindings).await?;
+    configure(&mut config, &mut services, &mut graph);
+    Ok((
+        Node::start(config, services, graph, applications).await?,
+        url,
+    ))
+}
+
+/// One named host's configuration, services and deployment before it starts.
+#[allow(dead_code)]
+pub struct Prepared {
+    pub config: NodeConfig,
+    pub services: NodeServices,
+    pub graph: cellar::generation::DeploymentGraph,
+    pub applications: CompiledApplications,
+    pub url: String,
+}
+
+/// Prepare a named host for a caller that chooses how its ingress starts.
+#[allow(dead_code)]
+pub async fn prepare_named(
+    path: &Path,
+    application: Arc<dyn Application>,
+    name: &str,
+    classes: Vec<String>,
+    bindings: Vec<(String, String)>,
+) -> Result<Prepared> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -128,7 +161,7 @@ async fn start_named_configuration(
     let executor = tokio::runtime::Handle::current();
     let peer_http = reqwest::Client::new();
     let peer_auth = Arc::new(PeerAuth::new([31; 32], name)?);
-    let mut services = NodeServices {
+    let services = NodeServices {
         wall_clock: None,
         http_client: None,
         host_executor: executor.clone(),
@@ -145,12 +178,14 @@ async fn start_named_configuration(
     let mut graph = fixture::graph("javascript-test", "", classes);
     graph.primary.options.bindings = bindings;
     graph.primary.options.vars = vec![("DOMAIN_MARKER".into(), name.into())];
-    configure(&mut config, &mut services, &mut graph);
     let applications =
         CompiledApplications::default()
             .register("javascript-test", "test", move || Ok(application.clone()))?;
-    Ok((
-        Node::start(config, services, graph, applications).await?,
-        format!("http://{address}"),
-    ))
+    Ok(Prepared {
+        config,
+        services,
+        graph,
+        applications,
+        url: format!("http://{address}"),
+    })
 }

@@ -6,10 +6,11 @@ Purpose: Define how JavaScript and Python cells are declared, admitted, executed
 
 Status: design for CG17-07 and formal cases 1, 10, 13 and 19, proposed on
 2026-12-01. The user accepted every recommendation the same day; see
-[Decisions](#decisions). Increment 1 is implemented; see
-[its status](#increment-1-status). A JavaScript counter cell runs on a shared
-group, but no WebSocket class does until increment 2, the JavaScript path of
-the [WebSocket design](websocket-sessions.md). The
+[Decisions](#decisions). Increments 1 and 2 are implemented; see
+[increment 1](#increment-1-status) and [increment 2](#increment-2-status).
+JavaScript cells, including the JavaScript path of the
+[WebSocket design](websocket-sessions.md), run on shared groups; Python cells
+wait for increment 3. The
 [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)
 schedules JavaScript cells after the work already started that day. No
 increment below qualifies a formal case or a complete primitive family.
@@ -238,9 +239,9 @@ The core already composes applications this way. The container supervision
 wrapper delegates every hook, including `uses_raft_primitives` and
 `raft_event_definitions`
 (`crates/cellar/application/container_supervision/registry.rs:248-330`).
-`AxumApplication` delegates configuration and Raft resolution, but not
-`uses_raft_primitives` (`crates/cellar-axum/application.rs:61-131`); see
-[risks](#risks).
+`AxumApplication` delegated configuration and Raft resolution, but not
+`uses_raft_primitives` (`crates/cellar-axum/application.rs:61-131`); increment
+2 adds that delegation (see [risks](#risks)).
 
 The composition is sound because the factory signature, admission, digests,
 built-in services and cron all run on the Registry's own code paths. Its
@@ -289,11 +290,10 @@ admission only if a third adapter needs the same delegation.
    `crates/cellar/application/consensus/native_ingress.rs:82-88`).
 4. The digest becomes the cell's `route` (`native_cell.rs:923-933`). A dialed
    session refuses without it
-   (`crates/cellar/application/websocket_shared.rs:489-493`). On the unmerged
-   branch `claude/cg17-websocket-prober`, a prober `Lease` wake also returns
-   without effect when the route is missing
-   (`crates/cellar/application/websocket_shared/prober.rs:229-240` on that
-   branch).
+   (`crates/cellar/application/websocket_shared.rs:489-493`). Since #255, a
+   prober `Lease` wake also returns without effect when the route is missing
+   (`crates/cellar/application/websocket_shared/prober.rs:229-240` at
+   `61cbc1aee`).
 5. The schema digest binds the configuration digest (`class.rs:2535-2543`), so
    one namespace serves one admitted configuration.
 
@@ -566,6 +566,42 @@ declarations share V8's checks; Python's RF3 is increment 3), a managed
 namespace provisioned by the native voter command, process loss and real
 RustFS.
 
+### Increment 2 status
+
+Implemented on branch `claude/cg17-js-websockets`:
+
+- `crates/cellar-javascript/tests/shared_websockets.rs` runs the streaming
+  example's `Room` as a shared class. As in the example, the stateless handler
+  forwards every room request, upgrades included, with `fetchStream`, and the
+  cell accepts hibernating, tagged sessions and proves each counted message
+  before its echo. The example's own host stays a Fleet host: a shared class
+  needs a Raft voter host, which increment 6 packages for the runner.
+- The scenario follows `crates/cellar/tests/support/cell_group_websocket.rs`.
+  Sessions upgrade through a follower's and the leader's ingress and use an
+  attachment, tags, an auto-response pair and broadcasts to local and remote
+  owners. `accept()` and `accept({polled: true})` refuse with
+  `UnsupportedCapability/not_committed`, and the cell dials an external
+  server. After a leader move, attachments, broadcasts, the pair, two renewal
+  rounds of auto-response times and the dialed session keep working. The test
+  then stops the leader's voter while it owns a session: frames continue under
+  the re-elected leader, the lost session receives its 1006 close callback,
+  and a reconnect lists only live sessions.
+- Variants: V8 and Node through native ingress, and V8 through an Axum router
+  that mounts `CellarService` (`Node::start_external`), each in both image
+  forms and both minima. The `rustfs_` variants of the two native ones form
+  the `javascript-websockets` suite of `tools/multi-raft/cell_groups.py`,
+  which now builds an adapter crate's test target.
+- `crates/cellar-javascript/tests/support/shared_cluster.rs` takes the class,
+  binding, variables, store and ingress, and stops voters.
+- `AxumApplication` delegates `uses_raft_primitives` and
+  `raft_event_definitions` ([risk 9](#risks)).
+
+Every variant passed in all four configurations, on the local store and on
+real RustFS; the
+[progress record](progress.md#cg-17-javascript-websocket-sessions-language-adapters-increment-2)
+has the runs. Not covered yet: process kills, owner partitions, Axum ingress
+on real RustFS, Python, and the CG17-08 lifecycle matrix.
+
 ## Qualification
 
 - **Native RF3.** Three voters, two groups per node and at least two cells per
@@ -626,11 +662,15 @@ RustFS.
    the runtime. The RF3 test now uses 2 s, as the other native tests do.
 8. **Coverage.** Until decision 6's requirement change lands, CG-17 can be
    accepted with no language cell on a shared group.
-9. **Sibling delegation.** `AxumApplication` does not delegate
+9. **Sibling delegation.** `AxumApplication` did not delegate
    `uses_raft_primitives`. Its default resolves the EventStream class
    (`mod.rs:171-176`), so an Axum application whose delegate has shared cells
-   but owns no stream reports false. The flag routes stateless EventStream calls
+   but owns no stream reported false. The flag routes stateless EventStream calls
    (`native_ingress.rs:19-24`); the effect on such calls is *inferred*.
+   Increment 2 delegates `uses_raft_primitives` and `raft_event_definitions`,
+   with a unit test. The `CellarService` ingress that increment 2 qualifies
+   mounts a node's embedded ingress and does not wrap the application, so it
+   never depended on this delegation.
 
 ## Decisions
 

@@ -47,9 +47,13 @@ class SqlCampaignTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, "")
                 self.assertEqual(argv[0], "cargo")
                 self.assertEqual(argv[argv.index("--test") + 1], target)
+                package, features = cell_groups.ADAPTER_PACKAGES.get(suite, ("cellar", None))
+                self.assertEqual(argv[argv.index("-p") + 1], package)
+                self.assertEqual(argv[argv.index("--features") + 1] if features else None,
+                                 features)
                 selection = argv[argv.index("--") + 1]
                 env = kwargs["env"]
-                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader"):
+                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets"):
                     self.assertEqual(env["CARGO_PROFILE_TEST_OPT_LEVEL"], "1")
                     self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG_ASSERTIONS"], "true")
                     self.assertEqual(env["CARGO_PROFILE_TEST_OVERFLOW_CHECKS"], "true")
@@ -64,7 +68,7 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertEqual("--nocapture" in argv,
                                      selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                                                    "rustfs_queue_four_in_flight_preserves_acknowledged_messages"))
-                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader"):
+                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets"):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
                 if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
@@ -467,6 +471,25 @@ class SharedWorkerLoaderCampaignTests(unittest.TestCase):
 
     def test_preserves_every_failure(self):
         self.campaign("zero", "shared-worker-loader", keep_going=True)
+
+
+class JavaScriptWebSocketCampaignTests(unittest.TestCase):
+    campaign = SqlCampaignTests.campaign
+
+    def test_runs_both_engines_from_the_adapter_crate(self):
+        target, cases, _, _ = cell_groups.SUITES["javascript-websockets"]
+        self.assertEqual(target, "shared_websockets")
+        self.assertEqual(cases, (
+            "rustfs_javascript_websocket_sessions_survive_leader_moves",
+            "rustfs_node_websocket_sessions_survive_leader_moves",
+        ))
+        self.campaign(suite="javascript-websockets")
+
+    def test_refuses_zero_selection(self):
+        self.campaign("zero", "javascript-websockets")
+
+    def test_preserves_every_failure(self):
+        self.campaign("zero", "javascript-websockets", keep_going=True)
 
 
 class CacheEvidenceTests(unittest.TestCase):
