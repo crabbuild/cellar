@@ -80,7 +80,7 @@ pub async fn provision(
 
 /// Host resources for one statically configured voter.
 pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<NativeRaftCells> {
-    let mut peers = (0..3)
+    let mut peers = (0..config.voters.len())
         .map(|index| config.peer(index))
         .collect::<Result<Vec<_>>>()?;
     peers[config.slot].label = native.node;
@@ -126,7 +126,11 @@ pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<Nati
         )?);
         groups.push(RaftGroupAssignment {
             history: selected.group()?,
-            placement: RaftGroupPlacement::Replica,
+            placement: if config.standby() {
+                RaftGroupPlacement::QueryRouter
+            } else {
+                RaftGroupPlacement::Replica
+            },
         });
         for peer in &remote {
             query_origins.push(NamespaceQueryOrigin {

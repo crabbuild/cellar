@@ -99,8 +99,11 @@ pub struct Config {
     /// Set on the one managed voter that serves the fleet operator API.
     #[serde(default)]
     pub admin: Option<Admin>,
+    /// Initial voters appear first, followed by the optional standby.
     pub voters: Vec<Voter>,
 }
+
+pub const INITIAL_VOTERS: usize = 3;
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -109,8 +112,9 @@ impl Config {
         let config: Self = serde_json::from_slice(&bytes)?;
         ensure!(config.format == 1, "unsupported configuration format");
         ensure!(
-            config.voters.len() == 3 && config.slot < 3,
-            "exactly three voter slots required"
+            (INITIAL_VOTERS..=INITIAL_VOTERS + 1).contains(&config.voters.len())
+                && config.slot < config.voters.len(),
+            "three initial voters and at most one standby required"
         );
         config.image_storage()?;
         config.durability()?;
@@ -130,6 +134,10 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let path = std::env::var_os(ENV).with_context(|| format!("set {ENV}"))?;
         Self::load(Path::new(&path))
+    }
+
+    pub fn standby(&self) -> bool {
+        self.slot >= INITIAL_VOTERS
     }
 
     pub fn image_storage(&self) -> Result<RaftImageStorage> {
@@ -349,7 +357,7 @@ impl Namespace {
                 Self::Probe => [12; 16],
                 Self::Sql => [13; 16],
             })?,
-            voters: (0..3)
+            voters: (0..INITIAL_VOTERS)
                 .map(|index| {
                     Ok(InitialMember {
                         node: config.node(index)?,

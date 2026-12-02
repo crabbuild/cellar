@@ -38,8 +38,8 @@ from primitive_lab import Development, RunnerError, redact, require, write_json
 ROOT = coverage.ROOT
 
 TEST = "native_cell_groups_primitives"
-# Process slots and initial voters per scenario. Every slot exists, with its
-# process identity, before the test starts.
+# Process slots and initial voters per scenario. A standby has an observed
+# container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3)}
 # The deployment axes every cell of an execution shares, plus the batched
@@ -225,7 +225,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
     slots, initial = SLOTS[planned["scenario"]]
-    require(slots == initial, "The runner starts every slot before the test; standby slots are not delivered")
+    require(slots == initial, f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,

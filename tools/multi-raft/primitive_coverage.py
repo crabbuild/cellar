@@ -47,6 +47,7 @@ SCENARIOS = {
     "shutdown": ("primitives_cancellation_capacity_and_joined_shutdown",
                  {"request-cancelled", "capacity-refused", "owner-revoked", "joined-close", "obligations-resumed"}),
 }
+LEADER_FAULT_ORDER = ("leader-killed", "quorum-refused", "follower-caught-up", "voter-replaced", "retained-restart")
 ROLES = {"application", "voter", "cli", "test"}
 # Only constrained Docker voters are evidence. Development runs execute the same
 # drivers against unconstrained native processes to check flow and shape.
@@ -370,6 +371,7 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     events = observation["events"]
     require(isinstance(events, list) and len(events) <= 16384, "Invalid observed fault schedule")
     seen, erased, fenced = set(), set(), set()
+    leader_faults = []
     previous = 0
     for event in events:
         fields(event, "sequence kind subjects", "fault event")
@@ -384,8 +386,15 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             erased |= subjects
         if event["kind"] == "old-writers-fenced":
             fenced |= subjects
+        if event["kind"] in LEADER_FAULT_ORDER:
+            leader_faults.append(event["kind"])
+        if event["kind"] == "voter-replaced":
+            require(subjects <= voters, "Replacement names an unobserved process")
+            replacement_standby(subjects, source_voters)
         seen.add(event["kind"])
     require(faults <= seen, f"Missing physical fault observations: {sorted(faults - seen)}")
+    if set(LEADER_FAULT_ORDER) <= faults:
+        require(tuple(leader_faults) == LEADER_FAULT_ORDER, "Physical leader faults ran in the wrong order")
     if "voter-disk-erased" in faults:
         require(source_voters <= erased and source_voters <= fenced,
                 "Disaster observation omits source voter fence/disk erasure")
@@ -525,12 +534,12 @@ JOURNAL_RULES = {
     "quorum-refused": ("all", ((("container", "die", None, None),), (("network", "disconnect", None, None),))),
     "follower-caught-up": ("all", ((("container", "start", None, None),), (("network", "connect", None, None),))),
     "retained-restart": ("all", ((("container", "start", None, None),),)),
-    "voter-replaced": ("any", ((("container", "start", None, None),),)),
     "old-writers-fenced": ("all", ((("container", "destroy", None, None),),)),
     "joined-close": ("all", ((("container", "die", "exitCode", {"0"}),),)),
 }
 # The execution's RustFS container carries this role label.
 ROLE_LABEL = "io.cellar.primitive.role"
+SLOT_ROLE_LABEL = "io.cellar.primitive.slot-role"
 RUSTFS_RULES = {"rustfs-unavailable": "die", "rustfs-returned": "start"}
 
 
@@ -566,6 +575,14 @@ def journal_match(entries, start, steps, subject=None):
     return position
 
 
+def replacement_standby(subjects, source_voters):
+    subjects = set(subjects)
+    standby = subjects - source_voters
+    require(len(subjects) == 2 and len(standby) == 1,
+            "Replacement must name one initial voter and one standby")
+    return next(iter(standby))
+
+
 def check_journal(entries, observation):
     """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
     voters = {process["id"] for process in observation["processes"]}
@@ -575,6 +592,14 @@ def check_journal(entries, observation):
         if kind in RUSTFS_RULES:
             end = journal_match(entries, cursor, (("container", RUSTFS_RULES[kind], None, None),))
             require(end is not None, f"Docker journal lacks {kind} after the preceding fault")
+            cursor = end
+            continue
+        if kind == "voter-replaced":
+            source_voters = {voter for group in observation["groups"] for voter in group["voters"]}
+            standby = replacement_standby(event["subjects"], source_voters)
+            require(standby in voters, "Replacement names an unobserved standby")
+            end = journal_match(entries, cursor, (("container", "start", SLOT_ROLE_LABEL, {"standby"}),), standby)
+            require(end is not None, "Docker journal lacks voter-replaced standby start after the preceding fault")
             cursor = end
             continue
         if kind not in JOURNAL_RULES:

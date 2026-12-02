@@ -205,15 +205,16 @@ impl Plan {
         validate_shared(&self.source_revision, &self.binaries, &self.processes)?;
         let processes: BTreeSet<_> = self.processes.iter().map(|p| p.id.as_str()).collect();
         let mut slots = BTreeSet::new();
+        let mut assigned = BTreeSet::new();
         for slot in &self.slots {
             ensure!(
-                slots.insert(slot.slot) && processes.contains(slot.process.as_str()),
+                slots.insert(slot.slot) && assigned.insert(slot.process.as_str()),
                 "plan slot {} repeats or names an unlisted process",
                 slot.slot
             );
         }
         ensure!(
-            slots.len() == processes.len(),
+            assigned == processes,
             "every planned process needs exactly one slot"
         );
         ensure!(!self.cells.is_empty(), "primitive plan names no cells");

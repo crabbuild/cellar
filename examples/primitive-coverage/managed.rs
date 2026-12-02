@@ -54,8 +54,7 @@ fn physical_host() -> Result<IncarnationId> {
     Ok(IncarnationId::new(digest[..16].try_into()?)?)
 }
 
-/// Declare the fleet, both namespaces and the three nodes. Runs once, before
-/// any voter starts.
+/// Declare the fleet, both namespaces and all allocated nodes before startup.
 pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
@@ -319,6 +318,10 @@ pub async fn operator(
 /// voter, then grant each peer its explicit namespace origins after observing
 /// that peer's current boot.
 pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCells) -> Result<()> {
+    if config.standby() {
+        // The operator grants membership only after this empty boot has rooted.
+        return Ok(());
+    }
     let cluster = crate::configuration::cluster()?;
     let deadline = Instant::now() + PROVISIONING;
     for namespace in Namespace::ALL {
@@ -345,7 +348,7 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
         );
     }
     let revision = config.fleet(domain)?.read(TIMEOUT).await?.revision();
-    for peer in (0..3).filter(|peer| *peer != config.slot) {
+    for peer in (0..crate::configuration::INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
         let node = config.node(peer)?;
         inspect(service, node, revision).await?;
         for namespace in Namespace::ALL {

@@ -15,6 +15,15 @@ import unittest.mock
 import primitive_coverage as coverage
 
 
+def leader_events(processes):
+    leader, follower, _, standby = processes
+    schedule = [("leader-killed", [leader]), ("quorum-refused", [leader, follower]),
+                ("follower-caught-up", [follower]), ("voter-replaced", [leader, standby]),
+                ("retained-restart", [leader])]
+    return [{"sequence": sequence, "kind": kind, "subjects": subjects}
+            for sequence, (kind, subjects) in enumerate(schedule, 1)]
+
+
 class CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -48,21 +57,23 @@ class CoverageTests(unittest.TestCase):
         cls.payload = cls.put("payload.bin", b"known restored bytes")
         for index, (cell, (entry, scenario, case, config, faults)) in enumerate(cls.expected.items()):
             binaries = cls.binaries[config["feature"]]
-            process_ids = [f"{n:064x}" for n in range(1, 6)]
+            process_ids = [f"{n:064x}" for n in range(1, 5 if scenario == "leader" else 6)]
+            range_b_voters = process_ids[:3] if scenario == "leader" else process_ids[2:]
             raft = config["backend"] == "cell-group-raft"
             header = {"format": 1, "source_revision": cls.revision, "case": case, "configuration": config}
             observations = {
                 **header, "platform": "docker",
                 "binaries": {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
                 "groups": [{"history": "range-a/initial", "voters": process_ids[:3], "cells": config["occupancy"]},
-                           {"history": "range-b/initial", "voters": process_ids[2:], "cells": config["occupancy"]}]
+                           {"history": "range-b/initial", "voters": range_b_voters, "cells": config["occupancy"]}]
                 if raft else [],
                 "processes": [{"id": ident, "disk": f"disk-{ident}", "cgroup": f"cgroup-{ident}",
                                "cpu_millis": 1000, "memory_bytes": 3 * 1024**3,
                                "voter_sha256": binaries["voter"]["artifact"]["sha256"]}
                               for ident in process_ids] if raft else [],
-                "events": [{"sequence": number, "kind": kind, "subjects": process_ids}
-                           for number, kind in enumerate(sorted(faults), 1)],
+                "events": leader_events(process_ids) if scenario == "leader" else
+                [{"sequence": number, "kind": kind, "subjects": process_ids}
+                 for number, kind in enumerate(sorted(faults), 1)],
             }
             records = []
             for number, symbol in enumerate(entry["symbols"]):
@@ -99,6 +110,9 @@ class CoverageTests(unittest.TestCase):
             if fault in coverage.RUSTFS_RULES:
                 events.append({"Type": "container", "Action": coverage.RUSTFS_RULES[fault],
                                "Actor": {"ID": "b" * 64, "Attributes": {coverage.ROLE_LABEL: "rustfs"}}})
+            elif fault == "voter-replaced":
+                events.append({"Type": "container", "Action": "start", "Actor": {
+                    "ID": event["subjects"][1], "Attributes": {coverage.SLOT_ROLE_LABEL: "standby"}}})
             elif fault in coverage.JOURNAL_RULES:
                 _, alternatives = coverage.JOURNAL_RULES[fault]
                 for subject in event["subjects"]:
@@ -719,10 +733,9 @@ class RunCheckTests(unittest.TestCase):
         header = {"format": 1, "source_revision": self.revision, "case": case, "configuration": self.config}
         self.observations = {**header, "platform": "docker", "binaries": self.context["binaries"],
                              "processes": processes,
-                             "groups": [{"history": "range-a", "voters": ids[:3], "cells": self.config["occupancy"]},
-                                        {"history": "range-b", "voters": ids[1:], "cells": self.config["occupancy"]}],
-                             "events": [{"sequence": n, "kind": kind, "subjects": ids[:1]}
-                                        for n, kind in enumerate(sorted(faults), 1)]}
+                             "groups": [{"history": history, "voters": ids[:3], "cells": self.config["occupancy"]}
+                                        for history in ("range-a", "range-b")],
+                             "events": leader_events(ids)}
         # Docker's own record of each physical fault, in the observed order.
         self.journal = [line for event in self.observations["events"] for subject in event["subjects"]
                         for line in self.actions(event["kind"], subject)]
@@ -747,12 +760,14 @@ class RunCheckTests(unittest.TestCase):
                            "time": 1, "timeNano": 1})
 
     def actions(self, fault, subject):
+        if fault == "voter-replaced":
+            standby = self.observations["processes"][3]["id"]
+            return [self.event("container", "start", subject, **{coverage.SLOT_ROLE_LABEL: "standby"})] if subject == standby else []
         canonical = {
             "follower-caught-up": [("container", "start", {})],
             "leader-killed": [("container", "kill", {"signal": "9"}), ("container", "die", {"exitCode": "137"})],
             "quorum-refused": [("network", "disconnect", {})],
             "retained-restart": [("container", "start", {})],
-            "voter-replaced": [("container", "start", {})],
         }
         return [self.event(kind, action, subject, **attributes)
                 for kind, action, attributes in canonical.get(fault, [])]
@@ -835,6 +850,23 @@ class RunCheckTests(unittest.TestCase):
                                         and json.loads(line)["Action"] == "start"))
         self.journal.insert(1, restart)
         with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks"):
+            self.check()
+
+    def test_a_retained_voter_restart_cannot_substitute_for_standby_start(self):
+        standby = self.observations["processes"][3]["id"]
+        leader = self.observations["processes"][0]["id"]
+        index = next(i for i, line in enumerate(self.journal) if json.loads(line)["Actor"]["ID"] == standby)
+        self.journal[index] = self.event("container", "start", leader, **{coverage.SLOT_ROLE_LABEL: "standby"})
+        with self.assertRaisesRegex(coverage.CoverageError, "voter-replaced standby start"):
+            self.check()
+        self.journal[index] = self.event("container", "start", standby, **{coverage.SLOT_ROLE_LABEL: "voter"})
+        with self.assertRaisesRegex(coverage.CoverageError, "voter-replaced standby start"):
+            self.check()
+
+    def test_replacement_cannot_claim_two_initial_voters(self):
+        replacement = next(event for event in self.observations["events"] if event["kind"] == "voter-replaced")
+        replacement["subjects"] = [process["id"] for process in self.observations["processes"][:2]]
+        with self.assertRaisesRegex(coverage.CoverageError, "one initial voter and one standby"):
             self.check()
 
     def test_development_run_is_never_evidence(self):

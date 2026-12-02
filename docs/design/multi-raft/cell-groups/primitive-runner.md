@@ -118,6 +118,13 @@ The plan names every process, so every slot that a scenario uses exists before
 the test starts. The runner starts the initial voters. The driver starts the
 others through the lab handle, which checks their effective limits the same way.
 
+The Docker launcher measures a standby in its own container with the daemon
+gated. The shell joins on SIGTERM after the launcher reads the effective
+cgroup limits. The launcher arms the daemon after confirming a clean exit.
+The standby keeps that container identity and disk for the driver's later
+start. Managed first groups and unmanaged birth records name the three
+initial voters.
+
 | Scenario | Slots | Initial voters |
 | --- | --- | --- |
 | `retry` | 3 voters | 3 |
@@ -288,7 +295,7 @@ test support, `cell_group_primitive_lab.rs`, loads the plan. It offers `kill`,
 | `leader-killed` | Move the cell's group leaders to one slot, then `kill` it | Process ID | `kill` with signal 9, then `die` with exit code 137 |
 | `quorum-refused` | `disconnect` or `kill` a second voter. Minority writes and strong reads refuse. | The unavailable process IDs | `disconnect` or `die` of each |
 | `follower-caught-up` | `connect` or `start` it again. Its applied index reaches the commit index. | Process ID | `connect` or `start` |
-| `voter-replaced` | Replace a member with the standby through the public membership API | Both process IDs | `start` of either, in practice the standby |
+| `voter-replaced` | Replace a member with the standby through the public membership API | The removed voter and the standby | `start` of the observed container labelled `io.cellar.primitive.slot-role=standby` |
 | `retained-restart` | `start` the same container on its retained disk | Process ID | `start` |
 | `rustfs-unavailable`, `rustfs-returned` | `stop`, then `start`, the execution's RustFS container | RustFS | `die`, then `start`, of the container labelled `io.cellar.primitive.role=rustfs` |
 | `old-writers-fenced` | Revoke the source generation, remove its containers and probe restarts through the [CG-13 launcher](../../../../tools/multi-raft/group_fence.py) | Every source process ID | `destroy` of each |

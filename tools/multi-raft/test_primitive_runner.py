@@ -314,6 +314,47 @@ class DockerContractTests(unittest.TestCase):
             self.assertNotIn(secret, " ".join(options))
         self.assertEqual(environment["AWS_SECRET_ACCESS_KEY"], platform.secrets["secret"])
 
+    def test_standby_is_measured_and_stopped_before_its_daemon_is_armed(self):
+        actions = []
+        container = self.CONTAINER
+        limits = self.LIMITS
+
+        class Lab:
+            def docker(self, *args, environment=None, timeout=600):
+                actions.append(args)
+                if args[0] == "inspect":
+                    return "123" if args[2] == "{{.State.Pid}}" else "false 0"
+                return container
+
+            def run(self, script, timeout=900):
+                actions.append(script)
+                if "/proc/123/cgroup" in script:
+                    return "\n".join([f"/system.slice/docker-{container}.scope",
+                                      *(f"{name} {value}" for name, value in limits.items())])
+                return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = docker.Docker(Lab(), "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
+                                     {"image": "materialized", "minimum": "s3"}, "sql-binding-leader-mms1-1")
+            platform.prefix, platform.network_name, platform.bucket, platform.user = "10.231.7", "n", "b", "501:20"
+            standby = {"slot": 3, "role": "standby", "disk": "/guest/slot-3", "identity": {"label": "primitive-3"}}
+            platform.create(standby)
+            process = platform.observe_standby(standby, "1" * 64)
+
+        create, unarmed, start, ready, pid, cgroup, stop, stopped, arm = actions
+        self.assertIn(f"{docker.SLOT_ROLE}=standby", create)
+        self.assertEqual(create[create.index("--entrypoint") + 1], "/bin/sh")
+        self.assertIn("sleep infinity &", create[create.index("-c") + 1])
+        self.assertEqual(unarmed, "test ! -e /guest/slot-3/start-voter && test ! -e /guest/slot-3/start-voter.measuring")
+        self.assertEqual(start, ("start", container))
+        self.assertIn("while [ ! -f /guest/slot-3/start-voter.measuring ]", ready)
+        self.assertEqual(pid, ("inspect", "--format", "{{.State.Pid}}", container))
+        self.assertIn("/proc/123/cgroup", cgroup)
+        self.assertEqual(stop, ("stop", "--time", "5", container))
+        self.assertIn("{{.State.Running}} {{.State.ExitCode}}", stopped)
+        self.assertEqual(arm, "test ! -e /guest/slot-3/start-voter.measuring && umask 077 && touch /guest/slot-3/start-voter")
+        self.assertEqual(process["cgroup"], f"/system.slice/docker-{container}.scope")
+
 
 class AssemblyTests(unittest.TestCase):
     def test_the_report_cites_one_passing_docker_run_per_cell(self):

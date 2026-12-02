@@ -28,10 +28,23 @@ from primitive_lab import (CPU_MILLIS, GIB, MEMORY_BYTES, RESTARTS, TLS, Operato
 
 LABEL = "io.cellar.primitive.run"
 ROLE = "io.cellar.primitive.role"
+SLOT_ROLE = "io.cellar.primitive.slot-role"
 RUSTFS_IMAGE = ("ghcr.io/rustfs/rustfs@sha256:"
                 "bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858")
 BINARIES = {"voter": "cellar-primitive-coverage", "cli": "cellar", "test": "native_cell_groups_primitives"}
 MANIFEST = "primitive-source.sha256"
+STANDBY_ENTRYPOINT = '''
+if [ ! -f "$CELLAR_PRIMITIVE_STANDBY_FLAG" ]; then
+    ready="$CELLAR_PRIMITIVE_STANDBY_FLAG.measuring"
+    sleep infinity &
+    child=$!
+    trap 'kill "$child"; wait "$child" 2>/dev/null; rm -f "$ready"; exit 0' TERM INT
+    : > "$ready" || exit 1
+    wait "$child"
+    exit $?
+fi
+exec /usr/local/bin/cellar-primitive-coverage "$@"
+'''
 
 
 def docker_process(container, disk, cgroup, limits, voter_sha256):
@@ -233,6 +246,7 @@ class Docker:
                        "CELLAR_PRIMITIVE_COVERAGE": f"{disk}/config.json", "RUST_LOG": self.log,
                        "CELLAR_NODE": voter["identity"]["label"], "CELLAR_TOKIO_THREADS": "2",
                        "CELLAR_SHUTDOWN_TOTAL_MS": "10000", "CELLAR_SHUTDOWN_REPORT_JSON": "1"}
+        role = voter.get("role", "voter")
         arguments = ["create", "--name", f"cprim-{self.ident}-slot-{slot}", *self.labels, "--label", f"{ROLE}=voter",
                      "--label", f"io.cellar.primitive.slot={slot}", "--network", self.network_name,
                      "--ip", f"{self.prefix}.{10 + slot}", "--restart", "no", "--cpus", "1",
@@ -241,9 +255,16 @@ class Docker:
                      "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728", "--user", self.user,
                      "--log-driver", "local", "--log-opt", "max-size=8m", "--log-opt", "max-file=2",
                      "--mount", f"type=bind,src={disk},dst={disk}"]
+        arguments += ["--label", f"{SLOT_ROLE}={role}"]
+        if role == "standby":
+            environment["CELLAR_PRIMITIVE_STANDBY_FLAG"] = f"{disk}/start-voter"
+            arguments += ["--entrypoint", "/bin/sh"]
         for key in environment:
             arguments += ["--env", key]
-        arguments += [self.image, "--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
+        arguments.append(self.image)
+        if role == "standby":
+            arguments += ["-c", STANDBY_ENTRYPOINT, "cellar-primitive-standby"]
+        arguments += ["--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
                       "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
                       "--endpoint", f"http://{self.prefix}.2:9000", "--region", "us-east-1"]
         voter["container"] = self.lab.docker(*arguments, environment=environment)
@@ -280,6 +301,7 @@ done'''
         """The slot's process record, from the guest's view of its cgroup."""
         container = voter["container"]
         pid = self.lab.docker("inspect", "--format", "{{.State.Pid}}", container)
+        require(pid.isdigit() and int(pid) > 0, f"slot {voter['slot']} has no live container process")
         lines = self.lab.run(f'''cgroup=$(sed -n 's/^0:://p' /proc/{int(pid)}/cgroup)
 echo "$cgroup"
 for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(cat /sys/fs/cgroup$cgroup/$name)"; done''').splitlines()
@@ -317,29 +339,62 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
                      f"http://{self.address(index, 'ingress')}/capacity <<'BODY'\n{body}\nBODY\n", timeout=120)
         return path
 
-    def deploy(self, slots, voter_sha256, execution, timeout=600):
+    def observe_standby(self, voter, voter_sha256):
+        """Measure the container before arming its daemon for a later Docker start."""
+        container = voter["container"]
+        flag = shlex.quote(f"{voter['disk']}/start-voter")
+        ready = shlex.quote(f"{voter['disk']}/start-voter.measuring")
+        self.lab.run(f"test ! -e {flag} && test ! -e {ready}")
+        self.lab.docker("start", container)
+        try:
+            self.lab.run(f'''deadline=$(( $(date +%s) + 10 ))
+while [ ! -f {ready} ]; do
+    [ "$(date +%s)" -lt "$deadline" ] || exit 1
+    sleep 0.1
+done''', timeout=20)
+            process = self.identity(voter, voter_sha256)
+        finally:
+            self.lab.docker("stop", "--time", "5", container)
+        require(self.lab.docker("inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}",
+                                container) == "false 0",
+                f"standby slot {voter['slot']} did not join after measurement")
+        self.lab.run(f"test ! -e {ready} && umask 077 && touch {flag}")
+        return process
+
+    def deploy(self, slots, voter_sha256, execution, timeout=600, *, initial_voters=3):
+        require(initial_voters == 3 and slots in (3, 4), "Expected three initial voters and at most one standby")
         self.journal()
         self.network()
         store = self.start_rustfs()
         self.configure(slots, store)
         self.provision()
+        initial = self.voters[:initial_voters]
+        standby = self.voters[initial_voters:]
+        for voter in initial:
+            voter["role"] = "voter"
+        for voter in standby:
+            voter["role"] = "standby"
         for voter in self.voters:
             self.create(voter)
+        for voter in standby:
+            voter["process"] = self.observe_standby(voter, voter_sha256)
         started = time.monotonic()
-        for voter in self.voters:
+        for voter in initial:
             self.lab.docker("start", voter["container"])
             self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=False)
-        for voter in self.voters:
+        for voter in initial:
             voter["process"] = self.identity(voter, voter_sha256)
         if self.mode == "managed":
             Operator(self.execute, self.put, f"http://{self.address(0, 'admin')}", self.secrets["token"]).provision(
-                [voter["identity"]["node"] for voter in self.voters], self.capacity)
-        for voter in self.voters:
+                [voter["identity"]["node"] for voter in initial], self.capacity)
+        for voter in initial:
             self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
         # A retained restart keeps the container, disk and cgroup; read the
         # record again in case startup restarted a voter.
-        processes = [self.identity(voter, voter_sha256) for voter in self.voters]
-        records = [{"slot": voter["slot"], "role": "voter", "process": process["id"], "endpoints": {
+        for voter in initial:
+            voter["process"] = self.identity(voter, voter_sha256)
+        processes = [voter["process"] for voter in self.voters]
+        records = [{"slot": voter["slot"], "role": voter["role"], "process": process["id"], "endpoints": {
             "public": f"http://{self.address(voter['slot'], 'public')}",
             "command": f"http://{self.address(voter['slot'], 'ingress')}",
             "observation": f"http://{self.address(voter['slot'], 'ingress')}/observe",

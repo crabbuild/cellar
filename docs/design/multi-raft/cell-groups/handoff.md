@@ -267,9 +267,10 @@ confirmation. A failed target attempt retains the original claim receipt and
 its durability proof requirement for the next turn. The host library and
 native RF3 test target type-checked with the source-side changes. The target
 can prove an existing terminal receipt with a private linearizable read and
-archive coverage at the S3 minimum. A seal for
-an untouched sequence may still need two ordinary receipts, and recovery
-must fit the byte quota.
+archive coverage at the S3 minimum. A seal for an untouched sequence may
+still need two ordinary receipts, and recovery must fit the byte quota. The
+four focused source claim and recovery tests passed. The target read and wire
+rejection tests are queued.
 
 ### Language adapter bindings and services checkpoint
 
@@ -297,8 +298,9 @@ profiles returned a handler error on the write and state read, respectively.
 The fixture now captures a broker peek on delivery failure to distinguish
 visible, leased and missing messages, and supports callback tracing. The
 original runs and rebuilt native results are retained in
-`cg17-invocations.qg3t68` on the workspace volume. RustFS, lifecycle and the
-1,184-cell hybrid remain open.
+`cg17-invocations.qg3t68` on the workspace volume. The JavaScript and Python
+binding targets type-checked with their failure diagnostics. RustFS, lifecycle
+and the 1,184-cell hybrid remain open.
 
 ### Runner verification checkpoint
 
@@ -318,6 +320,15 @@ has diagnostic status, and the formal CG-17 count remains 0/32. The recorded
 image predates the receipt capacity follow-ups. The pilot, full report, build
 output and journals are under `cg17-sql-docker.3etAGTiP` on the workspace
 volume. Colima `cellar-multi-raft-p` stopped and released the lab lock.
+
+The Docker launcher now records a fourth, stopped standby. The lab smoke
+used the pinned `8c0b576d3` image and verified one CPU, 3 GiB with swap
+disabled, a clean measurement exit and a later daemon start on the same
+container. The daemon reached its configuration check with an empty disk.
+The smoke used no Raft group. The record and ordered Docker journal are under
+`cg17-standby.zncm9tkm` on the workspace volume. The verifier requires the
+replacement standby's labelled start after the follower has caught up. The
+`leader` workload still needs its fault and membership driver.
 
 ### Remaining work, in the user's order
 
