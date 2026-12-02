@@ -574,6 +574,14 @@ resolve before its runs can pass reliably:
   This still needs a loaded run. Initial catalog provisioning and expired
   node leases require their own reconciliation.
 
+For a streamed KV get that falls back to the command path, diagnose the target
+with `--voter-log 'warn,cellar::raft::sql_ingress=debug,cellar::raft::kv_payload=debug,cellar::raft::sql_publish=trace,cellar::raft::group_archive=debug'`.
+The KV payload markers share the target command ID. They separate the
+checkpoint before protection, object-store pin entry and return, and the
+resumed writer's confirmed dependency. Compare the final command result with
+archive publication to identify a remaining proof wait. Keep the original
+stateless request deadline and durable pin protocol.
+
 The local managed extent/Quorum SQL retry run reached the case without voter
 restarts. The independent state read caught that the lost SDK HTTP 200 had
 recorded a typed SQL refusal. The voter now returns HTTP 422 with the original
