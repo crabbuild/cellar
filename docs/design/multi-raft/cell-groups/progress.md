@@ -32,6 +32,73 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group TCP sockets, auxiliary increment 4
+
+Source: branch `claude/cg17-tcp-sockets` at `bfd0dac28`: the increment's commit
+`3a79010a5`, a merge of main `fdd0ba897` (#262 to #264, #266 and #267) and a
+follow-up that ties the socket seam to the accepted
+[port session design](container-port-sessions.md#dialed-and-tcp-variants).
+This delivers increment 4 of the
+[auxiliary API design](auxiliary-apis.md#increment-4-tcp-sockets). **It is a
+component delivery toward formal case 12, not acceptance of that case or of any
+family.**
+
+- `Context::connect` works in shared-group cells. The invocation owns each
+  socket: its command keeps the transport and closes it when the command ends,
+  whether it commits, fails or is cancelled, which includes a fence change. A
+  handle that outlives its invocation refuses later use, also in another
+  invocation of the same activation.
+- Dials, TLS handshakes, writes, half-closes, closes and STARTTLS run as owned
+  I/O after a proven checkpoint of the invocation's preceding writes, reusing
+  an unchanged proof. Reads are owned I/O that may reuse an unchanged proof; a
+  pending read parks the writer, and a dropped read ends without taking bytes.
+  All keep the original deadline and fail with `DeadlineExceeded` past it.
+- Shared commands can now own resources until they end
+  (`storage::own_raft_resource`); the socket owner registers each socket there.
+- The owner takes any opening that publishes a byte stream under the socket's
+  ID, so a container port's relay session can sit behind the same `Socket`
+  later; the design records that seam. Container port connections still
+  refuse. Fleet sockets are unchanged. `application/sockets.rs` moved to
+  `application/sockets/mod.rs`.
+
+**Results so far.** At the merged head `bfd0dac28`, the `tools/multi-raft`
+tests (262, 1 skipped), the native dependency guard, the docs check (149
+documents) and the coverage catalog check pass, and `rustfmt --check` passes on
+the changed Rust files. Pending: the Fleet and library test runs, strict
+Clippy, and the merged-head lab session (native RF3, then the RustFS campaign),
+which waits for the lab lock. Their results will follow on this branch.
+
+**Runs at `3a79010a5`**, the increment's commit before main's #262 to #264,
+#266 and #267 were merged, with Rust 1.98.1 and non-incremental builds. The
+RF3 executable used CI's test settings (opt-level 1, debug assertions, overflow
+checks, no debuginfo). The lab lock was held from 05:12:52Z to 05:15:00Z at host
+load 10.1–20.4, with the owned Colima profile `cellar-multi-raft-aux` and one
+RustFS backend (`ghcr.io/rustfs/rustfs@sha256:bffcab0c9d64…`), stopped after the
+run.
+
+| Check at `3a79010a5` | Executable SHA-256 | Result |
+| --- | --- | --- |
+| RF3 `shared_tcp_sockets_belong_to_their_invocation_and_send_after_proof` (new) | `00026f8504db…` | **PASS: 4/4**, 43.8 s |
+| `shared-tcp-sockets` RustFS campaign: the test's RustFS variant | `00026f8504db…` | **PASSED** (record `6f8c7cdb1b42…`): 4/4 in 47.9 s |
+
+The new RF3 test covers, in both image modes and both durability minima:
+
+- an exchange after a Storage write, then an explicit close;
+- a socket kept past its invocation, which closes when that invocation ends; a
+  later invocation's write is refused and never reaches the peer;
+- a pending read that parks the writer while another invocation of the cell
+  runs;
+- a leader transfer that closes a waiting invocation's socket at the fence
+  change; the new leader's invocations connect anew;
+- at the S3 minimum, an archive outage that refuses before the dial.
+
+**Failed session at the merged head.** The lock session from 05:33:53Z to
+05:34:18Z ran no test. The host's shared sccache server had lost its temporary
+directory to another checkout's cleanup, so the harness build failed: the native
+run exited 101, and the `shared-tcp-sockets` campaign **FAILED** at its listing
+step (record `c7f0befdfc66…`). The session stopped its backend and VM and
+released the lock. The build passed once that directory was restored.
+
 ### CG-17 shared-group Worker Loader, auxiliary increment 3
 
 Source: commit `99f1b6088` of [#263](https://github.com/crabbuild/cellar/pull/263):
