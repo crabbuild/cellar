@@ -6,11 +6,11 @@ Purpose: Define how JavaScript and Python cells are declared, admitted, executed
 
 Status: design for CG17-07 and formal cases 1, 10, 13 and 19, proposed on
 2026-12-01. The user accepted every recommendation the same day; see
-[Decisions](#decisions). Increments 1 and 2 are implemented; see
-[increment 1](#increment-1-status) and [increment 2](#increment-2-status).
-JavaScript cells, including the JavaScript path of the
-[WebSocket design](websocket-sessions.md), run on shared groups; Python cells
-wait for increment 3. The
+[Decisions](#decisions). Increments 1 to 3 are implemented; see
+[increment 1](#increment-1-status), [increment 2](#increment-2-status) and
+[increment 3](#increment-3-status). JavaScript and Python cells, including
+their paths of the [WebSocket design](websocket-sessions.md), run on shared
+groups. The
 [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)
 schedules JavaScript cells after the work already started that day. No
 increment below qualifies a formal case or a complete primitive family.
@@ -601,6 +601,36 @@ real RustFS; the
 [progress record](progress.md#cg-17-javascript-websocket-sessions-language-adapters-increment-2)
 has the runs. Not covered yet: process kills, owner partitions, Axum ingress
 on real RustFS, Python, and the CG17-08 lifecycle matrix.
+
+### Increment 3 status
+
+Implemented on branch `claude/cg17-python-shared-cells`:
+
+- Python reuses increment 1's declaration, refusals and typed errors
+  unchanged. Increment 3 qualifies them with CPython 3.14 and adds the Python
+  scenarios.
+- `crates/cellar-python/tests/shared_cells.rs` runs a Python `Counter` through
+  the shared counter scenario. Its increments use `cell_initial_reads`: the
+  adapter captures the declared keys in the command's turn on the leader, from
+  the cell's private image (`crates/cellar-python/read_batch.rs:27-35`), and a
+  checked write against that snapshot would refuse a stale capture. Its early
+  response head refuses with `UnsupportedCapability/not_committed`.
+- `crates/cellar-python/tests/shared_websockets.rs` runs a Python `Room`, the
+  streaming example's Python `Room` with the scenario's routes, through
+  increment 2's session scenario. The Python facade has no polled accept, so
+  the `Room` sends that operation directly.
+- CPython starts once per process (`crates/cellar-python/runtime/mod.rs:541`),
+  so both targets use `harness = false`, and one application serves each
+  configuration's cluster in turn: the four configurations share one admitted
+  deployment. `shared_websockets` follows libtest's command line for
+  `--list`, `--ignored` and exact selection, so its `rustfs_` case runs as the
+  `python-websockets` suite of `tools/multi-raft/cell_groups.py`.
+- The JavaScript tests and the Python tests share one scenario module each:
+  `tests/support/shared_counter.rs` and `tests/support/shared_sessions.rs` in
+  `cellar-javascript`.
+
+Not covered yet: Python through the Axum `CellarService` ingress, process
+kills, owner partitions and the CG17-08 lifecycle matrix.
 
 ## Qualification
 

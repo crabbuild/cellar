@@ -413,6 +413,19 @@ SUITES = {
         "cells, Axum ingress, independent voter processes, owner partition or complete WebSocket "
         "family is qualified.",
     ),
+    "python-websockets": (
+        "shared_websockets",
+        ("rustfs_python_websocket_sessions_survive_leader_moves",),
+        "the streaming example's Python Room on shared-group WebSocket sessions over shared RF3",
+        "Both image forms and requested Quorum/S3 minima, CPython 3.14, native ingress and "
+        "original deadlines. Ingress-owned and cell-dialed sessions keep their transports, "
+        "attachments and auto-response pair across a leader move; renewals report owner "
+        "auto-response times; frames continue after the leader's voter stops, and the session "
+        "it owned receives its 1006 close callback. Polled accepts refuse with typed, "
+        "uncommitted failures. One CPython application serves the four configurations in "
+        "turn. No Axum ingress, independent voter processes, owner partition or complete "
+        "WebSocket family is qualified.",
+    ),
     "auxiliary-streams": (
         "native_cell_groups_primitives",
         (
@@ -1066,7 +1079,10 @@ SUITES = {
 
 # Suites whose fixture lives in a language adapter crate: its package and the
 # features its test target needs. Every other suite qualifies `cellar` itself.
-ADAPTER_PACKAGES = {"javascript-websockets": ("cellar-javascript", "embed,node")}
+ADAPTER_PACKAGES = {
+    "javascript-websockets": ("cellar-javascript", "embed,node"),
+    "python-websockets": ("cellar-python", "embed"),
+}
 
 ROUTING_SUITES = ("routing-range-repairs", "routing-authority", "routing-endpoint", "routing-advice", "routing-boot", "routing-removed", "routing-read-cohorts")
 
@@ -1375,7 +1391,7 @@ def main():
     parser.add_argument("--keep-going", action="store_true",
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
-    if args.keep_going and args.suite not in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "javascript-websockets", "shared-tcp-sockets"):
+    if args.keep_going and args.suite not in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
     if not args.target_directory.is_absolute():
@@ -1447,7 +1463,7 @@ def main():
         if args.suite == "native-docker":
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "shared-tcp-sockets"):
+        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1479,7 +1495,7 @@ def main():
                 argv.append("--nocapture")
             elif number and (args.suite in ROUTING_SUITES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
-                             or args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "shared-tcp-sockets")):
+                             or args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets")):
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. One decision: libtest exits 101 on a repeated
                 # --show-output. The strict success verifier remains unchanged.

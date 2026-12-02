@@ -7,20 +7,19 @@
 #![cfg(feature = "embed")]
 #![allow(clippy::disallowed_methods)]
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::Result;
 use cellar::sdk::consensus::{Durability, RaftImageStorage};
 use cellar_javascript::{
     EventKind, JavaScriptApplication, JavaScriptRuntime, Options, SharedCell, Source,
 };
-use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
 #[path = "support/native.rs"]
 mod native;
 #[path = "support/shared_cluster.rs"]
 mod shared_cluster;
-
-use shared_cluster::{Cluster, Deployment, Ingress, TIMEOUT};
+#[path = "support/shared_counter.rs"]
+mod shared_counter;
 
 const APP: &str = r#"
 function reply(ctx, value) {
@@ -112,74 +111,6 @@ fn source() -> Result<Source> {
         )
 }
 
-async fn send(url: &str, method: reqwest::Method, path: &str) -> Result<Value> {
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(TIMEOUT)
-        .build()?
-        .request(method, format!("{url}{path}"))
-        .send()
-        .await?;
-    let status = response.status();
-    let body = response.text().await?;
-    ensure!(status.is_success(), "{path}: {status}: {body}");
-    serde_json::from_str(&body).with_context(|| format!("{path}: {body}"))
-}
-
-async fn post(url: &str, path: &str) -> Result<Value> {
-    send(url, reqwest::Method::POST, path).await
-}
-
-/// Poll the cell's state until `ready` holds; alarms fire without a client.
-async fn state_until(cluster: &Cluster, ready: impl Fn(&Value) -> bool) -> Result<Value> {
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    loop {
-        let state = send(&cluster.urls[0], reqwest::Method::GET, "/").await?;
-        if ready(&state) {
-            return Ok(state);
-        }
-        ensure!(
-            tokio::time::Instant::now() < deadline,
-            "cell state never reached its expectation: {state}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn exercise(cluster: &Cluster) -> Result<()> {
-    cluster.leader().await?;
-    // The first request enrolls the cell; ingress on every node reaches it.
-    for (index, url) in cluster.urls.iter().enumerate() {
-        let value = post(url, "/increment").await?;
-        ensure!(value == json!({"count": index + 1}), "increment: {value}");
-    }
-    let state = send(&cluster.urls[1], reqwest::Method::GET, "/").await?;
-    ensure!(
-        state == json!({"count": 3, "alarms": 0, "initialized": true}),
-        "state before the move: {state}"
-    );
-    let refused = post(&cluster.urls[2], "/stream").await?;
-    ensure!(
-        refused == json!({"code": "UnsupportedCapability", "outcome": "not_committed"}),
-        "typed refusal: {refused}"
-    );
-    post(&cluster.urls[0], "/alarm").await?;
-    state_until(cluster, |state| state["alarms"] == 1).await?;
-    cluster.move_leader().await?;
-    // State, the initializer's schema and durable alarms survive the move.
-    let value = post(&cluster.urls[0], "/increment").await?;
-    ensure!(
-        value == json!({"count": 4}),
-        "increment after the move: {value}"
-    );
-    post(&cluster.urls[1], "/alarm").await?;
-    state_until(cluster, |state| {
-        *state == json!({"count": 4, "alarms": 2, "initialized": true})
-    })
-    .await?;
-    Ok(())
-}
-
 fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
     // Three nodes share one isolate. The default 100 ms turn budget reads a
     // host scheduling or paging stall as a runaway turn, so use the sibling
@@ -195,17 +126,9 @@ fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
             .build()?
             .block_on(async move {
                 let application: Arc<JavaScriptApplication> = app;
-                let deployment = Deployment {
-                    class: "Counter",
-                    binding: "COUNTERS",
-                    vars: vec![],
-                    image,
-                    minimum,
-                    ingress: Ingress::Native,
-                    store: None,
-                };
+                let deployment = shared_counter::deployment(image, minimum);
                 let cluster = shared_cluster::start(application, deployment).await?;
-                let exercised = exercise(&cluster).await;
+                let exercised = shared_counter::exercise(&cluster).await;
                 let closed = cluster.close().await;
                 exercised.and(closed)
             })

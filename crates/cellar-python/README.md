@@ -388,7 +388,12 @@ a shared class registers only `Fetch`, `Alarm`, WebSocket events and typed RPC
 services. Operations without a shared-group owner refuse before any effect with
 `UnsupportedCapability`: containers, sandboxes, streamed or early response
 heads, polled WebSockets and dials from a class without `WebSocketOpen`. Accept
-sockets with `accept(hibernating=True)`. See the
+sockets with `accept(hibernating=True)`.
+
+[Declared initial reads](#read-snapshots-with-fewer-bridge-calls) work on shared
+cells too: the adapter captures them in the command's turn on the leader, from
+the cell's private image. As on Fleet, use checked writes to detect changes
+after the capture. See the
 [design](../../docs/design/multi-raft/cell-groups/language-adapters.md).
 
 ## Read snapshots with fewer bridge calls
