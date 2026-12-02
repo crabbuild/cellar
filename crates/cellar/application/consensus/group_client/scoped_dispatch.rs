@@ -54,8 +54,8 @@ impl RaftCellHandle {
     /// Open source transactions refuse. Proven SDK waits release the writer,
     /// including when a child invokes the same cell.
     /// Consume the response in the originating invocation: a queued response
-    /// cannot transfer its source authority to a later invocation. A refused
-    /// response does not establish whether the target command committed.
+    /// cannot transfer its source authority to a later invocation. An
+    /// interrupted response reports the target's retained committed checkpoints.
     pub fn command(
         &self,
         contract: &OperationContract,
@@ -156,6 +156,8 @@ impl RaftCellHandle {
         future
     }
 
+    /// Inspect the original command under the requested durability. Use
+    /// `CellReceiptResponse::interruption` to identify a proven partial commit.
     pub fn receipt(
         &self,
         request: CellReceiptRequest,
@@ -214,15 +216,7 @@ impl RaftCellHandle {
         Ok(Box::pin(async move {
             let _owner = owner;
             let response = response.await?;
-            let CellVersionObservation { version, witness } = response.observation();
-            Ok(CommandReceipt {
-                id,
-                result: response.result().to_vec(),
-                version,
-                witness,
-                version_token: response.token().clone(),
-                durability: response.durability(),
-            })
+            CommandReceipt::from_response(id, response)
         }))
     }
 

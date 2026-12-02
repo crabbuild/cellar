@@ -250,14 +250,173 @@ park and wake, clock jumps, retention expiry and deployment changes. The
 oracles are in [primitive-acceptance-cases.md](primitive-acceptance-cases.md),
 and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 
+The local follow-up based on `4ce2ba59d` extends the SQL retry driver with
+cross-voter bookmark resumption, failed session rollback and cross-database
+batch refusal. The in-memory RF3 SQL binding and operator checks also passed
+for native HTTP and Axum in both image modes. The Queue fixture checks the
+exact outstanding batch member after leadership transfer. Its campaign record
+preserves the per-case RustFS prefix and joins failed producer batches to
+current-round delivery observations.
+The in-memory RF3 Queue rerun passed both image modes with partial batch
+redelivery, stale leases, active purge and lost DLQ replies.
+The Native and Axum Queue fault drills also passed both RF3 image modes
+against real RustFS. They recovered the lost S3 reply across separate Queue
+and DLQ groups.
+The EventStream fixture compares original encoded events after one bounded inbox
+prune and checks that the prior subscription generation cannot acknowledge
+the replayed lease. The filesystem fixture distinguishes linked entries,
+unfinished reclamation and an open root descriptor before replaying the
+quiescent erasure receipt. The four selected native RF3 checks passed for SQL,
+Queue, EventStream and filesystem on 2026-12-02. Docker runner evidence remains
+outstanding.
+
+Follow-up filesystem coverage rewrites inside a discarded range, checks the
+allocated-byte delta after collection and reads through an unlinked open
+descriptor. The Workflow compensation drill closes the old callback owner
+at a retained RF3 restart. It checks that the successor resumes the pending
+attempt without instance traffic, preserves the completed compensation and
+refuses cancellation for an earlier instance generation. The first materialized
+run passed. The first extent run reached public cancellation but did not reach
+the held compensation within its observation deadline. A materialized repeat
+also missed that deadline after entering both charge attempts. The status still
+reported active work. A later materialized run reached retained restart, then
+the fixture timed out before the old installation's persisted callback lease.
+The restart observation now follows that original lease bound. The fixture
+then passed in both in-memory RF3 image modes, including the stale-generation
+cancellation and the non-repeated completed compensation. The namespace
+registration test also passed rejection of changed Workflow code against the
+retained schema. The compensation drill now attempts startup with a changed
+definition while work is pending and requires a typed contract mismatch
+before opening the retained voters with their original definition. The revised
+drill passed both image modes with in-memory storage and real RustFS.
+The native filesystem check also passed with the discarded-range rewrite and
+sparse-hole assertions enabled. The in-memory all-voter disk-loss gate passed
+both image modes. Its fixture restores a sparse file from the archived SQLite
+image before collecting the discarded chunks and checking their allocation and
+the remaining bytes. Both image modes also passed against real RustFS.
+External payload archive recovery and GC passed both modes with in-memory
+storage and real RustFS. The fixture keeps an independent equal-content upload
+present while it collects the old allocation.
+
+The primitive voter application now provisions a separate KV target and
+exercises ordinary KV bindings through SDK commands, native HTTP and Axum.
+Case 26 now has an opt-in inline KV text write identity pinned to the enrolled
+incarnation and a Native and Axum lost-reply driver. The first development
+run against RustFS passed unmanaged materialized/S3. Managed extent/Quorum
+replayed the original result, but the changed-input retry timed out. Three
+embedded profiles also timed out on the changed-input retry when the staged
+or forwarded refusal carried ambiguity. The ingress now checks that a fresh
+receipt read proves the conflicting input before reporting a definite
+`CommandConflict`. The rerun passed all four embedded profiles and both
+HTTP adapters against real RustFS in all 16 native development runner
+deployments. That covers 32 cells across both image modes, namespace modes,
+durability minima and occupancies. A separate unmanaged
+materialized/Quorum check killed the serving KV leader after losing the
+original reply on each HTTP adapter. The successor returned the original
+identity and preserved the independently observed value and expiry. One
+remaining voter refused strong reads and writes. Retained restarts restored
+the original results. The ordinary KV retry driver now runs puts, metadata,
+all read types, bulk calls, a continued cursor and a streamed value through
+SDK, Native and Axum. It compares the returned data and committed state through
+another voter. The first RustFS development campaign passed 13 of 16 deployments
+and 39 binding-path cells. Managed materialized/Quorum at occupancy one returned
+an ambiguous 504 on an SDK get, and managed materialized/S3 at occupancy two
+returned the same status on an SDK list. Both failures occurred before the
+retry phase. Unmanaged extent/Quorum at occupancy one returned `NotReady` when
+the retry phase requested the KV history for a stateless write. All three
+failed profiles passed a repeat with exact SDK command IDs and per-path fault
+records. Together the two campaigns have passing development runs for all 16
+deployments and all 48 binding-path cells.
+The ordinary matrix, the admin revision scenario and the complete runner
+`leader` scenario, including standby replacement, remain open.
+The dedicated real RustFS revision gate passed both materialized minima and
+extent/Quorum. Its extent/S3 profile timed out on the ordinary operator edit
+at the other KV namespace before it reached the identified write. The isolated
+repeat passed all four profiles within the original deadlines. Pinned inline
+reads and operator inspection now format revisions with the same logical history
+digest, including the cluster, namespace, cell and incarnation. The revision
+unit test and the inline read checks for zero appended mutations and current
+archive and quorum proof passed with that change.
+
+For the `leader` driver, the voter fixture now accepts a leadership transfer
+guarded by the observed term and current membership revision. The development
+launcher can reserve a fourth managed host and use the compiled CLI to admit
+its capacity after the initial RF3 groups form. A managed materialized/Quorum
+RustFS drill transferred both groups, killed their leader with SIGKILL, observed
+new elections and read the original KV value through a survivor. With only one
+voter serving, the native strong read and write both refused. A repeat admitted
+the standby on its own disk with no attached groups. The retained follower's
+first restart refused a reused process identity. The fixture now allocates a
+new process generation on each managed boot. A fresh drill used that generation
+to restart the killed voter on its retained disk, catch up both groups and read
+the original value through the restarted voter. All four daemons shut down
+cleanly. A separate follower pause tripped its node lease, so the Docker network
+partition and reconnection remain open. The verifier requires the joining
+process's start event for a replacement.
+
+The managed fixture now exposes exact fleet reservation and reconciliation
+through the operator listener. In the first RustFS replacement drill the
+probe group joined the standby, but the secondary KV move stalled because
+the aggregate observation on the removed probe member returned `NotFound`.
+The fixture now serves per-group observations. The repeated materialized
+Quorum drill settled both moves, including an unconfirmed turn reconciled
+under the same reservation. Fresh quorum observations on member 4 reported
+voters 1, 2 and 4 with no learners or outgoing voters and the original group
+incarnations. The joined voter read the original KV value and replayed the
+same SDK receipt before and after a retained restart. All four daemons shut
+down cleanly. An extent/S3 SQL drill also settled both moves and supplied
+quorum membership from the joined voter. The original bookmark resumed with
+the same rows after the leader kill and again on the joined voter. The SDK
+write replay returned the original S3 receipt and independent inspection
+found one operation record and one row. An extent/S3 KV drill cut committed
+replies on SDK, Native and Axum before killing the leader. On the joined
+voter and after its retained restart, the SDK replay returned the original
+receipt. Both HTTP adapters recovered their original write identity, value,
+metadata and absolute expiry. Changed input under the original identity
+returned `CommandConflict`. The exact case still needs this membership flow
+wired into the runner's physical fault schedule and constrained Docker
+execution.
+
+The runner now accepts numbered physical actions from the test's private
+mailbox. A native RustFS drill refused an unplanned process identity, killed
+the planned leader and a second voter, and observed refusal of strong reads
+and writes in the minority. The first recovery attempt waited for one
+retained voter to open its ingress while the other voter stayed down. It
+missed the node-directory deadline. The repeat launched both retained voters
+before waiting for catch-up. It then started the standby through the same
+mailbox, replaced both groups' member, and replayed the original receipt
+after a controlled joined restart. The Docker path checks container and
+network labels, restores the slot's original bridge address, and remeasures
+the started voter's effective cgroup limits.
+
+The case 30 embedded clock drill injects distinct UTC samples at the caller
+and receiver, moves leadership to a voter with an earlier clock, and checks
+for autonomous reclamation after a bounded jump across expiry. The initial
+fixed-clock controls exceeded signed reply tolerance. A large jump triggered
+the node lease self-fence. The bounded-jump variant keeps the default TTL and
+lease policy. The first materialized/S3 run timed out on the post-expiry
+operator read. The repeat
+passed all four in-memory RF3 profiles across both image modes and both
+durability minima.
+
 **Prerequisites that block every family:**
 
 1. The [unfinished-invocation owner and outcome](unfinished-invocations.md#increments),
    increments 2 and 3. Dependent retries can resolve a lost child reply while
-   the source invocation is live. An abandoned source still needs settlement.
-2. Startup refusals under load. A voter whose first-group publication or
-   catalog write comes back unconfirmed refuses to start, and nothing retries
-   it. See the runner's [development status](primitive-runner.md#development-status).
+   the source invocation is live. The local shared effect worker now discovers
+   expired parent checkpoints and settles them after child confirmation. Both
+   in-memory RF3 Quorum image profiles passed the owner-only binding drill.
+   Public `Interrupted` now uses the exact command and receipt proof paths.
+   Both in-memory Quorum image modes passed local and forwarded binding
+   replay. The in-memory EventStream Ack drill passed all eight image,
+   minimum and live/restart profiles. The real RustFS S3 drill missed its
+   original activation deadline in three profiles. In the fourth, the parent
+   timed out before the committed Ack fault was reached.
+2. Startup refusals under load. The primitive voter now retries transient
+   first-group startup failures against the configured history within the
+   existing provisioning deadline. Campaign verification under load and
+   initial catalog provisioning reconciliation remain open. See the runner's
+   [development status](primitive-runner.md#development-status).
 3. The runner, the only path that produces evidence: #271's Docker campaign
    evidence, then increment 4 (SQL and KV under `retry` and `leader`) and
    increment 5 (each family's scenarios).
@@ -285,8 +444,8 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 
 - On main: filesystem and payload storage on shared groups pass their scoped
   checkpoints.
-- No shared-group filesystem design exists, so one comes first. It should
-  cover:
+- Review the proposed [shared-group filesystem and payload qualification](filesystem-qualification.md)
+  before implementing the remaining gates. It covers:
   - the existing filesystem conformance profile on the shared backend;
   - descriptor lifetimes: never persisted or borrowed across leaders or cells;
   - rename and unlink with open handles, offsets, directory cookies, sparse
@@ -313,11 +472,11 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
   - `queue-primitives` passed 12/12 real RustFS configurations: ack, retry,
     DLQ, purge, retention replay and a lost S3 DLQ transfer between groups;
   - transfer payload identity passed 3 cases in 6 configurations.
-- Needed:
-  - partial batch acknowledgement across failover;
-  - settlement by an old lease, where a stale consumer cannot acknowledge a
-    newer delivery;
-  - purge during delivery;
+- The Native and Axum real RustFS drills cover partial batch acknowledgement
+  after leadership transfer, refusal of old lease settlement, active purge
+  and a lost reply from the independent DLQ group in both image modes.
+- Needed for full qualification:
+  - the same fault oracles with independent process failure and replacement;
   - fixes for the failed load runs: producer 15's ambiguous expiry and the
     cold DLQ start with an S3 minimum;
   - leases and delays under clock jumps;
@@ -332,6 +491,11 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 - On main: publication, subscriptions and the outbox run on shared groups.
   Linux passed 11 binding, Consume and Ack functions in 34 configurations; the
   macOS gates still fail.
+- A traced real RustFS native replay/pruning run again timed out during initial
+  activation. Catalog enrollment consumed 1.965 s of the original 3 s budget.
+  The catalog status read was still pending when the deadline elapsed, and
+  archive coverage for its next cut arrived afterward. Replay and pruning were
+  outside the part of this run that executed.
 - Needed:
   - initial activation within its 3 s deadline;
   - checkpoint and receipt pruning;
@@ -367,8 +531,9 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
   supported path with pending queues, steps, streams and cleanup, or is refused
   before activation.
 - 30 has a tooling gap:
-  - The runner's [faults](primitive-runner.md#faults) include no clock fault,
-    and no clock tooling exists in the repository.
+  - Embedded nodes can inject a UTC clock through `NodeServices::wall_clock`
+    for development controls. The runner's [faults](primitive-runner.md#faults)
+    have no per-voter clock control or journal entry.
   - Containers share the VM's wall clock, and Linux time namespaces do not
     cover `CLOCK_REALTIME`. Skewing one voter's clock needs either a time shim
     in the voter image or one VM per voter.

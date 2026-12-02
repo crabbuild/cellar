@@ -215,6 +215,11 @@ pub(crate) async fn start(
     // This initialization owns several nested catalog/recovery futures. Keep
     // that state off callers' native stacks, including nested node startup.
     let result = Box::pin(async {
+        let execution = &mut options.execution;
+        execution.max_unfinished_invocations = execution
+            .max_unfinished_invocations
+            .min(execution.max_retained_receipts)
+            .min(limits.max_effect_rows as usize);
         let fleet = options
             .managed
             .as_ref()
@@ -585,7 +590,8 @@ pub(crate) async fn start(
                     .effects
                     .or_else(|| {
                         (namespace.class.has_binding_maintenance()
-                            || namespace.class.has_native_callbacks())
+                            || namespace.class.has_native_callbacks()
+                            || namespace.class.has_invocation_settlement())
                         .then(crate::raft::effects::RaftEffectOptions::default)
                     })
                     .ok_or_else(|| anyhow::anyhow!("effects require a scheduler"))?;

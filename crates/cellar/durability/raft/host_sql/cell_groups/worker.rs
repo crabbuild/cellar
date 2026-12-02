@@ -267,13 +267,7 @@ impl Cells {
                     Action::Query(query) => {
                         // Retirement requires every same-cell private frame to
                         // join. Its discovery must not mask runnable callbacks.
-                        let binding_ready = !self.opening.iter().any(|frame| frame.cell == cell)
-                            && !self.suspended.iter().any(|rpc| rpc.belongs_to(&cell))
-                            && !self
-                                .preparing
-                                .iter()
-                                .any(|preparation| preparation.cell == cell)
-                            && !self.retiring.iter().any(|frame| frame.cell == cell);
+                        let binding_ready = self.binding_ready(&cell);
                         super::query::run(*query, domain, binding_ready)
                     }
                     action => self.run(cell, action),
@@ -386,6 +380,16 @@ impl Cells {
                 Err(ExecutionError::Invalid("settlement worker dispatch"))
             }
         }
+    }
+
+    pub(super) fn binding_ready(&self, cell: &CellHistory) -> bool {
+        !self.opening.iter().any(|frame| &frame.cell == cell)
+            && !self.suspended.iter().any(|rpc| rpc.belongs_to(cell))
+            && !self
+                .preparing
+                .iter()
+                .any(|preparation| &preparation.cell == cell)
+            && !self.retiring.iter().any(|frame| &frame.cell == cell)
     }
 
     fn check_capacity(&self, cell: &CellHistory, max: usize) -> Result<(), ExecutionError> {

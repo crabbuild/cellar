@@ -30,6 +30,12 @@ mod acceptance;
 mod evidence;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_kv.rs"]
+mod primitive_kv;
+#[path = "support/cell_group_primitive_kv_identity.rs"]
+mod primitive_kv_identity;
+#[path = "support/cell_group_primitive_lab.rs"]
+mod primitive_lab;
 #[path = "support/cell_group_primitive_relay.rs"]
 mod primitive_relay;
 #[path = "support/cell_group_primitive_sql.rs"]
@@ -232,6 +238,21 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
                 let identity = format!("{path}-op-{number}");
                 cell.record(symbol, &identity, outcome.clone(), outcome, proof, 0)?;
             }
+            if skip == 0 {
+                let symbol = symbols.first().context("interrupted operation symbol")?;
+                let outcome = evidence::Outcome::interrupted(
+                    std::num::NonZeroU64::new(2).unwrap(),
+                    b"synthetic checkpoint state",
+                );
+                cell.record(
+                    symbol,
+                    &format!("{path}-interrupted"),
+                    outcome.clone(),
+                    outcome,
+                    "quorum",
+                    0,
+                )?;
+            }
         }
         Ok(())
     };
@@ -253,6 +274,13 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
     ensure!(
         evidence::Execution::open(&location, root, case).is_err(),
         "a context that differs from its plan opened"
+    );
+    let mut repeated = plan.clone();
+    repeated.slots[1].process = repeated.slots[0].process.clone();
+    let (location, _) = write_plan("repeated-0", &repeated, &["sdk"])?;
+    ensure!(
+        evidence::Execution::open(&location, root, case).is_err(),
+        "one process occupied two physical slots"
     );
 
     let (location, contexts) = write_plan("leader-0", &plan, &["sdk", "native"])?;
@@ -304,7 +332,7 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         ensure!(
             checked["cell"] == context.cell.as_str()
                 && checked["platform"] == "docker"
-                && checked["records"].as_u64() == Some(symbols.len() as u64)
+                && checked["records"].as_u64() == Some(symbols.len() as u64 + 1)
                 && checked["events"] == 5,
             "unexpected run check result: {checked}"
         );
@@ -312,15 +340,17 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
     Ok(())
 }
 
-/// CG-17 case 26. With a runner's plan this runs the SQL binding's retry
-/// scenario on every public path of the planned deployment and writes each
-/// cell's evidence. Without a plan it checks only that the drivers cover every
-/// symbol of their entries, and prints no marker.
+/// CG-17 case 26 runs the SQL or KV driver selected by the deployment plan.
+/// Without a plan it checks every delivered driver's inventory coverage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> {
     primitive_driver::run_case(
         "primitives_sql_sessions_kv_ttl_and_revision_conditions",
-        vec![Box::new(primitive_sql::SqlBinding::default())],
+        vec![
+            Box::new(primitive_sql::SqlBinding::default()),
+            Box::new(primitive_kv::KvBinding::default()),
+            Box::new(primitive_kv_identity::KvIdentity::default()),
+        ],
     )
     .await
 }
@@ -710,6 +740,11 @@ mod kv_contract;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kv_revision_conditions_cannot_cross_cell_histories() -> Result<()> {
     kv_bindings::revision_scope(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kv_ttl_uses_receiving_voter_across_clock_changes() -> Result<()> {
+    kv_bindings::ttl_clock_scope().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1230,6 +1265,17 @@ async fn ordinary_workflows_use_shared_quorum() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workflow_deletion_cancels_callbacks_and_recreates() -> Result<()> {
     workflows::deletion_progress(false, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow_cancellation_recovers_pending_compensation() -> Result<()> {
+    workflows::compensation_recovery(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned RustFS qualification backend"]
+async fn rustfs_workflow_cancellation_recovers_pending_compensation() -> Result<()> {
+    workflows::compensation_recovery(true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -450,6 +450,74 @@ fn cell_call(consistency: crate::raft::cell_groups::CellQueryConsistency) -> cel
 }
 
 #[test]
+fn interrupted_command_and_receipt_require_identity_durability_and_checkpoints() {
+    let observation = cell_observation();
+    let keys = keys();
+    let schema = [9; 32];
+    let token = keys.issue_cell(&observation, schema, 1000).unwrap();
+    let id = CommandId::new(ClientId::new([8; 16]).unwrap(), 1).unwrap();
+    let durability = durability_code(Durability::S3);
+    let retry_until = 2000u64.to_be_bytes();
+    let mut command = b"CLGCCS01\x00\x00".to_vec(); // Applied, no leader advice.
+    command.extend([command::INTERRUPTED, durability]);
+    command.extend(id.client.bytes());
+    command.extend(id.sequence().to_be_bytes());
+    command.extend(retry_until);
+    string(&mut command, token.as_str()).unwrap();
+    let mut receipt = b"CLGCRS01".to_vec();
+    receipt.extend([command::INTERRUPTED, durability]);
+    receipt.extend(id.client.bytes());
+    receipt.extend(id.sequence().to_be_bytes());
+    string(&mut receipt, token.as_str()).unwrap();
+    receipt.push(durability);
+    receipt.extend(retry_until);
+    let read = |successes: (&[u8], &[u8]), minimum| {
+        let expected = (id, &observation.version.history, minimum);
+        let member = MemberId::new(1).unwrap();
+        (
+            command::decode_result(successes.0, expected, schema, &keys, 1000, 4096, member)
+                .map(|value| value.unwrap()),
+            receipt::decode_result(successes.1, expected, schema, &keys, 1000, 4096, member)
+                .map(|value| value.unwrap()),
+        )
+    };
+    for checkpoints in [0u64, 3] {
+        let mut command = command.clone();
+        let mut receipt = receipt.clone();
+        command.extend(checkpoints.to_be_bytes());
+        receipt.extend(checkpoints.to_be_bytes());
+        let (command_value, receipt_value) = read((&command, &receipt), Durability::S3);
+        if checkpoints == 0 {
+            assert!(command_value.is_err() && receipt_value.is_err());
+        } else {
+            let command_value = command_value.unwrap();
+            let receipt_value = receipt_value.unwrap();
+            assert_eq!(command_value.interrupted_checkpoints, Some(checkpoints));
+            assert_eq!(
+                receipt_value.value.interrupted_checkpoints,
+                Some(checkpoints)
+            );
+            assert!(receipt_value.retained);
+            assert!(command_value.value.result.is_empty());
+            assert!(receipt_value.value.value.result.is_empty());
+            let mut wrong_command = command.clone();
+            let mut wrong_receipt = receipt.clone();
+            wrong_command[12] ^= 1;
+            wrong_receipt[10] ^= 1;
+            let (wrong_command, wrong_receipt) =
+                read((&wrong_command, &wrong_receipt), Durability::S3);
+            assert!(matches!(wrong_command, Err(TransportError::Authentication)));
+            assert!(matches!(wrong_receipt, Err(TransportError::Authentication)));
+            command[11] = durability_code(Durability::Quorum);
+            receipt[9] = durability_code(Durability::Quorum);
+            let (command, receipt) = read((&command, &receipt), Durability::S3);
+            assert!(matches!(command, Err(TransportError::Authentication)));
+            assert!(matches!(receipt, Err(TransportError::Authentication)));
+        }
+    }
+}
+
+#[test]
 fn shared_query_wire_preserves_cell_constraints_and_refuses_other_payloads() {
     use crate::raft::cell_groups::CellQueryConsistency;
     let token = keys()

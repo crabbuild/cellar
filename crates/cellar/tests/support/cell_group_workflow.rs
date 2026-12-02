@@ -11,20 +11,26 @@ use cellar_native::clone::StructuredValue;
 mod lifecycle;
 pub use lifecycle::qualify as lifecycle;
 pub use lifecycle::qualify_removed_lookup as removed_lookup;
+#[path = "cell_group_workflow_compensation.rs"]
+mod compensation;
 #[path = "cell_group_workflow_deletion.rs"]
 mod deletion;
+
+const CALLBACK_TIMEOUT_MS: u64 = 30_000;
+const WORKFLOW_DEFINITION: [u8; 32] = [94; 32];
 
 fn application(
     signals: Arc<contract::Signals>,
     scheduled: bool,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    application_with_sink(signals, scheduled, !scheduled)
+    application_with_sink(signals, scheduled, !scheduled, WORKFLOW_DEFINITION)
 }
 
 fn application_with_sink(
     signals: Arc<contract::Signals>,
     scheduled: bool,
     include_sink: bool,
+    definition: [u8; 32],
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let worker_signals = signals.clone();
     let workflow_signals = signals.clone();
@@ -51,7 +57,7 @@ fn application_with_sink(
         .raft_cell(sink, |ctx, _| {
             Ok(Arc::new(Sink(contract::Sink(ctx.storage()?))))
         })?
-        .raft_workflow("Orders", [94; 32], move |ctx, event, step| {
+        .raft_workflow("Orders", definition, move |ctx, event, step| {
             Box::pin(workflow(ctx, event, step, workflow_signals.clone()))
         })?,
     );
@@ -316,6 +322,34 @@ async fn call(cluster: &ManagedCluster, action: &str, id: &str) -> Result<serde_
     call_at(cluster, 0, action, id).await
 }
 
+async fn sink_effects(cluster: &ManagedCluster, proposal: u8) -> Result<serde_json::Value> {
+    let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+    let host = &cluster.hosts[leader];
+    let options = QueryOptions {
+        consistency: QueryConsistency::Linearizable,
+        ..Default::default()
+    };
+    let history = host
+        .resolve_cell_history(
+            cluster.history.cluster,
+            cluster.history.namespace,
+            CellId::new(contract::sink_scope())?,
+            options.clone(),
+        )
+        .await?
+        .context("Workflow sink")?;
+    let sink = host.cell(history)?;
+    let effects = sink
+        .query(
+            ProposalId::new([proposal; 16])?,
+            &sink.contract("Effects")?,
+            vec![],
+            options,
+        )
+        .await?;
+    Ok(serde_json::from_slice(&effects.result)?)
+}
+
 async fn call_at(
     cluster: &ManagedCluster,
     node: usize,
@@ -406,6 +440,7 @@ enum Scenario {
     Scheduled,
     Status,
     Deletion,
+    Compensation,
 }
 
 pub async fn qualify(real: bool, external: bool) -> Result<()> {
@@ -427,6 +462,17 @@ pub async fn deletion_progress(real: bool, external: bool) -> Result<()> {
             .await
             .with_context(|| {
                 format!("Workflow deletion RustFS={real} Axum={external} extents={extents}")
+            })?;
+    }
+    Ok(())
+}
+
+pub async fn compensation_recovery(real: bool) -> Result<()> {
+    for extents in [false, true] {
+        Box::pin(case(real, false, extents, Scenario::Compensation))
+            .await
+            .with_context(|| {
+                format!("Workflow compensation recovery RustFS={real} extents={extents}")
             })?;
     }
     Ok(())
@@ -537,6 +583,8 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     }
                 } else if matches!(scenario, Scenario::Status) {
                     "workflow-status-progress"
+                } else if matches!(scenario, Scenario::Compensation) {
+                    "workflow-compensation"
                 } else if external {
                     if scheduled {
                         "workflow-scheduled-axum"
@@ -579,7 +627,7 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     fixture.max_input_bytes = 16 * 1024;
     fixture.cell_limits.workflow.max_stream_bytes = 3 * 1024 * 1024;
     fixture.effects = Some(RaftEffectOptions {
-        callback_timeout_ms: 30_000,
+        callback_timeout_ms: CALLBACK_TIMEOUT_MS,
         ..Default::default()
     });
     let http = external.then(|| Arc::new(managed_fixture::http::Owner::default()));
@@ -621,6 +669,10 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
             }
             if matches!(scenario, Scenario::Deletion) {
                 deletion::exercise(&mut cluster, &signals).await?;
+                return Ok(());
+            }
+            if matches!(scenario, Scenario::Compensation) {
+                compensation::exercise(&mut cluster, &signals, group).await?;
                 return Ok(());
             }
             if matches!(scenario, Scenario::Status) {
@@ -808,36 +860,10 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
             .await
             .context("delete left an old Workflow callback alive")?;
             signals.release_race.notify_one();
-            let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
-            let sink = cluster.hosts[leader]
-                .resolve_cell_history(
-                    cluster.history.cluster,
-                    cluster.history.namespace,
-                    CellId::new(contract::sink_scope())?,
-                    QueryOptions {
-                        consistency: QueryConsistency::Linearizable,
-                        ..Default::default()
-                    },
-                )
+            ensure!(!sink_effects(&cluster, 98)
                 .await?
-                .context("Workflow sink")?;
-            let sink = cluster.hosts[leader].cell(sink)?;
-            let effects = sink
-                .query(
-                    ProposalId::new([98; 16])?,
-                    &sink.contract("Effects")?,
-                    vec![],
-                    QueryOptions {
-                        consistency: QueryConsistency::Linearizable,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            ensure!(
-                !serde_json::from_slice::<serde_json::Value>(&effects.result)?
-                    .as_array()
-                    .is_some_and(|values| values.contains(&json!("forbidden-after-delete")))
-            );
+                .as_array()
+                .is_some_and(|values| values.contains(&json!("forbidden-after-delete"))));
 
             call(&cluster, "delete", "recovery").await?;
             call(&cluster, "create", "recovery").await?;

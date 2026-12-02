@@ -116,8 +116,12 @@ pub(in crate::raft) struct CellCommandValue {
     pub command: CommandId,
     pub durability: Durability,
     pub retry_until_ms: u64,
+    pub interrupted_checkpoints: Option<u64>,
     pub value: cell::CellQueryValue,
 }
+
+pub(super) const INTERRUPTED: u8 = 14;
+pub(super) const UNCERTAIN: u8 = 15;
 
 impl CellCommandCall {
     pub fn encode(&self, limit: usize) -> Result<Vec<u8>, TransportError> {
@@ -258,24 +262,25 @@ pub(in crate::raft) fn encode_reply(
                 .local_receipt()
                 .ok_or(TransportError::Protocol)?
                 .receipt;
-            body.push(0);
+            let checkpoints = receipt.interrupted_checkpoints();
+            body.push(if checkpoints.is_some() {
+                INTERRUPTED
+            } else {
+                0
+            });
             body.push(durability_code(response.durability()));
             body.extend_from_slice(&receipt.command().client.bytes());
             body.extend_from_slice(&receipt.command().sequence().to_be_bytes());
             body.extend_from_slice(&receipt.retry_until_ms().to_be_bytes());
             string(&mut body, response.token().as_str())?;
-            let length =
-                u32::try_from(receipt.result().len()).map_err(|_| TransportError::Limit)?;
-            if body
-                .len()
-                .checked_add(4)
-                .and_then(|n| n.checked_add(receipt.result().len()))
-                .is_none_or(|n| n > limit)
-            {
-                return Err(TransportError::Limit);
+            encode_retained_result(&mut body, checkpoints, receipt.result(), limit)?;
+        }
+        Err(CommandFailure::Interrupted { .. }) => return Err(TransportError::Protocol),
+        Err(CommandFailure::Uncertain) => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
             }
-            body.extend_from_slice(&length.to_be_bytes());
-            body.extend_from_slice(receipt.result());
+            body.push(UNCERTAIN);
         }
         Err(CommandFailure::CommandConflict) => body.push(9),
         Err(CommandFailure::CommandExpired) => body.push(10),
@@ -319,7 +324,7 @@ pub(in crate::raft) fn decode_reply(
     };
     let advice = super::advice::decode(&mut body)?;
     let result = match body.byte()? {
-        0 => {
+        status @ (0 | INTERRUPTED) => {
             let durability = read_durability(&mut body)?;
             if durability < expected.2 {
                 return Err(TransportError::Authentication);
@@ -334,18 +339,22 @@ pub(in crate::raft) fn decode_reply(
             let version = keys
                 .authenticate_cell(&token, expected.1, schema, now)
                 .map_err(|_| TransportError::Authentication)?;
-            let length = u32::from_be_bytes(body.array()?) as usize;
+            let (interrupted_checkpoints, result) = decode_retained_result(&mut body, status)?;
             Ok(CellCommandValue {
                 command,
                 durability,
                 retry_until_ms,
+                interrupted_checkpoints,
                 value: cell::CellQueryValue {
-                    result: body.take(length)?.to_vec(),
+                    result,
                     version,
                     token,
                     served_by,
                 },
             })
+        }
+        UNCERTAIN if disposition == MutationDisposition::AdmittedOrUnknown => {
+            Err(CommandFailure::Uncertain)
         }
         9 => Err(CommandFailure::CommandConflict),
         10 => Err(CommandFailure::CommandExpired),
@@ -375,6 +384,49 @@ pub(in crate::raft) fn decode_reply(
         disposition,
         advice,
     })
+}
+
+pub(super) fn encode_retained_result(
+    body: &mut Vec<u8>,
+    checkpoints: Option<u64>,
+    result: &[u8],
+    limit: usize,
+) -> Result<(), TransportError> {
+    if let Some(checkpoints) = checkpoints {
+        if checkpoints == 0 || !result.is_empty() {
+            return Err(TransportError::Protocol);
+        }
+        body.extend_from_slice(&checkpoints.to_be_bytes());
+    } else {
+        let length = u32::try_from(result.len()).map_err(|_| TransportError::Limit)?;
+        if body
+            .len()
+            .checked_add(4)
+            .and_then(|n| n.checked_add(result.len()))
+            .is_none_or(|n| n > limit)
+        {
+            return Err(TransportError::Limit);
+        }
+        body.extend_from_slice(&length.to_be_bytes());
+        body.extend_from_slice(result);
+    }
+    Ok(())
+}
+
+pub(super) fn decode_retained_result(
+    body: &mut Reader<'_>,
+    status: u8,
+) -> Result<(Option<u64>, Vec<u8>), TransportError> {
+    if status == INTERRUPTED {
+        let checkpoints = u64::from_be_bytes(body.array()?);
+        if checkpoints == 0 {
+            return Err(TransportError::Protocol);
+        }
+        Ok((Some(checkpoints), Vec::new()))
+    } else {
+        let length = u32::from_be_bytes(body.array()?) as usize;
+        Ok((None, body.take(length)?.to_vec()))
+    }
 }
 
 #[cfg(test)]

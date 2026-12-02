@@ -117,31 +117,48 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
                 .key
                 .clone()
                 .ok_or_else(|| invalid("operation key required"))?;
-            let recorded = database
-                .prepare(format!("SELECT result FROM {ops} WHERE key = ?1"))
-                .bind([BindValue::from(key.as_str())])
-                .first(context, Some("result"))
-                .await?;
-            if let Some(Value::String(recorded)) = recorded {
-                return serde_json::from_str(&recorded).map_err(|error| invalid(error.to_string()));
-            }
             let (id, value) = (request.integer("id")?, request.text("v")?);
             let result = json!({"id": id, "v": value});
+            let receipt = format!("SELECT result FROM {ops} WHERE key = ?1");
+            if let Some(recorded) = database
+                .prepare_read_only(&receipt)
+                .bind([BindValue::from(key.as_str())])
+                .first(context, Some("result"))
+                .await?
+            {
+                return check_receipt(&recorded, &result);
+            }
+            // A concurrent retry can see the key absent in its pinned read.
+            // Recheck in the write transaction before applying the effect.
             let applied = database
                 .batch(
                     context,
                     &[
                         database
-                            .prepare(format!("INSERT INTO {items}(id, v) VALUES(?1, ?2)"))
-                            .bind_json([json!(id), json!(value)])?,
+                            .prepare(format!(
+                                "INSERT INTO {items}(id, v) SELECT ?1, ?2
+                                 WHERE NOT EXISTS (SELECT 1 FROM {ops} WHERE key = ?3)"
+                            ))
+                            .bind_json([json!(id), json!(value), json!(key)])?,
                         database
-                            .prepare(format!("INSERT INTO {ops}(key, result) VALUES(?1, ?2)"))
-                            .bind([BindValue::from(key), BindValue::from(result.to_string())]),
+                            .prepare(format!(
+                                "INSERT INTO {ops}(key, result) VALUES(?1, ?2)
+                                 ON CONFLICT(key) DO NOTHING"
+                            ))
+                            .bind([
+                                BindValue::from(key.as_str()),
+                                BindValue::from(result.to_string()),
+                            ]),
+                        database.prepare(receipt).bind([BindValue::from(key)]),
                     ],
                 )
                 .await?;
-            changed(&applied, 2)?;
-            Ok(result)
+            let recorded = applied
+                .get(2)
+                .and_then(|result| result.results.first())
+                .and_then(|row| row.get("result"))
+                .ok_or_else(|| invalid("committed batch returned no operation receipt"))?;
+            check_receipt(recorded, &result)
         }
         "run" => {
             let result = database
@@ -197,6 +214,76 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
                 .all(context)
                 .await?;
             Ok(json!({"before": before, "rows": rows.results, "bookmark": session.get_bookmark()}))
+        }
+        "session_resume" => {
+            let bookmark = request.text("bookmark")?;
+            let session = database.with_session(Some(&bookmark))?;
+            let before = session.get_bookmark();
+            let rows = session
+                .prepare(format!("SELECT id, v, n FROM {items} ORDER BY id"))
+                .all(context)
+                .await?;
+            Ok(json!({"before": before, "rows": rows.results, "bookmark": session.get_bookmark()}))
+        }
+        "session_rollback" => {
+            let session = database.with_session(Some("first-unconstrained"))?;
+            let failure = session
+                .batch(
+                    context,
+                    &[
+                        session.prepare(format!("UPDATE {items} SET n = n + 1 WHERE id = 10")),
+                        session.prepare(format!(
+                            "INSERT INTO {items}(id, v) VALUES(10, 'duplicate')"
+                        )),
+                    ],
+                )
+                .await
+                .err()
+                .ok_or_else(|| invalid("session batch accepted a duplicate key"))?;
+            if unresolved(&failure) {
+                return Err(failure);
+            }
+            Ok(json!({
+                "family": failure.family,
+                "duplicate": failure.cause().contains("UNIQUE constraint failed"),
+                "bookmark": session.get_bookmark(),
+            }))
+        }
+        "foreign_batch" => {
+            let foreign_binding = if request.database == "d0" {
+                "DB1"
+            } else {
+                "DB0"
+            };
+            let foreign = context
+                .sql(foreign_binding)
+                .map_err(sql::Error::from_error)?;
+            let statements = [
+                database.prepare(format!("UPDATE {items} SET n = n + 1 WHERE id = 10")),
+                foreign.prepare(format!("UPDATE {items} SET n = n + 1 WHERE id = 11")),
+            ];
+            let direct = database
+                .batch(context, &statements)
+                .await
+                .err()
+                .ok_or_else(|| invalid("database accepted a foreign statement"))?;
+            if unresolved(&direct) {
+                return Err(direct);
+            }
+            let session = database.with_session(Some("first-primary"))?;
+            let bound = session
+                .batch(context, &statements)
+                .await
+                .err()
+                .ok_or_else(|| invalid("session accepted a foreign statement"))?;
+            if unresolved(&bound) {
+                return Err(bound);
+            }
+            Ok(json!({
+                "database": direct.family,
+                "session": bound.family,
+                "bookmark": session.get_bookmark(),
+            }))
         }
         "reads" => {
             let statement = database.prepare(format!("SELECT id, v, n FROM {items} ORDER BY id"));
@@ -339,8 +426,22 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
     }
 }
 
+fn check_receipt(recorded: &Value, expected: &Value) -> Result<Value> {
+    let recorded = recorded
+        .as_str()
+        .ok_or_else(|| invalid("invalid operation receipt"))?;
+    let recorded =
+        serde_json::from_str::<Value>(recorded).map_err(|error| invalid(error.to_string()))?;
+    if recorded != *expected {
+        return Err(invalid(
+            "operation key was already used with different input",
+        ));
+    }
+    Ok(recorded)
+}
+
 /// Every operation the probe class registers for the `sdk` path.
-pub const OPERATIONS: [&str; 14] = [
+pub const OPERATIONS: [&str; 17] = [
     "migrate",
     "migrations",
     "write",
@@ -348,6 +449,9 @@ pub const OPERATIONS: [&str; 14] = [
     "exec",
     "batch_refused",
     "session",
+    "session_resume",
+    "session_rollback",
+    "foreign_batch",
     "reads",
     "read_only",
     "dump",
@@ -431,6 +535,17 @@ mod tests {
         ] {
             anyhow::ensure!(unresolved(&error) == expected, "{error}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_replay_requires_the_original_write_input() -> anyhow::Result<()> {
+        let original = json!({"id": 1, "v": "one"});
+        let recorded = Value::String(original.to_string());
+        assert_eq!(check_receipt(&recorded, &original)?, original);
+        let failure = check_receipt(&recorded, &json!({"id": 2, "v": "two"})).unwrap_err();
+        assert_eq!(failure.family, "SQL_TYPE_ERROR");
+        assert!(failure.cause().contains("different input"));
         Ok(())
     }
 }

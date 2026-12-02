@@ -72,6 +72,8 @@ impl Database {
         self.call(context, "__sqlExec", json!([sql.into()])).await
     }
 
+    /// Execute statements in a single transaction on this database.
+    /// Every statement must have been prepared for this same database identity.
     pub async fn batch(
         &self,
         context: &Context,
@@ -214,6 +216,15 @@ impl Target {
         context: &Context,
         statements: &[PreparedStatement],
     ) -> Result<Vec<ResultSet>> {
+        if statements
+            .iter()
+            .any(|statement| statement.target.database.identity != self.database.identity)
+        {
+            return Err(Error::new(
+                "SQL_TYPE_ERROR",
+                "batch contains a statement prepared for a different database",
+            ));
+        }
         let requests: Vec<_> = statements
             .iter()
             .map(|statement| &statement.request)
@@ -238,6 +249,8 @@ impl Session {
         self.0.prepare(sql.into())
     }
 
+    /// Execute statements prepared for the session's database and advance its
+    /// bookmark after the batch succeeds.
     pub async fn batch(
         &self,
         context: &Context,

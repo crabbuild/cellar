@@ -361,9 +361,10 @@ pub(crate) enum Counter {
     CellApplyPrefetchAdmissionRefusals,
     CellApplyPrefetchSkipped,
     CellCommandDeadlineRefusals,
+    CellInvocationSettlements,
 }
 
-const COUNTERS: [Counter; 101] = [
+const COUNTERS: [Counter; 102] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -465,6 +466,7 @@ const COUNTERS: [Counter; 101] = [
     Counter::CellReadExecutionRefusals,
     Counter::CellNameDiscoveryRefusals,
     Counter::CellResourceHistoryDiscoveries,
+    Counter::CellInvocationSettlements,
 ];
 
 impl Counter {
@@ -500,6 +502,7 @@ impl Counter {
             Self::CellApplyPrefetchSkipped => "cell_apply_prefetch_skipped",
             Self::CellBindingRecoveryClaims => "cell_binding_recovery_claims",
             Self::CellBindingRecoverySettlements => "cell_binding_recovery_settlements",
+            Self::CellInvocationSettlements => "cell_invocation_settlements",
             Self::CellNameSelections => "cell_name_quorum_selections",
             Self::CellKvResolvedPayloadPreparations => "cell_kv_resolved_payload_preparations",
             Self::CellKvLocalPayloadPreparations => "cell_kv_local_payload_preparations",

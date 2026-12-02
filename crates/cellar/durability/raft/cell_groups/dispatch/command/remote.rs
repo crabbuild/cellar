@@ -113,6 +113,9 @@ impl CellCommandInvocation {
                 self.ambiguous = previous_ambiguity;
             }
             self.error(match error {
+                TransportError::Command(CommandFailure::Uncertain) => {
+                    CellDispatchError::Execution(ExecutionError::Uncertain)
+                }
                 TransportError::Command(failure) | TransportError::CommandRejected(failure) => {
                     CellDispatchError::Execution(ExecutionError::Refused(failure))
                 }

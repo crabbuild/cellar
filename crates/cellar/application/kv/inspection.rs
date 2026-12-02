@@ -3,6 +3,16 @@
 //! Conditional operator edits share the namespace's revision and transaction.
 use super::*;
 
+pub(super) fn raft_revision(
+    history: &super::super::consensus::CellHistory,
+    revision: i64,
+) -> String {
+    format!(
+        "cg1:{}:{revision}",
+        hex::encode(crate::raft::cell_groups::cell_image_history_digest(history))
+    )
+}
+
 impl NamespaceCell {
     pub(super) fn revision(&self, revision: i64) -> Result<String> {
         if !self.storage.is_raft() {
@@ -11,12 +21,7 @@ impl NamespaceCell {
         let history = crate::storage::capture_raft_dispatch()?
             .ok_or(super::super::consensus::CommandFailure::UnsupportedCapability)?
             .source_history()?;
-        Ok(format!(
-            "cg1:{}:{revision}",
-            hex::encode(crate::raft::cell_groups::cell_image_history_digest(
-                &history
-            ))
-        ))
+        Ok(raft_revision(&history, revision))
     }
 
     pub(super) fn observed_revision(
@@ -50,5 +55,41 @@ impl NamespaceCell {
             .next()
             .ok_or_else(|| error("namespace revision range exhausted"))?;
         integer(&row, "value")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::consensus::{
+        CellHistory, CellId, ClusterId, IncarnationId, NamespaceId,
+    };
+
+    #[test]
+    fn raft_revisions_distinguish_cells_with_the_same_incarnation() -> Result<()> {
+        let cluster = ClusterId::new([1; 16])?;
+        let namespace = NamespaceId::new([2; 16])?;
+        let incarnation = IncarnationId::new([3; 16])?;
+        let revision = |name| -> Result<_> {
+            Ok(raft_revision(
+                &CellHistory {
+                    cluster,
+                    namespace,
+                    incarnation,
+                    cell: CellId::new(name)?,
+                },
+                17,
+            ))
+        };
+        let first = revision("__KV:first")?;
+        let second = revision("__KV:second")?;
+        assert_ne!(first, second);
+        for revision in [first, second] {
+            RevisionCondition {
+                revision: Some(revision),
+            }
+            .validate()?;
+        }
+        Ok(())
     }
 }

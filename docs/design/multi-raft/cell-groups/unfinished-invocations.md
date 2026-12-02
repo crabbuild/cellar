@@ -7,8 +7,11 @@ Purpose: Define the durable owner that drives every unfinished cell invocation t
 Status: design for CG17-03 and CG17-04 and formal cases 3, 9, 22 and 23,
 proposed on 2026-12-02, when the user chose to design an owner first. The user
 decided every open question the same day and accepted each recommendation; see
-[Decisions](#decisions). Dependent-call retries are implemented. The receipt
-owner and public outcome remain open.
+[Decisions](#decisions). Dependent-call retries are implemented. The local
+implementation records the original deadline on the first RPC checkpoint and
+projects it through the shared effect index. The private settlement command
+marks the original receipt interrupted after its children settle. Focused RF3
+verification and the public outcome remain open.
 References are `path:line` at `main` revision `9d6107c0b`. Statements marked
 *inferred* follow from reading the code and are not covered by a test.
 
@@ -387,10 +390,12 @@ invocation keeps every checkpoint it continued past
 it. Resends receive it until maintenance prunes the row and `CommandExpired`
 afterwards, the documented post-horizon behavior of case
 [28](primitive-acceptance-cases.md#28-primitives_receipt_retention_pruning_and_recreation).
-The owner pins nothing. A row pruned while still *Unfinished* ends the
-parent's obligation; its intents are keyed separately and stay with binding
-recovery. An unfinished parent's payload dependencies already block pruning of
-its client prefix (`raft_payloads.rs:233-256`) until settlement retires them.
+An *Unfinished* row keeps its client prefix through the original retry horizon
+and until settlement. This preserves the original identity and its pending
+parent obligation while binding recovery owns the intents. Live payload
+dependencies also protect the prefix until the settlement transaction retires
+them. After settlement, ordinary receipt pruning and the durable sequence floor
+apply.
 
 **Deadlines, clocks and cancellation.** The due time is the original wall
 deadline, pinned once. A wall-clock jump moves only this hint: a backward jump
@@ -418,26 +423,26 @@ EventStream ingress are cell RPCs and settle the same way.
 1. **Dependent calls retry their identity** (implemented). No format change. `run` in
    `cell_bindings.rs`, `retry_command` for every origin in `sql_ingress.rs`, and
    the named-binding contract text.
-2. **The owner.** The receipt owner states and pinned due time, continuation
+2. **The owner** (local implementation, scoped native verification). The
+   receipt owner states and pinned due time, continuation
    writes that refuse *Interrupted*, the summary projection and admission
    bound, the settle contract for every cell RPC class with its effect
    registration and worker exclusion, discovery in the effect scan, seals
    written as *Sealed*, and the removal of `__sys_raft_payload_retire` and of
    the phase-3 claim. The S3 receipt verifier compares the owner state as a
    stored field (`crates/cellar/durability/raft/cell_groups/archive/receipt.rs:53-62`).
-   This is a format-1 hard cutover of the receipt schema and of each cell RPC
-   class's schema digest: fresh namespaces and matching binaries. Until
-   increment 3 lands, resends of an *Interrupted* row keep answering ambiguous
-   `Uncertain`.
-3. **The public outcome.** `CommandFailure::Interrupted { command, checkpoints }`
-   ([decision 1](#decisions)); reply codes in the command and receipt wires
-   (`crates/cellar/durability/raft/command_cell_wire.rs:237-378`), including
-   one that reports a pending invocation as ambiguous `Uncertain` instead of
-   `Unavailable`; the definite-error text of `CellCommandError`
-   (`dispatch/command/mod.rs:34-46`); receipt lookup; the
-   [API reference](../../../22-api-reference.md); and the contract text in
-   qualification, protocols and named bindings. The recovery drills' oracles
-   change from unknown to *Interrupted*.
+   This is a format-1 hard cutover of the receipt schema and of compiled class
+   schema digests: fresh namespaces and matching binaries.
+3. **The public outcome** (local implementation, scoped native verification).
+   Resends return `CommandFailure::Interrupted { command, checkpoints }`
+   after the usual exact receipt proof. The receipt lookup response exposes
+   the same terminal outcome and its proof metadata. The command and receipt
+   wires also preserve ambiguous `Uncertain` for a pending invocation.
+   The live binding and EventStream acknowledgement recovery drills check
+   interruption under the original command identity. The EventStream drill
+   passed all eight in-memory RF3 profiles across both image modes, both
+   durability minima, and live and retained-restart cuts.
+   See the [API reference](../../../22-api-reference.md).
 
 Increments 2 and 3 may land together.
 
@@ -476,8 +481,8 @@ a formal case.
   finished.
 - **Quiescence depends on binding recovery.** An unreachable target keeps its
   parent ambiguous for as long as it stays unreachable.
-- **Hard cutover.** The receipt schema and every cell RPC class's schema digest
-  change; mixed binaries and old namespaces refuse.
+- **Hard cutover.** The receipt schema and compiled class schema digests
+  change. Mixed binaries and old namespaces refuse.
 - **Retry load.** Retries add traffic during leader moves and outages. The
   retry interval and the original deadline bound them, and an overload refusal
   is never retried.

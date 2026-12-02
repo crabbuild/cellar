@@ -68,15 +68,18 @@ pub struct Record {
     pub duplicate_commits: u64,
 }
 
-/// Faults a driver caused, in order, for every cell of the execution.
+/// Reply cuts made by the driver on a particular public path.
 #[derive(Default)]
 pub struct Faults {
-    events: Vec<(&'static str, Vec<String>)>,
+    events: BTreeMap<Path, Vec<(&'static str, String)>>,
 }
 
 impl Faults {
-    pub fn push(&mut self, kind: &'static str, subject: &str) {
-        self.events.push((kind, vec![subject.to_owned()]));
+    pub fn push(&mut self, path: Path, kind: &'static str, subject: &str) {
+        self.events
+            .entry(path)
+            .or_default()
+            .push((kind, subject.to_owned()));
     }
 }
 
@@ -169,6 +172,32 @@ pub struct ObservedGroup {
 }
 
 impl Deployment {
+    pub async fn enroll_probes(&self, timeout: Duration) -> Result<()> {
+        let cells = self.configuration.occupancy;
+        ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
+        for cell in 0..cells {
+            let mut enrolled = false;
+            for attempt in 0..30 {
+                let slot = &self.slots[attempt % self.slots.len()];
+                let response = self
+                    .client
+                    .post(format!("{}/enroll/p{cell}", slot.command))
+                    .bearer_auth(&self.token)
+                    .header("x-creation-id", hex::encode([0x30 + cell as u8; 16]))
+                    .header("x-command-timeout-ms", timeout.as_millis().to_string())
+                    .send()
+                    .await?;
+                if response.status() == 200 {
+                    enrolled = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            ensure!(enrolled, "probe cell p{cell} did not enroll");
+        }
+        Ok(())
+    }
+
     fn open(execution: &evidence::Execution) -> Result<Self> {
         let plan = execution.plan();
         let secrets =
@@ -358,16 +387,17 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
             driver.phase(phase, &deployment, &mut faults).await?;
         }
     }
-    for (kind, subjects) in &faults.events {
-        let subjects: Vec<_> = subjects.iter().map(String::as_str).collect();
-        execution.event(kind, &subjects)?;
-    }
     for cell in execution.cells_mut() {
         for group in &groups {
             let voters: Vec<_> = group.voters.iter().map(String::as_str).collect();
             cell.group(&group.history, &voters, group.cells)?;
         }
         let path = Path::parse(&cell.configuration().path)?;
+        if let Some(events) = faults.events.get(&path) {
+            for (kind, subject) in events {
+                cell.event(kind, &[subject.as_str()])?;
+            }
+        }
         let entry = cell.context().entry.clone();
         let driver = drivers
             .iter_mut()

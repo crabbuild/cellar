@@ -52,6 +52,22 @@ pub(crate) struct CellRpcDispatch {
     pub bindings: Option<Arc<dyn crate::application::cell_bindings::Host>>,
 }
 
+impl CellRpcDispatch {
+    fn wall_deadline(&self) -> anyhow::Result<u64> {
+        // Use one sample for the receipt and all binding captures. Reading
+        // wall time first keeps the conversion within the monotonic budget.
+        let wall = u64::try_from(crate::asyncrt::wall_ms())?;
+        let now = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+        let remaining = self
+            .deadline
+            .checked_sub(now)
+            .filter(|ms| *ms > 0)
+            .ok_or(RuntimeError::DeadlineExceeded)?;
+        wall.checked_add(remaining)
+            .ok_or_else(|| CommandFailure::Overloaded.into())
+    }
+}
+
 pub(crate) struct CellRpcEnvironment<'a> {
     pub admission: CommandAdmission,
     pub activation: &'a mut Option<crate::application::consensus::CellRpcActivation>,
@@ -66,6 +82,7 @@ pub(crate) struct CellRpcTurn {
     attempt: CommandAttempt,
     preparation: Option<StagePreparation>,
     step: u64,
+    wall_deadline: Option<u64>,
 }
 
 impl CellRpcTurn {
@@ -180,10 +197,16 @@ impl CellPrivateExecutor {
             input,
             environment.admission,
         )?;
-        let mut preparation = match self.prepare_stage(&attempt, allow_new)? {
+        let mut preparation = match self.prepare_stage(&attempt, allow_new, true)? {
             StageAdmission::Duplicate(receipt) => return Ok(CellRpcStart::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
+        let wall_deadline = environment
+            .dispatch
+            .as_ref()
+            .map(CellRpcDispatch::wall_deadline)
+            .transpose()
+            .map_err(private_failure)?;
         (environment.reserve)()?;
         let database = self
             .working
@@ -235,7 +258,7 @@ impl CellPrivateExecutor {
                                 retry_until_ms: attempt.request.retry_until_ms,
                                 now_unix_millis: attempt.inputs.now_unix_millis,
                                 durability: attempt.request.durability,
-                                deadline_unix_ms: None,
+                                deadline_unix_ms: wall_deadline,
                                 hint: Default::default(),
                             }
                         })
@@ -271,6 +294,7 @@ impl CellPrivateExecutor {
             attempt,
             preparation: Some(preparation),
             step: 0,
+            wall_deadline,
         })))
     }
 
@@ -297,6 +321,7 @@ impl CellPrivateExecutor {
             transaction,
             attempt,
             preparation,
+            wall_deadline: _,
             step,
         } = turn;
         // A callback destructor runs with its Storage view uninstalled.
@@ -394,6 +419,9 @@ impl CellPrivateExecutor {
             .step
             .checked_add(1)
             .ok_or(ExecutionError::Invalid("RPC checkpoint exhausted"))?;
+        let wall_deadline = turn
+            .wall_deadline
+            .ok_or(ExecutionError::Invalid("RPC checkpoint without deadline"))?;
         turn.transaction
             .turn(|tx| {
                 let connection = tx.framework()?;
@@ -402,6 +430,7 @@ impl CellPrivateExecutor {
                     &turn.attempt.request,
                     &self.options.limits,
                     step,
+                    wall_deadline,
                 )?;
                 command::check_capacity(self.options.limits, &connection)
             })
@@ -415,18 +444,20 @@ impl CellPrivateExecutor {
         // Read the actual frozen row on its SQL owner, before handing immutable
         // capture to another task. This metadata grants no continuation rights.
         let receipt = if turn.attempt.request.durability == Durability::S3 {
-            Some(
-                receipts::lookup_rpc_identity(
-                    self.working
-                        .as_ref()
-                        .ok_or(ExecutionError::RebuildRequired)?
-                        .database()
-                        .framework(),
-                    &turn.attempt.request,
-                    &self.options.limits,
-                )?
-                .ok_or(ExecutionError::Invalid("checkpoint captured receipt"))?,
-            )
+            let receipt = receipts::rpc_receipt(
+                self.working
+                    .as_ref()
+                    .ok_or(ExecutionError::RebuildRequired)?
+                    .database()
+                    .framework(),
+                &turn.attempt.request,
+                &self.options.limits,
+                step,
+            )?;
+            if receipt.rpc_due_at != Some(wall_deadline) {
+                return Err(ExecutionError::Invalid("checkpoint captured deadline"));
+            }
+            Some(receipt)
         } else {
             None
         };
@@ -513,12 +544,8 @@ impl CellPrivateExecutor {
                     "RPC checkpoint writer is not frozen",
                 ));
             }
-            receipts::lookup_rpc_identity(connection, &pending.request, &self.options.limits)?
-                .ok_or(ExecutionError::Uncertain)?
+            receipts::rpc_receipt(connection, &pending.request, &self.options.limits, step)?
         };
-        if receipt.rpc_step != Some(step) || !receipt.result().is_empty() {
-            return Err(ExecutionError::Invalid("RPC checkpoint receipt binding"));
-        }
         let receipt = CellCommittedReceipt {
             receipt,
             version: committed.cell().version.clone(),
@@ -651,12 +678,13 @@ impl CellPrivateExecutor {
             .working
             .as_mut()
             .ok_or(ExecutionError::RebuildRequired)?;
-        let receipt = receipts::lookup_rpc_identity(
+        let receipt = receipts::rpc_receipt(
             working.database_mut().framework(),
             &turn.attempt.request,
             &self.options.limits,
+            turn.step,
         )?;
-        if receipt.as_ref().and_then(|receipt| receipt.rpc_step) != Some(turn.step) {
+        if receipt.rpc_due_at != turn.wall_deadline {
             return Err(ExecutionError::Uncertain);
         }
         self.continue_rpc_checkpoint(turn)

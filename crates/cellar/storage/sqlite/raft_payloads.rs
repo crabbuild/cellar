@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) const MAX_DEPENDENCIES: usize = 4096;
-pub(crate) const RETIRE: &str = "__sys_raft_payload_retire";
 const MAX_DESCRIPTOR_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,50 +166,8 @@ fn exists(connection: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Retirement {
-    pub client: [u8; 16],
-    pub sequence: u64,
-}
-
-/// The SQL owner must exclude every live/parked same-cell frame before this
-/// operation is selected and again before its command enters. Pending child
-/// sequences retain their input dependencies until authenticated settlement.
-pub(crate) fn due(connection: &Connection) -> Result<Option<Retirement>> {
+pub(crate) fn retire(connection: &Connection, command: CommandId) -> Result<()> {
     as_framework_sql(|| {
-        if !exists(connection, "__sys_raft_payload_dependencies")? {
-            return Ok(None);
-        }
-        let sql = if exists(connection, "__sys_raft_binding_intents")? {
-            "SELECT d.parent_client,d.parent_sequence FROM __sys_raft_payload_dependencies d JOIN __sys_raft_receipts r ON r.client_id=d.parent_client AND r.sequence=d.parent_sequence WHERE d.retired=0 AND r.rpc_step IS NOT NULL AND NOT EXISTS(SELECT 1 FROM __sys_raft_binding_intents b WHERE b.parent_client=d.parent_client AND b.parent_sequence=d.parent_sequence AND b.phase!=3) ORDER BY d.parent_client,d.parent_sequence LIMIT 1"
-        } else {
-            "SELECT d.parent_client,d.parent_sequence FROM __sys_raft_payload_dependencies d JOIN __sys_raft_receipts r ON r.client_id=d.parent_client AND r.sequence=d.parent_sequence WHERE d.retired=0 AND r.rpc_step IS NOT NULL ORDER BY d.parent_client,d.parent_sequence LIMIT 1"
-        };
-        let row: Option<(Vec<u8>, Vec<u8>)> = connection
-            .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        row.map(|(client, sequence)| {
-            let key = Retirement {
-                client: client.as_slice().try_into()?,
-                sequence: u64::from_be_bytes(sequence.as_slice().try_into()?),
-            };
-            cellar_logic::consensus::CommandId::new(
-                cellar_logic::consensus::ClientId::new(key.client)?,
-                key.sequence,
-            )?;
-            Ok(key)
-        })
-        .transpose()
-    })
-}
-
-pub(crate) fn retire(connection: &Connection, key: &Retirement) -> Result<()> {
-    as_framework_sql(|| {
-        cellar_logic::consensus::CommandId::new(
-            cellar_logic::consensus::ClientId::new(key.client)?,
-            key.sequence,
-        )?;
         ensure!(
             !connection.is_autocommit(),
             "payload retirement requires command transaction"
@@ -219,13 +176,13 @@ pub(crate) fn retire(connection: &Connection, key: &Retirement) -> Result<()> {
             return Ok(());
         }
         if exists(connection, "__sys_raft_binding_intents")? {
-            let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND phase!=3)", rusqlite::params![key.client.as_slice(), key.sequence.to_be_bytes().as_slice()], |row| row.get(0))?;
+            let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND phase!=3)", rusqlite::params![command.client.bytes().as_slice(), command.sequence().to_be_bytes().as_slice()], |row| row.get(0))?;
             ensure!(
                 !pending,
                 cellar_logic::consensus::CommandFailure::Unavailable
             );
         }
-        connection.execute("UPDATE __sys_raft_payload_dependencies SET retired=1 WHERE parent_client=?1 AND parent_sequence=?2", rusqlite::params![key.client.as_slice(), key.sequence.to_be_bytes().as_slice()])?;
+        connection.execute("UPDATE __sys_raft_payload_dependencies SET retired=1 WHERE parent_client=?1 AND parent_sequence=?2", rusqlite::params![command.client.bytes().as_slice(), command.sequence().to_be_bytes().as_slice()])?;
         Ok(())
     })
 }

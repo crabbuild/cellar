@@ -25,6 +25,7 @@ mod host_sql;
 pub(crate) mod inspection;
 mod inspection_identity;
 mod inspection_wire;
+pub(crate) mod invocation_settlement;
 mod leader_advice;
 pub(crate) mod mailbox;
 mod manifest;

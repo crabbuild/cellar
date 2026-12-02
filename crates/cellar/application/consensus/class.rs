@@ -1917,6 +1917,17 @@ impl RaftClass {
         } else {
             super::native_rpc::has_ingress_nonce(input)
         };
+        if self.name == crate::deploy::KV_CLASS
+            && contract.operation == super::super::kv::PUT_IDENTIFIED
+        {
+            anyhow::ensure!(
+                id.client
+                    .bytes()
+                    .starts_with(super::super::kv::PUT_IDENTITY_PREFIX)
+                    && !nonce,
+                super::CommandFailure::UnsupportedCapability
+            );
+        }
         let ingress_class = matches!(
             self.name.as_str(),
             crate::deploy::SQL_CLASS
@@ -2031,6 +2042,15 @@ impl RaftClass {
     /// System operations are absent from public discovery and normal command
     /// validation. Only the node's owned business-feature adapters use them.
     pub(crate) fn system_contract(&self, operation: &str) -> Option<OperationContract> {
+        if self.has_invocation_settlement()
+            && operation == crate::raft::invocation_settlement::OPERATION
+        {
+            return Some(OperationContract {
+                operation: operation.into(),
+                kind: OperationKind::Command,
+                digest: Sha256::digest(operation.as_bytes()).into(),
+            });
+        }
         if self.has_binding_maintenance() {
             if operation == crate::raft::execution::binding_seal::OPERATION {
                 return Some(crate::raft::execution::binding_seal::contract());
@@ -2040,7 +2060,6 @@ impl RaftClass {
                 crate::storage::raft_binding_recovery::CLAIM
                     | crate::storage::raft_binding_recovery::SETTLE
                     | crate::storage::raft_binding_recovery::CONFIRM
-                    | crate::storage::raft_payloads::RETIRE
             ) {
                 return Some(OperationContract {
                     operation: operation.into(),
@@ -2124,7 +2143,9 @@ impl RaftClass {
     }
 
     pub(crate) fn has_system_commands(&self) -> bool {
-        !self.system_commands.is_empty() || self.has_binding_maintenance()
+        !self.system_commands.is_empty()
+            || self.has_binding_maintenance()
+            || self.has_invocation_settlement()
     }
 
     /// Bindings require the shared recovery owner even without user effects.
@@ -2135,7 +2156,11 @@ impl RaftClass {
     }
 
     pub(crate) fn has_scheduled_work(&self) -> bool {
-        !self.system_commands.is_empty() || self.has_binding_maintenance()
+        self.has_system_commands()
+    }
+
+    pub(crate) fn has_invocation_settlement(&self) -> bool {
+        self.uses_cell_factory()
     }
 
     pub(crate) fn has_binding_maintenance(&self) -> bool {
@@ -2215,13 +2240,21 @@ impl RaftClass {
             digest: request.contract_digest,
         };
         self.validate_system_operation(&contract)?;
-        if contract.operation == crate::storage::raft_payloads::RETIRE {
+        if contract.operation == crate::raft::invocation_settlement::OPERATION {
             let _guard = CallbackGuard::enter()?;
-            anyhow::ensure!(input.len() <= 128, super::CommandFailure::Overloaded);
+            anyhow::ensure!(
+                input.len() <= crate::raft::invocation_settlement::MAX_KEY_BYTES,
+                super::CommandFailure::Overloaded
+            );
             let key = serde_json::from_slice(input)?;
             let connection = transaction.framework()?;
-            crate::storage::raft_payloads::retire(&connection, &key)?;
-            return Ok(vec![1]);
+            let settled = crate::raft::invocation_settlement::settle(
+                &connection,
+                &key,
+                transaction.inputs().now_unix_millis,
+                request.durability,
+            )?;
+            return Ok(vec![u8::from(settled)]);
         }
         if contract.operation == crate::raft::execution::binding_seal::OPERATION {
             let _guard = CallbackGuard::enter()?;
@@ -2454,6 +2487,7 @@ impl RaftClass {
         let mut hash = Sha256::new();
         hash.update(b"cellar-cell-class-call-schedule-1");
         hash.update(self.base_schema_digest);
+        hash.update(b"raft-receipt-rpc-deadline-1");
         if self.sandbox_catalog {
             hash.update(b"shared-sandbox-catalog-1");
             hash.update(b"shared-sandbox-owner-minimum-1");
@@ -2576,7 +2610,9 @@ impl RaftClass {
             hash.update(crate::storage::raft_binding_recovery::SETTLE.as_bytes());
             hash.update(crate::storage::raft_binding_recovery::CONFIRM.as_bytes());
             hash.update(b"binding-settlement-confirmation-1");
-            hash.update(crate::storage::raft_payloads::RETIRE.as_bytes());
+        }
+        if self.has_invocation_settlement() {
+            hash.update(crate::raft::invocation_settlement::OPERATION.as_bytes());
         }
         if !self.system_commands.is_empty() {
             hash.update(b"system-commands-1");

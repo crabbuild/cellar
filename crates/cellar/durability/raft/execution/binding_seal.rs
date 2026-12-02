@@ -84,9 +84,8 @@ pub(crate) fn execute(
     let state =
         receipts::seal_binding_sequence(&connection, &original, maintenance.client, &limits)?;
     // 0: unused sequence consumed without business execution; 1: an exact
-    // complete/partial/sealed receipt already consumed it. Neither is a child
-    // business result. 2 reports only a replicated expired-through floor.
-    // Normal lookup of a partial/sealed receipt stays unknown.
+    // completed/interrupted/sealed receipt already consumed it. Neither code
+    // carries a business result. 2 reports a replicated expired-through floor.
     Ok(vec![state as u8])
 }
 

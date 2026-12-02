@@ -16,6 +16,7 @@ pub(in crate::application) fn kv_service() -> Result<RaftClass, RegistrationErro
     for method in [
         "__kvGet",
         "__kvPut",
+        crate::application::kv::PUT_IDENTIFIED,
         "__kvDelete",
         "__kvList",
         "__kvMetrics",

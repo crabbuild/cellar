@@ -1,0 +1,526 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Ordinary KV bindings on the three public paths in case 26.
+// The driver loses a response and waits outside the voter runtimes.
+#![allow(clippy::disallowed_methods)]
+use super::evidence::OutcomeKind;
+use super::primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record};
+use super::primitive_kv_identity::{
+    call, observe, outcome, prepare, record, value, wall_seconds, KvIdentity,
+};
+use super::primitive_relay::Relay;
+use anyhow::{ensure, Context, Result};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+const ENTRY: &str = "kv-binding";
+const TTL: u64 = 600;
+const TEXT: &str = r#"{"title":"durable"}"#;
+const BYTES: [u8; 3] = [0, 255, 1];
+const STREAM_SIZE: usize = 1024 * 1024 + 37;
+const STREAM_FILL: u8 = 165;
+
+const OPERATIONS: &[(&str, &[&str])] = &[
+    (
+        "put-text",
+        &[
+            "cellar::sdk::Context::kv",
+            "cellar::sdk::kv",
+            "cellar::sdk::kv::Namespace",
+            "cellar::sdk::kv::Namespace::put_text",
+            "cellar::sdk::kv::PutOptions",
+            "cellar::sdk::KvLimits",
+            "cellar::sdk::limits::KvLimits",
+        ],
+    ),
+    ("put-bytes", &["cellar::sdk::kv::Namespace::put_bytes"]),
+    ("put-stream", &["cellar::sdk::kv::Namespace::put_stream"]),
+    (
+        "get",
+        &[
+            "cellar::sdk::kv::Namespace::get",
+            "cellar::sdk::kv::ReadType",
+            "cellar::sdk::kv::ReadValue",
+        ],
+    ),
+    (
+        "get-with-metadata",
+        &[
+            "cellar::sdk::kv::Namespace::get_with_metadata",
+            "cellar::sdk::kv::WithMetadata",
+        ],
+    ),
+    ("get-many", &["cellar::sdk::kv::Namespace::get_many"]),
+    (
+        "get-many-with-metadata",
+        &["cellar::sdk::kv::Namespace::get_many_with_metadata"],
+    ),
+    (
+        "list",
+        &[
+            "cellar::sdk::kv::Namespace::list",
+            "cellar::sdk::kv::ListOptions",
+            "cellar::sdk::kv::ListResult",
+            "cellar::sdk::kv::ListedKey",
+        ],
+    ),
+    ("delete", &["cellar::sdk::kv::Namespace::delete"]),
+    ("delete-many", &["cellar::sdk::kv::Namespace::delete_many"]),
+];
+
+#[derive(Default)]
+pub struct KvBinding {
+    records: BTreeMap<Path, Vec<Record>>,
+}
+
+struct Command {
+    id: String,
+    horizon: u64,
+}
+
+impl Command {
+    fn new(client: [u8; 16], sequence: usize) -> Result<Self> {
+        Ok(Self {
+            id: Self::id(client, sequence),
+            horizon: u64::try_from(cellar::asyncrt::wall_ms())? + 120_000,
+        })
+    }
+
+    fn id(client: [u8; 16], sequence: usize) -> String {
+        format!("{}:{sequence}", hex::encode(client))
+    }
+
+    async fn send(
+        &self,
+        deployment: &Deployment,
+        base: &str,
+        operation: &Value,
+    ) -> Result<(u16, Value)> {
+        let name = operation["name"].as_str().context("KV SDK operation")?;
+        let response = deployment
+            .client
+            .post(format!("{base}/sdk/p0/kv-{name}"))
+            .bearer_auth(&deployment.token)
+            .header("x-command-id", &self.id)
+            .header("x-retry-until-ms", self.horizon.to_string())
+            .header("x-command-timeout-ms", "30000")
+            .json(&json!({"path":"sdk","binding":"KV0","operation":operation}))
+            .send()
+            .await?;
+        Ok((response.status().as_u16(), response.json().await?))
+    }
+
+    fn receipt(deployment: &Deployment, (status, reply): (u16, Value)) -> Result<Value> {
+        ensure!(
+            status == 200
+                && reply["durability"] == deployment.configuration.minimum
+                && reply["sequence"]
+                    .as_u64()
+                    .is_some_and(|sequence| sequence != 0),
+            "KV SDK receipt {status}: {reply}"
+        );
+        value((status, reply["result"].clone()))
+    }
+}
+
+fn client_id() -> Result<[u8; 16]> {
+    let mut client = [0u8; 16];
+    getrandom::fill(&mut client)
+        .map_err(|error| anyhow::anyhow!("KV SDK command client: {error}"))?;
+    Ok(client)
+}
+
+struct Baseline<'a> {
+    deployment: &'a Deployment,
+    path: Path,
+    slot: usize,
+    client: [u8; 16],
+    next: usize,
+    records: Vec<Record>,
+}
+
+impl Baseline<'_> {
+    async fn send(&mut self, operation: Value) -> Result<Value> {
+        let slot = &self.deployment.slots[self.slot];
+        self.next += 1;
+        let reply = match self.path {
+            Path::Sdk => Command::receipt(
+                self.deployment,
+                Command::new(self.client, self.next)?
+                    .send(self.deployment, &slot.command, &operation)
+                    .await?,
+            ),
+            Path::Native | Path::Axum => value(
+                call(
+                    self.deployment,
+                    &slot.public,
+                    self.path,
+                    "KV0",
+                    operation.clone(),
+                )
+                .await?,
+            ),
+        };
+        reply.with_context(|| {
+            format!(
+                "{} KV {} (operation {}, read type {})",
+                self.path.name(),
+                operation["name"],
+                self.next,
+                operation["kind"],
+            )
+        })
+    }
+
+    async fn independent(&self, operation: Value) -> Result<Value> {
+        let peer = &self.deployment.slots[(self.slot + 1) % self.deployment.slots.len()];
+        value(
+            call(
+                self.deployment,
+                &peer.public,
+                Path::Native,
+                "KV0",
+                operation,
+            )
+            .await?,
+        )
+    }
+
+    fn record(
+        &mut self,
+        name: &str,
+        kind: OutcomeKind,
+        expected_reply: &Value,
+        reply: &Value,
+        expected_state: &Value,
+        state: &Value,
+    ) -> Result<()> {
+        ensure!(
+            expected_reply == reply && expected_state == state,
+            "{} KV {name}: expected {expected_reply} and state {expected_state}, got {reply} and state {state}",
+            self.path.name()
+        );
+        let symbols = OPERATIONS
+            .iter()
+            .find(|op| op.0 == name)
+            .context("unclassified KV operation")?
+            .1;
+        let proof = if kind == OutcomeKind::Committed {
+            &self.deployment.configuration.minimum
+        } else {
+            "none"
+        };
+        let identity = match self.path {
+            Path::Sdk => Command::id(self.client, self.next),
+            Path::Native | Path::Axum => format!("{}/{name}/{}", self.path.name(), self.next),
+        };
+        let expected = outcome(kind, expected_reply, expected_state)?;
+        let observed = outcome(kind, reply, state)?;
+        self.records.extend(
+            symbols
+                .iter()
+                .map(|symbol| record(symbol, &identity, expected.clone(), observed.clone(), proof)),
+        );
+        Ok(())
+    }
+
+    async fn write(&mut self, operation: Value, check: Value, expected: Value) -> Result<()> {
+        let name = operation["name"]
+            .as_str()
+            .context("KV write operation")?
+            .to_owned();
+        let reply = self.send(operation).await?;
+        let observed = self.independent(check).await?;
+        self.record(
+            &name,
+            OutcomeKind::Committed,
+            &Value::Null,
+            &reply,
+            &expected,
+            &observed,
+        )
+    }
+
+    async fn read(&mut self, operation: Value, expected: Value) -> Result<()> {
+        let name = operation["name"]
+            .as_str()
+            .context("KV read operation")?
+            .to_owned();
+        let reply = self.send(operation.clone()).await?;
+        let observed = self.independent(operation).await?;
+        self.record(
+            &name,
+            OutcomeKind::Observed,
+            &expected,
+            &reply,
+            &expected,
+            &observed,
+        )
+    }
+
+    async fn pages(&mut self, prefix: &str, expected_keys: &[Value]) -> Result<()> {
+        let first = self
+            .send(json!({"name":"list","prefix":prefix,"limit":1}))
+            .await?;
+        let cursor = first["cursor"]
+            .as_str()
+            .filter(|cursor| !cursor.is_empty())
+            .context("first KV list cursor")?;
+        let page = |listed: &Value| {
+            json!({
+                "keys": listed["keys"], "list_complete": listed["list_complete"],
+                "has_cursor": listed["cursor"].as_str().is_some_and(|cursor| !cursor.is_empty()),
+                "cache_status": listed["cache_status"],
+            })
+        };
+        let expected_state = listing(expected_keys);
+        let state = self
+            .independent(json!({"name":"list","prefix":prefix,"limit":3}))
+            .await?;
+        self.record(
+            "list", OutcomeKind::Observed,
+            &json!({"keys":[expected_keys[0]],"list_complete":false,"has_cursor":true,"cache_status":null}),
+            &page(&first), &expected_state, &state,
+        )?;
+
+        // Resume the original opaque cursor through a different voter via
+        // the same public binding path.
+        self.slot = (self.slot + 1) % self.deployment.slots.len();
+        let last = self
+            .send(json!({"name":"list","prefix":prefix,"limit":3,"cursor":cursor}))
+            .await?;
+        let observed = self
+            .independent(json!({"name":"list","prefix":prefix,"limit":3}))
+            .await?;
+        self.record(
+            "list", OutcomeKind::Observed,
+            &json!({"keys":expected_keys[1..],"list_complete":true,"has_cursor":false,"cache_status":null}),
+            &page(&last), &expected_state, &observed,
+        )
+    }
+
+    async fn exercise(&mut self) -> Result<()> {
+        let prefix = format!("case26/ordinary/{}/", self.path.name());
+        let limits: cellar::sdk::limits::KvLimits = cellar::sdk::KvLimits::default();
+        let text = format!("{prefix}a");
+        let text = format!(
+            "{text}{}",
+            "x".repeat(
+                limits
+                    .max_key_bytes
+                    .checked_sub(text.len())
+                    .context("KV key limit")?
+            )
+        );
+        let bytes = format!("{prefix}b");
+        let stream = format!("{prefix}c");
+        let missing = format!("{prefix}missing");
+        let expiration = wall_seconds()? + TTL;
+        let metadata = json!({"title":"metadata","number":7});
+        let text_value = json!({"text":TEXT});
+        let json_value = json!({"json":{"title":"durable"}});
+        let with_metadata = |value: &Value, meta: &Value| json!({"value":value,"metadata":meta,"cache_status":null});
+        let digested =
+            |data: &[u8]| json!({"bytes":data.len(),"sha256":hex::encode(Sha256::digest(data))});
+        let text_key = json!({"name":text,"metadata":metadata,"expiration":expiration});
+        let bytes_key = json!({"name":bytes,"metadata":null,"expiration":null});
+        let stream_key = json!({"name":stream,"metadata":null,"expiration":null});
+        let bytes_value = digested(&BYTES);
+        let stream_value = digested(&vec![STREAM_FILL; STREAM_SIZE]);
+        self.write(
+            json!({"name":"put-text","key":text,"text":TEXT,"options":{"expiration":expiration,"metadata":metadata}}),
+            json!({"name":"get","key":text}),
+            text_value.clone(),
+        ).await?;
+        self.write(
+            json!({"name":"put-bytes","key":bytes,"bytes":BYTES}),
+            json!({"name":"get","key":bytes,"kind":"bytes"}),
+            bytes_value.clone(),
+        )
+        .await?;
+        self.write(
+            json!({"name":"put-stream","key":stream,"bytes":STREAM_SIZE,"fill":STREAM_FILL}),
+            json!({"name":"get","key":stream,"kind":"stream"}),
+            stream_value.clone(),
+        )
+        .await?;
+        self.read(
+            json!({"name":"get","key":stream,"kind":"stream"}),
+            stream_value,
+        )
+        .await?;
+        self.read(
+            json!({"name":"get","key":bytes,"kind":"bytes"}),
+            bytes_value,
+        )
+        .await?;
+        self.read(
+            json!({"name":"get","key":text,"kind":"json"}),
+            json_value.clone(),
+        )
+        .await?;
+        self.read(
+            json!({"name":"get-with-metadata","key":text,"kind":"json"}),
+            with_metadata(&json_value, &metadata),
+        )
+        .await?;
+        self.read(
+            json!({"name":"get-many","keys":[text,missing,text]}),
+            json!([[text, text_value], [missing, null]]),
+        )
+        .await?;
+        self.read(
+            json!({"name":"get-many-with-metadata","keys":[text,missing]}),
+            json!([
+                [text, with_metadata(&text_value, &metadata)],
+                [missing, with_metadata(&Value::Null, &Value::Null)]
+            ]),
+        )
+        .await?;
+        self.pages(&prefix, &[text_key.clone(), bytes_key, stream_key.clone()])
+            .await?;
+        self.write(
+            json!({"name":"delete","key":bytes}),
+            json!({"name":"list","prefix":prefix}),
+            listing(&[text_key, stream_key]),
+        )
+        .await?;
+        self.write(
+            json!({"name":"delete-many","keys":[text,stream,missing]}),
+            json!({"name":"list","prefix":prefix}),
+            listing(&[]),
+        )
+        .await
+    }
+}
+
+fn listing(keys: &[Value]) -> Value {
+    json!({"keys":keys,"list_complete":true,"cursor":null,"cache_status":null})
+}
+
+async fn sdk_retry(deployment: &Deployment, faults: &mut Faults) -> Result<Record> {
+    let source = &deployment.slots[0].command;
+    let observer = &deployment.slots[2].public;
+    let key = "case26/ordinary/sdk-retry";
+    let command = Command::new(client_id()?, 1)?;
+    let mutation = json!({"name":"put-text","key":key,"text":TEXT,
+        "options":{"expiration_ttl":TTL,"metadata":{"command":command.id}}});
+    ensure!(observe(deployment, observer, key).await?["value"].is_null());
+    let relay = Relay::start(
+        source
+            .strip_prefix("http://")
+            .context("KV SDK relay upstream")?
+            .parse()?,
+    )
+    .await?;
+    let before = wall_seconds()?;
+    relay.arm();
+    let response = command
+        .send(
+            deployment,
+            &format!("http://{}", relay.address()),
+            &mutation,
+        )
+        .await;
+    if let Ok((status, reply)) = response {
+        anyhow::bail!("the KV SDK reply reached the caller: {status} {reply}");
+    }
+    relay.settled(1)?;
+    let state = observe(deployment, observer, key).await?;
+    let after = wall_seconds()?;
+    let expiration = state["list"]["keys"][0]["expiration"]
+        .as_u64()
+        .context("committed KV SDK expiry")?;
+    ensure!((before + TTL..=after + TTL).contains(&expiration));
+    ensure!(
+        state
+            == json!({"value":{"text":TEXT},"list":listing(&[
+                json!({"name":key,"metadata":{"command":command.id},"expiration":expiration})
+            ])}),
+        "KV SDK write did not commit its exact value and TTL: {state}"
+    );
+    faults.push(Path::Sdk, "commit-reply-lost", &command.id);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let receipt = command
+        .send(deployment, &deployment.slots[1].command, &mutation)
+        .await?;
+    let reply = Command::receipt(deployment, receipt)?;
+    ensure!(reply.is_null());
+    let replayed = observe(deployment, observer, key).await?;
+    ensure!(
+        replayed == state,
+        "KV SDK retry changed the original value or expiry"
+    );
+    faults.push(Path::Sdk, "same-id-reconciled", &command.id);
+    Ok(record(
+        "cellar::sdk::kv::Namespace::put_text",
+        &command.id,
+        outcome(OutcomeKind::Committed, &Value::Null, &state)?,
+        outcome(OutcomeKind::Committed, &reply, &replayed)?,
+        &deployment.configuration.minimum,
+    ))
+}
+
+impl FamilyDriver for KvBinding {
+    fn entries(&self) -> &'static [&'static str] {
+        &[ENTRY]
+    }
+
+    fn coverage(&self) -> Vec<(&'static str, Vec<Path>)> {
+        OPERATIONS
+            .iter()
+            .flat_map(|(_, symbols)| symbols.iter())
+            .map(|&symbol| (symbol, Path::ALL.to_vec()))
+            .collect()
+    }
+
+    fn prepare<'a>(&'a mut self, deployment: &'a Deployment) -> BoxFuture<'a, Result<()>> {
+        Box::pin(prepare(deployment))
+    }
+
+    fn phase<'a>(
+        &'a mut self,
+        phase: Phase,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match phase {
+                Phase::Baseline => {
+                    for (slot, path) in Path::ALL.into_iter().enumerate() {
+                        let mut baseline = Baseline {
+                            deployment,
+                            path,
+                            slot,
+                            client: client_id()?,
+                            next: 0,
+                            records: Vec::new(),
+                        };
+                        baseline.exercise().await?;
+                        self.records.insert(path, baseline.records);
+                    }
+                }
+                Phase::Retry => {
+                    self.records
+                        .get_mut(&Path::Sdk)
+                        .context("missing ordinary KV SDK baseline")?
+                        .push(sdk_retry(deployment, faults).await?);
+                    for (slot, path) in [Path::Native, Path::Axum].into_iter().enumerate() {
+                        KvIdentity::retry(deployment, path, slot, faults).await?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn records(&mut self, path: Path) -> Result<Vec<Record>> {
+        self.records
+            .remove(&path)
+            .context("missing ordinary KV records")
+    }
+}

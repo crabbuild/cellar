@@ -1,0 +1,262 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Physical controls belong to the runner that created the deployment.
+#![allow(clippy::disallowed_methods)] // The mailbox is runner-owned test I/O.
+
+use super::evidence::{self, Plan, Platform};
+use anyhow::{bail, ensure, Context as _, Result};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use tokio::fs;
+
+const CONTROL_ENV: &str = "CELLAR_PRIMITIVE_CONTROL";
+const RESPONSE_LIMIT: usize = 64 * 1024;
+const ACTION_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Action {
+    Kill,
+    Stop,
+    Start,
+    Disconnect,
+    Connect,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    sequence: u64,
+    action: Action,
+    slot: u64,
+    process: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    sequence: u64,
+    result: Option<ActionResult>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ActionResult {
+    pub process: String,
+    pub exit_code: Option<i32>,
+    pub capacity: Option<serde_json::Value>,
+    pub admin: Option<String>,
+}
+
+pub(super) struct Lab {
+    directory: PathBuf,
+    slots: BTreeMap<u64, String>,
+    next: Option<u64>,
+}
+
+impl Lab {
+    pub fn open(plan: &Plan) -> Result<Self> {
+        let secrets = PathBuf::from(
+            std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets directory")?,
+        );
+        let directory = PathBuf::from(
+            std::env::var_os(CONTROL_ENV).context("runner did not open physical controls")?,
+        );
+        ensure!(
+            directory == secrets.join("control") && directory.is_absolute(),
+            "control directory must be under the execution's private secrets"
+        );
+        let slots: BTreeMap<_, _> = plan
+            .slots
+            .iter()
+            .map(|slot| (slot.slot, slot.process.clone()))
+            .collect();
+        ensure!(
+            slots.len() == plan.slots.len(),
+            "duplicate controlled process slot"
+        );
+        Ok(Self {
+            directory,
+            slots,
+            next: Some(1),
+        })
+    }
+
+    /// A timeout leaves the action unconfirmed. Disallow subsequent actions
+    /// on this handle until the owning runner has joined its controller.
+    pub async fn action(&mut self, action: Action, slot: u64) -> Result<ActionResult> {
+        let process = self.slots.get(&slot).context("unplanned fault slot")?;
+        let sequence = self
+            .next
+            .take()
+            .context("prior physical action unresolved")?;
+        let request = self.directory.join("request.json");
+        let response = self.directory.join("response.json");
+        ensure!(
+            !request.try_exists()? && !response.try_exists()?,
+            "another physical request is in progress"
+        );
+        let temporary = self.directory.join("request.tmp");
+        let data = serde_json::to_vec(&Request {
+            sequence,
+            action,
+            slot,
+            process,
+        })?;
+        fs::write(&temporary, data).await?;
+        fs::rename(temporary, request).await?;
+        let result = tokio::time::timeout(ACTION_TIMEOUT, async {
+            loop {
+                match fs::read(&response).await {
+                    Ok(reply) => return Ok(reply),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error),
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("runner did not confirm {action:?} on slot {slot}"))??;
+        ensure!(result.len() <= RESPONSE_LIMIT, "oversize physical reply");
+        let reply: Reply = serde_json::from_slice(&result)?;
+        ensure!(
+            reply.sequence == sequence,
+            "physical reply names another action"
+        );
+        fs::remove_file(response).await?;
+        match (reply.result, reply.error) {
+            (Some(result), None) => {
+                ensure!(
+                    result.process == *process,
+                    "physical reply names another process"
+                );
+                self.next = sequence.checked_add(1);
+                Ok(result)
+            }
+            (None, Some(error)) => bail!("physical action {action:?} on slot {slot}: {error}"),
+            _ => bail!("invalid physical reply"),
+        }
+    }
+}
+
+/// The native runner can invoke this check against a deployed plan. It emits
+/// no primitive evidence. Ordinary test runs check the same request/reply wire.
+#[tokio::test]
+async fn primitive_physical_control_round_trip() -> Result<()> {
+    if std::env::var_os(CONTROL_ENV).is_some() {
+        return check_running_lab().await;
+    }
+    let root = tempfile::tempdir()?;
+    let identity = "a".repeat(64);
+    let mut lab = Lab {
+        directory: root.path().to_owned(),
+        slots: BTreeMap::from([(2, identity.clone())]),
+        next: Some(1),
+    };
+    let answer = async {
+        let request = root.path().join("request.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let bytes = loop {
+            match fs::read(&request).await {
+                Ok(bytes) => break bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "missing control request"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let sent: serde_json::Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            sent == serde_json::json!({
+                "sequence": 1, "action": "kill", "slot": 2, "process": identity,
+            })
+        );
+        fs::remove_file(request).await?;
+        let temporary = root.path().join("response.tmp");
+        fs::write(
+            &temporary,
+            serde_json::to_vec(&serde_json::json!({
+                "sequence": 1, "result": {"process": "foreign", "exit_code": -9},
+            }))?,
+        )
+        .await?;
+        fs::rename(temporary, root.path().join("response.json")).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, answer) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(lab.action(Action::Kill, 2), answer)
+    })
+    .await?;
+    answer?;
+    ensure!(result.is_err());
+    ensure!(lab.action(Action::Start, 2).await.is_err());
+    Ok(())
+}
+
+async fn check_running_lab() -> Result<()> {
+    let location = std::env::var_os(evidence::PLAN_ENV).context("primitive plan")?;
+    let plan: Plan = serde_json::from_slice(&fs::read(location).await?)?;
+    let mut lab = Lab::open(&plan)?;
+    let slot = plan
+        .slots
+        .iter()
+        .find(|slot| slot.role == "voter" && slot.slot != 0);
+    let slot = slot.context("controlled voter other than the operator")?;
+    if matches!(plan.platform, Platform::Docker) {
+        lab.action(Action::Disconnect, slot.slot).await?;
+        lab.action(Action::Connect, slot.slot).await?;
+    }
+    let killed = lab.action(Action::Kill, slot.slot).await?;
+    let expected = match plan.platform {
+        Platform::Docker => 137,
+        Platform::Development => -9,
+    };
+    ensure!(killed.exit_code == Some(expected));
+    let restarted = lab.action(Action::Start, slot.slot).await?;
+    ensure!(restarted.process == slot.process && restarted.exit_code.is_none());
+    // A controlled start confirms the launch. Wait until the daemon is
+    // serving before permitting the runner to join it during teardown.
+    let token = fs::read_to_string(
+        PathBuf::from(std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets")?)
+            .join("token"),
+    )
+    .await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Ok(response) = client
+                .get(&slot.endpoints.observation)
+                .bearer_auth(token.trim())
+                .send()
+                .await
+            {
+                if response.status() == reqwest::StatusCode::OK
+                    && response
+                        .json::<serde_json::Value>()
+                        .await
+                        .is_ok_and(|view| view["slot"] == slot.slot)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("restarted voter did not resume serving")?;
+    let standby = plan
+        .slots
+        .iter()
+        .find(|slot| slot.role == "standby")
+        .context("standby slot")?;
+    let admitted = lab.action(Action::Start, standby.slot).await?;
+    ensure!(admitted.capacity.is_some() && admitted.admin.is_some());
+    ensure!(lab.action(Action::Stop, standby.slot).await?.exit_code == Some(0));
+    Ok(())
+}

@@ -22,37 +22,6 @@ pub(crate) struct RaftDispatchContext {
     pub binding_source: Option<crate::application::cell_bindings::Source>,
 }
 
-impl RaftDispatchContext {
-    /// Capture the original wall deadline once for all captures and checkpoints
-    /// of this invocation. Re-converting a remaining monotonic duration later
-    /// can renew expiry through clock changes or millisecond sample skew.
-    pub(crate) fn pin_source_deadline(mut self) -> Result<Self> {
-        if let Some(source) = &mut self.binding_source {
-            // Sample wall time first so time between the two samples cannot
-            // extend the original monotonic budget.
-            let wall = u64::try_from(crate::asyncrt::wall_ms())?;
-            let now = self
-                .domain
-                .mono_ms()
-                .map_err(|_| consensus::RuntimeError::Closed)?;
-            let remaining = self
-                .deadline
-                .checked_sub(now)
-                .filter(|n| *n != 0)
-                .ok_or(consensus::RuntimeError::DeadlineExceeded)?;
-            let deadline = wall
-                .checked_add(remaining)
-                .ok_or(consensus::CommandFailure::Overloaded)?;
-            source.deadline_unix_ms = Some(
-                source
-                    .deadline_unix_ms
-                    .map_or(deadline, |old| old.min(deadline)),
-            );
-        }
-        Ok(self)
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct RaftDispatch {
     authority: RaftStorageAuthority,

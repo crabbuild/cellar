@@ -252,7 +252,13 @@ impl Cell for Caller {
                             return std::future::pending().await;
                         }
                     }
-                    json!({"receipt":receipt,"expires_ms":batch.expires_at_ms,"effects":storage.get_json("effects")?,"records":batch.records.iter().map(|r|&r.event).collect::<Vec<_>>()})
+                    json!({
+                        "receipt": receipt,
+                        "expires_ms": batch.expires_at_ms,
+                        "effects": storage.get_json("effects")?,
+                        "records": batch.records.iter().map(|record| &record.event).collect::<Vec<_>>(),
+                        "encoded": batch.records.iter().map(|record| hex::encode(record.encoded())).collect::<Vec<_>>(),
+                    })
                 }
                 "Ack" => {
                     let receipt = events::Receipt::decode(args.as_str().context("receipt")?)?;
@@ -270,7 +276,10 @@ impl Cell for Caller {
                             };
                             match delivery.code {
                                 events::ErrorCode::LeaseExpired
-                                | events::ErrorCode::StaleReceipt => json!(delivery.code.as_str()),
+                                | events::ErrorCode::StaleReceipt
+                                | events::ErrorCode::SubscriptionReset => {
+                                    json!(delivery.code.as_str())
+                                }
                                 _ => return Err(error),
                             }
                         }
@@ -308,6 +317,7 @@ impl Cell for Caller {
                     )
                 }
                 "Status" => json!(self.0.subscription("fulfillment")?.status(&context).await?),
+                "PruneInbox" => json!(storage.inbox("fulfillment")?.prune_before(i64::MAX, 1)?),
                 "Configuration" => json!(self.0.configuration_status(&context).await?),
                 "Seal" => {
                     json!(storage.tx(|tx| tx.seal(&self.0, args.as_str().context("operation")?))?)
@@ -389,6 +399,7 @@ fn application_for_selector(
         "Retry",
         "Change",
         "Effects",
+        "PruneInbox",
     ]
     .into_iter()
     .enumerate()
@@ -647,6 +658,74 @@ fn report_progress(cluster: &ManagedCluster, before: &[RaftPerformanceSnapshot],
             "saturated":before.saturated || after.saturated,"operations":operations})
         );
     }
+}
+
+async fn replay_after_pruning(
+    cluster: &ManagedCluster,
+    sink: &CellHistory,
+    sequence: &mut std::collections::BTreeMap<String, u64>,
+    identity: events::SubscriptionIdentity,
+    first: &serde_json::Value,
+) -> Result<()> {
+    let pruned = call(cluster, sink, sequence, "PruneInbox", json!(null)).await?;
+    ensure!(
+        serde_json::from_slice::<usize>(&pruned.result)? == 1,
+        "bounded pruning did not remove exactly one inbox receipt"
+    );
+
+    let reset = events::Change {
+        operation: "08080808080808080808080808080808".into(),
+        expected: identity.clone(),
+        action: events::ChangeAction::Reset {
+            cursor: events::Cursor {
+                resource: identity.resource.clone(),
+                partition: 0,
+                next: 1,
+            },
+        },
+        reason: "replay after pruning one inbox receipt".into(),
+    };
+    let reset = call(cluster, sink, sequence, "Change", json!(reset)).await?;
+    let reset: events::LifecycleReceipt = serde_json::from_slice(&reset.result)?;
+    ensure!(reset.checkpoint == 0 && reset.current.generation != identity.generation);
+    let fresh = call(
+        cluster,
+        sink,
+        sequence,
+        "Consume",
+        json!({"fetch":"09090909090909090909090909090909","ack":false}),
+    )
+    .await?;
+    let fresh: serde_json::Value = serde_json::from_slice(&fresh.result)?;
+    ensure!(
+        fresh["encoded"]
+            .as_array()
+            .is_some_and(|records| records.len() == 2)
+            && fresh["encoded"] == first["encoded"]
+            && fresh["receipt"] != first["receipt"]
+            && fresh["effects"] == 3,
+        "reset did not replay the original bytes and exactly one pruned effect"
+    );
+    let stale = call(cluster, sink, sequence, "Ack", first["receipt"].clone()).await?;
+    ensure!(
+        serde_json::from_slice::<String>(&stale.result)? == "SubscriptionReset",
+        "the old generation could settle a replayed delivery"
+    );
+    let current = call(cluster, sink, sequence, "Status", json!(null)).await?;
+    let current: events::SubscriptionStatus = serde_json::from_slice(&current.result)?;
+    ensure!(
+        current.identity == reset.current
+            && current.checkpoint == 0
+            && current.lease.is_some_and(|lease| {
+                lease.first == 1
+                    && lease.last == 2
+                    && Some(lease.expires_ms) == fresh["expires_ms"].as_i64()
+            }),
+        "a stale acknowledgment changed the new generation's checkpoint or lease"
+    );
+    let acknowledged = call(cluster, sink, sequence, "Ack", fresh["receipt"].clone()).await?;
+    ensure!(serde_json::from_slice::<String>(&acknowledged.result)? == "Acknowledged");
+    Ok(())
 }
 
 pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
@@ -1038,6 +1117,14 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
                                 == changed
                     );
                 }
+                replay_after_pruning(
+                    &cluster,
+                    &sink,
+                    &mut sequence,
+                    serde_json::from_value(subscription_status["identity"].clone())?,
+                    &first,
+                )
+                .await?;
                 let node = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
                 let original = cluster.hosts[node].cell(source.clone())?;
                 let retry = original

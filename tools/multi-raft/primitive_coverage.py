@@ -369,7 +369,7 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     unique(histories, "group history")
     events = observation["events"]
     require(isinstance(events, list) and len(events) <= 16384, "Invalid observed fault schedule")
-    seen, erased, fenced = set(), set(), set()
+    seen, erased, fenced, lost_replies = set(), set(), set(), set()
     previous = 0
     for event in events:
         fields(event, "sequence kind subjects", "fault event")
@@ -380,12 +380,27 @@ def check_observations(observation, config, binaries, revision, case, faults, de
         require(all(text(subject) for subject in subjects), "Empty fault subject")
         if event["kind"] in ("leader-killed", "voter-disk-erased", "old-writers-fenced"):
             require(subjects <= voters, "Fault targets an unobserved voter process")
+        if event["kind"] == "voter-replaced":
+            require(len(subjects) == 2 and subjects <= voters,
+                    "Replacement must name the removed voter and joining process")
+            removed, joining = event["subjects"]
+            require(any(removed in group["voters"] and joining not in group["voters"] for group in groups),
+                    "Replacement must remove an initial voter and add a new member of its group")
         if event["kind"] == "voter-disk-erased":
             erased |= subjects
         if event["kind"] == "old-writers-fenced":
             fenced |= subjects
+        if event["kind"] == "commit-reply-lost":
+            require(subjects, "Lost reply has no operation identity")
+            lost_replies.update(subjects)
+        if event["kind"] == "same-id-reconciled":
+            require(subjects and subjects <= lost_replies,
+                    "Reconciliation must name a preceding lost reply for the same identity")
+            lost_replies.difference_update(subjects)
         seen.add(event["kind"])
     require(faults <= seen, f"Missing physical fault observations: {sorted(faults - seen)}")
+    if "same-id-reconciled" in faults:
+        require(not lost_replies, "Lost reply identities are still unreconciled")
     if "voter-disk-erased" in faults:
         require(source_voters <= erased and source_voters <= fenced,
                 "Disaster observation omits source voter fence/disk erasure")
@@ -397,6 +412,7 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
             and same_config(ledger["configuration"], config), "State ledger provenance/configuration mismatch")
     symbols, observed_symbols, identities = set(entry["symbols"]), set(), set()
     committed = 0
+    allowed = {"quorum", "s3"} if config["minimum"] == "quorum" else {config["minimum"]}
     for row in array(ledger["records"], 100000, "state reconciliation records"):
         fields(row, "symbol identity expected observed proof duplicate_commits", "state reconciliation")
         symbol = row["symbol"]
@@ -405,20 +421,33 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
         require(text(row["identity"]) and row["identity"] not in identities, "Duplicate/empty operation identity")
         identities.add(row["identity"])
         expected = row["expected"]
-        fields(expected, "outcome result_sha256 state_sha256 error_code", "expected state")
-        require(expected["outcome"] in ("committed", "observed", "refused", "unresolved")
+        interrupted = isinstance(expected, dict) and expected.get("outcome") == "interrupted"
+        names = "outcome result_sha256 state_sha256 error_code"
+        fields(expected, f"{names} checkpoints" if interrupted else names, "expected state")
+        require(expected["outcome"] in ("committed", "observed", "refused", "unresolved", "interrupted")
                 and matches(expected["result_sha256"], SHA) and matches(expected["state_sha256"], SHA)
                 and (expected["error_code"] is None or text(expected["error_code"]))
                 and row["observed"] == expected, "State/result or unresolved outcome mismatch")
+        require(scenario != "retry" or expected["outcome"] != "unresolved",
+                "Retry requires the original definitive outcome")
         require(expected["outcome"] != "refused" or text(expected["error_code"]), "Missing typed primitive refusal")
         if symbol in entry["refusals"]:
             require(expected["outcome"] == "refused" and expected["error_code"] == entry["refusals"][symbol],
                     "Documented primitive refusal changed")
         require(type(row["duplicate_commits"]) is int and row["duplicate_commits"] == 0,
                 "Duplicate committed primitive mutation")
-        if expected["outcome"] == "committed":
+        if interrupted:
+            require(scenario == "leader" and config["backend"] == "cell-group-raft"
+                    and entry["state"] == "replicated",
+                    "Interruption is allowed only in a replicated Raft leader scenario")
+            require(expected["error_code"] == "Interrupted"
+                    and type(expected["checkpoints"]) is int and 0 < expected["checkpoints"] < 2**64
+                    and type(row["observed"]["checkpoints"]) is int
+                    and expected["result_sha256"] == sha(b""),
+                    "Interruption must carry proven checkpoints and no final result")
+        elif expected["outcome"] == "committed":
             committed += 1
-            allowed = ({"quorum", "s3"} if config["minimum"] == "quorum" else {config["minimum"]})
+        if expected["outcome"] in ("committed", "interrupted"):
             require(text(row["proof"]) and row["proof"] in allowed,
                     "Primitive committed without the required durability proof")
         else:
@@ -500,17 +529,17 @@ RUN_CONTEXT = ("format platform cell entry scenario case source_revision configu
 
 # The runner streams `docker events --format '{{json .}}'` for its execution.
 # Each physical fault an observation records needs these Docker actions, after
-# those of the fault before it. A subject that names an observed voter must
-# match one alternative ("all"), or at least one such subject must ("any").
+# those of the fault before it. Each subject must match one alternative.
 SIGKILL = {"9", "KILL", "SIGKILL"}
 JOURNAL_RULES = {
-    "leader-killed": ("all", ((("container", "kill", "signal", SIGKILL), ("container", "die", "exitCode", {"137"})),)),
-    "quorum-refused": ("all", ((("container", "die", None, None),), (("network", "disconnect", None, None),))),
-    "follower-caught-up": ("all", ((("container", "start", None, None),), (("network", "connect", None, None),))),
-    "retained-restart": ("all", ((("container", "start", None, None),),)),
-    "voter-replaced": ("any", ((("container", "start", None, None),),)),
-    "old-writers-fenced": ("all", ((("container", "destroy", None, None),),)),
-    "joined-close": ("all", ((("container", "die", "exitCode", {"0"}),),)),
+    "leader-killed": ((("container", "kill", "signal", SIGKILL),
+                       ("container", "die", "exitCode", {"137"})),),
+    "quorum-refused": ((("container", "die", None, None),), (("network", "disconnect", None, None),)),
+    "follower-caught-up": ((("container", "start", None, None),), (("network", "connect", None, None),)),
+    "retained-restart": ((("container", "start", None, None),),),
+    "voter-replaced": ((("container", "start", None, None),),),
+    "old-writers-fenced": ((("container", "destroy", None, None),),),
+    "joined-close": ((("container", "die", "exitCode", {"0"}),),),
 }
 # The execution's RustFS container carries this role label.
 ROLE_LABEL = "io.cellar.primitive.role"
@@ -562,15 +591,19 @@ def check_journal(entries, observation):
             continue
         if kind not in JOURNAL_RULES:
             continue
-        quantifier, alternatives = JOURNAL_RULES[kind]
+        alternatives = JOURNAL_RULES[kind]
         ends = []
-        for subject in (subject for subject in event["subjects"] if subject in voters):
+        subjects = event["subjects"]
+        if kind == "voter-replaced":
+            require(len(subjects) == len(set(subjects)) == 2 and set(subjects) <= voters,
+                    "Replacement must name the removed voter and joining process")
+            subjects = subjects[1:]
+        for subject in (subject for subject in subjects if subject in voters):
             matched = [end for steps in alternatives
                        if (end := journal_match(entries, cursor, steps, subject)) is not None]
-            require(matched or quantifier == "any",
+            require(matched,
                     f"Docker journal lacks {kind} for voter {subject[:12]} after the preceding fault")
-            if matched:
-                ends.append(min(matched))
+            ends.append(min(matched))
         require(ends, f"Docker journal lacks {kind} for any observed voter")
         cursor = max(ends)
 

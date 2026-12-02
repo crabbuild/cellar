@@ -62,7 +62,7 @@ fn sql_ingress_reuses_one_floor_and_proves_only_other_consumed_requests() -> any
     // A partial committed receipt still fixes its immutable request identity.
     let mut parked = request(33, 1000);
     parked.id = CommandId::new(ingress::client(), 33)?;
-    record_rpc_step(&connection, &parked, &limits, 1)?;
+    record_rpc_step(&connection, &parked, &limits, 1, 500)?;
     let parked = Observation::decode(&ingress::observe(&connection, 34, &33u64.to_be_bytes())?)?;
     assert!(parked.consumed_other(33, [99; 32]));
     Ok(())
@@ -264,7 +264,7 @@ fn rpc_checkpoints_never_become_completed_or_absent_receipts() -> anyhow::Result
     let request = request(1, 1000);
     let limits = ExecutionLimits::default();
     connection.execute_batch("BEGIN")?;
-    record_rpc_step(&connection, &request, &limits, 1)?;
+    record_rpc_step(&connection, &request, &limits, 1, 500)?;
     connection.execute_batch("COMMIT")?;
     assert_eq!(retained_count(&connection)?, 1);
     assert_eq!(client(&connection, request.id.client)?, Some((1, 0)));
@@ -286,32 +286,78 @@ fn rpc_checkpoints_never_become_completed_or_absent_receipts() -> anyhow::Result
         lookup_identity(&connection, &conflict, &limits),
         Err(ExecutionError::Refused(CommandFailure::CommandConflict))
     ));
-    assert!(record_rpc_step(&connection, &request, &limits, 3).is_err());
+    assert!(record_rpc_step(&connection, &request, &limits, 3, 500).is_err());
+    assert!(record_rpc_step(&connection, &request, &limits, 2, 600).is_err());
     assert!(complete_rpc(&connection, &request, &limits, 2, vec![4]).is_err());
     assert_eq!(
         rpc_receipt(&connection, &request, &limits, 1)?.rpc_step,
         Some(1)
     );
-    record_rpc_step(&connection, &request, &limits, 2)?;
+    record_rpc_step(&connection, &request, &limits, 2, 500)?;
     assert!(rpc_receipt(&connection, &request, &limits, 1).is_err());
+    assert_eq!(
+        rpc_receipt(&connection, &request, &limits, 2)?.rpc_due_at,
+        Some(500)
+    );
     complete_rpc(&connection, &request, &limits, 2, vec![4])?;
     let complete = lookup_identity(&connection, &request, &limits)?.unwrap();
     assert_eq!(complete.result(), &[4]);
     assert_eq!(complete.rpc_step, None);
+    assert_eq!(complete.rpc_due_at, None);
     assert_eq!(retained_count(&connection)?, 1);
     Ok(())
 }
 
 #[test]
 fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
+    use crate::raft::invocation_settlement as owner;
     let connection = Connection::open_in_memory()?;
     install(&connection)?;
-    let command = request(1, 1000);
-    record_rpc_step(&connection, &command, &ExecutionLimits::default(), 1)?;
+    let mut command = request(1, 1000);
+    command.durability = Durability::S3;
+    let limits = ExecutionLimits::default();
+    record_rpc_step(&connection, &command, &limits, 1, 500)?;
+    assert!(owner::due(&connection, 499)?.is_none());
+    let (key, durability) = owner::due(&connection, 500)?.unwrap();
+    assert_eq!(durability, Durability::S3);
+    assert!(owner::settle(&connection, &key, 500, durability).is_err());
+    connection.execute_batch("BEGIN")?;
+    assert!(!owner::settle(&connection, &key, 499, durability)?);
+    assert!(owner::settle(&connection, &key, 500, Durability::Quorum).is_err());
+    record_rpc_step(&connection, &command, &limits, 2, 500)?;
+    assert!(!owner::settle(&connection, &key, 500, durability)?);
+    let (latest, durability) = owner::due(&connection, 500)?.unwrap();
     assert!(matches!(
         prune(&connection, command.id.client, 1, 1000),
         Err(ExecutionError::RetentionNotExpired)
     ));
+    assert!(matches!(
+        prune(&connection, command.id.client, 1, 1001),
+        Err(ExecutionError::RetentionNotExpired)
+    ));
+    assert!(owner::settle(&connection, &latest, 501, durability)?);
+    assert!(!owner::settle(&connection, &latest, 501, durability)?);
+    assert!(owner::due(&connection, u64::MAX)?.is_none());
+    assert!(
+        lookup_rpc_identity(&connection, &command, &limits)?
+            .unwrap()
+            .rpc_interrupted
+    );
+    let interrupted = preflight(&connection, &command, &limits)?.unwrap();
+    assert_eq!(
+        interrupted.interruption(),
+        Some(CommandFailure::Interrupted {
+            command: command.id,
+            checkpoints: 2,
+        })
+    );
+    assert_eq!(
+        lookup_cell_identity(&connection, &command, &limits, 2)?,
+        Some(interrupted),
+    );
+    assert!(rpc_receipt(&connection, &command, &limits, 2).is_err());
+    assert!(complete_rpc(&connection, &command, &limits, 2, vec![4]).is_err());
+    connection.execute_batch("COMMIT")?;
     prune(&connection, command.id.client, 1, 1001)?;
     assert!(matches!(
         lookup_identity(&connection, &command, &ExecutionLimits::default()),
@@ -319,6 +365,37 @@ fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
     ));
     assert_eq!(client(&connection, command.id.client)?, Some((1, 1)));
     assert_eq!(retained_count(&connection)?, 0);
+    Ok(())
+}
+
+#[test]
+fn due_invocations_wait_for_their_own_child_confirmation() -> anyhow::Result<()> {
+    use crate::raft::invocation_settlement as owner;
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    crate::storage::raft_bindings::install(&connection)?;
+    let first = request(1, 1000);
+    let second = request(2, 1000);
+    let limits = ExecutionLimits::default();
+    record_rpc_step(&connection, &first, &limits, 1, 500)?;
+    let (first_key, durability) = owner::due(&connection, 500)?.unwrap();
+    record_rpc_step(&connection, &second, &limits, 1, 501)?;
+    connection.execute("INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at,settlement,settlement_client,settlement_sequence) VALUES(?1,?2,?2,1,?3,?4,X'',5,NULL,NULL,0,?4,?1,?2)",
+        params![first.id.client.bytes().as_slice(),1_u64.to_be_bytes().as_slice(),[9_u8;32].as_slice(),b"{}".as_slice()])?;
+    assert_eq!(owner::summarize(&connection, 2)?, Some(500));
+    assert!(owner::summarize(&connection, 1).is_err());
+    assert!(owner::due(&connection, 500)?.is_none());
+    connection.execute_batch("BEGIN")?;
+    assert!(!owner::settle(&connection, &first_key, 500, durability)?);
+    let (second_key, durability) = owner::due(&connection, 501)?.unwrap();
+    assert!(owner::settle(&connection, &second_key, 501, durability)?);
+    assert!(
+        lookup_rpc_identity(&connection, &second, &limits)?
+            .unwrap()
+            .rpc_interrupted
+    );
+    connection.execute_batch("DELETE FROM __sys_raft_binding_intents; COMMIT")?;
+    assert!(owner::due(&connection, 501)?.is_some());
     Ok(())
 }
 
@@ -342,6 +419,11 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
         seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
         BindingSequenceState::SealedUnused
     );
+    let sealed = lookup_rpc_identity(&connection, &original, &limits)?.unwrap();
+    assert_eq!(sealed.rpc_step, Some(1));
+    assert_eq!(sealed.rpc_due_at, None);
+    assert!(rpc_receipt(&connection, &original, &limits, 1).is_err());
+    assert!(record_rpc_step(&connection, &original, &limits, 2, 500).is_err());
     assert_eq!(client(&connection, original.id.client)?, Some((1, 0)));
     assert!(matches!(
         lookup_identity(&connection, &original, &limits),
@@ -401,11 +483,12 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
         &[7, 8]
     );
     let partial = binding(2);
-    record_rpc_step(&connection, &partial, &limits, 1)?;
-    assert_eq!(
-        seal_binding_sequence(&connection, &partial, request(1, 2000).id.client, &limits)?,
-        BindingSequenceState::Retained
-    );
+    record_rpc_step(&connection, &partial, &limits, 1, 500)?;
+    let maintenance = request(1, 2000).id.client;
+    assert!(matches!(
+        seal_binding_sequence(&connection, &partial, maintenance, &limits),
+        Err(ExecutionError::Uncertain)
+    ));
     assert_eq!(
         lookup_rpc_identity(&connection, &partial, &limits)?
             .unwrap()
@@ -416,6 +499,17 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
         lookup_identity(&connection, &partial, &limits),
         Err(ExecutionError::Uncertain)
     ));
+    let (key, minimum) = crate::raft::invocation_settlement::due(&connection, 500)?.unwrap();
+    assert!(crate::raft::invocation_settlement::settle(
+        &connection,
+        &key,
+        500,
+        minimum
+    )?);
+    assert_eq!(
+        seal_binding_sequence(&connection, &partial, maintenance, &limits)?,
+        BindingSequenceState::Retained
+    );
     for mutated in [
         CommandRequest {
             durability: Durability::S3,

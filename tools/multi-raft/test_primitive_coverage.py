@@ -61,7 +61,8 @@ class CoverageTests(unittest.TestCase):
                                "cpu_millis": 1000, "memory_bytes": 3 * 1024**3,
                                "voter_sha256": binaries["voter"]["artifact"]["sha256"]}
                               for ident in process_ids] if raft else [],
-                "events": [{"sequence": number, "kind": kind, "subjects": process_ids}
+                "events": [{"sequence": number, "kind": kind,
+                            "subjects": [process_ids[0], process_ids[3]] if kind == "voter-replaced" else process_ids}
                            for number, kind in enumerate(sorted(faults), 1)],
             }
             records = []
@@ -158,6 +159,15 @@ class CoverageTests(unittest.TestCase):
         report = self.report()
         report["runs"][0]["configuration"]["backend"] = "bucket"
         with self.assertRaisesRegex(coverage.CoverageError, "Mislabeled"):
+            self.verify(report)
+
+    def test_retry_reconciliation_must_match_the_lost_reply(self):
+        report = self.report()
+        run = self.edit_run(report, lambda row: "/retry/" in row["cell"] and row["cell"].startswith("queue/"))
+        def change(value):
+            next(event for event in value["events"] if event["kind"] == "same-id-reconciled")["subjects"] = ["another-command"]
+        self.mutate_artifact(run, "observations", change)
+        with self.assertRaisesRegex(coverage.CoverageError, "preceding lost reply for the same identity"):
             self.verify(report)
 
     def test_report_and_binary_provenance_are_checked(self):
@@ -674,10 +684,12 @@ class RunCheckTests(unittest.TestCase):
                              "processes": processes,
                              "groups": [{"history": "range-a", "voters": ids[:3], "cells": self.config["occupancy"]},
                                         {"history": "range-b", "voters": ids[1:], "cells": self.config["occupancy"]}],
-                             "events": [{"sequence": n, "kind": kind, "subjects": ids[:1]}
+                             "events": [{"sequence": n, "kind": kind,
+                                         "subjects": [ids[0], ids[3]] if kind == "voter-replaced" else ids[:1]}
                                         for n, kind in enumerate(sorted(faults), 1)]}
         # Docker's own record of each physical fault, in the observed order.
-        self.journal = [line for event in self.observations["events"] for subject in event["subjects"]
+        self.journal = [line for event in self.observations["events"]
+                        for subject in (event["subjects"][1:] if event["kind"] == "voter-replaced" else event["subjects"])
                         for line in self.actions(event["kind"], subject)]
         records = []
         for number, symbol in enumerate(self.entry["symbols"]):
@@ -731,6 +743,36 @@ class RunCheckTests(unittest.TestCase):
         self.assertEqual((result["cell"], result["platform"], result["records"]),
                          (self.cell, "docker", len(self.entry["symbols"])))
 
+    def test_leader_interruption_requires_matching_checkpoints_and_durable_state(self):
+        committed = next(row for row in self.ledger["records"] if row["expected"]["outcome"] == "committed")
+        interrupted = copy.deepcopy(committed)
+        interrupted["identity"] = "interrupted-rpc"
+        interrupted["expected"].update(outcome="interrupted", error_code="Interrupted",
+                                       checkpoints=2, result_sha256=coverage.sha(b""))
+        interrupted["observed"] = copy.deepcopy(interrupted["expected"])
+        self.ledger["records"].append(interrupted)
+        self.assertEqual(self.check()["records"], len(self.entry["symbols"]) + 1)
+        interrupted["observed"]["checkpoints"] = 1
+        with self.assertRaisesRegex(coverage.CoverageError, "State/result"):
+            self.check()
+        interrupted["observed"]["checkpoints"] = 2.0
+        with self.assertRaisesRegex(coverage.CoverageError, "proven checkpoints"):
+            self.check()
+        interrupted["observed"]["checkpoints"] = 2
+        interrupted["proof"] = "none"
+        with self.assertRaisesRegex(coverage.CoverageError, "required durability proof"):
+            self.check()
+        interrupted["proof"] = self.config["minimum"]
+        with self.assertRaisesRegex(coverage.CoverageError, "only in a replicated Raft leader scenario"):
+            coverage.check_ledger(self.ledger, self.entry, "retry", self.config, self.revision,
+                                  self.context["case"], coverage.Artifacts(self.root))
+        for side in ("expected", "observed"):
+            interrupted[side].update(outcome="unresolved", error_code=None)
+            del interrupted[side]["checkpoints"]
+        with self.assertRaisesRegex(coverage.CoverageError, "requires the original definitive outcome"):
+            coverage.check_ledger(self.ledger, self.entry, "retry", self.config, self.revision,
+                                  self.context["case"], coverage.Artifacts(self.root))
+
     def test_docker_run_needs_its_docker_journal(self):
         with self.assertRaisesRegex(coverage.CoverageError, "needs its Docker event journal"):
             self.check(journal=False)
@@ -738,6 +780,16 @@ class RunCheckTests(unittest.TestCase):
     def test_journal_must_record_each_physical_fault(self):
         self.journal = [line for line in self.journal if json.loads(line)["Action"] != "kill"]
         with self.assertRaisesRegex(coverage.CoverageError, "lacks leader-killed"):
+            self.check()
+
+    def test_journal_must_record_the_joining_process_start(self):
+        replacement = next(event for event in self.observations["events"] if event["kind"] == "voter-replaced")
+        removed, joining = replacement["subjects"]
+        self.journal = [line.replace(joining, removed) for line in self.journal]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks voter-replaced for voter"):
+            self.check()
+        replacement["subjects"] = [removed, self.observations["groups"][0]["voters"][1]]
+        with self.assertRaisesRegex(coverage.CoverageError, "add a new member"):
             self.check()
 
     def test_journal_must_keep_the_observed_fault_order(self):

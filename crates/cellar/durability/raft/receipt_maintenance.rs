@@ -171,7 +171,7 @@ pub(super) fn plan(
         }
         let maximum = older.min((limits.max_rows_per_command - plan.rows_scanned) as u64) as usize;
         let mut statement = connection.prepare(
-            "SELECT sequence,retry_until FROM __sys_raft_receipts WHERE client_id=?1 AND sequence>?2 AND sequence<?3 ORDER BY sequence LIMIT ?4"
+            "SELECT sequence,retry_until,rpc_due_at IS NOT NULL FROM __sys_raft_receipts WHERE client_id=?1 AND sequence>?2 AND sequence<?3 ORDER BY sequence LIMIT ?4"
         ).map_err(storage)?;
         let mut rows = statement
             .query(params![
@@ -192,7 +192,7 @@ pub(super) fn plan(
             }
             plan.rows_scanned += 1;
             visited += 1;
-            if deadline >= now {
+            if deadline >= now || row.get::<_, bool>(2).map_err(storage)? {
                 retained = true;
                 break;
             }

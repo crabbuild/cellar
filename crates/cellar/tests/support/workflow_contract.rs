@@ -235,8 +235,10 @@ pub(crate) async fn workflow(
             assert!(failure.to_string().contains("duration"));
             steps.wait_for_event("continue", "approve").await
         }
-        "rollback" | "terminate-rollback" | "rollback-failed" | "rollback-held" => {
-            let terminating = event.instance_id == "terminate-rollback";
+        "rollback" | "terminate-rollback" | "rollback-failed" | "rollback-held"
+        | "cancel-restart" => {
+            let restarting = event.instance_id == "cancel-restart";
+            let terminating = event.instance_id == "terminate-rollback" || restarting;
             let failing = event.instance_id == "rollback-failed";
             let held = event.instance_id == "rollback-held";
             for name in ["reserve", "charge"] {
@@ -266,7 +268,11 @@ pub(crate) async fn workflow(
                                         StepFailure::non_retryable("refund rejected").into()
                                     );
                                 }
-                                if held && name == "charge" {
+                                if restarting && name == "reserve" {
+                                    let _owned = Dropped(reverse.clone());
+                                    reverse.rollback_started.notify_one();
+                                    reverse.release_rollback.notified().await;
+                                } else if held && name == "charge" {
                                     reverse.rollback_started.notify_one();
                                     reverse.release_rollback.notified().await;
                                 } else if name == "charge" && rollback.ctx.attempt == 1 {

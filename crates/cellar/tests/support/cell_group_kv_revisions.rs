@@ -3,9 +3,42 @@
 //! Conditional edits cannot borrow another logical cell's revision, including
 //! when both valid histories deliberately share an incarnation and counter.
 use super::*;
+use std::sync::atomic::AtomicI64;
 
 const OTHER: &str = "shared/other-cache";
 const KEY: &str = "revision-scope";
+pub(super) const CLOCK_KEY: &str = "clock-ttl";
+pub(super) const CLOCK_TTL_SECONDS: u32 = 60;
+
+type Clocks = [Arc<AtomicI64>; 3];
+
+// Distinct wall-clock millisecond residues identify the sampling voter without
+// freezing its clock across renewals, elections or calls.
+const CLOCK_PERIOD_MS: i64 = 10;
+
+fn controlled_clocks(fixture: &mut Fixture) -> Result<Clocks> {
+    let overrides: Clocks = std::array::from_fn(|_| Arc::new(AtomicI64::new(0)));
+    let wall = cellar::asyncrt::wall_ms();
+    // This is the test observer's monotonic clock. Calling wall_ms in the
+    // source closure would recursively consult that same installed source.
+    #[allow(clippy::disallowed_methods)]
+    let started = std::time::Instant::now();
+    for (index, offset) in overrides.iter().enumerate() {
+        let offset = offset.clone();
+        let residue = i64::try_from(index)?;
+        fixture.wall_clocks.insert(
+            NodeId::new([4 + u8::try_from(index)?; 16])?,
+            Arc::new(move || {
+                let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+                let now = wall
+                    .saturating_add(elapsed)
+                    .saturating_add(offset.load(Ordering::Acquire));
+                now - now.rem_euclid(CLOCK_PERIOD_MS) + residue
+            }),
+        );
+    }
+    Ok(overrides)
+}
 
 fn edit(revision: serde_json::Value, value: &str) -> serde_json::Value {
     json!({"op":"edit","key":KEY,"condition":{"revision":revision},
@@ -47,11 +80,112 @@ async fn foreign_refuses(
     Ok(())
 }
 
+async fn exercise_clock(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    leader: usize,
+    clocks: &Clocks,
+) -> Result<()> {
+    let caller = (leader + 1) % clocks.len();
+    // Keep the remote write within the signed version's 500 ms issuer-lead allowance.
+    clocks[leader].store(100, Ordering::Release);
+    clocks[caller].store(-100, Ordering::Release);
+
+    let before_put = cellar::asyncrt::wall_ms();
+    public_ok(cluster, caller, "ClockTtl").await?;
+    let after_put = cellar::asyncrt::wall_ms();
+    let read = || request(cluster, NAMESPACE, json!({"op":"get","key":CLOCK_KEY}));
+    let retained = read().await?;
+    let expires = retained["expiration"]
+        .as_i64()
+        .context("stored KV expiry")?;
+    let sample = expires - i64::from(CLOCK_TTL_SECONDS) * 1000;
+    ensure!(
+        retained["found"] == true
+            && sample.rem_euclid(CLOCK_PERIOD_MS) == i64::try_from(leader)?
+            && (before_put + 100 - CLOCK_PERIOD_MS..=after_put + 100 + CLOCK_PERIOD_MS)
+                .contains(&sample),
+        "KV TTL did not use the receiving voter's UTC sample: {retained}"
+    );
+
+    let old = cluster.hosts[leader].group(group)?;
+    let status = old.replication_status(TIMEOUT).await?;
+    old.transfer_leadership(
+        LeadershipTransfer {
+            target: MemberId::new(caller as u64 + 1)?,
+            expected_term: status.term,
+            expected_revision: status.membership_revision,
+        },
+        TIMEOUT,
+    )
+    .await?;
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        while managed_fixture::leader(&cluster.hosts, group).await? != caller {
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    ensure!(
+        read().await? == retained,
+        "the successor with an earlier wall clock changed the value or its TTL/revision"
+    );
+    let info = || request(cluster, NAMESPACE, json!({"op":"info"}));
+    ensure!(info().await?["stored"] == 1);
+    let successor = cluster.hosts[caller].group(group)?;
+    let before = successor.observe(TIMEOUT).await?.status.applied.index.get();
+    // Keep the jump inside the node's lease window. The system wall clock
+    // is still before expiry when the successor's clock crosses it.
+    let wait_ms = u64::try_from(expires - cellar::asyncrt::wall_ms() - 100)?;
+    cellar::asyncrt::sleep(Duration::from_millis(wait_ms)).await;
+    let now = cellar::asyncrt::wall_ms();
+    ensure!(
+        now < expires && now + 200 - CLOCK_PERIOD_MS > expires,
+        "missed the KV expiry fault window"
+    );
+    clocks[caller].store(200, Ordering::Release);
+    // Until this progress fence, only inspect Raft. Expiry must run without a
+    // subsequent KV request and reclaim the row rather than just hide it.
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            if successor.observe(TIMEOUT).await?.status.applied.index.get() > before {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("KV did not publish expiry work after advancing the leader clock")??;
+    clocks[caller].store(-100, Ordering::Release);
+    ensure!(
+        info().await?["stored"] == 0,
+        "KV expiry left a retained row"
+    );
+    ensure!(
+        read().await?["found"] == false,
+        "the backward wall-clock jump resurrected an expired value"
+    );
+    Ok(())
+}
+
 pub(super) async fn qualify(real_rustfs: bool) -> Result<()> {
+    qualify_mode(real_rustfs, false).await
+}
+
+pub(super) async fn qualify_clock() -> Result<()> {
+    qualify_mode(false, true).await
+}
+
+async fn qualify_mode(real_rustfs: bool, clock_drill: bool) -> Result<()> {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("warn,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::sql_ingress=debug")
+        .with_env_filter("warn,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::sql_ingress=debug,cellar::raft::version_clock=debug")
         .with_test_writer()
         .try_init();
+    let drill = if clock_drill {
+        "clock"
+    } else {
+        "revision scope"
+    };
     let mut failures = Vec::new();
     for rooted in [false, true] {
         for minimum in [Durability::Quorum, Durability::S3] {
@@ -63,12 +197,12 @@ pub(super) async fn qualify(real_rustfs: bool) -> Result<()> {
             } else {
                 Arc::new(catalog_fault::Store::default())
             };
-            match Box::pin(run(rooted, minimum, store)).await {
+            match Box::pin(run(rooted, minimum, store, clock_drill)).await {
                 Ok(()) => eprintln!(
-                    "KV revision scope RustFS={real_rustfs} extents={rooted} minimum={minimum:?}: PASS"
+                    "KV {drill} RustFS={real_rustfs} extents={rooted} minimum={minimum:?}: PASS"
                 ),
                 Err(error) => {
-                    eprintln!("KV revision scope RustFS={real_rustfs} extents={rooted} minimum={minimum:?}: FAILED: {error:#}");
+                    eprintln!("KV {drill} RustFS={real_rustfs} extents={rooted} minimum={minimum:?}: FAILED: {error:#}");
                     failures.push(format!("extents={rooted} minimum={minimum:?}: {error:#}"));
                 }
             }
@@ -76,13 +210,18 @@ pub(super) async fn qualify(real_rustfs: bool) -> Result<()> {
     }
     ensure!(
         failures.is_empty(),
-        "KV revision qualification: {}",
+        "KV {drill} qualification: {}",
         failures.join("; ")
     );
     Ok(())
 }
 
-async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>) -> Result<()> {
+async fn run(
+    rooted: bool,
+    minimum: Durability,
+    store: Arc<catalog_fault::Store>,
+    clock_drill: bool,
+) -> Result<()> {
     let (application, declared) = application(Arc::new(AtomicUsize::new(0)))?;
     let mut fixture = Fixture::with_definition_policies(
         rooted,
@@ -110,6 +249,9 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
         max_payload_bytes: 64 * 1024 * 1024 + 4096,
         io_timeout: Duration::from_secs(10),
     });
+    let clocks = clock_drill
+        .then(|| controlled_clocks(&mut fixture))
+        .transpose()?;
     let domain = fixture.domain.clone();
     let started = Box::pin(ManagedCluster::start_with_applications(
         fixture,
@@ -153,6 +295,13 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
                     .await
                     .with_context(|| format!("enroll KV revision {namespace}"))?;
                 ensure!(enrolled.durability() >= minimum);
+            }
+            if let Some(clocks) = clocks {
+                let result = exercise_clock(&cluster, group, leader, &clocks).await;
+                for clock in &clocks {
+                    clock.store(0, Ordering::Release);
+                }
+                return result;
             }
             ensure!(request(&cluster, NAMESPACE, edit(json!(null), "QQ==")).await?["ok"] == true);
             ensure!(request(&cluster, OTHER, edit(json!(null), "Qg==")).await?["ok"] == true);
@@ -239,6 +388,7 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
                 request(&cluster, OTHER, edit(b["revision"].clone(), "cmVzdGFydGVk")).await?["ok"]
                     == true
             );
+            super::identified_put::exercise(&cluster, group, incarnation).await?;
             Ok::<_, anyhow::Error>(())
         })
         .await

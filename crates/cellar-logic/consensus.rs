@@ -335,6 +335,14 @@ pub enum CommandFailure {
     Ambiguous {
         command: CommandId,
     },
+    /// The original command's outcome is still uncertain. Reconcile using the
+    /// same command identity.
+    Uncertain,
+    /// The invocation ended after retaining these committed checkpoints.
+    Interrupted {
+        command: CommandId,
+        checkpoints: u64,
+    },
     CommandConflict,
     SequenceGap {
         next: u64,

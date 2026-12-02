@@ -110,6 +110,25 @@ fn command_advice_and_disposition_are_mandatory_bounded_and_canonical() {
 }
 
 #[test]
+fn pending_command_replies_cannot_claim_rejection_or_apply() {
+    let result = Err(CommandFailure::Uncertain);
+    let bytes = encode_reply(&result, MutationDisposition::AdmittedOrUnknown, None, 4096).unwrap();
+    assert_eq!(
+        decode(&bytes, 4096).unwrap().result.err(),
+        Some(CommandFailure::Uncertain)
+    );
+    for (code, disposition) in [
+        (0, MutationDisposition::Applied),
+        (1, MutationDisposition::RejectedBeforeAdmission),
+    ] {
+        assert!(encode_reply(&result, disposition, None, 4096).is_err());
+        let mut invalid = bytes.clone();
+        invalid[8] = code;
+        assert!(decode(&invalid, 4096).is_err());
+    }
+}
+
+#[test]
 fn probe_carries_actual_term_and_configuration_without_inventing_a_lease() {
     for leader in [false, true] {
         for observation in [None, Some(advice())] {

@@ -112,28 +112,25 @@ pub(in crate::raft) fn encode_result(
     let mut body = b"CLGCRS01".to_vec();
     match result {
         Ok(response) => {
-            body.push(if response.receipt().is_some() { 0 } else { 13 });
+            let receipt = response.receipt();
+            let checkpoints = receipt.and_then(|row| row.interrupted_checkpoints());
+            body.push(match (receipt, checkpoints) {
+                (_, Some(_)) => command::INTERRUPTED,
+                (Some(_), None) => 0,
+                (None, None) => 13,
+            });
             body.push(durability_code(response.durability()));
             body.extend_from_slice(&response.command().client.bytes());
             body.extend_from_slice(&response.command().sequence().to_be_bytes());
             string(&mut body, response.token().as_str())?;
-            if let Some(receipt) = response.receipt() {
+            if let Some(receipt) = receipt {
                 body.push(durability_code(receipt.minimum_durability()));
                 body.extend_from_slice(&receipt.retry_until_ms().to_be_bytes());
-                let len =
-                    u32::try_from(receipt.result().len()).map_err(|_| TransportError::Limit)?;
-                if body
-                    .len()
-                    .checked_add(4)
-                    .and_then(|n| n.checked_add(receipt.result().len()))
-                    .is_none_or(|n| n > limit)
-                {
-                    return Err(TransportError::Limit);
-                }
-                body.extend_from_slice(&len.to_be_bytes());
-                body.extend_from_slice(receipt.result());
+                command::encode_retained_result(&mut body, checkpoints, receipt.result(), limit)?;
             }
         }
+        Err(CommandFailure::Interrupted { .. }) => return Err(TransportError::Protocol),
+        Err(CommandFailure::Uncertain) => body.push(command::UNCERTAIN),
         Err(CommandFailure::CommandConflict) => body.push(9),
         Err(CommandFailure::CommandExpired) => body.push(10),
         Err(CommandFailure::SequenceGap { next }) => {
@@ -169,7 +166,7 @@ pub(in crate::raft) fn decode_result(
         return Err(TransportError::Protocol);
     }
     let result = match body.byte()? {
-        status @ (0 | 13) => {
+        status @ (0 | 13 | command::INTERRUPTED) => {
             let durability = read_durability(&mut body)?;
             if durability < expected.2 {
                 return Err(TransportError::Authentication);
@@ -183,17 +180,18 @@ pub(in crate::raft) fn decode_result(
             let version = keys
                 .authenticate_cell(&token, expected.1, schema, now)
                 .map_err(|_| TransportError::Authentication)?;
-            let retained = status == 0;
-            let (minimum_durability, retry_until_ms, result) = if retained {
+            let retained = status != 13;
+            let (minimum_durability, retry_until_ms, interrupted_checkpoints, result) = if retained
+            {
                 let minimum = read_durability(&mut body)?;
                 if minimum > durability {
                     return Err(TransportError::Authentication);
                 }
                 let retry = u64::from_be_bytes(body.array()?);
-                let len = u32::from_be_bytes(body.array()?) as usize;
-                (Some(minimum), retry, body.take(len)?.to_vec())
+                let (checkpoints, result) = command::decode_retained_result(&mut body, status)?;
+                (Some(minimum), retry, checkpoints, result)
             } else {
-                (None, 0, vec![])
+                (None, 0, None, vec![])
             };
             Ok(CellReceiptValue {
                 retained,
@@ -202,6 +200,7 @@ pub(in crate::raft) fn decode_result(
                     command,
                     durability,
                     retry_until_ms,
+                    interrupted_checkpoints,
                     value: cell::CellQueryValue {
                         result,
                         version,
@@ -211,6 +210,7 @@ pub(in crate::raft) fn decode_result(
                 },
             })
         }
+        command::UNCERTAIN => Err(CommandFailure::Uncertain),
         9 => Err(CommandFailure::CommandConflict),
         10 => Err(CommandFailure::CommandExpired),
         11 => Err(CommandFailure::SequenceGap {

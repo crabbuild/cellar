@@ -205,10 +205,13 @@ impl Plan {
         validate_shared(&self.source_revision, &self.binaries, &self.processes)?;
         let processes: BTreeSet<_> = self.processes.iter().map(|p| p.id.as_str()).collect();
         let mut slots = BTreeSet::new();
+        let mut assigned = BTreeSet::new();
         for slot in &self.slots {
             ensure!(
-                slots.insert(slot.slot) && processes.contains(slot.process.as_str()),
-                "plan slot {} repeats or names an unlisted process",
+                slots.insert(slot.slot)
+                    && assigned.insert(slot.process.as_str())
+                    && processes.contains(slot.process.as_str()),
+                "plan slot {} repeats a slot/process or names an unlisted process",
                 slot.slot
             );
         }
@@ -259,6 +262,7 @@ pub enum OutcomeKind {
     Observed,
     Refused,
     Unresolved,
+    Interrupted,
 }
 
 /// Outcome, exact result and resulting state of one operation.
@@ -269,6 +273,8 @@ pub struct Outcome {
     pub result_sha256: String,
     pub state_sha256: String,
     pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<std::num::NonZeroU64>,
 }
 
 impl Outcome {
@@ -284,7 +290,14 @@ impl Outcome {
             result_sha256: sha256(result),
             state_sha256: sha256(state),
             error_code: error_code.map(str::to_owned),
+            checkpoints: None,
         }
+    }
+
+    pub fn interrupted(checkpoints: std::num::NonZeroU64, state: &[u8]) -> Self {
+        let mut outcome = Self::new(OutcomeKind::Interrupted, b"", state, Some("Interrupted"));
+        outcome.checkpoints = Some(checkpoints);
+        outcome
     }
 }
 

@@ -5,6 +5,7 @@
 use super::*;
 
 const SETTLEMENTS: &str = "cell_binding_recovery_settlements";
+const INVOCATIONS: &str = "cell_invocation_settlements";
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Cut {
@@ -147,25 +148,33 @@ async fn run_case(
             cellar::asyncrt::sleep(Duration::from_secs(2)).await;
             let end = if lose_settlement { recovery_deadline } else { cellar::asyncrt::mono_ms() + 60_000 };
             loop {
-                let mut observed = false;
+                let mut observed = 0;
+                let mut interrupted = 0;
                 for (host, initial) in cluster.hosts.iter().zip(&initial) {
                     let current = host.performance();
                     ensure!(current.available && !current.saturated && initial.available && !initial.saturated,
                         "recovery observations must be available and unsaturated");
                     ensure!(current.source == initial.source, "a voter owner restarted during live recovery");
-                    let before = initial.counters.iter().find(|counter| counter.name == SETTLEMENTS)
-                        .map_or(0, |counter| counter.value);
-                    let current = current.counters.iter().find(|counter| counter.name == SETTLEMENTS)
-                        .context("binding recovery settlement observation is missing")?.value;
-                    ensure!(current >= before, "binding recovery counter moved backwards");
-                    observed |= current > before;
+                    let delta = |name| -> Result<u64> {
+                        let before = initial.counters.iter().find(|counter| counter.name == name)
+                            .context("initial recovery counter is missing")?.value;
+                        let after = current.counters.iter().find(|counter| counter.name == name)
+                            .context("recovery counter is missing")?.value;
+                        ensure!(after >= before, "recovery counter moved backwards: {name}");
+                        Ok(after - before)
+                    };
+                    observed += delta(SETTLEMENTS)?;
+                    interrupted += delta(INVOCATIONS)?;
                 }
-                if observed {
+                // The checkpoint cut leaves both the deliberately held child
+                // and the abandoned parent unfinished. The child's proof
+                // alone may precede settlement of the original parent.
+                if observed > 0 && (!matches!(cut, Cut::Checkpoint) || interrupted >= 2) {
                     break;
                 }
                 ensure!(
                     cellar::asyncrt::mono_ms() < end,
-                    "live recovery did not confirm settlement without application traffic"
+                    "live recovery missed settlement without application traffic: binding={observed}, invocation={interrupted}"
                 );
                 cellar::asyncrt::sleep(Duration::from_millis(100)).await;
             }
@@ -200,14 +209,52 @@ async fn run_case(
                 value.result == before,
                 "recovery executed or repeated the child business mutation"
             );
-            let replay = source.command(&contract, b"{}".to_vec(), original).await;
+            let replay = source.command(&contract, b"{}".to_vec(), original.clone()).await;
             match cut {
-                Cut::Checkpoint => ensure!(
-                    replay
-                        .err()
-                        .context("original parent result must stay unknown")?
-                        .ambiguous
-                ),
+                Cut::Checkpoint => {
+                    let expected = CommandFailure::Interrupted {
+                        command: original.id,
+                        checkpoints: 1,
+                    };
+                    let error = replay.err().context("original parent must be interrupted")?;
+                    ensure!(
+                        error.command == original.id
+                            && !error.ambiguous
+                            && error.cause.refusal() == Some(&expected),
+                        "settled parent replay returned a different outcome: {error}"
+                    );
+                    let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+                    let follower = (leader + 1) % cluster.hosts.len();
+                    let caller = &cluster.hosts[follower];
+                    let peer = cluster.peers.iter().find(|peer| peer.node == caller.identity().node)
+                        .context("forwarding peer")?;
+                    cluster.hosts[leader].grant_command_origin(NamespaceCommandOrigin {
+                        cluster: group.cluster,
+                        namespace: group.namespace,
+                        revision: 1,
+                        peer: peer.clone(),
+                    })?;
+                    let forwarded = caller.cell(source.history().clone())?
+                        .command(&contract, b"{}".to_vec(), original.clone()).await
+                        .err().context("forwarded parent must be interrupted")?;
+                    ensure!(
+                        forwarded.command == original.id
+                            && !forwarded.ambiguous
+                            && forwarded.cause.refusal() == Some(&expected),
+                        "forwarded replay returned a different outcome: {forwarded}"
+                    );
+                    let receipt = source.receipt(CellReceiptRequest {
+                        id: original.id,
+                        contract,
+                        input: b"{}".to_vec(),
+                        durability: minimum,
+                    }, TIMEOUT).await?;
+                    ensure!(
+                        receipt.durability() >= minimum
+                            && receipt.interruption() == Some(expected),
+                        "receipt lookup disagreed with the settled command"
+                    );
+                }
                 Cut::Unused => ensure!(
                     replay?.result == b"true",
                     "recovery changed the completed parent receipt"

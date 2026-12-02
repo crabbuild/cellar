@@ -6,6 +6,8 @@ use cellar::sdk::kv::{PutOptions, ReadType, ReadValue};
 
 #[path = "cell_group_kv_cli.rs"]
 mod cli;
+#[path = "cell_group_kv_identified_put.rs"]
+mod identified_put;
 #[path = "cell_group_operator_ingress.rs"]
 mod ingress;
 #[path = "cell_group_kv_revisions.rs"]
@@ -15,6 +17,10 @@ mod streams;
 
 pub(super) async fn revision_scope(real_rustfs: bool) -> Result<()> {
     revisions::qualify(real_rustfs).await
+}
+
+pub(super) async fn ttl_clock_scope() -> Result<()> {
+    revisions::qualify_clock().await
 }
 
 #[path = "cell_group_kv_inline_read.rs"]
@@ -96,6 +102,19 @@ struct Caller(Arc<AtomicUsize>, Storage);
 async fn operation(context: &Context, method: &str) -> Result<serde_json::Value> {
     let namespace = context.kv("KV")?;
     match method {
+        "ClockTtl" => {
+            namespace
+                .put_text(
+                    context,
+                    revisions::CLOCK_KEY,
+                    "clock-value",
+                    PutOptions {
+                        expiration_ttl: Some(revisions::CLOCK_TTL_SECONDS as f64),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
         "Contract" => kv_contract::basic(context, &namespace).await?,
         "Large" => kv_contract::large(context, &namespace).await?,
         "PublicLarge" => kv_contract::large(context, &context.kv("SIDE")?).await?,
@@ -337,7 +356,11 @@ fn application(
                 };
                 ensure!(context.identity().is_none());
                 let method = request.url.rsplit('/').next().context("HTTP operation")?;
-                let result = operation(&context, method).await;
+                let result = match method {
+                    "IdentifiedPut" => identified_put::request(&context, request.body).await,
+                    "IdentifiedHistory" => identified_put::history(&context).await,
+                    _ => operation(&context, method).await,
+                };
                 let (status, body) = match result {
                     Ok(value) => (200, value.to_string().into_bytes()),
                     Err(error) => (503, format!("{error:#}").into_bytes()),

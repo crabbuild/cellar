@@ -379,7 +379,7 @@ impl CellPrivateExecutor {
         allow_new: bool,
         callback: impl FnOnce(&CommandTransaction<'_>) -> anyhow::Result<Vec<u8>>,
     ) -> Result<CellStageCapture, ExecutionError> {
-        let mut preparation = match self.prepare_stage(&attempt, allow_new)? {
+        let mut preparation = match self.prepare_stage(&attempt, allow_new, false)? {
             StageAdmission::Duplicate(receipt) => return Ok(CellStageCapture::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
@@ -402,6 +402,7 @@ impl CellPrivateExecutor {
         &mut self,
         attempt: &CommandAttempt,
         allow_new: bool,
+        opens_invocation: bool,
     ) -> Result<StageAdmission, ExecutionError> {
         if self.pending.is_some() || self.preparing.is_some() {
             return Err(ExecutionError::Busy);
@@ -428,6 +429,14 @@ impl CellPrivateExecutor {
             }
             command::Admission::New(maintenance) => maintenance,
         };
+        if opens_invocation {
+            let max = self.options.limits.max_unfinished_invocations;
+            if super::super::invocation_settlement::count(working.database().framework(), max)?
+                >= max
+            {
+                return Err(ExecutionError::Refused(CommandFailure::Overloaded));
+            }
+        }
         let log_reservation = self
             .authority
             .reserve_log(self.options.limits.envelope)

@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! The representative application for CG-17 primitive coverage: an ordinary
-//! compiled daemon that serves the public SQL binding on every public path.
+//! compiled daemon that serves the selected binding on every public path.
 //!
 //! Usage, with `CELLAR_PRIMITIVE_COVERAGE` naming the runner's configuration:
 //!
@@ -14,7 +14,9 @@
 mod application;
 mod configuration;
 mod ingress;
+mod kv;
 mod managed;
+mod replacement;
 mod sql;
 mod unmanaged;
 
@@ -47,8 +49,8 @@ fn main() -> Result<()> {
 /// Create the deployment's namespaces once, before any voter starts.
 fn provision(directory: PathBuf) -> Result<()> {
     let config = Config::from_env()?;
-    let application = application::application(config.token()?.into())?;
-    application.validate_deployment(&application::deployment().primary)?;
+    let application = application::application(config.token()?.into(), config.target)?;
+    application.validate_deployment(&application::deployment(config.target).primary)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -76,9 +78,11 @@ fn serve() -> Result<()> {
     let servers = Arc::new(Mutex::new(Vec::new()));
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
-    let host = Host::local(application::deployment()).register(SCRIPT, VERSION, move || {
-        application::application(factory.clone())
-    })?;
+    let target = config.target;
+    let host =
+        Host::local(application::deployment(target)).register(SCRIPT, VERSION, move || {
+            application::application(factory.clone(), target)
+        })?;
     let prepare = {
         let (config, domain, declarations) = (config.clone(), domain.clone(), declarations.clone());
         move |native| async move {

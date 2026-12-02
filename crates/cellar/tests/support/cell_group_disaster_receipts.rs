@@ -12,6 +12,15 @@ pub(crate) use public::{
 };
 use std::collections::BTreeMap;
 
+const FILE_CHUNK: usize = 64 * 1024;
+
+fn sparse_bytes(tail: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![7; FILE_CHUNK];
+    bytes.resize(2 * FILE_CHUNK, 0);
+    bytes.extend_from_slice(tail);
+    bytes
+}
+
 pub(in super::super) struct ReceiptWorkload {
     pub(in super::super) class: Arc<RaftClass>,
     calls: Arc<AtomicUsize>,
@@ -54,12 +63,37 @@ impl ReceiptWorkload {
                         fs.read_file("/value")? == previous.repeat(4096),
                         "recovered filesystem bytes differ from business state"
                     );
+                    let expected = sparse_bytes(&previous);
+                    ensure!(
+                        fs.read_file("/sparse")? == expected,
+                        "recovered image changed the rewritten extent or sparse hole"
+                    );
+                    let allocated = fs.statvfs()?.allocated_bytes;
+                    ensure!(
+                        fs.collect_garbage()? > 0,
+                        "recovered image lost pending chunk GC"
+                    );
+                    ensure!(
+                        fs.statvfs()?.allocated_bytes + FILE_CHUNK as u64 <= allocated
+                            && fs.read_file("/sparse")? == expected,
+                        "chunk GC lost live bytes or retained a discarded chunk"
+                    );
                 }
                 let bytes = result.repeat(4096);
                 fs.write_file("/staged", &bytes)?;
                 fs.rename("/staged", "/value")?;
+                fs.write_file("/staged-sparse", &vec![7; 3 * FILE_CHUNK])?;
+                let file = fs.open(
+                    "/staged-sparse",
+                    cellar::sdk::filesystem::OpenOptions::read_write(),
+                )?;
+                file.ftruncate(FILE_CHUNK as u64)?;
+                ensure!(file.pwrite(&result, (2 * FILE_CHUNK) as u64)? == result.len());
+                file.close()?;
+                fs.rename("/staged-sparse", "/sparse")?;
                 storage.put_json("filesystem-seed", &serde_json::json!(result))?;
                 ensure!(fs.read_file("/value")? == bytes);
+                ensure!(fs.read_file("/sparse")? == sparse_bytes(&result));
             }
             Ok(result)
         })?);

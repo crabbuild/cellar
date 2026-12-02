@@ -310,6 +310,7 @@ fn applications(signals: Arc<Signals>, minimums: Minimums) -> Result<Deployments
                     anyhow::bail!("consumer callback required")
                 };
                 queue::dispatch(batch, move |event| async move {
+                    let mut partial = false;
                     for message in event.messages() {
                         let Body::Text(text) = &message.body else {
                             anyhow::bail!("text body")
@@ -342,6 +343,7 @@ fn applications(signals: Arc<Signals>, minimums: Minimums) -> Result<Deployments
                         if text == "long" {
                             cellar::asyncrt::sleep(Duration::from_secs(65)).await;
                         }
+                        partial |= text == "retry" && message.attempts == 1;
                         if text == "deadfault"
                             || text == "purge"
                             || (text == "retry" && message.attempts == 1)
@@ -352,6 +354,16 @@ fn applications(signals: Arc<Signals>, minimums: Minimums) -> Result<Deployments
                             signals.completed.lock().unwrap().insert(text.clone());
                         }
                         signals.changed.notify_waiters();
+                    }
+                    if partial {
+                        ensure!(
+                            event.messages().len() == 2
+                                && event.messages().iter().any(|message| {
+                                    matches!(&message.body, Body::Text(text) if text == "good")
+                                }),
+                            "partial acknowledgment did not start with both batch members"
+                        );
+                        signals.release.notified().await;
                     }
                     Ok(())
                 })
@@ -811,6 +823,64 @@ async fn move_leader(cluster: &ManagedCluster, group: GroupHistory, target: usiz
     Ok(())
 }
 
+async fn partial_batch_across_leadership(s: &Scenario) -> Result<()> {
+    let release = ReleaseBatch(s.signals.clone());
+    send(&s.cluster, QUEUE, &["good".into(), "retry".into()]).await?;
+    s.signals.wait("good", 1, true, TIMEOUT).await?;
+    s.signals.wait("retry", 1, false, TIMEOUT).await?;
+    // The consumer is held with its two decisions in memory. Pause new
+    // claims, then let the current callback settle both outcomes.
+    let paused = admin(&s.cluster, QUEUE, json!({"op":"pause"})).await?;
+    ensure!(paused["paused"] == true, "Queue did not pause: {paused}");
+    drop(release);
+    let retry_id = {
+        let deliveries = s.signals.deliveries.lock().unwrap();
+        deliveries
+            .iter()
+            .find(|(body, attempt, _)| body == "retry" && *attempt == 1)
+            .context("first delivery of the retried batch member")?
+            .2
+            .clone()
+    };
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            let peek = admin(&s.cluster, QUEUE, json!({"op":"peek","limit":10})).await?;
+            if peek["messages"].as_array().is_some_and(|rows| {
+                rows.len() == 1
+                    && rows[0]["id"] == retry_id
+                    && rows[0]["attempts"] == 1
+                    && rows[0]["lease"]["active"] == false
+            }) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .context("partial settlement did not become durable before leader transfer")??;
+    let leader = managed_fixture::leader(&s.cluster.hosts, s.queue).await?;
+    move_leader(&s.cluster, s.queue, (leader + 1) % 3).await?;
+    admin(&s.cluster, QUEUE, json!({"op":"resume"})).await?;
+    s.signals
+        .wait("retry", 2, true, Duration::from_secs(20))
+        .await?;
+    s.empty(QUEUE).await?;
+    let deliveries = s.signals.deliveries.lock().unwrap();
+    ensure!(
+        deliveries.len() == 3
+            && deliveries
+                .iter()
+                .filter(|(body, _, _)| body == "good")
+                .count()
+                == 1
+            && deliveries
+                .iter()
+                .any(|(body, attempt, id)| { body == "retry" && *attempt == 2 && id == &retry_id }),
+        "Queue replay did not deliver exactly the outstanding batch member: {deliveries:?}"
+    );
+    Ok(())
+}
+
 pub async fn qualify_faults(real: bool, external: bool) -> Result<()> {
     for rooted in [false, true] {
         let backend = real
@@ -843,12 +913,7 @@ pub async fn qualify_faults(real: bool, external: bool) -> Result<()> {
         let outcome = domain
             .run(async {
                 eprintln!("QUEUE_FAULT partial");
-                send(&s.cluster, QUEUE, &["good".into(), "retry".into()]).await?;
-                s.signals.wait("good", 1, true, TIMEOUT).await?;
-                s.signals
-                    .wait("retry", 2, true, Duration::from_secs(20))
-                    .await?;
-                s.empty(QUEUE).await?;
+                partial_batch_across_leadership(&s).await?;
 
                 eprintln!("QUEUE_FAULT late generation");
                 send(&s.cluster, QUEUE, &["late".into()]).await?;

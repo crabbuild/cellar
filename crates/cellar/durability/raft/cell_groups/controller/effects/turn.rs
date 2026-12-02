@@ -414,7 +414,18 @@ pub(super) async fn run(
             .await?;
             Ok(true)
         }
-        DueEffect::Alarm(_) | DueEffect::Work { .. } | DueEffect::Payload(_) => {
+        DueEffect::Invocation { .. } => {
+            check_result(receipt.result())?;
+            let settled = receipt.result() == [1];
+            if settled {
+                shared.runtime.log().performance().increment(
+                    crate::raft::performance::Counter::CellInvocationSettlements,
+                    1,
+                );
+            }
+            Ok(settled)
+        }
+        DueEffect::Alarm(_) | DueEffect::Work { .. } => {
             check_result(receipt.result())?;
             Ok(true)
         }

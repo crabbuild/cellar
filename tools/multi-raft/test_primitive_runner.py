@@ -6,10 +6,12 @@ No process or container starts here."""
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
 import primitive_coverage as coverage
+import primitive_control as control
 import primitive_docker as docker
 import primitive_lab as lab
 import primitive_runner as runner
@@ -24,7 +26,7 @@ class PlanningTests(unittest.TestCase):
         executions = runner.plan(self.inventory)
         cells = sum(len(execution["cells"]) for execution in executions)
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
-        self.assertEqual(len(executions), 1736)
+        self.assertEqual(len(executions), 1952)
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
 
     def test_first_sql_slice_is_sixteen_executions_managed_first(self):
@@ -41,6 +43,24 @@ class PlanningTests(unittest.TestCase):
                 shared = {axis: cell["configuration"][axis] for axis in runner.SHARED}
                 self.assertEqual(shared, execution["deployment"])
                 self.assertEqual(cell["faults"], ["commit-reply-lost", "same-id-reconciled"])
+
+    def test_identified_kv_retry_has_two_stateless_paths(self):
+        executions = runner.plan(self.inventory, ["kv-stateless-identity"], ["retry"])
+        self.assertEqual(len(executions), 16)
+        for execution in executions:
+            self.assertEqual(runner.voter_deployment(execution)["target"], "kv")
+            self.assertEqual([cell["configuration"]["path"] for cell in execution["cells"]],
+                             ["native", "axum"])
+
+    def test_ordinary_kv_bindings_and_revision_operator_keep_their_entry_points(self):
+        for entry, paths in (("kv-binding", ["sdk", "native", "axum"]),
+                             ("kv-operator-revisions", ["admin"])):
+            with self.subTest(entry=entry):
+                executions = runner.plan(self.inventory, [entry], ["retry"])
+                self.assertEqual(len(executions), 16)
+                for execution in executions:
+                    self.assertEqual(runner.voter_deployment(execution)["target"], "kv")
+                    self.assertEqual([cell["configuration"]["path"] for cell in execution["cells"]], paths)
 
     def test_execution_names_are_unique_and_fit_the_identity_pattern(self):
         executions = runner.plan(self.inventory)
@@ -118,6 +138,12 @@ class PlanWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.RunnerError, "source revision"):
             self.write(ident="sql-binding-retry-mmq1-2", revision="main")
 
+    def test_a_planned_process_cannot_fill_two_slots(self):
+        duplicate = dict(self.slots[1], process=self.slots[0]["process"])
+        with self.assertRaisesRegex(runner.RunnerError, "exactly one distinct slot"):
+            self.write(slots=[self.slots[0], duplicate, self.slots[2]])
+        self.assertFalse((self.report / "executions").exists())
+
     def test_written_development_run_checks_only_as_development(self):
         """A synthetic ledger in the writer's layout checks only with --development."""
         _, contexts = self.write()
@@ -192,9 +218,10 @@ class OperatorTests(unittest.TestCase):
         self.files[name] = json.loads(data)
         return f"/cli/{name}"
 
-    def provision(self):
+    def provision(self, target="sql"):
         operator = lab.Operator(self.execute, self.put, "http://10.0.0.10:8091", "t" * 64)
-        operator.provision(["a" * 32, "b" * 32, "e" * 32], lambda index, revision: f"/cli/capacity-{index}.json")
+        operator.provision(["a" * 32, "b" * 32, "e" * 32], lambda index, revision: f"/cli/capacity-{index}.json",
+                           target)
         return [argv for argv, _ in self.calls]
 
     def test_capacity_then_first_groups_with_exact_identities(self):
@@ -222,12 +249,83 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(applies[0], applies[1])
         self.assertEqual(applies[1], applies[2])
 
+    def test_standby_capacity_admission_does_not_change_first_group_voters(self):
+        operator = lab.Operator(self.execute, self.put, "http://10.0.0.10:8091", "t" * 64)
+        initial = ["a" * 32, "b" * 32, "e" * 32]
+        standby = "d" * 32
+        capacity_revisions = []
+
+        def capacity(index, revision):
+            capacity_revisions.append((index, revision))
+            return f"/cli/capacity-{index}.json"
+
+        with self.assertRaisesRegex(lab.RunnerError, "exactly three distinct voters"):
+            operator.provision([*initial, standby], capacity)
+        self.assertEqual(self.calls, [])
+        operator.provision(initial, capacity)
+        operator.admit(3, standby, capacity)
+        self.assertEqual(capacity_revisions[-1], (3, self.revision - 2))
+        for setup in self.files.values():
+            self.assertEqual([voter["node_id"] for voter in setup["reservation"]["voters"]], initial)
+        commands = [argv[2:5] for argv, _ in self.calls if argv[2] != "status"]
+        self.assertEqual(commands[-2:], [["nodes", "qualify", standby], ["nodes", "activate", standby]])
+
+    def test_kv_execution_provisions_the_kv_namespace(self):
+        planned = {"entry": "kv-binding", "deployment": {"image": "extents", "minimum": "s3"}}
+        deployment = runner.voter_deployment(planned)
+        self.assertNotIn("target", planned["deployment"])
+        target = deployment["target"]
+        self.assertEqual(target, "kv")
+        paths = dict.fromkeys(("token", "version_key", "ca", "certificate", "key"), "/private")
+        config = lab.slot_configuration(0, "managed", deployment, paths, {}, "ingress", None, [])
+        self.assertEqual(config["target"], "kv")
+        self.provision(target)
+        for tag, expected in ((40, ("02", "05", "04")), (50, ("0e", "0f", "10"))):
+            reservation = self.files[f"first-group-{tag}.json"]["reservation"]
+            self.assertEqual(
+                tuple(reservation[field] for field in ("namespace_id", "group_id", "incarnation_id")),
+                tuple(byte * 16 for byte in expected),
+            )
+
     def test_the_token_reaches_the_cli_only_through_its_environment(self):
         self.provision()
         for argv, environment in self.calls:
             self.assertNotIn("t" * 64, " ".join(argv))
             self.assertEqual(environment, {"CELLAR_ADMIN_TOKEN": "t" * 64})
             self.assertTrue(argv[:2] == ["raft", "fleet"] and "--json" in argv and "--admin-url" in argv)
+
+
+class FaultControlTests(unittest.TestCase):
+    def test_control_accepts_only_the_next_sequence_and_integer_slot(self):
+        request = {"sequence": 2, "action": "kill", "slot": 0, "process": "a" * 64}
+        self.assertEqual(control.request_fields(json.dumps(request).encode(), 2), ("kill", 0, "a" * 64))
+        for change in ({"sequence": 1}, {"slot": True}, {"unexpected": "x"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
+                control.request_fields(json.dumps({**request, **change}).encode(), 2)
+
+    def test_guest_mailbox_consumes_an_atomic_request_and_refuses_symlinks(self):
+        class Lab:
+            def run(self, script, data=None, timeout=10):
+                return subprocess.run(["sh", "-c", script], input=data, capture_output=True,
+                                      check=True, timeout=timeout).stdout.decode()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mailbox = docker.GuestMailbox(Lab(), str(root / "control"))
+            self.assertIsNone(mailbox.take())
+            source = root / "control" / "request.tmp"
+            request = source.with_name("request.json")
+            source.write_text('{"sequence":1}')
+            source.replace(request)
+            self.assertEqual(mailbox.take(), b'{"sequence":1}')
+            self.assertIsNone(mailbox.take())
+            mailbox.answer(b'{"sequence":1,"result":{}}')
+            response = request.with_name("response.json")
+            self.assertEqual(response.read_bytes(), b'{"sequence":1,"result":{}}')
+            request.symlink_to(response)
+            with self.assertRaises(subprocess.CalledProcessError):
+                mailbox.take()
+            self.assertTrue(response.exists())
 
 
 class DockerContractTests(unittest.TestCase):
@@ -252,6 +350,70 @@ class DockerContractTests(unittest.TestCase):
                 docker.docker_process(self.CONTAINER, "/d", cgroup, {**self.LIMITS, **change}, "v" * 64)
         with self.assertRaisesRegex(lab.RunnerError, "cgroup"):
             docker.docker_process(self.CONTAINER, "/d", "/system.slice/docker-other.scope", self.LIMITS, "v" * 64)
+
+    def test_reserved_standby_uses_the_initial_cgroup_layout(self):
+        initial = [docker.docker_process(str(number) * 64, f"/d/{number}",
+                                         f"/system.slice/docker-{str(number) * 64}.scope", self.LIMITS, "v" * 64)
+                   for number in range(1, 4)]
+        voter = {"container": self.CONTAINER, "disk": "/d/new"}
+        reserved = docker.docker_standby(voter, initial)
+        self.assertEqual(reserved, docker.docker_process(self.CONTAINER, voter["disk"],
+                                                         f"/system.slice/docker-{self.CONTAINER}.scope",
+                                                         self.LIMITS, "v" * 64))
+        initial[1]["cgroup"] = initial[1]["cgroup"].replace("system.slice", "another.slice")
+        with self.assertRaisesRegex(lab.RunnerError, "different cgroup layouts"):
+            docker.docker_standby(voter, initial)
+
+    def test_docker_capacity_counts_the_standby(self):
+        class Lab:
+            def docker(self, *_args):
+                return f"linux 2 5 {12 * 1024 ** 3}"
+
+        docker.require_lab_capacity(Lab(), 3)
+        with self.assertRaisesRegex(lab.RunnerError, "6 CPUs and 14.5 GiB for 4 voters"):
+            docker.require_lab_capacity(Lab(), 4)
+
+    def test_control_checks_the_plan_container_and_network_before_acting(self):
+        commands = []
+        labels = {docker.LABEL: "owned", docker.ROLE: "voter", docker.SLOT: "0"}
+        network = {docker.LABEL: "owned"}
+        container = self.CONTAINER
+
+        class Lab:
+            def docker(self, *args, timeout):
+                commands.append(args)
+                if args[0] == "inspect":
+                    return f"{container} running {json.dumps(labels)}"
+                if args[:2] == ("network", "inspect"):
+                    return json.dumps(network)
+                if args[0] == "wait":
+                    return "137"
+                return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = docker.Docker(Lab(), "unused", "/guest", Path(directory) / "private",
+                                     "managed", {}, "owned")
+            platform.network_name, platform.prefix = "isolated", "10.231.1"
+            platform.voters = [{"slot": 0, "container": container, "plan": {"id": container}}]
+            with self.assertRaisesRegex(ValueError, "planned slot and process"):
+                platform.control_voter("kill", 0, "e" * 64)
+            self.assertEqual(commands, [])
+            labels[docker.LABEL] = "other"
+            with self.assertRaisesRegex(lab.RunnerError, "not an owned voter"):
+                platform.control_voter("kill", 0, container)
+            self.assertEqual([args[0] for args in commands], ["inspect"])
+            labels[docker.LABEL] = "owned"
+            network[docker.LABEL] = "other"
+            with self.assertRaisesRegex(lab.RunnerError, "another execution"):
+                platform.control_voter("disconnect", 0, container)
+            self.assertEqual(commands[-1][:2], ("network", "inspect"))
+            network[docker.LABEL] = "owned"
+            platform.control_voter("disconnect", 0, container)
+            self.assertEqual(commands[-1], ("network", "disconnect", "isolated", container))
+            platform.control_voter("connect", 0, container)
+            self.assertEqual(commands[-1], ("network", "connect", "--ip", "10.231.1.10", "isolated", container))
+            self.assertEqual(platform.control_voter("kill", 0, container), {"process": container, "exit_code": 137})
+            self.assertEqual(commands[-2:], [("kill", "--signal", "KILL", container), ("wait", container)])
 
     def test_voter_containers_are_constrained_and_keep_secrets_out_of_arguments(self):
         commands = []

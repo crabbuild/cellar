@@ -141,7 +141,10 @@ SQL calls from Raft cells use the durable binding protocol below, including the
 target namespace's independent minimum durability, original caller deadline,
 interrupted-call recovery and private sequence retirement. Queries use durable
 commands too, with the target namespace minimum. Sessions retain the existing
-primary bookmark behavior.
+primary bookmark behavior. Rust database and session batches check every
+prepared statement against the receiving database's canonical binding identity
+before dispatch. A foreign statement refuses the entire batch without writing
+to either database or advancing the session bookmark.
 
 The service runs each request in an owned savepoint inside its Raft command.
 Batch, exec and migration failures roll back their partial changes before the
@@ -435,8 +438,11 @@ loopback work needs the same SQL/archive slot.
 
 A final source command settles only the claimed metadata digest and exact lane
 serial at the original source minimum. It releases that lane, discards the
-expired business argument bytes and retains bounded confirmation metadata;
-the parent outcome stays unknown. A self-call rereads the private system allocator
+expired business argument bytes and retains bounded confirmation metadata.
+Retirement waits while the child's own invocation is unfinished. After all
+child confirmations, the expired parent's owner can publish its interruption
+under the [original command ID](unfinished-invocations.md#the-owner).
+A self-call rereads the private system allocator
 before settlement. The allocator reads only its fixed-size counter through the
 existing SQL query owner, under a linearizable barrier and exact route/history.
 It takes no command-byte reservation and decodes no pending effect payloads.

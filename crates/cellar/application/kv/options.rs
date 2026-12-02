@@ -2,6 +2,7 @@
 
 //! KV options, conditional edit validation and structured-value codec.
 use super::error;
+use crate::application::consensus::{CellHistory, ClientId, CommandId};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,6 +13,39 @@ pub struct PutOptions {
     pub expiration: Option<f64>,
     pub expiration_ttl: Option<f64>,
     pub metadata: Option<Value>,
+}
+
+/// Identifies an inline stateless Raft write at one exact KV incarnation.
+/// Persist the target, client, sequence, input and retry horizon together.
+#[derive(Clone, Debug)]
+pub struct PutIdentity {
+    pub(crate) target: CellHistory,
+    pub(crate) command: CommandId,
+    pub(crate) retry_until_ms: u64,
+}
+
+impl PutIdentity {
+    /// Use one stable, application-unique client and consecutive sequences for
+    /// each target. The horizon is Unix milliseconds.
+    pub fn new(
+        target: CellHistory,
+        client: [u8; 12],
+        sequence: u64,
+        retry_until_ms: u64,
+    ) -> Result<Self> {
+        let mut bytes = [0; 16];
+        bytes[..4].copy_from_slice(super::PUT_IDENTITY_PREFIX);
+        bytes[4..].copy_from_slice(&client);
+        Ok(Self {
+            target,
+            command: CommandId::new(ClientId::new(bytes)?, sequence)?,
+            retry_until_ms,
+        })
+    }
+
+    pub fn command(&self) -> CommandId {
+        self.command
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

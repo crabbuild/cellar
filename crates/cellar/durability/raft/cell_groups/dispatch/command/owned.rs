@@ -551,6 +551,7 @@ impl CellCommandInvocation {
                                 | crate::storage::raft_binding_recovery::SETTLE
                                 | crate::storage::raft_binding_recovery::CONFIRM
                                 | crate::raft::execution::binding_seal::OPERATION
+                                | crate::raft::invocation_settlement::OPERATION
                         ))
                     {
                         // The durable maintenance scheduler rereads committed

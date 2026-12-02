@@ -25,7 +25,7 @@ const PROBE: &str = "p0";
 const DATABASE: &str = "d0";
 
 /// Each scripted operation and the public symbols it exercises.
-pub const OPERATIONS: [(&str, &[&str]); 13] = [
+pub const OPERATIONS: [(&str, &[&str]); 16] = [
     (
         "migrate",
         &[
@@ -64,6 +64,21 @@ pub const OPERATIONS: [(&str, &[&str]); 13] = [
             "cellar::sdk::sql::Session::prepare",
             "cellar::sdk::sql::Session::batch",
             "cellar::sdk::sql::Session::get_bookmark",
+        ],
+    ),
+    (
+        "session_resume",
+        &[
+            "cellar::sdk::sql::Database::with_session",
+            "cellar::sdk::sql::Session::get_bookmark",
+        ],
+    ),
+    ("session_rollback", &["cellar::sdk::sql::Session::batch"]),
+    (
+        "foreign_batch",
+        &[
+            "cellar::sdk::sql::Database::batch",
+            "cellar::sdk::sql::Session::batch",
         ],
     ),
     (
@@ -216,6 +231,17 @@ impl Model {
                     json!({"before": null, "rows": self.rows(i64::MIN), "bookmark": "cellar:primary"}),
                 )
             }
+            "session_resume" => observed(json!({
+                "before": "cellar:primary",
+                "rows": self.rows(i64::MIN),
+                "bookmark": "cellar:primary",
+            })),
+            "session_rollback" => observed(json!({
+                "family": "SQL_ERROR", "duplicate": true, "bookmark": null,
+            })),
+            "foreign_batch" => observed(json!({
+                "database": "SQL_TYPE_ERROR", "session": "SQL_TYPE_ERROR", "bookmark": null,
+            })),
             "reads" => {
                 let rows = self.rows(i64::MIN);
                 let mut raw = vec![json!(["id", "v", "n"])];
@@ -337,11 +363,30 @@ struct Response {
     proof: String,
 }
 
+#[derive(Debug)]
+struct Interrupted {
+    command: String,
+    checkpoints: std::num::NonZeroU64,
+}
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "command {} ended after {} committed checkpoints",
+            self.command, self.checkpoints
+        )
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
 struct PathState {
     path: Path,
     model: Model,
     records: Vec<Record>,
     sequence: u64,
+    bookmark: Option<String>,
 }
 
 #[derive(Default)]
@@ -391,7 +436,9 @@ const COMMAND_BUDGET: Duration = Duration::from_secs(30);
 /// result. A stateless mutation without a key may already have committed, so
 /// it is never resent: its execution fails instead.
 fn resendable(path: Path, operation: &str) -> bool {
-    path == Path::Sdk || !mutates(operation) || matches!(operation, "write" | "batch_refused")
+    path == Path::Sdk
+        || matches!(operation, "write" | "batch_refused")
+        || (!mutates(operation) && !matches!(operation, "session_rollback" | "foreign_batch"))
 }
 
 fn address(url: &str) -> Result<std::net::SocketAddr> {
@@ -443,8 +490,23 @@ impl SqlBinding {
             .await?;
         let status = response.status().as_u16();
         let reply: Value = response.json().await?;
+        if path == Path::Sdk && status == 409 && reply["failure"] == "Interrupted" {
+            ensure!(
+                reply["command"] == identity && reply["ambiguous"] == false,
+                "interruption response changed the original identity or outcome"
+            );
+            let checkpoints = reply["checkpoints"]
+                .as_u64()
+                .and_then(std::num::NonZeroU64::new)
+                .context("interruption checkpoint count")?;
+            return Err(Interrupted {
+                command: identity.to_owned(),
+                checkpoints,
+            }
+            .into());
+        }
         let (outcome, proof) = match (path, status) {
-            (Path::Sdk, 200) => (
+            (Path::Sdk, 200 | 422) => (
                 reply["result"].clone(),
                 reply["durability"]
                     .as_str()
@@ -454,6 +516,11 @@ impl SqlBinding {
             (Path::Native | Path::Axum, 200 | 422) => (reply, self.minimum.clone()),
             _ => bail!("{} {operation}: {status} {reply}", path.name()),
         };
+        ensure!(
+            (status == 422) == outcome.get("refused").is_some(),
+            "{} {operation}: response status {status} disagrees with {outcome}",
+            path.name()
+        );
         Ok(if let Some(refused) = outcome.get("refused") {
             let code = refused["family"]
                 .as_str()
@@ -492,6 +559,7 @@ impl SqlBinding {
         loop {
             match self.send(deployment, base, call).await {
                 Ok(response) => return Ok(response),
+                Err(error) if error.is::<Interrupted>() => return Err(error),
                 Err(error)
                     if Instant::now() < deadline && resendable(call.path, call.operation) =>
                 {
@@ -640,6 +708,12 @@ impl SqlBinding {
             .reconcile(deployment, &base, &call)
             .await
             .with_context(|| format!("{} {operation}", path.name()))?;
+        if operation == "session" {
+            let bookmark = observed.result["bookmark"]
+                .as_str()
+                .context("SQL session did not return a bookmark")?;
+            self.paths[index].bookmark = Some(bookmark.to_owned());
+        }
         let observed_state = self.state(deployment, path, slot + 1).await?;
         let duplicates =
             self.paths[index]
@@ -676,7 +750,6 @@ impl SqlBinding {
         let relay = Relay::start(address(upstream)?).await?;
         let identity = self.identity(index, deployment, "write")?;
         let input = json!({"id": 2, "v": "two"});
-        let before = self.paths[index].model.clone();
         let expected = self.paths[index].model.expect("write", &input, &identity)?;
         let expected_state = self.paths[index].model.state();
         let body = Self::body(path, "write", &identity, &input);
@@ -702,6 +775,7 @@ impl SqlBinding {
             // write is resent with its original identity until one commits.
             let error = match outcome {
                 Ok(response) => bail!("the faulted write was refused: {response:?}"),
+                Err(error) if error.is::<Interrupted>() => return Err(error),
                 Err(error) => error,
             };
             ensure!(
@@ -719,13 +793,10 @@ impl SqlBinding {
         // The commit is verified independently before any retry.
         let committed = self.state(deployment, path, slot + 2).await?;
         ensure!(
-            before.duplicates("write", &input, &identity, &committed) == 0
-                && committed["ops"]
-                    .as_array()
-                    .is_some_and(|ops| ops.iter().any(|op| op[0] == identity.as_str())),
-            "the write whose reply was lost did not commit: {committed}"
+            committed == expected_state,
+            "state after the lost reply does not match one write: {committed}"
         );
-        faults.push("commit-reply-lost", &identity);
+        faults.push(path, "commit-reply-lost", &identity);
         let base = match path {
             Path::Sdk => deployment.slots[(slot + 1) % 3].command.clone(),
             Path::Native | Path::Axum => deployment.slots[(slot + 1) % 3].public.clone(),
@@ -741,7 +812,29 @@ impl SqlBinding {
             observed.result,
             expected.result
         );
-        faults.push("same-id-reconciled", &identity);
+        if path != Path::Sdk {
+            let conflicting = Self::body(path, "write", &identity, &json!({"id": 3, "v": "other"}));
+            let refused = self
+                .send(
+                    deployment,
+                    &base,
+                    &Call {
+                        body: &conflicting,
+                        ..call
+                    },
+                )
+                .await?;
+            ensure!(
+                refused.kind == OutcomeKind::Refused
+                    && refused.error.as_deref() == Some("SQL_TYPE_ERROR"),
+                "stateless write accepted different input under the original key: {refused:?}"
+            );
+            ensure!(
+                self.state(deployment, path, slot + 2).await? == expected_state,
+                "reusing the stateless key changed the original effect"
+            );
+        }
+        faults.push(path, "same-id-reconciled", &identity);
         let duplicates =
             self.paths[index]
                 .model
@@ -761,7 +854,7 @@ impl SqlBinding {
     }
 
     async fn baseline(&mut self, deployment: &Deployment, index: usize) -> Result<()> {
-        let script: [(&str, Value); 13] = [
+        let script = [
             ("migrate", Value::Null),
             ("migrations", Value::Null),
             ("write", json!({"id": 1, "v": "one"})),
@@ -769,6 +862,9 @@ impl SqlBinding {
             ("exec", Value::Null),
             ("batch_refused", Value::Null),
             ("session", Value::Null),
+            ("session_resume", Value::Null),
+            ("session_rollback", Value::Null),
+            ("foreign_batch", Value::Null),
             ("reads", Value::Null),
             ("read_only", Value::Null),
             ("dump", Value::Null),
@@ -776,7 +872,14 @@ impl SqlBinding {
             ("bind_values", Value::Null),
             ("limits", Value::Null),
         ];
-        for (step, (operation, input)) in script.into_iter().enumerate() {
+        for (step, (operation, mut input)) in script.into_iter().enumerate() {
+            if operation == "session_resume" {
+                let bookmark = self.paths[index]
+                    .bookmark
+                    .as_deref()
+                    .context("prior bookmark")?;
+                input = json!({"bookmark": bookmark});
+            }
             self.operation(deployment, index, index + step, operation, input)
                 .await?;
         }
@@ -785,30 +888,8 @@ impl SqlBinding {
 
     /// Enroll the probe cells and create the databases the occupancy needs.
     async fn create(&mut self, deployment: &Deployment) -> Result<()> {
-        let cells = deployment.configuration.occupancy;
-        ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
-        for cell in 0..cells {
-            let mut enrolled = false;
-            for attempt in 0..30 {
-                let slot = &deployment.slots[attempt % 3];
-                let response = deployment
-                    .client
-                    .post(format!("{}/enroll/p{cell}", slot.command))
-                    .bearer_auth(&deployment.token)
-                    .header("x-creation-id", hex::encode([0x30 + cell as u8; 16]))
-                    .header(
-                        "x-command-timeout-ms",
-                        COMMAND_BUDGET.as_millis().to_string(),
-                    )
-                    .send()
-                    .await?;
-                if response.status() == 200 {
-                    enrolled = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            ensure!(enrolled, "probe cell p{cell} did not enroll");
+        deployment.enroll_probes(COMMAND_BUDGET).await?;
+        for cell in 0..deployment.configuration.occupancy {
             // A binding call creates its database cell. Reading the migration
             // ledger is idempotent, so an unresolved attempt is simply resent.
             let body = json!({"path": "native", "database": format!("d{cell}"), "operation": "migrations"});
@@ -854,6 +935,7 @@ impl FamilyDriver for SqlBinding {
                     model: Model::default(),
                     records: Vec::new(),
                     sequence: 0,
+                    bookmark: None,
                 })
                 .collect();
             self.create(deployment).await

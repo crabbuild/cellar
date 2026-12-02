@@ -240,6 +240,7 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
             cellar::asyncrt::timeout(Duration::from_secs(60), async {
                 loop {
                     let mut settled = false;
+                    let mut interrupted = false;
                     for (host, before) in cluster.hosts.iter().zip(&initial) {
                         let after = host.performance();
                         ensure!(
@@ -251,20 +252,20 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
                         if !retained {
                             ensure!(before.source == after.source, "a live voter restarted");
                         }
-                        let count = |snapshot: &RaftPerformanceSnapshot| {
+                        let count = |snapshot: &RaftPerformanceSnapshot, name| {
                             snapshot
                                 .counters
                                 .iter()
-                                .find(|c| c.name == "cell_binding_recovery_settlements")
+                                .find(|c| c.name == name)
                                 .map_or(0, |c| c.value)
                         };
-                        settled |= if retained {
-                            count(&after) > 0
-                        } else {
-                            count(&after) > count(before)
+                        let advanced = |name| {
+                            count(&after, name) > if retained { 0 } else { count(before, name) }
                         };
+                        settled |= advanced("cell_binding_recovery_settlements");
+                        interrupted |= advanced("cell_invocation_settlements");
                     }
-                    if settled {
+                    if settled && interrupted {
                         return Ok::<_, anyhow::Error>(());
                     }
                     cellar::asyncrt::sleep(Duration::from_millis(100)).await;
@@ -279,14 +280,21 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
             );
             let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
             let recovered = cluster.hosts[leader].cell(sink.clone())?;
+            let command = original.id;
             let error = recovered
                 .command(&recovered.contract("HoldAck")?, input, original)
                 .await
                 .err()
-                .context("original parent must stay unknown")?;
+                .context("original parent must be interrupted")?;
             ensure!(
-                error.ambiguous && cut.calls.load(Ordering::Acquire) == 1,
-                "unknown parent was replayed or resolved"
+                !error.ambiguous
+                    && matches!(
+                        error.cause.refusal(),
+                        Some(CommandFailure::Interrupted { command: id, checkpoints })
+                            if *id == command && *checkpoints > 0
+                    )
+                    && cut.calls.load(Ordering::Acquire) == 1,
+                "parent replay must preserve the interruption and the committed Ack: {error}"
             );
             let ack = invoke(&cluster, &sink, 3, minimum, "Ack", json!(receipt)).await?;
             ensure!(

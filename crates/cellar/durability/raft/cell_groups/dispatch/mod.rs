@@ -93,10 +93,10 @@ pub enum CellDispatchError {
 }
 
 impl CellDispatchError {
-    /// A typed application or readiness refusal from local execution or an
-    /// authenticated remote reply, including local non-submission. This does
-    /// not resolve a command error's ambiguity: callers
-    /// must inspect `CellCommandError::ambiguous` and preserve its command ID.
+    /// A typed outcome from local execution or an authenticated remote reply.
+    /// Inspect `CellCommandError::ambiguous` and preserve the command ID after
+    /// an unknown outcome. `CommandFailure::Interrupted` reports an exact
+    /// partial commitment.
     pub fn refusal(&self) -> Option<&cellar_logic::consensus::CommandFailure> {
         match self {
             Self::Runtime(RuntimeError::NotReady)

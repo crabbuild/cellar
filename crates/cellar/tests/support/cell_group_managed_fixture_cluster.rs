@@ -65,6 +65,7 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         external_http: f.external_http.clone(),
         // A newly registered peer owns independent physical I/O.
         filesystem: Arc::new(cellar_ltx::DirectFileSystem),
+        wall_clocks: f.wall_clocks.clone(),
         effects: f.effects,
         cell_limits: f.cell_limits,
         sql_workers: f.sql_workers,

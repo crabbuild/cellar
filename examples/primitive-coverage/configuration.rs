@@ -40,6 +40,29 @@ pub enum Mode {
     Unmanaged,
 }
 
+pub const INITIAL_VOTERS: usize = 3;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Target {
+    #[default]
+    Sql,
+    Kv,
+}
+
+impl Target {
+    pub fn namespace(self) -> Namespace {
+        match self {
+            Self::Sql => Namespace::Sql,
+            Self::Kv => Namespace::Kv,
+        }
+    }
+
+    pub fn namespaces(self) -> [Namespace; 2] {
+        [Namespace::Probe, self.namespace()]
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Voter {
@@ -78,7 +101,7 @@ pub struct Tls {
 }
 
 /// One deployment of two RF3 namespaces: the `Probe` source class and the
-/// runtime's SQL database class. Both namespaces share the image form and
+/// runtime's selected binding class. Both namespaces share the image form and
 /// durability minimum the runner selected.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +109,8 @@ pub struct Config {
     pub format: u64,
     pub slot: usize,
     pub mode: Mode,
+    #[serde(default)]
+    pub target: Target,
     pub image: String,
     pub minimum: String,
     /// Private file holding the application bearer token.
@@ -108,9 +133,12 @@ impl Config {
         ensure!(bytes.len() <= 64 * 1024, "configuration too large");
         let config: Self = serde_json::from_slice(&bytes)?;
         ensure!(config.format == 1, "unsupported configuration format");
+        let slots = config.voters.len();
         ensure!(
-            config.voters.len() == 3 && config.slot < 3,
-            "exactly three voter slots required"
+            config.slot < slots
+                && (slots == INITIAL_VOTERS
+                    || (config.mode == Mode::Managed && slots == INITIAL_VOTERS + 1)),
+            "expected three voters and at most one managed standby"
         );
         config.image_storage()?;
         config.durability()?;
@@ -130,6 +158,10 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let path = std::env::var_os(ENV).with_context(|| format!("set {ENV}"))?;
         Self::load(Path::new(&path))
+    }
+
+    pub fn is_standby(&self) -> bool {
+        self.slot == INITIAL_VOTERS
     }
 
     pub fn image_storage(&self) -> Result<RaftImageStorage> {
@@ -300,15 +332,15 @@ pub fn log_mode(data_dir: &Path) -> LogOpenMode {
 pub enum Namespace {
     Probe,
     Sql,
+    Kv,
 }
 
 impl Namespace {
-    pub const ALL: [Self; 2] = [Self::Probe, Self::Sql];
-
     pub fn id(self) -> Result<NamespaceId> {
         Ok(NamespaceId::new(match self {
             Self::Probe => [2; 16],
             Self::Sql => [3; 16],
+            Self::Kv => [14; 16],
         })?)
     }
 
@@ -316,6 +348,7 @@ impl Namespace {
         match self {
             Self::Probe => PROBE,
             Self::Sql => cellar::deploy::SQL_CLASS,
+            Self::Kv => cellar::deploy::KV_CLASS,
         }
     }
 
@@ -323,6 +356,7 @@ impl Namespace {
         match self {
             Self::Probe => "probe",
             Self::Sql => "sql",
+            Self::Kv => "kv",
         }
     }
 
@@ -331,6 +365,7 @@ impl Namespace {
         let (group, incarnation) = match self {
             Self::Probe => ([5; 16], [4; 16]),
             Self::Sql => ([6; 16], [7; 16]),
+            Self::Kv => ([15; 16], [16; 16]),
         };
         Ok(GroupHistory {
             cluster: cluster()?,
@@ -348,8 +383,9 @@ impl Namespace {
             creation: ProposalId::new(match self {
                 Self::Probe => [12; 16],
                 Self::Sql => [13; 16],
+                Self::Kv => [17; 16],
             })?,
-            voters: (0..3)
+            voters: (0..INITIAL_VOTERS)
                 .map(|index| {
                     Ok(InitialMember {
                         node: config.node(index)?,
@@ -363,9 +399,14 @@ impl Namespace {
 }
 
 /// Bounds for two single-group namespaces of at most a few cells each.
-pub fn limits() -> CellGroupNodeLimits {
+pub fn limits(target: Target) -> CellGroupNodeLimits {
     CellGroupNodeLimits {
-        payloads: None,
+        payloads: (target == Target::Kv).then_some(CellGroupPayloadLimits {
+            max_operations: 2,
+            max_retained_bytes: 600 * 1024 * 1024,
+            max_payload_bytes: 64 * 1024 * 1024 + 4096,
+            io_timeout: Duration::from_secs(10),
+        }),
         namespaces: CellGroupHostLimits {
             max_namespaces: 2,
             namespace_bytes: 32 * 1024 * 1024,

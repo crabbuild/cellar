@@ -50,7 +50,11 @@ pub(in crate::raft::cell_groups) fn command(
         durability: expected.receipt.minimum_durability,
         retry_until_ms: expected.receipt.retry_until_ms,
     };
-    let receipt = if let Some(step) = expected.receipt.rpc_step {
+    let receipt = if let Some(step) = expected
+        .receipt
+        .rpc_step
+        .filter(|_| !expected.receipt.rpc_interrupted)
+    {
         crate::raft::receipts::rpc_receipt(database.connection(), &request, &limits, step).map(Some)
     } else {
         crate::raft::receipts::lookup_cell_identity(

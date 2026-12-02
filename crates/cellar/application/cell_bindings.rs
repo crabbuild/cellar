@@ -356,6 +356,8 @@ impl std::error::Error for EnrollmentReconciliationError {
 
 /// An admitted ordinary call can outlive its response. Preserve this identity
 /// when reconciling; a source failure may leave a durable, unfinished intent.
+/// A target interruption is definitive and carries the committed checkpoint
+/// count in its typed command cause.
 #[derive(Debug)]
 pub struct CallError {
     pub command: CommandId,
@@ -1168,11 +1170,10 @@ async fn run(
         }
         Err(cause) => {
             *source.hint.lock().unwrap() = None;
-            let known = !uncertain
-                && cause
-                    .downcast_ref::<Arc<CellCommandError>>()
-                    .is_some_and(|error| !error.ambiguous);
-            if known {
+            let error = cause.downcast_ref::<Arc<CellCommandError>>();
+            let interrupted = error.is_some_and(|error| error.was_interrupted());
+            let refused = !uncertain && !interrupted && error.is_some_and(|error| !error.ambiguous);
+            if refused {
                 // Non-admission did not consume the target sequence. Preserve
                 // that reservation until target reconciliation can seal it.
                 io.resume_writer().await?;
@@ -1182,7 +1183,7 @@ async fn run(
             Err(CallError {
                 command: intent.child,
                 target: Some(history),
-                ambiguous: !known,
+                ambiguous: !(refused || interrupted),
                 cause,
             }
             .into())

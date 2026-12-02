@@ -75,6 +75,14 @@ impl CellRemoteCommandResponse {
         self.value.retry_until_ms
     }
 
+    /// Return the original command's interrupted outcome under its authenticated proof.
+    pub fn interruption(&self) -> Option<CommandFailure> {
+        Some(CommandFailure::Interrupted {
+            command: self.command(),
+            checkpoints: self.value.interrupted_checkpoints?,
+        })
+    }
+
     pub fn durability(&self) -> cellar_logic::consensus::Durability {
         self.value.durability
     }
@@ -140,6 +148,11 @@ impl CellRemoteReceiptResponse {
     /// None remains ambiguous; no command or initializer was invoked by lookup.
     pub fn result(&self) -> Option<&[u8]> {
         self.stored.as_ref().map(|receipt| receipt.result())
+    }
+
+    /// Return a proven partial commitment for a retained original command.
+    pub fn interruption(&self) -> Option<CommandFailure> {
+        self.stored.as_ref()?.interruption()
     }
 
     pub fn retry_until_ms(&self) -> Option<u64> {
@@ -461,7 +474,9 @@ impl RaftTransport {
                 result: std::mem::take(&mut value.value.value.result),
                 minimum_durability: value.minimum_durability.ok_or(TransportError::Protocol)?,
                 retry_until_ms: value.value.retry_until_ms,
-                rpc_step: None,
+                rpc_step: value.value.interrupted_checkpoints,
+                rpc_due_at: None,
+                rpc_interrupted: value.value.interrupted_checkpoints.is_some(),
             })
         } else {
             None
@@ -1241,6 +1256,7 @@ fn command_failure(error: &CellDispatchError) -> CommandFailure {
     use crate::raft::execution::ExecutionError;
     match error {
         CellDispatchError::Execution(ExecutionError::Refused(failure)) => failure.clone(),
+        CellDispatchError::Execution(ExecutionError::Uncertain) => CommandFailure::Uncertain,
         CellDispatchError::Runtime(RuntimeError::NotLeader) => {
             CommandFailure::NotLeader { leader: None }
         }

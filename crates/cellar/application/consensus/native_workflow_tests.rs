@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::super::{NativeCellConfiguration, RegistrationError};
+use super::super::{
+    ClusterId, NamespaceConfig, NamespaceId, NamespaceMode, NativeCellConfiguration,
+    RegistrationError,
+};
 use crate::application::{Application, Registry};
 
 fn application(digest: [u8; 32]) -> anyhow::Result<Registry> {
@@ -40,6 +43,17 @@ fn workflow_namespace_binds_code_and_admits_only_private_operator() -> anyhow::R
         class.schema_digest(),
         second.resolve_raft_class(&name)?.schema_digest()
     );
+    let retained = NamespaceConfig::new(
+        ClusterId::new([3; 16])?,
+        NamespaceId::new([4; 16])?,
+        NamespaceMode::Raft,
+        class.schema_digest(),
+    );
+    assert!(first.resolve_raft_namespace(&retained, &name).is_ok());
+    assert!(matches!(
+        second.resolve_raft_namespace(&retained, &name),
+        Err(RegistrationError::ContractMismatch)
+    ));
     assert!(class.has_native_ingress());
     assert!(class.has_native_callbacks());
     assert!(class.binding_contract("__wfCreate").is_some());

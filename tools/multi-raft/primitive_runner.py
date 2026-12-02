@@ -106,6 +106,12 @@ def execution_id(report, name, private=None):
     return ident
 
 
+def voter_deployment(planned):
+    """Select the application binding without changing the evidence axes."""
+    kv_entries = {"kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
+    return {**planned["deployment"], "target": "kv" if planned["entry"] in kv_entries else "sql"}
+
+
 def stage_binaries(report, voter, cli, test):
     """Copy the executables under the report and hash each role.
 
@@ -136,6 +142,10 @@ def write_plan(report, ident, planned, platform, revision, binaries, processes, 
             "Every executable role needs a digest")
     require(all(process["voter_sha256"] == binaries["voter"] for process in processes),
             "A process runs an unlisted voter executable")
+    require(len(slots) == len(processes) == len({slot["slot"] for slot in slots})
+            and len(processes) == len({process["id"] for process in processes})
+            and {slot["process"] for slot in slots} == {process["id"] for process in processes},
+            "Every planned process needs exactly one distinct slot")
     directory = report / "executions" / ident
     directory.mkdir(parents=True)
     contexts = []
@@ -192,7 +202,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
     slots, initial = SLOTS[planned["scenario"]]
-    require(slots == initial, "The runner starts every slot before the test; standby slots are not delivered")
+    require(slots == initial, f"The exact {planned['scenario']} driver is not wired to standby controls")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,
@@ -351,8 +361,9 @@ def main():
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
+                deployment = voter_deployment(planned)
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
-                              planned["deployment"], ident, args.voter_log)
+                              deployment, ident, args.voter_log)
         else:
             require(None not in (args.voter, args.cli, args.test),
                     "the development platform needs --voter, --cli and --test")
@@ -360,8 +371,9 @@ def main():
             staged = {role: report / "binaries/native" / role for role in ("voter", "cli")}
 
             def platform(planned, ident):
+                deployment = voter_deployment(planned)
                 return Development(private / ident, staged, args.rustfs, planned["deployment"]["namespace"],
-                                   planned["deployment"], args.voter_log)
+                                   deployment, args.voter_log)
         failed = 0
         for planned in executions:
             ident = execution_id(report, planned["name"], private)

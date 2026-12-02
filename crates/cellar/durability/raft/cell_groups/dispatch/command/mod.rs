@@ -38,11 +38,21 @@ pub struct CellCommandError {
     /// that stage before enqueue, an exact seal retires that preparation, or
     /// the destination's authenticated reply rejects that attempt. A cell RPC
     /// sealed after committing a root checkpoint stays ambiguous, because that
-    /// checkpoint and its child calls outlive the seal. A definite
-    /// error therefore means this command did not commit; retry an ambiguous
-    /// one with the same identity. Commits are returned separately.
+    /// checkpoint and its child calls outlive the seal. Retry ambiguous
+    /// outcomes with the same identity. An interruption is definitive and
+    /// reports the number of committed checkpoints that remain in effect.
     pub ambiguous: bool,
     pub cause: Box<CellDispatchError>,
+}
+
+impl CellCommandError {
+    pub(crate) fn was_interrupted(&self) -> bool {
+        !self.ambiguous
+            && matches!(
+                self.cause.refusal(),
+                Some(CommandFailure::Interrupted { command, .. }) if *command == self.command
+            )
+    }
 }
 
 impl fmt::Display for CellCommandError {
@@ -104,11 +114,21 @@ impl CellCommandResponse {
         }
     }
 
+    /// The final business result, when `interruption()` returns none.
     pub fn result(&self) -> &[u8] {
         match &self.output {
             CommandOutput::Local { receipt, .. } => receipt.receipt().receipt.result(),
             CommandOutput::Remote(response) => response.result(),
             CommandOutput::Reconciled(response) => response.result(),
+        }
+    }
+
+    /// Terminal partial commitment, available only with the requested proof.
+    pub fn interruption(&self) -> Option<CommandFailure> {
+        match &self.output {
+            CommandOutput::Local { receipt, .. } => receipt.receipt().receipt.interruption(),
+            CommandOutput::Remote(response) => response.interruption(),
+            CommandOutput::Reconciled(response) => response.interruption(),
         }
     }
 
