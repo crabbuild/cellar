@@ -59,7 +59,8 @@ pub struct ExecutionLimits {
     pub max_image_bytes: u64,
     pub max_result_bytes: usize,
     pub max_client_identities: usize,
-    /// Retained receipts plus one slot for each unfinished invocation's owner.
+    /// Retained receipts plus the slots owned by unfinished invocation and
+    /// dependent-call recovery.
     pub max_retained_receipts: usize,
     /// Outstanding async transaction callbacks and explicit sync requests
     /// within one private RPC. Zero disables scheduling either kind of work.

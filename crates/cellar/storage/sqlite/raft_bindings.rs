@@ -16,14 +16,14 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
           format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,args BLOB NOT NULL,
           phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 5),selected BLOB,result_digest BLOB,
           next_at INTEGER NOT NULL CHECK(next_at>=0),
-          settlement BLOB,settlement_client BLOB,settlement_sequence BLOB,
-          CHECK((phase=5 AND typeof(settlement)='blob' AND length(settlement) BETWEEN 1 AND 1024
-            AND typeof(settlement_client)='blob' AND length(settlement_client)=16
-            AND typeof(settlement_sequence)='blob' AND length(settlement_sequence)=8)
-            OR (phase!=5 AND settlement IS NULL AND settlement_client IS NULL AND settlement_sequence IS NULL)),
+          recovery_receipt BLOB,recovery_client BLOB,recovery_sequence BLOB,
+          CHECK((phase IN(4,5) AND typeof(recovery_receipt)='blob' AND length(recovery_receipt) BETWEEN 1 AND 1024
+            AND typeof(recovery_client)='blob' AND length(recovery_client)=16
+            AND typeof(recovery_sequence)='blob' AND length(recovery_sequence)=8)
+            OR (phase NOT IN(4,5) AND recovery_receipt IS NULL AND recovery_client IS NULL AND recovery_sequence IS NULL)),
           PRIMARY KEY(parent_client,parent_sequence,ordinal)) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS __sys_raft_binding_due ON __sys_raft_binding_intents(next_at,parent_client,parent_sequence,ordinal);
-         CREATE INDEX IF NOT EXISTS __sys_raft_binding_receipt_pin ON __sys_raft_binding_intents(settlement_client,settlement_sequence) WHERE phase=5;
+         CREATE INDEX IF NOT EXISTS __sys_raft_binding_receipt_pin ON __sys_raft_binding_intents(recovery_client,recovery_sequence) WHERE phase IN(4,5);
          CREATE TABLE IF NOT EXISTS __sys_raft_binding_lanes(
           epoch BLOB NOT NULL,lane INTEGER NOT NULL CHECK(lane BETWEEN 0 AND 63),
           sequence BLOB NOT NULL,busy INTEGER NOT NULL CHECK(busy IN(0,1)),

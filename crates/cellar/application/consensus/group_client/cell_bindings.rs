@@ -261,7 +261,7 @@ impl Host for BindingHost {
         Box::pin(async move {
             let owner = owner?;
             anyhow::ensure!(
-                pending.confirmation.is_none(),
+                pending.recovery.is_none(),
                 super::super::CommandFailure::UnsupportedCapability
             );
             let body = &pending.body;

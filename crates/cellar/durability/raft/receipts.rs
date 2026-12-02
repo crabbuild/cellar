@@ -225,14 +225,19 @@ pub(super) fn retained_count(connection: &Connection) -> Result<usize, Execution
 /// Settlement changes the original row in place and uses that slot for the
 /// command that publishes the change.
 pub(super) fn occupied_slots(connection: &Connection) -> Result<usize, ExecutionError> {
-    connection
+    let invocation_slots: usize = connection
         .query_row(
             "SELECT (SELECT count(*) FROM __sys_raft_receipts) +
                     (SELECT count(*) FROM __sys_raft_receipts WHERE rpc_owner=1)",
             [],
             |row| row.get(0),
         )
-        .map_err(storage)
+        .map_err(storage)?;
+    let binding_slots =
+        crate::storage::raft_binding_recovery::reserved_slots(connection).map_err(storage)?;
+    invocation_slots
+        .checked_add(binding_slots)
+        .ok_or_else(corrupt)
 }
 
 fn client_count(connection: &Connection) -> Result<usize, ExecutionError> {
@@ -277,14 +282,20 @@ pub(super) fn preflight_identity(
         Identity::Vacant { new_client } => {
             if new_client {
                 let reserved = match owner_to_reserve {
-                    Some(owner) if owner != request.id.client && client(connection, owner)?.is_none() => {
-                        connection
+                    Some(owner)
+                        if owner != request.id.client && client(connection, owner)?.is_none() =>
+                    {
+                        let unfinished: bool = connection
                             .query_row(
                                 "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts WHERE rpc_owner=1)",
                                 [],
                                 |row| row.get::<_, bool>(0),
                             )
-                            .map_err(storage)?
+                            .map_err(storage)?;
+                        unfinished
+                            || crate::storage::raft_binding_recovery::reserved_slots(connection)
+                                .map_err(storage)?
+                                != 0
                     }
                     _ => false,
                 };

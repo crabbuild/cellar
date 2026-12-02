@@ -1,13 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Bounded receipt-only rediscovery after a private settlement loses its output.
+//! Recover a dependent call with the exact receipts of its source transitions.
 use super::{turn, Registration, Shared};
 use crate::raft::cell_groups::{
     CellCommandResponse, CellEffectAuthority, CellExecutionAuthority, CellReceiptRequest,
     CellRoutingLimits, CellSqlOptions,
 };
 use crate::storage::raft_binding_recovery::{
-    self as recovery, Confirmation, Pending, ReceiptReference,
+    self as recovery, Confirmation, Pending, ReceiptReference, RecoveryReceipt, Settlement,
 };
 use cellar_logic::{
     cell_group::{CellHistory, GroupRoute},
@@ -18,7 +18,7 @@ use std::{sync::Arc, time::Duration};
 /// Created only from an actual command response or fresh receipt proof.
 struct Proven(Confirmation);
 
-pub(super) async fn settled(
+async fn settled(
     shared: &Arc<Shared>,
     registration: &Registration,
     cell: &CellHistory,
@@ -67,37 +67,43 @@ pub(super) async fn resume(
     options: CellSqlOptions,
     execution: CellExecutionAuthority,
     pending: &Pending,
+    receipt: &RecoveryReceipt,
 ) -> Result<(), turn::Error> {
-    let receipt = pending
-        .confirmation
-        .clone()
-        .ok_or(turn::Error::Invalid("missing settlement reference"))?;
-    let minimum = recovery::durability(receipt.durability)
-        .map_err(|_| turn::Error::Invalid("settlement policy"))?;
-    if minimum
-        < pending
-            .minimum()
-            .map_err(|_| turn::Error::Invalid("source settlement policy"))?
-    {
-        return Err(turn::Error::Invalid("downgraded settlement reference"));
-    }
     let route = execution.route().clone();
     let version = execution.cell().version.clone();
     let term = execution.term();
     let authority = execution
         .effect_authority(&version, term)
         .map_err(turn::Error::Runtime)?;
-    let input = serde_json::to_vec(&recovery::Settlement {
-        key: pending.key.clone(),
-        digest: pending.digest,
-        candidate_lost: receipt.candidate_lost,
-    })
-    .map_err(|_| turn::Error::Invalid("settlement receipt input"))?;
+    let (receipt, operation, input) = match receipt {
+        RecoveryReceipt::Claim(reference) => {
+            (reference, recovery::CLAIM, serde_json::to_vec(&pending.key))
+        }
+        RecoveryReceipt::Settlement(reference) => (
+            reference,
+            recovery::SETTLE,
+            serde_json::to_vec(&Settlement {
+                key: pending.key.clone(),
+                digest: pending.digest,
+                candidate_lost: reference.candidate_lost,
+            }),
+        ),
+    };
+    let minimum = recovery::durability(receipt.durability)
+        .map_err(|_| turn::Error::Invalid("binding receipt policy"))?;
+    if minimum
+        < pending
+            .minimum()
+            .map_err(|_| turn::Error::Invalid("source recovery policy"))?
+    {
+        return Err(turn::Error::Invalid("downgraded binding receipt reference"));
+    }
     let id = CommandId::new(
-        ClientId::new(receipt.client).map_err(|_| turn::Error::Invalid("settlement client"))?,
+        ClientId::new(receipt.client)
+            .map_err(|_| turn::Error::Invalid("binding receipt client"))?,
         receipt.sequence,
     )
-    .map_err(|_| turn::Error::Invalid("settlement sequence"))?;
+    .map_err(|_| turn::Error::Invalid("binding receipt sequence"))?;
     let invocation = registration
         .dispatcher
         .lookup_system_receipt(
@@ -106,9 +112,9 @@ pub(super) async fn resume(
                 id,
                 contract: registration
                     .class
-                    .system_contract(recovery::SETTLE)
-                    .ok_or(turn::Error::Invalid("settlement contract"))?,
-                input,
+                    .system_contract(operation)
+                    .ok_or(turn::Error::Invalid("binding receipt contract"))?,
+                input: input.map_err(|_| turn::Error::Invalid("binding receipt input"))?,
                 durability: minimum,
             },
             CellRoutingLimits {
@@ -125,7 +131,7 @@ pub(super) async fn resume(
         .map_err(|error| turn::Error::BindingReceipt(Box::new(error)))?;
     authority.check().map_err(turn::Error::Runtime)?;
     let stored = response.receipt().ok_or(turn::Error::Invalid(
-        "settlement receipt absence remains unknown",
+        "binding recovery receipt absence remains unknown",
     ))?;
     if response.command() != id
         || stored.command() != id
@@ -133,13 +139,38 @@ pub(super) async fn resume(
         || stored.minimum_durability() != minimum
         || stored.retry_until_ms() != receipt.retry_until_ms
     {
-        return Err(turn::Error::Invalid("settlement receipt identity/policy"));
+        return Err(turn::Error::Invalid(
+            "binding recovery receipt identity/policy",
+        ));
+    }
+    if operation == recovery::CLAIM {
+        let claimed: Pending = serde_json::from_slice::<Option<Pending>>(stored.result())
+            .map_err(|_| turn::Error::Invalid("binding claim receipt output"))?
+            .ok_or(turn::Error::Invalid("empty binding claim receipt"))?;
+        if claimed.key != pending.key
+            || claimed.digest != pending.digest
+            || claimed.recovery.is_some()
+        {
+            return Err(turn::Error::Invalid(
+                "binding claim receipt names another intent",
+            ));
+        }
+        drop(response);
+        return retire_claim(
+            shared,
+            registration,
+            cell,
+            options,
+            (route, authority),
+            claimed,
+        )
+        .await;
     }
     turn::check_result(stored.result())?;
     let proven = Proven(Confirmation {
         key: pending.key.clone(),
         digest: pending.digest,
-        receipt,
+        receipt: receipt.clone(),
     });
     drop(response);
     finish(
@@ -149,6 +180,82 @@ pub(super) async fn resume(
         options,
         (route, authority),
         proven,
+    )
+    .await
+}
+
+pub(super) async fn retire_claim(
+    shared: &Arc<Shared>,
+    registration: &Registration,
+    cell: &CellHistory,
+    options: CellSqlOptions,
+    (route, authority): (GroupRoute, CellEffectAuthority),
+    pending: Pending,
+) -> Result<(), turn::Error> {
+    authority.check().map_err(turn::Error::Runtime)?;
+    let host = registration
+        .dispatcher
+        .bindings
+        .get()
+        .ok_or(turn::Error::Invalid("binding recovery host"))?;
+    let candidate_lost = host
+        .retire(
+            pending.clone(),
+            Duration::from_millis(registration.options.operation_timeout_ms),
+        )
+        .await
+        .map_err(turn::Error::BindingRetirement)?;
+    authority.check().map_err(turn::Error::Runtime)?;
+    // Self-calls and concurrent target maintenance share this allocator.
+    let deadline = turn::clock(shared)?
+        .checked_add(registration.options.operation_timeout_ms)
+        .ok_or(turn::Error::Invalid("binding settlement deadline"))?;
+    let next = super::super::binding_recovery::next_system(
+        shared,
+        &registration.dispatcher,
+        options.clone(),
+        cell.clone(),
+        route.clone(),
+        deadline,
+    )
+    .await
+    .map_err(|error| turn::Error::BindingAllocator(Box::new(error)))?;
+    authority.check().map_err(turn::Error::Runtime)?;
+    let minimum = pending
+        .minimum()
+        .map_err(|_| turn::Error::Invalid("binding settlement minimum"))?;
+    let input = serde_json::to_vec(&Settlement {
+        key: pending.key.clone(),
+        digest: pending.digest,
+        candidate_lost,
+    })
+    .map_err(|_| turn::Error::Invalid("binding settlement input"))?;
+    let retry_until = turn::wall()?
+        .checked_add(registration.options.retry_window_ms)
+        .ok_or(turn::Error::Invalid("binding settlement retry horizon"))?;
+    let receipt = turn::command(
+        shared,
+        registration,
+        cell,
+        options.clone(),
+        turn::request(
+            registration,
+            next,
+            recovery::SETTLE,
+            input,
+            minimum,
+            retry_until,
+        )?,
+    )
+    .await?;
+    settled(
+        shared,
+        registration,
+        cell,
+        options,
+        (route, authority),
+        pending,
+        (receipt, candidate_lost),
     )
     .await
 }

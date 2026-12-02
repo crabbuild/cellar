@@ -271,6 +271,13 @@ The owner recovers no child itself. A child is resolved by its own identity:
 by the binding task's retries within the deadline, then by binding recovery's
 seal or observation of the exact child sequence. The owner only waits for both.
 
+The source's claim transition retains its own receipt reference in the binding
+intent. A later turn or leader proves the original receipt at its recorded
+minimum before trying target retirement again. Settlement replaces the claim
+reference with the settlement receipt. The final confirmation releases that
+receipt and clears the intent. These transitions share the original parent and
+child identities, including after the normal receipt retry horizon.
+
 Other work that a checkpoint committed keeps its own owner: outbox and
 EventStream deliveries, provider operations and Workflow steps. Canonical SDK
 calls from an RPC are not journaled by the framework; the caller persists their
@@ -391,7 +398,7 @@ afterwards, the documented post-horizon behavior of case
 Pruning an expired *Unfinished* receipt advances the original client's floor
 and clears the parent's completed child rows in the same transaction.
 Unresolved intents stay with binding recovery. An unfinished parent's live
-payloads and a binding's unconfirmed settlement receipt can still hold the
+payloads and a binding's claimed or unconfirmed settlement receipt can hold the
 prefix. Automatic maintenance counts only the expired rows before those holds
 toward capacity and can reclaim a different client's eligible prefix in the
 same transaction.
@@ -405,6 +412,11 @@ receipt when the same transaction changes the parent to *Interrupted*.
 A stale selection that leaves the parent *Unfinished* cannot spend the slot.
 The target of a dependent call owns its own receipt budget, and the namespace's
 byte quota also applies to recovery.
+
+A pending child intent reserves three source slots for claim, settlement and
+confirmation. Each committed transition exchanges one reservation for its
+maintenance receipt. A retention hold protects the current proof across
+target outages. The target sequence seal still has its own admission check.
 
 **Deadlines, clocks and cancellation.** The due time is the original wall
 deadline, pinned once. A wall-clock jump moves only this hint: a backward jump

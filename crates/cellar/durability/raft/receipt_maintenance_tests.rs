@@ -91,7 +91,7 @@ fn confirmation_holds_preserve_their_prefix_without_blocking_other_clients() -> 
     connection.execute(
         "INSERT INTO __sys_raft_binding_intents
          (parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,next_at,
-          settlement,settlement_client,settlement_sequence)
+          recovery_receipt,recovery_client,recovery_sequence)
          VALUES(?1,?2,?2,1,zeroblob(32),x'',x'',5,10,x'01',?3,?4)",
         params![
             id(9).bytes().as_slice(),

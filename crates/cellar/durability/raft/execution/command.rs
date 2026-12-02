@@ -47,14 +47,15 @@ pub(super) fn prepare(
     let removed = maintenance
         .as_ref()
         .map_or(0, |plan| plan.reclaimed_slots());
-    // The owner may exchange the parent's reserved slot for the maintenance
-    // receipt. The final check in the same transaction verifies the exchange
-    // actually happened, including for stale or already settled work.
-    let settling = invocation_owner == Some(attempt.request.id.client)
-        && attempt.request.operation == receipts::SETTLE_INVOCATION;
+    // An owner transition exchanges a reservation for its receipt. The final
+    // check sees both changes in the same transaction, including stale work.
+    let operation = attempt.request.operation.as_str();
+    let reserved = invocation_owner == Some(attempt.request.id.client)
+        && (operation == receipts::SETTLE_INVOCATION
+            || crate::storage::raft_binding_recovery::uses_reserved_receipt(operation));
     if count
         .checked_sub(removed)
-        .and_then(|count| count.checked_add(usize::from(!settling)))
+        .and_then(|count| count.checked_add(usize::from(!reserved)))
         .is_none_or(|count| count > ceiling)
     {
         return Err(ExecutionError::Refused(CommandFailure::Overloaded));

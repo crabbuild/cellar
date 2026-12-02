@@ -54,7 +54,7 @@ impl DueEffect {
             ),
             Self::Binding(pending) => {
                 ensure!(
-                    pending.confirmation.is_none(),
+                    pending.recovery.is_none(),
                     CommandFailure::UnsupportedCapability
                 );
                 (

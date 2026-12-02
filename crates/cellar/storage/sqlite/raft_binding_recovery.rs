@@ -4,6 +4,7 @@
 
 use super::{as_framework_sql, raft_bindings::IntentWire};
 use crate::application::consensus::{CellHistory, CommandFailure, Durability, GroupHistory};
+use crate::raft::execution::CommandRequest;
 use anyhow::{ensure, Result};
 use cellar_logic::consensus::{GroupId, IncarnationId};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -15,7 +16,11 @@ pub(crate) const SETTLE: &str = "__sys_raft_binding_settle";
 pub(crate) const CONFIRM: &str = "__sys_raft_binding_confirm";
 pub(crate) const MAX_METADATA: usize = 16 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
+pub(crate) fn uses_reserved_receipt(operation: &str) -> bool {
+    matches!(operation, CLAIM | SETTLE | CONFIRM)
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Key {
     pub client: [u8; 16],
@@ -31,7 +36,13 @@ pub(crate) struct Pending {
     pub body: IntentWire,
     pub selected: Option<[u8; 16]>,
     pub digest: [u8; 32],
-    pub confirmation: Option<ReceiptReference>,
+    pub recovery: Option<RecoveryReceipt>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RecoveryReceipt {
+    Claim(ReceiptReference),
+    Settlement(ReceiptReference),
 }
 
 /// An exact private maintenance receipt, never a target business retry.
@@ -43,6 +54,21 @@ pub(crate) struct ReceiptReference {
     pub retry_until_ms: u64,
     pub durability: u8,
     pub candidate_lost: bool,
+}
+
+impl ReceiptReference {
+    fn new(request: &CommandRequest, candidate_lost: bool) -> Self {
+        Self {
+            client: request.id.client.bytes(),
+            sequence: request.id.sequence(),
+            retry_until_ms: request.retry_until_ms,
+            durability: match request.durability {
+                Durability::Quorum => 1,
+                Durability::S3 => 2,
+            },
+            candidate_lost,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,9 +113,25 @@ fn present(connection: &Connection) -> Result<bool> {
     Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_binding_intents')", [], |row| row.get(0))?)
 }
 
+/// Each unresolved intent reserves its remaining source transitions. A claim
+/// or settlement consumes one reservation and pins its own durable receipt.
+pub(crate) fn reserved_slots(connection: &Connection) -> Result<usize> {
+    as_framework_sql(|| {
+        if !present(connection)? {
+            return Ok(0);
+        }
+        Ok(connection.query_row(
+            "SELECT coalesce(sum(CASE phase WHEN 4 THEN 2 WHEN 5 THEN 1 ELSE 3 END),0)
+             FROM __sys_raft_binding_intents WHERE phase!=3",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+}
+
 fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
     let row = connection.query_row(
-        "SELECT format,fingerprint,CASE WHEN typeof(body)='blob' AND length(body)<=?4 THEN body ELSE NULL END,phase,selected,CASE WHEN typeof(settlement)='blob' AND length(settlement)<=1024 THEN settlement ELSE NULL END,settlement_client,settlement_sequence FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3",
+        "SELECT format,fingerprint,CASE WHEN typeof(body)='blob' AND length(body)<=?4 THEN body ELSE NULL END,phase,selected,CASE WHEN typeof(recovery_receipt)='blob' AND length(recovery_receipt)<=1024 THEN recovery_receipt ELSE NULL END,recovery_client,recovery_sequence FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3",
         params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),MAX_METADATA],
         |row| Ok((row.get::<_,u8>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,u8>(3)?,row.get::<_,Option<Vec<u8>>>(4)?,row.get::<_,Option<Vec<u8>>>(5)?,row.get::<_,Option<Vec<u8>>>(6)?,row.get::<_,Option<Vec<u8>>>(7)?)),
     ).optional()?;
@@ -99,7 +141,7 @@ fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
         bytes,
         phase,
         selected,
-        confirmation,
+        recovery,
         pinned_client,
         pinned_sequence,
     )) = row
@@ -135,8 +177,8 @@ fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
                 .map_err(|_| anyhow::anyhow!(CommandFailure::CorruptState))
         })
         .transpose()?;
-    let confirmation = match (phase, confirmation, pinned_client, pinned_sequence) {
-        (5, Some(bytes), Some(client), Some(sequence)) => {
+    let recovery = match (phase, recovery, pinned_client, pinned_sequence) {
+        (4 | 5, Some(bytes), Some(client), Some(sequence)) => {
             let reference: ReceiptReference = serde_json::from_slice(&bytes)?;
             cellar_logic::consensus::ClientId::new(reference.client)?;
             ensure!(
@@ -150,9 +192,14 @@ fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
                     && sequence.as_slice() == reference.sequence.to_be_bytes(),
                 CommandFailure::CorruptState
             );
-            Some(reference)
+            Some(if phase == 4 {
+                ensure!(!reference.candidate_lost, CommandFailure::CorruptState);
+                RecoveryReceipt::Claim(reference)
+            } else {
+                RecoveryReceipt::Settlement(reference)
+            })
         }
-        (5, _, _, _) => anyhow::bail!(CommandFailure::CorruptState),
+        (4 | 5, _, _, _) => anyhow::bail!(CommandFailure::CorruptState),
         (_, None, None, None) => None,
         _ => anyhow::bail!(CommandFailure::CorruptState),
     };
@@ -168,7 +215,7 @@ fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
             body,
             selected,
             digest: hash.finalize().into(),
-            confirmation,
+            recovery,
         },
         phase,
     )))
@@ -246,16 +293,16 @@ pub(crate) fn claim(
     connection: &Connection,
     history: &CellHistory,
     origin: Origin,
-    policy: Durability,
     now: u64,
     key: &Key,
+    request: &CommandRequest,
 ) -> Result<Option<Pending>> {
     as_framework_sql(|| {
         ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
         let Some((pending, phase)) = read(connection, key)? else {
             return Ok(None);
         };
-        source(&pending, history, origin, policy)?;
+        source(&pending, history, origin, request.durability)?;
         if matches!(phase, 3 | 5) {
             // Only receipt confirmation may retire this row. A stale claim
             // must not erase the durable rediscovery obligation.
@@ -265,7 +312,14 @@ pub(crate) fn claim(
             now >= pending.body.deadline_unix_ms,
             CommandFailure::Unavailable
         );
-        let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase IN(0,1,2,4)",params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),key.fingerprint.as_slice()])?;
+        ensure!(
+            phase < 3 && request.operation == CLAIM,
+            CommandFailure::CommandConflict
+        );
+        let reference = ReceiptReference::new(request, false);
+        let encoded = serde_json::to_vec(&reference)?;
+        ensure!(encoded.len() <= 1024, CommandFailure::CorruptState);
+        let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4,recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase IN(0,1,2)",params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),key.fingerprint.as_slice(),encoded,reference.client.as_slice(),reference.sequence.to_be_bytes().as_slice()])?;
         ensure!(changed == 1, CommandFailure::CorruptState);
         Ok(Some(pending))
     })
@@ -277,7 +331,7 @@ pub(crate) fn settle(
     origin: Origin,
     policy: Durability,
     settlement: &Settlement,
-    request: &crate::raft::execution::CommandRequest,
+    request: &CommandRequest,
 ) -> Result<()> {
     as_framework_sql(|| {
         ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
@@ -293,20 +347,10 @@ pub(crate) fn settle(
             request.operation == SETTLE && request.durability >= policy,
             CommandFailure::CommandConflict
         );
-        let reference = ReceiptReference {
-            client: request.id.client.bytes(),
-            sequence: request.id.sequence(),
-            retry_until_ms: request.retry_until_ms,
-            durability: if request.durability == Durability::S3 {
-                2
-            } else {
-                1
-            },
-            candidate_lost: settlement.candidate_lost,
-        };
+        let reference = ReceiptReference::new(request, settlement.candidate_lost);
         if phase == 5 {
             ensure!(
-                pending.confirmation.as_ref() == Some(&reference),
+                pending.recovery == Some(RecoveryReceipt::Settlement(reference)),
                 CommandFailure::CommandConflict
             );
             return Ok(());
@@ -326,7 +370,7 @@ pub(crate) fn settle(
         // bounded, payload-free confirmation obligation across that loss.
         let encoded = serde_json::to_vec(&reference)?;
         ensure!(encoded.len() <= 1024, CommandFailure::CorruptState);
-        let count=connection.execute("UPDATE __sys_raft_binding_intents SET phase=5,args=X'',settlement=?5,settlement_client=?6,settlement_sequence=?7 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND phase=4",
+        let count=connection.execute("UPDATE __sys_raft_binding_intents SET phase=5,args=X'',recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND phase=4",
             params![settlement.key.client.as_slice(),settlement.key.sequence.to_be_bytes().as_slice(),settlement.key.ordinal.to_be_bytes().as_slice(),settlement.key.fingerprint.as_slice(),encoded,reference.client.as_slice(),reference.sequence.to_be_bytes().as_slice()])?;
         ensure!(count == 1, CommandFailure::CorruptState);
         Ok(())
@@ -351,15 +395,15 @@ pub(crate) fn confirm(
         ensure!(
             phase == 5
                 && pending.digest == confirmation.digest
-                && pending.confirmation.as_ref() == Some(&confirmation.receipt),
+                && matches!(pending.recovery, Some(RecoveryReceipt::Settlement(ref receipt)) if receipt == &confirmation.receipt),
             CommandFailure::CommandConflict
         );
         remove(connection, &confirmation.key)
     })
 }
 
-/// Confirmation owns its exact receipt even after the ordinary retry horizon.
-/// The existing scheduler releases this pin only after real output proof.
+/// The current recovery phase owns its exact receipt after the retry horizon.
+/// Advancing the phase releases that pin after the owner has proven the output.
 pub(crate) fn prunable(
     connection: &Connection,
     client: cellar_logic::consensus::ClientId,
@@ -369,7 +413,7 @@ pub(crate) fn prunable(
         if !present(connection)? {
             return Ok(true);
         }
-        Ok(!connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE phase=5 AND settlement_client=?1 AND settlement_sequence<=?2)", params![client.bytes().as_slice(),through.to_be_bytes().as_slice()], |row| row.get::<_,bool>(0))?)
+        Ok(!connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE phase IN(4,5) AND recovery_client=?1 AND recovery_sequence<=?2)", params![client.bytes().as_slice(),through.to_be_bytes().as_slice()], |row| row.get::<_,bool>(0))?)
     })
 }
 
