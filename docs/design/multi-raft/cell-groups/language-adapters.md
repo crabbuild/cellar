@@ -492,12 +492,12 @@ keeps the interpreter serving until the host thread finishes, then joins that
 thread (`crates/cellar-python/runtime/mod.rs:686-723`). In both adapters, the
 runtime outlives every shared owner that can poll it.
 
-**Capacity.** The JavaScript adapter refuses a full invocation budget with an
-untyped error (`crates/cellar-javascript/application.rs:416-421`), and Python
-returns `ApplicationOverloaded` (`crates/cellar-python/application.rs:368-380`).
-Either refusal fails a command that has already entered. JavaScript should
-adopt `ApplicationOverloaded`; whether shared ingress maps it to 503 is
-unverified. The JavaScript limits of 64 invocations and 4,096 retained objects
+**Capacity.** JavaScript and Python return `ApplicationOverloaded` when their
+invocation budget is full. Native HTTP ingress maps a propagated adapter
+refusal to 503 and reports an unknown mutation outcome. The caller may have
+committed a checkpoint before a nested invocation is refused. Shared-group
+saturation, cancellation and reuse of the released capacity still need runtime
+qualification. The JavaScript limits of 64 invocations and 4,096 retained objects
 (`crates/cellar-javascript/README.md:556`) must be sized against the number of
 cells a process leads.
 
@@ -528,8 +528,8 @@ forms and both minima. None qualifies a formal case.
    cron through the forwarded handler, in both languages.
 5. **Lifecycle.** Guest handlers held across deadline expiry, cancellation,
    capacity saturation, leader loss and joined shutdown, as CG17-08 requires.
-   Measure parks and resumes per invocation (risk 1), and type JavaScript's
-   overload refusal.
+   Measure parks and resumes per invocation (risk 1), and verify JavaScript's
+   typed overload refusal through shared-group ingress.
 6. **Coverage and runner.** The requirement change chosen under decision 6,
    language inventory entries, and JavaScript and Python application packages
    for the [runner](primitive-runner.md#components), where the application is

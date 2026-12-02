@@ -304,7 +304,13 @@ The fixture now captures a broker peek on delivery failure to distinguish
 visible, leased and missing messages, and supports callback tracing. The
 original runs and rebuilt native results are retained in
 `cg17-invocations.qg3t68` on the workspace volume. The JavaScript and Python
-binding targets type-checked with their failure diagnostics. RustFS, lifecycle
+binding targets type-checked with their failure diagnostics. Rebuilt V8 and
+Node tests each failed all four profiles. Six profiles traced three broker
+callbacks and later had no message in the broker and no matching SQL delivery.
+V8 extent/S3 instead returned HTTP 500 on the state read. Node materialized
+Quorum failed during node startup. This narrows the repeated delivery failure
+to the callback and settlement sequence. The logs do not isolate the guest
+failure that precedes settlement. RustFS, lifecycle
 and the physical language campaigns remain open. The inventory and verifier
 now plan 1,184 language cells, 592 per language, using guest-facing SDK symbols
 and hashed language SDK sources. The full listed matrix has 6,056 required

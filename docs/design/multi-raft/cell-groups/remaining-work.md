@@ -50,7 +50,7 @@ Qualification runs on the development Mac, one campaign at a time, by user
 decision on 2026-12-01. The host has 12 CPUs and 32 GiB shared with other work.
 CG-13's managed scenarios need about 28 GiB of guest memory, and its full
 campaign about six to nine hours, so it runs only with other VMs stopped.
-CG-17's full matrix is 1,736 executions at the runner's default batching.
+This main revision's matrix is 1,736 executions at the runner's default batching.
 These runs cannot establish independent hosts or zones, which CG-15's
 domain-loss profiles still require.
 
@@ -140,21 +140,20 @@ aliasing them cannot fill missing public operations or lifecycle coverage.
 
 The [current handoff](handoff.md#current-cg-17-handoff-through-main-f10a22fbf940)
 records the scoped development passes. The formal count remains **0/32**.
-The inventory lists 4,872 required cells and 2,795 unclassified exports. It
-lists 36 compatibility cells per language. The 1,184 shared-group language
-cells still need entries. The current expander fixes shared-group cells to
-`native`. Extend it with language entries, feature provenance and the
-reviewed per-entry scenarios together so the inventory independently
-requires all 592 cells for each language.
+The inventory lists 6,056 required cells across 2,920 default executions. It
+includes 592 shared-group cells for each language, using reviewed scenarios
+and guest SDK declarations pinned to the verified source. The language
+application and driver packages are still needed. The native export audit
+still has 2,795 unclassified compiled exports.
 Prioritize the issues that could prevent a committed operation from settling
 and the infrastructure needed to prove it.
 
 | Order | Gap | Closing check |
 | --- | --- | --- |
 | 1 | The first checkpoint reserves a receipt slot and the private owner identity for parent settlement. The source reserves the remaining claim, settlement and confirmation slots for each pending child. A target-side sequence seal may add both the sealed original and the maintenance receipt. Recovery also needs room under the byte quota. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
-| 2 | The Docker SQL `retry` campaign passed all 16 configurations on `8c0b576d3`. The launcher stages a constrained standby, and the verifier binds replacement to its start. The SQL minority and managed replacement probes now drive the scoped workload. The `leader` scenario still needs physical qualification, unmanaged replacement and the full case driver. | Repeat the retry slice with the integrated owner, then exercise real leader loss and joined shutdown using the same process, disk and RustFS evidence contracts. Record each failed startup at its original deadline. |
+| 2 | The Docker SQL `retry` campaign passed all 16 configurations on `8c0b576d3`. The launcher stages a constrained standby, and the verifier binds replacement to its start. The scoped leader probes need their physical runs. Unmanaged replacement also needs a durable public operator path to seed and promote a standby on the existing group history. | Repeat the retry slice with the integrated owner. Drive leader loss, quorum refusal, catch-up, replacement and a separate retained restart in both namespace modes. Reuse the independent Docker journal and SQL ledgers for KV and language fixtures. |
 | 3 | A crash between Docker `Configure` admission and its recorded outcome can leave the backend unable to reopen. The follow-up joins old processes and gates callbacks on the synced `Configure` receipt. The original outcome still needs provider proof, and the container lease and owner lifecycle needs independent voters. | Kill the owner after durable admission and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
-| 4 | The rebuilt five-namespace fixture exposes a forwarded Queue delivery failure in all V8 and three configurations each for Node and CPython. Node and CPython also report a handler error in extent/S3. Lifecycle needs a typed adapter overload at the shared-group boundary and an outcome that preserves ambiguity after a durable checkpoint. The 1,184 language cells still need inventory and driver entries. | Use the broker state and callback outcomes to locate the first failed transition. Repeat V8, Node and CPython against RustFS after the native control passes. Prove guest expiry, cancellation, overload, leader loss and joined shutdown. Run the full matrix for guest-owned paths and the three reviewed scenarios for forwarded bindings. |
+| 4 | The rebuilt five-namespace fixture exposes a forwarded Queue delivery failure and intermittent extent/S3 handler errors. The V8 diagnostic traced broker callback completion in each image/minimum and observed an empty broker with zero SQL deliveries in three profiles. Extent/S3 instead returned HTTP 500 on the state read. JavaScript already exposes a typed runtime admission refusal. Guest lifecycle and the language runner packages still need qualification. | Trace guest entry, the consumer's original SQL binding receipt and broker settlement for the same message. Repeat V8, Node and CPython against RustFS after the native control passes. Prove guest expiry, cancellation, overload, leader loss and joined shutdown. Run the 1,184 planned language cells after the representative cases pass. |
 | 5 | Formal closure still depends on classifying the remaining compiled exports, the broader native family drivers, CG-13's disaster gate and restoration of prior evidence custody. | A single source passes the reviewed inventory, every required cell and the unchanged prerequisite gates. |
 
 The capacity fix must account for work on both groups. A reservation on the
