@@ -14,6 +14,7 @@ use cellar::sdk::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// One operation request. `path` names the public path, so each path owns its
 /// own tables and migration ledger in the shared database.
@@ -482,9 +483,9 @@ pub fn classify(error: sql::Error) -> Failure {
 }
 
 /// Whether a consensus or dispatch failure in the error's source chain left
-/// the call's outcome unknown. A failed binding call holds its command error
-/// behind an `Arc`, so match the call itself: otherwise a commit whose reply
-/// was lost reads as a typed SQL refusal.
+/// the call unresolved. A failed binding call can wrap a command error, while
+/// a pinned read can return a shared dispatch error directly. The shared
+/// error's source does not expose the wrapped error as a separate chain item.
 fn unresolved(error: &sql::Error) -> bool {
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
@@ -493,7 +494,9 @@ fn unresolved(error: &sql::Error) -> bool {
             || cause.is::<RuntimeError>()
             || cause.is::<CommandFailure>()
             || cause.is::<CellDispatchError>()
+            || cause.is::<Arc<CellDispatchError>>()
             || cause.is::<CellCommandError>()
+            || cause.is::<Arc<CellCommandError>>()
         {
             return true;
         }
@@ -506,7 +509,6 @@ fn unresolved(error: &sql::Error) -> bool {
 mod tests {
     use super::*;
     use cellar::sdk::consensus::{ClientId, CommandId};
-    use std::sync::Arc;
 
     /// A binding call that lost its leader after submitting the command, so
     /// the command may have committed, in the shape the host returns it.
@@ -536,6 +538,13 @@ mod tests {
             anyhow::ensure!(unresolved(&error) == expected, "{error}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn pinned_read_deadline_is_not_a_sql_refusal() {
+        let deadline = CellDispatchError::Runtime(RuntimeError::DeadlineExceeded);
+        let failure = sql::Error::from_error(anyhow::Error::new(Arc::new(deadline)));
+        assert!(matches!(classify(failure), Failure::Unresolved(_)));
     }
 
     #[test]

@@ -401,6 +401,17 @@ standby's startup skipped its configured namespace origin grants. The fixture
 now observes each configured peer's current boot and installs the same explicit
 grants on the standby, including when it restarts as a joined voter.
 
+At `313acc57b`, the managed materialized/Quorum exact SQL and KV leader
+drivers passed on native RustFS at occupancy one (six public-path cells).
+Both managed extent/S3 attempts failed at occupancy one. KV reached the Axum
+streamed put and its independent native read exceeded the original 15-second
+binding deadline before fault injection. SQL reached minority operation
+refusal after the leader kill, but the fixture reported the pinned read's
+shared dispatch deadline as a typed SQL refusal. The fixture now classifies
+that source as unresolved. A fresh run is needed with the same deadlines.
+The verifier now requires the initial, joined and retained quorum membership
+cuts for both group histories, plus the joined process's Docker restart.
+
 The case 30 embedded clock drill injects distinct UTC samples at the caller
 and receiver, moves leadership to a voter with an earlier clock, and checks
 for autonomous reclamation after a bounded jump across expiry. The initial
