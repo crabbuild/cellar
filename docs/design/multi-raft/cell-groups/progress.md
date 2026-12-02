@@ -32,6 +32,47 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 Python cells on shared groups, language adapters increment 3
+
+This delivery implements increment 3 of the
+[language adapter design](language-adapters.md#increment-3-status): Python
+parity with increments 1 and 2, plus declared initial reads. **It is a
+component delivery, not acceptance of formal case 10 or of any primitive
+family.**
+
+- `crates/cellar-python/tests/shared_cells.rs` runs a Python `Counter` through
+  the shared counter scenario. Its increments read `ctx.initial_storage`,
+  which the adapter captures in the command's turn on the leader, and write
+  checked against that snapshot. Its early response head refuses with
+  `UnsupportedCapability/not_committed`.
+- `crates/cellar-python/tests/shared_websockets.rs` runs the streaming
+  example's Python `Room` through the shared WebSocket session scenario.
+- CPython starts once per process, so both targets use `harness = false`, and
+  one application serves each configuration's cluster in turn. The WebSocket
+  target follows libtest's `--list`, `--ignored` and exact selection, and its
+  `rustfs_` case forms the `python-websockets` suite of
+  `tools/multi-raft/cell_groups.py`.
+- The JavaScript and Python tests now share one counter scenario and one
+  session scenario (`crates/cellar-javascript/tests/support/`).
+
+Results: the local RF3 runs are at source `7303ead31` (that commit's tree,
+uncommitted while it ran), local only, with the default test profile. They held
+the lab lock from 05:15:15Z to 05:24:48Z on 2026-12-02, at host load 18.7 at
+the start (an earlier build of this branch, stopped once the lock was taken)
+and 7.0 at the end, with about 97% of swap in use.
+
+| Check | Result |
+| --- | --- |
+| `shared_cells` (Python counter, declared initial reads) | **PASS: 4/4** (both image modes, Quorum and S3), about 57 s |
+| `shared_websockets` (Python `Room`, native ingress) | **PASS: 4/4**, 226.0 s |
+| JavaScript regression after the scenario move: `shared_cells` and `javascript_websocket_sessions_survive_leader_moves` | **PASS: 4/4** each, 227.3 s for the sessions |
+| `tools/multi-raft` tests | **PASS**: 264, one skipped |
+| `cargo check` of both crates' RF3 targets, docs check, coverage catalog | **PASS** |
+| `rustfs_python_websocket_sessions_survive_leader_moves` through `cell_groups.py --suite python-websockets` | **Pending**: queued behind the lab lock |
+
+Not run: Python through the Axum `CellarService` ingress, process kills,
+owner partitions, Linux, CI and the CG17-08 lifecycle matrix.
+
 ### CG-17 JavaScript WebSocket sessions, language adapters increment 2
 
 This delivery implements increment 2 of the

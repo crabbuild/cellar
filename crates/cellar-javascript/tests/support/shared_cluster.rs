@@ -14,6 +14,40 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Every image form and durability minimum, in qualification order.
+#[allow(dead_code)] // Each test target uses a subset of this harness.
+pub const CONFIGURATIONS: [(RaftImageStorage, Durability); 4] = [
+    (RaftImageStorage::Materialized, Durability::Quorum),
+    (RaftImageStorage::Materialized, Durability::S3),
+    (RaftImageStorage::Extents, Durability::Quorum),
+    (RaftImageStorage::Extents, Durability::S3),
+];
+
+/// Run `name` in every configuration, reporting each on stderr, and fail with
+/// the first failure once all have run.
+#[allow(dead_code)]
+pub fn qualify(
+    name: &str,
+    mut run: impl FnMut(RaftImageStorage, Durability) -> Result<()>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for (image, minimum) in CONFIGURATIONS {
+        let label = format!("{name} image={image:?} minimum={minimum:?}");
+        match run(image, minimum) {
+            Ok(()) => eprintln!("{label}: PASS"),
+            Err(error) => {
+                eprintln!("{label}: FAILED: {error:?}");
+                failures.push(error);
+            }
+        }
+    }
+    let count = failures.len();
+    match failures.into_iter().next() {
+        None => Ok(()),
+        Some(error) => Err(error.context(format!("{count} of four {name} configurations failed"))),
+    }
+}
+
 /// Public ingress: each node's native listener, or the same embedded ingress
 /// mounted in an application-owned Axum router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
