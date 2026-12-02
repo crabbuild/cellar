@@ -4,7 +4,468 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current Assets delivery and qualification
+## Current CG-17 handoff at main `da9e084a6`
+
+Written on 2026-12-02 for the next session. Next focus: finish CG-17, then
+CG-13, CG-15 and CG-16.
+
+- No CG pull request is open, and no worker is running.
+- The lab lock is free.
+- The runner's lab VM is stopped, with its disk and Docker build cache kept.
+- Main CI for `da9e084a6` was still queued at handoff. #271 merged while its
+  pull-request checks were pending, so check main CI first.
+- CG-17 accepts **0/32** formal cases. The runs below are implementation
+  evidence, not acceptance.
+
+Merged since the [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)
+(#252):
+
+- WebSocket increment 4 (#255).
+- Auxiliary increments:
+  - increment 2, with its RustFS record (#256, #258);
+  - increment 3, Worker Loader (#263);
+  - increment 4, TCP sockets (#270).
+- Container:
+  - interactive exec (#253);
+  - ports (#264);
+  - the port-session design (#266).
+- Language adapters:
+  - the design (#254);
+  - JavaScript WebSockets (#265);
+  - Python cells (#269).
+- Runner:
+  - increment 2 (#259, #262);
+  - increment 3, the Docker platform, with `minimum_durability` on
+    `RaftFleetNamespace` (#271).
+- The unfinished-invocation design (#267) and its decisions (#268).
+- CI and test budget fixes (#260, #261).
+
+### Read first
+
+These sources are canonical. This handoff does not repeat them.
+
+- [`AGENTS.md`](../../../../AGENTS.md) for build, test and evidence rules, and
+  [shared local builds](../../../19-testing-qualification.md#shared-local-builds).
+- [Remaining work](remaining-work.md), including the
+  [CG-17 closure priorities](remaining-work.md#cg-17-closure-priorities).
+- [Progress](progress.md) checkpoints, newest first, and the
+  [32 acceptance oracles](primitive-acceptance-cases.md).
+- The increment lists:
+  - [WebSocket sessions](websocket-sessions.md#increments);
+  - [container sessions](container-sessions.md#increments);
+  - [container port sessions](container-port-sessions.md#increments);
+  - [language adapters](language-adapters.md#increments);
+  - [unfinished invocations](unfinished-invocations.md#increments);
+  - the [primitive runner](primitive-runner.md#delivery).
+- The [auxiliary APIs](auxiliary-apis.md) contract.
+- Tools:
+  - [`plan.py`](plan.py), with [`baseline.json`](baseline.json) and
+    [`primitive-inventory.json`](primitive-inventory.json);
+  - [`primitive_coverage.py`](../../../../tools/multi-raft/primitive_coverage.py);
+  - the [multi-Raft tools README](../../../../tools/multi-raft/README.md), for
+    `cell_groups.py` suites, the RustFS lab in `local.py` and the runner;
+  - `tools/docs/check.py`.
+
+### Refresh the audit first
+
+The audit table in [remaining-work.md](remaining-work.md) is stale since #252.
+Refresh these rows in a small docs PR:
+
+- **WebSocket:** the JavaScript (#265) and Python (#269) paths are delivered.
+  They are no longer absent.
+- **Auxiliary and streamed HTTP:** increments 2 to 4 are delivered. SSE and
+  other long-lived streams remain, and so do facets.
+- **Assets, loaders and facets:** Worker Loader is delivered (#263) and no
+  longer refuses.
+- **Container:** ports are delivered (#264). Port sessions are designed (#266),
+  with D1 to D6 decided. Port `connect` and `connect_websocket` are unblocked
+  by #270.
+- **SQL and KV:** `codex/cg17-atomic-kv-expiry` is superseded. Of its 45 files,
+  32 are identical on main, and the rest are refactors that main replaced.
+  Retire it. It exists only in a local Codex worktree, so retiring it is the
+  user's call.
+- **Combined recovery:** runner increment 3 has merged, and `minimum_durability`
+  is delivered. No Docker run has happened yet.
+- **New row:** the unfinished-invocation owner. It is designed and decided, and
+  not implemented.
+
+### Evidence still owed on merged work
+
+Never push to a merged branch. This has happened twice already: #267's
+decisions needed #268, and #269 received a stray commit after it merged.
+Record post-merge evidence in a follow-up PR from a fresh branch off main.
+
+1. **#271, runner increment 3.**
+   - The Docker image build stopped at step 9 of 10.
+   - The 16-execution Docker SQL `retry` campaign never ran.
+   - [Development status](primitive-runner.md#development-status) still
+     describes increment 2.
+   - Reuse Colima profile `cellar-multi-raft-p`, with `COLIMA_HOME` set to
+     `/Volumes/Workspace/crabbuild-target/crun/c`. It is stopped, and its build
+     cache is kept.
+   - To do: build the image, run the campaign and `check-run`, then record the
+     status and a progress checkpoint.
+   - The runner design names two blockers to reliable Docker passes:
+     unfinished invocations, and startup refusals under load.
+2. **#270, TCP sockets.**
+   - Before main was merged into its branch, `3a79010a5` passed native RF3 4/4
+     and the RustFS campaign 4/4.
+   - Owed at the merged head: the Fleet and library test runs, strict Clippy,
+     native RF3 and the RustFS campaign.
+   - Then replace the "Pending" line of the
+     [TCP checkpoint](progress.md#cg-17-shared-group-tcp-sockets-auxiliary-increment-4).
+3. **#269, Python cells.**
+   - Owed: the RustFS run, `cell_groups.py --suite python-websockets`.
+   - Commit `0f31a2769`, the Clippy record, is only on the merged branch
+     `claude/cg17-python-shared-cells`. Cherry-pick it.
+   - Not run, per the
+     [Python checkpoint](progress.md#cg-17-python-cells-on-shared-groups-language-adapters-increment-3):
+     the Axum `CellarService` ingress, process kills, owner partitions, Linux
+     and the CG17-08 lifecycle matrix.
+4. **Older gaps.**
+   - WebSocket: the stale-term refusal of renewals has unit coverage only.
+     Owner partitions and independent voter processes are unqualified.
+   - Assets: ownership units, and direct native and Axum Assets ingress.
+   - The RustFS variant of the critical-section and HTML test.
+   - Container session runs need independent voters, a real SIGKILL and
+     RustFS.
+
+### Remaining work, in the user's order
+
+**P0, public adapters** (cases 9–13, 19, 23 and 32):
+
+1. Container port sessions, in the order of their
+   [increments](container-port-sessions.md#increments):
+   1. The generation and term fencing split, per D1. It changes #253's
+      contract and its RF3 oracles.
+   2. Leased relay sessions.
+   3. A long-lived `Port::upgrade_websocket`.
+   4. Invocation-scoped `Port::connect` and `connect_websocket`.
+
+   After them:
+   - [container sessions](container-sessions.md#increments) increment 3,
+     outbound interception;
+   - a provider-volume recovery design. None exists.
+2. Unfinished invocations, in the order of their
+   [increments](unfinished-invocations.md#increments):
+   1. Dependent calls retry their own identity. There is no format change.
+   2. The owner. This is a hard cutover of the receipt schema.
+   3. The public `CommandFailure::Interrupted` outcome.
+
+   Increments 2 and 3 may land together. This work unblocks reliable runner
+   runs.
+3. Language adapters, from their [increments](language-adapters.md#increments):
+   - 4, bindings, RPC and services;
+   - 5, lifecycle;
+   - 6, coverage and the runner, with the user's hybrid of 1,184 cells.
+4. Auxiliary:
+   - SSE and other long-lived streams, as a follow-up. Today, streamed
+     responses drain before the receipt.
+   - The facets design. Facets keep refusing until a reviewed layout places
+     child databases inside the replicated image, archive and recovery closure.
+
+**P0, close the current gate failures.**
+
+- The three open native failures in the
+  [P0 rerun record](progress.md#p0-gate-reruns-and-leaderless-name-discovery-probes--2026-11-30):
+  - EventStream initial activation past its 3 s deadline;
+  - Axum SQL managed startup failing with `Raft storage: Closed`;
+  - a loaded public SQL read with no response.
+- Managed stop ownership.
+- Then the original RustFS gates, each run on its own, without extending any
+  budget.
+
+**P0, full family semantics** (cases 2–8 and 21–30), detailed under
+[Full family semantics](#full-family-semantics):
+
+1. SQL sessions, and KV TTL and revisions with clocks (cases 26 and 30),
+   through runner increment 4.
+2. Queue batches, DLQ and leases (cases 4 and 28).
+3. EventStream replay and pruning (cases 5 and 28).
+4. Workflow cancellation, compensation and deployment changes (cases 6, 23
+   and 29).
+5. Filesystem and payload GC (cases 25 and 27).
+
+**P3, combined recovery** (cases 14–18):
+
+1. Runner increment 4: SQL and KV under `retry`, then under `leader`.
+2. Runner increment 5: each family's scenarios.
+3. Then every stateful family through:
+   - leader death;
+   - quorum loss;
+   - replacement;
+   - split and merge;
+   - park and wake;
+   - archive outage;
+   - restoration from zero voters.
+
+**Evidence admission** (cases 1, 12–13, 19–20 and 31–32):
+
+- the compiled export and feature audit;
+- real `primitives_*` acceptance drivers;
+- the coverage ledger.
+
+**CG-13:**
+
+1. The managed Docker replacement engine.
+2. Development runs on a reduced catalog, in both image modes.
+3. The 36-deployment campaign, its verification and its evidence record. The
+   required 256-cell `rustfs_disaster` profile has never run.
+   - It needs about 28 GiB of guest memory and 6–9 hours, with every other
+     VM stopped.
+
+**Evidence custody:**
+
+- The CG-01 record and all 13 DONE-task evidence directories are missing from
+  the development machine.
+- `plan.py validate`, `preflight`, `ready` and `show` refuse on CG-01 first.
+- Only reruns of the unchanged gates can restore custody.
+
+**CG-15 and CG-16:**
+
+- CG-15 repeats the combined matrix with the crash, load, disk-loss, 24-hour
+  and independent-domain profiles. The independent-domain profile needs
+  separate hosts.
+- CG-16 then covers release qualification, the default switch, legacy removal
+  and the supported envelope.
+
+### Full family semantics
+
+No family is complete yet: each has scoped passes, and none of the 32 formal
+cases is accepted. Full semantics means each family passes its formal cases,
+2–8 and 21–30, through ordinary public APIs on shared groups. Results,
+receipts and restored bytes must stay exact through leader kills, movement,
+park and wake, clock jumps, retention expiry and deployment changes. The
+oracles are in [primitive-acceptance-cases.md](primitive-acceptance-cases.md),
+and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
+
+**Prerequisites that block every family:**
+
+1. Unfinished invocations, [increments](unfinished-invocations.md#increments)
+   1–3. Until they land, a resend with the same identity gets `Uncertain` or
+   `Unavailable`, so a family run cannot reconcile its commands.
+2. Startup refusals under load. A voter whose first-group publication or
+   catalog write comes back unconfirmed refuses to start, and nothing retries
+   it. See the runner's [development status](primitive-runner.md#development-status).
+3. The runner, the only path that produces evidence: #271's Docker campaign
+   evidence, then increment 4 (SQL and KV under `retry` and `leader`) and
+   increment 5 (each family's scenarios).
+4. The three P0 native failures, all inside these families: EventStream
+   initial activation, Axum SQL managed startup and the loaded public SQL read.
+
+**SQL sessions and KV** (cases 2 and 26, with 22 for nested transactions and
+30 for TTL clocks):
+
+- On main:
+  - sessions use one primary bookmark through the ordinary binding;
+  - KV expiry commits through `kv/raft_expiry.rs`;
+  - real RustFS SQL passed 3/3 and KV 2/2 functions at `1b6dfb3f7`.
+- Needed: the full public Database, Session and KV binding surface, not
+  `CommandContext.sql` stand-ins:
+  - batches, migrations and rollback;
+  - bookmarks under the binding's read policy;
+  - rejection of foreign or stale minimum-version tokens;
+  - KV revision conditions, metadata, TTL, bulk operations, list cursors and
+    large values, each before and after movement and restart.
+- Qualification: runner increment 4.
+- Retire `codex/cg17-atomic-kv-expiry`, which main supersedes.
+
+**Filesystem and payload GC** (cases 8, 25 and 27):
+
+- On main: filesystem and payload storage on shared groups pass their scoped
+  checkpoints.
+- No shared-group filesystem design exists, so one comes first. It should
+  cover:
+  - the existing filesystem conformance profile on the shared backend;
+  - descriptor lifetimes: never persisted or borrowed across leaders or cells;
+  - rename and unlink with open handles, offsets, directory cookies, sparse
+    chunks and quotas;
+  - bounded revision-aware GC;
+  - `delete_all` refusing live entries, pins and unfinished reclamation;
+  - sync and fsync faults with `NotApplied`, `LocallyCommitted` and `Unknown`
+    outcomes.
+- Payload GC:
+  - keep four kinds distinct: external KV and Blob objects, Blob bytes in SQL,
+    SQLite filesystem chunks and provider volumes;
+  - inject faults before and after the upload, the reference commit and the
+    archive publication;
+  - collect against every live image, retained cut, reader, transfer and
+    pending upload;
+  - restore real bytes from an older cut, and fail closed when content is
+    missing.
+- Provider-volume recovery has no shared-group design either.
+
+**Queue** (cases 4, 28 and 30; [remaining scope](queue-durable-work.md#qualification-and-remaining-scope)):
+
+- On main:
+  - `queue-primitives` passed 12/12 real RustFS configurations: ack, retry,
+    DLQ, purge, retention replay and a lost S3 DLQ transfer between groups;
+  - transfer payload identity passed 3 cases in 6 configurations.
+- Needed:
+  - partial batch acknowledgement across failover;
+  - settlement by an old lease, where a stale consumer cannot acknowledge a
+    newer delivery;
+  - purge during delivery;
+  - fixes for the failed load runs: producer 15's ambiguous expiry and the
+    cold DLQ start with an S3 minimum;
+  - leases and delays under clock jumps;
+  - deployment changes, movement and wake.
+- Seed this from `codex/queue-c16-qualification`. It is in a local Codex
+  worktree, not on origin, and holds `primitive_compare.py` failed-batch
+  evidence, Queue case isolation in `cell_groups.py` and a Queue C16 failure
+  record.
+
+**EventStream** (cases 5, 24 and 28; [qualification boundary](event-stream-durable-work.md#qualification-boundary)):
+
+- On main: publication, subscriptions and the outbox run on shared groups.
+  Linux passed 11 binding, Consume and Ack functions in 34 configurations; the
+  macOS gates still fail.
+- Needed:
+  - initial activation within its 3 s deadline;
+  - checkpoint and receipt pruning;
+  - delete and recreate;
+  - slow consumers and retained-reader GC;
+  - name-only selectors and operator catalog routing;
+  - grant changes across deployments;
+  - stale subscription generations;
+  - a reply lost after commit, redelivered with a byte-identical identity.
+
+**Workflow** (cases 6, 23, 29 and 30; [remaining gates](workflow-durability.md#qualification-and-remaining-gates)):
+
+- On main: the lifecycle fixture passes 8 configurations at `c6e9f7e95`,
+  covering compensation, retries, streams, voter replacement, and park and
+  wake.
+- Needed:
+  - cancellation and compensation across a leader kill, with stale settlement
+    refused;
+  - kills before and after a step result is persisted;
+  - unknown external steps reconciled or reported unresolved, never rerun
+    under a new identity. This needs the unfinished-invocation owner;
+  - definition and deployment changes with pending steps;
+  - sleeps and retries under clock jumps.
+
+**Cases shared across families:**
+
+- 24: after a kill, or park and wake, pending work resumes without client
+  traffic.
+- 28: every receipt kind keeps its documented retention through pruning,
+  expiry, purge, delete and recreate, movement and archive recovery. The kinds
+  are command, inbox, queue-transfer, stream-ack and workflow receipts.
+- 29: every framework schema is inventoried. Each change either has a
+  supported path with pending queues, steps, streams and cleanup, or is refused
+  before activation.
+- 30 has a tooling gap:
+  - The runner's [faults](primitive-runner.md#faults) include no clock fault,
+    and no clock tooling exists in the repository.
+  - Containers share the VM's wall clock, and Linux time namespaces do not
+    cover `CLOCK_REALTIME`. Skewing one voter's clock needs either a time shim
+    in the voter image or one VM per voter.
+  - Suspension is simpler: `docker pause` works, and the Docker event journal
+    records it.
+
+**Order:**
+
+1. Clear the four prerequisites.
+2. SQL and KV through runner increment 4. This sets the pattern for every
+   family driver.
+3. Queue, the most mature, then EventStream, then Workflow, which needs the
+   owner for case 23.
+4. Filesystem and payload GC, after its design is reviewed.
+5. Add clock faults to the runner before any family claims case 30.
+
+**Open decisions for the user:**
+
+1. Clock faults: a time shim in the voter image, or one VM per voter.
+2. Queue `max_concurrency`: shared groups run one callback at a time per
+   broker per node. Either build real concurrency, or record that ceiling as
+   the supported contract. CG-16 forbids narrowing support without saying so.
+3. Deployment changes: for each family, which schema and deployment changes
+   are supported, and which are refused before activation (case 29).
+
+### User decisions
+
+- **Workers:**
+  - At most three building workstreams run in parallel.
+  - Each works in its own worktree and `claude/<name>` branch, and opens its
+    own PR.
+  - The user merges. Nobody force-pushes: resolve conflicts by merging
+    `origin/main`.
+  - When the coordinating session cannot start sessions in this checkout,
+    workers run as background subagents.
+- **Lab runs:**
+  - Docker, RustFS and deadline-bound RF3 runs happen on the development Mac,
+    one at a time, under the lab lock.
+  - Record every failure, never retry it away, and keep original deadlines and
+    oracles.
+- **Settled:**
+  - Streamed responses on shared groups drain before the receipt.
+  - Language adapters follow #254's recommendations, with the hybrid of 1,184
+    cells.
+  - `minimum_durability` on `RaftFleetNamespace` defaults to Quorum. It was
+    delivered in #271.
+  - Unfinished invocations: the
+    [five decisions](unfinished-invocations.md#decisions).
+  - Container port sessions: [D1 to D6](container-port-sessions.md#decisions).
+- **Still open:**
+  - the runner's [decisions for review](primitive-runner.md#decisions-for-review).
+    The lab host is effectively decided: the development Mac, serially;
+  - the three family-semantics decisions under
+    [Full family semantics](#full-family-semantics).
+
+### Operational notes
+
+- **Builds:**
+  - Never export `CARGO_*`.
+  - rustc 1.98.1 hit an incremental `verify_ich` ICE, so workers built
+    non-incrementally.
+  - Each worker used its own `--config build.build-dir=...` on the workspace
+    volume.
+  - Run long builds under `nice -n 10`.
+  - If every compile fails in sccache, check the shared server's TMPDIR.
+    Another checkout deleted it once, on 2026-12-02.
+- **Lab lock:**
+  - Take it atomically with `mkdir /Volumes/Workspace/crabbuild-target/cellar-lab.lock`.
+  - Write an `owner` file inside it with your name, start time and purpose.
+  - Remove the lock after VMs and voters stop.
+  - Builds, Clippy and unit tests don't take the lock.
+- **RustFS lab:**
+  - Keep `COLIMA_HOME` short, because macOS limits Unix socket paths to 104
+    bytes.
+  - `rustfs.env` is private. Never print or commit it.
+- **Capacity:**
+  - The host has 12 CPUs and 32 GiB.
+  - Swap reached about 97% with three workers running.
+  - Other Colima VMs on the host belong to other work. Leave them running.
+- **Conflict hotspot:**
+  - Every PR that adds a harness suite or a checkpoint edits
+    `tools/multi-raft/cell_groups.py`, `test_cell_groups.py` and `progress.md`.
+  - To resolve: merge main, keep both checkpoints, take main's harness, then
+    re-add the PR's suite to the keep-going, test-profile and show-output
+    tuples and to the campaign loops.
+
+### Suggested first wave
+
+1. Check main CI for `da9e084a6`, then refresh the audit rows.
+2. Start three workers:
+   - runner increment 3's Docker campaign, its evidence and the design status,
+     which holds the lab;
+   - unfinished invocations increment 1;
+   - container port sessions increment 1, the fencing split.
+3. Once the lab frees, run the evidence follow-ups for #270 and #269.
+
+### Suggested Claude Code skills
+
+- `diagnose` for RF3, RustFS or Docker campaign failures.
+- `tdd` for contract-first increments, such as unfinished invocations
+  increment 1 or the fencing split.
+- `code-review` at low or medium effort before calling a PR ready. Build the
+  evidence map that `AGENTS.md` asks for.
+- `simplify` after each increment.
+- `writing-guidelines` for design documents, progress checkpoints and PR
+  bodies.
+- `handoff` at the end of a session.
+
+## Earlier Assets delivery and qualification
 
 Start from updated main `b61c9c84f`: #220 contains shared Assets; #221 contains
 the stronger WebSocket durability oracle and its separately scoped passes;
