@@ -310,6 +310,14 @@ thaw a process that then exits because its lease expired. A lost pause reply
 keeps cleanup responsible for checking the owned container and thawing it
 before the joined stop.
 
+The Linux qualification image also builds a test-only realtime shim. It is
+loaded explicitly into a selected process and samples an atomically replaced
+voter-local file containing an offset in signed milliseconds. Only
+`CLOCK_REALTIME` receives the offset. Other libc clocks continue normally so
+operation deadlines, waits and measurement keep their original time base.
+Unreadable or invalid offsets refuse the clock sample. The primitive runner
+does not yet drive the offset file from a case plan.
+
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
 | `commit-reply-lost` | An in-process relay forwards the request, then closes the client connection at the first response byte. The commit is verified independently. | Operation identity | None |

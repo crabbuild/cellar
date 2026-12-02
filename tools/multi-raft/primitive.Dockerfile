@@ -30,6 +30,9 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/regi
     test -x "$test_executable" && mkdir /out && \
     cp target/debug/cellar target/debug/cellar-primitive-coverage /out/ && \
     cp "$test_executable" /out/native_cell_groups_primitives
+
+RUN cc -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
+    tools/multi-raft/primitive_realtime.c -o /cellar-primitive-clock.so -ldl -pthread
 RUN find Cargo.toml Cargo.lock crates vendor examples tools \
     \( -name .git -o -name .cellar -o -name node_modules -o -name __pycache__ \) -prune -o \
     \( -type f -o -type l \) ! -name '*.pyc' ! -name .DS_Store -print0 | \
@@ -40,6 +43,7 @@ ARG SOURCE_REVISION=unspecified
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
+COPY --from=build /cellar-primitive-clock.so /usr/local/lib/
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/cellar-primitive-coverage"]
