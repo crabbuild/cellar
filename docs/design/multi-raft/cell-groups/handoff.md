@@ -426,8 +426,11 @@ open.
 
 The Docker suspension smoke check froze one owned cgroup, thawed the same
 PID, and joined an independently suspended process after cleanup thawed it.
-The verifier checked both pairs against the Docker daemon journal. Per-voter
-realtime jumps still need an exact primitive driver.
+The verifier checked both pairs against the Docker daemon journal. A
+two-process Linux probe then applied +2,501 ms, -2,501 ms and zero offsets
+through the private mailbox. The selected process kept its PID and monotonic
+progress, and its peer observed zero throughout. Both exited cleanly.
+The exact primitive driver still needs to exercise durable timers.
 
 The case 30 embedded clock drill injects distinct UTC samples at the caller
 and receiver, moves leadership to a voter with an earlier clock, and checks

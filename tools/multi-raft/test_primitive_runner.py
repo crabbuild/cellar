@@ -303,6 +303,19 @@ class FaultControlTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
                 control.request_fields(json.dumps({**request, **change}).encode(), 2)
 
+    def test_only_a_clock_action_can_supply_a_bounded_offset(self):
+        request = {"sequence": 1, "action": "clock-offset", "slot": 2, "process": "b" * 64}
+        encoded = lambda value: json.dumps(value).encode()
+        self.assertEqual(control.request_fields(encoded({**request, "offset_ms": -2501}), 1),
+                         ("clock-offset", 2, "b" * 64, -2501))
+        with self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
+            control.request_fields(encoded(request), 1)
+        with self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
+            control.request_fields(encoded({**request, "action": "pause", "offset_ms": 0}), 1)
+        for offset in (True, None, "1", 1.5, -86_400_001, 86_400_001):
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "within one day"):
+                control.request_fields(encoded({**request, "offset_ms": offset}), 1)
+
     def test_guest_mailbox_consumes_an_atomic_request_and_refuses_symlinks(self):
         class Lab:
             def run(self, script, data=None, timeout=10):
@@ -463,6 +476,52 @@ class DockerContractTests(unittest.TestCase):
                 platform.control_voter("pause", 0, container)
             self.assertEqual(platform.stop(), {0: 0})
             self.assertEqual(owned_lab.commands[-4:], ["inspect", "unpause", "stop", "inspect"])
+
+    def test_clock_action_updates_only_the_selected_read_only_mount(self):
+        commands = []
+        container = self.CONTAINER
+        labels = {docker.LABEL: "owned", docker.ROLE: "voter", docker.SLOT: "0"}
+
+        class Lab:
+            def docker(self, *args, environment=None, timeout=15):
+                if args[0] == "inspect":
+                    return f"{container} running {json.dumps(labels)}"
+                commands.append((args, environment))
+                return container
+
+            def run(self, script, timeout):
+                return subprocess.run(["sh", "-c", script], capture_output=True, check=True,
+                                      timeout=timeout).stdout.decode()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clock = root / "selected"
+            clock.mkdir()
+            peer = root / "peer"
+            peer.mkdir()
+            for path in (clock, peer):
+                (path / "offset-ms").write_text("0\n")
+            platform = docker.Docker(Lab(), "image", "/guest", root / "private", "managed", {}, "owned")
+            platform.prefix, platform.network_name, platform.bucket, platform.user = "10.231.7", "n", "b", "501:20"
+            voter = {"slot": 0, "disk": "/guest/slot-0", "identity": {"label": "primitive-0"},
+                     "plan": {"id": container}}
+            platform.voters = [voter]
+            platform.create(voter)
+            with self.assertRaisesRegex(lab.RunnerError, "no planned clock"):
+                platform.control_voter("clock-offset", 0, container, -2501)
+            voter["clock_directory"] = str(clock)
+            platform.create(voter)
+            self.assertEqual(platform.control_voter("clock-offset", 0, container, -2501),
+                             {"process": container, "offset_ms": -2501})
+            self.assertEqual((clock / "offset-ms").read_text(), "-2501\n")
+            self.assertEqual((peer / "offset-ms").read_text(), "0\n")
+            self.assertEqual((clock / "offset-ms").stat().st_mode & 0o777, 0o444)
+        (ordinary, ordinary_env), (clocked, clocked_env) = commands
+        self.assertNotIn("LD_PRELOAD", ordinary_env)
+        self.assertIn(f"type=bind,src={clock},dst={docker.CLOCK_DIRECTORY},readonly", clocked)
+        self.assertEqual(clocked_env["LD_PRELOAD"], docker.CLOCK_SHIM)
+        self.assertEqual(clocked_env["CELLAR_PRIMITIVE_CLOCK_FILE"], f"{docker.CLOCK_DIRECTORY}/offset-ms")
+        self.assertNotIn(docker.CLOCK_SHIM, ordinary)
 
     def test_voter_containers_are_constrained_and_keep_secrets_out_of_arguments(self):
         commands = []

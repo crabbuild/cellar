@@ -24,7 +24,7 @@ import tarfile
 import time
 from contextlib import nullcontext
 
-from primitive_control import CONTROL_ENV, REQUEST_BYTES, planned_voter, serve_controls
+from primitive_control import CONTROL_ENV, REQUEST_BYTES, clock_offset, planned_voter, serve_controls
 from primitive_lab import (CPU_MILLIS, GIB, INITIAL_VOTERS, MEMORY_BYTES, RESTARTS, TLS, Operator,
                            RunnerError, evidence, free_ports, probe_bucket, redact, require, slot_configuration)
 
@@ -35,6 +35,8 @@ RUSTFS_IMAGE = ("ghcr.io/rustfs/rustfs@sha256:"
                 "bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858")
 BINARIES = {"voter": "cellar-primitive-coverage", "cli": "cellar", "test": "native_cell_groups_primitives"}
 MANIFEST = "primitive-source.sha256"
+CLOCK_DIRECTORY = "/run/cellar-primitive-clock"
+CLOCK_SHIM = "/usr/local/lib/cellar-primitive-clock.so"
 
 
 def docker_process(container, disk, cgroup, limits, voter_sha256):
@@ -240,6 +242,10 @@ class Docker:
                                         self.address(voter["slot"], "ingress"), admin,
                                         [other["identity"] for other in voters])
             prefix = f"slot-{voter['slot']}"
+            if self.deployment.get("clock_control"):
+                clock = f"clock-{voter['slot']}"
+                voter["clock_directory"] = f"{self.root}/{clock}"
+                files[f"{clock}/offset-ms"] = (b"0\n", 0o444)
             files[f"{prefix}/config.json"] = (json.dumps(config, indent=2).encode(), 0o600)
             files[f"{prefix}/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
             files[f"{prefix}/version-key"] = ((self.secrets["version_key"] + "\n").encode(), 0o600)
@@ -278,6 +284,10 @@ class Docker:
                      "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728", "--user", self.user,
                      "--log-driver", "local", "--log-opt", "max-size=8m", "--log-opt", "max-file=2",
                      "--mount", f"type=bind,src={disk},dst={disk}"]
+        if clock := voter.get("clock_directory"):
+            environment.update(LD_PRELOAD=CLOCK_SHIM,
+                               CELLAR_PRIMITIVE_CLOCK_FILE=f"{CLOCK_DIRECTORY}/offset-ms")
+            arguments += ["--mount", f"type=bind,src={clock},dst={CLOCK_DIRECTORY},readonly"]
         for key in environment:
             arguments += ["--env", key]
         arguments += [self.image, "--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
@@ -400,7 +410,7 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
     def control_error(self, error):
         return redact(str(error), self.secret_values())
 
-    def control_voter(self, action, slot, process):
+    def control_voter(self, action, slot, process, offset_ms=None):
         """Check container ownership before touching physical state."""
         voter = planned_voter(self.voters, slot, process)
         require(re.fullmatch(r"[0-9a-f]{64}", process) is not None and voter["container"] == process,
@@ -413,6 +423,23 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
         require(container == process and isinstance(labels, dict)
                 and all(labels.get(key) == value for key, value in owned.items()),
                 "Controlled container is not an owned voter")
+        if action == "clock-offset":
+            require(state == "running", f"Slot {slot} is not running")
+            clock = voter.get("clock_directory")
+            require(clock is not None, f"Slot {slot} has no planned clock control")
+            offset = clock_offset(offset_ms)
+            observed = self.lab.run(f'''set -eu
+cd {shlex.quote(clock)}
+pending=$(mktemp offset.XXXXXX)
+trap 'rm -f -- "$pending"' EXIT
+printf '%s\n' {offset} > "$pending"
+chmod 444 "$pending"
+mv -f -- "$pending" offset-ms
+cat offset-ms
+''', timeout=15).strip()
+            require(observed == str(offset), f"Slot {slot} clock offset did not confirm")
+            return {"process": process, "offset_ms": offset}
+        require(offset_ms is None, "Only a clock action can set an offset")
         if action == "start":
             require(state in ("created", "exited"), f"Slot {slot} is not stopped")
             if state == "created":

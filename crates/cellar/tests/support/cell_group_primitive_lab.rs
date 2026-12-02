@@ -13,8 +13,7 @@ const CONTROL_ENV: &str = "CELLAR_PRIMITIVE_CONTROL";
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(180);
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Action {
     Kill,
     Stop,
@@ -23,14 +22,32 @@ pub(super) enum Action {
     Connect,
     Pause,
     Resume,
+    ClockOffset(i64),
+}
+
+impl Action {
+    fn fields(self) -> (&'static str, Option<i64>) {
+        match self {
+            Self::Kill => ("kill", None),
+            Self::Stop => ("stop", None),
+            Self::Start => ("start", None),
+            Self::Disconnect => ("disconnect", None),
+            Self::Connect => ("connect", None),
+            Self::Pause => ("pause", None),
+            Self::Resume => ("resume", None),
+            Self::ClockOffset(offset) => ("clock-offset", Some(offset)),
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct Request<'a> {
     sequence: u64,
-    action: Action,
+    action: &'static str,
     slot: u64,
     process: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset_ms: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +63,7 @@ struct Reply {
 pub(super) struct ActionResult {
     pub process: String,
     pub exit_code: Option<i32>,
+    pub offset_ms: Option<i64>,
     pub capacity: Option<serde_json::Value>,
     pub admin: Option<String>,
 }
@@ -99,11 +117,13 @@ impl Lab {
             "another physical request is in progress"
         );
         let temporary = self.directory.join("request.tmp");
+        let (action_name, offset_ms) = action.fields();
         let data = serde_json::to_vec(&Request {
             sequence,
-            action,
+            action: action_name,
             slot,
             process,
+            offset_ms,
         })?;
         fs::write(&temporary, data).await?;
         fs::rename(temporary, request).await?;
@@ -131,6 +151,10 @@ impl Lab {
                 ensure!(
                     result.process == *process,
                     "physical reply names another process"
+                );
+                ensure!(
+                    result.offset_ms == offset_ms,
+                    "physical reply names another clock offset"
                 );
                 self.next = sequence.checked_add(1);
                 Ok(result)
@@ -264,8 +288,11 @@ async fn check_running_lab() -> Result<()> {
 }
 
 #[test]
-fn suspension_actions_use_the_runner_mailbox_protocol() -> Result<()> {
-    assert_eq!(serde_json::to_value(Action::Pause)?, "pause");
-    assert_eq!(serde_json::to_value(Action::Resume)?, "resume");
-    Ok(())
+fn suspension_actions_use_the_runner_mailbox_protocol() {
+    assert_eq!(Action::Pause.fields(), ("pause", None));
+    assert_eq!(Action::Resume.fields(), ("resume", None));
+    assert_eq!(
+        Action::ClockOffset(-2_501).fields(),
+        ("clock-offset", Some(-2_501))
+    );
 }

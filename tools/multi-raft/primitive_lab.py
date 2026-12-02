@@ -385,9 +385,10 @@ class Development:
     def control_error(self, error):
         return redact(str(error), self.secret_values())
 
-    def control_voter(self, action, slot, process):
+    def control_voter(self, action, slot, process, offset_ms=None):
         """Act only on a child owned by this exact execution."""
         voter = planned_voter(self.voters, slot, process)
+        require(action != "clock-offset" and offset_ms is None, "Clock faults require the Docker platform")
         child = voter.get("process")
         if action == "start":
             require(child is None or child.poll() is not None, f"Slot {slot} is already running")

@@ -13,6 +13,7 @@ import threading
 
 CONTROL_ENV = "CELLAR_PRIMITIVE_CONTROL"
 REQUEST_BYTES = 4096
+CLOCK_OFFSET_LIMIT_MS = 86_400_000
 
 
 class LocalMailbox:
@@ -43,17 +44,27 @@ class LocalMailbox:
         temporary.replace(self.directory / "response.json")
 
 
+def clock_offset(value):
+    if type(value) is not int or abs(value) > CLOCK_OFFSET_LIMIT_MS:
+        raise ValueError("Clock offset must be an integer within one day")
+    return value
+
+
 def request_fields(data, sequence):
     if len(data) > REQUEST_BYTES:
         raise ValueError("Primitive control request exceeds its size limit")
     value = json.loads(data)
-    if (not isinstance(value, dict) or set(value) != {"sequence", "action", "slot", "process"}
+    fields = {"sequence", "action", "slot", "process"}
+    setting_clock = isinstance(value, dict) and value.get("action") == "clock-offset"
+    if setting_clock:
+        fields.add("offset_ms")
+    if (not isinstance(value, dict) or set(value) != fields
             or type(value["sequence"]) is not int or value["sequence"] != sequence
             or type(value["slot"]) is not int or not isinstance(value["action"], str)
             or not isinstance(value["process"], str)):
         raise ValueError("Invalid or out-of-order primitive control request")
-    return value["action"], value["slot"], value["process"]
-
+    args = value["action"], value["slot"], value["process"]
+    return (*args, clock_offset(value["offset_ms"])) if setting_clock else args
 
 def planned_voter(voters, slot, process):
     if (not 0 <= slot < len(voters) or voters[slot]["slot"] != slot
@@ -82,8 +93,7 @@ def serve_controls(platform, mailbox):
                     stopping.wait(0.2)
                     continue
                 try:
-                    action, slot, process = request_fields(data, sequence)
-                    result = platform.control_voter(action, slot, process)
+                    result = platform.control_voter(*request_fields(data, sequence))
                     reply = {"sequence": sequence, "result": result}
                 except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                     reply = {"sequence": sequence, "error": platform.control_error(error)}

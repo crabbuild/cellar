@@ -315,8 +315,12 @@ loaded explicitly into a selected process and samples an atomically replaced
 voter-local file containing an offset in signed milliseconds. Only
 `CLOCK_REALTIME` receives the offset. Other libc clocks continue normally so
 operation deadlines, waits and measurement keep their original time base.
-Unreadable or invalid offsets refuse the clock sample. The primitive runner
-does not yet drive the offset file from a case plan.
+Unreadable or invalid offsets refuse the clock sample. An enabled voter
+receives its own read-only offset directory. The runner accepts a numbered
+`clock-offset` action only for an owned voter with this directory and
+confirms the new offset by reading back its atomic replacement. The exact
+clock case still needs to select these controls and check the family's
+durable timers.
 
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
