@@ -92,6 +92,20 @@ worktree is superseded by main.
   remains 0/32. The original deadlines and P0 RustFS gate requirements remain
   in force.
 
+### Docker reruns after #273 merged
+
+On `4ce2ba59d` with the RustFS fixture wiring in this follow-up, the standalone
+Docker backend test passed in 7.6 s. The exec-session test passed all four
+configurations in 92.8 s, and the port-session test passed all four in 77.3 s.
+Both RF3 tests used a host-native process with the in-memory object store and a
+real Docker Engine. The fixture stopped a voter node in process. This run
+keeps the formal CG-17 count at 0/32.
+
+The `native-docker-sessions` campaign at `b34cc72e2` passed both real RustFS
+tests and all eight configurations on `cellar-multi-raft-p`. The exec fixture
+took 115.8 s and the port fixture took 124.0 s. The run record and original
+logs are retained outside the repository under `cg17-sessions.7oMFab/evidence`.
+
 ### Evidence still owed on merged work
 
 Never push to a merged branch. This has happened twice already: #267's
@@ -130,8 +144,8 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
      Owner partitions and independent voter processes are unqualified.
    - Assets: ownership units, and direct native and Axum Assets ingress.
    - The RustFS variant of the critical-section and HTML test.
-   - Container session runs need independent voters, a real SIGKILL and
-     RustFS.
+   - The container session lifecycle still needs independent voters and a real
+     SIGKILL. The scoped in-process RustFS rerun is recorded above.
 
 ### Remaining work, in the user's order
 
@@ -139,12 +153,9 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
 
 1. Container port sessions, in the order of their
    [increments](container-port-sessions.md#increments):
-   - Increments 1–3 are on main in #273. Run the merged-head fencing, relay,
-     and public WebSocket qualification. The remaining evidence includes
-     provider custody after the opening deadline and lifecycle runs with
-     real RustFS and independent voters.
-     The `native-docker-sessions` suite runs the existing in-process RF3
-     scenarios with real RustFS, in both image modes and both minima.
+   - Increments 1–3 are on main in #273. The in-process native and real RustFS
+     reruns passed. The remaining qualification covers the full lease and
+     owner lifecycle with RustFS, independent voters, and a real SIGKILL.
    - Start implementation at increment 4, invocation-scoped `Port::connect`
      and `connect_websocket`.
 
