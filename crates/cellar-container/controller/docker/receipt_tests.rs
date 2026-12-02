@@ -44,6 +44,7 @@ pub(super) async fn fixture_in_domain(domain: Arc<ExecutionDomain>) -> Result<Fi
         max_resources: 8,
         max_operations: 256,
         max_inflight: 8,
+        max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
     };
@@ -84,6 +85,7 @@ pub(super) async fn fixture_in_domain(domain: Arc<ExecutionDomain>) -> Result<Fi
         observations: Arc::new(Semaphore::new(7)),
         options,
         jobs: Mutex::new(BTreeMap::new()),
+        sessions: session::Sessions::new(4, 4096),
         changed: Notify::new(),
         closed: AtomicBool::new(false),
         history_fence: Arc::new(RefuseHistory),

@@ -12,19 +12,29 @@ selects an ambient Engine. CPU, memory, swap and process limits are explicit.
 
 The container root is read-only and runs only the fixed `/bin/sleep` scaffold
 with a fixed environment. Application commands run through bounded
-`Container::exec_output` or the named controller provider. Their environment is
-applied to the admitted command, never to the scaffold. A separately labeled
-volume at `/workspace` survives ownership fencing and retained backend restart.
-Custom root entrypoints, Internet access, inactivity timers, interactive exec
-and port sessions are outside this profile and refuse admission. The provider
-does not advertise its unsupported operations. The
-[shared-group container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md)
-defines what a provider must add before interactive exec, ports or egress
-interception can run on shared groups.
+`Container::exec_output`, the named controller provider or an interactive
+`Container::exec` session. Their environment is applied to the admitted
+command, never to the scaffold. A separately labeled volume at `/workspace`
+survives ownership fencing and retained backend restart. Custom root
+entrypoints, Internet access, inactivity timers and port sessions are outside
+this profile and refuse admission. The provider does not advertise its
+unsupported operations.
 
-Every higher execution claim first persists an inactive high-water mark, stops
-and joins the entire old process namespace, joins already-started Engine I/O,
-and scans again for a Create that completed during revocation. This includes
+Interactive execs follow the
+[shared-group container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md#increment-1-interactive-exec).
+Opening is one receipted `Execute` operation; later stream calls are
+receipt-free and checked against the opening claim. A custody task per session
+owns its Engine stream until the opening deadline, retaining at most
+`max_body_bytes` of unread output per stream, and `max_sessions` bounds live
+sessions per binding. Every revocation and shutdown closes sessions, stops and
+joins the process namespace, then joins their custody. Signals need the PID that
+the native shell handshake verifies, so an image without `/bin/sh` refuses them.
+Ports and egress interception still need the later increments of that design.
+
+Every higher execution claim first persists an inactive high-water mark, closes
+the binding's sessions, stops and joins the entire old process namespace, joins
+already-started Engine I/O and session custody, and scans again for a Create
+that completed during revocation. This includes
 detached application children. Only the fixed infrastructure scaffold can
 restart before the new claim becomes active; no application command or
 entrypoint is replayed. Each physical call checks the exact original deadline,

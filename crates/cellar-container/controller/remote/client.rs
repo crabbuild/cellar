@@ -63,9 +63,7 @@ impl RemoteController {
             !self.domain.is_closed(),
             ExecutionControllerFailure::Unavailable
         );
-        let _observation = if matches!(&action, Action::Execute {operation, ..}
-            if matches!(operation.kind, ExecutionOperationKind::Read | ExecutionOperationKind::Inspect))
-        {
+        let _observation = if action.reserves_control() {
             Some(
                 self.observations
                     .try_acquire()
@@ -225,6 +223,23 @@ impl ControllerEndpoint for RemoteController {
                 .await?
             {
                 Value::Sealed(value) => Ok(value),
+                _ => Err(ExecutionControllerFailure::UnknownOperation.into()),
+            }
+        })
+    }
+
+    fn session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            match self
+                .call(claim, Action::Session { opening, payload })
+                .await?
+            {
+                Value::Session(value) => Ok(value),
                 _ => Err(ExecutionControllerFailure::UnknownOperation.into()),
             }
         })

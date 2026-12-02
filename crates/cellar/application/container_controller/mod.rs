@@ -896,6 +896,97 @@ impl ExecutionController {
             .await?
     }
 
+    /// One receipt-free call on the provider session that `opening`, a
+    /// completed Execute operation of this exact active claim, opened. Nothing
+    /// is recorded and the opening is never replayed. Session custody ends at
+    /// the opening's original deadline; later calls fail with `StaleClaim`.
+    /// Typed backend refusals pass through; any other failure leaves the
+    /// call's outcome unknown.
+    pub async fn session(
+        self: &Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let service = self.clone();
+        self.domain
+            .run(async move {
+                crate::asyncrt::timeout(
+                    Duration::from_millis(service.journal.options.limits.operation_timeout_ms),
+                    service.session_inner(claim, opening, payload),
+                )
+                .await
+                .map_err(|_| ExecutionControllerFailure::UnknownOperation)?
+            })
+            .await?
+    }
+
+    async fn session_inner(
+        self: &Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            !claim.checkpoint().record.is_retired(),
+            ExecutionControllerFailure::StaleClaim
+        );
+        ensure!(
+            payload.len() <= self.journal.options.limits.max_payload_bytes,
+            ExecutionControllerFailure::Capacity
+        );
+        let key = journal::logical_key(claim.history(), claim.binding());
+        // Session calls share the observations' class: one slot stays free for
+        // lifecycle control, so a held stream call cannot prevent revocation.
+        let admission = self.request_admission(&key, true).await?;
+        let mut slot = self
+            .load(&admission, &key)
+            .await?
+            .context(ExecutionControllerFailure::StaleClaim)?;
+        self.active(&mut slot, &claim)?;
+        let opened = slot
+            .histories
+            .get(&hex::encode(claim.history().incarnation.bytes()))
+            .and_then(|history| history.operations.get(&hex::encode(opening)))
+            .filter(|opened| {
+                opened.claim == claim
+                    && opened.request.kind == ExecutionOperationKind::Execute
+                    && matches!(opened.outcome, Some(ExecutionOutcome::Completed(_)))
+            })
+            .context(ExecutionControllerFailure::StaleClaim)?;
+        ensure!(
+            u64::try_from(crate::asyncrt::wall_ms())? < opened.request.expires_unix_ms,
+            ExecutionControllerFailure::StaleClaim
+        );
+        // Release the binding's serialization before the backend can wait for
+        // output: revocation takes it and closes the session underneath us.
+        let permit = admission.permit.clone();
+        drop(admission);
+        let result = self
+            .backend
+            .clone()
+            .session(claim, opening, payload)
+            .await
+            .map_err(|error| {
+                let typed = error.downcast_ref::<ExecutionControllerFailure>().is_some()
+                    || error
+                        .downcast_ref::<crate::application::consensus::CommandFailure>()
+                        .is_some();
+                if typed {
+                    error
+                } else {
+                    ExecutionControllerFailure::UnknownOperation.into()
+                }
+            });
+        drop(permit);
+        let bytes = result?;
+        ensure!(
+            bytes.len() <= self.journal.options.limits.max_result_bytes,
+            ExecutionControllerFailure::UnknownOperation
+        );
+        Ok(bytes)
+    }
+
     async fn restore(self: &Arc<Self>) -> Result<()> {
         let journal = self.journal.clone();
         let keys = self.domain.blocking(move || journal.keys())?.await??;

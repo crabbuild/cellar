@@ -10,6 +10,7 @@ mod journal;
 #[cfg(test)]
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
+mod session;
 mod submission;
 mod work;
 use super::{Reply, Request};
@@ -52,8 +53,10 @@ pub(super) fn validate_parameters(
     operation: crate::Operation,
     input: &serde_json::Value,
 ) -> Result<()> {
+    // Exec opens a provider session for the native adapter. Named sessions do
+    // not advertise it because they have no session-call path.
     ensure!(
-        OPERATIONS.contains(&operation),
+        OPERATIONS.contains(&operation) || operation == crate::Operation::Exec,
         cellar::sdk::consensus::CommandFailure::UnsupportedCapability
     );
     if operation == crate::Operation::Start {
@@ -77,6 +80,16 @@ pub(super) fn validate_parameters(
             cellar::sdk::consensus::CommandFailure::UnsupportedCapability
         );
     }
+    if operation == crate::Operation::Exec {
+        // The PID handshake passes argv to `exec`; refuse what it cannot
+        // carry here, before the opening is journaled or enters the Engine.
+        ensure!(
+            input["options"]["cmd"][0]
+                .as_str()
+                .is_some_and(|command| !command.is_empty() && !command.starts_with('-')),
+            "exec requires a nonempty executable without a leading hyphen"
+        );
+    }
     Ok(())
 }
 
@@ -97,6 +110,9 @@ pub struct DockerOptions {
     pub max_resources: usize,
     pub max_operations: usize,
     pub max_inflight: usize,
+    /// Live interactive process sessions per binding. Each retains at most
+    /// `max_body_bytes` of unread output per stream until its opening deadline.
+    pub max_sessions: usize,
     pub max_body_bytes: usize,
     pub max_operation_ms: u64,
 }
@@ -135,6 +151,7 @@ impl DockerOptions {
                 && (1..=128).contains(&self.max_resources)
                 && (1..=4096).contains(&self.max_operations)
                 && (2..=128).contains(&self.max_inflight)
+                && (1..=64).contains(&self.max_sessions)
                 && (1..=64 * 1024).contains(&self.max_body_bytes)
                 && (1..=60_000).contains(&self.max_operation_ms),
             "invalid Docker resource bounds"
@@ -178,6 +195,7 @@ pub struct DockerBackend {
     capacity: Arc<Semaphore>,
     observations: Arc<Semaphore>,
     jobs: Mutex<BTreeMap<String, BTreeMap<[u8; 16], u64>>>,
+    sessions: Arc<session::Sessions>,
     changed: Notify,
     closed: AtomicBool,
     history_fence: Arc<dyn DockerHistoryFence>,
@@ -276,6 +294,7 @@ impl DockerBackend {
         Ok(Arc::new(Self {
             capacity: Arc::new(Semaphore::new(options.max_inflight)),
             observations: Arc::new(Semaphore::new(options.max_inflight - 1)),
+            sessions: session::Sessions::new(options.max_sessions, options.max_body_bytes),
             options,
             identity,
             domain,
@@ -318,20 +337,25 @@ impl DockerBackend {
         }
     }
 
-    fn check_operation(
-        &self,
-        claim: &ExecutionClaim,
-        operation: &ExecutionOperation,
-    ) -> Result<()> {
-        self.journal.check(claim)?;
-        let deadline = self
+    /// The monotonic deadline captured when the operation's job was admitted.
+    fn job_deadline(&self, claim: &ExecutionClaim, operation: &ExecutionOperation) -> Result<u64> {
+        Ok(self
             .jobs
             .lock()
             .map_err(|_| ExecutionControllerFailure::Unavailable)?
             .get(&journal::key(claim))
             .and_then(|jobs| jobs.get(&operation.id))
             .copied()
-            .ok_or(ExecutionControllerFailure::UnknownOperation)?;
+            .ok_or(ExecutionControllerFailure::UnknownOperation)?)
+    }
+
+    fn check_operation(
+        &self,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+    ) -> Result<()> {
+        self.journal.check(claim)?;
+        let deadline = self.job_deadline(claim, operation)?;
         ensure!(
             cellar::asyncrt::mono_ms() < deadline
                 && u64::try_from(cellar::asyncrt::wall_ms())? < operation.expires_unix_ms,
@@ -382,8 +406,11 @@ impl DockerBackend {
             .await;
         // Attempt physical termination even if durable storage failed. That
         // failure still refuses subsequent admission through the journal.
+        // The next revocation joins the closed sessions' custody.
+        let closed = self.sessions.close(Some(key));
         let stopped = self.engine.stop_all(Some(key)).await;
         inactive?;
+        closed?;
         stopped
     }
 
@@ -412,10 +439,18 @@ impl DockerBackend {
         // remaining cleanup. Joining covers entered jobs; the final stop also
         // covers a Create that completed after the first inventory. Return the
         // original failure even when the process namespace has been stopped.
+        let closed = self.sessions.close(None);
         let stopped = self.engine.stop_all(None).await;
         let joined = self.wait_jobs(None).await;
+        // Openings joined above may have started custody after the close.
+        let sessions = self.sessions.join(None).await;
         let stopped_after_join = self.engine.stop_all(None).await;
-        inactive.and(stopped).and(joined).and(stopped_after_join)
+        inactive
+            .and(closed)
+            .and(stopped)
+            .and(joined)
+            .and(sessions)
+            .and(stopped_after_join)
     }
 
     async fn revoke_to(&self, successor: ExecutionClaim) -> Result<()> {
@@ -484,8 +519,13 @@ impl DockerBackend {
         // Both scans are required: a Create which crossed its original gate can
         // finish after the first scan. Its owned job never disappears on RPC
         // cancellation, and no later step can pass the now-inactive fence.
+        // Sessions of older claims close first, their processes stop and join
+        // with the namespace, and then their custody joins. An opening joined
+        // with the jobs may have started custody after the first close.
+        self.sessions.close(Some(&key))?;
         self.engine.stop_all(Some(&key)).await?;
         self.wait_jobs(Some(&key)).await?;
+        self.sessions.join(Some(&key)).await?;
         self.engine.stop_all(Some(&key)).await?;
         self.journal.view(|state| {
             let slot = state.slots.get(&key).context("Docker fence missing")?;
@@ -562,6 +602,37 @@ impl DockerBackend {
     }
 }
 
+impl DockerBackend {
+    /// Serve one call on a live session of this exact active claim. Nothing
+    /// here takes binding admission: revocation takes it, closes the session
+    /// underneath a waiting call and joins the custody that applies effects.
+    async fn session_call(
+        &self,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            !self.closed.load(Ordering::Acquire),
+            ExecutionControllerFailure::Unavailable
+        );
+        self.journal.check(&claim)?;
+        let session = self
+            .sessions
+            .get(&journal::key(&claim), &opening)?
+            .filter(|session| session.claim == claim)
+            .ok_or(ExecutionControllerFailure::StaleClaim)?;
+        let call = super::protocol::SessionRequest::decode(
+            &payload,
+            self.options.max_body_bytes,
+            self.options.max_operation_ms,
+        )
+        .context(ExecutionControllerFailure::ConflictingRequest)?;
+        let result = session.call(call, self.options.max_operation_ms).await?;
+        super::protocol::SessionReply::encode(result)
+    }
+}
+
 impl ExecutionControllerBackend for DockerBackend {
     fn identity(&self) -> BackendIdentity {
         self.identity.clone()
@@ -617,6 +688,20 @@ impl ExecutionControllerBackend for DockerBackend {
             let service = self.clone();
             self.domain
                 .run(async move { service.reconcile_operation(current, original).await })
+                .await?
+        })
+    }
+
+    fn session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            let service = self.clone();
+            self.domain
+                .run(async move { service.session_call(claim, opening, payload).await })
                 .await?
         })
     }
@@ -683,8 +768,10 @@ impl ExecutionControllerBackend for DockerBackend {
                             .collect::<Vec<_>>())
                     })?;
                     for key in &keys {
+                        self.sessions.close(Some(key))?;
                         self.engine.stop_all(Some(key)).await?;
                         self.wait_jobs(Some(key)).await?;
+                        self.sessions.join(Some(key)).await?;
                         self.engine.stop_all(Some(key)).await?;
                     }
                     self.history_fence.clone().fence(old, successor).await?;

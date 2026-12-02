@@ -4,6 +4,7 @@
 pub(crate) mod backend;
 mod lifecycle;
 mod native;
+mod session;
 mod values;
 pub use crate::application::container_bindings::{
     BindingCheckpoint, BindingIntent, BindingJournal, BindingLifecycleGuard, BindingObservation,
@@ -31,7 +32,8 @@ pub use crate::container::{FileKind, FileMetadata, FilePath, TerminalSize, MAX_F
 use crate::{application::consensus::CommandFailure, host_gates};
 use anyhow::{anyhow, Result};
 pub use backend::{
-    ContainerAdapter, ContainerFuture, ContainerReply, ContainerRequest, PreparedContainerCall,
+    ContainerAdapter, ContainerFuture, ContainerReply, ContainerRequest, ContainerSession,
+    ContainerSessionRequest, PreparedContainerCall,
 };
 pub(crate) use lifecycle::{
     BackgroundAdmission, ForegroundProbe, InspectionAdmission, LifecycleHold, LifecycleLocks,
@@ -134,8 +136,9 @@ enum Owner {
 #[derive(Clone)]
 pub struct Container(Owner);
 
-/// No shared-group provider owns a fenced process, port or egress session yet;
-/// see `docs/design/multi-raft/cell-groups/container-sessions.md`. Callers run
+/// No shared-group provider owns a fenced port or egress session yet, and an
+/// adapter without `supports_sessions` owns no process session; see
+/// `docs/design/multi-raft/cell-groups/container-sessions.md`. Callers run
 /// the handle's ownership check first. The typed refusal then precedes every
 /// source proof, lifecycle admission, adapter preparation, route capture and
 /// provider I/O. It never consults a Fleet engine or a local network.
@@ -303,19 +306,36 @@ impl Container {
     }
 
     /// Start an interactive process owned by this activation and run.
-    /// Shared-group cells refuse with `UnsupportedCapability` before any effect:
-    /// no provider owns fenced process streams yet. Use `exec_output` there.
+    /// On shared groups the provider owns the process streams and only this
+    /// invocation can use the returned handle. Opening is one provider
+    /// mutation whose lost reply is reconciled, never replayed. The session
+    /// ends at the invocation's deadline or a new owner's claim; nothing
+    /// reconnects. Adapters without sessions refuse with `UnsupportedCapability`
+    /// before any effect.
     pub fn exec(&self, context: &Context, options: ExecOptions) -> HandlerFuture<Exec> {
         match &self.0 {
             Owner::Native(native) => {
                 let future = native.exec(context, options);
-                Box::pin(async move { Ok(Exec(future.await?)) })
+                Box::pin(async move { Ok(Exec(Process::Native(future.await?))) })
             }
             Owner::Shared(shared) => {
                 if let Err(error) = shared.check(context) {
                     return Box::pin(async move { Err(error) });
                 }
-                unowned_session()
+                if !shared.supports_sessions() {
+                    return unowned_session();
+                }
+                let opening = shared.call(context, ContainerRequest::Exec(options));
+                let container = shared.clone();
+                let context = context.clone();
+                Box::pin(async move {
+                    match opening.await? {
+                        ContainerReply::Session(session) => Ok(Exec(Process::Shared(Box::new(
+                            session::Exec::new(&context, container, session)?,
+                        )))),
+                        _ => Err(anyhow!("invalid container exec result")),
+                    }
+                })
             }
         }
     }
@@ -482,43 +502,80 @@ impl Port {
 }
 
 /// Native process streams retain the activation and run that allocated them.
-/// Shared-group cells cannot obtain one; see `Container::exec`.
-pub struct Exec(native::Exec);
+/// Shared-group streams belong to the provider and to the opening invocation;
+/// every other invocation refuses the handle. See `Container::exec`.
+pub struct Exec(Process);
+
+enum Process {
+    Native(native::Exec),
+    Shared(Box<session::Exec>),
+}
 
 impl Exec {
     pub fn info(&self, context: &Context) -> Result<ExecInfo> {
-        self.0.info(context)
+        match &self.0 {
+            Process::Native(native) => native.info(context),
+            Process::Shared(shared) => shared.info(context),
+        }
     }
 
     pub async fn resize(&self, context: &Context, cols: u16, rows: u16) -> Result<()> {
-        self.0.resize(context, cols, rows).await
+        match &self.0 {
+            Process::Native(native) => native.resize(context, cols, rows).await,
+            Process::Shared(shared) => shared.resize(context, cols, rows).await,
+        }
     }
 
     pub async fn read_stdout(&self, context: &Context) -> Result<Vec<u8>> {
-        self.0.read_stdout(context).await
+        match &self.0 {
+            Process::Native(native) => native.read_stdout(context).await,
+            Process::Shared(shared) => shared.read_stdout(context).await,
+        }
     }
 
     pub async fn read_stderr(&self, context: &Context) -> Result<Vec<u8>> {
-        self.0.read_stderr(context).await
+        match &self.0 {
+            Process::Native(native) => native.read_stderr(context).await,
+            Process::Shared(shared) => shared.read_stderr(context).await,
+        }
     }
 
+    /// A shared-group write whose delivery stays unknown after its session
+    /// ends fails with a typed ambiguity, and the handle refuses later writes.
     pub async fn write(&self, context: &Context, bytes: impl AsRef<[u8]>) -> Result<()> {
-        self.0.write(context, bytes).await
+        match &self.0 {
+            Process::Native(native) => native.write(context, bytes).await,
+            Process::Shared(shared) => shared.write(context, bytes.as_ref()).await,
+        }
     }
 
     pub async fn close_stdin(&self, context: &Context) -> Result<()> {
-        self.0.close_stdin(context).await
+        match &self.0 {
+            Process::Native(native) => native.close_stdin(context).await,
+            Process::Shared(shared) => shared.close_stdin(context).await,
+        }
     }
 
     pub async fn wait(&self, context: &Context) -> Result<i64> {
-        self.0.wait(context).await
+        match &self.0 {
+            Process::Native(native) => native.wait(context).await,
+            Process::Shared(shared) => shared.wait(context).await,
+        }
     }
 
+    /// Signal only a PID verified inside the container. Without one, a
+    /// shared-group handle refuses with `UnsupportedCapability`.
     pub async fn kill(&self, context: &Context, signal: u32) -> Result<()> {
-        self.0.kill(context, signal).await
+        match &self.0 {
+            Process::Native(native) => native.kill(context, signal).await,
+            Process::Shared(shared) => shared.kill(context, signal).await,
+        }
     }
 
     pub async fn output(self, context: &Context, max_bytes: usize) -> Result<ExecOutput> {
-        self.0.output(context, max_bytes).await
+        match self.0 {
+            Process::Native(native) => native.output(context, max_bytes).await,
+            Process::Shared(shared) => (*shared).output(context, max_bytes).await,
+        }
     }
 }

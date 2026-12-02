@@ -27,6 +27,7 @@ struct Backend {
     active: Mutex<Option<ExecutionClaim>>,
     results: Mutex<BTreeMap<[u8; 16], Vec<u8>>>,
     calls: AtomicUsize,
+    sessions: AtomicUsize,
     fences: AtomicUsize,
     hold: AtomicBool,
     entered: Notify,
@@ -106,6 +107,22 @@ impl ExecutionControllerBackend for Backend {
                 .get(&original.operation.id)
                 .cloned()
                 .map(ExecutionOutcome::Completed))
+        })
+    }
+
+    fn session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            ensure!(
+                self.active.lock().unwrap().as_ref() == Some(&claim),
+                ExecutionControllerFailure::StaleClaim
+            );
+            self.sessions.fetch_add(1, Ordering::AcqRel);
+            Ok([opening.as_slice(), &payload].concat())
         })
     }
 }
@@ -835,5 +852,99 @@ async fn tls_malformed_and_oversized_frames_refuse_before_backend_entry_and_shut
     assert_eq!(backend.fences.load(Ordering::Acquire), 0);
     controller.shutdown().await?;
     domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_session_calls_are_receipt_free_and_claim_checked() -> Result<()> {
+    let domain = domain();
+    let root = tempfile::tempdir()?;
+    let backend = Arc::new(Backend::default());
+    let controller = ExecutionController::create(
+        domain.clone(),
+        ExecutionControllerOptions {
+            directory: root.path().join("controller"),
+            controller_id: [0; 16],
+            backend: backend.identity(),
+            limits: ExecutionControllerLimits::default(),
+        },
+        backend.clone(),
+        [42; 32],
+    )
+    .await?;
+    let tls = Credentials::new()?;
+    let server =
+        ControllerServer::bind(domain.clone(), controller.clone(), options(), tls.server()?)
+            .await?;
+    let client = RemoteController::new(
+        domain.clone(),
+        RemoteOptions {
+            address: server.address(),
+            ..options()
+        },
+        controller.identity(),
+        controller.options().limits,
+        tls.client(false)?,
+    )?;
+    let old = claim(&controller.identity(), 2, 1)?;
+    client.clone().activate(old.clone()).await?;
+    let opening = operation(&domain, 11, b"open").await?;
+    client
+        .clone()
+        .execute(old.clone(), opening.clone(), b"open".to_vec())
+        .await?;
+    let expected = [[11; 16].as_slice(), b"read"].concat();
+    for _ in 0..2 {
+        // Repeating a session call is free and records nothing.
+        assert_eq!(
+            client
+                .clone()
+                .session(old.clone(), opening.id, b"read".to_vec())
+                .await?,
+            expected
+        );
+    }
+    assert!(client.clone().pending(old.clone()).await?.is_empty());
+    failure(
+        client
+            .clone()
+            .session(old.clone(), [12; 16], b"read".to_vec())
+            .await
+            .unwrap_err(),
+        ExecutionControllerFailure::StaleClaim,
+    );
+    let new = claim(&controller.identity(), 2, 2)?;
+    client.clone().activate(new.clone()).await?;
+    for stale in [old, new] {
+        // Neither the fenced claim nor its successor can drive the session.
+        failure(
+            client
+                .clone()
+                .session(stale, opening.id, b"read".to_vec())
+                .await
+                .unwrap_err(),
+            ExecutionControllerFailure::StaleClaim,
+        );
+    }
+    assert_eq!(backend.sessions.load(Ordering::Acquire), 2);
+    assert_eq!(backend.calls.load(Ordering::Acquire), 1);
+    server.shutdown().await?;
+    controller.shutdown().await?;
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn session_calls_reserve_control_capacity_like_observations() -> Result<()> {
+    let session = super::wire::Action::Session {
+        opening: [1; 16],
+        payload: Vec::new(),
+    };
+    let mutation = super::wire::Action::Execute {
+        operation: ExecutionOperation::new([1; 16], ExecutionOperationKind::Execute, b"x", 1)?,
+        payload: b"x".to_vec(),
+    };
+    assert!(session.reserves_control());
+    assert!(!mutation.reserves_control());
     Ok(())
 }
