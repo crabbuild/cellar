@@ -385,6 +385,12 @@ checkpoint; only a validated acknowledgement does. Consumers commit inbox
 receipts and local effects together, call `Storage::sync`, then acknowledge.
 Retained inbox receipts suppress repeated local effects after redelivery.
 
+The latest acknowledgment within a subscription generation replays as
+`AlreadyAcknowledged`. After a later acknowledgment advances the checkpoint
+and replaces that exact receipt, requests for the older range return
+`Obsolete`. The checkpoint remains authoritative. Resetting the subscription
+fences both receipts from the earlier generation.
+
 For shared groups, empty long polling runs in the consumer adapter. Each broker
 fetch has zero wait and releases its logical writer after its required proof.
 The consumer waits outside that writer and repeats with the same fetch ID until

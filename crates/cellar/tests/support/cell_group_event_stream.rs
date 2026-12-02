@@ -212,14 +212,18 @@ impl Cell for Caller {
                             .fetch_add(1, Ordering::AcqRel);
                     }
                     let subscription = self.0.subscription("fulfillment")?;
+                    let mut options = BatchOptions {
+                        wait_ms: 0,
+                        ..Default::default()
+                    };
+                    if let Some(limit) = args.get("max_records") {
+                        options.max_records = serde_json::from_value(limit.clone())?;
+                    }
                     let Some(batch) = subscription
                         .next_with_id(
                             &context,
                             args["fetch"].as_str().context("fetch id")?,
-                            BatchOptions {
-                                wait_ms: 0,
-                                ..Default::default()
-                            },
+                            options,
                         )
                         .await?
                     else {
@@ -693,18 +697,17 @@ async fn replay_after_pruning(
         sink,
         sequence,
         "Consume",
-        json!({"fetch":"09090909090909090909090909090909","ack":false}),
+        json!({"fetch":"09090909090909090909090909090909","ack":false,"max_records":1}),
     )
     .await?;
     let fresh: serde_json::Value = serde_json::from_slice(&fresh.result)?;
+    let original = first["encoded"]
+        .as_array()
+        .filter(|records| records.len() == 2)
+        .context("two original event records")?;
     ensure!(
-        fresh["encoded"]
-            .as_array()
-            .is_some_and(|records| records.len() == 2)
-            && fresh["encoded"] == first["encoded"]
-            && fresh["receipt"] != first["receipt"]
-            && fresh["effects"] == 3,
-        "reset did not replay the original bytes and exactly one pruned effect"
+        fresh["encoded"] == json!([original[0]]) && fresh["receipt"] != first["receipt"],
+        "reset did not replay the first original record"
     );
     let stale = call(cluster, sink, sequence, "Ack", first["receipt"].clone()).await?;
     ensure!(
@@ -718,13 +721,54 @@ async fn replay_after_pruning(
             && current.checkpoint == 0
             && current.lease.is_some_and(|lease| {
                 lease.first == 1
-                    && lease.last == 2
+                    && lease.last == 1
                     && Some(lease.expires_ms) == fresh["expires_ms"].as_i64()
             }),
         "a stale acknowledgment changed the new generation's checkpoint or lease"
     );
     let acknowledged = call(cluster, sink, sequence, "Ack", fresh["receipt"].clone()).await?;
     ensure!(serde_json::from_slice::<String>(&acknowledged.result)? == "Acknowledged");
+    let replay = call(cluster, sink, sequence, "Ack", fresh["receipt"].clone()).await?;
+    ensure!(serde_json::from_slice::<String>(&replay.result)? == "AlreadyAcknowledged");
+
+    let next = call(
+        cluster,
+        sink,
+        sequence,
+        "Consume",
+        json!({"fetch":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","ack":false,"max_records":1}),
+    )
+    .await?;
+    let next: serde_json::Value = serde_json::from_slice(&next.result)?;
+    ensure!(
+        next["encoded"] == json!([original[1]])
+            && next["receipt"] != fresh["receipt"]
+            && next["effects"] == 3,
+        "reset must replay the second original record and repeat exactly one pruned inbox effect"
+    );
+    let acknowledged = call(cluster, sink, sequence, "Ack", next["receipt"].clone()).await?;
+    ensure!(serde_json::from_slice::<String>(&acknowledged.result)? == "Acknowledged");
+
+    // The latest acknowledgment replaces the exact replay receipt while
+    // keeping the high-water mark that makes the earlier receipt obsolete.
+    for (receipt, expected) in [
+        (&fresh["receipt"], "Obsolete"),
+        (&next["receipt"], "AlreadyAcknowledged"),
+    ] {
+        let replay = call(cluster, sink, sequence, "Ack", receipt.clone()).await?;
+        ensure!(serde_json::from_slice::<String>(&replay.result)? == expected);
+    }
+    let current = call(cluster, sink, sequence, "Status", json!(null)).await?;
+    let current: events::SubscriptionStatus = serde_json::from_slice(&current.result)?;
+    ensure!(
+        current.identity == reset.current && current.checkpoint == 2 && current.lease.is_none(),
+        "acknowledgment receipt rollover changed the settled checkpoint or left a lease"
+    );
+    let effects = call(cluster, sink, sequence, "Effects", json!(null)).await?;
+    ensure!(
+        serde_json::from_slice::<usize>(&effects.result)? == 3,
+        "replaying an acknowledgment changed committed inbox effects"
+    );
     Ok(())
 }
 
