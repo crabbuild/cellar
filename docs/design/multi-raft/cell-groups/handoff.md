@@ -305,7 +305,11 @@ visible, leased and missing messages, and supports callback tracing. The
 original runs and rebuilt native results are retained in
 `cg17-invocations.qg3t68` on the workspace volume. The JavaScript and Python
 binding targets type-checked with their failure diagnostics. RustFS, lifecycle
-and the 1,184-cell hybrid remain open.
+and the physical language campaigns remain open. The inventory and verifier
+now plan 1,184 language cells, 592 per language, using guest-facing SDK symbols
+and hashed language SDK sources. The full listed matrix has 6,056 required
+cells across 2,920 executions. Deploying the language packages and producing
+their ledgers remain open.
 
 ### Runner verification checkpoint
 
@@ -392,10 +396,10 @@ needs its physical run, and unmanaged replacement remains open.
    - 5. Return a typed overload result from JavaScript and exercise the
      guest lifecycle over main's joined-stop path. Cover expiry, cancellation,
      capacity, leader loss and shutdown, and measure guest parks and resumes.
-   - 6. Add language-symbol inventory entries and runner packages, and run
-     the 1,184-cell hybrid across both languages. Apply the full matrix to
-     WebSockets, cell storage, alarms and filesystem, and `retry`, `leader`
-     and `shutdown` to bindings the languages forward.
+   - 6. Build the language application and driver packages and run the
+     1,184-cell hybrid now scheduled by the inventory. It requires the full
+     applicable matrix for WebSockets, cell storage, alarms and filesystem,
+     and `retry`, `leader` and `shutdown` for the forwarded bindings.
 
 **Auxiliary follow-ups** in the broader CG-17 backlog:
    - SSE and other long-lived streams, as a follow-up. Today, streamed

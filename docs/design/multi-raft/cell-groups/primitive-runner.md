@@ -26,8 +26,8 @@ cell's entry. Nothing produces that today. This document defines the producer:
   and covers every cell in its plan. Those cells share the case and the
   deployment axes: backend, feature, image and namespace mode. They may differ in
   entry, minimum, occupancy and path. The default batch is one entry, minimum and
-  occupancy across all of that entry's public paths: 1,736 executions for the
-  current 4,872 cells.
+  occupancy across all of that entry's public paths. The plan has 2,920
+  executions for 6,056 listed cells, including 1,184 guest executions.
 - **Physical facts.** The runner creates every process slot a scenario needs
   before the test starts. It starts the initial voters, checks their effective
   limits and provisions the deployment. Every process identity therefore exists
@@ -100,7 +100,8 @@ occupancy and path. The deployment hosts two groups for each entry, minimum and
 occupancy in the plan, and all of that entry's paths use those groups.
 
 All cells of one execution pass or fail together, because they cite one libtest
-result. Batching therefore trades isolation for fewer deployments:
+result. Batching therefore trades isolation for fewer deployments. These
+counts cover the original 4,872 cells:
 
 | Cells batched into one execution | Executions | Largest execution |
 | --- | ---: | ---: |
@@ -110,7 +111,10 @@ result. Batching therefore trades isolation for fewer deployments:
 | Every entry of the case, across all minima and occupancies | 88 | 212 cells |
 
 The default stays per entry while families are delivered, so an unfinished
-family cannot fail another family's cells.
+family cannot fail another family's cells. The [language hybrid](language-adapters.md#qualification)
+adds one execution per cell. Planning includes both language features and
+their SDK path. Running those plans requires feature-specific application and
+driver packages with language evidence.
 
 ### Process slots
 
@@ -516,6 +520,17 @@ before it settles the movement. The probe rechecks both original group
 histories and the SQL state after both moves complete. The overlap needs six
 CPUs and at least 14.5 GiB in the Linux lab. The probe still needs a Docker
 run. Unmanaged membership and full `leader` acceptance remain open.
+
+An unmanaged group's static birth record authorizes the initial physical
+roster. Its learner seed and membership controls are internal. Unmanaged
+replacement needs a public operator authorization for the exact new node,
+member, disk, process and current history and membership revision. It must
+durably resume seeding, catch-up and joint promotion after a lost reply, prove
+the new stable roster to a fresh quorum, and fence later starts by the removed
+voter. The [unmanaged recovery fence](protocols.md#zero-quorum-recovery-and-transition-closure) serves
+whole-group disaster recovery with a fresh history. The leader-loss case
+requires preserving the existing history. Its oracle must also restart a
+different, still-authorized voter on the retained disk.
 
 The second increment delivers the slice in development form:
 

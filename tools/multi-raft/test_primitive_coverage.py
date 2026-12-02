@@ -335,6 +335,24 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(coverage.CoverageError, expected):
                 coverage.load_contracts(contracts, self.cases)
 
+    def test_language_entries_cannot_shrink_scope_or_substitute_native_symbols(self):
+        for name, change, expected in (
+                ("primitive-inventory.json", lambda obj: obj["entries"].pop(), "hybrid language inventory"),
+                ("primitive-coverage-requirements.json",
+                 lambda obj: obj["language_scenarios"]["filesystem"].remove("archive"), "hybrid language fault schedule"),
+                ("primitive-inventory.json",
+                 lambda obj: obj["entries"][-1]["symbols"].append("cellar::sdk::Storage::sql_cursor"),
+                 "qualified public API"),
+                ("primitive-inventory.json",
+                 lambda obj: obj["entries"][-1]["paths"].append("axum"), "language primitive applicability")):
+            with self.subTest(expected=expected):
+                contracts = dict(self.contracts)
+                value = json.loads(contracts[name])
+                change(value)
+                contracts[name] = self.encode(value)
+                with self.assertRaisesRegex(coverage.CoverageError, expected):
+                    coverage.load_contracts(contracts, self.cases)
+
     def test_unclassified_exports_keep_the_inventory_partial(self):
         source = json.loads((coverage.ROOT / coverage.PACKAGE / "primitive-inventory.json").read_bytes())
         symbol = next(entry["symbols"][0] for entry in self.inventory["entries"])

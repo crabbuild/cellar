@@ -26,7 +26,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path("docs/design/multi-raft/cell-groups")
 CONTRACTS = ("primitive-inventory.json", "primitive-coverage-requirements.json",
              "primitive-coverage.schema.json")
-SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs"}
+LANGUAGE_ROOTS = {
+    "javascript": {"packages/cellar-sdk/index.d.ts", "packages/cellar-sdk/rpc/index.d.ts",
+                   "packages/cellar-sdk/rpc/client.d.ts"},
+    "python": {"crates/cellar-python/python/cellar.py", "crates/cellar-python/python/cellar_rpc.pyi"},
+}
+SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs"}.union(*LANGUAGE_ROOTS.values())
 DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
 FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
             "filesystem", "payload", "http-rpc", "websocket", "container", "other"}
@@ -47,6 +52,19 @@ SCENARIOS = {
     "shutdown": ("primitives_cancellation_capacity_and_joined_shutdown",
                  {"request-cancelled", "capacity-refused", "owner-revoked", "joined-close", "obligations-resumed"}),
 }
+EPHEMERAL_SCENARIOS = ("retry", "leader", "movement", "shutdown")
+FORWARDED_SCENARIOS = ("retry", "leader", "shutdown")
+LANGUAGE_SCENARIOS = {
+    "cell-storage": tuple(SCENARIOS),
+    "alarms-cron": tuple(SCENARIOS),
+    "filesystem": tuple(SCENARIOS),
+    "websocket": EPHEMERAL_SCENARIOS,
+    "sql-binding": FORWARDED_SCENARIOS,
+    "kv-binding": FORWARDED_SCENARIOS,
+    "queue": FORWARDED_SCENARIOS,
+    "http-rpc": FORWARDED_SCENARIOS,
+    "named-cell-bindings": FORWARDED_SCENARIOS,
+}
 LEADER_FAULT_ORDER = ("leader-killed", "quorum-refused", "follower-caught-up", "voter-replaced", "retained-restart")
 ROLES = {"application", "voter", "cli", "test"}
 # Only constrained Docker voters are evidence. Development runs execute the same
@@ -59,6 +77,8 @@ REVISION = re.compile(r"[0-9a-f]{40}")
 MAX_JSON = 32 * 1024 * 1024
 MAX_CELLS = 32768
 SYMBOL_ROOTS = ("cellar::sdk::", "cellar_container::")
+LANGUAGE_SYMBOL_ROOTS = {"javascript": ("@cellar/sdk::", "@cellar/sdk/rpc::"),
+                         "python": ("cellar.", "cellar_rpc.")}
 MAX_UNCLASSIFIED = 32768
 
 # The compiled export audit. Rustdoc JSON is unstable; the pinned toolchain's
@@ -195,19 +215,33 @@ def load_contracts(contract_bytes, cases):
             "Incomplete SDK root provenance")
     entries = array(inventory["entries"], 1024, "primitive inventory")
     seen_ids, seen_symbols, refusals = set(), set(), {}
+    native_entries, language_entries = {}, {}
     for entry in entries:
-        fields(entry, "id family symbols owners schemas bindings refusals state provider paths permission proof ordering recovery case",
-               "primitive entry")
+        member_fields = "id family symbols owners schemas bindings refusals state provider paths permission proof ordering recovery case"
+        if isinstance(entry, dict) and "language" in entry:
+            fields(entry, member_fields + " language native_entry", "language primitive entry")
+            language = entry["language"]
+            base = entry["native_entry"]
+            require(text(language) and language in LANGUAGE_ROOTS and text(base) and base in LANGUAGE_SCENARIOS
+                    and entry["id"] == f"{language}-{base}" and entry["paths"] == ["sdk"],
+                    "Invalid language primitive applicability")
+            symbol_roots = LANGUAGE_SYMBOL_ROOTS[language]
+            language_entries[(language, base)] = entry
+        else:
+            fields(entry, member_fields, "primitive entry")
+            symbol_roots = SYMBOL_ROOTS
         ident = entry["id"]
         require(matches(ident, ID) and ident not in seen_ids, "Duplicate/invalid primitive ID")
         seen_ids.add(ident)
+        if "language" not in entry:
+            native_entries[ident] = entry
         require(text(entry["family"]) and entry["family"] in FAMILIES
                 and entry["state"] in ("replicated", "ephemeral", "stateless"),
                 "Unclassified primitive family/state")
         require(entry["provider"] in ("none", "rustfs", "container", "external-service"),
                 "Unclassified primitive provider")
         symbols = unique(array(entry["symbols"], 2048, "public symbols"), "public symbol")
-        require(all(symbol.startswith(SYMBOL_ROOTS) and text(symbol) for symbol in symbols)
+        require(all(text(symbol) and symbol.startswith(symbol_roots) for symbol in symbols)
                 and not symbols & seen_symbols, "Invalid/duplicate qualified public API")
         require(not any(symbol.startswith("cellar_container::") for symbol in symbols)
                 or (entry["family"] == "container" and "crates/cellar-container/lib.rs" in entry["owners"]),
@@ -228,6 +262,14 @@ def load_contracts(contract_bytes, cases):
         require(all(text(entry[key]) for key in ("permission", "proof", "ordering", "recovery")),
                 "Missing primitive contract")
         require(matches(entry["case"], CASE) and entry["case"] in cases, "Unknown primitive case")
+    require({entry["family"] for entry in native_entries.values()} == FAMILIES, "Missing required primitive family")
+    require(set(language_entries) == set(itertools.product(LANGUAGE_ROOTS, LANGUAGE_SCENARIOS)),
+            "Incomplete hybrid language inventory")
+    for (language, base), entry in language_entries.items():
+        counterpart = native_entries.get(base)
+        require(counterpart and all(entry[key] == counterpart[key] for key in ("family", "state", "provider", "case")),
+                f"Language primitive classification differs from {base}")
+        require(set(entry["owners"]) & LANGUAGE_ROOTS[language], f"Missing language API owner for {entry['id']}")
     # Compiled exports not yet assigned to an entry. `audit-exports` requires
     # this list to equal the audit's result, so it can only shrink by review.
     pending = inventory["unclassified"]
@@ -236,22 +278,23 @@ def load_contracts(contract_bytes, cases):
             and pending == sorted(set(pending)), "Invalid unclassified export list")
     require(not set(pending) & seen_symbols, "Unclassified export is also classified")
     require(inventory["status"] == "partial" or not pending, "Reviewed inventory retains unclassified exports")
-    require({entry["family"] for entry in entries} == FAMILIES, "Missing required primitive family")
     require(all(refusals.get(symbol) == code for symbol, code in DOCUMENTED_REFUSALS.items()),
             "Missing documented SDK refusal")
-    require(STATEFUL_FAMILIES <= {entry["family"] for entry in entries if entry["state"] == "replicated"},
+    require(STATEFUL_FAMILIES <= {entry["family"] for entry in native_entries.values() if entry["state"] == "replicated"},
             "Missing stateful primitive family coverage")
     require(any(entry["family"] == "container" and entry["provider"] == "container" for entry in entries)
             and any(entry["family"] == "payload" and entry["provider"] == "rustfs" for entry in entries),
             "Missing required real provider")
 
-    fields(requirements, "format axes features scenarios", "primitive requirements")
+    fields(requirements, "format axes features scenarios language_scenarios", "primitive requirements")
     require(format_one(requirements["format"]) and requirements["axes"] == AXES
             and all(type(value) is int for value in requirements["axes"]["occupancy"])
             and requirements["features"] == list(FEATURES), "Incomplete primitive configuration axes")
     require(requirements["scenarios"] == {
         key: {"case": case, "faults": sorted(faults)} for key, (case, faults) in SCENARIOS.items()
     }, "Incomplete primitive fault schedule")
+    require(requirements["language_scenarios"] == {entry: list(scenarios) for entry, scenarios in LANGUAGE_SCENARIOS.items()},
+            "Incomplete hybrid language fault schedule")
     require(all(case is None or case in cases for case, _ in SCENARIOS.values()),
             "Primitive fault case is not in the task plan")
     require({"primitives_feature_modes_and_cutover", "primitives_fleet_bucket_regression_and_no_fallback"} <= cases,
@@ -266,17 +309,23 @@ def cells(inventory):
     """Expand the reviewed axes. A report cannot declare its own applicability."""
     for entry in inventory["entries"]:
         state = entry["state"]
-        scenarios = tuple(SCENARIOS) if state == "replicated" else (
-            ("retry", "leader", "movement", "shutdown") if state == "ephemeral" else ("retry",))
+        feature = entry.get("language", "native")
+        if feature == "native":
+            scenarios = tuple(SCENARIOS) if state == "replicated" else (
+                EPHEMERAL_SCENARIOS if state == "ephemeral" else ("retry",))
+        else:
+            scenarios = LANGUAGE_SCENARIOS[entry["native_entry"]]
         for scenario, image, namespace, minimum, occupancy, path in itertools.product(
                 scenarios, AXES["image"], AXES["namespace"], AXES["minimum"], AXES["occupancy"], entry["paths"]):
-            config = {"backend": "cell-group-raft", "feature": "native", "image": image, "namespace": namespace,
+            config = {"backend": "cell-group-raft", "feature": feature, "image": image, "namespace": namespace,
                       "minimum": minimum, "occupancy": occupancy, "path": path, "provider": entry["provider"]}
             case, faults = SCENARIOS[scenario]
             if state != "replicated" and scenario == "retry":
                 faults = set()
             yield cell_id(entry, scenario, config), (entry, scenario, case or entry["case"], config, faults)
 
+        if feature != "native":
+            continue
         # Preserve ordinary durability and feature configurations independently
         # of the RF3 matrix; a Fleet result cannot satisfy a Raft cell.
         for backend, feature in itertools.product(("fleet", "bucket"), FEATURES):
@@ -680,10 +729,15 @@ def check_catalog(root):
     for entry in inventory["entries"]:
         for owner in entry["owners"]:
             require(inside(root.resolve(), owner).is_file(), f"Missing primitive owner: {owner}")
+    required_cells = list(cells(inventory))
+    language_cells = dict.fromkeys(LANGUAGE_ROOTS, 0)
+    for _, (entry, _, _, _, _) in required_cells:
+        if "language" in entry:
+            language_cells[entry["language"]] += 1
     return {"inventory_status": inventory["status"], "entries": len(inventory["entries"]),
             "public_symbols": sum(len(entry["symbols"]) for entry in inventory["entries"]),
             "unclassified_exports": len(inventory["unclassified"]),
-            "required_cells_for_listed_entries": sum(1 for _ in cells(inventory))}
+            "required_cells_for_listed_entries": len(required_cells), "language_raft_cells": language_cells}
 
 
 def item_kind(item):
@@ -929,7 +983,7 @@ def audit_symbols(inventory, exports):
 
     Naming one variant of an enum makes every variant of that enum required.
     """
-    classified = {symbol for entry in inventory["entries"] for symbol in entry["symbols"]}
+    classified = {symbol for entry in inventory["entries"] if "language" not in entry for symbol in entry["symbols"]}
     pending = set(inventory["unclassified"])
     touched = {exports[symbol]["enum"] for symbol in classified if symbol in exports and exports[symbol]["enum"]}
     required = {symbol for symbol, facts in exports.items() if facts["required"] or facts["enum"] in touched}

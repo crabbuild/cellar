@@ -375,6 +375,8 @@ def main():
             executions = [execution for execution in executions if execution["name"] in args.only]
             require(len(executions) == len(set(args.only)), "Unknown planned execution name")
         require(executions, "No planned execution selected")
+        unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {"native"})
+        require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
         report.mkdir(parents=True, exist_ok=True)
         revision, dirty = source_revision()
         if args.platform == "docker":

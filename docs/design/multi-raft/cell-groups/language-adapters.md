@@ -671,16 +671,15 @@ both image forms and at both namespace minima. Runtime evidence remains pending.
   form and minimum. Case 10 also needs the CG17-08 lifecycle matrix and a
   complete ledger.
 - **Python parity.** The same scenarios with a Python `Room` and counter.
-- **Coverage-ledger entries.** No cell-group Raft cell exists for `python` or
-  `javascript` (`primitive_coverage.py:264-293`), and the current matrix has
-  4,872 cells. Nine inventory entries are reachable through the bridges: cell
-  storage, SQL and KV bindings, Queue, alarms and cron, filesystem, HTTP and
-  RPC, named bindings, and WebSockets. Expanding them with the current scenario
-  and axis rules on the `native` path adds 800 cells per language, 1,600 in
-  all. Limiting language cells to `retry`, `leader` and `shutdown` adds 432 per
-  language. Language cells need language symbols, such as `@cellar/sdk` and
-  `cellar` facade methods, because a JavaScript driver cannot exercise
-  Rust-only symbols like `Storage::sql_cursor`.
+- **Coverage ledger.** The inventory and verifier schedule 592 Raft cells each
+  for `javascript` and `python`. For each language, cell storage, alarms and
+  cron, and filesystem each require 96 cells. WebSockets require 64. SQL, KV,
+  Queue, HTTP and RPC, and named calls each require 48. Each run must reconcile
+  the declared guest-facing symbols on the `sdk` path, with evidence from the
+  matching feature package. The catalog pins the SDK declaration and facade
+  hashes to the report's source inputs. The runner can plan these deployments.
+  Building the guest application packages, exercising V8 and Node and CPython
+  in the physical lab, and producing the ledgers remain open.
 
 ## Risks
 
