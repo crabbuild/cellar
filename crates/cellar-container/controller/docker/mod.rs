@@ -10,6 +10,7 @@ mod journal;
 #[cfg(test)]
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
+mod relay;
 mod session;
 mod submission;
 mod work;
@@ -53,10 +54,8 @@ pub(super) fn validate_parameters(
     operation: crate::Operation,
     input: &serde_json::Value,
 ) -> Result<()> {
-    // Exec opens a provider session for the native adapter. Named sessions do
-    // not advertise it because they have no session-call path.
     ensure!(
-        OPERATIONS.contains(&operation) || operation == crate::Operation::Exec,
+        OPERATIONS.contains(&operation) || super::protocol::session(operation),
         cellar::sdk::consensus::CommandFailure::UnsupportedCapability
     );
     if operation == crate::Operation::Start {

@@ -34,6 +34,8 @@ pub struct Fixture {
     /// One deployed application declaration, independent of each voter label.
     pub configuration: Option<cellar::engine_api::WorkerConfigOptions>,
     pub services: Vec<(String, String, Option<String>)>,
+    /// Worker Loader bindings of the deployed application.
+    pub loaders: Vec<String>,
     pub assets: Option<cellar::assets::AssetResolver>,
     pub crons: Vec<String>,
     pub event_streams: Vec<cellar::sdk::event_stream::Definition>,
@@ -227,6 +229,7 @@ impl Fixture {
             application,
             configuration: None,
             services: Vec::new(),
+            loaders: Vec::new(),
             assets: None,
             crons: Vec::new(),
             event_streams: Vec::new(),
@@ -262,6 +265,7 @@ impl Fixture {
             Frontend {
                 options: self.configuration.clone(),
                 services: self.services.clone(),
+                loaders: self.loaders.clone(),
                 assets: self.assets.clone(),
                 crons: self.crons.clone(),
                 event_streams: self.event_streams.clone(),
@@ -577,6 +581,7 @@ pub async fn start_node_with_filesystem(
 struct Frontend {
     assets: Option<cellar::assets::AssetResolver>,
     services: Vec<(String, String, Option<String>)>,
+    loaders: Vec<String>,
     options: Option<cellar::engine_api::WorkerConfigOptions>,
     crons: Vec<String>,
     event_streams: Vec<cellar::sdk::event_stream::Definition>,
@@ -598,6 +603,7 @@ async fn start_configured_node(
 ) -> Result<Node> {
     let Frontend {
         services: service_bindings,
+        loaders,
         assets,
         options,
         crons,
@@ -668,6 +674,7 @@ async fn start_configured_node(
     graph.primary.asset_binding = assets.as_ref().map(|_| "ASSETS".into());
     graph.primary.assets = assets;
     graph.primary.services = service_bindings;
+    graph.primary.loader_bindings = loaders;
     graph.primary.crons = crons;
     graph.primary.event_streams = event_streams;
     if let Some(options) = options {

@@ -88,6 +88,103 @@ overflow checks and no debuginfo, with Rust 1.98.1.
 Not run: Python, process kills, owner partitions, Axum ingress on real
 RustFS, Linux, CI and the CG17-08 lifecycle matrix.
 
+### CG-17 shared-group Worker Loader, auxiliary increment 3
+
+Source: commit `99f1b6088` of [#263](https://github.com/crabbuild/cellar/pull/263):
+the increment's commit `56cda4e4f`, a merge of main `61cbc1aee` and the
+refusal-test fix below. The branch then merged main `cf08a4c92` (#253, #259
+and #261), which touches none of this increment's files; the merged tree
+type-checks and passes formatting, layout, docs, catalog and tool tests.
+This delivers increment 3 of the [auxiliary API design](auxiliary-apis.md#increment-3-worker-loader).
+**It is a component delivery toward formal case 12, not acceptance of that
+case or of any family.**
+
+- Deployment validation admits a deployment's `worker_loaders` bindings for
+  shared classes. Names are checked against the class's other bindings and
+  vars, and the sorted names join the configuration digest; a configuration
+  without loaders keeps its digest.
+- `Context::loader` works in shared-group cells. The cell's shared activation
+  owns the loader, created on first use; its loaded workers retire with the
+  activation, and a new activation loads again.
+- A load's code callback runs as joined invocation work, with the writer and
+  Storage. The worker is admitted and started as owned I/O after the source
+  proof of every preceding write, including the callback's.
+- Loaded-worker fetch, fetch with tail and RPC run as owned I/O after the
+  source proof, like service bindings: requests within the checkpoint bound
+  (streamed bodies are read first), responses and RPC results within the
+  result bound, and the original deadline. `rpc_with_signal` passes its signal
+  into the owned I/O; ending a call cancels the loaded event.
+- Environment and outbound service fetchers route through the generation that
+  serves the invocation's own service bindings (`Context::service_generation`,
+  shared with `Context::service`).
+- Fleet behavior is unchanged; its loaded fetch and RPC share the new call
+  helpers. `application/loader.rs` moved to `application/loader/mod.rs`.
+
+The adapter refusal test in `native_raft_host` stopped at its oversized
+variable case: that variable was 64 KiB, under the 256-KiB configuration bound
+that [#207](https://github.com/crabbuild/cellar/pull/207) set, so the case
+was admitted on main as well and the later cases, including the new Worker
+Loader case, never ran. The variable now exceeds the bound.
+
+**Results** at `99f1b6088`, with Rust 1.98.1 and non-incremental builds. The
+RF3 executable used CI's test settings (opt-level 1, debug assertions,
+overflow checks, no debuginfo). The lab lock was held from 01:13:04Z to
+01:18:07Z at host load 4.1–6.5, with the owned Colima profile
+`cellar-multi-raft-aux` and one RustFS backend
+(`ghcr.io/rustfs/rustfs@sha256:bffcab0c9d64…`), stopped after the run.
+
+| Check at `99f1b6088` | Executable SHA-256 | Result |
+| --- | --- | --- |
+| RF3 `shared_worker_loads_and_calls_are_owned_io_of_the_activation` (new) | `db325082e696…` | **PASS: 4/4**, 68.2 s |
+| RF3 `ordinary_http_services_and_generated_rpc_use_shared_quorum` | `db325082e696…` | **PASS: 4/4**, 56.0 s |
+| `shared-worker-loader` RustFS campaign: the two tests' RustFS variants | `db325082e696…` | **PASSED** (record `45517a874ff7…`): loader 4/4 in 75.2 s, HTTP/service/RPC 4/4 in 67.2 s |
+| `cellar` library unit tests, serial, including the new loader admission test | — | **PASS: 1,551/1,551**, 2 skipped, 164.2 s |
+| Fleet `native_loader`, `native_loader_policy`, `native_egress`, `native_loopback`, `native_domains`, `native_sockets`, `native_websocket_opening` | — | **PASS: 31/31** |
+| `native_raft_host`, after the refusal-test fix | — | **PASS: 15/15**; before it, 14/15, with the refusal test failing at its oversized-variable case |
+| Strict Clippy, all features (`-D warnings --force-warn dead_code`): library, test-profile library, and `native_cell_groups_primitives`, `native_raft_host`, `native_loader` | — | **PASS**; only force-warned dead code already on main, none in changed files |
+| `cargo format --check`, `cargo check-layout` | — | **PASS**, 2,625 files |
+| Native dependency guard, docs check, coverage catalog, `tools/multi-raft` tests | — | **PASS**; 147 documents; 18 entries, 2,249 symbols, 2,795 unclassified exports, 4,872 required cells; 249 tests, 1 skipped |
+
+The new RF3 test covers, in both image modes and both durability minima:
+
+- a named load whose callback writes Storage, its environment and entrypoint
+  properties, and its reuse by a later invocation of the same activation;
+- fetch, fetch with tail, RPC and a streamed request body;
+- a request over the checkpoint bound, refused before loaded code runs, and a
+  response and an RPC result over the result bound;
+- an abort that ends a parked loaded RPC and cancels its event;
+- disposal, which releases the loaded application before the next load;
+- two leader moves: each new activation loads again, and the first leader's
+  retired activation releases its loaded worker;
+- at the S3 minimum, an archive outage that refuses before a load starts or a
+  call reaches loaded code;
+- after node shutdown, the release of every loaded application.
+
+**Earlier runs at `56cda4e4f`**, before main's #255, #258 and #260 were
+merged. All used the executable `7c37e279f8cb…`, built with the harness's
+test profile, and the owned Colima profile `cellar-multi-raft-aux`.
+
+- The lock session from 21:10:28Z to 21:14:15Z ran no test. A paused build of
+  this agent held the checkout's build directory, and the preceding rebase
+  had made the qualification build stale; the session released the lock to
+  rebuild outside it.
+- The session from 21:19:11Z to 21:25:02Z, at host load 10.9–14.7: native RF3
+  `shared_worker_loads_and_calls_are_owned_io_of_the_activation` **PASS 4/4**
+  in 68.9 s and `ordinary_http_services_and_generated_rpc_use_shared_quorum`
+  **PASS 4/4** in 59.3 s. The `shared-worker-loader` RustFS campaign
+  **FAILED** (record `844450a0f597…`): the loader case passed 4/4 in 89.5 s,
+  but the HTTP/service/RPC case **failed** in its extents/S3 configuration,
+  where a retained typed command (sequence 7) exceeded its 5-s deadline with
+  an ambiguous `Runtime(DeadlineExceeded)`. Its other three configurations
+  passed. The case's voter disks were retained.
+- The session from 21:25:50Z to 21:29:43Z, at load 8.3–10.8, reran that
+  campaign: **PASSED** (record `4d507c62874a…`), the loader case in 93.9 s
+  and the HTTP/service/RPC case in 84.1 s.
+
+This increment changes the HTTP/service path only by extracting
+`Context::service_generation` from `Context::service`; the failed
+configuration passed natively and in the rerun, and is recorded as a failure.
+
 ### CG-17 primitive runner and development platform
 
 The second [runner increment](primitive-runner.md#development-status) adds the
@@ -96,41 +193,44 @@ planner, plans and contexts, the development platform,
 `primitives_sql_sessions_kv_ttl_and_revision_conditions`. **Development runs
 are never evidence; no CG-17 cell has evidence.**
 
-Source: commit `1ae73e65d` of this branch, based on main `cc89421a0`, with a
-clean tree. Development runs on this Mac, one execution at a time under the
-shared lab lock:
+Source: commit `32305e839` of [#259](https://github.com/crabbuild/cellar/pull/259),
+its head after merging main `61cbc1aee`, with a clean tree. Development runs
+on this Mac, one execution at a time under the shared lab lock:
 
 - The planner reproduces the design's counts: 1,736 executions for the 4,872
   current cells. `sql-binding` under `retry` is 16 executions of 48 cells,
   managed namespaces first.
-- All 16 planned executions ran: 13 passed at their first attempt and 3 at
-  a rerun. In every passing attempt the case exited 0, every voter exited 0
+- All 16 planned executions ran: 14 passed at their first attempt and 2 at a
+  rerun. In every passing attempt the case exited 0, every voter exited 0
   after a joined stop, and `check-run --development` passed its three cells,
   each with 55 ledger records, two RF3 groups and six fault events. That
   covers all 48 cells; without `--development`, `check-run` refuses each one
-  as evidence. Passing quorum executions took 71–116 s and S3 executions
-  235–434 s, while other sessions' builds shared the Mac (load average 6–18 on
-  12 cores).
-- The three failed first attempts are kept. In each, an `sdk` probe command
-  never resolved: every same-identity resend for the driver's one-minute
-  window answered `Uncertain` (`mmq1`, `session`) or was refused
-  `Unavailable` (`ueq1`, `errors`; `ums1`, `migrations`).
-- The full run before it, from the parent commit's code without the
-  classifier fix, passed 14 of 16 executions. Reruns of its two failures passed, and all their
-  directories are kept. In `mes1` (managed, extents, S3, occupancy 1) the
-  `sdk` `read_only` probe command failed `Unavailable`, and every
-  same-identity resend for the next minute returned `Uncertain`, because the
-  probe cell retained the unfinished invocation. In `ueq2` (unmanaged,
-  extents, quorum, occupancy 2) the `sdk` `session` command's update
-  committed, but the command reported a typed `SQL_ERROR`, so `check-run`
-  refused that cell's ledger. A state read in `mms1` showed the cause: the
-  example reported a failed binding call (`NotLeader`, ambiguous) as a typed
-  SQL refusal, because it did not match `CellBindingCallError`. The example
-  now reports every failed binding call as unresolved.
-- Earlier development attempts are kept beside these. They found managed cold
-  boots that conflicted on the fleet root when started together, five-second
-  budgets too short for S3 probe commands and a dispatch failure observed as
-  SQL error data, which the runner and application now handle. They also found
+  as evidence. Passing quorum executions took 73–139 s and S3 executions
+  214–412 s, on a Mac that other sessions' builds and VMs kept swapping.
+- Both failed first attempts (`mmq1`, `mmq2`) are kept. Each stopped before
+  its case: while all three voters stalled, publishing a first group returned
+  an unavailable or unconfirmed fleet state, and the first voter refused
+  startup instead of reconciling the request.
+- Earlier runs are kept beside these. The full run from #259's commit
+  `1ae73e65d` (main `cc89421a0`) passed all 16 executions, 3 of them at a
+  rerun. In each failed first attempt an `sdk` probe command never resolved:
+  every same-identity resend for the driver's one-minute window answered
+  `Uncertain` or was refused `Unavailable`. A four-execution smoke run of an
+  intermediate rebase passed one execution; the others stopped before their
+  case on an unconfirmed catalog write or an expired node lease while swap was
+  nearly exhausted.
+- The full run before those, without the classifier fix, passed 14 of 16
+  executions, and reruns of both failures passed. In `mes1` the probe cell
+  retained an unfinished invocation. In `ueq2` the `sdk` `session` command's
+  update committed, but the command reported a typed `SQL_ERROR`, so
+  `check-run` refused that cell's ledger. A state read in `mms1` showed the
+  cause: the example reported a failed binding call (`NotLeader`, ambiguous)
+  as a typed SQL refusal, because it did not match `CellBindingCallError`. The
+  example now reports every failed binding call as unresolved.
+- Development attempts before those found managed cold boots that conflicted
+  on the fleet root when started together, five-second budgets too short for
+  S3 probe commands and a dispatch failure observed as SQL error data, which
+  the runner and application now handle. They also found
   `RaftFleetControl::connect` refusing S3-minimum namespaces, which the voter
   avoids by opening its declared namespaces directly.
 
@@ -27322,3 +27422,131 @@ and 4.
   a backend-owned relay in the container's namespace or a private network only
   the backend routes. Then `Port::wait_ready`, a receipted `Port::fetch` and
   TCP/WebSocket sessions can reuse this session call, custody and windows.
+
+## CG-17 container sessions increment 2: ports — 2026-12-02
+
+Source: `9cec57512` of #264, stacked on #253 at `c7ef960db`, which merges main at
+`1e68dc242`. It implements part of
+[increment 2 of the container session design](container-sessions.md#increment-2-ports)
+on the `docker-exec` profile, toward
+[formal case 11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing):
+a fenced path to container ports, `Port::wait_ready` and a receipted
+`Port::fetch`. It accepts no formal case and no part of the Container family.
+`Port::connect`, `connect_websocket`, `upgrade_websocket` and the
+`intercept_*` methods still refuse before any effect.
+
+### Delivered
+
+- **Fenced path.** A relay inside the container's network namespace,
+  `/bin/busybox nc 127.0.0.1 <port>`, started through Engine exec. Its stdin and
+  stdout travel on the backend's own exec stream. The design's
+  [Ports](container-sessions.md#ports) section records why the private-network
+  option was not taken. Without `/bin/busybox`, port calls refuse with
+  `UnsupportedCapability` before any effect.
+- **`Port::wait_ready`.** One `Inspect` observation. It reads the namespace's
+  TCP socket tables until a listener appears, without connecting to the
+  application or starting a stopped container.
+- **`Port::fetch`.** One `Execute` mutation with a receipt: one HTTP/1.1
+  exchange through the relay.
+  - Redirects are returned without being followed.
+  - Response headers and body are bounded by `max_body_bytes` together.
+  - The exchange ends 500 ms before the operation's deadline, so every outcome
+    is recorded, and a lost reply reconciles without a resend.
+- **Admission.** Adapters without sessions still refuse `port` before any
+  effect, and named provider sessions advertise neither operation. The
+  provider-profile test covers `WaitPort` and `Fetch`. The inventory needs no
+  new owner or symbol: `check-catalog` reports 18 entries and 2,259 symbols.
+
+### Connections were not delivered
+
+The brief also asked for TCP and WebSocket port sessions. Run 1 below
+implemented `Port::connect` as a session of the relay: a `Connect` opening as
+one `Execute` mutation, with the socket's bytes on the session's stdout and
+stdin, through a host-TCP `attach_in` path shared with the dial.
+
+Every configuration failed at the first `Port::connect` with
+`UnsupportedCapability`. `Port::connect` returns the ordinary `Socket`, and
+`Context::check_turn` refuses every socket operation in a shared-group cell:
+TCP sockets have no shared-group owner until
+[auxiliary increment 4](auxiliary-apis.md#contract).
+
+That code was removed in `9cec57512` rather than shipped as an unreachable
+provider path. `connect_websocket` also needs the WebSocket host to accept a
+provider stream. `upgrade_websocket` needs a lifetime decision, since its
+socket outlives the invocation while provider custody does not.
+
+### Real Docker runs
+
+- **Host.** One host-native RF3 process on the shared 12-CPU Mac, which was
+  swapping. The default Colima profile: 2 CPUs, 2 GiB, aarch64, Docker 29.5.2.
+- **Image.** The same Alpine 3.18.12 minirootfs scaffold as increment 1,
+  re-imported from its retained layer after checking the layer digest. Its
+  busybox has `nc` with `-l -k -e` and no HTTP server.
+- **Store and leader stop.** The fixtures' in-memory catalog store, not RustFS.
+  Stopping the leader's node in process stands in for SIGKILL.
+- **Builds.** Test builds were non-incremental. The incremental `verify_ich`
+  crash in `cellar` that #256 records recurred twice on #253's merge of main.
+
+`docker_ports_relay_fence_and_reconcile_fetches` drives normal SDK calls in
+both image modes and both minima. Inside the container, `nc -lk -e` serves a
+script that records each request by target. Per configuration it checks:
+
+- `wait_ready` on the server, and a closed port reported not ready at its
+  timeout;
+- that `fetch` returns `200 hello`;
+- that a `302` comes back with its `Location`, not followed: its target saw no
+  request;
+- that a same-ID controller retry and a backend duplicate return the original
+  fetch receipt, and that the application saw each first request once;
+- after a leader transfer and after a leader stop:
+  - the successor's first fenced call revokes the old claim;
+  - `docker top` at each revocation, before activation, shows only the
+    scaffold;
+  - the server stopped;
+  - an old-claim fetch with a new operation ID is refused with `StaleClaim`
+    through both the controller and the backend;
+- serving and fetching again under the higher claim;
+- that a lost fetch reply leaves the fetch pending, that the next invocation
+  reconciles it from the backend's receipt, and that the application saw the
+  request exactly once.
+
+| Run | Result |
+| --- | --- |
+| 1, merged tree `e37cf43eb` with TCP sessions | The port suite failed in all four configurations at the TCP step, after `Start`, `Serve` and the fetches passed: `Port::connect` returned `UnsupportedCapability` from the socket layer. The same run passed the exec-session suite on the generalized observer (93.7 s), the refusal suite (28.7 s) and the three `docker_backend_*` regressions. |
+| 2, on `9cec57512` | All six passed in 211.2 s. The port suite passed all four configurations in 70.3 s. The exec-session suite, now sharing the observer and driver, passed in 95.3 s. The refusal suite passed in 32.4 s, and the `docker_backend_*` regressions passed. |
+
+Both runs held the lab lock. Each removed its owned containers and volumes and
+the imported scaffold image afterwards.
+
+### Other checks on `9cec57512`
+
+- `cellar-container --lib`: 63 of 63, including the four relay tests.
+  - Relay framing.
+  - Socket-table parsing.
+  - An exchange that returns a redirect and the request head it sent.
+  - Exchanges recorded as `oversized`, `transport` and `timeout`.
+  - Nextest marked the unrelated `journal::tests::failed_sync_refuses_snapshot_reads_and_queued_writers`
+    leaky.
+- `native_containers` 9 of 9, `native_execution_controller` 24 of 24, and the
+  non-ignored `native_cell_groups_docker` tests 6 of 6.
+- Strict Clippy (`-D warnings --force-warn dead_code`) for
+  `cellar-container --all-targets` and for the `cellar` library with
+  `native_cell_groups_docker`, `native_containers` and
+  `native_execution_controller`.
+- `cargo format --check`, `cargo check-layout`,
+  `tools/check_native_dependencies.py`, `tools/docs/check.py` and
+  `check-catalog`.
+
+### Not run or not closed
+
+- TCP and WebSocket port sessions: they wait on a shared-group socket owner
+  and a WebSocket transport seam, and `upgrade_websocket` on a lifetime
+  decision.
+- Custody at the opening deadline applies to sessions. `fetch` and
+  `wait_ready` are single bounded operations, so the port suite has no
+  deadline oracle.
+- The `relay` refusal for an image without busybox, and the `oversized`,
+  `timeout` and `transport` fetch outcomes, have unit coverage only.
+- Independent voters, a real SIGKILL, RustFS, the remote TLS controller under
+  RF3, Linux CI, the CG17-08 lifecycle matrix and
+  `primitive_coverage.py audit-exports`.
