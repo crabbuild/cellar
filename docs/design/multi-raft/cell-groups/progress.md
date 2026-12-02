@@ -78,6 +78,61 @@ shared lab lock:
   `RaftFleetControl::connect` refusing S3-minimum namespaces, which the voter
   avoids by opening its declared namespaces directly.
 
+### CG-17 shared-group WebSocket sessions, increment 4
+
+This follow-up implements increment 4 of the
+[session design](websocket-sessions.md): the
+[node-level prober](websocket-sessions.md#node-level-prober), and resolution of
+unknown event outcomes by command identity. **It is a component delivery, not
+acceptance of formal case 10 or of the WebSocket family.**
+
+- Each leader process indexes the cells it leads that have sessions, per
+  owner, under the leader term that read the rows. Every 10 seconds it sends
+  each indexed owner a `Renew` control exchange without a command. A renewal
+  adopts the term, renews the owner's lease and reports held ids and
+  auto-response times. It never resolves a pending batch, revokes an unlisted
+  transport or changes the pair.
+- A missing id, a replaced owner process or a failed renewal submits a
+  session-free lease event, which arms the cell's lease work for now. A renewal
+  this process could not send, for lack of transport capacity or while
+  closing, wakes nothing.
+- The lease command runs every 60 seconds, every 10 seconds while an owner has
+  failed probes, and at once on a lease event. Owners keep a 90-second lease.
+  An owner receiving a session open also receives the replicated pair.
+- A session event whose outcome is unknown, or that a leadership or readiness
+  refusal proved uncommitted, is retried under its original command identity
+  and input until its original deadline. An earlier ambiguous attempt keeps the
+  final error ambiguous. Overload still closes the session.
+- `tools/multi-raft/cell_groups.py --suite shared-websockets` runs the RustFS
+  function against an owned backend.
+
+Results at source `e98366df4`, local only. The RF3 builds use CI's test
+settings: opt-level 1, debug assertions, overflow checks and no debuginfo, with
+Rust 1.98.1. Host load from other agents' builds was 13–17 when the RF3 run
+started and 8–15 when it ended.
+
+| Check | Result |
+| --- | --- |
+| `cellar` library type-check, all features | **PASS** |
+| Affected unit tests: owner renewals, renewal and probe wire, lease event codec, renewal verdicts, event retry classification, failure records and the existing session tests | **PASS**: 41/41 and 6/6 in two filtered runs |
+| Strict Clippy (`-D warnings --force-warn dead_code`) on the library, its unit tests and `native_cell_groups_primitives` | **PASS**, with no warnings in changed files |
+| `cargo format --check`, `cargo check-layout`, native dependency guard, docs check, coverage catalog, `tools/multi-raft` tests (48) | **PASS** |
+| RF3 `shared_group_websocket_sessions_survive_leader_moves` (native ingress) | **PASS: 4/4** (both image modes, Quorum and S3), 225.4 s |
+| RF3 `axum_shared_group_websocket_sessions_survive_leader_moves` (Axum ingress) | **PASS: 4/4**, 218.8 s |
+| `rustfs_shared_group_websocket_sessions_survive_leader_moves` through `cell_groups.py --suite shared-websockets` | **PASS: 4/4**, 217.5 s, against an owned loopback RustFS (pinned image `sha256:bffcab0c9d64…`, one CPU and 2 GiB) in a dedicated Colima VM; record status PASSED |
+
+The RF3 scenario now requires two consecutive renewal reports of owners'
+auto-response times, each within 20 seconds of its ping, after the leader move.
+An auto-response invokes nothing, so only a renewal or a lease probe can carry a
+remote owner's time, and the 60-second lease command cannot produce both. A
+stopped owner's session still receives its 1006 close callback within the
+fixture's 90-second budget.
+
+Stale-term refusal of renewals is covered by the owner state machine's unit
+tests only. Owner partitions, independent voter processes, the JavaScript and
+Python paths (neither adapter can declare a `RaftClass`), the CG17-08 lifecycle
+matrix and the coverage ledger remain open.
+
 ### CG-17 shared-group abort timers and streams, auxiliary increment 2
 
 Source: commit `25b3d533b` of [#256](https://github.com/crabbuild/cellar/pull/256),
@@ -171,12 +226,43 @@ Failed and superseded development runs, retained in this record:
 - Those development runs did not hold the lab lock, while another agent's lab
   run held it; only the table above records qualification.
 
-Not run: the RustFS variants of the six RF3 tests. This agent had no owned
-RustFS backend, and provisioning one would have held the shared lab during the
-coordinator's scheduled RustFS run. Linux, CI, the complete primitives target
-and the CG17-08 lifecycle matrix also did not run. Parked RF3 coverage exists
-for the HTTP fetch and binding RPC abort paths only; abort listeners that run
-while the writer is parked are covered by design, not by a test.
+**Real RustFS.** The six tests' RustFS variants ran as the
+`auxiliary-streams` suite of `tools/multi-raft/cell_groups.py`, added in
+`5cbacb325` with its CI test profile, `--show-output` and `--keep-going`. That
+commit also decides `--show-output` once per case: libtest exits 101 on a
+repeated flag, which a named binding case in a show-output suite received,
+and which already broke the `binding-settlement` suite's named binding case.
+The campaign fixture now refuses a repeated flag.
+
+The run held the lab lock from 20:45:57Z to 20:56:59Z, at host load 5.6 at
+the campaign's start and 9.4 at its end. It used an owned Colima profile,
+`cellar-multi-raft-aux` (3 CPUs, 6 GiB, 20 GiB disk, aarch64, kernel
+6.8.0-117, Docker 29.5.2), with `COLIMA_HOME` at
+`/Volumes/Workspace/crabbuild-target/caux/c`: the first attempt, at
+`caux/colima-home`, failed before creating the VM because Lima's SSH socket
+path reached 113 characters, over the 104-character Unix socket limit. One
+RustFS backend (`ghcr.io/rustfs/rustfs@sha256:bffcab0c9d64…`, 1 CPU and
+2 GiB) was prepared and probed, then stopped with the VM after the run. The
+campaign ran with `--keep-going` at source `5cbacb325`, #256's final head,
+squash-merged as `c1b151f5d`, from the executable built with the harness's
+test profile.
+
+| RustFS case at `5cbacb325` | Executable SHA-256 | Result |
+| --- | --- | --- |
+| `rustfs_shared_abort_timers_and_streams_stay_inside_their_invocation` | `6ce3d42d96ed…` | **PASS: 4/4**, 208.3 s |
+| `rustfs_shared_critical_sections_and_html_rewriting_hold_the_cell_writer` | `6ce3d42d96ed…` | **PASS: 4/4**, 43.6 s |
+| `rustfs_ordinary_cell_fetch_retains_http_response_and_child_identity` | `6ce3d42d96ed…` | **PASS: 4/4**, 60.0 s |
+| `rustfs_ordinary_named_cell_bindings_use_shared_group_quorum` | `6ce3d42d96ed…` | **PASS: 4/4**, 85.9 s, four binding evidence records |
+| `rustfs_ordinary_http_services_and_generated_rpc_use_shared_quorum` | `6ce3d42d96ed…` | **PASS: 4/4**, 73.2 s |
+| `rustfs_ordinary_cache_and_response_bodies_use_shared_quorum` | `6ce3d42d96ed…` | **PASS: 4/4**, 44.9 s, four cache profiles |
+
+The campaign record (`record.json`, SHA-256 `78b3434dcd00…`) has status
+`PASSED`, six passed and no failed cases.
+
+Not run: Linux, CI, the complete primitives target and the CG17-08 lifecycle
+matrix. Parked RF3 coverage exists for the HTTP fetch and binding RPC abort
+paths only; abort listeners that run while the writer is parked are covered by
+design, not by a test.
 
 ### CG-17 shared-group WebSocket sessions, increment 3
 

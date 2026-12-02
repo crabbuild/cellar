@@ -1504,7 +1504,8 @@
       ],
       "owners": [
         "crates/cellar/application/websocket.rs",
-        "crates/cellar/application/websocket_shared.rs",
+        "crates/cellar/application/websocket_shared/mod.rs",
+        "crates/cellar/application/websocket_shared/prober.rs",
         "crates/cellar/storage/sqlite/websocket_sessions.rs",
         "crates/cellar/transport/websocket/shared.rs",
         "crates/cellar/application/consensus/native_websocket.rs",

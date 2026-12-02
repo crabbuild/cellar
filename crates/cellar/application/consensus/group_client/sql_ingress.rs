@@ -615,6 +615,9 @@ impl RaftCells {
             let selected = Mutex::new(None);
             let command = Mutex::new(None);
             let submitted = std::sync::atomic::AtomicBool::new(false);
+            // An earlier ambiguous attempt of this command; a later definite
+            // refusal of the same identity cannot erase it.
+            let uncertain = std::sync::atomic::AtomicBool::new(false);
             let enrollment_pending = std::sync::atomic::AtomicBool::new(false);
             let enrollment_ambiguous = std::sync::atomic::AtomicBool::new(false);
             let started = owner.handle.domain.mono_ms()?;
@@ -910,11 +913,32 @@ impl RaftCells {
                             if !observed.consumed_other(id.sequence(), fingerprint) {
                                 return Err(dispatch_failure(error, attempt, dispatch_budget_ms));
                             }
+                            // Another command holds this sequence, so no
+                            // earlier attempt of this identity can commit.
                             submitted.store(false, Ordering::Release);
+                            uncertain.store(false, Ordering::Release);
                             *command.lock().unwrap() = Some(CommandId::new(
                                 sql_ingress_identity::client(),
                                 observed.next,
                             )?);
+                        }
+                        // A session's next frame waits for this event's outcome.
+                        // Retrying the same identity and input returns the
+                        // original receipt if the event committed and runs it
+                        // once otherwise, so a leader move need not close the
+                        // session. An outcome still unknown at the original
+                        // deadline is returned as ambiguous.
+                        Err(error) if websocket && retry_event(&error) => {
+                            if error.ambiguous {
+                                uncertain.store(true, Ordering::Release);
+                            }
+                            let retry_at = owner.handle.domain.mono_ms()?.saturating_add(
+                                owner.handle.core.controller.limits().retry_interval_ms,
+                            );
+                            if retry_at >= deadline {
+                                return Err(dispatch_failure(error, attempt, dispatch_budget_ms));
+                            }
+                            owner.handle.domain.sleep_until(retry_at)?.await;
                         }
                         Err(error) => {
                             return Err(dispatch_failure(error, attempt, dispatch_budget_ms))
@@ -1031,7 +1055,7 @@ impl RaftCells {
                 let ambiguous = cause.downcast_ref::<Arc<CellCommandError>>().map_or_else(
                     || submitted.load(Ordering::Acquire),
                     |error| error.ambiguous,
-                );
+                ) || uncertain.load(Ordering::Acquire);
                 CallError {
                     command,
                     target: selected.into_inner().unwrap(),
@@ -1150,6 +1174,21 @@ fn dispatch_failure(error: Arc<CellCommandError>, attempt: u64, budget_ms: u128)
     anyhow::Error::from(error).context(message)
 }
 
+/// Whether a failed session event may be retried under its identity: its
+/// outcome is unknown, or a leadership or readiness refusal proves that this
+/// attempt did not commit. Overload still fails, so a session is shed.
+fn retry_event(error: &CellCommandError) -> bool {
+    error.ambiguous
+        || matches!(
+            error.cause.as_ref(),
+            CellDispatchError::Runtime(RuntimeError::NotLeader)
+        )
+        || matches!(
+            error.cause.refusal(),
+            Some(super::super::CommandFailure::Unavailable)
+        )
+}
+
 pub(super) fn retry_unsubmitted_enrollment(error: &CellEnrollmentError) -> bool {
     !error.ambiguous
         && matches!(
@@ -1203,6 +1242,44 @@ mod tests {
             )),
         };
         assert!(!retry_unsubmitted_enrollment(&error));
+        Ok(())
+    }
+
+    #[test]
+    fn session_events_retry_their_identity_only_while_the_outcome_can_resolve() -> anyhow::Result<()>
+    {
+        use super::super::super::CommandFailure;
+        let error = |ambiguous: bool, cause: CellDispatchError| -> anyhow::Result<_> {
+            Ok(CellCommandError {
+                command: CommandId::new(sql_ingress_identity::client(), 7)?,
+                ambiguous,
+                cause: Box::new(cause),
+            })
+        };
+        let refused = |failure| {
+            CellDispatchError::Execution(crate::raft::execution::ExecutionError::Refused(failure))
+        };
+        for (cause, retry) in [
+            (CellDispatchError::Runtime(RuntimeError::NotLeader), true),
+            (CellDispatchError::Runtime(RuntimeError::NotReady), true),
+            (refused(CommandFailure::Unavailable), true),
+            (CellDispatchError::Runtime(RuntimeError::Overloaded), false),
+            (refused(CommandFailure::Overloaded), false),
+            (refused(CommandFailure::UnsupportedCapability), false),
+            (
+                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
+                false,
+            ),
+        ] {
+            assert_eq!(retry_event(&error(false, cause)?), retry);
+        }
+        assert!(
+            retry_event(&error(
+                true,
+                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)
+            )?),
+            "an unknown outcome is resolved by its own identity"
+        );
         Ok(())
     }
 

@@ -123,6 +123,7 @@ pub struct HostServices {
     events: Arc<crate::application::event_stream::service::Service>,
     wake_entry: crate::wake_entry::WakeEntryService,
     websockets: crate::ws_registry::WebSocketService,
+    websocket_prober: Arc<crate::application::websocket_shared::Prober>,
     http_streams: Arc<crate::http_streams::HttpStreamService>,
     metrics: MetricsBackend,
     #[cfg(all(test, cellar_internal_tests))]
@@ -215,6 +216,7 @@ impl HostServices {
             events: Arc::new(crate::application::event_stream::service::Service::default()),
             wake_entry: crate::wake_entry::WakeEntryService::default(),
             websockets: crate::ws_registry::WebSocketService::default(),
+            websocket_prober: Arc::default(),
             http_streams: Arc::new(crate::http_streams::HttpStreamService::default()),
             metrics: MetricsBackend::Production(Mutex::new(ProcessLoadSampler::default())),
             #[cfg(all(test, cellar_internal_tests))]
@@ -254,6 +256,7 @@ impl HostServices {
             events: Arc::new(crate::application::event_stream::service::Service::default()),
             wake_entry: crate::wake_entry::WakeEntryService::default(),
             websockets: crate::ws_registry::WebSocketService::default(),
+            websocket_prober: Arc::default(),
             http_streams: Arc::new(crate::http_streams::HttpStreamService::default()),
             metrics: MetricsBackend::Scripted(Mutex::new(HostMetricsSample::default())),
             #[cfg(all(test, cellar_internal_tests))]
@@ -759,6 +762,12 @@ impl HostServices {
 
     pub(crate) fn websockets(&self) -> &crate::ws_registry::WebSocketService {
         &self.websockets
+    }
+
+    /// This execution domain's renewal index for the shared-group sessions
+    /// of the cells it leads.
+    pub(crate) fn websocket_prober(&self) -> Arc<crate::application::websocket_shared::Prober> {
+        self.websocket_prober.clone()
     }
 
     pub(crate) fn http_streams(&self) -> Arc<crate::http_streams::HttpStreamService> {
