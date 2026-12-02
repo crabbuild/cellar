@@ -8,204 +8,137 @@ use super::transport::TransportError;
 use super::transport_frame::{FrameHead, PREFIX};
 use super::transport_options::TransportOptions;
 use crate::application::consensus::{
-    CommandFailure, OperationContract, OperationKind, QueryConsistency, QueryOptions, QueryResult,
-    QueryRouting, StaleReadPolicy, VersionKeys, VersionToken,
+    CommandFailure, OperationContract, OperationKind, VersionKeys,
 };
 use crate::peer_auth::PeerAuth;
-use cellar_logic::consensus::{GroupScope, MemberId};
+use cellar_logic::consensus::{Durability, MemberId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
 
-pub(super) const EXPORT_LABEL: &[u8] = b"EXPORTER-cellar-raft-query-1";
-const REQUEST: &[u8] = b"cellar-raft-query-request-1";
-const RESPONSE: &[u8] = b"cellar-raft-query-response-1";
-const MAX_TOKEN: usize = 1878;
+#[path = "leader_advice_wire.rs"]
+pub(super) mod advice;
+#[path = "binding_cell_wire.rs"]
+pub(super) mod binding;
+#[path = "query_cell_wire.rs"]
+pub(super) mod cell;
+#[path = "command_cell_wire.rs"]
+pub(super) mod command;
+#[path = "enrollment_cell_wire.rs"]
+pub(super) mod enrollment;
+#[path = "name_cell_wire.rs"]
+pub(super) mod name;
+#[path = "receipt_cell_wire.rs"]
+pub(super) mod receipt;
 
-pub(super) struct QueryCall {
-    pub contract: OperationContract,
-    pub input: Vec<u8>,
-    pub options: QueryOptions,
-}
-
-impl QueryCall {
-    pub fn encode(&self, limit: usize) -> Result<Vec<u8>, TransportError> {
-        if self.contract.kind != OperationKind::Query
-            || self.contract.operation.is_empty()
-            || self.contract.operation.len() > 128
-            || self.contract.operation.chars().any(char::is_control)
-            || self.options.timeout.as_millis() == 0
-            || self.options.timeout > Duration::from_secs(3600)
-            || !matches!(self.options.routing, QueryRouting::Local)
-        {
-            return Err(TransportError::Protocol);
-        }
-        let mut body = b"CLRQRQ01".to_vec();
-        string(&mut body, &self.contract.operation)?;
-        body.extend_from_slice(&self.contract.digest);
-        match &self.options.consistency {
-            QueryConsistency::Stale => body.push(0),
-            QueryConsistency::AtLeast(token) => {
-                body.push(1);
-                string(&mut body, token.as_str())?;
-            }
-            QueryConsistency::Linearizable => body.push(2),
-        }
-        body.push(match self.options.stale_policy {
-            StaleReadPolicy::RecentSource => 0,
-            StaleReadPolicy::DisconnectedHistorical => 1,
-        });
-        body.extend_from_slice(&(self.options.timeout.as_millis() as u64).to_be_bytes());
-        let length = u32::try_from(self.input.len()).map_err(|_| TransportError::Limit)?;
-        if body
-            .len()
-            .checked_add(4)
-            .and_then(|n| n.checked_add(self.input.len()))
-            .is_none_or(|n| n > limit)
-        {
-            return Err(TransportError::Limit);
-        }
-        body.extend_from_slice(&length.to_be_bytes());
-        body.extend_from_slice(&self.input);
-        Ok(body)
-    }
-
-    pub fn decode(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
-        if bytes.len() > limit {
-            return Err(TransportError::Limit);
-        }
-        let mut body = Reader(bytes);
-        if body.take(8)? != b"CLRQRQ01" {
-            return Err(TransportError::Protocol);
-        }
-        let operation = body.string(128)?;
-        if operation.is_empty() || operation.chars().any(char::is_control) {
-            return Err(TransportError::Protocol);
-        }
-        let contract = OperationContract {
-            operation,
-            kind: OperationKind::Query,
-            digest: body.array()?,
-        };
-        let consistency = match body.byte()? {
-            0 => QueryConsistency::Stale,
-            1 => QueryConsistency::AtLeast(
-                VersionToken::from_encoded(&body.string(MAX_TOKEN)?)
-                    .map_err(|_| TransportError::Protocol)?,
-            ),
-            2 => QueryConsistency::Linearizable,
-            _ => return Err(TransportError::Protocol),
-        };
-        let stale_policy = match body.byte()? {
-            0 => StaleReadPolicy::RecentSource,
-            1 => StaleReadPolicy::DisconnectedHistorical,
-            _ => return Err(TransportError::Protocol),
-        };
-        let millis = u64::from_be_bytes(body.array()?);
-        if millis == 0 || millis > 3_600_000 {
-            return Err(TransportError::Protocol);
-        }
-        let length = u32::from_be_bytes(body.array()?) as usize;
-        let input = body.take(length)?.to_vec();
-        if !body.0.is_empty() {
-            return Err(TransportError::Protocol);
-        }
-        Ok(Self {
-            contract,
-            input,
-            options: QueryOptions {
-                consistency,
-                stale_policy,
-                timeout: Duration::from_millis(millis),
-                routing: QueryRouting::Local,
-            },
-        })
+fn durability_code(value: Durability) -> u8 {
+    match value {
+        Durability::Quorum => 1,
+        Durability::S3 => 2,
     }
 }
 
-pub(super) fn encode_result(
-    result: &Result<QueryResult, CommandFailure>,
-    limit: usize,
-) -> Result<Vec<u8>, TransportError> {
-    let mut body = b"CLRQRS01".to_vec();
-    match result {
-        Ok(result) => {
-            body.push(0);
-            string(&mut body, result.version_token.as_str())?;
-            let length = u32::try_from(result.result.len()).map_err(|_| TransportError::Limit)?;
-            if body
-                .len()
-                .checked_add(4)
-                .and_then(|n| n.checked_add(result.result.len()))
-                .is_none_or(|n| n > limit)
-            {
-                return Err(TransportError::Limit);
-            }
-            body.extend_from_slice(&length.to_be_bytes());
-            body.extend_from_slice(&result.result);
-        }
-        Err(failure) => body.push(match failure {
-            CommandFailure::VersionUnavailable => 1,
-            CommandFailure::WrongIncarnation => 2,
-            CommandFailure::UnsupportedCapability => 3,
-            CommandFailure::UnsupportedConsistency => 4,
-            CommandFailure::Overloaded => 5,
-            CommandFailure::CorruptState => 6,
-            CommandFailure::StorageFull => 8,
-            _ => 7,
-        }),
+fn read_durability(body: &mut Reader<'_>) -> Result<Durability, TransportError> {
+    match body.byte()? {
+        1 => Ok(Durability::Quorum),
+        2 => Ok(Durability::S3),
+        _ => Err(TransportError::Protocol),
     }
-    if body.len() > limit {
-        return Err(TransportError::Limit);
-    }
-    Ok(body)
 }
 
-pub(super) fn decode_result(
-    bytes: &[u8],
-    scope: &GroupScope,
-    schema: [u8; 32],
-    keys: &VersionKeys,
-    now_ms: u64,
-    limit: usize,
-    served_by: MemberId,
-) -> Result<Result<QueryResult, CommandFailure>, TransportError> {
-    if bytes.len() > limit {
-        return Err(TransportError::Limit);
+pub(super) const EXPORT_LABEL: &[u8] = b"EXPORTER-cellar-raft-query-advice-1";
+const REQUEST: &[u8] = b"cellar-raft-query-advice-request-1";
+const RESPONSE: &[u8] = b"cellar-raft-query-advice-response-1";
+const READ_REFUSED: &[u8] = b"CLQDEN01";
+const COMMAND_ORIGIN_REFUSED: &[u8] = b"CLQODN01";
+
+/// The frame MAC authenticates this request's identity and body digest before
+/// body bytes can establish a typed read refusal. It grants no write disposition.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ResponseBody {
+    digest: [u8; 32],
+    read_refusal_allowed: bool,
+    command_origin_refusal_allowed: bool,
+}
+
+impl ResponseBody {
+    pub(super) fn verify(&self, body: &[u8]) -> Result<(), TransportError> {
+        if self.digest != <[u8; 32]>::from(Sha256::digest(body)) {
+            return Err(TransportError::Authentication);
+        }
+        if body == READ_REFUSED {
+            return Err(if self.read_refusal_allowed {
+                TransportError::Refused
+            } else {
+                // A peer cannot turn an uncertain write into non-admission by
+                // returning a read-only refusal under a command request tag.
+                TransportError::Protocol
+            });
+        }
+        if body == COMMAND_ORIGIN_REFUSED {
+            return Err(if self.command_origin_refusal_allowed {
+                TransportError::CommandOriginRefused
+            } else {
+                TransportError::Protocol
+            });
+        }
+        Ok(())
     }
-    let mut body = Reader(bytes);
-    if body.take(8)? != b"CLRQRS01" {
+}
+
+pub(super) fn read_refusal_body(request: &RequestHead) -> Result<&'static [u8], TransportError> {
+    if !request.route.is_query() {
         return Err(TransportError::Protocol);
     }
-    let result = match body.byte()? {
-        0 => {
-            let version_token = VersionToken::from_encoded(&body.string(MAX_TOKEN)?)
-                .map_err(|_| TransportError::Authentication)?;
-            let version = keys
-                .verify(&version_token, scope, schema, now_ms)
-                .map_err(|_| TransportError::Authentication)?;
-            let length = u32::from_be_bytes(body.array()?) as usize;
-            Ok(QueryResult {
-                result: body.take(length)?.to_vec(),
-                version,
-                version_token,
-                served_by,
-            })
-        }
-        1 => Err(CommandFailure::VersionUnavailable),
-        2 => Err(CommandFailure::WrongIncarnation),
-        3 => Err(CommandFailure::UnsupportedCapability),
-        4 => Err(CommandFailure::UnsupportedConsistency),
-        5 => Err(CommandFailure::Overloaded),
-        6 => Err(CommandFailure::CorruptState),
-        7 => Err(CommandFailure::Unavailable),
-        8 => Err(CommandFailure::StorageFull),
+    Ok(READ_REFUSED)
+}
+
+/// Only these public command-origin purposes consume the terminal observation.
+/// It is deliberately distinct from both read denial and mutation disposition.
+/// Enrollment passes the same namespace write-grant check as commands, so a
+/// denied origin learns it was refused instead of seeing an opaque disconnect.
+/// Like a command's, the observation never settles an earlier uncertain
+/// creation; read and empty refusals still cannot decode on enrollment.
+pub(super) fn command_origin_refusal_allowed(request: &RequestHead) -> bool {
+    request.route.is_command()
+        || request.route.is_command_probe()
+        || request.route.is_receipt()
+        || request.route.is_enrollment()
+}
+
+pub(super) fn command_origin_refusal_body(
+    request: &RequestHead,
+) -> Result<&'static [u8], TransportError> {
+    if !command_origin_refusal_allowed(request) {
+        return Err(TransportError::Protocol);
+    }
+    Ok(COMMAND_ORIGIN_REFUSED)
+}
+
+fn failure_code(failure: &CommandFailure) -> u8 {
+    match failure {
+        CommandFailure::VersionUnavailable => 1,
+        CommandFailure::WrongIncarnation => 2,
+        CommandFailure::UnsupportedCapability => 3,
+        CommandFailure::UnsupportedConsistency => 4,
+        CommandFailure::Overloaded => 5,
+        CommandFailure::CorruptState => 6,
+        CommandFailure::StorageFull => 8,
+        _ => 7,
+    }
+}
+
+fn decode_failure(status: u8) -> Result<CommandFailure, TransportError> {
+    Ok(match status {
+        1 => CommandFailure::VersionUnavailable,
+        2 => CommandFailure::WrongIncarnation,
+        3 => CommandFailure::UnsupportedCapability,
+        4 => CommandFailure::UnsupportedConsistency,
+        5 => CommandFailure::Overloaded,
+        6 => CommandFailure::CorruptState,
+        7 => CommandFailure::Unavailable,
+        8 => CommandFailure::StorageFull,
         _ => return Err(TransportError::Protocol),
-    };
-    if !body.0.is_empty() {
-        return Err(TransportError::Protocol);
-    }
-    Ok(result)
+    })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -245,11 +178,18 @@ impl RequestHead {
 }
 
 #[derive(Serialize, Deserialize)]
+enum ResponseKind {
+    Result,
+    Refused,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResponseHead {
     route: Route,
     sequence: String,
     request: [u8; 32],
+    kind: ResponseKind,
     digest: [u8; 32],
 }
 
@@ -261,7 +201,7 @@ pub(super) fn request_head(
     options: &TransportOptions,
 ) -> Result<FrameHead, TransportError> {
     request.sequence()?;
-    request.route.decode()?;
+    request.route.validate()?;
     request.verify_body(body)?;
     make_head(
         auth,
@@ -284,7 +224,7 @@ pub(super) fn read_request(
     let request: RequestHead =
         serde_json::from_slice(&head.header).map_err(|_| TransportError::Protocol)?;
     request.sequence()?;
-    request.route.decode()?;
+    request.route.validate()?;
     if serde_json::to_vec(&request).map_err(|_| TransportError::Protocol)? != head.header {
         return Err(TransportError::Protocol);
     }
@@ -299,11 +239,27 @@ pub(super) fn response_head(
     body: &[u8],
     options: &TransportOptions,
 ) -> Result<FrameHead, TransportError> {
+    reply_head(auth, exporter, request, request_tag, Some(body), options)
+}
+
+fn reply_head(
+    auth: &PeerAuth,
+    exporter: &[u8; 32],
+    request: &RequestHead,
+    request_tag: &[u8; 32],
+    body: Option<&[u8]>,
+    options: &TransportOptions,
+) -> Result<FrameHead, TransportError> {
     let header = ResponseHead {
         route: request.route.reversed(),
         sequence: request.sequence.clone(),
         request: *request_tag,
-        digest: Sha256::digest(body).into(),
+        kind: if body.is_some() {
+            ResponseKind::Result
+        } else {
+            ResponseKind::Refused
+        },
+        digest: Sha256::digest(body.unwrap_or_default()).into(),
     };
     make_head(
         auth,
@@ -311,7 +267,7 @@ pub(super) fn response_head(
         Some(request_tag),
         b"CLQA",
         &serde_json::to_vec(&header).map_err(|_| TransportError::Protocol)?,
-        body.len(),
+        body.map_or(0, <[u8]>::len),
         options,
     )
 }
@@ -323,7 +279,7 @@ pub(super) fn read_response(
     request: &RequestHead,
     request_tag: &[u8; 32],
     options: &TransportOptions,
-) -> Result<[u8; 32], TransportError> {
+) -> Result<ResponseBody, TransportError> {
     verify_head(head, auth, exporter, Some(request_tag), options)?;
     let header: ResponseHead =
         serde_json::from_slice(&head.header).map_err(|_| TransportError::Protocol)?;
@@ -334,7 +290,20 @@ pub(super) fn read_response(
     {
         return Err(TransportError::Authentication);
     }
-    Ok(header.digest)
+    if matches!(header.kind, ResponseKind::Refused) {
+        if !request.route.is_query()
+            || head.payload_len != 0
+            || header.digest != <[u8; 32]>::from(Sha256::digest([]))
+        {
+            return Err(TransportError::Protocol);
+        }
+        return Err(TransportError::Refused);
+    }
+    Ok(ResponseBody {
+        digest: header.digest,
+        read_refusal_allowed: request.route.is_query(),
+        command_origin_refusal_allowed: command_origin_refusal_allowed(request),
+    })
 }
 
 fn make_head(

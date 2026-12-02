@@ -80,8 +80,24 @@ impl Authority {
     /// Framework dispatch uses the immutable principal in a persisted source
     /// lane. A later application generation may rename its script or remove
     /// the binding; neither action revokes the receiver's independent grant.
+    pub(crate) fn producer(binding: &Binding, source: &str) -> Result<Self> {
+        binding.validate()?;
+        anyhow::ensure!(binding.publish, "stored lane does not grant publication");
+        let authority = Self {
+            principal: binding.principal.clone(),
+            grant: binding.grant.clone(),
+            resource: binding.resource.clone(),
+            source: Some(source.into()),
+            action: Action::Append,
+            operator: None,
+            provision: false,
+        };
+        authority.validate()?;
+        Ok(authority)
+    }
+
     pub(crate) fn delivery(context: &Context, persisted: &Binding) -> Result<Self> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         persisted.validate()?;
         anyhow::ensure!(persisted.publish, "stored lane does not grant publication");
         let source = context
@@ -103,7 +119,7 @@ impl Authority {
     }
 
     pub(crate) fn mint(context: &Context, binding: &Binding, action: Action) -> Result<Self> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         binding
             .validate()
             .map_err(|_| error(ErrorCode::InvalidRequest, "invalid stream binding"))?;
@@ -173,9 +189,15 @@ impl Authority {
         if self.provision {
             anyhow::ensure!(
                 (scope == super::catalog_scope(&self.resource)?
-                    && matches!(method, "__catalogConfigure" | "__catalogStatus"))
+                    && matches!(
+                        method,
+                        "__catalogConfigure"
+                            | "__catalogStatus"
+                            | "__catalogConfigureReceipt"
+                            | crate::application::consensus::native_event_query::CATALOG_READY
+                    ))
                     || (scope == super::cell_scope(&self.resource)?
-                        && method == "__streamConfigure"),
+                        && matches!(method, "__streamConfigure" | "__streamConfigureReceipt")),
                 "provisioning authority does not grant this RPC method"
             );
         }
@@ -320,6 +342,10 @@ mod tests {
         let stream = super::super::cell_scope(&definition.resource)?;
         provision.validate_operator_target(&catalog, "__catalogConfigure")?;
         provision.validate_operator_target(&catalog, "__catalogStatus")?;
+        provision.validate_operator_target(
+            &catalog,
+            crate::application::consensus::native_event_query::CATALOG_READY,
+        )?;
         provision.validate_operator_target(&stream, "__streamConfigure")?;
         assert!(provision
             .validate_operator_target(&stream, "__streamAppend")

@@ -153,7 +153,7 @@ available ports and verifies both complete shutdown reports:
 ```sh
 cargo build -p cellar-main --bin cellar-example-streams --locked
 python3 examples/durable-streams/smoke.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams"
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams"
 ```
 
 It checks duplicate/conflicting producer requests, two-event delivery, resumable
@@ -186,7 +186,7 @@ receipts and the final process must report complete preserving shutdown.
 ```sh
 python3 -m unittest discover -s examples/durable-streams -p 'test_*.py'
 python3 examples/durable-streams/faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --output /tmp/cellar-stream-fault-evidence
 python3 examples/durable-streams/faults.py \
   --audit /tmp/cellar-stream-fault-evidence/ledger.jsonl
@@ -209,7 +209,7 @@ the killed image and the consumer applies one effect with checkpoint 1.
 
 ```sh
 python3 examples/durable-streams/before_send.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --output /tmp/cellar-stream-before-send-evidence
 python3 examples/durable-streams/before_send.py \
   --audit /tmp/cellar-stream-before-send-evidence/ledger.jsonl
@@ -265,7 +265,7 @@ qualification and preserve the binary digest with the ledger.
 
 ```sh
 python3 examples/durable-streams/fleet_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --output /tmp/cellar-independent-stream-evidence
 python3 examples/durable-streams/fleet_faults.py \
   --audit /tmp/cellar-independent-stream-evidence/ledger.jsonl
@@ -295,7 +295,7 @@ bypass, missing proof, early retry, local-data survival and stale authority.
 
 ```sh
 python3 examples/durable-streams/fleet_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --follower-only --output /tmp/cellar-destination-follower-evidence
 python3 examples/durable-streams/fleet_faults.py \
   --audit /tmp/cellar-destination-follower-evidence/ledger.jsonl
@@ -327,7 +327,7 @@ IDs, file-loss inventories, kill/discard/restart order and complete final shutdo
 
 ```sh
 python3 examples/durable-streams/whole_fleet.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --rustfs-image rustfs/rustfs:1.0.0-beta.8-glibc \
   --output /tmp/cellar-whole-fleet-evidence
 python3 examples/durable-streams/whole_fleet.py \
@@ -359,7 +359,7 @@ preserving shutdown.
 
 ```sh
 python3 examples/durable-streams/ack_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --rustfs-image rustfs/rustfs:1.0.0-beta.8-glibc \
   --output /tmp/cellar-ack-fault-evidence
 python3 examples/durable-streams/ack_faults.py \
@@ -410,10 +410,10 @@ audits cannot stand in for that final gate.
 
 ```sh
 python3 examples/durable-streams/fetch_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --lease-state live --output /tmp/cellar-fetch-live-evidence
 python3 examples/durable-streams/fetch_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --lease-state expired --output /tmp/cellar-fetch-expired-evidence
 python3 examples/durable-streams/fetch_faults.py \
   --audit /tmp/cellar-fetch-live-evidence/ledger.jsonl
@@ -440,10 +440,10 @@ and live old-owner execution remain unqualified.
 
 ```sh
 python3 examples/durable-streams/fetch_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --follower-only --lease-state live --output /tmp/cellar-fetch-follower-live
 python3 examples/durable-streams/ack_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --follower-only --output /tmp/cellar-ack-follower-evidence
 ```
 
@@ -474,7 +474,7 @@ For a **cold pending append**, use both flags on `fleet_faults.py`:
 
 ```sh
 python3 examples/durable-streams/fleet_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --follower-only --restart-followers --output /tmp/cellar-cold-append
 python3 examples/durable-streams/fleet_faults.py \
   --audit /tmp/cellar-cold-append/ledger.jsonl
@@ -521,7 +521,7 @@ retains its receipt, and the consumer applies one effect with checkpoint one.
 
 ```sh
 python3 examples/durable-streams/resumed_owner.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --output /tmp/cellar-resumed-owner-evidence
 python3 examples/durable-streams/resumed_owner.py \
   --audit /tmp/cellar-resumed-owner-evidence/ledger.jsonl
@@ -562,7 +562,7 @@ Another audit precedes the single consumer effect and complete survivor cleanup.
 
 ```sh
 python3 examples/durable-streams/live_owner.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --cut before_commit --output /tmp/cellar-live-owner-evidence
 python3 examples/durable-streams/live_owner.py \
   --audit /tmp/cellar-live-owner-evidence/ledger.jsonl
@@ -601,7 +601,7 @@ SQLite databases or repairs state by replay.
 
 ```sh
 python3 examples/durable-streams/consumer_owner.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --cut before_commit --output /tmp/cellar-consumer-owner-evidence
 python3 examples/durable-streams/consumer_owner.py \
   --audit /tmp/cellar-consumer-owner-evidence/ledger.jsonl
@@ -645,7 +645,7 @@ No source command or consumer processing is replayed to repair that audit.
 
 ```sh
 python3 examples/durable-streams/consumer_recovery.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --restart-followers --output /tmp/cellar-consumer-recovery-evidence
 python3 examples/durable-streams/consumer_recovery.py \
   --audit /tmp/cellar-consumer-recovery-evidence/ledger.jsonl
@@ -741,7 +741,7 @@ Saved evidence and all survivor shutdowns must pass the independent oracle.
 
 ```sh
 python3 examples/durable-streams/follower_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --output /tmp/cellar-follower-evidence
 python3 examples/durable-streams/follower_faults.py \
   --audit /tmp/cellar-follower-evidence/ledger.jsonl
@@ -789,8 +789,8 @@ Run the actual CLI against a private RustFS fixture:
 
 ```sh
 python3 examples/durable-streams/census_smoke.py \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --output /tmp/cellar-census-evidence
 ```
 
@@ -817,7 +817,7 @@ effects; the run cannot report success without that oracle passing.
 
 ```sh
 python3 examples/durable-streams/capacity.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --count 64 --soak-seconds 30 --consumer-delay .1 \
   --rustfs-image rustfs/rustfs:1.0.0-beta.8-glibc \
   --output /tmp/cellar-capacity-evidence
@@ -855,7 +855,7 @@ effects, checkpoint progression, resource limits and complete shutdown.
 
 ```sh
 python3 examples/durable-streams/many_sources.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --count 144 --stream-rows 8 --soak-seconds 30 \
   --rustfs-image rustfs/rustfs:1.0.0-beta.8-glibc \
   --output /tmp/cellar-many-source-evidence
@@ -886,7 +886,7 @@ diagnostic prefix is checked again by the independent evidence auditor.
 
 ```sh
 python3 examples/durable-streams/fetch_faults.py \
-  --binary "$CARGO_TARGET_DIR/debug/cellar-example-streams" \
+  --binary "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-example-streams" \
   --follower-only --restart-followers --lease-state expired --recovery-first \
   --output /tmp/cellar-cold-start-evidence
 python3 examples/durable-streams/fetch_faults.py \

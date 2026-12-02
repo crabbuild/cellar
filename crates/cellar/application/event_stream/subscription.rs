@@ -115,6 +115,8 @@ pub struct Subscription<E> {
     pub(crate) stream: Stream<E>,
     pub(crate) name: String,
     resolved: Arc<Mutex<Option<super::SubscriptionIdentity>>>,
+    /// One bounded probe hint, never acknowledgment or serving authority.
+    completed: Arc<Mutex<Option<Receipt>>>,
 }
 
 impl<E> Clone for Subscription<E> {
@@ -123,6 +125,7 @@ impl<E> Clone for Subscription<E> {
             stream: self.stream.clone(),
             name: self.name.clone(),
             resolved: self.resolved.clone(),
+            completed: self.completed.clone(),
         }
     }
 }
@@ -160,6 +163,7 @@ impl<E> Stream<E> {
             stream: self.clone(),
             name: name.into(),
             resolved: Arc::new(Mutex::new(None)),
+            completed: Arc::new(Mutex::new(None)),
         })
     }
 }
@@ -200,36 +204,103 @@ impl<E> Subscription<E> {
             return Err(error(ErrorCode::InvalidRequest, "invalid fetch budgets"));
         }
         let limits = crate::application::limits::current().events;
-        let cached = self.resolved.lock().unwrap().clone();
-        let identity = if let Some(identity) = cached {
-            identity
-        } else {
+        let raft = context.raft_storage.is_some()
+            || (context.identity().is_none() && context.state.raft_cell_classes.is_some());
+        let mut identity = self.resolved.lock().unwrap().clone();
+        if !raft && identity.is_none() {
             let observed = self.status(context).await?.identity;
-            let mut slot = self.resolved.lock().unwrap();
-            if slot.as_ref().is_some_and(|identity| identity != &observed) {
-                return Err(error(
-                    ErrorCode::SubscriptionReset,
-                    "subscription changed while resolving its identity",
-                ));
-            }
-            slot.get_or_insert(observed).clone()
-        };
-        let value = self
-            .call(
-                context,
-                "__streamNext",
-                json!({"fetch_id":fetch_id,"expected":&identity,
-            "max_records":options.max_records.min(limits.batch_records()),
-            "max_bytes":options.max_bytes.min(limits.batch_bytes()),
-            "wait_ms":options.wait_ms.min(limits.max_poll_ms).to_string()}),
-            )
-            .await?;
-        if value.is_null() {
-            return Ok(None);
+            self.pin_identity(&observed)?;
+            identity = Some(observed);
         }
-        let (receipt, records, issued_at_ms, expires_at_ms) = super::error::submitted_result(
-            accept_batch(self.stream.resource(), &identity, options, limits, value),
-        )?;
+        let wait = options.wait_ms.min(limits.max_poll_ms);
+        let _waiter = if raft && wait > 0 {
+            Some(
+                context
+                    .io
+                    .host_services()
+                    .events()
+                    .waiter(limits.max_host_waiters)
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::TooManyWaiters,
+                            "host stream waiter capacity exhausted",
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let deadline = crate::asyncrt::mono_ms().saturating_add(u64::try_from(wait)?);
+        let batch = loop {
+            let value = self
+                .call(
+                    context,
+                    if raft {
+                        "__streamNextResolved"
+                    } else {
+                        "__streamNext"
+                    },
+                    json!({"fetch_id":fetch_id,"expected":&identity,
+                "max_records":options.max_records.min(limits.batch_records()),
+                "max_bytes":options.max_bytes.min(limits.batch_bytes()),
+                "wait_ms":if raft { "0".to_owned() } else {wait.to_string()}}),
+                )
+                .await?;
+            let batch = super::error::submitted_result((|| {
+                let (observed, value) = if raft {
+                    accept_resolved_fetch(
+                        self.stream.resource(),
+                        &self.name,
+                        identity.as_ref(),
+                        value,
+                    )?
+                } else {
+                    (
+                        identity.clone().ok_or_else(|| {
+                            error(
+                                ErrorCode::SubscriptionReset,
+                                "missing subscription identity",
+                            )
+                        })?,
+                        value,
+                    )
+                };
+                let batch = if value.is_null() {
+                    None
+                } else {
+                    Some(accept_batch(
+                        self.stream.resource(),
+                        &observed,
+                        options,
+                        limits,
+                        value,
+                    )?)
+                };
+                // Pin only a fully validated response. Empty polls must also
+                // retain their incarnation, so a reset cannot retarget a wait.
+                self.pin_identity(&observed)?;
+                identity = Some(observed);
+                Ok(batch)
+            })())?;
+            let now = crate::asyncrt::mono_ms();
+            if !raft || batch.is_some() || now >= deadline {
+                break batch;
+            }
+            let delay = std::time::Duration::from_millis((deadline - now).min(1000));
+            if let Some(dispatch) = crate::storage::capture_raft_dispatch()? {
+                dispatch
+                    .schedule_io(move |remaining| async move {
+                        crate::asyncrt::sleep(delay.min(remaining)).await;
+                    })
+                    .future
+                    .await?;
+            } else {
+                crate::asyncrt::sleep(delay).await;
+            }
+        };
+        let Some((receipt, records, issued_at_ms, expires_at_ms)) = batch else {
+            return Ok(None);
+        };
         Ok(Some(Batch {
             subscription: self.clone(),
             receipt,
@@ -237,6 +308,19 @@ impl<E> Subscription<E> {
             issued_at_ms,
             expires_at_ms,
         }))
+    }
+
+    fn pin_identity(&self, observed: &super::SubscriptionIdentity) -> Result<()> {
+        self.check_identity(observed)?;
+        let mut slot = self.resolved.lock().unwrap();
+        if slot.as_ref().is_some_and(|identity| identity != observed) {
+            return Err(error(
+                ErrorCode::SubscriptionReset,
+                "subscription changed while resolving its identity",
+            ));
+        }
+        slot.get_or_insert_with(|| observed.clone());
+        Ok(())
     }
 
     fn check_receipt(&self, receipt: &Receipt) -> Result<()> {
@@ -252,10 +336,29 @@ impl<E> Subscription<E> {
 
     pub async fn ack(&self, context: &Context, receipt: &Receipt) -> Result<Acknowledgment> {
         self.check_receipt(receipt)?;
+        let raft = context.raft_storage.is_some()
+            || (context.identity().is_none() && context.state.raft_cell_classes.is_some());
+        let probe = raft && self.completed.lock().unwrap().as_ref() == Some(receipt);
+        if probe {
+            let value = self
+                .call(
+                    context,
+                    "__streamAckReceipt",
+                    json!({"receipt":receipt.encode()?}),
+                )
+                .await?;
+            if let Some(completed) = accept_completed_acknowledgment(&value)? {
+                return Ok(completed);
+            }
+        }
         let value = self
             .call(context, "__streamAck", json!({"receipt":receipt.encode()?}))
             .await?;
-        accept_acknowledgment(&value)
+        let acknowledgment = accept_acknowledgment(&value)?;
+        if raft {
+            *self.completed.lock().unwrap() = Some(receipt.clone());
+        }
+        Ok(acknowledgment)
     }
 
     pub async fn retry(&self, context: &Context, receipt: &Receipt, delay_ms: i64) -> Result<()> {
@@ -300,6 +403,42 @@ impl<E> Subscription<E> {
             )
             .await?;
         super::error::submitted_result(accept_extension(expires_ms, &value))
+    }
+}
+
+fn accept_resolved_fetch(
+    resource: &super::Resource,
+    name: &str,
+    expected: Option<&super::SubscriptionIdentity>,
+    mut value: Value,
+) -> Result<(super::SubscriptionIdentity, Value)> {
+    let invalid = || error(ErrorCode::StaleReceipt, "invalid resolved fetch response");
+    let identity: super::SubscriptionIdentity =
+        serde_json::from_value(value.get_mut("identity").ok_or_else(invalid)?.take())
+            .map_err(|_| invalid())?;
+    identity.validate()?;
+    if identity.resource != resource.id
+        || identity.name != name
+        || expected.is_some_and(|expected| expected != &identity)
+    {
+        return Err(error(
+            ErrorCode::SubscriptionReset,
+            "fetch selected another subscription incarnation",
+        ));
+    }
+    let batch = value.get_mut("batch").ok_or_else(invalid)?.take();
+    Ok((identity, batch))
+}
+
+fn accept_completed_acknowledgment(value: &Value) -> Result<Option<Acknowledgment>> {
+    match value["status"].as_str() {
+        Some("pending") => Ok(None),
+        Some("already_acknowledged") => Ok(Some(Acknowledgment::AlreadyAcknowledged)),
+        Some("obsolete") => Ok(Some(Acknowledgment::Obsolete)),
+        _ => Err(error(
+            ErrorCode::StaleReceipt,
+            "invalid acknowledgment observation",
+        )),
     }
 }
 

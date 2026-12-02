@@ -183,7 +183,7 @@ impl Context {
                 .unwrap()
                 .clone()
                 .map(|transaction| {
-                    Storage(
+                    Storage::native(
                         activation.clone(),
                         Some(transaction),
                         self.io.source_generation,
@@ -204,12 +204,17 @@ impl Context {
     /// block finish. The work belongs to the cell and survives an ordinary
     /// client disconnect. Failure or the 30-second limit resets the instance.
     /// The gate is requested immediately, even if the returned future is dropped.
+    /// On a shared group the callback is joined invocation work that keeps the
+    /// cell's writer, and it is also bounded by the invocation's deadline.
     pub fn block_concurrency_while<T, F, Fut>(&self, callback: F) -> HandlerFuture<T>
     where
         T: Send + 'static,
         F: FnOnce(Context) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
+        if self.raft_storage.is_some() {
+            return self.shared_block_concurrency_while(callback);
+        }
         let prepared = (|| -> Result<_> {
             self.check_turn()?;
             let identity = self
@@ -225,7 +230,7 @@ impl Context {
                     .unwrap()
                     .clone()
                     .map(|transaction| {
-                        Storage(
+                        Storage::native(
                             activation.clone(),
                             Some(transaction),
                             self.io.source_generation,

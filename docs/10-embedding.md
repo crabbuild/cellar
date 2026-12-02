@@ -137,6 +137,13 @@ prefix. Ordinary and lease clients must agree on bucket/backend. The supplied
 CAS client should not automatically retry ambiguous writes. Fleet generation
 must match the supplied probe signer's public key.
 
+A node with a fleet lease runs every lease request on its own `cellar-lease`
+thread, from the lineage read at startup to each renewal and read-back, and
+stops that thread after its execution domain shuts down. A pooled connection is
+driven by the runtime that opened it, so do not issue requests on the supplied
+lease bucket from other runtimes: a connection they open could later carry a
+renewal and leave it waiting on a busy host.
+
 Startup recovers predecessor logs before replacing the node lease. Failed
 recovery preserves the predecessor generation. An exclusive directory lock
 remains held through completion, including failed/cancelled startup. Do not
@@ -154,6 +161,15 @@ arbitrary source code. Plan old/new state and workflow compatibility.
 maps these to process exits. A stopped report can contain incomplete phases.
 `shutdown` requests drain; `cancel` forces closure. Dropping a node forces
 closure and claims no graceful proof.
+
+For shared-group Raft, the close report checks local producer quiescence after
+the controller, SQL and runtime owners have joined, with new admission sealed.
+Held responses, poisoned admission, failed groups or failed joins leave that
+proof unavailable. `retained_calls_at_shutdown` records consumer admission still
+retained at that joined boundary; a nonzero count also withholds proof.
+Quiescence does not establish that a
+caller received its result, that S3 covers every write, or that old disks can be
+deleted. Retain individual command identities after unknown outcomes.
 
 Keep both executors alive until returned completion. The semantic stop has an
 absolute budget and a separate no-progress window; progress cannot extend the

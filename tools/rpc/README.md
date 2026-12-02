@@ -308,12 +308,12 @@ export PYO3_PYTHON=/path/to/python3.14t
 export CELLAR_RPC_PYTHON_SITE=/path/to/venv/site-packages
 cargo build --locked -p cellar-rpc-qualification --features full
 
-"$CARGO_TARGET_DIR/debug/cellar-rpc-qualification" \
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-rpc-qualification" \
   --suite all --python-mode free-threaded --report .cellar/rpc/all-ft.json
 python3 tools/rpc/check_python_mode.py --expected free-threaded .cellar/rpc/all-ft.json
 
 # The portable profile needs a separate process, as Python initializes once.
-"$CARGO_TARGET_DIR/debug/cellar-rpc-qualification" \
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-rpc-qualification" \
   --suite profile --python-mode free-threaded --report .cellar/rpc/profile-ft.json
 python3 tools/rpc/check_profile.py .cellar/rpc/profile-ft.json
 python3 tools/rpc/check_python_mode.py --expected free-threaded .cellar/rpc/profile-ft.json
@@ -852,6 +852,22 @@ python3 tools/rpc/check_peer_faults.py .cellar/rpc/peer-faults.json
 The **128-case suite** uses generated clients: Rust, Python, embedded V8 and Node callers
 against each of the four providers, at each fault below. The owner keeps real
 SQLite state, signed peer authentication and normal fleet durability proof.
+
+The `sqlite-full-per-node-key` storage profile presents one logical object
+namespace to ordinary readers and lease clients. Each named node's authority
+record has its own FULL-synchronous SQLite file; other objects use the shared
+fleet data file. Both clients read and conditionally update the same canonical
+node records. Missing or failed canonical reads propagate without falling back
+to another file. The one-second node lease and all RPC deadlines stay unchanged.
+Shared-file contention remains covered by the native storage regressions above.
+
+The profile's held-writer, reopen, conditional-copy and stale-copy refusal
+checks can run without the guest engines:
+
+```sh
+cargo test --locked -p cellar-rpc-qualification --no-default-features \
+  --test peer_storage -- --test-threads=1
+```
 
 ```text
 generated client -> native source -> relay -> signed owner -> typed handler
@@ -1650,6 +1666,11 @@ The surviving caller runs in a separate process with a distinct node directory
 and the same development bucket. Peer calls use the production signed transport
 with fleet durability enabled.
 
+Both processes open the same `sqlite-full-per-node-key` namespace described
+above. The owner's and successor's authority records each use their canonical
+FULL-synchronous file, including after the owner is killed. Cell state, receipt
+recovery and the one-second lease retain their normal durability requirements.
+
 ```text
 before_handler
   admit RPC -> hold before business method -> SIGKILL owner
@@ -1785,6 +1806,9 @@ The suite runs all 16 caller/provider pairs at four boundaries across three
 authenticated nodes, reusing the native SDK's real log-transport and object-store fault gates.
 Distinct acknowledged warmup commands establish both replica members before
 any fault is armed. Lease renewal and reads remain independent of data proof.
+Proof and proof-wait fixtures use the shared canonical FULL-synchronous bucket:
+each node key has its own SQLite writer, while application data shares the
+ordinary durable data store. Lease CAS and ordinary reads see the same records.
 
 | Point | Original handler at the barrier | Coordinator action |
 | --- | --- | --- |

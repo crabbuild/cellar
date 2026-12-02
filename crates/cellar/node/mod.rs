@@ -67,20 +67,28 @@ mod event_reply;
 mod event_resources;
 mod event_wait;
 mod ingress;
+mod kv_operator;
 mod maintenance;
 pub(crate) mod operations;
+mod queue_operator;
 mod raft_metrics;
 mod raft_startup;
 mod rpc_deadline;
+#[cfg(test)]
+#[path = "shutdown_acceptor_tests.rs"]
+mod shutdown_acceptor_tests;
 mod source_operator;
+mod sql_operator;
 mod state_sampling;
 mod stream_operator;
 mod wake_discovery;
+mod workflow_operator;
 #[cfg(not(cellar_internal_tests))]
 pub use embedded::*;
 #[cfg(not(cellar_internal_tests))]
 pub use ingress::{IngressBody, IngressHandle, IngressResponse};
 mod native;
+mod native_namespace;
 mod native_raft;
 use native::Backend;
 pub use native::{CompiledApplications, NativeDaemon};
@@ -102,15 +110,16 @@ pub struct NodeRaftListeners {
 }
 
 /// Infrastructure handles owned by the embedded node's execution domain. The
-/// host dispatcher consumes events, routes messages and supplies verified image
-/// completions. Transport admission itself is never a write acknowledgement.
-/// Recovered groups remain parked until catalog/bootstrap admission attaches them.
+/// group controller consumes events, routes messages and supplies verified
+/// whole-group manifest completions. Transport admission itself is never a write
+/// acknowledgement. Recovered groups remain parked until their exact catalog
+/// member permit and complete selected root authorize attachment.
 #[doc(hidden)]
 pub struct NodeRaftService {
-    pub log: crate::application::consensus::verification::ReplicaLog,
-    pub runtime: crate::application::consensus::verification::RaftRuntime,
-    pub events: crate::application::consensus::verification::RuntimeEvents,
-    pub transport: crate::application::consensus::verification::RaftTransport,
+    pub log: crate::raft::storage::ReplicaLog,
+    pub runtime: crate::raft::cell_groups::CellGroupRuntime,
+    pub events: crate::raft::cell_groups::CellGroupRuntimeEvents,
+    pub transport: crate::raft::transport::RaftTransport,
 }
 
 /// Let an admitted HTTP request finish, then close the transport even when a
@@ -283,6 +292,15 @@ impl DurabilityOwnerSelection {
             "the runtime durability owner was already installed"
         );
         self.runtime_owner = Some(owner);
+    }
+
+    // Maintenance publishes through the core's lease writer. Activate only
+    // after that actor starts, including while Raft readiness is still pending.
+    fn activate(mut self) -> Option<crate::node_log::DurabilityOwner> {
+        if let Some(owner) = &mut self.runtime_owner {
+            owner.start_background(self.follower.clone());
+        }
+        self.select()
     }
 
     fn select(self) -> Option<crate::node_log::DurabilityOwner> {
@@ -734,6 +752,7 @@ async fn dispatch_facet(app: AppHandle, req: crate::host_channels::FacetReq) {
     match req {
         FacetReq::Erase { request, reply } => {
             let result = async {
+                (request.validate_admission)(request.record.evidence.scope(), request.epoch)?;
                 anyhow::ensure!(
                     runtime.published_epoch(request.record.evidence.scope()) == Some(request.epoch),
                     "erasure activation changed"
@@ -933,10 +952,31 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
 /// node -- the same arbiter that makes an alarm fire once per fleet makes a
 /// cron trigger fire once too. Boot and adoption both come through here, so
 /// a schedule change arrives with the deployment that carries it.
+fn uses_raft_cron(app: &AppHandle, cell: &str) -> bool {
+    app.runtime.as_ref().is_some_and(|runtime| {
+        runtime
+            .generation()
+            .native_applications
+            .values()
+            .any(|application| {
+                application
+                    .resolve_raft_class(cellar_logic::cron::RESERVED_CLASS)
+                    .ok()
+                    .and_then(|class| class.cron_scope())
+                    .as_deref()
+                    == Some(cell)
+            })
+    })
+}
+
 fn spawn_cron_arm(app: AppHandle) {
     let Some(cell) = app.runtime.as_ref().and_then(|runtime| runtime.cron_cell()) else {
         return;
     };
+    if uses_raft_cron(&app, &cell) {
+        // The joined Raft bootstrap enrolls and arms its shared scheduling cell.
+        return;
+    }
     crate::asyncrt::spawn(async move {
         // Routing needs node authority, exactly as the wake scan does.
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
@@ -2940,6 +2980,8 @@ mod rpc_failure;
 mod rpc_lease;
 #[path = "network/rpc_upload.rs"]
 mod rpc_upload;
+#[path = "network/shared_websocket.rs"]
+mod shared_websocket;
 #[path = "network/websocket.rs"]
 mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};
@@ -3593,6 +3635,7 @@ async fn handle_internal(
             catalog_operator::handle(&app, request).await
         }
         _ if path.starts_with("/runtime/") && app.runtime.is_some() => {
+            let deadline = crate::asyncrt::mono_ms().saturating_add(app.operation_deadline_ms);
             let scope = path
                 .strip_prefix("/runtime/")
                 .expect("matched the prefix")
@@ -3618,11 +3661,29 @@ async fn handle_internal(
                 .path_and_query()
                 .map_or_else(|| request.uri().path().to_string(), ToString::to_string);
             let request_headers = request.headers().clone();
-            let body = match collect_limited_body(request.into_body(), MAX_PEER_PROTOCOL_BODY_BYTES)
-                .await
+            // Upload consumes the same budget as primitive admission and
+            // execution. A peer that never finishes its body must release the
+            // collector without reaching authentication or a primitive adapter.
+            let body = match crate::asyncrt::timeout_at(
+                deadline,
+                collect_limited_body(request.into_body(), MAX_PEER_PROTOCOL_BODY_BYTES),
+            )
+            .await
             {
-                Ok(body) => body,
-                Err(error) => return Ok(peer_response(body_read_error("operator cell", error))),
+                Ok(Ok(body)) => body,
+                Ok(Err(error)) => {
+                    return Ok(peer_response(body_read_error("operator cell", error)))
+                }
+                Err(_) => {
+                    let mut reply = rpc_deadline::response();
+                    // The unread request cannot be reused as another HTTP/1
+                    // message, and the sender's pending stream must be dropped.
+                    reply.headers_mut().insert(
+                        hyper::header::CONNECTION,
+                        hyper::header::HeaderValue::from_static("close"),
+                    );
+                    return Ok(reply);
+                }
             };
             if let Err(error) = app.peer_auth.verify(
                 &method,
@@ -3665,6 +3726,74 @@ async fn handle_internal(
                 return Ok(peer_response(
                     management::cron_history(app, scope, body.to_vec()).await,
                 ));
+            }
+            if scope
+                .split_once(':')
+                .is_some_and(|(class, _)| class == crate::deploy::SQL_CLASS)
+            {
+                if let Some(reply) = sql_operator::dispatch_authenticated(
+                    &app,
+                    &method,
+                    &scope,
+                    name.as_deref(),
+                    &body,
+                    deadline,
+                )
+                .await
+                {
+                    return Ok(peer_response(reply));
+                }
+            }
+            if scope
+                .split_once(':')
+                .is_some_and(|(class, _)| crate::deploy::is_workflow_class(class))
+            {
+                if let Some(reply) = workflow_operator::dispatch_authenticated(
+                    &app,
+                    &method,
+                    &scope,
+                    name.as_deref(),
+                    &body,
+                    deadline,
+                )
+                .await
+                {
+                    return Ok(peer_response(reply));
+                }
+            }
+            if scope
+                .split_once(':')
+                .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS)
+            {
+                if let Some(reply) = queue_operator::dispatch_authenticated(
+                    &app,
+                    &method,
+                    &scope,
+                    name.as_deref(),
+                    &body,
+                    deadline,
+                )
+                .await
+                {
+                    return Ok(peer_response(reply));
+                }
+            }
+            if scope
+                .split_once(':')
+                .is_some_and(|(class, _)| class == crate::deploy::KV_CLASS)
+            {
+                if let Some(reply) = kv_operator::dispatch_authenticated(
+                    &app,
+                    &method,
+                    &scope,
+                    name.as_deref(),
+                    &body,
+                    deadline,
+                )
+                .await
+                {
+                    return Ok(peer_response(reply));
+                }
             }
             // A Queue needs its name before its constructor chooses a
             // consumer. The runtime also proves that this name hashes to the
@@ -3840,11 +3969,13 @@ fn spawn_shutdown_acceptor(
     surface: HttpSurface,
     connections: mpsc::Sender<ShutdownConnection>,
     #[cfg(all(test, cellar_internal_tests))] mut fail_next_for_test: bool,
-) {
+) -> Result<(), crate::asyncrt::DomainClosed> {
     // Shutdown selects finish whenever a timer, request, or actor message
     // wins. Keep each listener's accept and retry waits in one task so those
     // unrelated events cannot cancel a wait or reset its retry delay.
-    crate::asyncrt::spawn(async move {
+    // Forced closure can race this supervisor poll. Refuse task admission and
+    // drop the captured listener instead of panicking or detaching unowned work.
+    let task = crate::asyncrt::try_spawn(async move {
         let mut retry_delay = SHUTDOWN_ACCEPT_RETRY_INITIAL;
         let mut recovering = false;
         #[cfg(all(test, cellar_internal_tests))]
@@ -3921,8 +4052,9 @@ fn spawn_shutdown_acceptor(
                 }
             }
         }
-    })
-    .detach();
+    })?;
+    task.detach();
+    Ok(())
 }
 
 fn serve_http_connection(
@@ -4499,7 +4631,7 @@ async fn async_main(
             covered: false,
         });
     });
-    let (fence_tx, fence_rx) = mpsc::unbounded_channel();
+    let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
     let node = std::env::var("CELLAR_NODE").unwrap_or_else(|_| random_node_session_id());
     let clean_reload_node = node.clone();
     crate::control_plane::install_reexec_node_session_id(&node)?;
@@ -5146,13 +5278,11 @@ async fn async_main(
                 })
             })
             .await?;
-            let mut owner = crate::node_log::DurabilityOwner::new(manager, durability == "fleet");
-            owner.start_background(follower.clone());
+            let owner = crate::node_log::DurabilityOwner::new(manager, durability == "fleet");
             durability_owner.install_runtime(owner);
         }
     }
-    let durability_owner = durability_owner.select();
-    let channels = driver::Channels::install(websocket_rx);
+    let mut channels = driver::Channels::install(websocket_rx);
     // KV large values live in the fleet bucket. The cloneable handle follows
     // the Blob binding's startup pattern, so independent cells issue bucket I/O
     // independently instead of queueing behind one task. Blob I/O takes no
@@ -5167,35 +5297,15 @@ async fn async_main(
     actor.store_load_sample(initial_sample);
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    if let Some(raft) = raft {
-        let result = {
-            let supplied_stop = async {
-                match stop.as_mut() {
-                    Some(stop) => stop.await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            crate::asyncrt::select! {
-                result = raft.start(&app, data_dir.clone(), node.clone(), fleet_bucket.is_some()) => result,
-                _ = supplied_stop => Err(anyhow::anyhow!("Raft startup cancelled by host")),
-                _ = sigterm.recv() => Err(anyhow::anyhow!("Raft startup interrupted by SIGTERM")),
-                _ = sigint.recv() => Err(anyhow::anyhow!("Raft startup interrupted by SIGINT")),
-            }
-        };
-        if let Err(error) = result {
-            let _ = crate::asyncrt::services().raft_lifecycle().close().await;
-            #[cfg(not(cellar_internal_tests))]
-            crate::asyncrt::shutdown_process_domain().await;
-            return Err(error.context("production Raft startup refused; retain replica disks"));
-        }
-    }
+    // Raft readiness may wait on operators or other voters. Keep its node lease
+    // live throughout that wait; public ingress still starts only after binding.
     // The core is a serial ownership actor, not a Worker executor. It owns the
     // node lease timer, so ingress, proxy retries, and restore completions must
     // not consume every scheduler turn it needs. Its isolated single-thread
     // runtime also keeps state transitions ordered exactly as the deterministic
     // executor models them. Request work, restores, and blocking scans stay on
     // the shared runtime and report their results back as messages.
-    let (actor_exit_tx, actor_exit_rx) = mpsc::unbounded_channel();
+    let (actor_exit_tx, mut actor_exit_rx) = mpsc::unbounded_channel();
     let core_thread = std::thread::Builder::new()
         .name("cellar-core".into())
         .spawn(move || {
@@ -5214,6 +5324,46 @@ async fn async_main(
                 });
             let _ = actor_exit_tx.send(result);
         })?;
+
+    let mut durability_owner = durability_owner.activate();
+    if let Some(raft) = raft {
+        let result = {
+            let supplied_stop = async {
+                match stop.as_mut() {
+                    Some(stop) => stop.await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            crate::asyncrt::select! {
+                result = raft.start(&app, data_dir.clone(), node.clone(), fleet_bucket.is_some()) => result,
+                report = fence_rx.recv() => Err(anyhow::anyhow!("node authority failed during Raft startup: {:?}", driver::fence_outcome(report))),
+                report = actor_exit_rx.recv() => Err(anyhow::anyhow!("core failed during Raft startup: {:?}", driver::core_outcome(report))),
+                _ = supplied_stop => Err(anyhow::anyhow!("Raft startup cancelled by host")),
+                _ = channels.shutdown_rx.recv() => Err(anyhow::anyhow!("Raft startup interrupted by fleet stop")),
+                _ = sigterm.recv() => Err(anyhow::anyhow!("Raft startup interrupted by SIGTERM")),
+                _ = sigint.recv() => Err(anyhow::anyhow!("Raft startup interrupted by SIGINT")),
+            }
+        };
+        if let Err(error) = result {
+            let _ = crate::asyncrt::services().raft_lifecycle().close().await;
+            if let Some(owner) = &mut durability_owner {
+                owner.shutdown_local().await;
+            }
+            #[cfg(not(cellar_internal_tests))]
+            {
+                crate::asyncrt::shutdown_process_domain().await;
+                let joined = tokio::task::spawn_blocking(move || core_thread.join()).await;
+                if !matches!(joined, Ok(Ok(()))) {
+                    return Err(
+                        error.context("core host thread failed while joining refused Raft startup")
+                    );
+                }
+            }
+            #[cfg(cellar_internal_tests)]
+            drop(core_thread);
+            return Err(error.context("production Raft startup refused; retain replica disks"));
+        }
+    }
 
     // The sampler is a plain ticker: it measures and posts, and decides
     // nothing. Everything downstream of the numbers -- the latch, the target,
@@ -5575,6 +5725,7 @@ async fn async_main(
             data_dir,
             durability_owner,
             policy: driver::RunPolicy {
+                defer_raft_events: false,
                 shutdown: shutdown_policy,
                 local_cache_max_bytes,
                 local_cache_prune_period: LOCAL_CACHE_PRUNE_PERIOD,

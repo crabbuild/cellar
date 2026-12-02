@@ -19,6 +19,10 @@ mod values;
 
 #[cfg(feature = "embed")]
 pub use application::{EventKind, PythonApplication, Source};
+/// Declares a class served by a shared-group Raft namespace; see
+/// [`Source::shared_cell`].
+#[cfg(feature = "embed")]
+pub use cellar_guest::shared::SharedCell;
 #[cfg(feature = "embed")]
 pub use runtime::{
     is_verified_build, verified_inventory_sha256, BridgeReport, Environment, Incomplete,

@@ -8,8 +8,8 @@ use crate::application::consensus::{CellUpdate, ImageCommitment, LtxImage};
 use crate::raft::{cache::CommittedImage, rooted::RootPublishedImage};
 use cellar_ltx::{
     internal::{
-        CacheLimits, Geometry, ImageBinding, ImageRootUpdate, NodeExtentStore, NodeWorkspace,
-        SealedImageRoot, WorkspaceBounds,
+        CacheLimits, ExtentManifest, ExtentRootReference, Geometry, ImageBinding, ImageRootUpdate,
+        NodeExtentStore, NodeWorkspace, SealedImageRoot, WorkspaceBounds,
     },
     stream_snapshot::ScratchPool,
     TXID,
@@ -60,6 +60,8 @@ pub(super) struct Options {
     pub query_services: ReadServices,
     pub application_digest: [u8; 32],
     pub limits: ExecutionLimits,
+    /// The node's committed-apply profile, separate from writer/capture bounds.
+    root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
 }
 
 #[derive(Clone)]
@@ -84,6 +86,7 @@ impl From<PrivateOptions> for Options {
             query_services: options.query_services,
             application_digest: options.application_digest,
             limits: options.limits,
+            root_apply_limits: None,
         }
     }
 }
@@ -104,11 +107,87 @@ impl From<RootPrivateOptions> for Options {
             query_services: options.query_services,
             application_digest: options.application_digest,
             limits: options.limits,
+            root_apply_limits: None,
         }
     }
 }
 
 impl Options {
+    pub(super) fn rooted(
+        options: RootPrivateOptions,
+        limits: Option<cellar_ltx::apply::ApplyLimits>,
+    ) -> Self {
+        Self {
+            root_apply_limits: limits,
+            ..options.into()
+        }
+    }
+
+    pub(super) fn prepare_directory(&self) -> Result<(), ExecutionError> {
+        let filesystem = self.host.filesystem();
+        if let Some(workspace) = self.images.workspace() {
+            // This exact live inventory owner created and charged the private
+            // directory. Scratch may disappear after a crash; its pin grants
+            // neither persistence nor image authority. Validate the path while
+            // retaining the full reservation through physical completion.
+            if workspace.directory() != self.directory.as_path()
+                || !filesystem
+                    .symlink_metadata(workspace.directory())
+                    .map_err(storage)?
+                    .is_dir
+            {
+                return Err(ExecutionError::Invalid("private workspace directory"));
+            }
+            return Ok(());
+        }
+        if !self.directory.is_absolute() || self.directory.components().take(129).count() > 128 {
+            return Err(storage(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bounded absolute directory required",
+            )));
+        }
+        // This directory contains only disposable SQLite/WAL/capture scratch.
+        // Every open rebuilds it from an independently authoritative image;
+        // neither its existence nor its contents can acknowledge a command.
+        // Durable previews, committed images and the replicated log retain
+        // their own persistence barriers. Repeating ancestor fsync here adds
+        // serial I/O to every command without protecting recovery state.
+        filesystem.create_dir_all(&self.directory).map_err(storage)
+    }
+
+    /// Cell writers rebuild scratch from a separately sealed image before entry.
+    /// Its directories need no crash-persistence barrier; the live lock and
+    /// workspace reservation still outlive every physical producer.
+    pub(super) fn prepare_cell_scratch(&self) -> Result<(), ExecutionError> {
+        if self.images.workspace().is_some() {
+            return self.prepare_directory();
+        }
+        if !self.directory.is_absolute() || self.directory.components().take(129).count() > 128 {
+            return Err(storage(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bounded absolute directory required",
+            )));
+        }
+        self.host
+            .filesystem()
+            .create_dir_all(&self.directory)
+            .map_err(storage)
+    }
+
+    /// Only shared-cell private scratch is disposable here. Keep the lock inode
+    /// and sealed image stores; an unresolved producer still owns this directory
+    /// until its physical callback/settlement has joined.
+    pub(super) fn discard_cell_scratch(&self) -> anyhow::Result<()> {
+        if let Images::Materialized(_) = &self.images {
+            crate::raft::working::clean(
+                self.host.filesystem().as_ref(),
+                &self.directory,
+                &self.directory.join("working.sqlite"),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn materialized(&self) -> anyhow::Result<PrivateOptions> {
         let Images::Materialized(images) = &self.images else {
             anyhow::bail!("materialized private storage required");
@@ -196,6 +275,25 @@ pub(super) struct RootState {
 }
 
 impl RootState {
+    // Private comparison metadata only. The empty workspace has no durable
+    // inventory root and this value cannot stand in for an image seal.
+    pub fn empty(binding: ImageBinding) -> anyhow::Result<Self> {
+        let geometry = Geometry::new(0, 0)?;
+        let manifest = ExtentManifest::new(binding, geometry, &[])?;
+        Ok(Self {
+            image: LtxImage {
+                epoch: binding.epoch,
+                txid: binding.txid,
+                checksum: binding.checksum,
+                commitment: ImageCommitment::Extents(ExtentRootReference::new(
+                    manifest.root(),
+                    manifest.encode()?.len().try_into()?,
+                )?),
+            },
+            geometry,
+        })
+    }
+
     pub fn of(root: &SealedImageRoot) -> Self {
         let binding = root.manifest().binding();
         Self {
@@ -219,6 +317,23 @@ pub(super) enum State {
 pub(super) enum Preview {
     Materialized(GenerationPin),
     Rooted(Arc<SealedImageRoot>),
+}
+
+pub(super) fn cell_preview_id(
+    cell: &cellar_logic::cell_group::CellHistory,
+    sequence: u64,
+    update: &crate::raft::working::CapturedUpdate,
+    fallback: ImageId,
+) -> Result<ImageId, ExecutionError> {
+    match update.result.commitment {
+        ImageCommitment::Sha256(_) => crate::raft::cell_groups::materialized_image_id(
+            cell,
+            sequence,
+            crate::raft::working::materialized_result(update.result, &update.files)
+                .map_err(private_failure)?,
+        ),
+        ImageCommitment::Extents(_) => Ok(fallback),
+    }
 }
 
 pub(super) enum WorkingImage {
@@ -256,11 +371,90 @@ impl WorkingImage {
         }
     }
 
+    pub(super) fn open_cell(
+        options: &Options,
+        base: &crate::raft::cell_groups::CellImagePin,
+        history: [u8; 32],
+    ) -> anyhow::Result<Self> {
+        use crate::raft::cell_groups::CellImagePin;
+        match (&options.images, base) {
+            (Images::Materialized(_), CellImagePin::Materialized(pin)) => {
+                Ok(Self::Materialized(Box::new(
+                    crate::raft::working::Working::open_pin(&options.materialized()?, Some(pin))?,
+                )))
+            }
+            (Images::Materialized(_), CellImagePin::Empty) => Ok(Self::Materialized(Box::new(
+                crate::raft::working::Working::open_pin(&options.materialized()?, None)?,
+            ))),
+            (Images::Extents { .. }, CellImagePin::Extents(pin)) => Ok(Self::Rooted(Box::new(
+                super::rooted_working::RootWorking::open_pin(options, Some(pin.clone()), history)?,
+            ))),
+            _ => anyhow::bail!("cell image storage differs"),
+        }
+    }
+
+    pub(super) fn capture_cell(
+        &mut self,
+        options: &Options,
+        base: &crate::raft::cell_groups::CellImagePin,
+    ) -> anyhow::Result<crate::raft::working::CapturedUpdate> {
+        use crate::raft::cell_groups::CellImagePin;
+        match (self, base) {
+            (Self::Materialized(working), CellImagePin::Materialized(pin)) => {
+                working.capture_pin(&options.materialized()?, Some(pin))
+            }
+            (Self::Materialized(working), CellImagePin::Empty) => {
+                working.capture_pin(&options.materialized()?, None)
+            }
+            (Self::Rooted(working), CellImagePin::Extents(pin)) => {
+                working.capture_pin(options, Some(pin))
+            }
+            _ => anyhow::bail!("cell image storage differs"),
+        }
+    }
+
+    pub(super) fn capture_initial(
+        &mut self,
+        options: &Options,
+    ) -> anyhow::Result<crate::raft::working::CapturedUpdate> {
+        match self {
+            Self::Materialized(working) => working.capture_pin(&options.materialized()?, None),
+            Self::Rooted(working) => working.capture_pin(options, None),
+        }
+    }
+
     pub fn database(&self) -> &crate::storage::CommandDatabase {
         match self {
             Self::Materialized(working) => &working.database,
             Self::Rooted(working) => &working.database,
         }
+    }
+
+    pub fn database_mut(&mut self) -> &mut crate::storage::CommandDatabase {
+        // Every writable borrow invalidates the captured cut, even if its
+        // caller later aborts. Reuse requires another successful capture.
+        self.begin_mutation();
+        match self {
+            Self::Materialized(working) => &mut working.database,
+            Self::Rooted(working) => &mut working.database,
+        }
+    }
+
+    /// Read a quiescent connection at its captured main/WAL cut. The caller
+    /// must retain the independently replayed preview and check authority;
+    /// this supplies data, never proof.
+    pub(super) fn captured_connection(
+        &self,
+        image: cellar_logic::cell_group::CellImage,
+    ) -> Option<&rusqlite::Connection> {
+        let captured = match self {
+            Self::Materialized(working) => working.captured_image(),
+            Self::Rooted(working) => working.captured_image(),
+        };
+        if captured.map(cellar_logic::cell_group::CellImage::from) != Some(image) {
+            return None;
+        }
+        self.database().quiescent()
     }
 
     pub fn begin_mutation(&mut self) {
@@ -274,6 +468,41 @@ impl WorkingImage {
         match self {
             Self::Materialized(working) => (*working).close(),
             Self::Rooted(working) => (*working).close(),
+        }
+    }
+
+    pub(super) fn close_cell(self, options: &Options) -> anyhow::Result<()> {
+        // Close SQLite/WAL capture before removing any path, including when its
+        // close reports an error. The caller still owns the private lock.
+        let closed = self.close_cell_writer();
+        options.discard_cell_scratch()?;
+        closed
+    }
+
+    pub(super) fn close_cell_writer(self) -> anyhow::Result<()> {
+        match self {
+            Self::Materialized(working) => (*working).close_for_discard(),
+            Self::Rooted(working) => (*working).close(),
+        }
+    }
+
+    pub(super) fn trim_cell(
+        &self,
+        options: &Options,
+        base: &crate::raft::cell_groups::CellImagePin,
+    ) -> anyhow::Result<()> {
+        use crate::raft::cell_groups::CellImagePin;
+        match (self, base) {
+            (Self::Materialized(working), CellImagePin::Materialized(pin)) => {
+                working.trim_through(&options.materialized()?, pin.state().txid)
+            }
+            (Self::Materialized(working), CellImagePin::Empty) => {
+                working.trim_through(&options.materialized()?, cellar_ltx::TXID(0))
+            }
+            (Self::Rooted(working), CellImagePin::Extents(pin)) => {
+                working.trim_through(options, cellar_ltx::TXID(pin.manifest().binding().txid))
+            }
+            _ => anyhow::bail!("cell capture trim storage differs"),
         }
     }
 
@@ -322,22 +551,37 @@ impl WorkingImage {
 }
 
 impl Preview {
+    pub(super) fn cell_pin(&self) -> crate::raft::cell_groups::CellImagePin {
+        match self {
+            Self::Materialized(pin) => {
+                crate::raft::cell_groups::CellImagePin::Materialized(pin.clone())
+            }
+            Self::Rooted(root) => crate::raft::cell_groups::CellImagePin::Extents(root.clone()),
+        }
+    }
+
     pub fn state(&self) -> State {
         match self {
             Self::Materialized(pin) => State::Materialized(pin.state()),
             Self::Rooted(root) => State::Rooted(RootState::of(root)),
         }
     }
-
-    pub fn length(&self) -> u64 {
-        match self.state() {
-            State::Materialized(state) => state.length,
-            State::Rooted(state) => state.geometry.length(),
-        }
-    }
 }
 
 impl Images {
+    pub(super) fn preparation_limits(
+        &self,
+        options: &Options,
+    ) -> anyhow::Result<cellar_ltx::apply::ApplyLimits> {
+        match self {
+            Self::Materialized(store) => Ok(store.apply_limits()),
+            Self::Extents { .. } => options
+                .root_apply_limits
+                .map(Ok)
+                .unwrap_or_else(|| apply_limits(options.limits)),
+        }
+    }
+
     pub fn workspace(&self) -> Option<&NodeWorkspace> {
         match self {
             Self::Materialized(_) => None,
@@ -404,37 +648,101 @@ impl Images {
         update: &CellUpdate,
         history: [u8; 32],
     ) -> anyhow::Result<Preview> {
-        match self {
-            Self::Materialized(_) => {
-                Ok(Preview::Materialized(crate::raft::working::verify_preview(
-                    &options.materialized()?,
-                    base.map(Published::flat).transpose()?,
-                    id,
-                    update,
-                )?))
+        let pin = base.map(|base| match base {
+            Published::Materialized(image) => {
+                crate::raft::cell_groups::CellImagePin::Materialized(image.pin())
             }
+            Published::Rooted(image) => {
+                crate::raft::cell_groups::CellImagePin::Extents(image.image())
+            }
+        });
+        self.preview_payload(
+            options,
+            pin.as_ref(),
+            id,
+            crate::raft::working::CapturedUpdateRef {
+                base: update.base,
+                result: update.result,
+                files: &update.files,
+            },
+            history,
+        )
+    }
+
+    pub(super) fn preview_cell(
+        &self,
+        options: &Options,
+        base: &crate::raft::cell_groups::CellImagePin,
+        id: ImageId,
+        update: &crate::raft::working::CapturedUpdate,
+        history: [u8; 32],
+    ) -> anyhow::Result<Preview> {
+        self.preview_payload(options, Some(base), id, update.as_ref(), history)
+    }
+
+    pub(super) fn preview_initial(
+        &self,
+        options: &Options,
+        id: ImageId,
+        update: &crate::raft::working::CapturedUpdate,
+        history: [u8; 32],
+    ) -> anyhow::Result<Preview> {
+        self.preview_payload(options, None, id, update.as_ref(), history)
+    }
+
+    fn preview_payload(
+        &self,
+        options: &Options,
+        base: Option<&crate::raft::cell_groups::CellImagePin>,
+        id: ImageId,
+        update: crate::raft::working::CapturedUpdateRef<'_>,
+        history: [u8; 32],
+    ) -> anyhow::Result<Preview> {
+        let crate::raft::working::CapturedUpdateRef {
+            base: before,
+            result: after,
+            files,
+        } = update;
+        match self {
+            Self::Materialized(_) => Ok(Preview::Materialized(
+                crate::raft::working::verify_preview_pin(
+                    &options.materialized()?,
+                    match base {
+                        None | Some(crate::raft::cell_groups::CellImagePin::Empty) => None,
+                        Some(crate::raft::cell_groups::CellImagePin::Materialized(pin)) => {
+                            Some(pin)
+                        }
+                        _ => anyhow::bail!("materialized base required"),
+                    },
+                    id,
+                    before,
+                    after,
+                    files,
+                )?,
+            )),
             Self::Extents { store, .. } => {
-                let result = match update.result.commitment {
+                let result = match after.commitment {
                     ImageCommitment::Extents(reference) => reference,
                     _ => anyhow::bail!("extent result required"),
                 };
-                let before = match update.base.commitment {
+                let before = match before.commitment {
                     ImageCommitment::Extents(reference) => reference,
                     _ => anyhow::bail!("extent base required"),
                 };
                 let header = cellar_ltx::ltx::Header::parse(
-                    &update
-                        .files
+                    &files
                         .last()
                         .ok_or_else(|| anyhow::anyhow!("empty update"))?
                         .bytes,
                 )?;
-                let base = base
-                    .map(Published::rooted)
-                    .transpose()?
-                    .map(RootPublishedImage::image);
-                let segments = update
-                    .files
+                let base = match base {
+                    Some(crate::raft::cell_groups::CellImagePin::Extents(pin)) => {
+                        Some(pin.as_ref())
+                    }
+                    None => None,
+                    _ => anyhow::bail!("extent base required"),
+                };
+                let segments = files
                     .iter()
                     .map(|file| {
                         Ok(cellar_ltx::apply::LtxSegment {
@@ -447,16 +755,16 @@ impl Images {
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let prepared = store.prepare_image_root(
-                    base.as_deref(),
+                    base,
                     &ImageRootUpdate {
                         base: before,
                         result,
                         binding: ImageBinding {
                             history,
                             schema: options.application_digest,
-                            epoch: update.result.epoch,
-                            txid: update.result.txid,
-                            checksum: update.result.checksum,
+                            epoch: after.epoch,
+                            txid: after.txid,
+                            checksum: after.checksum,
                         },
                         geometry: Geometry::new(
                             header.page_size,
@@ -464,7 +772,7 @@ impl Images {
                         )?,
                         segments,
                     },
-                    &apply_limits(options.limits)?,
+                    &self.preparation_limits(options)?,
                     &mut vec![0; cellar_ltx::internal::EXTENT_BYTES as usize],
                 )?;
                 Ok(Preview::Rooted(Arc::new(prepared.image)))
@@ -477,10 +785,27 @@ impl Images {
         options: &Options,
         image: &Published,
     ) -> anyhow::Result<cellar_ltx::generation::ImmutableDatabase> {
+        let image = match image {
+            Published::Materialized(image) => {
+                crate::raft::cell_groups::CellImagePin::Materialized(image.pin())
+            }
+            Published::Rooted(image) => {
+                crate::raft::cell_groups::CellImagePin::Extents(image.image())
+            }
+        };
+        self.read_cell(options, &image)
+    }
+
+    pub(super) fn read_cell(
+        &self,
+        options: &Options,
+        image: &crate::raft::cell_groups::CellImagePin,
+    ) -> anyhow::Result<cellar_ltx::generation::ImmutableDatabase> {
+        use crate::raft::cell_groups::CellImagePin;
         match (self, image) {
-            (Self::Materialized(_), Published::Materialized(image)) => {
+            (Self::Materialized(_), CellImagePin::Materialized(image)) => {
                 Ok(cellar_ltx::generation::open_immutable(
-                    image.pin(),
+                    image.clone(),
                     options.query_services.clone(),
                 )?)
             }
@@ -491,10 +816,9 @@ impl Images {
                     cache,
                     ..
                 },
-                Published::Rooted(image),
+                CellImagePin::Extents(image),
             ) => Ok(cellar_ltx::internal::open_extent_image(
                 image
-                    .image()
                     .view()
                     .image(cache_directory.clone(), cache_pool.clone(), *cache)?,
                 options.query_services.clone(),
@@ -522,3 +846,7 @@ pub(super) fn apply_limits(
         max_total_pages: usize::try_from(envelope.max_pages)?,
     })
 }
+
+#[cfg(test)]
+#[path = "images_tests.rs"]
+mod tests;

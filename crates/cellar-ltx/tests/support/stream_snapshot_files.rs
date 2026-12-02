@@ -24,7 +24,11 @@ pub struct Metrics {
     pub random_write_window_calls: AtomicUsize,
     pub native_random_windows: AtomicBool,
     pub file_sync_calls: AtomicUsize,
+    pub fail_file_sync_countdown: AtomicUsize,
+    pub scratch_sync_calls: AtomicUsize,
+    pub reject_scratch_sync: AtomicBool,
     pub dir_sync_calls: AtomicUsize,
+    pub before_dir_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub active_handles: AtomicUsize,
     pub fail_append: AtomicBool,
     pub fail_sync: AtomicBool,
@@ -33,6 +37,7 @@ pub struct Metrics {
     pub corrupt_read_countdown: AtomicUsize,
     pub create_mode: AtomicUsize,
     pub fail_dir_sync: AtomicBool,
+    pub fail_dir_sync_countdown: AtomicUsize,
     pub fail_remove: AtomicBool,
     pub fail_dir_remove_after: AtomicBool,
     pub refuse_dir_remove_with_handles: AtomicBool,
@@ -49,6 +54,7 @@ struct File {
     inner: HostFile,
     metrics: Arc<Metrics>,
     root_metadata: bool,
+    scratch: bool,
 }
 
 impl Drop for File {
@@ -176,8 +182,21 @@ impl HostFileIo for File {
     }
 
     fn sync_all(&mut self) -> io::Result<()> {
+        if self.scratch {
+            self.metrics
+                .scratch_sync_calls
+                .fetch_add(1, Ordering::AcqRel);
+            if self.metrics.reject_scratch_sync.load(Ordering::Acquire) {
+                return Err(io::Error::other("anonymous scratch sync forbidden"));
+            }
+        }
         self.metrics.file_sync_calls.fetch_add(1, Ordering::AcqRel);
-        if self.metrics.fail_sync.swap(false, Ordering::AcqRel) {
+        let countdown = self.metrics.fail_file_sync_countdown.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |n| n.checked_sub(1),
+        );
+        if self.metrics.fail_sync.swap(false, Ordering::AcqRel) || countdown == Ok(1) {
             return Err(io::Error::other("uncertain file sync"));
         }
         self.inner.sync_all()?;
@@ -212,6 +231,7 @@ impl BoundedFiles {
             inner: file,
             metrics: self.metrics.clone(),
             root_metadata: false,
+            scratch: false,
         })
     }
 }
@@ -247,7 +267,14 @@ impl FileSystem for BoundedFiles {
     }
 
     fn temporary_file(&self, _: Option<&Path>) -> io::Result<HostFile> {
-        Ok(self.wrap(DirectFileSystem.temporary_file(Some(&self.directory))?))
+        let inner = DirectFileSystem.temporary_file(Some(&self.directory))?;
+        self.metrics.active_handles.fetch_add(1, Ordering::AcqRel);
+        Ok(HostFile::from_io(File {
+            inner,
+            metrics: self.metrics.clone(),
+            root_metadata: false,
+            scratch: true,
+        }))
     }
 
     fn create_read_write(&self, path: &Path) -> io::Result<HostFile> {
@@ -260,6 +287,7 @@ impl FileSystem for BoundedFiles {
         let file = HostFile::from_io(File {
             inner,
             metrics: self.metrics.clone(),
+            scratch: false,
             root_metadata: path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -304,7 +332,16 @@ impl FileSystem for BoundedFiles {
     fn sync_all(&self, path: &Path) -> io::Result<()> {
         if DirectFileSystem.metadata(path)?.is_dir {
             self.metrics.dir_sync_calls.fetch_add(1, Ordering::AcqRel);
-            if self.metrics.fail_dir_sync.swap(false, Ordering::AcqRel) {
+            let hook = self.metrics.before_dir_sync.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            let countdown = self.metrics.fail_dir_sync_countdown.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |n| n.checked_sub(1),
+            );
+            if self.metrics.fail_dir_sync.swap(false, Ordering::AcqRel) || countdown == Ok(1) {
                 return Err(io::Error::other("injected directory sync failure"));
             }
         }

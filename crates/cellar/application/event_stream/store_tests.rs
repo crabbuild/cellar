@@ -82,7 +82,7 @@ async fn run_case(
         let mut context = crate::host_io::IoContext::new();
         Arc::get_mut(&mut context).unwrap().native_activation = Some(activation.clone());
         let _context = crate::host_io::CurrentGuard::enter(context);
-        let db = Storage(activation, None, 0);
+        let db = Storage::native(activation, None, 0);
         super::super::schema::open(&db)?;
         let definition = definition();
         db.tx(|tx| {
@@ -106,6 +106,641 @@ fn deadline(db: &Storage) -> Result<Option<i64>> {
     Ok(db
         .work_installation(cellar_logic::work::Reason::StreamMaintenance)?
         .map(|work| work.at_ms))
+}
+
+fn status_caller(definition: &Definition) -> Result<Authority> {
+    Ok(serde_json::from_value(json!({
+        "resource": definition.resource,
+        "principal": "shop",
+        "grant": "owner",
+        "source": "Counter:consumer",
+        "action": Action::Consume,
+    }))?)
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn resolved_fetch_selects_identity_with_lease_and_replays_exact_batch() -> Result<()> {
+    run_case(|db, definition| {
+        let mut request = json!({"fetch_id":"a".repeat(32),"max_records":10,"max_bytes":100});
+        // The established operation still refuses an absent expected identity.
+        assert!(super::super::subscription_store::next_from(
+            &db,
+            &definition,
+            "projection".into(),
+            &request,
+            false
+        )
+        .is_err());
+        let first = super::super::subscription_store::next_from(
+            &db,
+            &definition,
+            "projection".into(),
+            &request,
+            true,
+        )?;
+        let batch = first.value.context("first batch")?;
+        let receipt = super::super::Receipt::decode(batch["receipt"].as_str().unwrap())?;
+        assert_eq!(receipt.subscription, first.identity.id);
+        assert_eq!(receipt.incarnation, first.identity.generation);
+        request["expected"] = serde_json::to_value(&first.identity)?;
+        let replay = super::super::subscription_store::next_from(
+            &db,
+            &definition,
+            "projection".into(),
+            &request,
+            true,
+        )?;
+        assert_eq!(replay.identity, first.identity);
+        assert_eq!(replay.value, Some(batch));
+        request["fetch_id"] = json!("b".repeat(32));
+        let busy = super::super::subscription_store::next_from(
+            &db,
+            &definition,
+            "projection".into(),
+            &request,
+            true,
+        )
+        .err()
+        .context("competing lease accepted")?;
+        assert_eq!(
+            busy.downcast_ref::<super::super::DeliveryError>()
+                .unwrap()
+                .code,
+            ErrorCode::LeaseBusy
+        );
+        let leases = db.system_sql_read("SELECT count(*) AS n FROM __sys_stream_leases", &[])?;
+        assert_eq!(number(&leases[0], "n")?, 1);
+        let sub = db.system_sql_read(
+            "SELECT next_lease_generation AS n FROM __sys_stream_subscriptions",
+            &[],
+        )?;
+        assert_eq!(number(&sub[0], "n")?, 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn empty_resolved_fetch_rejects_reset_before_another_lease() -> Result<()> {
+    run_case(|db, definition| {
+        db.tx(|tx| {
+            tx.system_sql("DELETE FROM __sys_stream_events", &[])?;
+            tx.system_sql(
+                "UPDATE __sys_stream SET earliest_offset=3,rows=0,bytes=0",
+                &[],
+            )?;
+            tx.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=2", &[])?;
+            Ok(())
+        })?;
+        let mut request = json!({"fetch_id":"a".repeat(32),"max_records":10,"max_bytes":100});
+        let empty = super::super::subscription_store::next_from(
+            &db,
+            &definition,
+            "projection".into(),
+            &request,
+            true,
+        )?;
+        assert!(empty.value.is_none());
+        request["expected"] = serde_json::to_value(&empty.identity)?;
+        db.system_sql(
+            "UPDATE __sys_stream_subscriptions SET generation=?",
+            &["f".repeat(32).into()],
+        )?;
+        let reset = super::super::subscription_store::next_from(
+            &db,
+            &definition,
+            "projection".into(),
+            &request,
+            true,
+        )
+        .err()
+        .context("empty poll retargeted after reset")?;
+        assert_eq!(
+            reset
+                .downcast_ref::<super::super::DeliveryError>()
+                .unwrap()
+                .code,
+            ErrorCode::SubscriptionReset
+        );
+        let leases = db.system_sql_read("SELECT count(*) AS n FROM __sys_stream_leases", &[])?;
+        assert_eq!(number(&leases[0], "n")?, 0);
+        Ok(())
+    })
+    .await
+}
+
+fn acknowledgment_receipt(definition: &Definition) -> super::super::Receipt {
+    super::super::Receipt {
+        resource: definition.resource.id.clone(),
+        partition: 0,
+        name: "projection".into(),
+        subscription: "00000000000000000000000000000002".into(),
+        incarnation: "00000000000000000000000000000003".into(),
+        generation: 1,
+        token: "a".repeat(64),
+        first: 1,
+        last: 2,
+    }
+}
+
+fn catalog_configuration_fixture(
+    db: &Storage,
+    definition: &Definition,
+) -> Result<(Authority, Value)> {
+    use base64::Engine;
+    let caller = Authority::deployment("shop", definition)?;
+    let operation = super::super::raft::operation("shop", definition)?;
+    let encoded = serde_json::to_string(definition)?;
+    let digest = hex::encode(Sha256::digest(encoded.as_bytes()));
+    let authority = serde_json::to_string(&caller)?;
+    super::super::catalog_schema::open(db)?;
+    db.system_sql("INSERT INTO __sys_event_catalog(id,name,lifecycle,tenant,application,family,desired_revision,pending_definition,pending_authority,operation,digest,operation_authority,retry_at_ms) VALUES(?,?,'creating',?,?,?,?,?,?,?,?,?,1000)",
+        &[definition.resource.id.clone().into(),definition.resource.name.clone().into(),definition.resource.tenant.clone().into(),definition.resource.application.clone().into(),definition.resource.family.clone().into(),definition.revision.into(),encoded.clone().into(),authority.clone().into(),operation.clone().into(),digest.clone().into(),authority.into()])?;
+    db.system_sql("INSERT INTO __sys_event_catalog_receipts(operation,resource,kind,digest,principal,grant_id) VALUES(?,?,'configure',?,'shop','owner')",&[operation.clone().into(),definition.resource.id.clone().into(),digest.into()])?;
+    Ok((
+        caller,
+        json!({"operation":operation,"definition":base64::engine::general_purpose::STANDARD.encode(encoded)}),
+    ))
+}
+
+#[tokio::test]
+async fn catalog_configuration_join_reads_exact_intent_without_rearming_or_delivering() -> Result<()>
+{
+    run_case(|db, definition| {
+        let (caller, body) = catalog_configuration_fixture(&db, &definition)?;
+        let scope = super::super::catalog_scope(&definition.resource)?;
+        let authority = crate::application::consensus::native_event_rpc::Authority::Event(caller);
+        let before = db.system_sql("SELECT * FROM __sys_event_catalog", &[])?;
+        let receipts = db.system_sql("SELECT * FROM __sys_event_catalog_receipts", &[])?;
+        let read = || super::super::metadata::read(&db, &scope, "__catalogConfigureReceipt", &authority, &body, usize::MAX);
+        for _ in 0..2 {
+            let pending = read()?;
+            assert_eq!(pending["state"], "creating");
+            assert_eq!(pending["operation"], body["operation"]);
+            assert!(pending["accepted_digest"].is_null());
+        }
+        assert_eq!(db.system_sql("SELECT * FROM __sys_event_catalog", &[])?, before);
+        assert_eq!(db.system_sql("SELECT * FROM __sys_event_catalog_receipts", &[])?, receipts);
+        db.system_sql("UPDATE __sys_event_catalog SET lifecycle='active',definition=pending_definition,pending_definition=NULL,pending_authority=NULL,accepted_revision=1,desired_revision=NULL", &[])?;
+        assert_eq!(read()?["state"], "active");
+        db.system_sql("UPDATE __sys_event_catalog SET lifecycle='deleted'", &[])?;
+        assert_eq!(read().unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::DestinationDeleted);
+        let mut absent = body.clone();
+        absent["operation"] = json!("f".repeat(32));
+        let refused = super::super::metadata::read(&db, &scope, "__catalogConfigureReceipt", &authority, &absent, usize::MAX).unwrap_err();
+        assert_eq!(refused.downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::DestinationDeleted);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn broker_configuration_receipt_preserves_state_and_requires_exact_authority() -> Result<()> {
+    use base64::Engine;
+    run_case(|db, mut definition| {
+        let caller = Authority::deployment("shop", &definition)?;
+        let scope = super::super::cell_scope(&definition.resource)?;
+        let operation = "1".repeat(32);
+        let encoded = serde_json::to_vec(&definition)?;
+        let digest = hex::encode(Sha256::digest(&encoded));
+        db.system_sql("UPDATE __sys_stream SET config_operation=?,config_digest=?", &[operation.clone().into(),digest.clone().into()])?;
+        // This older retention fixture inserts a synthetic cursor. Configuration
+        // updates require its start policy to use the real initializer's codec.
+        db.system_sql("UPDATE __sys_stream_subscriptions SET start=?", &[serde_json::to_string(&definition.subscriptions[0].start)?.into()])?;
+        let body = json!({"operation":operation,"definition":base64::engine::general_purpose::STANDARD.encode(encoded)});
+        let read = |caller: &Authority, body: &Value| super::super::metadata::read(
+            &db, &scope, "__streamConfigureReceipt",
+            &crate::application::consensus::native_event_rpc::Authority::Event(caller.clone()), body, usize::MAX,
+        );
+        let before = db.system_sql_read("SELECT * FROM __sys_stream", &[])?;
+        let subscriptions = db.system_sql_read("SELECT * FROM __sys_stream_subscriptions", &[])?;
+        let work = db.work_installation(cellar_logic::work::Reason::StreamMaintenance)?;
+        for _ in 0..2 {
+            let receipt = read(&caller, &body)?;
+            assert_eq!(receipt, json!({"revision":"1","resource":definition.resource.id,"operation":operation,"digest":digest}));
+        }
+        let mut changed = body.clone();
+        definition.max_records += 1;
+        definition.revision = 2;
+        changed["definition"] = json!(base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&definition)?));
+        assert_eq!(read(&caller, &changed).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::ConfigConflict);
+        let mut absent = changed.clone(); absent["operation"] = json!("2".repeat(32));
+        assert_eq!(read(&caller, &absent).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::OperationUnknown);
+        let mut foreign = caller.clone(); foreign.principal = "other".into();
+        assert_eq!(read(&foreign, &body).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::Forbidden);
+        let mut ordinary = serde_json::to_value(&caller)?;
+        ordinary["provision"] = json!(false);
+        let ordinary: Authority = serde_json::from_value(ordinary)?;
+        assert_eq!(read(&ordinary, &body).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::Forbidden);
+        assert_eq!(db.system_sql_read("SELECT * FROM __sys_stream", &[])?, before);
+        assert_eq!(db.system_sql_read("SELECT * FROM __sys_stream_subscriptions", &[])?, subscriptions);
+        assert_eq!(db.work_installation(cellar_logic::work::Reason::StreamMaintenance)?, work);
+        // A known-missing revision still takes the ordinary update path.
+        initialize_storage(&db, &scope, &caller, &absent, || panic!("existing stream sampled initial time"))?;
+        assert_eq!(read(&caller, &absent)?["revision"], "2");
+        db.system_sql("UPDATE __sys_stream SET lifecycle='deleted'", &[])?;
+        assert_eq!(read(&caller, &absent).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::DestinationDeleted);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn catalog_configuration_join_refuses_changed_body_caller_grant_and_operation() -> Result<()>
+{
+    use base64::Engine;
+    run_case(|db, mut definition| {
+        let (caller, body) = catalog_configuration_fixture(&db, &definition)?;
+        let read = |caller: &Authority, body: &Value| super::super::catalog::configuration_receipt_read(&db, caller, body);
+        let mut changed = body.clone();
+        definition.max_records += 1;
+        changed["definition"] = json!(base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&definition)?));
+        assert_eq!(read(&caller, &changed).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::ConfigConflict);
+        changed = body.clone();
+        changed["operation"] = json!("a".repeat(32));
+        assert_eq!(read(&caller, &changed).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::OperationUnknown);
+        let mut foreign = caller.clone();
+        foreign.principal = "another".into();
+        assert_eq!(read(&foreign, &body).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::Forbidden);
+        let ordinary: Authority = serde_json::from_value(json!({"resource":caller.resource,"principal":"shop","grant":"owner","action":Action::Configure}))?;
+        assert!(read(&ordinary, &body).is_err());
+        db.system_sql("UPDATE __sys_event_catalog SET operation=?", &["b".repeat(32).into()])?;
+        assert_eq!(read(&caller, &body).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::ConfigConflict);
+        db.system_sql("UPDATE __sys_event_catalog SET definition=?", &[serde_json::to_string(&Definition {grants:vec![], ..definition})?.into()])?;
+        assert_eq!(read(&caller, &body).unwrap_err().downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::Forbidden);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn retained_read_uses_verified_immutable_frame_without_command_capability() -> Result<()> {
+    use cellar_ltx::generation::{GenerationLimits, GenerationStore, ImageId, ReadServices};
+    use cellar_ltx::host::{DirectFileSystem, FileSystem};
+
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain.run(async {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("stream.sqlite");
+        let definition = definition();
+        let connection = rusqlite::Connection::open(&path)?;
+        connection.execute_batch(include_str!("schema.sql"))?;
+        connection.execute("INSERT INTO __sys_stream(singleton,definition,revision,lifecycle,next_offset,earliest_offset,bytes,rows,logical_ms,config_operation,config_digest,config_principal,config_grant,byte_position) VALUES(1,?1,1,'active',2,1,3,1,0,'operation','digest','shop','owner',3)", [serde_json::to_string(&definition)?])?;
+        connection.execute("INSERT INTO __sys_stream_events(offset,lane,sequence,envelope,size,append_ms,byte_position) VALUES(1,'lane',1,?1,3,100,3)", [b"abc".as_slice()])?;
+        let mut acknowledgment = acknowledgment_receipt(&definition);
+        acknowledgment.last = 1;
+        connection.execute("INSERT INTO __sys_stream_subscriptions(id,name,generation,start,checkpoint,required) VALUES('00000000000000000000000000000002','projection','00000000000000000000000000000003','\"earliest\"',1,1)", [])?;
+        connection.execute("INSERT INTO __sys_stream_ack_receipts(subscription,receipt) VALUES(?1,?2)", [&acknowledgment.subscription, &acknowledgment.encode()?])?;
+        let page_size: u32 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        drop(connection);
+        let filesystem = Arc::new(DirectFileSystem);
+        let mut file = filesystem.open(&path)?;
+        let length = file.file_len()?;
+        let bytes = file.read_exact_at(0, usize::try_from(length)?)?;
+        drop(file);
+        let store = GenerationStore::open(directory.path().join("images"), filesystem, GenerationLimits::default())?;
+        let pin = store.prepare_image_file(ImageId::new([1;16])?, &path, cellar_ltx::apply::ImageState {
+            epoch:1,txid:cellar_ltx::TXID(1),checksum:0,page_size,length,digest:Sha256::digest(&bytes).into(),
+        })?;
+        let reader = crate::storage::open_immutable_generation(pin, crate::storage::ImmutableQueryOptions {
+            sqlite_vec:false,services:ReadServices {now_unix_millis:Arc::new(|| 0),fill_random:Arc::new(|bytes| bytes.fill(1))},
+        })?.with_result_limit(4100);
+        crate::storage::QueryFrame::run(reader, |frame| {
+            let db = frame.storage();
+            assert!(crate::storage::capture_raft_dispatch().is_err());
+            assert!(db.system_sql("SELECT 1", &[]).is_err());
+            let mut caller = status_caller(&definition)?;
+            caller.action = Action::Read;
+            let page = super::super::metadata::read(&db, &super::super::cell_scope(&definition.resource)?, "__streamRead",
+                &super::super::super::consensus::native_event_rpc::Authority::Event(caller), &json!({}), frame.database().result_limit())?;
+            assert_eq!(page["records"],json!([{"offset":"1","envelope":"YWJj"}]));
+            assert_eq!(page["next"],"2");
+            let completed = super::super::metadata::read(&db, &super::super::cell_scope(&definition.resource)?, "__streamAckReceipt",
+                &super::super::super::consensus::native_event_rpc::Authority::Event(status_caller(&definition)?),
+                &json!({"subscription":"projection","receipt":acknowledgment.encode()?}), frame.database().result_limit())?;
+            assert_eq!(completed["status"],"already_acknowledged");
+            assert_eq!(db.system_sql_read("SELECT logical_ms FROM __sys_stream", &[])?[0].get("logical_ms"), Some(&SqlValue::Integer(0)));
+            Ok(())
+        })
+    }).await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn ack_receipt_read_observes_completed_progress_without_expiring_or_mutating() -> Result<()> {
+    run_case(|db, definition| {
+        let requested = acknowledgment_receipt(&definition);
+        let caller = status_caller(&definition)?;
+        let body = json!({"subscription":"projection","receipt":requested.encode()?});
+        let read = |body: &Value| {
+            super::super::metadata::read(
+                &db,
+                &super::super::cell_scope(&definition.resource)?,
+                "__streamAckReceipt",
+                &super::super::super::consensus::native_event_rpc::Authority::Event(caller.clone()),
+                body,
+                usize::MAX,
+            )
+        };
+        db.system_sql(
+            "INSERT INTO __sys_stream_leases VALUES(?,1,?,'fetch',1,2,100,5000)",
+            &[
+                requested.subscription.clone().into(),
+                requested.token.clone().into(),
+            ],
+        )?;
+        let snapshot = || {
+            Ok::<_, anyhow::Error>((
+                db.system_sql_read("SELECT * FROM __sys_stream", &[])?,
+                db.system_sql_read("SELECT * FROM __sys_stream_subscriptions", &[])?,
+                db.system_sql_read("SELECT * FROM __sys_stream_leases", &[])?,
+                db.system_sql_read("SELECT * FROM __sys_stream_ack_receipts", &[])?,
+                deadline(&db)?,
+            ))
+        };
+        let before = snapshot()?;
+        // Wall time is past expiry; an observation cannot expire this lease.
+        assert_eq!(read(&body)?["status"], "pending");
+        let mut forged = requested.clone();
+        forged.token = "b".repeat(64);
+        assert_eq!(
+            read(&json!({"subscription":"projection","receipt":forged.encode()?}))?["status"],
+            "pending"
+        );
+        assert_eq!(snapshot()?, before);
+        db.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=2", &[])?;
+        db.system_sql("DELETE FROM __sys_stream_leases", &[])?;
+        db.system_sql(
+            "INSERT INTO __sys_stream_ack_receipts VALUES(?,?)",
+            &[
+                requested.subscription.clone().into(),
+                requested.encode()?.into(),
+            ],
+        )?;
+        let before = snapshot()?;
+        assert_eq!(read(&body)?["status"], "already_acknowledged");
+        assert_eq!(snapshot()?, before);
+        let mut later = requested.clone();
+        later.generation = 2;
+        later.first = 3;
+        later.last = 4;
+        db.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=4", &[])?;
+        db.system_sql(
+            "UPDATE __sys_stream_ack_receipts SET receipt=?",
+            &[later.encode()?.into()],
+        )?;
+        let before = snapshot()?;
+        assert_eq!(read(&body)?["status"], "obsolete");
+        later.first = 5;
+        later.last = 6;
+        assert_eq!(
+            read(&json!({"subscription":"projection","receipt":later.encode()?}))?["status"],
+            "pending"
+        );
+        assert_eq!(snapshot()?, before);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn ack_receipt_read_requires_current_grant_scope_and_subscription_incarnation() -> Result<()>
+{
+    run_case(|db, definition| {
+        let requested = acknowledgment_receipt(&definition);
+        let caller = status_caller(&definition)?;
+        let body = json!({"subscription":"projection","receipt":requested.encode()?});
+        db.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=2", &[])?;
+        db.system_sql("INSERT INTO __sys_stream_ack_receipts VALUES(?,?)", &[requested.subscription.clone().into(), requested.encode()?.into()])?;
+        let scope = super::super::cell_scope(&definition.resource)?;
+        let read = |caller: &Authority, body: &Value| super::super::metadata::read(
+            &db, &scope, "__streamAckReceipt",
+            &super::super::super::consensus::native_event_rpc::Authority::Event(caller.clone()), body, usize::MAX,
+        );
+        let refusal = |failure: anyhow::Error, code| assert_eq!(
+            failure.downcast_ref::<super::super::DeliveryError>().unwrap().code, code,
+        );
+        assert_eq!(read(&caller, &body)?["status"], "already_acknowledged");
+        let mut wrong = caller.clone();
+        wrong.action = Action::Read;
+        refusal(read(&wrong, &body).unwrap_err(), ErrorCode::Forbidden);
+        wrong = caller.clone();
+        wrong.resource.id = "f".repeat(32);
+        assert!(format!("{:#}", read(&wrong, &body).unwrap_err())
+            .contains("event RPC authority does not match its target"));
+        refusal(read(&caller, &json!({"subscription":"projection","receipt":"bad"})).unwrap_err(), ErrorCode::StaleReceipt);
+        let mut changed = definition.clone();
+        changed.grants[0].subscriptions.clear();
+        db.system_sql("UPDATE __sys_stream SET definition=?", &[serde_json::to_string(&changed)?.into()])?;
+        refusal(read(&caller, &body).unwrap_err(), ErrorCode::Forbidden);
+        db.system_sql("UPDATE __sys_stream SET definition=?", &[serde_json::to_string(&definition)?.into()])?;
+        db.system_sql("UPDATE __sys_stream_subscriptions SET state='deleted'", &[])?;
+        refusal(read(&caller, &body).unwrap_err(), ErrorCode::SubscriptionReset);
+        db.system_sql("UPDATE __sys_stream_subscriptions SET state='active',id='00000000000000000000000000000004',generation='00000000000000000000000000000005'", &[])?;
+        refusal(read(&caller, &body).unwrap_err(), ErrorCode::SubscriptionReset);
+        db.system_sql("UPDATE __sys_stream SET lifecycle='deleted'", &[])?;
+        refusal(read(&caller, &body).unwrap_err(), ErrorCode::DestinationDeleted);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn retained_read_observes_one_frontier_without_mutating_stream_or_work() -> Result<()> {
+    run_case(|db, definition| {
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Read;
+        let scope = super::super::cell_scope(&definition.resource)?;
+        let read = |body: &Value| {
+            super::super::metadata::read(
+                &db,
+                &scope,
+                "__streamRead",
+                &super::super::super::consensus::native_event_rpc::Authority::Event(caller.clone()),
+                body,
+                usize::MAX,
+            )
+        };
+        let before = db.system_sql_read("SELECT * FROM __sys_stream", &[])?;
+        let work = deadline(&db)?;
+        let page = read(&json!({"max_records":1,"max_bytes":1}))?;
+        assert_eq!(page["earliest"], "1");
+        assert_eq!(page["end"], "3");
+        assert_eq!(page["next"], "2");
+        assert_eq!(page["records"], json!([{"offset":"1","envelope":"YQ=="}]));
+        assert_eq!(read(&json!({"next":"2"}))?["next"], "3");
+        assert_eq!(read(&json!({"next":"3"}))?["records"], json!([]));
+        let invalid = read(&json!({"next":"4"})).unwrap_err();
+        assert_eq!(
+            invalid
+                .downcast_ref::<super::super::DeliveryError>()
+                .unwrap()
+                .code,
+            ErrorCode::InvalidCursor
+        );
+        assert_eq!(
+            db.system_sql_read("SELECT * FROM __sys_stream", &[])?,
+            before
+        );
+        assert_eq!(deadline(&db)?, work);
+        assert_eq!(
+            db.system_sql_read("SELECT offset FROM __sys_stream_events", &[])?
+                .len(),
+            2
+        );
+        // Only committed maintenance can move the frontier. A cursor that was
+        // valid in an earlier image must then report the new earliest offset.
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=1", &[])?;
+        db.system_sql("UPDATE __sys_stream SET earliest_offset=2", &[])?;
+        let expired = read(&json!({"next":"1"})).unwrap_err();
+        let expired = expired
+            .downcast_ref::<super::super::DeliveryError>()
+            .unwrap();
+        assert_eq!(expired.code, ErrorCode::CursorExpired);
+        assert_eq!(expired.data["earliest"], "2");
+        db.system_sql(
+            "UPDATE __sys_stream_events SET size=4,envelope=? WHERE offset=2",
+            &[SqlValue::Blob(vec![b'a'; 4])],
+        )?;
+        let bounded = super::super::metadata::read(
+            &db,
+            &scope,
+            "__streamRead",
+            &super::super::super::consensus::native_event_rpc::Authority::Event(caller),
+            &json!({}),
+            4100,
+        )
+        .unwrap_err();
+        assert_eq!(
+            bounded
+                .downcast_ref::<super::super::DeliveryError>()
+                .unwrap()
+                .code,
+            ErrorCode::BatchTooSmall
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn retained_read_requires_current_read_grant_and_live_resource() -> Result<()> {
+    run_case(|db, definition| {
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Read;
+        let scope = super::super::cell_scope(&definition.resource)?;
+        let read = |scope: &str, caller: &Authority| {
+            super::super::metadata::read(
+                &db,
+                scope,
+                "__streamRead",
+                &super::super::super::consensus::native_event_rpc::Authority::Event(caller.clone()),
+                &json!({}),
+                usize::MAX,
+            )
+        };
+        let refusal = |failure: anyhow::Error, code| {
+            assert_eq!(
+                failure
+                    .downcast_ref::<super::super::DeliveryError>()
+                    .unwrap()
+                    .code,
+                code
+            )
+        };
+        read(&scope, &caller)?;
+        let mut wrong_action = caller.clone();
+        wrong_action.action = Action::Consume;
+        refusal(
+            read(&scope, &wrong_action).unwrap_err(),
+            ErrorCode::Forbidden,
+        );
+        assert!(read("__EventStream:foreign", &caller).is_err());
+        let mut revoked = definition.clone();
+        revoked.grants[0].read = false;
+        db.system_sql(
+            "UPDATE __sys_stream SET definition=?",
+            &[serde_json::to_string(&revoked)?.into()],
+        )?;
+        refusal(read(&scope, &caller).unwrap_err(), ErrorCode::Forbidden);
+        db.system_sql(
+            "UPDATE __sys_stream SET definition=?,lifecycle='deleted'",
+            &[serde_json::to_string(&definition)?.into()],
+        )?;
+        refusal(
+            read(&scope, &caller).unwrap_err(),
+            ErrorCode::DestinationDeleted,
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn subscription_status_observes_expired_lease_without_mutating_deadline_authority(
+) -> Result<()> {
+    run_case(|db, definition| {
+        let caller = status_caller(&definition)?;
+        let body = json!({"subscription":"projection"});
+        db.system_sql("INSERT INTO __sys_stream_leases VALUES('00000000000000000000000000000002',1,'token','fetch',1,2,100,5000)", &[])?;
+        let before = db.system_sql_read("SELECT logical_ms,earliest_offset,next_offset FROM __sys_stream", &[])?;
+        let work = deadline(&db)?;
+        let status: super::super::SubscriptionStatus = serde_json::from_value(
+            super::super::lifecycle_store::status_read(&db, &caller, &body)?
+        )?;
+        assert_eq!(status.identity.id, "00000000000000000000000000000002");
+        assert_eq!(status.identity.generation, "00000000000000000000000000000003");
+        assert_eq!(status.checkpoint, 0);
+        assert_eq!(status.observation.retained_lag_records, 2);
+        assert!(!status.observation.lease_active);
+        assert_eq!(status.lease.unwrap().expires_ms, 5000);
+        assert_eq!(db.system_sql_read("SELECT logical_ms,earliest_offset,next_offset FROM __sys_stream", &[])?, before);
+        assert_eq!(db.system_sql_read("SELECT expires_ms FROM __sys_stream_leases", &[])?.len(), 1);
+        assert_eq!(db.system_sql_read("SELECT offset FROM __sys_stream_events", &[])?.len(), 2);
+        assert_eq!(deadline(&db)?, work);
+        let mut administrator = caller.clone();
+        administrator.action = Action::Administer;
+        let observed: super::super::SubscriptionStatus = serde_json::from_value(
+            super::super::lifecycle_store::status_read(&db, &administrator, &body)?
+        )?;
+        assert_eq!(observed.identity, status.identity);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn subscription_status_requires_current_grant_and_observes_recreation() -> Result<()> {
+    run_case(|db, definition| {
+        let caller = status_caller(&definition)?;
+        let body = json!({"subscription":"projection"});
+        let read = |caller: &Authority| super::super::lifecycle_store::status_read(&db, caller, &body);
+        let refusal = |error: anyhow::Error, code| {
+            assert_eq!(error.downcast_ref::<super::super::DeliveryError>().unwrap().code, code);
+        };
+        let original: super::super::SubscriptionStatus = serde_json::from_value(read(&caller)?)?;
+        let mut wrong_action = caller.clone();
+        wrong_action.action = Action::Append;
+        refusal(read(&wrong_action).unwrap_err(), ErrorCode::Forbidden);
+        let mut changed = definition.clone();
+        changed.grants[0].subscriptions.clear();
+        db.system_sql("UPDATE __sys_stream SET definition=?", &[serde_json::to_string(&changed)?.into()])?;
+        refusal(read(&caller).unwrap_err(), ErrorCode::Forbidden);
+        let mut administrator = caller.clone();
+        administrator.action = Action::Administer;
+        read(&administrator)?;
+        changed.grants.clear();
+        db.system_sql("UPDATE __sys_stream SET definition=?", &[serde_json::to_string(&changed)?.into()])?;
+        refusal(read(&administrator).unwrap_err(), ErrorCode::Forbidden);
+        db.system_sql("UPDATE __sys_stream SET definition=?", &[serde_json::to_string(&definition)?.into()])?;
+        db.system_sql("UPDATE __sys_stream_subscriptions SET state='deleted'", &[])?;
+        refusal(read(&caller).unwrap_err(), ErrorCode::SubscriptionReset);
+        db.system_sql("UPDATE __sys_stream_subscriptions SET state='active',id='00000000000000000000000000000004',generation='00000000000000000000000000000005'", &[])?;
+        let recreated: super::super::SubscriptionStatus = serde_json::from_value(read(&caller)?)?;
+        assert_ne!(recreated.identity, original.identity);
+        assert_eq!(recreated.identity.id, "00000000000000000000000000000004");
+        db.system_sql("UPDATE __sys_stream SET lifecycle='deleted'", &[])?;
+        refusal(read(&caller).unwrap_err(), ErrorCode::DestinationDeleted);
+        Ok(())
+    }).await
 }
 
 #[tokio::test]

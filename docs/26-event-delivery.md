@@ -76,6 +76,13 @@ domain. A declared binding, an active catalog entry and successful readiness
 checks are required. Bucket-backed storage, replication and durable wake
 discovery currently are required even for a single deployed node.
 
+Shared Raft applications compile resource ownership with
+`Registry::raft_event_stream(Definition)` and register its broker/catalog classes
+as managed namespaces. Their stream bindings currently require explicit UUIDs.
+The same publishing, subscription and inbox APIs use independently proved source
+and destination commands. See [shared EventStream durable work](design/multi-raft/cell-groups/event-stream-durable-work.md)
+for setup, proof boundaries and qualification limits.
+
 ### Resource readiness and development formats
 
 `Node::start` waits for resource activation while supervising the node. If the
@@ -184,6 +191,9 @@ another worker to receive the same records with a new receipt; it does not stop
 the old worker's effects. A delayed acknowledgment or extension cannot settle or
 extend that replacement lease. Reset changes the subscription incarnation even
 when replay starts at the same offset, so old receipts return `SubscriptionReset`.
+A subscription handle also pins the identity from a successful fetch, including
+an empty result. Create a new handle to adopt a replacement after reset; an
+existing long poll cannot silently switch incarnations.
 A replayed successful acknowledgment may return `AlreadyAcknowledged` while a
 later batch is leased; that result describes only the original receipt. Keep
 inbox receipts and business effects in the same stable consumer database and

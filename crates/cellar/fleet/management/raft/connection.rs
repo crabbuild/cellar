@@ -32,6 +32,8 @@ pub struct RaftFleetNamespace {
     /// Must match the existing namespace Root; opening never changes its mode.
     #[serde(default = "materialized")]
     pub image_storage: crate::raft::catalog::RaftImageStorage,
+    /// Explicit bounded physical-group directory discovery and operation limits.
+    pub group_directory: crate::raft::cell_groups::DirectoryLimits,
 }
 
 fn materialized() -> crate::raft::catalog::RaftImageStorage {
@@ -51,6 +53,13 @@ pub enum RaftFleetNamespaceScope {
 }
 
 impl RaftFleetControl {
+    /// Immutable namespace identity from this verified connection. This is the
+    /// catalog scope digest used by recovery/launch inventory, not NamespaceId.
+    /// Retaining it grants no placement, startup or serving permission.
+    pub fn namespace_digest(&self, namespace: &str) -> Result<[u8; 32]> {
+        Ok(self.managed_namespace(namespace)?.namespace().root_digest())
+    }
+
     /// Connect only to exact existing coordination and namespace roots. This
     /// never initializes a fleet, namespace, node or controller. The complete
     /// namespace set is checked before exposing any mutation interface.
@@ -121,7 +130,9 @@ impl RaftFleetControl {
                 _ = timer => return Err(FleetCatalogError::Unconfirmed.into()),
                 result = adapter.existing_namespace(namespace_config) => result.map_err(namespace_failure)?,
             };
-            namespaces.push(opened);
+            namespaces.push(
+                RangeDirectory::new(opened, entry.group_directory).map_err(namespace_failure)?,
+            );
         }
         catalog
             .check_inventory(&root, &namespaces, turn.remaining()?)

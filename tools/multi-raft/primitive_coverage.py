@@ -1,0 +1,1012 @@
+#!/usr/bin/env python3
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+"""Independent CG-17 coverage admission. Read artifacts; never run their commands.
+
+The export audit derives the public API from rustdoc rather than trusting a
+producer's symbol list.
+"""
+
+import argparse
+import hashlib
+import heapq
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+PACKAGE = Path("docs/design/multi-raft/cell-groups")
+CONTRACTS = ("primitive-inventory.json", "primitive-coverage-requirements.json",
+             "primitive-coverage.schema.json")
+SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs"}
+DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
+FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
+            "filesystem", "payload", "http-rpc", "websocket", "container", "other"}
+STATEFUL_FAMILIES = FAMILIES - {"http-rpc", "websocket", "other"}
+FEATURES = ("native", "native-no-default", "python", "javascript", "mixed")
+AXES = {"image": ["materialized", "extents"], "namespace": ["managed", "unmanaged"],
+        "minimum": ["quorum", "s3"], "occupancy": [1, 2]}
+SCENARIOS = {
+    "retry": (None, {"commit-reply-lost", "same-id-reconciled"}),
+    "leader": ("primitives_leader_loss_quorum_refusal_and_restart",
+               {"leader-killed", "quorum-refused", "follower-caught-up", "voter-replaced", "retained-restart"}),
+    "movement": ("primitives_split_merge_placement_and_wakeup",
+                 {"cell-moved", "split", "merge", "placed", "parked", "woken", "controller-restarted"}),
+    "archive": ("primitives_archive_outage_reclaim_and_recovery",
+                {"rustfs-unavailable", "archive-debt-bounded", "rustfs-returned", "log-reclaimed", "archive-restored"}),
+    "disaster": ("primitives_zero_quorum_fresh_incarnation",
+                 {"old-writers-fenced", "voter-disk-erased", "fresh-incarnation", "fresh-quorum", "old-token-refused"}),
+    "shutdown": ("primitives_cancellation_capacity_and_joined_shutdown",
+                 {"request-cancelled", "capacity-refused", "owner-revoked", "joined-close", "obligations-resumed"}),
+}
+ROLES = {"application", "voter", "cli", "test"}
+# Only constrained Docker voters are evidence. Development runs execute the same
+# drivers against unconstrained native processes to check flow and shape.
+PLATFORMS = ("docker", "development")
+ID = re.compile(r"[a-z][a-z0-9-]{0,95}")
+CASE = re.compile(r"primitives_[a-z0-9_]{1,100}")
+SHA = re.compile(r"[0-9a-f]{64}")
+REVISION = re.compile(r"[0-9a-f]{40}")
+MAX_JSON = 32 * 1024 * 1024
+MAX_CELLS = 32768
+SYMBOL_ROOTS = ("cellar::sdk::", "cellar_container::")
+MAX_UNCLASSIFIED = 32768
+
+# The compiled export audit. Rustdoc JSON is unstable; the pinned toolchain's
+# format is accepted only after the walker below is reviewed against it.
+RUSTDOC_FORMAT = 60
+MAX_RUSTDOC = 512 * 1024 * 1024
+RUSTDOC_FLAGS = ("-Zunstable-options", "--output-format", "json", "--document-hidden-items")
+# Feature selections for one `cargo doc` of every audited crate, so features
+# unify as in an application build of those packages.
+EXPORT_MODES = {"native": (), "native-no-default": ("--no-default-features",), "mixed": ("--all-features",)}
+# Audited roots and the workspace crates whose items they re-export.
+EXPORT_CRATES = {"cellar": "cellar-main", "cellar_container": "cellar-container", "cellar_native": "cellar-native",
+                 "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx"}
+EXPORT_ROOTS = (("cellar::sdk", "cellar", ("sdk",)), ("cellar_container", "cellar_container", ()))
+TYPE_KINDS = {"struct", "enum", "union", "trait"}
+NAMESPACES = {**dict.fromkeys(("module", "extern_crate", "struct", "enum", "union", "trait", "trait_alias",
+                               "type_alias", "extern_type", "primitive"), "type"),
+              **dict.fromkeys(("function", "constant", "static", "variant"), "value"),
+              **dict.fromkeys(("macro", "proc_macro"), "macro")}
+HIDDEN = re.compile(r"#\[doc\((?:[^()]*,\s*)?hidden\b")
+
+
+class CoverageError(ValueError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise CoverageError(message)
+
+
+def fields(value, names, label):
+    require(isinstance(value, dict) and set(value) == set(names.split()),
+            f"Invalid {label} fields")
+
+
+def array(value, limit, label):
+    require(isinstance(value, list) and 0 < len(value) <= limit, f"Invalid {label} length")
+    return value
+
+
+def matches(value, pattern):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def text(value):
+    return isinstance(value, str) and 0 < len(value) <= 4096 and bool(value.strip())
+
+
+def unique(values, label):
+    require(all(isinstance(value, str) for value in values), f"Invalid {label} value")
+    result = set(values)
+    require(len(result) == len(values), f"Duplicate {label}")
+    return result
+
+
+def read_json(data):
+    def object_pairs(pairs):
+        unique([key for key, _ in pairs], "JSON key")
+        return dict(pairs)
+
+    def constant(value):
+        raise CoverageError(f"Non-finite JSON number: {value}")
+
+    require(0 < len(data) <= MAX_JSON, "Invalid JSON artifact size")
+    return json.loads(data, object_pairs_hook=object_pairs, parse_constant=constant)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def source_digest(source_inputs):
+    """Bind to the source inputs already verified by the task evidence gate."""
+    return sha(json.dumps(sorted(source_inputs, key=lambda row: row["path"]),
+                          sort_keys=True, separators=(",", ":")).encode())
+
+
+def inside(root, name):
+    require(text(name) and not Path(name).is_absolute(), "Expected repository-relative path")
+    path = (root / name).resolve()
+    require(path.is_relative_to(root), "Coverage artifact escapes repository")
+    return path
+
+
+class Artifacts:
+    def __init__(self, root):
+        self.root = root.resolve()
+        self.verified = {}
+
+    def locate(self, item, allow_empty=False):
+        fields(item, "path sha256", "artifact")
+        path = inside(self.root, item["path"])
+        require(matches(item["sha256"], SHA) and path.is_file() and (allow_empty or path.stat().st_size > 0),
+                "Missing, empty or unhashed coverage artifact")
+        return path
+
+    def path(self, item, allow_empty=False):
+        path = self.locate(item, allow_empty)
+        if path not in self.verified:
+            with path.open("rb") as stream:
+                self.verified[path] = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(self.verified[path] == item["sha256"], f"Coverage artifact hash mismatch: {item['path']}")
+        return path
+
+    def bytes(self, item):
+        path = self.locate(item)
+        with path.open("rb") as stream:
+            data = stream.read(MAX_JSON + 1)
+        require(len(data) <= MAX_JSON and sha(data) == item["sha256"],
+                "Coverage text artifact exceeds bound or has a different hash")
+        return data
+
+    def json(self, item):
+        return read_json(self.bytes(item))
+
+
+def format_one(value):
+    return type(value) is int and value == 1
+
+
+def same_config(actual, expected):
+    return actual == expected and type(actual["occupancy"]) is int
+
+
+def load_contracts(contract_bytes, cases):
+    require(set(contract_bytes) == set(CONTRACTS), "Incomplete primitive contracts")
+    inventory, requirements, schema = (read_json(contract_bytes[name]) for name in CONTRACTS)
+    fields(inventory, "format status sdk_roots entries unclassified", "primitive inventory")
+    require(format_one(inventory["format"]) and inventory["status"] in ("partial", "reviewed"),
+            "Invalid primitive inventory version/status")
+    require(isinstance(inventory["sdk_roots"], dict) and set(inventory["sdk_roots"]) == SDK_ROOTS
+            and all(matches(digest, SHA) for digest in inventory["sdk_roots"].values()),
+            "Incomplete SDK root provenance")
+    entries = array(inventory["entries"], 1024, "primitive inventory")
+    seen_ids, seen_symbols, refusals = set(), set(), {}
+    for entry in entries:
+        fields(entry, "id family symbols owners schemas bindings refusals state provider paths permission proof ordering recovery case",
+               "primitive entry")
+        ident = entry["id"]
+        require(matches(ident, ID) and ident not in seen_ids, "Duplicate/invalid primitive ID")
+        seen_ids.add(ident)
+        require(text(entry["family"]) and entry["family"] in FAMILIES
+                and entry["state"] in ("replicated", "ephemeral", "stateless"),
+                "Unclassified primitive family/state")
+        require(entry["provider"] in ("none", "rustfs", "container", "external-service"),
+                "Unclassified primitive provider")
+        symbols = unique(array(entry["symbols"], 2048, "public symbols"), "public symbol")
+        require(all(symbol.startswith(SYMBOL_ROOTS) and text(symbol) for symbol in symbols)
+                and not symbols & seen_symbols, "Invalid/duplicate qualified public API")
+        require(not any(symbol.startswith("cellar_container::") for symbol in symbols)
+                or (entry["family"] == "container" and "crates/cellar-container/lib.rs" in entry["owners"]),
+                "Container adapter API lacks its owning family/module")
+        seen_symbols.update(symbols)
+        require(isinstance(entry["refusals"], dict) and set(entry["refusals"]) <= symbols
+                and all(text(code) for code in entry["refusals"].values()), "Invalid documented refusal inventory")
+        refusals.update(entry["refusals"])
+        # Component owners include host, storage, protocol and transport modules.
+        # Preserve a bounded catalogue as those responsibilities split.
+        require(all(text(path) for path in array(entry["owners"], 64, "primitive owners")),
+                "Invalid primitive owners")
+        for key in ("schemas", "bindings"):
+            require(isinstance(entry[key], list) and len(entry[key]) <= 32 and all(text(value) for value in entry[key]),
+                    f"Invalid primitive {key}")
+        paths = unique(array(entry["paths"], 5, "public paths"), "public path")
+        require(paths <= {"sdk", "native", "axum", "cli", "admin"}, "Unknown public path")
+        require(all(text(entry[key]) for key in ("permission", "proof", "ordering", "recovery")),
+                "Missing primitive contract")
+        require(matches(entry["case"], CASE) and entry["case"] in cases, "Unknown primitive case")
+    # Compiled exports not yet assigned to an entry. `audit-exports` requires
+    # this list to equal the audit's result, so it can only shrink by review.
+    pending = inventory["unclassified"]
+    require(isinstance(pending, list) and len(pending) <= MAX_UNCLASSIFIED
+            and all(isinstance(symbol, str) and symbol.startswith(SYMBOL_ROOTS) and text(symbol) for symbol in pending)
+            and pending == sorted(set(pending)), "Invalid unclassified export list")
+    require(not set(pending) & seen_symbols, "Unclassified export is also classified")
+    require(inventory["status"] == "partial" or not pending, "Reviewed inventory retains unclassified exports")
+    require({entry["family"] for entry in entries} == FAMILIES, "Missing required primitive family")
+    require(all(refusals.get(symbol) == code for symbol, code in DOCUMENTED_REFUSALS.items()),
+            "Missing documented SDK refusal")
+    require(STATEFUL_FAMILIES <= {entry["family"] for entry in entries if entry["state"] == "replicated"},
+            "Missing stateful primitive family coverage")
+    require(any(entry["family"] == "container" and entry["provider"] == "container" for entry in entries)
+            and any(entry["family"] == "payload" and entry["provider"] == "rustfs" for entry in entries),
+            "Missing required real provider")
+
+    fields(requirements, "format axes features scenarios", "primitive requirements")
+    require(format_one(requirements["format"]) and requirements["axes"] == AXES
+            and all(type(value) is int for value in requirements["axes"]["occupancy"])
+            and requirements["features"] == list(FEATURES), "Incomplete primitive configuration axes")
+    require(requirements["scenarios"] == {
+        key: {"case": case, "faults": sorted(faults)} for key, (case, faults) in SCENARIOS.items()
+    }, "Incomplete primitive fault schedule")
+    require(all(case is None or case in cases for case, _ in SCENARIOS.values()),
+            "Primitive fault case is not in the task plan")
+    require({"primitives_feature_modes_and_cutover", "primitives_fleet_bucket_regression_and_no_fallback"} <= cases,
+            "Missing primitive backend/feature cases")
+    require(isinstance(schema, dict) and schema.get("$id") == "urn:cellar:primitive-coverage:1",
+            "Invalid primitive coverage schema")
+    require(sum(1 for _ in cells(inventory)) <= MAX_CELLS, "Primitive coverage matrix exceeds report bound")
+    return inventory
+
+
+def cells(inventory):
+    """Expand the reviewed axes. A report cannot declare its own applicability."""
+    for entry in inventory["entries"]:
+        state = entry["state"]
+        scenarios = tuple(SCENARIOS) if state == "replicated" else (
+            ("retry", "leader", "movement", "shutdown") if state == "ephemeral" else ("retry",))
+        for scenario, image, namespace, minimum, occupancy, path in itertools.product(
+                scenarios, AXES["image"], AXES["namespace"], AXES["minimum"], AXES["occupancy"], entry["paths"]):
+            config = {"backend": "cell-group-raft", "feature": "native", "image": image, "namespace": namespace,
+                      "minimum": minimum, "occupancy": occupancy, "path": path, "provider": entry["provider"]}
+            case, faults = SCENARIOS[scenario]
+            if state != "replicated" and scenario == "retry":
+                faults = set()
+            yield cell_id(entry, scenario, config), (entry, scenario, case or entry["case"], config, faults)
+
+        # Preserve ordinary durability and feature configurations independently
+        # of the RF3 matrix; a Fleet result cannot satisfy a Raft cell.
+        for backend, feature in itertools.product(("fleet", "bucket"), FEATURES):
+            config = {"backend": backend, "feature": feature, "image": "ordinary", "namespace": "ordinary",
+                      "minimum": backend, "occupancy": 1, "path": "sdk", "provider": entry["provider"]}
+            case = ("primitives_fleet_bucket_regression_and_no_fallback" if feature == "native"
+                    else "primitives_feature_modes_and_cutover")
+            yield cell_id(entry, "compatibility", config), (entry, "compatibility", case, config, set())
+        for feature in ("native-no-default", "mixed"):
+            config = {"backend": "cell-group-raft", "feature": feature, "image": "materialized",
+                      "namespace": "managed", "minimum": "quorum", "occupancy": 1,
+                      "path": entry["paths"][0], "provider": entry["provider"]}
+            case = "primitives_feature_modes_and_cutover"
+            yield cell_id(entry, "compatibility", config), (entry, "compatibility", case, config, set())
+
+
+def cell_id(entry, scenario, config):
+    return "/".join(map(str, (entry["id"], scenario, config["backend"], config["feature"], config["image"],
+                              config["namespace"], config["minimum"], config["occupancy"], config["path"],
+                              config["provider"])))
+
+
+def run_provenance(run, revision):
+    return {"cell": run["cell"], "source_revision": revision, "configuration": run["configuration"],
+            "observations_sha256": run["observations"]["sha256"], "ledger_sha256": run["ledger"]["sha256"]}
+
+
+# --nocapture can put the first proof after libtest's unfinished test line.
+MARKER = re.compile(r"^(test \S+ \.\.\. )?cellar_primitive_evidence (\{[^\n]+\})\n", re.M)
+
+
+def evidence_markers(output):
+    """Return the structured evidence records and the output without them."""
+    markers = {}
+    for match in MARKER.finditer(output):
+        marker = read_json(match[2].encode())
+        fields(marker, "cell source_revision configuration observations_sha256 ledger_sha256", "test evidence marker")
+        ident = marker["cell"]
+        require(text(ident) and ident not in markers, "Invalid/duplicate test evidence marker")
+        markers[ident] = marker
+    # Preserve a libtest prefix while removing only the structured records.
+    return markers, MARKER.sub(lambda match: match[1] or "", output)
+
+
+def exact_test(output, case, expected):
+    markers, output = evidence_markers(output)
+    require(re.findall(r"^running (\d+) tests?$", output, re.M) == ["1"],
+            "Primitive command did not select exactly one test")
+    require(re.findall(r"^test (\S+) \.\.\. (?:ok|FAILED|ignored)(?: .*)?$", output, re.M) == [case]
+            and re.search(rf"^test {re.escape(case)} \.\.\. ok$", output, re.M) is not None
+            and len(re.findall(r"^test result:", output, re.M)) == 1
+            and re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;", output, re.M),
+            "Primitive command did not pass its exact required case")
+    require(markers.get(expected["cell"]) == expected,
+            "Primitive test output lacks matching configuration and artifact provenance")
+
+
+def check_observations(observation, config, binaries, revision, case, faults, development=False):
+    fields(observation, "format platform source_revision case configuration binaries groups processes events",
+           "physical observations")
+    require(observation["platform"] == "docker" or (development and observation["platform"] == "development"),
+            "Only constrained Docker observations are primitive evidence")
+    require(format_one(observation["format"]) and observation["source_revision"] == revision
+            and observation["case"] == case and same_config(observation["configuration"], config)
+            and observation["binaries"] == {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
+            "Physical observations do not match the selected source, binaries or configuration")
+    processes = observation["processes"]
+    groups = observation["groups"]
+    require(isinstance(processes, list) and len(processes) <= 64 and isinstance(groups, list) and len(groups) <= 1024,
+            "Invalid physical process/group inventory")
+    if config["backend"] == "cell-group-raft":
+        require(len(processes) >= 3 and len(groups) >= 2, "Missing distinct RF3 processes or group histories")
+    for process in processes:
+        fields(process, "id disk cgroup cpu_millis memory_bytes voter_sha256", "voter process")
+        require(matches(process["id"], SHA) and text(process["disk"]) and text(process["cgroup"])
+                and type(process["cpu_millis"]) is int and 0 < process["cpu_millis"] <= 1000
+                and type(process["memory_bytes"]) is int and 0 < process["memory_bytes"] <= 3 * 1024**3
+                and process["voter_sha256"] == binaries["voter"]["artifact"]["sha256"],
+                "Unconstrained or unbound voter process")
+    voters = unique([process["id"] for process in processes], "voter process")
+    unique([process["disk"] for process in processes], "voter disk")
+    unique([process["cgroup"] for process in processes], "voter cgroup")
+    histories, source_voters = [], set()
+    for group in groups:
+        fields(group, "history voters cells", "replicated group")
+        require(text(group["history"]) and type(group["cells"]) is int and group["cells"] == config["occupancy"]
+                and len(unique(array(group["voters"], 3, "group voters"), "group voter")) == 3
+                and set(group["voters"]) <= voters, "Invalid RF3 group/occupancy proof")
+        histories.append(group["history"])
+        source_voters.update(group["voters"])
+    unique(histories, "group history")
+    events = observation["events"]
+    require(isinstance(events, list) and len(events) <= 16384, "Invalid observed fault schedule")
+    seen, erased, fenced = set(), set(), set()
+    previous = 0
+    for event in events:
+        fields(event, "sequence kind subjects", "fault event")
+        require(type(event["sequence"]) is int and event["sequence"] > previous
+                and matches(event["kind"], ID), "Invalid or unordered fault event")
+        previous = event["sequence"]
+        subjects = unique(array(event["subjects"], 1024, "fault subjects"), "fault subject")
+        require(all(text(subject) for subject in subjects), "Empty fault subject")
+        if event["kind"] in ("leader-killed", "voter-disk-erased", "old-writers-fenced"):
+            require(subjects <= voters, "Fault targets an unobserved voter process")
+        if event["kind"] == "voter-disk-erased":
+            erased |= subjects
+        if event["kind"] == "old-writers-fenced":
+            fenced |= subjects
+        seen.add(event["kind"])
+    require(faults <= seen, f"Missing physical fault observations: {sorted(faults - seen)}")
+    if "voter-disk-erased" in faults:
+        require(source_voters <= erased and source_voters <= fenced,
+                "Disaster observation omits source voter fence/disk erasure")
+
+
+def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
+    fields(ledger, "format source_revision case configuration records payloads", "state ledger")
+    require(format_one(ledger["format"]) and ledger["source_revision"] == revision and ledger["case"] == case
+            and same_config(ledger["configuration"], config), "State ledger provenance/configuration mismatch")
+    symbols, observed_symbols, identities = set(entry["symbols"]), set(), set()
+    committed = 0
+    for row in array(ledger["records"], 100000, "state reconciliation records"):
+        fields(row, "symbol identity expected observed proof duplicate_commits", "state reconciliation")
+        symbol = row["symbol"]
+        require(text(symbol) and symbol in symbols, "State ledger substitutes public operations")
+        observed_symbols.add(symbol)
+        require(text(row["identity"]) and row["identity"] not in identities, "Duplicate/empty operation identity")
+        identities.add(row["identity"])
+        expected = row["expected"]
+        fields(expected, "outcome result_sha256 state_sha256 error_code", "expected state")
+        require(expected["outcome"] in ("committed", "observed", "refused", "unresolved")
+                and matches(expected["result_sha256"], SHA) and matches(expected["state_sha256"], SHA)
+                and (expected["error_code"] is None or text(expected["error_code"]))
+                and row["observed"] == expected, "State/result or unresolved outcome mismatch")
+        require(expected["outcome"] != "refused" or text(expected["error_code"]), "Missing typed primitive refusal")
+        if symbol in entry["refusals"]:
+            require(expected["outcome"] == "refused" and expected["error_code"] == entry["refusals"][symbol],
+                    "Documented primitive refusal changed")
+        require(type(row["duplicate_commits"]) is int and row["duplicate_commits"] == 0,
+                "Duplicate committed primitive mutation")
+        if expected["outcome"] == "committed":
+            committed += 1
+            allowed = ({"quorum", "s3"} if config["minimum"] == "quorum" else {config["minimum"]})
+            require(text(row["proof"]) and row["proof"] in allowed,
+                    "Primitive committed without the required durability proof")
+        else:
+            require(row["proof"] in ("none", "quorum", "s3", "fleet", "bucket", "provider"), "Unknown proof kind")
+    if entry["state"] == "replicated":
+        require(committed > 0, "Stateful primitive has no reconciled committed operation")
+    require(observed_symbols == symbols, "State ledger omits or substitutes public operations")
+    payloads = ledger["payloads"]
+    require(isinstance(payloads, list) and len(payloads) <= 16384, "Invalid payload evidence")
+    if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster"):
+        require(payloads, "Payload recovery requires restored bytes")
+    for payload in payloads:
+        fields(payload, "expected_sha256 restored", "payload reconciliation")
+        artifacts.path(payload["restored"], allow_empty=True)
+        require(payload["restored"]["sha256"] == payload["expected_sha256"], "Restored payload bytes differ")
+
+
+def verify_report(root, report_item, contract_bytes, cases, revision, source_inputs, test_sha256):
+    inventory = load_contracts(contract_bytes, cases)
+    require(inventory["status"] == "reviewed", "Primitive API inventory is incomplete")
+    require(matches(revision, REVISION), "Invalid qualified source revision")
+    inputs = {row["path"]: row["sha256"] for row in source_inputs}
+    require(all(inputs.get(path) == digest for path, digest in inventory["sdk_roots"].items()),
+            "Reviewed SDK roots differ from the verified source inputs")
+    artifacts = Artifacts(root)
+    report = artifacts.json(report_item)
+    fields(report, "format status source_revision source_inputs_sha256 contracts binaries runs", "coverage report")
+    require(format_one(report["format"]) and report["status"] == "acceptance"
+            and report["source_revision"] == revision and report["source_inputs_sha256"] == source_digest(source_inputs)
+            and report["contracts"] == {name: sha(data) for name, data in contract_bytes.items()},
+            "Coverage report source, status or contract digests differ")
+
+    binaries = {}
+    for binary in array(report["binaries"], 128, "public executables"):
+        fields(binary, "id role source_revision feature artifact", "executable manifest")
+        require(matches(binary["id"], ID) and binary["id"] not in binaries
+                and text(binary["role"]) and binary["role"] in ROLES
+                and binary["source_revision"] == revision and binary["feature"] in FEATURES,
+                "Duplicate, mixed-source or unsupported executable manifest")
+        artifacts.path(binary["artifact"])
+        binaries[binary["id"]] = binary
+
+    expected = dict(cells(inventory))
+    runs = array(report["runs"], len(expected), "primitive runs")
+    covered = set()
+    for run in runs:
+        fields(run, "cell case configuration binaries command observations ledger", "primitive run")
+        cell = run["cell"]
+        require(text(cell) and cell in expected and cell not in covered, "Unknown/duplicate primitive coverage cell")
+        covered.add(cell)
+    require(covered == set(expected), f"Missing {len(set(expected) - covered)} mandatory primitive coverage cells")
+    for run in runs:
+        entry, scenario, case, config, faults = expected[run["cell"]]
+        require(run["case"] == case and same_config(run["configuration"], config),
+                "Mislabeled primitive case/configuration")
+        require(isinstance(run["binaries"], dict) and set(run["binaries"]) == ROLES, "Missing public executable role")
+        selected = {}
+        for role, ident in run["binaries"].items():
+            require(matches(ident, ID) and ident in binaries and binaries[ident]["role"] == role
+                    and binaries[ident]["feature"] == config["feature"], "Wrong executable role/feature mode")
+            selected[role] = binaries[ident]
+        require(config["feature"] != "native" or selected["test"]["artifact"]["sha256"] == test_sha256,
+                "Native primitive test executable differs from task evidence")
+        command = run["command"]
+        fields(command, "argv exit_code output", "primitive command")
+        require(type(command["exit_code"]) is int and command["exit_code"] == 0 and command["argv"] == [
+            selected["test"]["artifact"]["path"], case, "--exact", "--test-threads=1", "--nocapture"
+        ], "Failed or non-exact primitive command")
+        observations = artifacts.json(run["observations"])
+        ledger = artifacts.json(run["ledger"])
+        exact_test(artifacts.bytes(command["output"]).decode(), case, run_provenance(run, revision))
+        check_observations(observations, config, selected, revision, case, faults)
+        check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
+    return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
+
+
+RUN_CONTEXT = ("format platform cell entry scenario case source_revision configuration faults binaries processes "
+               "artifact_prefix")
+
+# The runner streams `docker events --format '{{json .}}'` for its execution.
+# Each physical fault an observation records needs these Docker actions, after
+# those of the fault before it. A subject that names an observed voter must
+# match one alternative ("all"), or at least one such subject must ("any").
+SIGKILL = {"9", "KILL", "SIGKILL"}
+JOURNAL_RULES = {
+    "leader-killed": ("all", ((("container", "kill", "signal", SIGKILL), ("container", "die", "exitCode", {"137"})),)),
+    "quorum-refused": ("all", ((("container", "die", None, None),), (("network", "disconnect", None, None),))),
+    "follower-caught-up": ("all", ((("container", "start", None, None),), (("network", "connect", None, None),))),
+    "retained-restart": ("all", ((("container", "start", None, None),),)),
+    "voter-replaced": ("any", ((("container", "start", None, None),),)),
+    "old-writers-fenced": ("all", ((("container", "destroy", None, None),),)),
+    "joined-close": ("all", ((("container", "die", "exitCode", {"0"}),),)),
+}
+# The execution's RustFS container carries this role label.
+ROLE_LABEL = "io.cellar.primitive.role"
+RUSTFS_RULES = {"rustfs-unavailable": "die", "rustfs-returned": "start"}
+
+
+def read_journal(data):
+    """Parse the runner's raw Docker event stream for one execution."""
+    require(0 < len(data) <= MAX_JSON, "Invalid Docker event journal size")
+    entries = []
+    for line in data.decode().splitlines():
+        if not line.strip():
+            continue
+        event = read_json(line.encode())
+        actor = event.get("Actor") if isinstance(event, dict) else None
+        require(isinstance(actor, dict) and isinstance(event.get("Type"), str) and isinstance(event.get("Action"), str)
+                and isinstance(actor.get("Attributes") or {}, dict), "Invalid Docker event")
+        attributes = actor.get("Attributes") or {}
+        # Network events name the container in their attributes.
+        subject = attributes.get("container") if event["Type"] == "network" else actor.get("ID")
+        entries.append((event["Type"], event["Action"], subject, attributes))
+    return entries
+
+
+def journal_match(entries, start, steps, subject=None):
+    """Return the position after `steps` occur in order from `start`, or None."""
+    position = start
+    for kind, action, attribute, values in steps:
+        position = next((index + 1 for index in range(position, len(entries))
+                         if entries[index][:2] == (kind, action)
+                         and (entries[index][2] == subject if subject is not None
+                              else entries[index][3].get(ROLE_LABEL) == "rustfs")
+                         and (attribute is None or entries[index][3].get(attribute) in values)), None)
+        if position is None:
+            return None
+    return position
+
+
+def check_journal(entries, observation):
+    """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
+    voters = {process["id"] for process in observation["processes"]}
+    cursor = 0
+    for event in observation["events"]:
+        kind = event["kind"]
+        if kind in RUSTFS_RULES:
+            end = journal_match(entries, cursor, (("container", RUSTFS_RULES[kind], None, None),))
+            require(end is not None, f"Docker journal lacks {kind} after the preceding fault")
+            cursor = end
+            continue
+        if kind not in JOURNAL_RULES:
+            continue
+        quantifier, alternatives = JOURNAL_RULES[kind]
+        ends = []
+        for subject in (subject for subject in event["subjects"] if subject in voters):
+            matched = [end for steps in alternatives
+                       if (end := journal_match(entries, cursor, steps, subject)) is not None]
+            require(matched or quantifier == "any",
+                    f"Docker journal lacks {kind} for voter {subject[:12]} after the preceding fault")
+            if matched:
+                ends.append(min(matched))
+        require(ends, f"Docker journal lacks {kind} for any observed voter")
+        cursor = max(ends)
+
+
+def check_run(root, context_path, output_path, repository=ROOT, journal_path=None, development=False):
+    """Verify one run's artifacts before a runner cites them in a report.
+
+    This repeats the report's per-run observation, ledger and provenance checks
+    against the contracts at this source. It admits nothing: acceptance still
+    needs a reviewed inventory, every cell, the exact command and its log. A
+    Docker run also needs its execution's Docker event journal. A development
+    run is checked only with `development`, and never becomes evidence.
+    """
+    package = repository / PACKAGE
+    contracts = {name: (package / name).read_bytes() for name in CONTRACTS}
+    tasks = read_json((package / "tasks.json").read_bytes())["tasks"]
+    task = next(task for task in tasks if task["id"] == "CG-17")
+    expected = dict(cells(load_contracts(contracts, {case["name"] for case in task["test_cases"]})))
+    context = read_json(Path(context_path).read_bytes())
+    fields(context, RUN_CONTEXT, "primitive run context")
+    require(context["platform"] in PLATFORMS, "Unknown primitive run platform")
+    require(context["platform"] == "docker" or development,
+            "A development run is not primitive evidence; check its shape with --development")
+    require((journal_path is not None) == (context["platform"] == "docker"),
+            "A Docker run needs its Docker event journal, and only a Docker run has one")
+    require(format_one(context["format"]) and context["cell"] in expected, "Unknown primitive coverage cell")
+    entry, scenario, case, config, faults = expected[context["cell"]]
+    require(context["entry"] == entry["id"] and context["scenario"] == scenario and context["case"] == case
+            and same_config(context["configuration"], config) and isinstance(context["faults"], list)
+            and sorted(context["faults"]) == sorted(faults), "Run context mislabels its primitive coverage cell")
+    revision = context["source_revision"]
+    require(matches(revision, REVISION), "Invalid qualified source revision")
+    require(isinstance(context["binaries"], dict) and set(context["binaries"]) == ROLES
+            and all(matches(digest, SHA) for digest in context["binaries"].values()),
+            "Run context must hash every executable role")
+    root = Path(root).resolve()
+    directory = inside(root, context["artifact_prefix"])
+    observed = (directory / "observations.json").read_bytes()
+    recorded = (directory / "ledger.json").read_bytes()
+    observations, ledger = read_json(observed), read_json(recorded)
+    binaries = {role: {"artifact": {"sha256": digest}} for role, digest in context["binaries"].items()}
+    check_observations(observations, config, binaries, revision, case, faults, development)
+    require(observations["platform"] == context["platform"], "Observations name another platform than the runner's")
+    require(observations["processes"] == context["processes"], "Observations differ from the runner's processes")
+    if journal_path is not None:
+        check_journal(read_journal(Path(journal_path).read_bytes()), observations)
+    check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
+    markers, _ = evidence_markers(Path(output_path).read_text())
+    require(markers.get(context["cell"]) == {
+        "cell": context["cell"], "source_revision": revision, "configuration": config,
+        "observations_sha256": sha(observed), "ledger_sha256": sha(recorded),
+    }, "Test output lacks matching configuration and artifact provenance")
+    return {"cell": context["cell"], "platform": context["platform"], "records": len(ledger["records"]),
+            "groups": len(observations["groups"]), "events": len(observations["events"])}
+
+
+def check_catalog(root):
+    package = root / PACKAGE
+    contracts = {name: (package / name).read_bytes() for name in CONTRACTS}
+    tasks = read_json((package / "tasks.json").read_bytes())["tasks"]
+    task = next(task for task in tasks if task["id"] == "CG-17")
+    inventory = load_contracts(contracts, {case["name"] for case in task["test_cases"]})
+    for path, digest in inventory["sdk_roots"].items():
+        require(sha((root / path).read_bytes()) == digest, f"SDK root changed; update primitive inventory: {path}")
+    for entry in inventory["entries"]:
+        for owner in entry["owners"]:
+            require(inside(root.resolve(), owner).is_file(), f"Missing primitive owner: {owner}")
+    return {"inventory_status": inventory["status"], "entries": len(inventory["entries"]),
+            "public_symbols": sum(len(entry["symbols"]) for entry in inventory["entries"]),
+            "unclassified_exports": len(inventory["unclassified"]),
+            "required_cells_for_listed_entries": sum(1 for _ in cells(inventory))}
+
+
+def item_kind(item):
+    inner = item.get("inner") if isinstance(item, dict) else None
+    if isinstance(inner, str):
+        return inner
+    require(isinstance(inner, dict) and len(inner) == 1, "Invalid rustdoc item")
+    return next(iter(inner))
+
+
+def doc_hidden(item):
+    return any(isinstance(attr, dict) and isinstance(attr.get("other"), str) and HIDDEN.match(attr["other"])
+               for attr in item["attrs"])
+
+
+def read_rustdoc(data, crate):
+    def constant(value):
+        raise CoverageError(f"Non-finite JSON number: {value}")
+
+    require(0 < len(data) <= MAX_RUSTDOC, f"Invalid rustdoc JSON size: {crate}")
+    doc = json.loads(data, parse_constant=constant)
+    require(isinstance(doc, dict) and type(doc.get("format_version")) is int, f"Invalid rustdoc JSON: {crate}")
+    require(doc["format_version"] == RUSTDOC_FORMAT,
+            f"Unreviewed rustdoc JSON format {doc['format_version']} for {crate}; review the export walker")
+    require(doc.get("includes_private") is False, f"Rustdoc JSON includes private items: {crate}")
+    require(all(isinstance(doc.get(key), dict) for key in ("index", "paths", "external_crates", "target"))
+            and text(doc["target"].get("triple")), f"Invalid rustdoc JSON tables: {crate}")
+    root = doc["index"].get(str(doc.get("root")))
+    require(isinstance(root, dict) and root.get("name") == crate and item_kind(root) == "module"
+            and root["inner"]["module"].get("is_crate") is True, f"Rustdoc JSON does not document crate {crate}")
+    return doc
+
+
+class ExportGraph:
+    """Public names of one feature mode, resolved across the audited crates.
+
+    Every public binding is a symbol, including renamed re-exports and glob
+    imports. A module is expanded once, under its canonical path, so a module
+    alias adds only its own name; members are listed once per type, under the
+    type's canonical path. Canonical paths prefer visible names, the earlier
+    audited root, original names, fewer segments, then lexical order. Inherent
+    associated items and trait items are required; fields and variants are
+    optional.
+    """
+
+    def __init__(self, docs):
+        self.docs = docs
+        self.own = {crate: {(tuple(summary["path"]), summary["kind"]): ident
+                            for ident, summary in doc["paths"].items() if summary["crate_id"] == 0}
+                    for crate, doc in docs.items()}
+        self.names = {}
+
+    def item(self, ref):
+        return self.docs[ref[1]]["index"][ref[2]]
+
+    def kind(self, ref):
+        return ref[3] if ref[0] == "leaf" else item_kind(self.item(ref))
+
+    def resolve(self, crate, ident):
+        """Return a documented ("item", crate, id) or an external ("leaf", crate, path, kind)."""
+        doc, ident = self.docs[crate], str(ident)
+        if ident in doc["index"]:
+            return "item", crate, ident
+        summary = doc["paths"].get(ident)
+        require(isinstance(summary, dict), f"Unresolved rustdoc reference in {crate}: {ident}")
+        path = "::".join(summary["path"])
+        require(summary["crate_id"] != 0, f"Public name resolves to an undocumented item: {path}")
+        other = doc["external_crates"][str(summary["crate_id"])]["name"]
+        if other in self.docs:
+            target = self.own[other].get((tuple(summary["path"]), summary["kind"]))
+            require(target in self.docs[other]["index"], f"Unresolved {other} re-export: {path}")
+            return "item", other, target
+        require(other != "cellar" and not other.startswith("cellar_"),
+                f"Re-exported Cellar crate lacks rustdoc JSON: {other}")
+        return "leaf", other, path, summary["kind"]
+
+    def namespace(self, ref):
+        kind = self.kind(ref)
+        space = NAMESPACES.get(kind, "macro" if kind in ("proc_attribute", "proc_derive") else None)
+        require(space is not None, f"Unsupported public item kind: {kind}")
+        return space
+
+    def bindings(self, module):
+        """Public names of one module; explicit names shadow glob imports."""
+        cached = self.names.get(module)
+        require(cached is not False, "Cyclic glob re-export")
+        if cached is not None:
+            return cached
+        self.names[module] = False
+        crate, index = module[1], self.docs[module[1]]["index"]
+        explicit, globs = {}, []
+        for child_id in self.item(module)["inner"]["module"]["items"]:
+            child = index.get(str(child_id))
+            require(isinstance(child, dict), f"Missing rustdoc module item in {crate}: {child_id}")
+            kind = item_kind(child)
+            if child["visibility"] != "public" or kind == "impl":
+                continue
+            if kind == "use":
+                use = child["inner"]["use"]
+                if use["is_glob"]:
+                    globs.append((use, doc_hidden(child)))
+                    continue
+                name = use["name"]
+                target = (("leaf", "", use["source"], "primitive") if use["id"] is None
+                          else self.resolve(crate, use["id"]))
+            elif kind == "extern_crate":
+                name, extern = child["name"], child["inner"]["extern_crate"]["name"]
+                target = "leaf", extern, extern, "extern_crate"
+            else:
+                name, target = child["name"], ("item", crate, str(child_id))
+            hidden = doc_hidden(child) or (target[0] == "item" and doc_hidden(self.item(target)))
+            explicit.setdefault((name, self.namespace(target)), []).append((target, hidden))
+        names = {key: list(values) for key, values in explicit.items()}
+        for use, glob_hidden in globs:
+            require(use["id"] is not None, f"Invalid glob re-export: {use['source']}")
+            source = self.resolve(crate, use["id"])
+            require(source[0] == "item", f"Glob re-export from a crate without rustdoc JSON: {use['source']}")
+            if self.kind(source) == "module":
+                imported = self.bindings(source)
+            else:
+                require(self.kind(source) == "enum", f"Unsupported glob re-export: {use['source']}")
+                variants = (("item", source[1], str(variant)) for variant in
+                            self.item(source)["inner"]["enum"]["variants"])
+                imported = {(self.item(ref)["name"], "value"): [(ref, doc_hidden(self.item(ref)))] for ref in variants}
+            for key, values in imported.items():
+                if key not in explicit:
+                    current = names.setdefault(key, [])
+                    current.extend([(ref, hidden or glob_hidden) for ref, hidden in values
+                                    if (ref, hidden or glob_hidden) not in current])
+        self.names[module] = names
+        return names
+
+    def aliased(self, alias):
+        aliased = self.item(alias)["inner"]["type_alias"]["type"]
+        if not (isinstance(aliased, dict) and isinstance(aliased.get("resolved_path"), dict)):
+            return None
+        owner = self.resolve(alias[1], aliased["resolved_path"]["id"])
+        return owner if owner[0] == "item" and self.kind(owner) in TYPE_KINDS else None
+
+    def members(self, owner):
+        item, index = self.item(owner), self.docs[owner[1]]["index"]
+        kind = item_kind(item)
+        inner = item["inner"][kind]
+
+        def member(ident):
+            value = index.get(str(ident))
+            require(isinstance(value, dict), f"Missing rustdoc member of {item['name']}: {ident}")
+            return value
+
+        if kind == "trait":
+            return [(value["name"], item_kind(value), True, doc_hidden(value)) for value in map(member, inner["items"])]
+        result = []
+        for block in map(member, inner["impls"]):
+            impl = block["inner"]["impl"]
+            # Trait, blanket and auto-trait impls implement contracts listed
+            # with their traits; only inherent items add operations here.
+            if impl["trait"] is not None or impl["blanket_impl"] is not None or impl["is_synthetic"]:
+                continue
+            result.extend((value["name"], item_kind(value), True, doc_hidden(value) or doc_hidden(block))
+                          for value in map(member, impl["items"]) if value["visibility"] == "public")
+        fields = []
+        if kind == "enum":
+            result.extend((value["name"], "variant", False, doc_hidden(value))
+                          for value in map(member, inner["variants"]))
+        elif kind == "union":
+            fields = inner["fields"]
+        elif isinstance(inner["kind"], dict) and "plain" in inner["kind"]:
+            fields = inner["kind"]["plain"]["fields"]
+        result.extend((value["name"], "struct_field", False, doc_hidden(value))
+                      for value in map(member, fields) if value["visibility"] == "public")
+        return result
+
+    def modules(self):
+        """Canonical module paths: visible, then the earliest root, original names, shortest, lexical."""
+        roots, children, seen = {}, {}, set()
+        for rank, (prefix, crate, segments) in enumerate(EXPORT_ROOTS):
+            module = ("item", crate, str(self.docs[crate]["root"]))
+            for segment in segments:
+                found = self.bindings(module).get((segment, "type"), [])
+                require(len(found) == 1 and self.kind(found[0][0]) == "module", f"Missing audited module: {prefix}")
+                module = found[0][0]
+            roots[module] = rank, prefix
+        pending = list(roots)
+        seen.update(pending)
+        while pending:
+            module = pending.pop()
+            for (name, _), targets in self.bindings(module).items():
+                for target, hidden in targets:
+                    if target[0] == "item" and self.kind(target) == "module":
+                        children.setdefault(module, []).append((target, name, hidden))
+                        if target not in seen:
+                            seen.add(target)
+                            pending.append(target)
+        # Keys only grow along a path, so the first key popped for a module is its best.
+        canonical, queue = {}, [((False, rank, False, prefix.count("::"), prefix), module)
+                                for module, (rank, prefix) in roots.items()]
+        heapq.heapify(queue)
+        while queue:
+            key, module = heapq.heappop(queue)
+            if module in canonical:
+                continue
+            canonical[module] = key
+            hidden, rank, renamed, depth, prefix = key
+            for child, name, child_hidden in children.get(module, ()):
+                if child not in canonical:
+                    heapq.heappush(queue, ((hidden or child_hidden, rank, renamed or name != self.item(child)["name"],
+                                            depth + 1, f"{prefix}::{name}"), child))
+        return canonical
+
+    def exports(self):
+        """Return {qualified symbol: facts} for every audited root."""
+        symbols, owners = {}, {}
+
+        def record(path, kind, required, hidden, enum=None):
+            facts = symbols.setdefault(path, {"kinds": set(), "required": False, "hidden": True, "enum": None})
+            facts["kinds"].add(kind)
+            facts["required"] |= required
+            facts["hidden"] &= hidden
+            facts["enum"] = facts["enum"] or enum
+
+        for module, (module_hidden, rank, module_renamed, depth, prefix) in self.modules().items():
+            for (name, _), targets in self.bindings(module).items():
+                path = f"{prefix}::{name}"
+                for target, hidden in targets:
+                    hidden |= module_hidden
+                    kind = self.kind(target)
+                    record(path, kind, True, hidden)
+                    owner = (None if target[0] != "item" else target if kind in TYPE_KINDS
+                             else self.aliased(target) if kind == "type_alias" else None)
+                    if owner is not None:
+                        renamed = module_renamed or owner != target or name != self.item(target)["name"]
+                        owners.setdefault(owner, []).append((hidden, rank, renamed, depth + 1, path))
+        for owner, sites in owners.items():
+            hidden, _, _, _, path = min(sites)
+            for name, kind, required, member_hidden in self.members(owner):
+                record(f"{path}::{name}", kind, required, hidden or member_hidden,
+                       path if kind == "variant" else None)
+        return symbols
+
+
+def audit_symbols(inventory, exports):
+    """Diff a classified inventory against one compiled export set.
+
+    Naming one variant of an enum makes every variant of that enum required.
+    """
+    classified = {symbol for entry in inventory["entries"] for symbol in entry["symbols"]}
+    pending = set(inventory["unclassified"])
+    touched = {exports[symbol]["enum"] for symbol in classified if symbol in exports and exports[symbol]["enum"]}
+    required = {symbol for symbol, facts in exports.items() if facts["required"] or facts["enum"] in touched}
+    unclassified = required - classified
+    problems = [f"{message} ({len(symbols)}):\n  " + "\n  ".join(sorted(symbols)) for message, symbols in (
+        ("Inventory names symbols absent from the compiled exports", classified - set(exports)),
+        ("Unclassified compiled exports", unclassified - pending),
+        ("Unclassified list names classified, optional or absent exports", pending - unclassified)) if symbols]
+    require(not problems, "\n".join(problems))
+    return {"compiled_symbols": len(exports), "required_symbols": len(required),
+            "classified_required_symbols": len(required & classified), "unclassified_exports": len(unclassified)}
+
+
+def audit_exports(inventory, load):
+    """Audit every feature mode. `load(mode)` returns {crate: rustdoc JSON}."""
+    exports, modes = {}, {}
+    for mode in EXPORT_MODES:
+        docs = load(mode)
+        require(isinstance(docs, dict) and set(docs) == set(EXPORT_CRATES), f"Incomplete {mode} rustdoc crates")
+        targets = {doc["target"]["triple"] for doc in docs.values()}
+        require(len(targets) == 1, f"Mixed rustdoc targets in {mode}")
+        exports[mode] = ExportGraph(docs).exports()
+        modes[mode] = {"target": targets.pop(), "compiled_symbols": len(exports[mode])}
+        del docs  # One mode's JSON is held at a time.
+    reference = exports["native"]
+    for mode, symbols in exports.items():
+        changed = {symbol for symbol in set(symbols) | set(reference) if symbols.get(symbol) != reference.get(symbol)}
+        require(not changed, f"Compiled exports differ in {mode}; format-1 inventory entries have no feature "
+                f"conditions ({len(changed)}):\n  " + "\n  ".join(sorted(changed)))
+    return {"modes": modes, **audit_symbols(inventory, reference)}
+
+
+def rustdoc_command(flags):
+    packages = [argument for package in EXPORT_CRATES.values() for argument in ("-p", package)]
+    return ["cargo", "doc", "--no-deps", "--lib", "--locked", *flags, *packages]
+
+
+def generate_rustdoc(root, output):
+    """Write output/<mode>/<crate>.json with the checkout's pinned toolchain."""
+    output.mkdir(parents=True)
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], cwd=root, check=True,
+                             capture_output=True, text=True).stdout.strip()
+    rustdoc = Path(sysroot) / "bin" / "rustdoc"
+    require(rustdoc.is_file(), f"Missing rustdoc in toolchain {sysroot}")
+    metadata = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+                                         cwd=root, check=True, capture_output=True).stdout)
+    documents = Path(metadata["target_directory"]) / "doc"
+    with tempfile.TemporaryDirectory(prefix="cellar-rustdoc-") as scratch:
+        # Only rustdoc may accept unstable options. Exposing RUSTC_BOOTSTRAP to
+        # rustc or build scripts changes their probes and rebuilds dependencies.
+        wrapper = Path(scratch) / "rustdoc"
+        wrapper.write_text(f'#!/bin/sh\nRUSTC_BOOTSTRAP=1 exec {shlex.quote(str(rustdoc))} "$@"\n')
+        wrapper.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in ("CARGO_ENCODED_RUSTDOCFLAGS", "RUSTC_BOOTSTRAP")}
+        environment.update(RUSTDOC=str(wrapper), RUSTDOCFLAGS=" ".join(RUSTDOC_FLAGS))
+        for mode, flags in EXPORT_MODES.items():
+            for crate in EXPORT_CRATES:
+                (documents / f"{crate}.json").unlink(missing_ok=True)
+            subprocess.run(rustdoc_command(flags), cwd=root, env=environment, check=True)
+            (output / mode).mkdir()
+            for crate in EXPORT_CRATES:
+                shutil.copyfile(documents / f"{crate}.json", output / mode / f"{crate}.json")
+
+
+def rustdoc_loader(directory):
+    def load(mode):
+        return {crate: read_rustdoc((directory / mode / f"{crate}.json").read_bytes(), crate)
+                for crate in EXPORT_CRATES}
+    return load
+
+
+def audit_catalog(root, rustdoc=None, save=None):
+    catalog = check_catalog(root)
+    inventory = read_json((root / PACKAGE / "primitive-inventory.json").read_bytes())
+    if rustdoc is not None:
+        require(save is None, "Pass either --rustdoc or --save-rustdoc")
+        return {**catalog, **audit_exports(inventory, rustdoc_loader(rustdoc))}
+    with tempfile.TemporaryDirectory(prefix="cellar-sdk-exports-") as scratch:
+        directory = save or Path(scratch) / "rustdoc"
+        generate_rustdoc(root, directory)
+        return {**catalog, **audit_exports(inventory, rustdoc_loader(directory))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["check-catalog", "audit-exports", "check-run"])
+    parser.add_argument("--rustdoc", type=Path,
+                        help="audit-exports: reuse JSON from --save-rustdoc for the same source")
+    parser.add_argument("--save-rustdoc", type=Path, help="audit-exports: keep generated JSON in this new directory")
+    parser.add_argument("--root", type=Path, help="check-run: the report root holding the run's artifacts")
+    parser.add_argument("--context", type=Path, help="check-run: the runner's format-1 run context")
+    parser.add_argument("--output", type=Path, help="check-run: the test's captured output")
+    parser.add_argument("--journal", type=Path, help="check-run: the execution's Docker event journal")
+    parser.add_argument("--development", action="store_true",
+                        help="check-run: check a development run's shape; it is never evidence")
+    args = parser.parse_args()
+    try:
+        run_options = (args.root, args.context, args.output)
+        if args.command == "check-run":
+            require(all(option is not None for option in run_options)
+                    and args.rustdoc is None and args.save_rustdoc is None,
+                    "check-run takes --root, --context, --output and, for a Docker run, --journal")
+            result = check_run(*run_options, journal_path=args.journal, development=args.development)
+        elif args.command == "check-catalog":
+            require(args.rustdoc is None and args.save_rustdoc is None and args.journal is None
+                    and not args.development and all(option is None for option in run_options),
+                    "check-catalog takes no options")
+            result = check_catalog(ROOT)
+        else:
+            require(all(option is None for option in run_options) and args.journal is None and not args.development,
+                    "audit-exports takes only rustdoc options")
+            result = audit_catalog(ROOT, args.rustdoc, args.save_rustdoc)
+        print(json.dumps(result, indent=2))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        print(f"primitive coverage: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

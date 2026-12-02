@@ -49,6 +49,12 @@ CREATE INDEX IF NOT EXISTS __sys_queue_messages_moving
          ON __sys_queue_messages (seq)
          WHERE dlq_target IS NOT NULL;
 
+-- Moving rows have no consumer lease. Raft uses leased_until as the retry
+-- boundary of an admitted transfer, retaining its original transfer identity.
+CREATE INDEX IF NOT EXISTS __sys_queue_messages_moving_due
+         ON __sys_queue_messages (COALESCE(leased_until, -9223372036854775808), seq)
+         WHERE dlq_target IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS __sys_queue_messages_lease_batch
          ON __sys_queue_messages (lease_id, visible_at, seq)
          WHERE lease_id IS NOT NULL;
@@ -80,6 +86,8 @@ INSERT INTO __sys_queue_stats
               MIN(CASE WHEN purge_on_settle = 0 THEN enqueued_at END)
          FROM __sys_queue_messages
         WHERE true
+        -- Triggers maintain an existing row. LIMIT 0 skips the aggregate scan.
+        LIMIT (SELECT NOT EXISTS (SELECT 1 FROM __sys_queue_stats WHERE id = 1))
        ON CONFLICT(id) DO NOTHING;
 
 CREATE TRIGGER IF NOT EXISTS __sys_queue_messages_stored_insert
@@ -162,8 +170,14 @@ CREATE TABLE IF NOT EXISTS __sys_queue_transfer_receipts (
          transfer_id TEXT PRIMARY KEY,
          message_id TEXT NOT NULL,
          dead_letter_source TEXT,
+         payload_fingerprint BLOB NOT NULL
+           CHECK (typeof(payload_fingerprint) = 'blob' AND length(payload_fingerprint) = 32),
          expires_at INTEGER NOT NULL
        ) WITHOUT ROWID;
+
+-- Internal hard cutover: an older receipt cannot prove an exact payload retry.
+-- Refuse its schema without migrating or discarding any existing messages.
+SELECT payload_fingerprint FROM __sys_queue_transfer_receipts LIMIT 0;
 
 CREATE INDEX IF NOT EXISTS __sys_queue_transfer_receipts_expires
          ON __sys_queue_transfer_receipts (expires_at, transfer_id);

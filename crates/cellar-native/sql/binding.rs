@@ -20,6 +20,15 @@ pub enum SqlRequest {
         #[serde(default)]
         first: bool,
     },
+    /// Exactly one read-only statement. Mutations and connection-changing SQL
+    /// are refused before stepping, including on an ordinary writer connection.
+    ReadOnly {
+        sql: String,
+        #[serde(default)]
+        params: Vec<serde_json::Value>,
+        #[serde(default)]
+        first: bool,
+    },
     /// `batch(statements)`: prepared statements in one transaction.
     Batch { statements: Vec<SqlPreparedRequest> },
     /// `exec(sql)`: multi-statement, SQLite decides where statements end.
@@ -86,10 +95,26 @@ pub struct SqlPreparedResult {
     pub meta: SqlMeta,
 }
 
+/// Read metadata describes the selected image, without claiming writer status.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ReadMeta {
+    pub duration: f64,
+    pub rows_read: u64,
+    pub size_after: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SqlReadResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub meta: ReadMeta,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum SqlResponse {
     Prepared(SqlPreparedResult),
+    ReadOnly(SqlReadResult),
     Batch(Vec<SqlPreparedResult>),
     Exec {
         count: u64,
@@ -119,7 +144,7 @@ pub fn valid_migrations_table(table: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// A typed refusal. `family` is the prefix applications match on
+/// A typed SQL failure. `family` is the prefix applications match on
 /// (`SQL_ERROR`, `SQL_TYPE_ERROR`, `SQL_EXEC_ERROR`), kept apart from the
 /// message so the JS client builds the error and its `.cause` without
 /// parsing its own wire format.
@@ -127,6 +152,10 @@ pub fn valid_migrations_table(table: &str) -> bool {
 pub struct Error {
     pub family: String,
     pub message: String,
+    // Local dispatch provenance is owned, cloneable and never trusted from wire
+    // fields. In particular, an ambiguous mutation is not a SQL refusal.
+    #[serde(skip)]
+    source: Option<std::sync::Arc<anyhow::Error>>,
 }
 
 impl Error {
@@ -134,7 +163,18 @@ impl Error {
         Self {
             family: family.into(),
             message: message.into(),
+            source: None,
         }
+    }
+
+    /// Preserve a local failure's typed reconciliation identity and source chain
+    /// while retaining the existing SQL family/message wire representation.
+    /// Serialization carries no dispatch provenance; inspect `Error::source`
+    /// before converting an uncertain operation to a response or log message.
+    pub fn from_error(error: anyhow::Error) -> Self {
+        let mut result = Self::from_message(error.to_string());
+        result.source = Some(std::sync::Arc::new(error));
+        result
     }
 
     /// Keep an existing SQL error family when a host transports its message.
@@ -168,7 +208,11 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_deref()?.as_ref())
+    }
+}
 
 /// A bind value normalized at the public API boundary. A byte array is a
 /// BLOB; booleans bind as 1/0 and non-finite numbers bind as SQL NULL.
@@ -271,6 +315,13 @@ pub struct ResultSet {
     pub results: Vec<serde_json::Map<String, serde_json::Value>>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ReadResultSet {
+    pub success: bool,
+    pub meta: ReadMeta,
+    pub results: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
 pub fn shape(
     columns: &[String],
     row: Vec<serde_json::Value>,
@@ -281,6 +332,20 @@ pub fn shape(
 impl SqlPreparedResult {
     pub fn into_public(self) -> ResultSet {
         ResultSet {
+            success: true,
+            meta: self.meta,
+            results: self
+                .rows
+                .into_iter()
+                .map(|row| shape(&self.columns, row))
+                .collect(),
+        }
+    }
+}
+
+impl SqlReadResult {
+    pub fn into_public(self) -> ReadResultSet {
+        ReadResultSet {
             success: true,
             meta: self.meta,
             results: self

@@ -13,6 +13,9 @@ use std::{path::PathBuf, sync::Arc};
 pub struct NativeRaftNode {
     pub node: String,
     pub data_dir: PathBuf,
+    /// The active, validated application. Resolve namespace definitions through
+    /// this instance so preparation uses the daemon's immutable configuration.
+    pub application: Arc<dyn crate::application::Application>,
 }
 
 /// Explicit resources for one production cell host. The daemon supplies the
@@ -28,7 +31,7 @@ pub struct NativeRaftCells {
 
 type Prepare =
     Box<dyn FnOnce(NativeRaftNode) -> BoxFuture<'static, anyhow::Result<NativeRaftCells>> + Send>;
-type Bind = Box<dyn FnOnce(RaftCells) -> anyhow::Result<()> + Send>;
+type Bind = Box<dyn FnOnce(RaftCells) -> BoxFuture<'static, anyhow::Result<()>> + Send>;
 
 pub(super) struct Startup {
     pub script: String,
@@ -60,9 +63,24 @@ impl Startup {
                     self.script
                 )
             })?;
+        // The namespace's immutable schema selects its deployment. Never pick
+        // whichever application's reserved Queue class was loaded first.
+        let generation = app
+            .runtime
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("native runtime unavailable"))?
+            .generation();
+        let mut cohosted: Vec<_> = generation.native_applications.iter().collect();
+        cohosted.sort_by_key(|(name, _)| *name);
+        let application: Arc<dyn crate::application::Application> =
+            Arc::new(crate::application::consensus::RaftApplications::new(
+                application,
+                cohosted.into_iter().map(|(_, app)| app.clone()),
+            )?);
         let prepared = (self.prepare)(NativeRaftNode {
             node: node.clone(),
             data_dir: data_dir.clone(),
+            application: application.clone(),
         })
         .await?;
         let local_node = prepared.config.infrastructure.log.node;
@@ -83,7 +101,7 @@ impl Startup {
                 .iter()
                 .any(|origin| origin.peer.node != local_node);
         anyhow::ensure!(
-            !remote_routes || shared_peer_auth,
+            !(remote_routes || prepared.config.host.managed.is_some()) || shared_peer_auth,
             "multi-node Raft CLI startup requires a fleet bucket for shared peer authentication"
         );
         let services = crate::asyncrt::services();
@@ -92,12 +110,12 @@ impl Startup {
                 .domain_token()
                 .ok_or(crate::asyncrt::DomainClosed)?,
             data_dir: &data_dir,
-            node: &node,
             auth: app.peer_auth.clone(),
         }
         .start(
             prepared.config,
             RaftCellsServices {
+                recovery: None,
                 listeners: prepared.listeners,
                 tls: prepared.tls,
                 store: prepared.store,
@@ -106,6 +124,6 @@ impl Startup {
             },
         )
         .await?;
-        (self.bind)(service)
+        (self.bind)(service).await
     }
 }

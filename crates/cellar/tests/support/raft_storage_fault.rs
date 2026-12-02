@@ -27,6 +27,13 @@ pub const HOLD_LOCK_DROP: u8 = 10;
 pub const HOLD_IMAGE_READ: u8 = 11;
 pub const HOLD_SNAPSHOT_TEMP: u8 = 12;
 pub const HOLD_EXTENT_READ: u8 = 13;
+pub const FAIL_AFTER_SYNC: u8 = 14;
+pub const HOLD_DEPENDENCY_PREFIX: u8 = 15;
+pub const HOLD_DEPENDENCY_SYNC: u8 = 16;
+pub const HOLD_FAIL_PRIVATE_CLEANUP: u8 = 17;
+pub const HOLD_SELECTED_DIRECTORY_SYNC: u8 = 18;
+pub const FAIL_DIRECTORY_SYNC_AFTER_DELETE: u8 = 19;
+pub const HOLD_IMAGE_SYNC: u8 = 20;
 
 pub struct Gate {
     pub mode: AtomicU8,
@@ -35,7 +42,12 @@ pub struct Gate {
     release: Condvar,
     signal: Option<std::path::PathBuf>,
     pub sync_path: Mutex<Option<std::path::PathBuf>>,
+    /// Restrict one-shot Raft log sync faults to one physical node directory.
+    pub log_sync_prefix: Mutex<Option<std::path::PathBuf>>,
     pub image_read_paths: Mutex<Vec<std::path::PathBuf>>,
+    pub dependency_cut: Mutex<Option<(std::path::PathBuf, u64)>>,
+    /// Optional sync selection, installed before arming and cleared on release.
+    pub sync_when: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
 }
 
 impl Gate {
@@ -47,7 +59,10 @@ impl Gate {
             release: Condvar::new(),
             signal,
             sync_path: Mutex::new(None),
+            log_sync_prefix: Mutex::new(None),
             image_read_paths: Mutex::new(vec![]),
+            dependency_cut: Mutex::new(None),
+            sync_when: Mutex::new(None),
         })
     }
 
@@ -77,6 +92,8 @@ pub struct Release(Arc<Gate>);
 impl Drop for Release {
     fn drop(&mut self) {
         self.0.mode.store(OFF, Ordering::Release);
+        self.0.sync_when.lock().unwrap().take();
+        self.0.log_sync_prefix.lock().unwrap().take();
         *self.0.released.lock().unwrap() = true;
         self.0.release.notify_all();
     }
@@ -113,6 +130,27 @@ struct FaultFile {
     image: bool,
 }
 
+impl FaultFile {
+    fn dependency(&self) -> bool {
+        self.path == Path::new("snapshot.scratch")
+            || self
+                .path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "extents")
+                && self
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("e-"))
+    }
+
+    fn pause_dependency(&mut self) -> io::Result<()> {
+        *self.gate.dependency_cut.lock().unwrap() =
+            Some((self.path.clone(), self.inner.file_len()?));
+        self.gate.pause()
+    }
+}
+
 struct TrackedLock {
     _lock: HostFileLock,
     gate: Arc<Gate>,
@@ -137,6 +175,28 @@ impl HostFileIo for FaultFile {
     }
 
     fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if self.dependency()
+            && offset == 0
+            && bytes.len() > 1
+            && self
+                .gate
+                .mode
+                .compare_exchange(
+                    HOLD_DEPENDENCY_PREFIX,
+                    OFF,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            let prefix = bytes.len() / 2;
+            self.inner.write_all_at(offset, &bytes[..prefix])?;
+            self.inner.sync_all()?;
+            self.pause_dependency()?;
+            return self
+                .inner
+                .write_all_at(offset + prefix as u64, &bytes[prefix..]);
+        }
         if self.log
             && self
                 .gate
@@ -179,7 +239,28 @@ impl HostFileIo for FaultFile {
     }
 
     fn sync_all(&mut self) -> io::Result<()> {
-        if self.log {
+        let mode = self.gate.mode.load(Ordering::Acquire);
+        if (self.dependency() && mode == HOLD_DEPENDENCY_SYNC
+            || self.image && mode == HOLD_IMAGE_SYNC)
+            && self
+                .gate
+                .mode
+                .compare_exchange(mode, OFF, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.inner.sync_all()?;
+            self.pause_dependency()?;
+            return Ok(());
+        }
+        let sync_when = self.gate.sync_when.lock().unwrap().clone();
+        let selected_log = self
+            .gate
+            .log_sync_prefix
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|prefix| self.path.starts_with(prefix));
+        if self.log && selected_log && sync_when.is_none_or(|when| when()) {
             let mode = self.gate.mode.load(Ordering::Acquire);
             let mode = if matches!(
                 mode,
@@ -187,6 +268,7 @@ impl HostFileIo for FaultFile {
                     | FAIL_SYNC
                     | CRASH_BEFORE_SYNC
                     | CRASH_AFTER_SYNC
+                    | FAIL_AFTER_SYNC
                     | FAIL_SYNC_HOLD_LOCK_DROP
             ) && self
                 .gate
@@ -201,6 +283,10 @@ impl HostFileIo for FaultFile {
             match mode {
                 HOLD_SYNC | CRASH_BEFORE_SYNC => self.gate.pause()?,
                 FAIL_SYNC => return Err(io::Error::other("injected Raft sync failure")),
+                FAIL_AFTER_SYNC => {
+                    self.inner.sync_all()?;
+                    return Err(io::Error::other("injected failure after durable Raft sync"));
+                }
                 FAIL_SYNC_HOLD_LOCK_DROP => {
                     self.gate.mode.store(HOLD_LOCK_DROP, Ordering::Release);
                     return Err(io::Error::other(
@@ -302,6 +388,23 @@ impl FileSystem for FaultFileSystem {
     }
 
     fn sync_all(&self, path: &Path) -> io::Result<()> {
+        let selected = self.gate.sync_path.lock().unwrap().as_deref() == Some(path);
+        if selected
+            && self
+                .gate
+                .mode
+                .compare_exchange(
+                    HOLD_SELECTED_DIRECTORY_SYNC,
+                    OFF,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            DirectFileSystem.sync_all(path)?;
+            self.gate.pause()?;
+            return Ok(());
+        }
         if self.gate.sync_path.lock().unwrap().as_deref() == Some(path)
             && self
                 .gate
@@ -333,18 +436,35 @@ impl FileSystem for FaultFileSystem {
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
+        if path
+            .file_name()
+            .is_some_and(|name| name == "working.sqlite")
+            && self.gate.mode.load(Ordering::Acquire) == HOLD_FAIL_PRIVATE_CLEANUP
+            && DirectFileSystem.metadata(path).is_ok()
+        {
+            self.gate.pause()?;
+            return Err(io::Error::other("injected private scratch cleanup failure"));
+        }
         DirectFileSystem.remove_file(path)?;
         if path
             .parent()
             .and_then(Path::file_name)
             .is_some_and(|name| name == "log")
-            && self
+        {
+            if self
                 .gate
                 .mode
                 .compare_exchange(CRASH_AFTER_DELETE, OFF, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-        {
-            self.gate.pause()?;
+            {
+                self.gate.pause()?;
+            }
+            let _ = self.gate.mode.compare_exchange(
+                FAIL_DIRECTORY_SYNC_AFTER_DELETE,
+                FAIL_DIRECTORY_SYNC,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         Ok(())
     }

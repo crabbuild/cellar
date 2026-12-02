@@ -11,16 +11,16 @@ consistency with each external system.
 
 | Surface | Builder guidance | Source / example |
 | --- | --- | --- |
-| HTTP and bodies | Use owned request/response APIs, explicit deadlines and bounded parsing | [HTTP](../crates/cellar/application/http.rs), [services](../crates/cellar/application/service/mod.rs) |
+| HTTP and bodies | Use owned request/response APIs, explicit deadlines and bounded parsing | [HTTP](../crates/cellar/application/http/mod.rs), [services](../crates/cellar/application/service/mod.rs) |
 | Byte streams | Prefer streaming for large payloads; cancel abandoned streams; bound buffered bytes | [streams](../crates/cellar/application/streams.rs) |
 | Blob | Use streaming/ranges, conditional options, bounded listings and backend-owned multipart identities | [Blob](../crates/cellar/application/blob/README.md) |
-| Assets and cache | Stage assets with the package; define cache freshness and rebuild behavior | [assets/cache](../crates/cellar/application/assets.rs), [counter](../examples/native-counter/project.json) |
+| Assets and cache | Stage assets with the package; define cache freshness and rebuild behavior | [assets/cache](../crates/cellar/application/assets/mod.rs), [counter](../examples/native-counter/project.json) |
 | HTML rewriting | Transform streaming markup within the event lifetime | [rewriter](../crates/cellar/application/html_rewriter/mod.rs) |
 | WebSockets | Authenticate upgrades; define reconnect/replay and bounded fanout | [WebSocket example](../examples/native-websocket/main.rs) |
 | TCP/TLS | Select transport explicitly; own readers/writers, close and handle cancellation | [sockets](../crates/cellar/application/sockets.rs) |
 | Containers | A cell owns the lifecycle; wait for port readiness and budget resource use | [container example](../examples/native-container/README.md) |
 | Facets | Use cell-owned facet lifecycle and properties; test parent cancellation | [facets](../crates/cellar/application/facets.rs) |
-| Compiled loader | Load registered native application objects with host quotas | [loader](../crates/cellar/application/loader.rs) |
+| Compiled loader | Load registered native application objects with host quotas | [loader](../crates/cellar/application/loader/mod.rs) |
 
 See [streaming and WebSockets across languages](27-streaming-and-websockets.md)
 for Rust, Python, JavaScript and TypeScript APIs.

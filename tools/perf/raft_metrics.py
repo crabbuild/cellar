@@ -8,7 +8,7 @@ started before the window; in-flight counts at both boundaries remain visible.
 """
 import re
 
-OPERATIONS = (
+FIRST_GROUP_OPERATIONS = (
     'engine_queue',
     'engine_file_sync',
     'engine_directory_sync',
@@ -30,6 +30,7 @@ OPERATIONS = (
     'transport_data_queue',
     'transport_control_exchange',
     'transport_data_exchange',
+    'transport_query_reply_write',
     'transport_control_admit',
     'transport_data_admit',
     'archive_admission_check',
@@ -53,8 +54,36 @@ OPERATIONS = (
     'archive_physical_admission',
     'archive_physical_queue',
     'engine_purge',
+    'first_group_archive',
+    'first_group_attach',
+    'first_group_quorum',
 )
-COUNTERS = (
+COMMAND_OPERATIONS = FIRST_GROUP_OPERATIONS + (
+    'cell_command_local',
+    'cell_command_s3_coverage',
+    'cell_command_output_check',
+    'cell_command_output_wait',
+    'cell_command_s3_freshness',
+)
+SETTLEMENT_OPERATIONS = COMMAND_OPERATIONS + (
+    'cell_command_prepare',
+    'cell_command_submit',
+    'cell_command_settle',
+)
+CHECKPOINT_OPERATIONS = SETTLEMENT_OPERATIONS + (
+    'cell_checkpoint_prepare',
+    'cell_checkpoint_submit',
+    'cell_checkpoint_handoff',
+    'cell_checkpoint_proof',
+)
+APPLY_PHASE_OFFSET = CHECKPOINT_OPERATIONS.index('sql_archive_capture')
+OPERATIONS = CHECKPOINT_OPERATIONS[:APPLY_PHASE_OFFSET] + (
+    'sql_image_prepare',
+    'sql_image_inspect',
+    'sql_manifest_prepare',
+    'sql_manifest_recheck',
+) + CHECKPOINT_OPERATIONS[APPLY_PHASE_OFFSET:]
+SETTLEMENT_COUNTERS = (
     'engine_file_read_bytes',
     'engine_file_write_requested_bytes',
     'engine_file_write_completed_bytes',
@@ -97,7 +126,92 @@ COUNTERS = (
     'snapshot_prepared_hits',
     'snapshot_prepared_misses',
     'snapshot_prepared_reused_bytes',
+    'cell_command_rpc_attempts',
+    'cell_command_leader_probes',
+    'cell_command_pre_admission_refusals',
+    'cell_command_unconfirmed_replies',
+    'cell_leader_advice_hits',
+    'cell_command_directory_lookups',
+    'cell_membership_demand_refreshes',
+    'cell_membership_background_observations',
+    'cell_membership_discovery_owners',
+    'cell_membership_refresh_joins',
+    'cell_linearizable_read_barriers',
+    'cell_linearizable_read_cohort_joins',
+    'cell_binding_applied_history_hints',
+    'cell_linearizable_read_cohorts_started',
+    'cell_leader_probe_owners',
+    'cell_leader_probe_joins',
+    'cell_leader_probe_finishes',
+    'cell_group_tick_rounds',
+    'cell_group_ticks_requested',
+    'cell_group_ticks_coalesced',
+    'cell_group_ticks_executed',
+    'cell_group_election_timeouts',
+    'cell_group_tick_admission_refusals',
+    'cell_endpoint_demand_refreshes',
+    'cell_endpoint_discovery_owners',
+    'cell_endpoint_refresh_joins',
+    'cell_kv_local_payload_preparations',
+    'cell_kv_resolved_payload_preparations',
+    'sql_node_admission_refusals',
+    'sql_group_admission_refusals',
+    'sql_worker_admission_refusals',
+    'sql_stage_admission_refusals',
+    'sql_stage_execution_refusals',
+    'sql_private_open_refusals',
+    'cell_command_submission_rejections',
+    'cell_command_settlement_overloads',
 )
+CHECKPOINT_COUNTERS = SETTLEMENT_COUNTERS + (
+    'cell_name_quorum_selections',
+    'cell_binding_recovery_claims',
+    'cell_binding_recovery_settlements',
+    'cell_ingress_sequence_hints',
+)
+COUNTERS = CHECKPOINT_COUNTERS + (
+    'cell_apply_prepared_pairs',
+    'cell_apply_prefetch_hits',
+    'cell_apply_prefetch_evictions',
+    'cell_apply_prefetch_no_successor',
+    'cell_apply_prefetch_admission_refusals',
+    'cell_apply_prefetch_skipped',
+    'cell_command_deadline_refusals',
+    # Wide-population admission waits and per-site read refusal attribution.
+    'sql_worker_queue_waits',
+    'runtime_request_refusals',
+    'runtime_queue_refusals',
+    'cell_read_pin_refusals',
+    'cell_read_group_refusals',
+    'cell_read_cohort_refusals',
+    'cell_read_capacity_waits',
+    'cell_ingress_admission_waits',
+    # Immutable-read SQL admission, local read execution and history discovery
+    # refusals, then resource queries that had to discover their history.
+    'sql_read_admission_refusals',
+    'cell_read_execution_refusals',
+    'cell_name_discovery_admission_refusals',
+    'cell_resource_history_discoveries',
+)
+RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
+# The main-line archive used these routing counters before the recovery block.
+MAIN_ROUTING_COUNTERS = (
+    'cell_kv_resolved_payload_preparations',
+    'cell_kv_local_payload_preparations',
+    'cell_binding_applied_history_hints',
+    'cell_membership_discovery_owners',
+    'cell_membership_refresh_joins',
+    'cell_linearizable_read_barriers',
+    'cell_linearizable_read_cohort_joins',
+    'cell_command_directory_lookups',
+    'cell_membership_background_observations',
+    'cell_membership_demand_refreshes',
+    'cell_leader_advice_hits',
+    'cell_command_rpc_attempts',
+    'cell_command_leader_probes',
+    'cell_command_pre_admission_refusals',
+    'cell_command_unconfirmed_replies',
+) + RECOVERY_COUNTERS
 LEGACY_OPERATIONS = ('engine_queue', 'engine_file_sync', 'engine_directory_sync', 'engine_persist',
               'sql_queue', 'sql_stage', 'sql_prepare', 'sql_publish', 'sql_query',
               'sql_archive_capture', 'sql_other', 'object_get', 'object_put_create', 'object_put_update',
@@ -127,6 +241,20 @@ LEGACY_BOUNDS = BOUNDS[:15] + (None,)
 SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (ARCHIVE_OPERATIONS, ARCHIVE_COUNTERS, LEGACY_BOUNDS),
            (ARCHIVE_OPERATIONS + ('engine_purge',), ARCHIVE_COUNTERS, LEGACY_BOUNDS),
+           # Retained measurement artifacts have a source-frozen vocabulary.
+           # These schemas parse evidence only; they are not runtime readers.
+           (FIRST_GROUP_OPERATIONS[:-3], COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')], BOUNDS),
+           (FIRST_GROUP_OPERATIONS[:-3], COUNTERS[:COUNTERS.index('cell_group_ticks_executed')], BOUNDS),
+           (FIRST_GROUP_OPERATIONS, COUNTERS[:COUNTERS.index('cell_kv_local_payload_preparations')], BOUNDS),
+           (FIRST_GROUP_OPERATIONS, COUNTERS[:COUNTERS.index('sql_node_admission_refusals')], BOUNDS),
+           (FIRST_GROUP_OPERATIONS[:-3], MAIN_ROUTING_COUNTERS, BOUNDS),
+           (FIRST_GROUP_OPERATIONS, RECOVERY_COUNTERS, BOUNDS),
+           (FIRST_GROUP_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
+           (COMMAND_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
+           (SETTLEMENT_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
+           (CHECKPOINT_OPERATIONS, CHECKPOINT_COUNTERS, BOUNDS),
+           (OPERATIONS, COUNTERS[:COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
+           (OPERATIONS, COUNTERS[:COUNTERS.index('sql_read_admission_refusals')], BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 
@@ -245,7 +373,7 @@ def samples(rows, node_count=3):
                 and 0 <= row['started_ns'] < row['finished_ns'], 'invalid request interval')
         require(isinstance(row['sample'], dict) and set(row['sample']) == {'resources', 'performance'}, 'invalid node sample')
         require(isinstance(row['sample']['resources'], dict) and row['sample']['resources'].get('sql') is not None
-                and row['sample']['resources'].get('groups') is not None, 'unavailable resource sample')
+                and row['sample']['resources'].get('physical_counts') is not None, 'unavailable resource sample')
         observed = snapshot(row['sample']['performance'])
         require(observed['source'] not in sources, 'duplicate physical measurement source')
         sources.add(observed['source'])

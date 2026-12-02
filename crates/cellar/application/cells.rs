@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Business cell identities and callable namespaces over existing host routing.
+pub use super::cell_bindings::CallError;
 use super::*;
 use cellar_native::cell_id;
 pub use cellar_native::cell_id::Id;
@@ -73,7 +74,7 @@ impl Stub {
     }
 
     fn check(&self, context: &Context) -> Result<()> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         if let Some(reason) = self.broken.lock().unwrap().as_ref() {
             return Err(anyhow!(reason.to_string()));
         }
@@ -87,6 +88,7 @@ impl Stub {
             if error
                 .downcast_ref::<crate::cell_dispatch::RoutedRequestError>()
                 .is_some()
+                || error.is::<CallError>()
             {
                 return error;
             }
@@ -103,7 +105,16 @@ impl Stub {
         })
     }
 
-    pub fn fetch(&self, context: &Context, mut request: Request) -> HandlerFuture<HttpResponse> {
+    pub fn fetch(&self, context: &Context, request: Request) -> HandlerFuture<HttpResponse> {
+        self.fetch_scoped(context, request, None)
+    }
+
+    fn fetch_scoped(
+        &self,
+        context: &Context,
+        mut request: Request,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<HttpResponse> {
         if let Err(error) = self.check(context).and_then(|_| {
             request.method = super::http::normalize_method(&request.method)?;
             Ok(())
@@ -111,16 +122,25 @@ impl Stub {
             return Box::pin(async move { Err(error) });
         }
         request.entrypoint = None;
-        let call = context.fetch_cell(
-            self.id.scope(),
-            self.name.as_deref().map(str::to_string),
-            request,
-        );
+        let scope = self.id.scope();
+        let name = self.name.as_deref().map(str::to_string);
+        let call = match signal {
+            // A shared binding observes the signal itself, so an abort can
+            // end a call whose writer is parked.
+            Some(signal) if context.raft_storage.is_some() => {
+                super::cell_bindings::fetch(context, scope, name, request, Some(signal))
+            }
+            _ => context.fetch_cell(scope, name, request),
+        };
         let context = context.clone();
         let stub = self.clone();
         Box::pin(async move {
             let response = call.await;
-            context.check_turn()?;
+            // A Raft reply owns its bytes and has already joined its target
+            // proof. Starting another call still needs current source authority.
+            if context.raft_storage.is_none() {
+                context.check_turn()?;
+            }
             stub.finish(response)
         })
     }
@@ -134,7 +154,7 @@ impl Stub {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.fetch(context, request);
+        let call = self.fetch_scoped(context, request, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "entity fetch abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()), result=call=>result,
@@ -182,7 +202,12 @@ impl Stub {
         let stub = self.clone();
         Box::pin(async move {
             let result = call.await;
-            context.check_turn()?;
+            // Raft replies contain owned values only. Their completed result
+            // and original child error may outlive the invocation; starting a
+            // new call still requires its current Context and source proof.
+            if context.raft_storage.is_none() {
+                context.check_turn()?;
+            }
             stub.finish(result)
         })
     }
@@ -207,6 +232,10 @@ impl Stub {
                 Some(signal.clone()),
             ),
         );
+        if context.raft_storage.is_some() {
+            // The binding owner attaches the admitted child identity to aborts.
+            return call;
+        }
         Box::pin(async move {
             crate::asyncrt::select_biased! { "a cell RPC abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()), result=call=>result,
@@ -234,6 +263,17 @@ impl Stub {
         arguments: &StructuredValue,
         limits: Limits,
     ) -> HandlerFuture<StructuredValue> {
+        self.call_scoped(context, method, arguments, limits, None)
+    }
+
+    fn call_scoped(
+        &self,
+        context: &Context,
+        method: impl Into<String>,
+        arguments: &StructuredValue,
+        limits: Limits,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<StructuredValue> {
         let prepared = self.check(context).and_then(|_| {
             let Value::Reference(index) = &arguments.root else {
                 anyhow::bail!("cell RPC arguments must be an array");
@@ -253,7 +293,10 @@ impl Stub {
             Ok(args) => args,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
-        let call = self.rpc(context, method, args);
+        let call = match signal {
+            Some(signal) => self.rpc_with_signal(context, method, args, signal),
+            None => self.rpc(context, method, args),
+        };
         let stub = self.clone();
         Box::pin(async move {
             // Remote throws arrive as successful transport replies with an
@@ -272,7 +315,19 @@ impl Stub {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.call(context, method, arguments);
+        let call = if context.raft_storage.is_some() {
+            // A shared binding observes the signal itself, so an abort can
+            // end a call whose writer is parked.
+            self.call_scoped(
+                context,
+                method,
+                arguments,
+                Limits::default(),
+                Some(signal.clone()),
+            )
+        } else {
+            self.call(context, method, arguments)
+        };
         Box::pin(async move {
             crate::asyncrt::select_biased! { "a structured cell RPC abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()), result=call=>result,
@@ -297,18 +352,24 @@ impl Context {
     /// }));
     /// ```
     pub fn namespace(&self, binding: &str) -> Result<Namespace> {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         let (_, class) = self
             .worker_config
             .bindings
             .iter()
             .find(|(name, _)| name == binding)
             .ok_or_else(|| anyhow!("no cell namespace binding named {binding}"))?;
+        if self.raft_storage.is_some() {
+            return Ok(Namespace(cell_id::Namespace::new(
+                class.as_str(),
+                crate::engine_api::namespace_key(&self.worker_config.script_name, class),
+            )));
+        }
         self.exported_namespace(class)
     }
 
     pub fn exported_namespace(&self, class: &str) -> Result<Namespace> {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         anyhow::ensure!(
             self.worker_config
                 .do_classes

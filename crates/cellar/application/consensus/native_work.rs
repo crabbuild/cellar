@@ -1,0 +1,340 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Committed, generation-fenced ordinary callbacks. The manifest projects the
+//! earliest deadline; only a command against the selected image claims work.
+
+use anyhow::{ensure, Result};
+use cellar_logic::consensus::CommandFailure;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const OPERATION: &str = "__sys_raft_native_work";
+
+// Each claim carries the admitted callback budget. The extra second prevents a
+// fresh claim from racing the former owner before its execution deadline.
+const LEASE_MS: u64 = 61_000;
+const MAX_REASONS: usize = 16;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Work {
+    pub reason: String,
+    pub generation: [u8; 16],
+    pub due: u64,
+    pub attempts: u32,
+    pub lease_ms: u64,
+}
+
+/// Provider cleanup cannot make progress while a foreground lifecycle owner
+/// retains the cell writer. Refuse before enqueue instead of forcing that owner
+/// to park and publishing another waiting receipt. Discovery retains the same
+/// durable installation. EventCatalog resource work can satisfy another RPC's
+/// dependency and must retain queued admission. The class is host-selected.
+pub(crate) fn is_provider_reconciliation(
+    admission: super::CommandAdmission,
+    class: &str,
+    operation: &str,
+    input: &[u8],
+) -> bool {
+    admission.is_system()
+        && class != crate::deploy::EVENT_CATALOG_CLASS
+        && operation == OPERATION
+        && serde_json::from_slice::<Work>(input).is_ok_and(|work| {
+            matches!(
+                work.reason.as_str(),
+                "resource-reconciliation" | "sandbox-cleanup"
+            )
+        })
+}
+
+fn exists(db: &Connection) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_native_work')", [], |r| r.get(0))?)
+}
+
+fn install(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS __sys_raft_native_work (
+        reason TEXT PRIMARY KEY CHECK(reason IN ('alarm','queue','filesystem','outbox','stream-maintenance','resource-reconciliation','sandbox-cleanup','websocket-lease')),
+        generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=16),
+        due INTEGER NOT NULL CHECK(typeof(due)='integer' AND due>=0),
+        attempts INTEGER NOT NULL CHECK(typeof(attempts)='integer' AND attempts BETWEEN 0 AND 4294967295),
+        retry INTEGER NOT NULL CHECK(typeof(retry)='integer' AND retry BETWEEN 0 AND 4294967295),
+        counted_retry INTEGER NOT NULL CHECK(typeof(counted_retry)='integer' AND counted_retry BETWEEN 0 AND 4294967295),
+        claimed INTEGER NOT NULL CHECK(typeof(claimed)='integer' AND claimed IN (0,1))
+    ) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS __sys_raft_native_work_due ON __sys_raft_native_work(due,reason);")?;
+    Ok(())
+}
+
+fn validate(reason: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            reason,
+            "alarm"
+                | "queue"
+                | "filesystem"
+                | "outbox"
+                | "stream-maintenance"
+                | "resource-reconciliation"
+                | "sandbox-cleanup"
+                | "websocket-lease"
+        ),
+        CommandFailure::UnsupportedCapability
+    );
+    Ok(())
+}
+
+pub(crate) fn arm(db: &Connection, reason: &str, due: i64) -> Result<()> {
+    validate(reason)?;
+    ensure!(due >= 0, CommandFailure::UnsupportedCapability);
+    install(db)?;
+    let mut generation = [0; 16];
+    cellar_native::crypto::random_values(&mut generation)?;
+    db.execute("INSERT INTO __sys_raft_native_work(reason,generation,due,attempts,retry,counted_retry,claimed) VALUES(?1,?2,?3,0,0,0,0) ON CONFLICT(reason) DO UPDATE SET generation=excluded.generation,due=excluded.due,attempts=0,retry=0,counted_retry=0,claimed=0",params![reason,generation.as_slice(),due])?;
+    Ok(())
+}
+
+/// Queue deadlines are discovery hints over the current broker image. Keep an
+/// earlier pending wake valid across producer commits. A claimed installation
+/// must always get a replacement, even at the same/later deadline, so its old
+/// completion cannot remove a newly installed retry or delayed delivery.
+pub(crate) fn arm_queue(db: &Connection, due: i64) -> Result<()> {
+    arm_maintenance(db, "queue", due)
+}
+
+/// Preserve an earlier unclaimed wake; replace claimed work so its completion
+/// cannot erase a new obligation installed by the callback.
+pub(crate) fn arm_maintenance(db: &Connection, reason: &str, due: i64) -> Result<()> {
+    validate(reason)?;
+    ensure!(due >= 0, CommandFailure::UnsupportedCapability);
+    if exists(db)? {
+        let pending: Option<(i64, u32)> = db
+            .query_row(
+                "SELECT due,attempts FROM __sys_raft_native_work WHERE reason=?1",
+                [reason],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if pending.is_some_and(|(installed, attempts)| attempts == 0 && installed <= due) {
+            return Ok(());
+        }
+    }
+    arm(db, reason, due)
+}
+
+pub(crate) fn get(db: &Connection, reason: &str) -> Result<Option<i64>> {
+    validate(reason)?;
+    if !exists(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT due FROM __sys_raft_native_work WHERE reason=?1",
+            [reason],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Hide only this invocation's claimed installation. A replacement, including
+/// one with the same deadline, remains visible and survives old completion.
+pub(crate) fn visible_alarm(db: &Connection, active: Option<[u8; 16]>) -> Result<Option<i64>> {
+    let Some(active) = active else {
+        return get(db, "alarm");
+    };
+    if !exists(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT due FROM __sys_raft_native_work WHERE reason='alarm' AND generation!=?1",
+            [active.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The installed ordinary alarm with its counters, including a claim the
+/// running handler holds. Diagnostic only; scheduling reads `due` and claims
+/// through `claim`.
+pub(crate) fn alarm_counters(
+    db: &Connection,
+) -> Result<Option<crate::application::storage::AlarmDiagnostics>> {
+    if !exists(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT due,attempts,retry,counted_retry,claimed FROM __sys_raft_native_work WHERE reason='alarm'",
+            [],
+            |row| {
+                Ok(crate::application::storage::AlarmDiagnostics {
+                    due_ms: row.get(0)?,
+                    attempts: Some(row.get(1)?),
+                    retry: row.get(2)?,
+                    counted_retry: row.get(3)?,
+                    claimed: Some(row.get(4)?),
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn cancel(db: &Connection, reason: &str) -> Result<()> {
+    validate(reason)?;
+    if exists(db)? {
+        db.execute(
+            "DELETE FROM __sys_raft_native_work WHERE reason=?1",
+            [reason],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn due(db: &Connection, now: u64) -> Result<Option<Work>> {
+    if !exists(db)? {
+        return Ok(None);
+    }
+    let count: usize = db.query_row("SELECT count(*) FROM __sys_raft_native_work", [], |r| {
+        r.get(0)
+    })?;
+    ensure!(count <= MAX_REASONS, CommandFailure::CorruptState);
+    let row: Option<(String,Vec<u8>,u64,u32)> = db.query_row("SELECT reason,generation,due,attempts FROM __sys_raft_native_work WHERE due<=?1 ORDER BY due,reason LIMIT 1",[i64::try_from(now)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    row.map(|(reason, generation, due, attempts)| {
+        validate(&reason)?;
+        Ok(Work {
+            reason,
+            generation: generation
+                .try_into()
+                .map_err(|_| CommandFailure::CorruptState)?,
+            due,
+            attempts,
+            lease_ms: LEASE_MS,
+        })
+    })
+    .transpose()
+}
+
+/// Compare the full observed installation. A delayed command cannot claim a
+/// replacement, nor a lease already renewed by another callback attempt.
+pub(crate) fn claim(db: &Connection, work: &Work, now: u64) -> Result<bool> {
+    validate(&work.reason)?;
+    ensure!(
+        (1001..=301_000).contains(&work.lease_ms),
+        CommandFailure::UnsupportedCapability
+    );
+    if !exists(db)? || work.due > now {
+        return Ok(false);
+    }
+    let next = i64::try_from(
+        now.checked_add(work.lease_ms)
+            .ok_or(CommandFailure::Overloaded)?,
+    )?;
+    let attempts = work
+        .attempts
+        .checked_add(1)
+        .ok_or(CommandFailure::Overloaded)?;
+    Ok(db.execute("UPDATE __sys_raft_native_work SET due=?5,attempts=?6,claimed=1 WHERE reason=?1 AND generation=?2 AND due=?3 AND attempts=?4",params![work.reason,work.generation.as_slice(),work.due,work.attempts,next,attempts])? == 1)
+}
+
+pub(crate) fn complete(db: &Connection, work: &Work, leased_until: u64) -> Result<()> {
+    db.execute(
+        "DELETE FROM __sys_raft_native_work WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1",
+        params![
+            work.reason,
+            work.generation.as_slice(),
+            u64::from(work.attempts) + 1,
+            leased_until
+        ],
+    )?;
+    Ok(())
+}
+
+/// Validate the exact current claim before installing a successor obligation.
+/// Its lease bounds retry scheduling; observing a due time alone grants nothing.
+pub(crate) fn require_claim(
+    db: &Connection,
+    work: &Work,
+    leased_until: u64,
+    now: u64,
+) -> Result<()> {
+    validate(&work.reason)?;
+    ensure!(
+        now < leased_until && exists(db)?,
+        CommandFailure::Unavailable
+    );
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_raft_native_work WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1)",
+        params![work.reason,work.generation.as_slice(),u64::from(work.attempts)+1,i64::try_from(leased_until)?],
+        |row| row.get(0),
+    )?;
+    ensure!(current, CommandFailure::Unavailable);
+    Ok(())
+}
+
+/// Only a known application error/panic after the claim proof creates this tag.
+/// Kernel cancellation, failed claim sync and unknown physical outcomes do not.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub work: Work,
+    pub leased_until: u64,
+    pub at_ms: i64,
+    pub cause: anyhow::Error,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ordinary alarm callback failed")
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+/// Persist only after rolling back this attempt's unsynced application writes.
+/// The full claim prevents duplicate failure and late completion from changing
+/// a replacement, a newer attempt or an already persisted backoff.
+pub(crate) fn retry_failed(
+    db: &Connection,
+    work: &Work,
+    leased_until: u64,
+    now: i64,
+    counts_against_limit: bool,
+) -> Result<bool> {
+    ensure!(
+        work.reason == "alarm" && now >= 0,
+        CommandFailure::UnsupportedCapability
+    );
+    let attempt = u64::from(work.attempts) + 1;
+    let counters: Option<(u32, u32)> = db.query_row(
+        "SELECT retry,counted_retry FROM __sys_raft_native_work WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1",
+        params![work.reason, work.generation.as_slice(), attempt, leased_until],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((retry, counted)) = counters else {
+        return Ok(false);
+    };
+    let next =
+        cellar_logic::alarm::alarm_retry(now, retry.into(), counted.into(), counts_against_limit);
+    let changed = if let Some(next) = next {
+        let next_retry = retry.checked_add(1).ok_or(CommandFailure::Overloaded)?;
+        let next_counted = counted
+            .checked_add(u32::from(counts_against_limit))
+            .ok_or(CommandFailure::Overloaded)?;
+        db.execute(
+            "UPDATE __sys_raft_native_work SET due=?5,retry=?6,counted_retry=?7,claimed=0 WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1 AND retry=?8 AND counted_retry=?9",
+            params![work.reason, work.generation.as_slice(), attempt, leased_until, next, next_retry, next_counted, retry, counted],
+        )?
+    } else {
+        db.execute(
+            "DELETE FROM __sys_raft_native_work WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1 AND retry=?5 AND counted_retry=?6",
+            params![work.reason, work.generation.as_slice(), attempt, leased_until, retry, counted],
+        )?
+    };
+    Ok(changed == 1)
+}
+
+#[cfg(test)]
+#[path = "native_work_tests.rs"]
+mod tests;

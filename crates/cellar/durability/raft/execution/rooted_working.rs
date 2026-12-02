@@ -13,7 +13,7 @@ use anyhow::{ensure, Result};
 use cellar_ltx::{
     internal::{
         db::{observe_extents, ExtentObservation},
-        ExtentManifest, ExtentWorkspace, Geometry, ImageBinding, WorkspaceOptions, EXTENT_BYTES,
+        ExtentWorkspace, ImageBinding, WorkspaceOptions,
     },
     Db, TXID,
 };
@@ -38,12 +38,20 @@ impl RootWorking {
         base: Option<&crate::raft::rooted::RootPublishedImage>,
         history: [u8; 32],
     ) -> Result<Self> {
+        Self::open_pin(options, base.map(|base| base.image()), history)
+    }
+
+    pub fn open_pin(
+        options: &Options,
+        base: Option<Arc<cellar_ltx::internal::SealedImageRoot>>,
+        history: [u8; 32],
+    ) -> Result<Self> {
         let Images::Extents {
-            store,
             workspace: admission,
             cache_directory,
             cache_pool,
             cache,
+            ..
         } = &options.images
         else {
             anyhow::bail!("extent storage required");
@@ -55,44 +63,43 @@ impl RootWorking {
         let filesystem = options.host.filesystem();
         let path = options.directory.join("working.sqlite");
         crate::raft::working::clean(filesystem.as_ref(), &options.directory, &path)?;
-        let image = match base {
-            Some(image) => image.image(),
-            None => Arc::new(store.seal_image_root(
-                ExtentManifest::new(
-                    ImageBinding {
-                        history,
-                        schema: options.application_digest,
-                        epoch: 1,
-                        txid: 0,
-                        checksum: 0,
-                    },
-                    Geometry::new(0, 0)?,
-                    &[],
-                )?,
-                &mut vec![0; EXTENT_BYTES as usize],
-            )?),
+        let empty = ImageBinding {
+            history,
+            schema: options.application_digest,
+            epoch: 1,
+            txid: 0,
+            checksum: 0,
         };
-        ensure!(
-            image.manifest().binding().history == history
-                && image.manifest().binding().schema == options.application_digest,
-            "working extent history/schema differs"
-        );
-        let initial = RootState::of(&image);
-        cellar_ltx::host::create_dir_all_durable(filesystem.as_ref(), cache_directory)?;
-        let workspace = ExtentWorkspace::new(
-            image,
-            WorkspaceOptions {
-                path: path.clone(),
-                sqlite_vfs: options.sqlite_vfs.clone(),
-                filesystem,
-                max_image_bytes: options.limits.max_image_bytes,
-                max_wal_bytes: WAL_BYTES,
-                cache_directory: cache_directory.clone(),
-                scratch: cache_pool.clone(),
-                cache: *cache,
-                retention: Some(admission.retention()),
-            },
-        )?;
+        let initial = match &base {
+            Some(image) => {
+                ensure!(
+                    image.manifest().binding().history == history
+                        && image.manifest().binding().schema == options.application_digest,
+                    "working extent history/schema differs"
+                );
+                RootState::of(image)
+            }
+            None => RootState::empty(empty)?,
+        };
+        // Anonymous read-cache files are disposable and never supply recovery
+        // authority. Their directory need not survive a crash; immutable image
+        // publication still requires the inventory's own persistence barriers.
+        filesystem.create_dir_all(cache_directory)?;
+        let workspace_options = WorkspaceOptions {
+            path: path.clone(),
+            sqlite_vfs: options.sqlite_vfs.clone(),
+            filesystem,
+            max_image_bytes: options.limits.max_image_bytes,
+            max_wal_bytes: WAL_BYTES,
+            cache_directory: cache_directory.clone(),
+            scratch: cache_pool.clone(),
+            cache: *cache,
+            retention: Some(admission.retention()),
+        };
+        let workspace = match base {
+            Some(image) => ExtentWorkspace::new(image, workspace_options)?,
+            None => ExtentWorkspace::empty(empty, workspace_options)?,
+        };
         let mut capture =
             Db::open_disposable_with_host(&path, options.host.clone(), Some(workspace.vfs_name()))?;
         // Recycle a quiescent writer at a bounded WAL high-water mark. Do not
@@ -146,6 +153,10 @@ impl RootWorking {
         self.frozen = None;
     }
 
+    pub fn captured_image(&self) -> Option<LtxImage> {
+        self.frozen.map(|state| state.image)
+    }
+
     pub fn observation_work(&self) -> Option<cellar_ltx::internal::db::ObservationWork> {
         self.observation.as_ref().map(ExtentObservation::work)
     }
@@ -155,11 +166,18 @@ impl RootWorking {
         options: &Options,
         base: Option<&crate::raft::rooted::RootPublishedImage>,
     ) -> Result<()> {
+        self.trim_through(
+            options,
+            TXID(base.map_or(0, |base| base.image().manifest().binding().txid)),
+        )
+    }
+
+    pub fn trim_through(&self, options: &Options, txid: TXID) -> Result<()> {
         crate::raft::working::trim_capture(
             &self.capture,
             &options.host,
             options.limits.envelope.max_files,
-            TXID(base.map_or(0, |base| base.image().manifest().binding().txid)),
+            txid,
         )
     }
 
@@ -170,9 +188,17 @@ impl RootWorking {
         proposal: ProposalId,
         base: Option<&crate::raft::rooted::RootPublishedImage>,
     ) -> Result<CellUpdate> {
-        let before = base
-            .map(|base| RootState::of(&base.image()))
-            .unwrap_or(self.initial);
+        Ok(self
+            .capture_pin(options, base.map(|base| base.image()).as_deref())?
+            .bind(scope.clone(), options.application_digest, proposal))
+    }
+
+    pub fn capture_pin(
+        &mut self,
+        options: &Options,
+        base: Option<&cellar_ltx::internal::SealedImageRoot>,
+    ) -> Result<crate::raft::working::CapturedUpdate> {
+        let before = base.map(RootState::of).unwrap_or(self.initial);
         let (position, files) = crate::raft::working::capture_update(
             &mut self.capture,
             &self.database,
@@ -213,10 +239,7 @@ impl RootWorking {
             geometry: observed.manifest().geometry(),
         });
         self.observation = Some(observed);
-        Ok(CellUpdate {
-            scope: scope.clone(),
-            application_digest: options.application_digest,
-            proposal,
+        Ok(crate::raft::working::CapturedUpdate {
             base: before.image,
             result,
             files,

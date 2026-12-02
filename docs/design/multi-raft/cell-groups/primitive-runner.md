@@ -1,0 +1,579 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# CG-17 primitive runner
+
+Purpose: Define how CG-17 turns primitive coverage cells into exact test
+executions against constrained voter processes, and how their evidence becomes
+an acceptance report.
+
+Status: design for CG17-01 and CG17-08, proposed on 2026-11-30. The per-cell
+evidence library and `check-run` exist (#246). The first two increments under
+[Delivery](#delivery) are implemented: plans, `platform` and the journal check;
+then the runner's planning, plans and contexts, the development platform,
+`examples/primitive-coverage` and the SQL `retry` driver. The Docker platform,
+its provisioning and journal, and `assemble` are planned. Development runs are
+never evidence, so no cell has evidence yet. See
+[Development status](#development-status).
+
+## Summary
+
+On the cell-group Raft backend, the independent verifier admits a cell only from
+its exact case command, run against at least three constrained voter processes.
+The run's observations and ledger must reconcile every public symbol of the
+cell's entry. Nothing produces that today. This document defines the producer:
+
+- **Executions.** An execution runs one exact case once, on one fresh deployment,
+  and covers every cell in its plan. Those cells share the case and the
+  deployment axes: backend, feature, image and namespace mode. They may differ in
+  entry, minimum, occupancy and path. The default batch is one entry, minimum and
+  occupancy across all of that entry's public paths: 1,736 executions for the
+  current 4,872 cells.
+- **Physical facts.** The runner creates every process slot a scenario needs
+  before the test starts. It starts the initial voters, checks their effective
+  limits and provisions the deployment. Every process identity therefore exists
+  when the runner writes the plan, as `check-run` already requires.
+- **Faults.** The driver causes faults itself, through a lab handle limited to the
+  containers in its plan. The runner records Docker's own event stream for the
+  execution, and refuses a run whose physical faults that stream does not show.
+- **Platforms.** Contexts and observations name their platform. A development
+  platform runs native processes for fast driver work, and acceptance refuses it.
+- **Drivers.** Each case function orchestrates a scenario over family drivers.
+  Without a plan, it only checks that its drivers cover every symbol of their
+  entries.
+- **First slice.** `sql-binding` under the `retry` scenario: 48 cells in 16
+  executions, managed namespaces first.
+
+## What the verifier requires
+
+[`primitive_coverage.py`](../../../../tools/multi-raft/primitive_coverage.py)
+expands the reviewed inventory into cells, each an entry, scenario and
+configuration. The [runner contract](../../../../tools/multi-raft/README.md#runner-and-test-contract)
+and the [acceptance evidence](qualification.md#machine-readable-inventory-and-acceptance-evidence)
+define each cell's evidence. For each cell, a runner must provide:
+
+- **The command.** The exact `[test, case, --exact, --test-threads=1, --nocapture]`
+  exits 0, selects one test that passes, and prints a `cellar_primitive_evidence`
+  marker that binds the cell's artifacts.
+- **Processes.** Observations from the same source and binaries record the voter
+  processes: at least three on the cell-group Raft backend. Each has its own disk
+  and cgroup, at most one CPU and 3 GiB, and runs the reported voter executable.
+- **Groups and faults.** The observations also record at least two groups of
+  three observed voters, each holding exactly the cell's occupancy, and every
+  fault of the cell's scenario in order.
+- **The ledger.** It has a record for every symbol of the entry. Each record's
+  observed outcome, result and state equal the expected ones, with no duplicate
+  commit. Every commit carries the namespace minimum's proof.
+
+The report binds each run to its executables by role (application, voter, CLI,
+test) and feature mode. Several cells may cite one command, as long as that
+command printed a marker for each of them.
+
+## Components
+
+| Component | Runs on | Owns |
+| --- | --- | --- |
+| Runner, `tools/multi-raft/primitive_runner.py` | The operator host | Plans, verified binaries, lab resources, contexts, the Docker event journal, retries and the report |
+| Lab | A Linux Docker engine with cgroup v2: a dedicated Colima profile or a Linux CI host | Networks, RustFS containers and voter slots |
+| Voter slot | One container | One disk, one cgroup and one process identity |
+| Representative application | The voter executable | The public declarations under test: classes, bindings, handlers and routes |
+| Test executable | The lab host, outside every container | The case function, with its drivers, faults, ledgers and markers |
+| CLI | The lab host | Managed provisioning and the `cli` path |
+
+In native feature modes, the application compiles into its own daemon, so the
+application and voter roles name one executable. Python and JavaScript modes
+separate them: there, the application is the package that the native voter
+loads.
+
+The representative application is a new example, `examples/primitive-coverage/`.
+It is an ordinary native daemon that uses the normal SDK registration, and it
+grows with each family slice. The test executable is
+`native_cell_groups_primitives`. The existing
+[constrained daemon fixture](../../../../tools/multi-raft/README.md#constrained-linux-managed-daemon)
+runs its own test executable as the voter. CG-17 keeps the application separate,
+so the voter is built the way a user builds one.
+
+## Executions
+
+The cells of one execution share its case, its platform, and the deployment axes:
+backend, feature, image and namespace mode. They may differ in entry, minimum,
+occupancy and path. The deployment hosts two groups for each entry, minimum and
+occupancy in the plan, and all of that entry's paths use those groups.
+
+All cells of one execution pass or fail together, because they cite one libtest
+result. Batching therefore trades isolation for fewer deployments:
+
+| Cells batched into one execution | Executions | Largest execution |
+| --- | ---: | ---: |
+| One entry, minimum and occupancy, across its paths (default) | 1,736 | 5 cells |
+| One entry, across its minima, occupancies and paths | 596 | 20 cells |
+| Every entry of the case, for one minimum and occupancy | 316 | 53 cells |
+| Every entry of the case, across all minima and occupancies | 88 | 212 cells |
+
+The default stays per entry while families are delivered, so an unfinished
+family cannot fail another family's cells.
+
+### Process slots
+
+The plan names every process, so every slot that a scenario uses exists before
+the test starts. The runner starts the initial voters. The driver starts the
+others through the lab handle, which checks their effective limits the same way.
+
+| Scenario | Slots | Initial voters |
+| --- | --- | --- |
+| `retry` | 3 voters | 3 |
+| `leader` | 3 voters and 1 standby | 3 |
+| `movement` | 4 voters | 3; the placement target starts empty |
+| `archive` | 3 voters and 1 restore slot | 3 |
+| `disaster` | 3 source voters and 3 fresh voters | The 3 source voters |
+| `shutdown` | 3 voters | 3 |
+
+Compatibility cells, which cover the Fleet and bucket backends and the other
+feature modes, need their own slot plans. They follow once a family passes its
+RF3 scenarios.
+
+## Plan and contexts
+
+For each execution, the runner writes this layout:
+
+```text
+report/
+  binaries/native/{voter,cli,test}
+  executions/<id>/plan.json
+  executions/<id>/journal.jsonl
+  executions/<id>/output.log
+  executions/<id>/cells/<n>/context.json
+  executions/<id>/cells/<n>/artifacts/
+private/<id>/
+```
+
+The `application` role names the voter's artifact. The format-1 `plan.json`
+names:
+
+- the execution, platform, case and source revision;
+- each role's binary digest;
+- every process slot;
+- the lab's network and RustFS container;
+- the cells' context paths.
+
+Each process entry is the observation record that `check-run` compares (`id`,
+`disk`, `cgroup`, `cpu_millis`, `memory_bytes`, `voter_sha256`). It also carries
+the slot's role and endpoints.
+
+Each context keeps the fields from #246 and adds `platform`. Its
+`artifact_prefix` is the cell's empty artifact directory, relative to the report
+root. The test reads three variables:
+
+| Variable | Value |
+| --- | --- |
+| `CELLAR_PRIMITIVE_PLAN` | The plan's absolute path. It replaces `CELLAR_PRIMITIVE_RUN`. |
+| `CELLAR_PRIMITIVE_REPORT` | The report root. It replaces `CELLAR_PRIMITIVE_EVIDENCE_DIR`; each cell writes under its prefix. |
+| `CELLAR_PRIMITIVE_SECRETS` | A private directory holding the application token, peer key and S3 credentials. It is never inside the report root. |
+
+The runner runs the command from the report root, with the test's report-relative
+artifact path as `argv[0]`. The recorded argv is therefore the executed argv. On a
+Colima lab, the runner mirrors the execution directory into the guest, runs the
+command there and copies the directory back, checking every digest.
+
+Observations also gain `platform`. Acceptance and `check-run` require `docker`.
+`check-run --development` applies every other check to a development run and
+reports it as development-only. Both changes are hard cutovers at format 1.
+
+## Lab and deployment
+
+### Docker platform
+
+Before any resource exists, preflight checks:
+
+- Linux with cgroup v2, and enough CPUs and memory for the requested lanes;
+- that no other run's container carries the runner's label;
+- that the image's revision label is the committed source and its embedded
+  source manifest matches it, as [`daemon.py`](../../../../tools/multi-raft/daemon.py)
+  does;
+- the voter, CLI and test digests inside the image.
+
+For each execution, the runner creates:
+
+- **A network.** One bridge network on a planned `/24`, so lanes share no ports
+  and partitions are real network events.
+- **RustFS.** One RustFS container on a fresh volume, as each CG-13 scenario
+  uses, so an outage affects only this execution.
+- **Voter slots.** One container per slot, with the
+  [daemon fixture's settings](../../../../crates/cellar/tests/support/raft_daemon_docker.rs):
+  - one CPU, 3 GiB of memory and no swap;
+  - no restart policy;
+  - a read-only root and a private `/tmp`;
+  - a non-root user and no capabilities;
+  - one bind-mounted disk directory;
+  - the execution's labels.
+
+  The fixture uses the host network. The runner uses the execution's bridge
+  instead.
+
+The runner then starts the initial voters. It reads their effective limits from
+`cpu.max`, `memory.max` and `memory.swap.max`, and their cgroup from
+`/proc/<pid>/cgroup`. Then it provisions the deployment:
+
+- **Managed.** The compiled CLI admits each node's capacity. It then creates two
+  namespaces, each with one group, for every entry, minimum and occupancy in the
+  plan.
+- **Unmanaged.** The same layout goes into each slot's static configuration.
+
+The driver creates each group's resource cells through ordinary SDK calls. It
+verifies their occupancy by observation before any scenario step.
+
+### Process identity
+
+| Field | Docker platform |
+| --- | --- |
+| `id` | The container ID. A `docker start` of the same container keeps it. |
+| `disk` | The slot's bind-mounted directory |
+| `cgroup` | The container's cgroup v2 path |
+| `cpu_millis` | `NanoCpus / 10^6`, which is 1,000 |
+| `memory_bytes` | The memory limit, 3 GiB. The swap limit equals it. |
+| `voter_sha256` | The voter executable's digest inside the image |
+
+A retained restart starts the same container again, so the process keeps its
+identity, disk and cgroup. A replacement or a fresh incarnation is a different
+slot. The daemon fixture creates a new container for each restart; the
+verifier's unique-disk rule rules that out here.
+
+### Development platform
+
+The same drivers run against native processes on the operator host, using
+loopback ports, a local RustFS server and plain directories. Faults signal
+processes, restart them on the same directory and stop RustFS.
+
+Nothing enforces limits on this platform. A development process therefore
+records `unconstrained:<pid>` as its cgroup, alongside the requested limits. Its
+plan, contexts and observations say `development`, which acceptance refuses.
+Development runs check the flow and the evidence shape only, as
+[CG-13's development platform](rustfs-disaster-drivers.md#development-platform)
+does.
+
+## Addressing
+
+The plan lists each slot's endpoints:
+
+- the public listener, which serves both native and Axum routes;
+- canonical command ingress;
+- the authenticated observation endpoint;
+- the peer endpoint.
+
+It also lists the RustFS endpoint, bucket and prefix.
+
+Credentials live only under `CELLAR_PRIMITIVE_SECRETS`. The runner redacts them
+from captured output before storing it. Plans, contexts, artifacts and logs never
+contain them.
+
+The driver resolves group leadership through each slot's observation endpoint,
+which reports each group's term, leader, applied and committed indexes, and cell
+count. The plan maps a leader to its process identity.
+
+## Faults
+
+The driver causes every fault at the point its oracle needs. A lab handle in
+test support, `cell_group_primitive_lab.rs`, loads the plan. It offers `kill`,
+`stop`, `start`, `disconnect`, `connect` and `erase` for slots, and `stop` and
+`start` for the execution's RustFS. Each action:
+
+- names a container from the plan and checks its labels before acting, and
+  refuses anything else;
+- for `erase`, refuses a running slot;
+- for `start`, checks the effective limits, as the runner does.
+
+| Fault | Action | Subjects | Journal check |
+| --- | --- | --- | --- |
+| `commit-reply-lost` | An in-process relay forwards the request, then closes the client connection at the first response byte. The commit is verified independently. | Operation identity | None |
+| `same-id-reconciled` | Retry with the original identity. The original result returns, and the effect occurs once. | Operation identity | None |
+| `leader-killed` | Move the cell's group leaders to one slot, then `kill` it | Process ID | `kill` with signal 9, then `die` with exit code 137 |
+| `quorum-refused` | `disconnect` or `kill` a second voter. Minority writes and strong reads refuse. | The unavailable process IDs | `disconnect` or `die` of each |
+| `follower-caught-up` | `connect` or `start` it again. Its applied index reaches the commit index. | Process ID | `connect` or `start` |
+| `voter-replaced` | Replace a member with the standby through the public membership API | Both process IDs | `start` of either, in practice the standby |
+| `retained-restart` | `start` the same container on its retained disk | Process ID | `start` |
+| `rustfs-unavailable`, `rustfs-returned` | `stop`, then `start`, the execution's RustFS container | RustFS | `die`, then `start`, of the container labelled `io.cellar.primitive.role=rustfs` |
+| `old-writers-fenced` | Revoke the source generation, remove its containers and probe restarts through the [CG-13 launcher](../../../../tools/multi-raft/group_fence.py) | Every source process ID | `destroy` of each |
+| `voter-disk-erased` | `erase` each fenced slot's disk | Every source process ID | The runner finds each disk absent |
+| `joined-close` | `stop` with SIGTERM, then check the joined shutdown | Process IDs | `die` with exit code 0 |
+
+The remaining faults are application-level observations: movement, archive debt,
+reclamation, restoration, tokens and cancellation. Each scenario slice defines
+them.
+
+During the execution, the runner streams `docker events` for the execution's
+label into `journal.jsonl`. `check-run --journal` refuses a run whose physical
+fault events lack their matching Docker events, each found after those of the
+fault before it. A Docker run must supply its journal. The journal comes from
+the Docker daemon, not from the test, so a test cannot claim a fault that did
+not happen. A later report format can carry the journal, so that the report
+verifier checks it too.
+
+Fencing uses the CG-13 launcher's ledger and signing key. As in CG-13, both stay
+on the lab host and never enter a container. The launcher is Python, so the
+disaster slice decides how the driver reaches it: as a subprocess, or through
+the runner on the driver's request.
+
+## Drivers
+
+Each case function orchestrates its scenario:
+
+1. Open the plan, refuse another case's plan, and open one evidence handle per
+   cell.
+2. Connect to the deployment, and verify the groups and their occupancy.
+3. Let each family driver in the plan create its resources and run its baseline
+   operations through every path.
+4. Run the scenario's fault schedule. Call the family drivers at each phase:
+   before the fault, with work pending across it, during it and after recovery.
+5. Collect each family's ledger records into its cells. Record the groups and
+   fault events in every cell.
+6. Seal and finish every cell, then fail if any family failed.
+
+A family driver serves one or more entries:
+
+```rust
+trait FamilyDriver {
+    /// Each symbol this driver exercises, with the paths that exercise it.
+    fn coverage(&self) -> &'static [(&'static str, &'static [Path])];
+    async fn prepare(&mut self, lab: &Lab) -> Result<()>;
+    async fn phase(&mut self, phase: Phase, lab: &Lab) -> Result<()>;
+    fn records(&mut self, cell: &Cell) -> Vec<Record>;
+}
+```
+
+Ledger records follow these rules:
+
+- **Identity.** A record keeps the operation's original identity: the command ID
+  on the `sdk` path, and the application operation key on stateless paths. An
+  operation that exercises several symbols adds a `/symbol` suffix to each record.
+- **Expected values.** They come from the driver's own model of the scripted
+  workload, computed before the call.
+- **Observed values.** They come from the response, plus an independent
+  linearizable read through another slot for the state digest.
+- **Proof.** A commit carries the namespace minimum's proof: Quorum or S3 in a
+  Quorum namespace, and S3 in an S3 namespace.
+- **Refusals.** A refusal keeps its typed error code. Documented refusals, such
+  as `Database::dump`, must return their recorded code.
+- **Duplicates.** Duplicate commits are counted from independent state, never
+  from responses.
+
+Without a plan, a case function checks that each of its drivers covers every
+symbol of the entries that driver serves, then returns. CI therefore fails when
+a new export joins an entry without driver coverage. That pass emits no marker,
+so it is not evidence. A plan that names an entry with no driver in its case is
+refused.
+
+## Public paths
+
+The inventory names paths but does not define them. This design defines each
+path by how the driver's request reaches the application code that calls the
+entry's symbols:
+
+| Path | Entry point |
+| --- | --- |
+| `sdk` | A canonical command or query to a registered Raft cell, with an explicit command identity, through the daemon's command ingress |
+| `native` | An HTTP request to a native fetch handler on the daemon's public listener |
+| `axum` | An HTTP request served by `AxumApplication` on the same listener |
+| `cli` | The compiled `cellar` CLI |
+| `admin` | The admin API |
+
+For `sql-binding`, the `sdk` path's cell handler calls `Context::sql`, as the
+native and Axum handlers do.
+
+Retry identity differs by path:
+
+- **Canonical commands.** A command keeps its command ID, and a retry replays its
+  receipt.
+- **Stateless handlers.** These have no SDK request identity. The SQL binding
+  command inside the handler is minted by the host, and a lost response never
+  permits reissuing it as a fresh call. The `native` and `axum` drivers therefore
+  send an application operation key. The handler records it in the same SQL
+  batch as its effect, and a retry returns the recorded result.
+
+Whether stateless cells may satisfy `same-id-reconciled` this way is a decision
+for review.
+
+## Results, retries and the report
+
+After each execution, the runner stores the exit code, the redacted output and
+the journal. It then runs `check-run`, with the journal, on every cell.
+
+- **Failures.** A failed execution keeps its directory, and its attempt never
+  satisfies a cell.
+- **Reruns.** A rerun gets a new execution ID.
+- **Citations.** The report cites one passing run per cell. `attempts.json` lists
+  every attempt, including the failures.
+
+`assemble` writes the format-1 report. It contains:
+
+- the source revision and source input digest;
+- the contract digests;
+- one executable manifest per role and feature;
+- one run per cell, with its command, output, observations and ledger.
+
+The report's status is `acceptance` only when the inventory is reviewed and every
+cell has a passing run; otherwise it is `failed` or `diagnostic`.
+`plan.py check_evidence` then runs the independent verifier on it.
+
+`run --shard I/N` selects a fixed share of the executions. `assemble` merges
+shards built from the same binaries and source.
+
+## Capacity
+
+A lane runs one execution at a time, and needs:
+
+- one CPU and 3 GiB for each running slot;
+- one CPU and 2 GiB for RustFS;
+- one CPU for the test and CLI.
+
+No scenario runs more than four slots at once, because old voters stop before
+fresh ones start. A lane therefore needs six CPUs and 16 GiB. A standard
+four-CPU GitHub runner would oversubscribe the voters' CPUs, and CPU contention
+confounds the five-second request deadlines. Use eight-CPU Linux runners or a
+dedicated host.
+
+At an assumed three to five minutes per execution, the default batching needs 90
+to 145 lane-hours. Twenty lanes would finish in five to seven hours. The first
+slice replaces this estimate with measurements.
+
+## First slice: SQL binding under retry
+
+The first slice delivers evidence for `sql-binding` (49 symbols) under `retry`,
+through the case `primitives_sql_sessions_kv_ttl_and_revision_conditions`. Its
+matrix is 48 cells: both images, both namespace modes, both minima, both
+occupancies and three paths. The default batching gives 16 executions of three
+cells each. Managed namespaces come first, with 24 cells in 8 executions.
+Unmanaged namespaces follow, with static layouts.
+
+The slice builds:
+
+1. The plan and `platform` contract, in the evidence library, the verifier and
+   `check-run`, with refusal tests.
+2. The runner: planning, the development and Docker platforms, provisioning, the
+   journal, `check-run` and `assemble`.
+3. `examples/primitive-coverage`, with SQL handlers on all three paths that
+   exercise every symbol.
+4. An image that builds the application, CLI and test executable from a committed
+   source.
+5. The case orchestrator, and the SQL family driver for `retry`.
+
+Symbols map to operations like these:
+
+| Symbols | Operation and expected outcome |
+| --- | --- |
+| `Context::sql`, `Database::migrate`, `Database::migrations` | A committed migration; the migration list is observed |
+| `Database::prepare`; `PreparedStatement::bind`, `bind_json` and `run`; `ExecResult` | A committed write, with its result and state digests |
+| `Database::batch`, `Session::batch` | An atomic commit. A failing batch is refused with its typed error and leaves the state unchanged. |
+| `PreparedStatement::all`, `first` and `raw`; `ResultSet`, `ReadMeta` | Reads observed through the command path |
+| `Database::prepare_read_only`, `ReadOnlyStatement` and its methods, `ReadResultSet` | Observed read-only queries |
+| `Database::with_session`, `Session::prepare`, `Session::get_bookmark` | Observed session reads and the primary bookmark |
+| `Database::exec` | A committed multi-statement execution |
+| `Database::dump` | Refused with `SQL_ERROR` |
+| `Error` and its constructors, `BindValue` and its methods, the limits and constants | Observed through the operations above: typed failures, bound values and configured limits |
+
+In each execution, the `retry` faults hit one write per path. The relay drops the
+write's reply after commit. The retry with the same identity returns the original
+result, and the state shows one effect.
+
+This slice qualifies only those 48 cells, on the Docker platform. Other
+scenarios, entries and feature modes stay open.
+
+## Development status
+
+The second increment delivers the slice in development form:
+
+- **Runner.** [`primitive_runner.py`](../../../../tools/multi-raft/primitive_runner.py)
+  `plan` batches cells with the default batching, giving the counts above.
+  `run --platform development` stages the executables under the report, starts
+  the execution's RustFS, provisions, starts every slot and writes the plan and
+  contexts. It then runs the exact case from the report root, keeps its
+  redacted output, and checks each cell with `check-run --development`.
+  `attempts.json` lists every attempt, failures included.
+- **Plan.** The plan also lists each slot's role, process and endpoints, and
+  the execution's RustFS.
+- **Application.** [`examples/primitive-coverage`](../../../../examples/primitive-coverage/README.md)
+  serves the `sql-binding` operations on all three paths, in managed or
+  unmanaged namespaces.
+- **Driver.** `native_cell_groups_primitives` runs the case through
+  `cell_group_primitive_driver.rs`, with the SQL family driver in
+  `cell_group_primitive_sql.rs` and the relay in `cell_group_primitive_relay.rs`.
+
+Development runs differ from the Docker design in these ways:
+
+- **Voters.** Native processes start one at a time, because a managed voter
+  roots its cold boot with a fleet compare-and-swap. Nothing constrains them:
+  each records `unconstrained:<pid>` as its cgroup, with the requested limits.
+- **Provisioning.** The voter's `provision` mode creates the namespaces. In
+  managed mode the first voter then admits capacity and creates both first
+  groups through `RaftFleetControl`. The plan binds the compiled CLI, but only
+  the Docker increment provisions through it. `RaftFleetConnection` cannot
+  name a namespace's durability minimum, so `RaftFleetControl::connect`, which
+  `cellar-admin` uses to serve the CLI, refuses an S3-minimum managed
+  namespace. The voter opens its declared namespaces with
+  `RaftFleetControl::new` instead.
+- **Proof.** An `sdk` commit records its receipt's durability. A stateless commit
+  records the database namespace's minimum, which the host enforces before it
+  acknowledges. Neither is an independent observation of archive coverage.
+- **State.** Every path's state digest comes from the native handler's `state`
+  operation on another voter: linearizable read-only queries of the path's rows
+  and operation keys, and its migration ledger.
+- **Budgets.** A probe command in an S3-minimum namespace waits for archive
+  coverage of the probe's checkpoint, of each dependent binding call and of its
+  own receipt. The driver therefore gives each `sdk` command a 30-second budget;
+  stateless handlers keep the daemon's 15-second operation deadline.
+- **Unresolved requests.** Under load, a deadline can still expire. The
+  application reports a failed binding call or dispatch as unresolved, never
+  as a typed SQL refusal. A command ID or keyed write that comes back
+  unresolved is resent with its original identity for up to a minute, and the
+  test's standard error records each resend. A stateless mutation without a
+  key is never resent, so its execution fails. The relay loses only a
+  successful reply; any other reply returns, and the faulted write is resent
+  with its identity.
+
+Development runs also found two behaviors that the Docker increment must
+resolve before its runs can pass reliably:
+
+- **Unfinished invocations.** When a probe command fails during a dependent
+  binding call, the probe cell can retain the unfinished invocation. Public
+  receipt lookup then answers `Uncertain` to every same-identity resend, so the
+  driver cannot reconcile the command within its one-minute window. A
+  dependent call that loses its reply after committing also fails the probe
+  command this way. Other unresolved probe commands were refused `Unavailable`
+  on every resend for the same window.
+- **Startup refusals.** On a loaded host, a first-group publication, a cold
+  boot's fleet catalog write or a provisioning catalog write came back
+  unconfirmed, or a node lease expired during startup. The voter then refused
+  startup, or provisioning failed, so the execution stopped before its case.
+  The example does not reconcile an unconfirmed request with its exact
+  identity, and the runner retries neither step.
+
+These runs are never evidence, and no cell has evidence. Their results are in
+[progress](progress.md#cg-17-primitive-runner-and-development-platform).
+
+## Decisions for review
+
+1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);
+   the inventory has none.
+2. **Stateless retry identity.** Use application operation keys as described, or
+   add an SDK request identity for stateless binding calls. The second is a
+   public API change.
+3. **Fault ownership.** Keep driver-caused faults checked against the runner's
+   Docker journal, or build a runner-owned fault service. The journal gives
+   independence with less machinery.
+4. **Format changes.** Add `platform` to contexts and observations now, and the
+   journal to the report later.
+5. **Lab hosts.** Use eight-CPU Linux runners or a dedicated host for the full
+   matrix.
+6. **Batching.** Decide when to batch entries, minima and occupancies, once
+   families are stable.
+
+## Delivery
+
+1. **Contract**, implemented. Plans, `platform` and `check-run --journal`, in
+   the evidence library and the verifier, with refusal tests.
+2. **Runner and development platform**, implemented. Planning, contexts, the
+   development platform, and the SQL `retry` driver against native processes.
+3. **Docker platform.** The image, lab, provisioning and journal. Then the first
+   SQL `retry` executions on the Docker platform, and their `check-run` results.
+4. **SQL and KV.** The remaining SQL `retry` cells, then KV under `retry`, then
+   both under `leader`. The `leader` work reuses the daemon fixture's leader-loss
+   and quorum-loss steps.
+5. **Remaining scenarios and families**, as their CG-17 packages land.

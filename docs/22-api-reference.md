@@ -21,6 +21,7 @@ Rust documentation, run the command below from the repository root.
 | Local effect deduplication | `tx.inbox(...).accept(record)`, `Storage::sync` before remote acknowledgment | [storage guide](06-storage-transactions.md) |
 | Event outcomes | `event_stream::DeliveryError`, `ErrorCode`, `ErrorCode::as_str` | [typed errors](../crates/cellar/application/event_stream/error.rs) |
 | SQL binding | `sql::Database`, prepared statements, sessions, batch, migrate, migrations, dump | [SQL](../crates/cellar/application/sql/mod.rs) |
+| Read-only SQL binding | `Database::prepare_read_only`, `ReadOnlyStatement`, `ReadResultSet`, `ReadMeta` | [read API](../crates/cellar/application/sql/read_only.rs), [read and proof contract](06-storage-transactions.md) |
 | KV binding | `kv::Namespace`; reads/metadata, put text/bytes/stream, delete/list | [KV](../crates/cellar/application/kv/mod.rs) |
 | Queue | `queue::Producer`, `SendOptions`, `Body`, `Event`, `Message`; send/batch, ack/retry | [Queue](../crates/cellar/application/queue/mod.rs) |
 | Workflow | `workflow::Workflow`, `Instance`, `Event`, `Step`; `run`/`run_with`, `WaitOptions`, options/status types | [Workflow](../crates/cellar/application/workflow/mod.rs) |
@@ -30,19 +31,19 @@ Rust documentation, run the command below from the repository root.
 | Workflow observations | `Instance::subscribe`, `SubscribeOptions`, `Subscription`, `InstanceEvent`, `InstanceEventType` | [history](../crates/cellar/application/workflow/history.rs) |
 | Cron | `cron::Scheduled`, `no_retry` | [cron](../crates/cellar/application/cron/mod.rs) |
 | Services / egress | `service::Fetcher`, `Context::service`, outbound `fetch`, structured RPC and signals | [services](../crates/cellar/application/service/mod.rs) |
-| HTTP values | `http::Response`, URL and outbound request/body helpers | [HTTP](../crates/cellar/application/http.rs) |
+| HTTP values | `http::Response`, URL and outbound request/body helpers | [HTTP](../crates/cellar/application/http/mod.rs) |
 | Host HTTP configuration | `HttpPolicy`, `HttpClientFactory`; `NodeConfig::http`, `NodeServices::http_client`, `HostServices::configure_http` | [HTTP policy](../crates/cellar/transport/http/policy.rs), [host services](../crates/cellar/execution/services.rs) |
 | Host wall clock | `WallClock`, `ExecutionDomain::with_wall_clock`; `NodeServices::wall_clock`, `ExternalNodeServices::wall_clock` | [Execution domain](../crates/cellar/execution/domain.rs), [Node](../crates/cellar/node/embedded.rs) |
 | Blob objects | `blob::Bucket`, `ObjectBody`, ranges, conditionals, multipart, metadata/checksums | [Blob](../crates/cellar/application/blob/mod.rs) |
 | Host asset storage | `AssetCache`, `AssetCacheOptions`, `AssetResolver`, `FileSystem`; explicit cache passed to `DeploymentGraph::load` | [asset cache](../crates/cellar/runtime/assets/cache.rs), [filesystem](../crates/cellar-ltx/src/host.rs) |
-| Assets / cache / rewrite | `assets`, `cache`, `html_rewriter` modules | [assets](../crates/cellar/application/assets.rs), [cache](../crates/cellar/application/cache.rs), [rewriter](../crates/cellar/application/html_rewriter/mod.rs) |
+| Assets / cache / rewrite | `assets`, `cache`, `html_rewriter` modules | [assets](../crates/cellar/application/assets/mod.rs), [cache](../crates/cellar/application/cache.rs), [rewriter](../crates/cellar/application/html_rewriter/mod.rs) |
 | Byte streams | `streams` module and owned byte stream values | [byte streams](../crates/cellar/application/streams.rs) |
 | WebSockets | `websocket::WebSocketPair`, `WebSocket`, upgrade, hibernation, tags/attachments | [WebSocket](../crates/cellar/application/websocket.rs) |
 | TCP/TLS | `sockets::SocketAddress`, `SocketOptions`, `Socket`, reader/writer | [sockets](../crates/cellar/application/sockets.rs) |
-| Containers | `containers::Container`, `Port`, `Exec`; lifecycle, files and forwarding | [containers](../crates/cellar/application/containers.rs) |
+| Containers | `containers::Container`, `Port`, `Exec`; lifecycle, files and forwarding | [containers](../crates/cellar/application/containers/mod.rs) |
 | Provider binding journal | `containers::BindingJournal`, `BindingRecord`, `BindingCheckpoint`; host-only durable resource intent | [journal contract](../crates/cellar-container/bindings.md) |
 | Facets | `facets::Class`, `Facets`, `Facet`, `Startup`; create/get/abort/delete | [facets](../crates/cellar/application/facets.rs) |
-| Compiled workers | `loader::WorkerCode`, `Loader`, `Worker`, `Entrypoint` | [loader](../crates/cellar/application/loader.rs) |
+| Compiled workers | `loader::WorkerCode`, `Loader`, `Worker`, `Entrypoint` | [loader](../crates/cellar/application/loader/mod.rs) |
 | Structured values | `encode_rpc`, `decode_rpc`, `decode_rpc_result`; `clone`, `rpc`, `primitives` | [contracts](../crates/cellar/application/mod.rs), [native primitives](../crates/cellar-native/lib.rs) |
 | Start embedded host | `Node`, `NodeConfig`, `NodeServices`, `NodeFleet`, `DeploymentGraph`, `CompiledApplications` | [Node](../crates/cellar/node/embedded.rs), [SDK facade](../crates/cellar/sdk.rs) |
 | Supervise / stop | `NodeOutcome`, `ShutdownMode`, `ShutdownPolicy`, `ShutdownReport`, `FenceReason` | [lifecycle](../crates/cellar/node/lifecycle.rs) |

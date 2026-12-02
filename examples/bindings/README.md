@@ -198,7 +198,7 @@ and JSON response, and checks the results:
 ```sh
 cargo build --locked -p cellar-main --bin cellar
 python3 examples/bindings/smoke.py \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --backend python --backend node-js --backend node-ts --curl-demo
 ```
 
@@ -238,7 +238,7 @@ launch servers in temporary private project directories:
 ```sh
 cargo build --locked -p cellar-main --bin cellar
 python3 examples/bindings/smoke.py \
-  --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --backend rust --backend node-js --backend node-ts --backend v8 --backend python
 ```
 

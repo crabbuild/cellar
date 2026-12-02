@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+use super::sql::*;
 use super::*;
 use crate::application::storage::{SqlRow, SqlValue};
 use crate::application::{decode_rpc, Cell, Invocation, Storage};
@@ -30,9 +31,24 @@ struct Broker {
     config: Arc<Config>,
     ready: AtomicBool,
     producer: Mutex<Option<Arc<Group>>>,
+    callback: Option<crate::application::Handler>,
 }
 
 pub(crate) fn create_cell(context: &Context) -> Result<Arc<dyn Cell>> {
+    create(context, None)
+}
+
+pub(crate) fn create_raft_cell(
+    context: &Context,
+    callback: crate::application::Handler,
+) -> Result<Arc<dyn Cell>> {
+    create(context, Some(callback))
+}
+
+fn create(
+    context: &Context,
+    callback: Option<crate::application::Handler>,
+) -> Result<Arc<dyn Cell>> {
     let queue = context
         .identity()
         .and_then(|identity| identity.name.clone())
@@ -40,49 +56,14 @@ pub(crate) fn create_cell(context: &Context) -> Result<Arc<dyn Cell>> {
     Ok(Arc::new(Broker {
         storage: context.storage()?,
         queue,
-        config: context.queue_config.clone(),
+        config: context
+            .queue_config
+            .clone()
+            .ok_or_else(|| error("Queue broker is not configured for this activation"))?,
         ready: AtomicBool::new(false),
         producer: Mutex::new(None),
+        callback,
     }))
-}
-
-fn text(row: &SqlRow, key: &str) -> Result<String> {
-    match row.get(key) {
-        Some(SqlValue::Text(value)) => Ok(value.clone()),
-        _ => Err(error(format!("invalid stored {key}"))),
-    }
-}
-
-fn number(row: &SqlRow, key: &str) -> Result<i64> {
-    match row.get(key) {
-        Some(SqlValue::Integer(value)) => Ok(*value),
-        _ => Err(error(format!("invalid stored {key}"))),
-    }
-}
-
-fn optional_number(row: &SqlRow, key: &str) -> Result<Option<i64>> {
-    match row.get(key) {
-        Some(SqlValue::Null) => Ok(None),
-        _ => number(row, key).map(Some),
-    }
-}
-
-fn optional_text(row: &SqlRow, key: &str) -> Result<Option<String>> {
-    match row.get(key) {
-        Some(SqlValue::Null) => Ok(None),
-        _ => text(row, key).map(Some),
-    }
-}
-
-fn blob(row: &SqlRow, key: &str) -> Result<Vec<u8>> {
-    match row.get(key) {
-        Some(SqlValue::Blob(value)) => Ok(value.clone()),
-        _ => Err(error(format!("invalid stored {key}"))),
-    }
-}
-
-fn sql_text(value: Option<String>) -> SqlValue {
-    value.map(SqlValue::Text).unwrap_or(SqlValue::Null)
 }
 
 fn uuid(version: u8, time: Option<(u64, u16)>) -> Result<String> {
@@ -135,8 +116,8 @@ impl Broker {
     }
 
     fn open(&self) -> Result<()> {
-        if !self.ready.load(Ordering::Acquire) {
-            self.storage.system_sql_schema(include_str!("schema.sql"))?;
+        if self.storage.is_raft() || !self.ready.load(Ordering::Acquire) {
+            super::provision_storage(&self.storage)?;
             self.ready.store(true, Ordering::Release);
         }
         Ok(())
@@ -174,34 +155,17 @@ impl Broker {
         self.config.consumers.get(&self.queue).cloned()
     }
 
+    fn metadata(&self) -> super::metadata::Metadata<'_> {
+        super::metadata::Metadata::new(
+            &self.storage,
+            self.config.limits.retention_ms,
+            self.config.limits.max_admin_batch_size,
+        )
+    }
+
     fn metrics(&self, at: i64, waiting: bool) -> Result<Value> {
         self.open()?;
-        let cutoff = self.retention_cutoff(at);
-        let stats=self.exec("SELECT backlog_count,backlog_bytes,oldest_message_timestamp FROM __sys_queue_stats WHERE id=1",&[])?.remove(0);
-        let oldest = optional_number(&stats, "oldest_message_timestamp")?;
-        let (count, bytes, oldest) = if oldest.is_some_and(|oldest| oldest <= cutoff) {
-            let row=self.exec("SELECT COUNT(*) AS backlog_count,COALESCE(SUM(size),0) AS backlog_bytes,MIN(enqueued_at) AS oldest_message_timestamp FROM __sys_queue_messages WHERE purge_on_settle=0 AND enqueued_at>? AND (?=0 OR (lease_id IS NULL AND dlq_target IS NULL AND visible_at<=?))",&[cutoff.into(),i64::from(waiting).into(),at.into()])?.remove(0);
-            (
-                number(&row, "backlog_count")?,
-                number(&row, "backlog_bytes")?,
-                optional_number(&row, "oldest_message_timestamp")?,
-            )
-        } else if waiting {
-            let blocked=self.exec("SELECT COALESCE(SUM(blocked_count),0) AS blocked_count,COALESCE(SUM(blocked_bytes),0) AS blocked_bytes FROM (SELECT COUNT(*) AS blocked_count,COALESCE(SUM(size),0) AS blocked_bytes FROM __sys_queue_messages INDEXED BY __sys_queue_messages_lease WHERE purge_on_settle=0 AND lease_id IS NOT NULL UNION ALL SELECT COUNT(*) AS blocked_count,COALESCE(SUM(size),0) AS blocked_bytes FROM __sys_queue_messages INDEXED BY __sys_queue_messages_moving WHERE purge_on_settle=0 AND dlq_target IS NOT NULL UNION ALL SELECT COUNT(*) AS blocked_count,COALESCE(SUM(size),0) AS blocked_bytes FROM __sys_queue_messages INDEXED BY __sys_queue_messages_ready WHERE purge_on_settle=0 AND dlq_target IS NULL AND lease_id IS NULL AND visible_at>?)",&[at.into()])?.remove(0);
-            let oldest=self.exec("SELECT enqueued_at FROM __sys_queue_messages INDEXED BY __sys_queue_messages_retained WHERE purge_on_settle=0 AND dlq_target IS NULL AND lease_id IS NULL AND visible_at<=? ORDER BY enqueued_at,seq LIMIT 1",&[at.into()])?.first().map(|row|number(row,"enqueued_at")).transpose()?;
-            (
-                number(&stats, "backlog_count")? - number(&blocked, "blocked_count")?,
-                number(&stats, "backlog_bytes")? - number(&blocked, "blocked_bytes")?,
-                oldest,
-            )
-        } else {
-            (
-                number(&stats, "backlog_count")?,
-                number(&stats, "backlog_bytes")?,
-                oldest,
-            )
-        };
-        Ok(json!({"backlogCount":count,"backlogBytes":bytes,"oldestMessageTimestamp":oldest}))
+        self.metadata().metrics(at, waiting)
     }
 
     async fn rearm(&self, context: &Context, at: i64, wait: bool) -> Result<()> {
@@ -251,7 +215,7 @@ impl Broker {
         } else {
             None
         };
-        let pending=!self.exec("SELECT 1 FROM __sys_queue_messages INDEXED BY __sys_queue_messages_moving WHERE dlq_target IS NOT NULL LIMIT 1",&[])?.is_empty();
+        let pending = super::transfers::next_retry(&self.storage, at)?;
         let mut batch = if ready.is_empty() {
             None
         } else {
@@ -262,11 +226,15 @@ impl Broker {
                 number(&ready[0], "ready_at")?.saturating_add(consumer.max_batch_timeout_ms)
             })
         };
-        if pending {
-            batch = Some(batch.unwrap_or(at).min(at));
+        if let Some(pending) = pending {
+            batch = Some(batch.map_or(pending, |batch| batch.min(pending)));
         }
         let sweep = [sweep, receipts].into_iter().flatten().min();
         match policy::rearm(at, batch, visible, lease, sweep) {
+            None if self.storage.is_raft() => self.storage.cancel_raft_work("queue"),
+            Some(deadline) if self.storage.is_raft() => {
+                self.storage.arm_raft_work("queue", deadline)
+            }
             None => self.storage.delete_alarm(),
             Some(deadline) if wait => {
                 crate::native_worker::queue_alarm_wait(context, deadline).await
@@ -303,9 +271,21 @@ impl Broker {
             total <= self.config.limits.max_batch_bytes,
             "QUEUE_ERROR: producer batch exceeds the host byte limit"
         );
-        context.check_turn()?;
+        context.check_binding_turn()?;
         let bytes = entries.iter().map(|entry| entry.body.len()).sum::<usize>();
         let (reply, receive) = tokio::sync::oneshot::channel();
+        if self.storage.is_raft() {
+            // One admitted Raft invocation owns this transaction. Cross-call
+            // timer batching would retain another invocation's Storage authority.
+            let at = now();
+            self.open()?;
+            self.storage.transaction_sync(|_| {
+                for entry in &entries { self.exec("INSERT INTO __sys_queue_messages(id,body,content_type,size,enqueued_at,visible_at) VALUES (?,?,?,?,?,?)",&[message_id(at)?.into(),SqlValue::Blob(entry.body.clone()),entry.content_type.clone().into(),(entry.body.len() as i64).into(),at.into(),at.saturating_add(i64::from(entry.delay)*1000).into()])?; }
+                Ok(())
+            })?;
+            let _ = reply.send(Ok(self.metrics(at, false)?));
+            return Ok(receive);
+        }
         let mut pending = self.producer.lock().unwrap();
         if pending.as_ref().is_some_and(|group| {
             let data = group.data.lock().unwrap();
@@ -399,7 +379,12 @@ impl Broker {
         self.exec("SELECT seq,id,body,content_type,size,enqueued_at,visible_at,attempts,lease_id,lease_generation,leased_until,purge_on_settle FROM __sys_queue_messages WHERE dlq_target IS NULL AND ((purge_on_settle=1 AND (lease_id IS NULL OR leased_until<=?)) OR (purge_on_settle=0 AND visible_at<=? AND (lease_id IS NULL OR leased_until<=?))) ORDER BY visible_at,seq LIMIT ?",&[at.into(),at.into(),at.into(),(limit as i64).into()])
     }
 
-    fn lease_batch(&self, at: i64, consumer: &Consumer) -> Result<Option<Value>> {
+    fn lease_batch(
+        &self,
+        at: i64,
+        consumer: &Consumer,
+        lease_duration_ms: i64,
+    ) -> Result<Option<Value>> {
         let active=number(&self.exec("SELECT COUNT(DISTINCT lease_id) AS count FROM __sys_queue_messages WHERE lease_id IS NOT NULL AND leased_until>?",&[at.into()])?.remove(0),"count")? as usize;
         if !policy::can_install_lease(
             active,
@@ -482,13 +467,13 @@ impl Broker {
         let installs=plan.leases.iter().filter(|lease|expiry.get(&lease.seq).is_none_or(|expiry|matches!(expiry.action,policy::ExpiredLeaseAction::RetryAt(deadline) if deadline<=at))).collect::<Vec<_>>();
         let lease_id = uuid(4, None)?;
         let leased_until = at
-            .saturating_add(self.config.lease_duration_ms)
+            .saturating_add(lease_duration_ms)
             .min(9_007_199_254_740_991);
         self.storage.transaction_sync(|_| {
             for seq in &plan.delete_purged {self.exec("DELETE FROM __sys_queue_messages WHERE seq=? AND purge_on_settle=1 AND (lease_id IS NULL OR leased_until<=?)",&[(*seq).into(),at.into()])?;}
             for (seq,expiry) in &expiry {match expiry.action {
                 policy::ExpiredLeaseAction::DeletePurged=>{self.exec("DELETE FROM __sys_queue_messages WHERE seq=? AND leased_until<=?",&[(*seq).into(),at.into()])?;},
-                policy::ExpiredLeaseAction::Exhausted=>{if let Some(target)=&consumer.dead_letter_queue {self.exec("UPDATE __sys_queue_messages SET attempts=?,lease_id=NULL,leased_until=NULL,dlq_target=?,dlq_transfer_id=?,transfer_kind='dead-letter' WHERE seq=? AND leased_until<=?",&[i64::from(expiry.attempt).into(),target.clone().into(),transfers[seq].clone().into(),(*seq).into(),at.into()])?;}else{self.exec("DELETE FROM __sys_queue_messages WHERE seq=? AND leased_until<=?",&[(*seq).into(),at.into()])?;}},
+                policy::ExpiredLeaseAction::Exhausted=>{if let Some(target)=&consumer.dead_letter_queue {self.exec("UPDATE __sys_queue_messages SET attempts=?,lease_id=NULL,leased_until=?,dlq_target=?,dlq_transfer_id=?,transfer_kind='dead-letter' WHERE seq=? AND leased_until<=?",&[i64::from(expiry.attempt).into(),super::transfers::ready_at(&self.storage,at),target.clone().into(),transfers[seq].clone().into(),(*seq).into(),at.into()])?;}else{self.exec("DELETE FROM __sys_queue_messages WHERE seq=? AND leased_until<=?",&[(*seq).into(),at.into()])?;}},
                 policy::ExpiredLeaseAction::RetryAt(deadline) if deadline>at=>{self.exec("UPDATE __sys_queue_messages SET attempts=?,visible_at=?,lease_id=NULL,leased_until=NULL WHERE seq=? AND leased_until<=?",&[i64::from(expiry.attempt).into(),deadline.into(),(*seq).into(),at.into()])?;},_=>{},
             }}
             for lease in &installs {ensure!(lease.generation<=9_007_199_254_740_991,"QUEUE_ERROR: message {} exhausted its safe lease generation",lease.seq);let generation=lease.generation as i64;self.exec("UPDATE __sys_queue_messages SET lease_id=?,lease_generation=?,leased_until=?,attempts=attempts+? WHERE seq=? AND lease_generation=? AND (lease_id IS NULL OR leased_until<=?)",&[lease_id.clone().into(),generation.into(),leased_until.into(),i64::from(lease.reclaimed).into(),lease.seq.into(),(generation-1).into(),at.into()])?;}Ok(())
@@ -514,39 +499,81 @@ impl Broker {
         graph: &StructuredValue,
         body: &CloneValue,
     ) -> Result<Value> {
-        let transfers = wire::array(graph, wire::field(graph, body, "transfers"))?;
+        use super::transfer::Refusal;
+        let transfers =
+            wire::array(graph, wire::field(graph, body, "transfers")).map_err(Refusal::invalid)?;
         ensure!(
             !transfers.is_empty()
                 && transfers.len() <= usize::from(self.config.limits.max_batch_messages),
             "QUEUE_ERROR: a Queue transfer batch has an invalid size"
         );
-        for transfer in &transfers {
-            let entry = wire::field(graph, transfer, "entry");
-            let body = wire::bytes(graph, wire::field(graph, entry, "body"))?;
-            ensure!(
-                body.len() <= self.config.limits.max_message_bytes,
-                "QUEUE_ERROR: transferred message body exceeds the host limit"
-            );
-            ensure!(
-                usize::try_from(wire::number(wire::field(graph, entry, "size"))?)? == body.len(),
-                "QUEUE_ERROR: transferred message size does not match its body"
-            );
-        }
+        let transfers = transfers
+            .iter()
+            .map(|value| {
+                super::transfer::Transfer::decode(
+                    graph,
+                    value,
+                    self.config.limits.max_message_bytes,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let at = now();
         self.open()?;
-        self.storage.transaction_sync(|_| {for transfer in &transfers {
-            let field=|name|wire::field(graph,transfer,name);let transfer_id=wire::string(field("transferId"))?;ensure!(matches!(field("deadLetterSource"),CloneValue::Null|CloneValue::String(_)),"QUEUE_ERROR: a Queue transfer has an invalid dead-letter source");let source=wire::optional_string(field("deadLetterSource"))?;let entry=field("entry");let field=|name|wire::field(graph,entry,name);let id=wire::string(field("id"))?;
-            if let Some(receipt)=self.exec("SELECT message_id,dead_letter_source FROM __sys_queue_transfer_receipts WHERE transfer_id=?",&[transfer_id.clone().into()])?.first() {ensure!(text(receipt,"message_id")?==id && optional_text(receipt,"dead_letter_source")?==source,"QUEUE_ERROR: a DLQ transfer collided with another message identity");continue;}
-            self.exec("INSERT INTO __sys_queue_transfer_receipts(transfer_id,message_id,dead_letter_source,expires_at) VALUES (?,?,?,?)",&[transfer_id.clone().into(),id.clone().into(),sql_text(source.clone()),self.config.limits.retention_ms.map_or(i64::MAX, |ms| at.saturating_add(ms)).into()])?;
-            self.exec("INSERT INTO __sys_queue_messages(id,body,content_type,size,enqueued_at,visible_at,attempts,dlq_transfer_id,dead_letter_source) VALUES (?,?,?,?,?,?,0,?,?)",&[id.into(),SqlValue::Blob(wire::bytes(graph,field("body"))?),wire::string(field("contentType"))?.into(),wire::number(field("size"))?.into(),at.into(),at.into(),transfer_id.into(),sql_text(source)])?;
-        }Ok(())})?;
+        // Validate the entire batch before its first write, in the same
+        // transaction on both backends. A known refusal is returned only after
+        // that read-only transaction closes successfully. SQL/rollback/proof
+        // failures keep their original host-failure path.
+        let refusal = self.storage.transaction_sync(|_| {
+            let mut fingerprints = HashMap::new();
+            let mut pending = Vec::new();
+            for transfer in transfers {
+                if let Some(previous) = fingerprints.insert(transfer.id.clone(), transfer.fingerprint) {
+                    if previous != transfer.fingerprint {
+                        return Ok(Some(Refusal::Conflict));
+                    }
+                    continue;
+                }
+                if let Some(receipt) = self.exec(
+                    "SELECT message_id,dead_letter_source,payload_fingerprint FROM __sys_queue_transfer_receipts WHERE transfer_id=?",
+                    &[transfer.id.clone().into()],
+                )?.first() {
+                    if text(receipt, "message_id")? != transfer.message
+                        || optional_text(receipt, "dead_letter_source")? != transfer.source
+                        || blob(receipt, "payload_fingerprint")?.as_slice() != transfer.fingerprint.as_slice() {
+                        return Ok(Some(Refusal::Conflict));
+                    }
+                    continue;
+                }
+                pending.push(transfer);
+            }
+            for transfer in pending {
+                self.exec(
+                    "INSERT INTO __sys_queue_transfer_receipts(transfer_id,message_id,dead_letter_source,payload_fingerprint,expires_at) VALUES (?,?,?,?,?)",
+                    &[transfer.id.clone().into(), transfer.message.clone().into(), sql_text(transfer.source.clone()),
+                      SqlValue::Blob(transfer.fingerprint.to_vec()),
+                      self.config.limits.retention_ms.map_or(i64::MAX, |ms| at.saturating_add(ms)).into()],
+                )?;
+                let size = i64::try_from(transfer.body.len())?;
+                self.exec(
+                    "INSERT INTO __sys_queue_messages(id,body,content_type,size,enqueued_at,visible_at,attempts,dlq_transfer_id,dead_letter_source) VALUES (?,?,?,?,?,?,0,?,?)",
+                    &[transfer.message.into(), SqlValue::Blob(transfer.body), transfer.content_type.into(),
+                      size.into(), at.into(), at.into(), transfer.id.into(), sql_text(transfer.source)],
+                )?;
+            }
+            Ok(None)
+        })?;
+        if let Some(refusal) = refusal {
+            return Err(refusal.into());
+        }
         self.rearm(context, at, false).await?;
         self.metrics(at, false)
     }
 
     async fn drive_dlq(&self, context: &Context, limit: usize) -> Result<usize> {
         self.open()?;
-        let pending=self.exec("SELECT seq,id,body,content_type,size,dlq_target,dlq_transfer_id,transfer_kind FROM __sys_queue_messages WHERE dlq_target IS NOT NULL AND enqueued_at>? ORDER BY seq LIMIT ?",&[self.retention_cutoff(now()).into(),(limit as i64).into()])?;
+        let at = now();
+        let pending =
+            super::transfers::pending(&self.storage, self.retention_cutoff(at), at, limit)?;
         let mut groups = IndexMap::<String, Vec<&SqlRow>>::new();
         for row in &pending {
             groups
@@ -554,7 +581,26 @@ impl Broker {
                 .or_default()
                 .push(row);
         }
+        let mut delivered = 0;
         for (target, rows) in groups {
+            let rows = if self.storage.is_raft() {
+                let dispatch = crate::storage::capture_raft_dispatch()?
+                    .ok_or(crate::application::consensus::CommandFailure::UnsupportedCapability)?;
+                let remaining = i64::try_from(dispatch.remaining_timeout()?.as_millis())?;
+                let at = now();
+                let until = at.saturating_add(remaining).min(9_007_199_254_740_991);
+                let rows = super::transfers::claim(&self.storage, &rows, at, until)?;
+                if rows.is_empty() {
+                    continue;
+                }
+                // Persist both the claim and its retry wake in the binding's
+                // source checkpoint. A crash/lost reply can then retry the same
+                // transfer after this original deadline; no live flag owns it.
+                self.rearm(context, at, false).await?;
+                rows
+            } else {
+                rows
+            };
             let transfers=rows.iter().map(|row|Ok(json!({"transferId":text(row,"dlq_transfer_id")?,"deadLetterSource":if text(row,"transfer_kind")?=="dead-letter"{Some(self.queue.clone())}else{None},"entry":{"id":text(row,"id")?,"body":null,"contentType":text(row,"content_type")?,"size":number(row,"size")?}}))).collect::<Result<Vec<_>>>()?;
             let mut graph = StructuredValue::from_json(json!([{ "transfers":transfers }]))?;
             let body = wire::array(&graph, &graph.root)?[0].clone();
@@ -572,9 +618,10 @@ impl Broker {
                 )
                 .await?;
             decode_rpc_result(&result)?;
-            self.storage.transaction_sync(|_| {for row in &rows {self.exec("DELETE FROM __sys_queue_messages WHERE seq=? AND dlq_target=? AND dlq_transfer_id=? AND transfer_kind=?",&[number(row,"seq")?.into(),text(row,"dlq_target")?.into(),text(row,"dlq_transfer_id")?.into(),text(row,"transfer_kind")?.into()])?;}Ok(())})?;
+            super::transfers::delivered(&self.storage, &rows)?;
+            delivered += rows.len();
         }
-        Ok(pending.len())
+        Ok(delivered)
     }
 
     async fn alarm(&self, context: &Context) -> Result<()> {
@@ -582,12 +629,31 @@ impl Broker {
         if let Err(error) = self.drive_dlq(context, 100).await {
             tracing::error!(%error,"Queue DLQ transfer failed");
         }
+        // Raft already admitted this callback. Its monotonic deadline fences
+        // further handler polling; retain an additional settlement budget. Do
+        // not inherit Fleet's unrelated five-minute stateless handler lease.
+        let (at, lease_duration_ms) = if self.storage.is_raft() {
+            let dispatch = crate::storage::capture_raft_dispatch()?
+                .ok_or(crate::application::consensus::CommandFailure::UnsupportedCapability)?;
+            let remaining = i64::try_from(dispatch.remaining_timeout()?.as_millis())?;
+            let settle = i64::try_from(crate::asyncrt::services().operation_deadline_ms()?)?;
+            (now(), policy::lease_duration_ms(0, remaining, settle))
+        } else {
+            (at, self.config.lease_duration_ms)
+        };
         let swept = self.sweep(at)?;
         let mut batches = Vec::new();
         if !self.paused()? {
             if let Some(consumer) = self.consumer() {
-                while let Some(batch) = self.lease_batch(at, &consumer)? {
+                while let Some(batch) = self.lease_batch(at, &consumer, lease_duration_ms)? {
                     batches.push(batch);
+                    if self.callback.is_some() {
+                        // One Raft callback owns one delivered batch. Leasing
+                        // later batches before entering their handlers would
+                        // spend their retry attempts if an earlier one stalls.
+                        // Remaining readiness stays in the committed work index.
+                        break;
+                    }
                 }
             }
         }
@@ -596,10 +662,49 @@ impl Broker {
         }
         self.rearm(context, at, false).await?;
         if swept >= self.config.limits.sweep_batch_rows && batches.is_empty() {
-            return self.storage.set_alarm(at.saturating_add(1));
+            return if self.storage.is_raft() {
+                self.storage.arm_raft_work("queue", at.saturating_add(1))
+            } else {
+                self.storage.set_alarm(at.saturating_add(1))
+            };
         }
         if let Some(consumer) = self.consumer() {
             for batch in batches {
+                if let Some(callback) = &self.callback {
+                    ensure!(
+                        consumer.script == context.worker_config.script_name,
+                        "Queue consumer script differs from the admitted deployment"
+                    );
+                    // Persist every lease and its next wake before entering user
+                    // code. On cancellation the lease expiry owns redelivery.
+                    self.storage.sync().await?;
+                    let request = crate::queue_policy::dispatch_request(
+                        context.generation,
+                        context.identity().expect("Queue identity").scope.clone(),
+                        consumer.script.clone(),
+                        self.queue.clone(),
+                        &batch.to_string(),
+                    )?;
+                    let mut callback_context = context.clone();
+                    callback_context.identity = None;
+                    let result =
+                        callback(callback_context, Invocation::Queue(request.batch)).await?;
+                    let Output::Queue(result) = result else {
+                        return Err(error("Queue consumer returned an invalid output"));
+                    };
+                    let body = json!({"leaseId":request.lease_id,"leases":request.leases,
+                        "outcome":if matches!(result.outcome,QueueOutcome::Ok){"ok"}else{"exception"},"error":result.error,
+                        "ackAll":result.ack_all,"retryBatch":{"retry":result.retry_batch.retry,"delaySeconds":result.retry_batch.delay_seconds},
+                        "explicitAcks":result.explicit_acks,"retryMessages":result.retry_messages.into_iter().map(|r|json!({"msgId":r.msg_id,"delaySeconds":r.delay_seconds})).collect::<Vec<_>>()});
+                    self.settle(context, &body).await?;
+                    continue;
+                }
+                // Shared-group consumers enter only through the adapter above,
+                // after its claim and batch lease have their required proof.
+                ensure!(
+                    !self.storage.is_raft(),
+                    crate::application::consensus::CommandFailure::UnsupportedCapability
+                );
                 crate::native_worker::queue_dispatch(
                     context,
                     consumer.script.clone(),
@@ -692,7 +797,7 @@ impl Broker {
             if purged || !retry || (exhausted && consumer.dead_letter_queue.is_none()) {self.exec("DELETE FROM __sys_queue_messages WHERE seq=? AND lease_id=? AND lease_generation=?",&[seq.into(),lease.into(),generation.into()])?;continue;}
             let explicit=if let Some(delay)=retries.get(id.as_str()){*delay}else if retry_batch {body["retryBatch"].get("delaySeconds")}else{None};
             let explicit=explicit.filter(|value|!value.is_null()).map(|value|value.as_u64().and_then(|value|u32::try_from(value).ok()).ok_or_else(||error("Queue retry explicitSeconds is out of range"))).transpose()?;
-            if exhausted {self.exec("UPDATE __sys_queue_messages SET attempts=attempts+1,lease_id=NULL,leased_until=NULL,dlq_target=?,dlq_transfer_id=?,transfer_kind='dead-letter' WHERE seq=? AND lease_id=? AND lease_generation=?",&[consumer.dead_letter_queue.clone().unwrap().into(),uuid(4,None)?.into(),seq.into(),lease.into(),generation.into()])?;}
+            if exhausted {self.exec("UPDATE __sys_queue_messages SET attempts=attempts+1,lease_id=NULL,leased_until=?,dlq_target=?,dlq_transfer_id=?,transfer_kind='dead-letter' WHERE seq=? AND lease_id=? AND lease_generation=?",&[super::transfers::ready_at(&self.storage,at),consumer.dead_letter_queue.clone().unwrap().into(),uuid(4,None)?.into(),seq.into(),lease.into(),generation.into()])?;}
             else {self.exec("UPDATE __sys_queue_messages SET attempts=attempts+1,visible_at=?,lease_id=NULL,leased_until=NULL WHERE seq=? AND lease_id=? AND lease_generation=?",&[policy::retry_at(at,explicit,consumer.retry_delay_seconds).into(),seq.into(),lease.into(),generation.into()])?;}
         }Ok(())})?;
         if let Err(error) = self.drive_dlq(context, 100).await {
@@ -715,43 +820,18 @@ impl Broker {
         Ok(json!({"deleted":deleted,"leased":leased,"metrics":self.metrics(at,false)?}))
     }
 
-    fn peek(&self, requested: i64, console: bool) -> Result<Value> {
-        self.open()?;
-        let at = now();
-        let mut limit = requested;
-        let mut truncated = false;
-        if console {
-            ensure!(requested <= 100, "console peek limit cannot exceed 100");
-            let sizes = self.exec("SELECT length(body) AS bytes FROM __sys_queue_messages WHERE enqueued_at>? ORDER BY visible_at,seq LIMIT ?", &[self.retention_cutoff(at).into(),requested.into()])?;
-            let mut budget = 512 * 1024i64;
-            limit = 0;
-            for row in sizes {
-                let bytes = number(&row, "bytes")?.saturating_add(4096);
-                if bytes > budget {
-                    truncated = true;
-                    break;
-                }
-                budget -= bytes;
-                limit += 1;
-            }
-        }
-        let rows=self.exec("SELECT id,body,content_type,size,enqueued_at,visible_at,attempts,lease_id,lease_generation,leased_until,purge_on_settle,dlq_target,dlq_transfer_id,transfer_kind,dead_letter_source FROM __sys_queue_messages WHERE enqueued_at>? ORDER BY visible_at,seq LIMIT ?",&[self.retention_cutoff(at).into(),limit.into()])?;
-        let messages=rows.iter().map(|row| {let lease=optional_text(row,"lease_id")?.is_some() && optional_number(row,"leased_until")?.is_some_and(|until|until>at);let target=optional_text(row,"dlq_target")?;
-            Ok(json!({"id":text(row,"id")?,"bodyBase64":base64::engine::general_purpose::STANDARD.encode(blob(row,"body")?),"contentType":text(row,"content_type")?,"size":number(row,"size")?,"enqueuedAt":number(row,"enqueued_at")?,"visibleAt":number(row,"visible_at")?,"attempts":number(row,"attempts")?,"state":if target.is_some(){"moving"}else if number(row,"purge_on_settle")?!=0{"purging"}else if lease{"leased"}else if number(row,"visible_at")?<=at{"visible"}else{"delayed"},"leasedUntil":if lease{optional_number(row,"leased_until")?}else{None},"transferTarget":target,"deadLetterSource":optional_text(row,"dead_letter_source")?,"deliveryAttempts":number(row,"attempts")?.saturating_add(i64::from(optional_text(row,"lease_id")?.is_some())),"lease":{"active":lease,"expiresAt":optional_number(row,"leased_until")?,"generation":number(row,"lease_generation")?},"provenance":{"sourceQueue":optional_text(row,"dead_letter_source")?,"transferId":optional_text(row,"dlq_transfer_id")?,"kind":optional_text(row,"transfer_kind")?,"targetQueue":target}}))
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(if console {
-            json!({"messages":messages,"truncated":truncated,"byte_budget":512*1024,"observedAt":at})
-        } else {
-            json!({"messages":messages})
-        })
-    }
-
     async fn redrive(&self, context: &Context, limit: i64) -> Result<Value> {
         self.drive_dlq(context, 100).await?;
         let at = now();
         let rows=self.exec("SELECT seq,dead_letter_source FROM __sys_queue_messages WHERE dead_letter_source IS NOT NULL AND dlq_target IS NULL AND purge_on_settle=0 AND enqueued_at>? AND (lease_id IS NULL OR leased_until<=?) ORDER BY visible_at,seq LIMIT ?",&[self.retention_cutoff(at).into(),at.into(),limit.into()])?;
-        self.storage.transaction_sync(|_| {for row in &rows {let source=text(row,"dead_letter_source")?;self.exec("UPDATE __sys_queue_messages SET dlq_target=?,dlq_transfer_id=?,transfer_kind='redrive',lease_id=NULL,leased_until=NULL WHERE seq=? AND dead_letter_source=? AND dlq_target IS NULL AND purge_on_settle=0 AND (lease_id IS NULL OR leased_until<=?)",&[source.clone().into(),uuid(4,None)?.into(),number(row,"seq")?.into(),source.into(),at.into()])?;}Ok(())})?;
-        self.rearm(context, at, false).await?;
+        self.storage.transaction_sync(|_| {for row in &rows {let source=text(row,"dead_letter_source")?;self.exec("UPDATE __sys_queue_messages SET dlq_target=?,dlq_transfer_id=?,transfer_kind='redrive',lease_id=NULL,leased_until=? WHERE seq=? AND dead_letter_source=? AND dlq_target IS NULL AND purge_on_settle=0 AND (lease_id IS NULL OR leased_until<=?)",&[source.clone().into(),uuid(4,None)?.into(),super::transfers::ready_at(&self.storage,at),number(row,"seq")?.into(),source.into(),at.into()])?;}Ok(())})?;
+        if !self.storage.is_raft() {
+            // Fleet has already persisted the mark and needs this retry wake.
+            self.rearm(context, at, false).await?;
+        }
+        // Native dispatch arms each claim before its source checkpoint, and
+        // the final rearm below covers paths with no external I/O. An earlier
+        // immediate unclaimed wake would compete with the live transfer.
         self.drive_dlq(context, 100).await?;
         self.rearm(context, now(), false).await?;
         Ok(json!({"redriven":rows.len(),"metrics":self.metrics(now(),false)?}))
@@ -780,12 +860,25 @@ impl Broker {
                         })
                     })
                     .collect::<Result<_>>()?;
-                self.enqueue(context, entries)?
+                let result = self
+                    .enqueue(context, entries)?
                     .await
                     .map_err(|_| error("Queue producer group was retired"))?
-                    .map_err(anyhow::Error::msg)?
+                    .map_err(anyhow::Error::msg)?;
+                if self.storage.is_raft() {
+                    self.rearm(context, now(), false).await?;
+                }
+                result
             }
             "__queueDlqAcceptBatch" => self.accept(context, &graph, body).await?,
+            super::OPERATOR => {
+                let input = graph.to_json()?;
+                self.control(
+                    context,
+                    input.get(0).ok_or_else(|| error("Queue operator input"))?,
+                )
+                .await?
+            }
             _ => return Err(error(format!("Queue cell has no RPC method {method}"))),
         };
         match args {
@@ -795,6 +888,37 @@ impl Broker {
             RpcData::Json(_) => Ok(RpcData::Json(result.to_string())),
             RpcData::Structured(_) => encode_rpc(&StructuredValue::from_json(result)?),
         }
+    }
+
+    async fn control(&self, context: &Context, body: &Value) -> Result<Value> {
+        Ok(match body["op"].as_str() {
+            Some("info" | "peek") => {
+                self.open()?;
+                self.metadata().read(body, now())?
+            }
+            Some("purge") => self.purge(context).await?,
+            Some(op @ ("pause" | "resume")) => {
+                let paused = op == "pause";
+                self.set_meta("paused", paused.then(|| "1".into()))?;
+                self.rearm(context, now(), false).await?;
+                let mut metrics = self.metrics(now(), false)?;
+                metrics["paused"] = json!(paused);
+                metrics
+            }
+            Some("redrive") => {
+                let limit =
+                    super::metadata::limit(body, 100, self.config.limits.max_admin_batch_size)?;
+                self.redrive(context, limit).await?
+            }
+            _ => {
+                return Err(error(format!(
+                    "unknown operation {}",
+                    body.get("op")
+                        .map(Value::to_string)
+                        .unwrap_or_else(|| "undefined".into())
+                )))
+            }
+        })
     }
 
     async fn fetch(&self, context: &Context, request: crate::application::Request) -> HttpResponse {
@@ -813,7 +937,7 @@ impl Broker {
         let Ok(body) = body else {
             return http(400, b"invalid Queue request".to_vec(), false);
         };
-        let result = async {
+        let result: Result<HttpResponse> = async {
             if url::Url::parse(&request.url)?.path() == "/__qSettle" {
                 return Ok(if self.settle(context, &body).await? {
                     http(204, Vec::new(), false)
@@ -821,60 +945,7 @@ impl Broker {
                     http(409, b"stale Queue settlement".to_vec(), false)
                 });
             }
-            let result = match body["op"].as_str() {
-                Some("info") => {
-                    let mut metrics = self.metrics(now(), false)?;
-                    metrics["stored"] = json!(number(
-                        &self
-                            .exec("SELECT stored_count FROM __sys_queue_stats WHERE id=1", &[])?
-                            .remove(0),
-                        "stored_count"
-                    )?);
-                    metrics["paused"] = json!(self.paused()?);
-                    metrics
-                }
-                Some("purge") => self.purge(context).await?,
-                Some(op @ ("pause" | "resume")) => {
-                    let paused = op == "pause";
-                    self.set_meta("paused", paused.then(|| "1".into()))?;
-                    self.rearm(context, now(), false).await?;
-                    let mut metrics = self.metrics(now(), false)?;
-                    metrics["paused"] = json!(paused);
-                    metrics
-                }
-                Some(op @ ("peek" | "redrive")) => {
-                    let limit = match body.get("limit").filter(|value| !value.is_null()) {
-                        None => {
-                            if op == "peek" {
-                                10
-                            } else {
-                                100
-                            }
-                        }
-                        Some(value) => value
-                            .as_i64()
-                            .ok_or_else(|| error("limit must be a positive integer"))?,
-                    };
-                    ensure!(
-                        limit > 0 && limit as u64 <= self.config.limits.max_admin_batch_size as u64,
-                        "QUEUE_ERROR: limit must be from 1 through {}",
-                        self.config.limits.max_admin_batch_size
-                    );
-                    if op == "peek" {
-                        self.peek(limit, body["console"].as_bool().unwrap_or(false))?
-                    } else {
-                        self.redrive(context, limit).await?
-                    }
-                }
-                _ => {
-                    return Err(error(format!(
-                        "unknown operation {}",
-                        body.get("op")
-                            .map(Value::to_string)
-                            .unwrap_or_else(|| "undefined".into())
-                    )))
-                }
-            };
+            let result = self.control(context, &body).await?;
             Ok(http(
                 200,
                 serde_json::to_vec(&json!({"result":result}))?,
@@ -923,7 +994,11 @@ impl Cell for Broker {
                     .await
                 {
                     Ok(reply) => Ok(Output::Rpc(reply)),
-                    Err(error) if matches!(args, RpcData::Structured(_)) => {
+                    Err(error)
+                        if error.is::<super::transfer::Refusal>()
+                            || (!self.storage.is_raft()
+                                && matches!(args, RpcData::Structured(_))) =>
+                    {
                         Ok(Output::Rpc(RpcData::Structured(
                             cellar_native::rpc::encode_error(&error.to_string(), "Error", None)?
                                 .into(),

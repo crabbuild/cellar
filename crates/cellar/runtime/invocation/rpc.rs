@@ -15,10 +15,21 @@ pub(crate) struct CallScope {
     pub deadline_ms: Option<u64>,
     pub parent_cancellation: Option<std::sync::Arc<crate::runtime::InvocationCancellation>>,
     pub signal: Option<cellar_native::web::AbortSignal>,
+    pub(crate) ingress_cursor:
+        Option<std::sync::Arc<crate::application::consensus::ingress_cursor::Cursor>>,
     reply_limit: Option<usize>,
 }
 
 impl CallScope {
+    pub(crate) fn with_deadline(mut self, deadline_ms: u64) -> Self {
+        self.deadline_ms = Some(deadline_ms);
+        self
+    }
+
+    pub(crate) fn reply_limit(&self) -> Option<usize> {
+        self.reply_limit
+    }
+
     pub(crate) fn in_context(
         context: &crate::application::Context,
         deadline_ms: Option<u64>,
@@ -28,6 +39,7 @@ impl CallScope {
             deadline_ms,
             parent_cancellation: context.io.rpc_cancellation.get().cloned(),
             signal,
+            ingress_cursor: None,
             reply_limit: None,
         }
     }

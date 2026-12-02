@@ -2,11 +2,15 @@
 
 //! Full public node bootstrap on caller-owned executors and infrastructure.
 #![allow(clippy::disallowed_methods)]
+#[path = "../../../tools/qualification/durable_bucket.rs"]
+mod durable_bucket;
 #[allow(dead_code)]
 #[path = "support/html.rs"]
 mod fixture;
 #[path = "support/lease_renewal.rs"]
 mod lease_renewal;
+#[path = "support/lease_renewal_stamp.rs"]
+mod lease_renewal_stamp;
 #[path = "support/node_assets.rs"]
 mod node_assets;
 #[path = "support/node_events.rs"]
@@ -23,6 +27,8 @@ mod node_filesystem_faults;
 mod node_http;
 #[path = "support/node_preserve.rs"]
 mod node_preserve;
+#[path = "support/node_retirement.rs"]
+mod node_retirement;
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::Bucket;
 use cellar::engine_api::HttpResponse;

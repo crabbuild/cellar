@@ -343,6 +343,8 @@ enum PendingWebSocket {
         target: crate::engine_api::WsTarget,
         upgrade: super::peer_tunnel::TunnelUpgradeClaim,
     },
+    /// A shared-group session whose transport this node's owner claimed.
+    Shared(Box<crate::engine_api::SharedWebSocket>),
 }
 
 impl PendingWebSocket {
@@ -356,12 +358,19 @@ impl PendingWebSocket {
                 },
                 None => Self::Cell(target),
             },
+            HttpResponseWebSocket::Shared(shared) => {
+                anyhow::ensure!(
+                    shared.transport.is_some(),
+                    "shared-group WebSocket has no claimed transport"
+                );
+                Self::Shared(shared)
+            }
         })
     }
 
     fn target(&self) -> Option<&crate::engine_api::WsTarget> {
         match self {
-            Self::Worker(_) => None,
+            Self::Worker(_) | Self::Shared(_) => None,
             Self::Cell(target) => Some(target),
             Self::Tunnel { target, .. } => Some(target),
         }
@@ -525,6 +534,7 @@ async fn local_websocket_pipe(
             protocol: None,
             headers: None,
             declined: None,
+            dialed: None,
         }))
         .is_err()
     {
@@ -617,6 +627,7 @@ async fn worker_websocket_pipe(
             protocol: None,
             headers: None,
             declined: None,
+            dialed: None,
         }))
         .is_err()
     {
@@ -675,6 +686,7 @@ async fn tunnel_websocket_pipe(
             protocol: None,
             headers: None,
             declined: None,
+            dialed: None,
         }))
         .is_err()
     {
@@ -710,6 +722,7 @@ pub(crate) async fn outbound_websocket_task(
         want_response,
         target,
         facet,
+        shared,
         mut reply,
     } = request;
     if let Some(target) = target {
@@ -747,11 +760,22 @@ pub(crate) async fn outbound_websocket_task(
             PendingWebSocket::Tunnel { upgrade, .. } => {
                 tunnel_websocket_pipe(id, upgrade, pull, reply).await
             }
+            PendingWebSocket::Shared(shared) => {
+                // A shared-group session has a public client transport only;
+                // an in-process bound client needs its own session owner.
+                super::shared_websocket::abandon(*shared).await;
+                let _ = reply.send(Err(
+                    crate::application::consensus::CommandFailure::UnsupportedCapability.into(),
+                ));
+                Ok(())
+            }
         };
     }
     if reply.is_closed() {
         return Ok(());
     }
+    // A shared-group dial hands its connection to the session owner instead.
+    let dialer = shared.then(|| app.clone());
     let sink = match pull {
         Some(pull) => OutboundWebSocketSink::Isolate(pull),
         None => OutboundWebSocketSink::Cell {
@@ -816,6 +840,7 @@ pub(crate) async fn outbound_websocket_task(
                 protocol: None,
                 headers: None,
                 declined: Some(declined),
+                dialed: None,
             }));
             return Ok(());
         }
@@ -863,6 +888,18 @@ pub(crate) async fn outbound_websocket_task(
         )));
         return Ok(());
     }
+    if let Some(app) = dialer {
+        // A shared-group session starts only after its open is released.
+        let dialed =
+            super::shared_websocket::Dialed::new(app, socket, protocol.clone().unwrap_or_default());
+        let _ = reply.send(Ok(crate::ws_registry::OutboundWsOpen {
+            protocol,
+            headers: Some(headers),
+            declined: None,
+            dialed: Some(crate::ws_registry::DialedSocket(Box::new(dialed))),
+        }));
+        return Ok(());
+    }
 
     let (outbound, mut outputs) = mpsc::unbounded_channel();
     let mut registration = OutboundRegistration {
@@ -889,6 +926,7 @@ pub(crate) async fn outbound_websocket_task(
             protocol,
             headers: Some(headers),
             declined: None,
+            dialed: None,
         }))
         .is_err()
     {
@@ -941,26 +979,50 @@ fn websocket_close_details(payload: &[u8]) -> (u16, String) {
 /// The reader needs it because auto-pong and auto-close hand their reply back to
 /// the caller once a socket is split. The writer needs it for the cell's own
 /// frames, and the close path needs it after both directions stop.
-type SocketWriter<S> =
+pub(super) type SocketWriter<S> =
     std::sync::Arc<tokio::sync::Mutex<fastwebsockets::WebSocketWrite<tokio::io::WriteHalf<S>>>>;
 
 /// Close details: the code, the reason, and whether the close was clean.
-type CloseState = (u16, String, bool);
+pub(super) type CloseState = (u16, String, bool);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CloseInitiator {
+pub(super) enum CloseInitiator {
     Peer,
     Application,
     Transport,
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct PumpClose {
-    state: CloseState,
-    initiator: CloseInitiator,
+pub(super) struct PumpClose {
+    pub(super) state: CloseState,
+    pub(super) initiator: CloseInitiator,
 }
 
-async fn write_ws_out<S>(ws: &SocketWriter<S>, out: crate::ws_registry::WsOut) -> bool
+/// A socket's ordered outbound queue: unbounded for Fleet cells, bounded for
+/// shared-group sessions whose owner enforces a pending-frame limit.
+pub(super) trait OutboundFrames {
+    fn next_frame(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<crate::ws_registry::WsOut>> + Send + '_;
+}
+
+impl OutboundFrames for mpsc::UnboundedReceiver<crate::ws_registry::WsOut> {
+    fn next_frame(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<crate::ws_registry::WsOut>> + Send + '_ {
+        self.recv()
+    }
+}
+
+impl OutboundFrames for mpsc::Receiver<crate::ws_registry::WsOut> {
+    fn next_frame(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<crate::ws_registry::WsOut>> + Send + '_ {
+        self.recv()
+    }
+}
+
+pub(super) async fn write_ws_out<S>(ws: &SocketWriter<S>, out: crate::ws_registry::WsOut) -> bool
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
@@ -977,7 +1039,7 @@ where
     ws.lock().await.write_frame(frame).await.is_ok() && keep_open
 }
 
-async fn echo_websocket_close<S>(
+pub(super) async fn echo_websocket_close<S>(
     writer: &SocketWriter<S>,
     close: &CloseState,
     application_sent_close: bool,
@@ -1022,9 +1084,9 @@ async fn echo_websocket_close<S>(
 ///
 /// The returned writer is still live, so the caller can write the close frames
 /// that follow.
-async fn pump_cell_socket<S, F, Fut>(
+pub(super) async fn pump_cell_socket<S, F, Fut, O>(
     socket: fastwebsockets::WebSocket<S>,
-    outputs: &mut mpsc::UnboundedReceiver<crate::ws_registry::WsOut>,
+    outputs: &mut O,
     outbound_close_is_clean: bool,
     mut inbound: F,
 ) -> (PumpClose, SocketWriter<S>)
@@ -1032,6 +1094,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: FnMut(crate::ws_registry::WsIn) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
+    O: OutboundFrames,
 {
     use fastwebsockets::{FragmentCollectorRead, Frame as WsFrame, OpCode, Payload};
 
@@ -1098,7 +1161,7 @@ where
                 crate::asyncrt::select_biased! {
                     "a stop signal that ties an outbound frame prevents one more socket write";
                     _ = &mut stopped => return None,
-                    output = outputs.recv() => {
+                    output = outputs.next_frame() => {
                         let output = output?;
                         let closed = match &output {
                             crate::ws_registry::WsOut::Close(code, reason) => Some(PumpClose {
@@ -1431,6 +1494,7 @@ where
             route: match target {
                 Some(target) if target.tunnel.is_some() => "remote",
                 Some(_) => "local",
+                None if matches!(websocket, PendingWebSocket::Shared(_)) => "shared",
                 None => "worker",
             },
             scope: target.map_or("", |target| target.scope.as_str()),
@@ -1467,6 +1531,13 @@ async fn run_websocket_upgrade(
         }
         (Ok(socket), PendingWebSocket::Cell(target)) => {
             websocket_task(task_app, target, socket).await;
+        }
+        (Ok(socket), PendingWebSocket::Shared(shared)) => {
+            super::shared_websocket::session_task(*shared, socket).await;
+        }
+        (Err(error), PendingWebSocket::Shared(shared)) => {
+            eprintln!("cellar shared WebSocket upgrade failed: {error}");
+            super::shared_websocket::abandon(*shared).await;
         }
         (Err(error), PendingWebSocket::Worker(_)) => {
             eprintln!("cellar Worker WebSocket upgrade failed: {error}");

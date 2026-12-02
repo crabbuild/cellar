@@ -49,12 +49,25 @@ impl Broker {
         let deadline = crate::asyncrt::mono_ms()
             .checked_add(u64::try_from(wait)?)
             .ok_or_else(|| error(ErrorCode::InvalidRequest, "poll deadline overflow"))?;
+        if context.raft_storage.is_some() {
+            // The consumer-side adapter owns bounded polling between committed
+            // commands. Keeping this logical writer while waiting blocks append.
+            if wait != 0 {
+                return Err(error(
+                    ErrorCode::InvalidRequest,
+                    "Raft fetch requires consumer-side polling",
+                ));
+            }
+            return Ok(subscription_store::next(context, body)?
+                .value
+                .unwrap_or(Value::Null));
+        }
         // Subscribe before observing durable state. A successful mutation in
         // between the observation and await leaves a changed revision pending.
         let mut signal = self.changed.subscribe();
         let mut waiter = None;
         loop {
-            context.check_turn()?;
+            context.check_binding_turn()?;
             signal.borrow_and_update();
             let fetch = subscription_store::next(context, body)?;
             if let Some(value) = fetch.value {
@@ -103,6 +116,13 @@ impl Broker {
             } else {
                 deadline
             };
+            if context.raft_storage.is_some() {
+                // `next` advances logical time even when there is no batch.
+                // Prove that root and release the private writer before waiting
+                // so a concurrent append can enter and wake this subscription.
+                context.storage()?.sync().await?;
+                context.check_binding_turn()?;
+            }
             // Neither a SQLite transaction nor a native input hold crosses
             // this wait. Activation retirement cancels its owning turn.
             crate::asyncrt::select! {
@@ -186,6 +206,16 @@ impl Cell for Broker {
                     "__streamRead" => store::read(&context, &body),
                     "__streamResolve" => store::resolve(&context, &body),
                     "__streamNext" => self.next(&context, &body).await,
+                    "__streamNextResolved" => {
+                        if subscription_store::integer(&body, "wait_ms")? != 0 {
+                            return Err(error(
+                                ErrorCode::InvalidRequest,
+                                "resolved fetch requires consumer-side polling",
+                            ));
+                        }
+                        let fetch = subscription_store::next_resolved(&context, &body)?;
+                        Ok(json!({"identity":fetch.identity,"batch":fetch.value}))
+                    }
                     "__streamAck" => {
                         let services = context.io.host_services();
                         let timer = services.events().metrics.timer(

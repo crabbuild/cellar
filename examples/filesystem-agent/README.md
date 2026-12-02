@@ -17,7 +17,6 @@ invocation's SDK I/O; the fixture does not claim to call an LLM.
 From the repository root with Node 24+ and the repository Rust toolchain:
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-<checkout-name>"
 npm ci --prefix examples/filesystem-agent --ignore-scripts
 cargo build --locked -p cellar-javascript --no-default-features --features node --bin cellar-filesystem-agent-example
 mkdir -p .cellar
@@ -29,7 +28,7 @@ export CELLAR_INTERNAL_DEV_STORE="$PWD/.cellar/filesystem-demo-bucket.sqlite"
 export CELLAR_TEST_DATA_DIR="$PWD/.cellar/filesystem-demo-node"
 export CELLAR_DURABILITY=bucket
 export CELLAR_HANDLER_BUDGET_S=60
-"$CARGO_TARGET_DIR/debug/cellar-filesystem-agent-example" --listen 127.0.0.1:8080 --internal-listen 127.0.0.1:8081
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-filesystem-agent-example" --listen 127.0.0.1:8080 --internal-listen 127.0.0.1:8081
 ```
 
 Choose fresh writable locations for a fresh demo; keep the development bucket
@@ -98,7 +97,7 @@ host replacement it resumes the saved turn and runs a follow-up read without
 repeating the write. A separate process test uses SIGKILL and empty node storage:
 
 ```sh
-CELLAR_FS_HOST="$CARGO_TARGET_DIR/debug/cellar-filesystem-agent-example" \
+CELLAR_FS_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-filesystem-agent-example" \
   npm run --prefix examples/filesystem-agent test:e2e
 ```
 

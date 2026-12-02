@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Conditional writes are real InMemory operations; faults lose responses only.
+//! Conditional writes use the selected store unchanged; faults surround real operations.
 use futures_util::{stream::BoxStream, StreamExt, TryStreamExt};
 use object_store::{
     path::Path, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
@@ -8,15 +8,188 @@ use object_store::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// Observe complete selected bodies, including cancellation, without buffering or
+/// changing the real store's stream, conditional requests or error delivery.
+struct StoreObservation {
+    started: std::time::Instant,
+    operation: &'static str,
+    ownership: bool,
+    archive_kind: Option<&'static str>,
+    bytes: usize,
+    outcome: &'static str,
+}
+
+impl StoreObservation {
+    // This external backend also observes catalog setup before a host domain
+    // exists. Instrument elapsed process time without installing a new owner.
+    #[allow(clippy::disallowed_methods)]
+    fn start(store: &Store, path: &Path, operation: &'static str) -> Option<Self> {
+        let archive_kind = (store.observe_group_archive_io.load(Ordering::Acquire)
+            && path.as_ref().contains("/cell-group-archives/"))
+        .then(|| match path.filename() {
+            Some("identity") => "identity",
+            Some("registry") => "registry",
+            _ => [
+                ("chunks", "/chunks/"),
+                ("indexes", "/indexes/"),
+                ("entries", "/entries/"),
+                ("tails", "/tails/"),
+                ("roots", "/roots/"),
+            ]
+            .into_iter()
+            .find(|(_, part)| path.as_ref().contains(*part))
+            .map_or("other-control", |(kind, _)| kind),
+        });
+        ((store.observe_cell_payloads.load(Ordering::Acquire)
+            && path.as_ref().contains("/cell-payloads-1/"))
+            || archive_kind.is_some())
+        .then(|| Self {
+            started: std::time::Instant::now(),
+            operation,
+            ownership: path.as_ref().contains("/ownership/"),
+            archive_kind,
+            bytes: 0,
+            outcome: "cancelled",
+        })
+    }
+}
+
+impl Drop for StoreObservation {
+    fn drop(&mut self) {
+        if let Some(kind) = self.archive_kind {
+            eprintln!(
+                "[DEBUG-cg17-archive-io] op={} kind={} bytes={} outcome={} elapsed_us={} at_ms={}",
+                self.operation,
+                kind,
+                self.bytes,
+                self.outcome,
+                self.started.elapsed().as_micros(),
+                cellar::asyncrt::wall_ms()
+            );
+            return;
+        }
+        eprintln!(
+            "payload observation op={} ownership={} bytes={} outcome={} elapsed_us={}",
+            self.operation,
+            self.ownership,
+            self.bytes,
+            self.outcome,
+            self.started.elapsed().as_micros()
+        );
+    }
+}
+
+fn is_managed_recovery_record(path: &Path) -> bool {
+    path.as_ref()
+        .contains("/fleet/managed-transition-recovery/")
+        || path
+            .as_ref()
+            .contains("/fleet/managed-transition-recovery-fences/")
+        || path
+            .as_ref()
+            .contains("/fleet/managed-transition-recovery-replacements/")
+        || path
+            .as_ref()
+            .contains("/fleet/managed-transition-recovery-seed-quorums/")
+        || (path.as_ref().contains("/managed-recovery-seeds/")
+            && matches!(path.filename(), Some("complete" | "activation")))
+}
+
 tokio::task_local! {
     static READ_COUNTS: std::cell::RefCell<std::collections::BTreeMap<String, usize>>;
     static MISSING_READ: String;
+    static GATED_READ: (String, std::sync::Arc<RegistryGate>);
+    static GATED_STORE_READ: (std::sync::Arc<()>, String, std::sync::Arc<RegistryGate>);
+    static DENIED_ARCHIVE_CREATION: (&'static str, std::cell::Cell<bool>);
+    static DIRECTORY_CONFIRMATION: std::cell::Cell<DirectoryConfirmation>;
+    static GROUP_BIRTH_CONFIRMATION: std::cell::Cell<DirectoryConfirmation>;
+}
+
+/// Lose this caller's confirmation after a real group birth-decision create.
+#[allow(dead_code)]
+pub async fn lose_group_birth_confirmation<T>(
+    work: impl std::future::Future<Output = T>,
+) -> (T, bool) {
+    GROUP_BIRTH_CONFIRMATION
+        .scope(
+            std::cell::Cell::new(DirectoryConfirmation::WaitingForWrite),
+            async {
+                let result = work.await;
+                let delivered = GROUP_BIRTH_CONFIRMATION
+                    .with(|state| state.get() == DirectoryConfirmation::Delivered);
+                (result, delivered)
+            },
+        )
+        .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryConfirmation {
+    WaitingForWrite,
+    WaitingForRead,
+    Delivered,
+}
+
+/// Lose only this operation's first directory confirmation after a real CAS.
+#[allow(dead_code)]
+pub async fn lose_directory_confirmation<T>(
+    work: impl std::future::Future<Output = T>,
+) -> (T, bool) {
+    DIRECTORY_CONFIRMATION
+        .scope(
+            std::cell::Cell::new(DirectoryConfirmation::WaitingForWrite),
+            async {
+                let result = work.await;
+                let delivered = DIRECTORY_CONFIRMATION
+                    .with(|state| state.get() == DirectoryConfirmation::Delivered);
+                (result, delivered)
+            },
+        )
+        .await
+}
+
+/// Interrupt one foreground archive initializer before its conditional create.
+#[allow(dead_code)]
+pub async fn deny_archive_creation<T>(
+    suffix: &'static str,
+    work: impl std::future::Future<Output = T>,
+) -> (T, bool) {
+    DENIED_ARCHIVE_CREATION
+        .scope((suffix, std::cell::Cell::new(false)), async {
+            let result = work.await;
+            let delivered = DENIED_ARCHIVE_CREATION.with(|(_, delivered)| delivered.get());
+            (result, delivered)
+        })
+        .await
+}
+
+// Keep a lost observation on one foreground client's store, without delaying
+// background trust refresh or the controller's independent catalog client.
+pub async fn gate_store_read<T>(
+    store: &Store,
+    suffix: String,
+    gate: std::sync::Arc<RegistryGate>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    GATED_STORE_READ
+        .scope((store.gate_identity.clone(), suffix, gate), work)
+        .await
 }
 
 // Keep a read fault local to one verifier; running nodes still see the store.
 #[allow(dead_code)]
 pub async fn missing_read<T>(path: String, work: impl std::future::Future<Output = T>) -> T {
     MISSING_READ.scope(path, work).await
+}
+
+// Scope a stalled read to one routing waiter; unrelated metadata continues.
+#[allow(dead_code)]
+pub async fn gate_read<T>(
+    path: String,
+    gate: std::sync::Arc<RegistryGate>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    GATED_READ.scope((path, gate), work).await
 }
 
 // Shared fault adapter: only catalog work-count regressions use this scope.
@@ -57,11 +230,130 @@ impl RegistryGate {
     }
 }
 
+/// Park actual backend reads for one namespace while an SDK metadata owner is
+/// observed. This does not replace bytes, routing, admission or quorum proofs.
+#[derive(Debug)]
+pub struct NamespaceReadGate {
+    namespace: String,
+    pending: AtomicBool,
+    pub entered: AtomicUsize,
+    resume: tokio::sync::Notify,
+}
+
+/// Hold admitted archive PUTs without changing conditional-write semantics.
+/// Release wakes every waiter, including work whose response was cancelled.
+#[derive(Debug, Default)]
+pub struct ArchiveWriteGate {
+    blocked: AtomicBool,
+    pub entered: tokio::sync::Notify,
+    resumed: tokio::sync::Notify,
+}
+
+impl ArchiveWriteGate {
+    pub fn arm(&self) {
+        self.blocked.store(true, Ordering::Release);
+    }
+
+    pub fn release(&self) {
+        self.blocked.store(false, Ordering::Release);
+        self.resumed.notify_waiters();
+    }
+
+    async fn pause(&self) {
+        if !self.blocked.load(Ordering::Acquire) {
+            return;
+        }
+        loop {
+            let resumed = self.resumed.notified();
+            tokio::pin!(resumed);
+            resumed.as_mut().enable();
+            if !self.blocked.load(Ordering::Acquire) {
+                return;
+            }
+            self.entered.notify_one();
+            resumed.await;
+        }
+    }
+}
+
+impl NamespaceReadGate {
+    pub fn new(namespace: String) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            namespace,
+            pending: AtomicBool::new(true),
+            entered: AtomicUsize::new(0),
+            resume: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub fn release(&self) {
+        self.pending.store(false, Ordering::Release);
+        self.resume.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        self.entered.fetch_add(1, Ordering::AcqRel);
+        loop {
+            let resumed = self.resume.notified();
+            tokio::pin!(resumed);
+            resumed.as_mut().enable();
+            if !self.pending.load(Ordering::Acquire) {
+                return;
+            }
+            resumed.await;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Store {
+    pub binding_namespace_reads: std::sync::Mutex<Option<std::sync::Arc<NamespaceReadGate>>>,
+    external: Option<std::sync::Arc<dyn ObjectStore>>,
+    gate_identity: std::sync::Arc<()>,
+    pub deny_routing_metadata_reads: AtomicBool,
+    pub denied_routing_metadata_reads: AtomicUsize,
+    pub group_payload_reads: AtomicUsize,
+    pub cell_payload_put_calls: AtomicUsize,
+    pub cell_payload_put_bytes: AtomicUsize,
+    pub cell_payload_get_calls: AtomicUsize,
+    pub cell_payload_chunk_bytes: AtomicUsize,
+    pub observe_cell_payloads: AtomicBool,
+    pub observe_group_archive_io: AtomicBool,
+    pub deny_cell_payload_reads: AtomicBool,
+    pub denied_cell_payload_reads: AtomicUsize,
+    pub denied_group_payload_reads: AtomicUsize,
+    pub deny_group_payload_reads: AtomicBool,
+    pub denied_prefix: std::sync::Mutex<Option<Path>>,
+    pub denied_prefix_reads: AtomicUsize,
+    pub deny_group_archive_writes: AtomicBool,
+    pub deny_sandbox_parent_writes: AtomicBool,
+    pub sandbox_parent_archive_prefix: std::sync::Mutex<Option<Path>>,
+    pub denied_sandbox_parent_writes: AtomicUsize,
+    pub deny_binding_settlement_writes: AtomicBool,
+    pub denied_binding_settlement_writes: AtomicUsize,
+    pub group_archive_writes: ArchiveWriteGate,
+    pub denied_group_archive_writes: AtomicUsize,
+    pub group_archive_puts_hang: AtomicBool,
+    pub group_archive_puts_entered: AtomicUsize,
+    pub group_archive_puts_resume: tokio::sync::Notify,
+    pub deny_registry_writes: std::sync::Arc<AtomicBool>,
+    pub denied_registry_writes: AtomicUsize,
+    pub registry_denial_on_payload_refusal: std::sync::Mutex<Option<std::sync::Arc<AtomicBool>>>,
+    pub range_before: RegistryGate,
+    pub range_tree_change: std::sync::Arc<RegistryGate>,
+    range_tree_before: std::sync::Mutex<Option<serde_json::Value>>,
+    pub routing_read_after: std::sync::Mutex<Option<(Path, std::sync::Arc<RegistryGate>)>>,
+    pub range_genesis_after: RegistryGate,
+    pub first_group_birth_after: RegistryGate,
+    pub range_head_reads: AtomicUsize,
+    pub range_page_reads: AtomicUsize,
+    pub range_page_puts: AtomicUsize,
     pub fail_closure_after: AtomicBool,
+    pub fail_fleet_before: AtomicBool,
     pub fail_fleet_after: AtomicBool,
     pub fail_fleet_confirmation: AtomicBool,
+    pub fail_recovery_record_confirmation: AtomicBool,
+    fail_recovery_record_read: AtomicBool,
     pub fail_fleet_read: AtomicBool,
     // Background trust refresh must not steal the mutator's confirmation loss.
     fleet_confirmation_task: std::sync::Mutex<Option<tokio::task::Id>>,
@@ -76,6 +368,8 @@ pub struct Store {
     pub fleet_read_resume: tokio::sync::Notify,
     pub registry_before: RegistryGate,
     pub registry_after: RegistryGate,
+    pub group_archive_read: RegistryGate,
+    pub router_birth_read: RegistryGate,
     pub fail_registry_before: AtomicBool,
     pub fail_registry_after: AtomicBool,
     pub registry_writes: AtomicUsize,
@@ -144,6 +438,7 @@ pub struct Store {
     pub payload_size_delta: AtomicUsize,
     pub payload_chunks: std::sync::Arc<AtomicUsize>,
     pub refuse_archive_payload_reads: AtomicBool,
+    pub refused_archive_payload_reads: AtomicUsize,
     pub hold_next_payload: AtomicBool,
     pub payload_hang: AtomicBool,
     pub payload_waiting: AtomicBool,
@@ -166,6 +461,10 @@ pub struct Store {
     pub view_waiting: AtomicBool,
     pub view_resume: tokio::sync::Notify,
     pub fail_directory_reads: AtomicBool,
+    pub group_head_read: RegistryGate,
+    pub hold_group_head_reads: AtomicBool,
+    pub active_group_head_reads: AtomicUsize,
+    pub group_head_reads_resume: tokio::sync::Notify,
     pub hold_view_reads: AtomicBool,
     pub view_reads: AtomicUsize,
     pub active_view_reads: AtomicUsize,
@@ -185,6 +484,17 @@ fn failure() -> object_store::Error {
     }
 }
 
+// Only chooses a physical fault cut in the test adapter. Production readers
+// still validate the complete marker, record checksum and directory binding.
+fn range_tree(bytes: &[u8]) -> Option<serde_json::Value> {
+    let size = u32::from_be_bytes(bytes.get(9..13)?.try_into().ok()?) as usize;
+    if bytes.len() != size.checked_add(45)? {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes.get(13..13 + size)?).ok()?;
+    value.get("tree").cloned()
+}
+
 struct BirthWaiting<'a>(&'a AtomicBool);
 
 impl Drop for BirthWaiting<'_> {
@@ -194,6 +504,28 @@ impl Drop for BirthWaiting<'_> {
 }
 
 impl Store {
+    /// Hold the next real directory CAS that changes the selected range tree.
+    /// Phase-only journal writes retain that tree and cannot consume this cut.
+    #[allow(dead_code)]
+    pub async fn gate_range_tree_change(&self, head: &Path) -> object_store::Result<()> {
+        let bytes = self.backend().get(head).await?.bytes().await?;
+        let tree = range_tree(&bytes).ok_or_else(failure)?;
+        *self.range_tree_before.lock().unwrap() = Some(tree);
+        self.range_tree_change.armed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn around(store: std::sync::Arc<dyn ObjectStore>) -> Self {
+        Self {
+            external: Some(store),
+            ..Default::default()
+        }
+    }
+
+    fn backend(&self) -> &dyn ObjectStore {
+        self.external.as_deref().unwrap_or(&self.inner)
+    }
+
     async fn wait_birth(&self) {
         self.birth_waiting.store(true, Ordering::Release);
         let _waiting = BirthWaiting(&self.birth_waiting);
@@ -244,6 +576,101 @@ impl ObjectStore for Store {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if path.as_ref().contains("/cell-group-archives/")
+            && self.group_archive_puts_hang.load(Ordering::Acquire)
+        {
+            self.group_archive_puts_entered
+                .fetch_add(1, Ordering::AcqRel);
+            loop {
+                let resumed = self.group_archive_puts_resume.notified();
+                tokio::pin!(resumed);
+                resumed.as_mut().enable();
+                if !self.group_archive_puts_hang.load(Ordering::Acquire) {
+                    break;
+                }
+                resumed.await;
+            }
+        }
+        // Only the archive export of a real settlement image triggers this
+        // cut. No command/input/result callback is fabricated by the fixture.
+        let settlement = b"__sys_raft_binding_settle";
+        if self.deny_binding_settlement_writes.load(Ordering::Acquire)
+            && path.as_ref().contains("/cell-group-archives/")
+            && payload.iter().any(|bytes| {
+                bytes
+                    .windows(settlement.len())
+                    .any(|part| part == settlement)
+            })
+        {
+            self.denied_binding_settlement_writes
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(failure());
+        }
+        // Match the configured parent group's archive keys, not SQLite bytes.
+        // An extent delta need not repeat the parent's unchanged scope record.
+        // Child archives stay available even when their payload names a parent.
+        if self.deny_sandbox_parent_writes.load(Ordering::Acquire)
+            && self
+                .sandbox_parent_archive_prefix
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|prefix| path.prefix_match(prefix).is_some())
+        {
+            self.denied_sandbox_parent_writes
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(failure());
+        }
+        let mut observation = StoreObservation::start(self, path, "put");
+        if let Some(observation) = &mut observation {
+            observation.bytes = payload.iter().map(|bytes| bytes.len()).sum();
+        }
+        if path.as_ref().contains("/cell-payloads-1/")
+            && !path.as_ref().contains("/cell-payloads-1/ownership/")
+        {
+            self.cell_payload_put_calls.fetch_add(1, Ordering::AcqRel);
+            self.cell_payload_put_bytes.fetch_add(
+                payload.iter().map(|bytes| bytes.len()).sum::<usize>(),
+                Ordering::AcqRel,
+            );
+        }
+        if matches!(options.mode, PutMode::Create)
+            && path.as_ref().contains("/cell-group-archives/")
+            && DENIED_ARCHIVE_CREATION
+                .try_with(|(suffix, delivered)| {
+                    path.as_ref().ends_with(suffix) && {
+                        delivered.set(true);
+                        true
+                    }
+                })
+                .unwrap_or(false)
+        {
+            return Err(failure());
+        }
+        if path.as_ref().contains("/cell-groups/ranges/") {
+            self.range_page_puts.fetch_add(1, Ordering::AcqRel);
+        }
+        let directory_cas = path.as_ref().ends_with("/cell-groups/head")
+            && matches!(options.mode, PutMode::Update(_));
+        if directory_cas {
+            self.range_before.pause().await;
+            if self.range_tree_change.armed.load(Ordering::Acquire) {
+                let bytes: Vec<_> = payload
+                    .iter()
+                    .flat_map(|part| part.iter().copied())
+                    .collect();
+                let changed = range_tree(&bytes).is_some_and(|next| {
+                    self.range_tree_before
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|old| old != &next)
+                });
+                if changed {
+                    self.range_tree_change.pause().await;
+                }
+            }
+        }
         if path.as_ref().contains("/root-extents/") {
             self.root_extent_puts.fetch_add(1, Ordering::AcqRel);
         }
@@ -346,6 +773,21 @@ impl ObjectStore for Store {
                 return Err(failure());
             }
         }
+        if path.as_ref().contains("/cell-group-archives/") {
+            self.group_archive_writes.pause().await;
+            if self.deny_group_archive_writes.load(Ordering::Acquire) {
+                self.denied_group_archive_writes
+                    .fetch_add(1, Ordering::AcqRel);
+                return Err(failure());
+            }
+        }
+        if path.as_ref().contains("/cell-group-archives/")
+            && path.as_ref().ends_with("/ownership/registry")
+            && self.deny_registry_writes.load(Ordering::Acquire)
+        {
+            self.denied_registry_writes.fetch_add(1, Ordering::AcqRel);
+            return Err(failure());
+        }
         if self.fail_before.swap(false, Ordering::AcqRel) {
             return Err(failure());
         }
@@ -374,10 +816,56 @@ impl ObjectStore for Store {
         }
         let fleet_cas =
             path.as_ref().ends_with("/fleet/head") && matches!(options.mode, PutMode::Update(_));
-        let result = self.inner.put_opts(path, payload, options).await?;
+        if fleet_cas && self.fail_fleet_before.swap(false, Ordering::AcqRel) {
+            return Err(failure());
+        }
+        let range_genesis =
+            path.as_ref().ends_with("/cell-groups/head") && matches!(options.mode, PutMode::Create);
+        let group_birth = path.as_ref().contains("/cell-groups/births/")
+            && matches!(options.mode, PutMode::Create);
+        let result = self.backend().put_opts(path, payload, options).await;
+        if let Some(observation) = &mut observation {
+            observation.outcome = if result.is_ok() { "complete" } else { "error" };
+        }
+        drop(observation);
+        let result = result?;
+        if directory_cas {
+            let _ = DIRECTORY_CONFIRMATION.try_with(|state| {
+                if state.get() == DirectoryConfirmation::WaitingForWrite {
+                    state.set(DirectoryConfirmation::WaitingForRead);
+                }
+            });
+        }
+        if group_birth {
+            self.first_group_birth_after.pause().await;
+            if GROUP_BIRTH_CONFIRMATION
+                .try_with(|state| {
+                    if state.get() != DirectoryConfirmation::WaitingForWrite {
+                        return false;
+                    }
+                    state.set(DirectoryConfirmation::WaitingForRead);
+                    true
+                })
+                .unwrap_or(false)
+            {
+                return Err(failure());
+            }
+        }
+        if range_genesis {
+            self.range_genesis_after.pause().await;
+        }
         if path.as_ref().contains("/closures/")
             && self.fail_closure_after.swap(false, Ordering::AcqRel)
         {
+            return Err(failure());
+        }
+        if is_managed_recovery_record(path)
+            && self
+                .fail_recovery_record_confirmation
+                .swap(false, Ordering::AcqRel)
+        {
+            self.fail_recovery_record_read
+                .store(true, Ordering::Release);
             return Err(failure());
         }
         if fleet_cas && self.fail_fleet_confirmation.swap(false, Ordering::AcqRel) {
@@ -479,13 +967,109 @@ impl ObjectStore for Store {
         path: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
+        self.backend().put_multipart_opts(path, options).await
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        if path.as_ref().ends_with("/cell-groups/head") {
+            self.range_head_reads.fetch_add(1, Ordering::AcqRel);
+        }
+        if path.as_ref().contains("/cell-groups/ranges/") {
+            self.range_page_reads.fetch_add(1, Ordering::AcqRel);
+        }
+        let mut observation = StoreObservation::start(self, path, "get");
+        if path.as_ref().ends_with("/cell-groups/head") {
+            self.group_head_read.pause().await;
+        }
+        let gate = self.binding_namespace_reads.lock().unwrap().clone();
+        if let Some(gate) = gate.filter(|gate| path.as_ref().contains(&gate.namespace)) {
+            gate.wait().await;
+        }
+        if path.as_ref().contains("/cell-payloads-1/")
+            && !path.as_ref().contains("/cell-payloads-1/ownership/")
+        {
+            self.cell_payload_get_calls.fetch_add(1, Ordering::AcqRel);
+            if self.deny_cell_payload_reads.load(Ordering::Acquire) {
+                self.denied_cell_payload_reads
+                    .fetch_add(1, Ordering::AcqRel);
+                return Err(failure());
+            }
+        }
+        if self.deny_routing_metadata_reads.load(Ordering::Acquire)
+            && (path.as_ref().contains("/cell-groups/")
+                || path.as_ref().contains("/fleet/")
+                || (path.as_ref().contains("/raft/") && path.as_ref().contains("/nodes/")))
+        {
+            self.denied_routing_metadata_reads
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(failure());
+        }
+        if path.as_ref().contains("/cell-groups/births/")
+            && GROUP_BIRTH_CONFIRMATION
+                .try_with(|state| {
+                    if state.get() != DirectoryConfirmation::WaitingForRead {
+                        return false;
+                    }
+                    state.set(DirectoryConfirmation::Delivered);
+                    true
+                })
+                .unwrap_or(false)
+        {
+            return Err(failure());
+        }
+        if path.as_ref().contains("/cell-groups/births/") {
+            self.router_birth_read.pause().await;
+        }
+        let denied = self
+            .denied_prefix
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|prefix| path.prefix_match(prefix).is_some());
+        if denied {
+            self.denied_prefix_reads.fetch_add(1, Ordering::AcqRel);
+            return Err(failure());
+        }
+        let gate = GATED_STORE_READ
+            .try_with(|(identity, suffix, gate)| {
+                (std::sync::Arc::ptr_eq(identity, &self.gate_identity)
+                    && path.as_ref().ends_with(suffix))
+                .then(|| gate.clone())
+            })
+            .ok()
+            .flatten();
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
+        if path.as_ref().contains("/cell-group-archives/") && path.as_ref().contains("/chunks/") {
+            self.group_payload_reads.fetch_add(1, Ordering::AcqRel);
+            if self.deny_group_payload_reads.load(Ordering::Acquire) {
+                self.denied_group_payload_reads
+                    .fetch_add(1, Ordering::AcqRel);
+                if let Some(denial) = self
+                    .registry_denial_on_payload_refusal
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                {
+                    denial.store(true, Ordering::Release);
+                }
+                return Err(failure());
+            }
+        }
+        if path.as_ref().contains("/cell-group-archives/") {
+            self.group_archive_read.pause().await;
+        }
         let _ = READ_COUNTS.try_with(|counts| {
             *counts.borrow_mut().entry(path.to_string()).or_default() += 1;
         });
+        let gate = GATED_READ
+            .try_with(|(key, gate)| (key == path.as_ref()).then(|| gate.clone()))
+            .ok()
+            .flatten();
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
         if MISSING_READ
             .try_with(|missing| missing == path.as_ref())
             .unwrap_or(false)
@@ -497,6 +1081,24 @@ impl ObjectStore for Store {
                     "scoped missing object",
                 )),
             });
+        }
+        if path.as_ref().ends_with("/cell-groups/head")
+            && DIRECTORY_CONFIRMATION
+                .try_with(|state| {
+                    if state.get() != DirectoryConfirmation::WaitingForRead {
+                        return false;
+                    }
+                    state.set(DirectoryConfirmation::Delivered);
+                    true
+                })
+                .unwrap_or(false)
+        {
+            return Err(failure());
+        }
+        if is_managed_recovery_record(path)
+            && self.fail_recovery_record_read.swap(false, Ordering::AcqRel)
+        {
+            return Err(failure());
         }
         if path.as_ref().ends_with("/fleet/head")
             && *self.fleet_confirmation_task.lock().unwrap() == tokio::task::try_id()
@@ -547,6 +1149,26 @@ impl ObjectStore for Store {
             && self.fail_directory_reads.load(Ordering::Acquire)
         {
             return Err(failure());
+        }
+        if path.filename() == Some("head") {
+            struct Reading<'a>(&'a AtomicUsize);
+
+            impl Drop for Reading<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            self.active_group_head_reads.fetch_add(1, Ordering::AcqRel);
+            let _reading = Reading(&self.active_group_head_reads);
+            loop {
+                let resumed = self.group_head_reads_resume.notified();
+                tokio::pin!(resumed);
+                resumed.as_mut().enable();
+                if !self.hold_group_head_reads.load(Ordering::Acquire) {
+                    break;
+                }
+                resumed.await;
+            }
         }
         if path.filename() == Some("view") {
             self.view_reads.fetch_add(1, Ordering::AcqRel);
@@ -722,6 +1344,8 @@ impl ObjectStore for Store {
             }
 
             if self.refuse_archive_payload_reads.load(Ordering::Acquire) {
+                self.refused_archive_payload_reads
+                    .fetch_add(1, Ordering::AcqRel);
                 return Err(failure());
             }
         }
@@ -733,7 +1357,50 @@ impl ObjectStore for Store {
         if self.fail_read.swap(false, Ordering::AcqRel) {
             return Err(failure());
         }
-        let mut result = self.inner.get_opts(path, options).await?;
+        let result = self.backend().get_opts(path, options).await;
+        if let Some(observation) = &mut observation {
+            observation.outcome = if result.is_ok() { "cancelled" } else { "error" };
+        }
+        let mut result = result?;
+        // Retain the real response selected by this GET, including its body and
+        // version, while a later CAS can advance the directory independently.
+        let gate = self
+            .routing_read_after
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(selected, _)| selected == path)
+            .map(|(_, gate)| gate.clone());
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
+
+        let chunk_bytes = self.cell_payload_chunk_bytes.load(Ordering::Acquire);
+        if path.as_ref().contains("/cell-payloads-1/")
+            && !path.as_ref().contains("/cell-payloads-1/ownership/")
+            && chunk_bytes != 0
+        {
+            let GetResultPayload::Stream(stream) = result.payload;
+            result.payload = GetResultPayload::Stream(
+                stream
+                    .flat_map(move |item| match item {
+                        Ok(bytes) => futures_util::stream::unfold(
+                            (bytes, 0),
+                            move |(bytes, at)| async move {
+                                if at == bytes.len() {
+                                    return None;
+                                }
+                                cellar::asyncrt::sleep(std::time::Duration::from_millis(1)).await;
+                                let end = (at + chunk_bytes).min(bytes.len());
+                                Some((Ok(bytes.slice(at..end)), (bytes, end)))
+                            },
+                        )
+                        .boxed(),
+                        Err(error) => futures_util::stream::once(async move { Err(error) }).boxed(),
+                    })
+                    .boxed(),
+            );
+        }
         if root_extent {
             self.root_extent_hits.fetch_add(1, Ordering::AcqRel);
         }
@@ -783,11 +1450,38 @@ impl ObjectStore for Store {
                     .boxed(),
             );
         }
+        if let Some(observation) = observation {
+            let GetResultPayload::Stream(stream) = result.payload;
+            result.payload = GetResultPayload::Stream(
+                futures_util::stream::unfold(
+                    (stream, observation),
+                    |(mut stream, mut observation)| async move {
+                        match stream.next().await {
+                            Some(item) => {
+                                match &item {
+                                    Ok(bytes) => observation.bytes += bytes.len(),
+                                    Err(_) => observation.outcome = "error",
+                                }
+                                Some((item, (stream, observation)))
+                            }
+                            None => {
+                                if observation.outcome != "error" {
+                                    observation.outcome = "complete";
+                                }
+                                drop(observation);
+                                None
+                            }
+                        }
+                    },
+                )
+                .boxed(),
+            );
+        }
         Ok(result)
     }
 
     async fn delete(&self, path: &Path) -> object_store::Result<()> {
-        self.inner.delete(path).await
+        self.backend().delete(path).await
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -795,7 +1489,7 @@ impl ObjectStore for Store {
         if self.reject_listing.load(Ordering::Acquire) {
             return futures_util::stream::once(async { Err(failure()) }).boxed();
         }
-        self.inner.list(prefix)
+        self.backend().list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -803,14 +1497,14 @@ impl ObjectStore for Store {
         if self.reject_listing.load(Ordering::Acquire) {
             return Err(failure());
         }
-        self.inner.list_with_delimiter(prefix).await
+        self.backend().list_with_delimiter(prefix).await
     }
 
     async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
+        self.backend().copy(from, to).await
     }
 
     async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+        self.backend().copy_if_not_exists(from, to).await
     }
 }

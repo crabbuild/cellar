@@ -16,10 +16,15 @@ pub use concurrency::CallbackScope;
 pub mod assets;
 pub mod blob;
 pub mod cache;
+pub(crate) mod cell_bindings;
 pub mod cells;
 pub(crate) mod concurrency;
+pub(crate) mod concurrency_shared;
 pub mod consensus;
 mod container_bindings;
+pub(crate) mod container_controller;
+mod container_execution;
+mod container_execution_wire;
 pub(crate) mod container_supervision;
 pub mod containers;
 pub mod cron;
@@ -42,7 +47,10 @@ pub mod sql;
 pub mod storage;
 pub mod streams;
 pub mod websocket;
+pub(crate) mod websocket_shared;
 pub mod workflow;
+#[doc(hidden)]
+pub use storage::AlarmDiagnostics;
 pub use storage::{
     ListOptions, OutboxBlocked, OutboxLane, OutboxObservation, OutboxOptions, OutboxPage,
     OutboxRevision, Storage,
@@ -160,6 +168,18 @@ pub trait Cell: Send + Sync + 'static {
 }
 
 pub trait Application: Send + Sync + 'static {
+    /// Select the shared primitive host, including producer-only applications
+    /// that do not own a stream/catalog namespace.
+    fn uses_raft_primitives(&self) -> bool {
+        self.resolve_raft_class(crate::deploy::EVENT_STREAM_CLASS)
+            .is_ok()
+    }
+
+    /// Trusted compiled resource ownership, validated before constructing cells.
+    fn raft_event_definitions(&self) -> &[event_stream::Definition] {
+        &[]
+    }
+
     /// Host-owned provider backends; registration must perform no I/O.
     fn container_supervision(&self) -> Option<Arc<containers::Supervision>> {
         None
@@ -219,6 +239,20 @@ pub trait Application: Send + Sync + 'static {
         )
     }
 
+    /// Resolve the immutable definition selected by a namespace, including
+    /// cohosted deployments that export the same reserved service class.
+    fn resolve_raft_namespace(
+        &self,
+        namespace: &consensus::NamespaceConfig,
+        class: &str,
+    ) -> std::result::Result<Arc<consensus::RaftClass>, consensus::RegistrationError> {
+        let definition = self.resolve_raft_class(class)?;
+        if definition.schema_digest() != namespace.schema_digest {
+            return Err(consensus::RegistrationError::ContractMismatch);
+        }
+        Ok(definition)
+    }
+
     fn supports_workflow(&self, _class: &str) -> bool {
         false
     }
@@ -262,7 +296,18 @@ pub struct Registry {
     cells: HashMap<String, Factory>,
     filesystems: HashMap<String, filesystem::Policy>,
     raft_classes: HashMap<String, Arc<consensus::RaftClass>>,
+    raft_streams: Vec<event_stream::Definition>,
+    raft_primitives: bool,
+    raft_admission: Mutex<()>,
+    raft_configuration: std::sync::OnceLock<RaftConfiguration>,
+    raft_cron: std::sync::OnceLock<Arc<consensus::RaftClass>>,
     workflows: HashMap<String, WorkflowHandler>,
+    workflow_digests: std::collections::BTreeMap<String, [u8; 32]>,
+}
+
+struct RaftConfiguration {
+    digest: [u8; 32],
+    classes: HashMap<String, Arc<consensus::RaftClass>>,
 }
 
 impl Registry {
@@ -276,8 +321,54 @@ impl Registry {
             cells: HashMap::new(),
             filesystems: HashMap::new(),
             raft_classes: HashMap::new(),
+            raft_streams: Vec::new(),
+            raft_primitives: false,
+            raft_admission: Mutex::new(()),
+            raft_configuration: std::sync::OnceLock::new(),
+            raft_cron: std::sync::OnceLock::new(),
             workflows: HashMap::new(),
+            workflow_digests: Default::default(),
         }
+    }
+
+    /// Compile trusted EventStream resource ownership for shared Raft namespaces.
+    /// New resources start at revision one; later changes use the stream's
+    /// authorized configuration API and retain their existing incarnation.
+    pub fn raft_event_stream(mut self, definition: event_stream::Definition) -> Result<Self> {
+        definition.validate()?;
+        anyhow::ensure!(
+            self.raft_configuration.get().is_none(),
+            "Raft resources are already admitted"
+        );
+        anyhow::ensure!(
+            definition.revision == 1 && self.raft_streams.len() < 256,
+            "invalid initial Raft stream definition"
+        );
+        anyhow::ensure!(
+            !self
+                .raft_streams
+                .iter()
+                .any(
+                    |current| current.resource.tenant == definition.resource.tenant
+                        && current.resource.application == definition.resource.application
+                        && (current.resource.id == definition.resource.id
+                            || current.resource.name == definition.resource.name)
+                ),
+            "duplicate Raft stream resource or name"
+        );
+        self.raft_streams.push(definition);
+        self.raft_streams.sort_by(|a, b| {
+            (&a.resource.tenant, &a.resource.application, &a.resource.id).cmp(&(
+                &b.resource.tenant,
+                &b.resource.application,
+                &b.resource.id,
+            ))
+        });
+        anyhow::ensure!(
+            serde_json::to_vec(&self.raft_streams)?.len() <= 64 * 1024,
+            "Raft stream definitions exceed capacity"
+        );
+        Ok(self)
     }
 
     /// Register a named stateless service. Once names are registered, unknown
@@ -374,6 +465,11 @@ impl Registry {
     /// cannot also have an ordinary `Cell` factory under the same class name.
     pub fn raft_class(mut self, class: consensus::RaftClass) -> Result<Self> {
         anyhow::ensure!(
+            self.raft_configuration.get().is_none(),
+            consensus::RegistrationError::ContractMismatch
+        );
+        class.validate_cell_factory()?;
+        anyhow::ensure!(
             !self.cells.contains_key(class.name())
                 && !self.raft_classes.contains_key(class.name())
                 && !self.workflows.contains_key(class.name()),
@@ -382,6 +478,41 @@ impl Registry {
         self.raft_classes
             .insert(class.name().into(), Arc::new(class));
         Ok(self)
+    }
+
+    /// Register an ordinary cell factory for the Raft operations declared by
+    /// this class. The factory belongs to the Raft namespace exclusively.
+    pub fn raft_cell(
+        self,
+        class: consensus::RaftClass,
+        factory: impl Fn(Context, &CellIdentity) -> Result<Arc<dyn Cell>> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        self.raft_class(class.with_cell_factory(Arc::new(factory))?)
+    }
+
+    /// Select shared-group Raft for declared SQL, KV, Queue and cron services
+    /// without requiring an application-owned cell factory. Declare the matching
+    /// namespaces and start their Raft host before serving the application.
+    /// Namespace policy selects the minimum durability; unsupported bindings and
+    /// deployment capabilities refuse admission rather than falling back to Fleet.
+    /// Ordinary Raft cell factories already select these service adapters.
+    pub fn raft_primitives(mut self) -> Result<Self> {
+        anyhow::ensure!(
+            self.raft_configuration.get().is_none() && self.raft_cron.get().is_none(),
+            consensus::RegistrationError::ContractMismatch
+        );
+        self.raft_primitives = true;
+        Ok(self)
+    }
+
+    fn uses_raft_primitives(&self) -> bool {
+        !self.raft_streams.is_empty()
+            || self.raft_primitives
+            || !self.workflow_digests.is_empty()
+            || self
+                .raft_classes
+                .values()
+                .any(|class| class.has_cell_factory())
     }
 
     pub fn workflow(
@@ -405,20 +536,52 @@ impl Registry {
         self.workflows.insert(class, Arc::new(handler));
         Ok(self)
     }
+
+    /// Register a Workflow's compiled behavior for shared-group Quorum execution.
+    /// The digest must change with its code or replay contract. Definitions with
+    /// different digests cannot share a namespace; migration is not implicit.
+    pub fn raft_workflow(
+        self,
+        class: impl Into<String>,
+        digest: [u8; 32],
+        handler: impl Fn(
+                Context,
+                workflow::Event,
+                workflow::Step,
+            ) -> HandlerFuture<cellar_native::clone::StructuredValue>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            self.raft_configuration.get().is_none() && self.raft_cron.get().is_none(),
+            consensus::RegistrationError::ContractMismatch
+        );
+        anyhow::ensure!(digest != [0; 32], "Workflow code digest must be nonzero");
+        let class = class.into();
+        let mut registry = self.workflow(class.clone(), handler)?;
+        registry.workflow_digests.insert(class, digest);
+        Ok(registry)
+    }
 }
 
-impl Application for Registry {
-    fn rpc_catalog(&self) -> Option<&rpc::Catalog> {
-        Some(&self.rpc)
-    }
-
-    fn validate_configuration(
+impl Registry {
+    fn prepare_raft(
         &self,
         options: &crate::engine_api::WorkerConfigOptions,
-    ) -> Result<()> {
+        services: &[(String, String, Option<String>)],
+        assets: Option<&str>,
+        loaders: &[String],
+    ) -> Result<Option<RaftConfiguration>> {
+        let shared = self.uses_raft_primitives();
         for class in self.rpc.classes() {
             anyhow::ensure!(
-                self.cells.contains_key(class),
+                self.cells.contains_key(class)
+                    || (shared
+                        && self
+                            .raft_classes
+                            .get(class)
+                            .is_some_and(|definition| definition.has_cell_factory())),
                 "RPC service requires an ordinary cell factory"
             );
         }
@@ -433,6 +596,31 @@ impl Application for Registry {
                     .map(|binding| &binding.class),
             )
         {
+            if shared {
+                if ((class == crate::deploy::EVENT_STREAM_CLASS
+                    || class == crate::deploy::EVENT_CATALOG_CLASS)
+                    && !self.raft_streams.is_empty())
+                    || (class == crate::deploy::SQL_CLASS && !options.sql_bindings.is_empty())
+                    || (class == &crate::deploy::workflow_class(&options.script_name)
+                        && !options.workflow_bindings.is_empty())
+                    || options.workflow_bindings.iter().any(|binding| {
+                        &binding.class == class && self.workflow_digests.contains_key(class)
+                    })
+                    || (class == crate::deploy::KV_CLASS && !options.kv_bindings.is_empty())
+                    || (class == crate::deploy::QUEUE_CLASS
+                        && (!options.queue_bindings.is_empty()
+                            || !options.queue_consumers.is_empty()))
+                {
+                    continue;
+                }
+                anyhow::ensure!(
+                    self.raft_classes
+                        .get(class)
+                        .is_some_and(|target| target.has_cell_factory()),
+                    consensus::RegistrationError::UnsupportedFactory(class.clone())
+                );
+                continue;
+            }
             anyhow::ensure!(
                 !self.raft_classes.contains_key(class),
                 consensus::RegistrationError::WrongMode {
@@ -441,6 +629,173 @@ impl Application for Registry {
                 }
             );
         }
+        if shared {
+            let config = consensus::AdmittedCellConfiguration::from_options(options)?
+                .with_adapters(services, &self.rpc)?
+                .with_assets(assets)?
+                .with_loaders(loaders)?;
+            if config.has_cell_bindings() {
+                for class in self.raft_classes.values() {
+                    class.validate_binding_configuration()?;
+                }
+            }
+            let digest = config.digest();
+            let mut classes: HashMap<_, _> = self
+                .raft_classes
+                .iter()
+                .map(|(name, class)| Ok((name.clone(), Arc::new(class.configured_rpc(&config)?))))
+                .collect::<std::result::Result<_, consensus::RegistrationError>>()?;
+            if !options.sql_bindings.is_empty() {
+                classes.insert(
+                    crate::deploy::SQL_CLASS.into(),
+                    Arc::new(consensus::sql_service()?),
+                );
+            }
+            if !options.kv_bindings.is_empty() {
+                classes.insert(
+                    crate::deploy::KV_CLASS.into(),
+                    Arc::new(consensus::kv_service()?),
+                );
+            }
+            if !options.queue_bindings.is_empty() || !options.queue_consumers.is_empty() {
+                classes.insert(
+                    crate::deploy::QUEUE_CLASS.into(),
+                    Arc::new(consensus::queue_service(&config, self.handler.clone())?),
+                );
+            }
+            if !self.raft_streams.is_empty() {
+                for catalog in [false, true] {
+                    let service = consensus::event_service(&config, &self.raft_streams, catalog)?;
+                    classes.insert(service.name().into(), Arc::new(service));
+                }
+            }
+
+            if !options.workflow_bindings.is_empty() {
+                classes.insert(
+                    crate::deploy::workflow_class(&options.script_name),
+                    Arc::new(consensus::workflow_service(
+                        &config,
+                        self.workflows.clone(),
+                        &self.workflow_digests,
+                    )?),
+                );
+            }
+            return Ok(Some(RaftConfiguration { digest, classes }));
+        }
+        Ok(None)
+    }
+
+    fn check_raft_configuration(&self, candidate: Option<&RaftConfiguration>) -> Result<()> {
+        if let (Some(installed), Some(candidate)) = (self.raft_configuration.get(), candidate) {
+            anyhow::ensure!(
+                installed.digest == candidate.digest,
+                consensus::RegistrationError::ContractMismatch
+            );
+        }
+        Ok(())
+    }
+
+    fn install_raft_configuration(&self, candidate: Option<RaftConfiguration>) {
+        if let Some(candidate) = candidate {
+            self.raft_configuration.get_or_init(|| candidate);
+        }
+    }
+}
+
+impl Application for Registry {
+    fn uses_raft_primitives(&self) -> bool {
+        Registry::uses_raft_primitives(self)
+    }
+
+    fn raft_event_definitions(&self) -> &[event_stream::Definition] {
+        &self.raft_streams
+    }
+
+    fn rpc_catalog(&self) -> Option<&rpc::Catalog> {
+        Some(&self.rpc)
+    }
+
+    fn validate_configuration(
+        &self,
+        options: &crate::engine_api::WorkerConfigOptions,
+    ) -> Result<()> {
+        let _admission = self.raft_admission.lock().unwrap();
+        let configuration = self.prepare_raft(options, &[], None, &[])?;
+        self.check_raft_configuration(configuration.as_ref())?;
+        self.install_raft_configuration(configuration);
+        Ok(())
+    }
+
+    fn validate_deployment(&self, deployment: &crate::fleet::LoadedDeployment) -> Result<()> {
+        let _admission = self.raft_admission.lock().unwrap();
+        if self.uses_raft_primitives() {
+            anyhow::ensure!(
+                deployment.options.script_name == deployment.script_name
+                    && (deployment.event_streams.is_empty()
+                        || serde_json::to_value(&deployment.event_streams)?
+                            == serde_json::to_value(&self.raft_streams)?)
+                    && deployment.containers.is_empty()
+                    && deployment.fence_image.is_none()
+                    && deployment.container_images.is_empty(),
+                consensus::RegistrationError::Invalid(
+                    "unimplemented Raft cell deployment adapters"
+                )
+            );
+        }
+        let configuration = self.prepare_raft(
+            &deployment.options,
+            &deployment.services,
+            deployment.asset_binding.as_deref(),
+            &deployment.loader_bindings,
+        )?;
+        self.check_raft_configuration(configuration.as_ref())?;
+        let cron = if self.raft_primitives
+            || !self.raft_classes.is_empty()
+            || !self.workflow_digests.is_empty()
+        {
+            if deployment.crons.is_empty()
+                && deployment
+                    .options
+                    .workflow_bindings
+                    .iter()
+                    .all(|binding| binding.settings.schedules.is_empty())
+            {
+                None
+            } else {
+                let config =
+                    consensus::AdmittedCellConfiguration::from_options(&deployment.options)?
+                        .with_adapters(&deployment.services, &self.rpc)?
+                        .with_assets(deployment.asset_binding.as_deref())?
+                        .with_loaders(&deployment.loader_bindings)?;
+                let class = Arc::new(consensus::cron_service(
+                    &config,
+                    self.handler.clone(),
+                    deployment.crons.clone(),
+                    cron::HistoryConfiguration {
+                        prefix: deployment.prefix.clone(),
+                        deployment_version: deployment.version.clone(),
+                        schedule_revision: deployment.cron_revision.clone(),
+                    },
+                )?);
+                Some(class)
+            }
+        } else {
+            None
+        };
+        if let Some(installed) = self.raft_cron.get() {
+            anyhow::ensure!(
+                cron.as_ref()
+                    .is_some_and(|candidate| installed.schema_digest() == candidate.schema_digest()),
+                consensus::RegistrationError::ContractMismatch
+            );
+        }
+        // Both admission entrypoints serialize preparation. Validate every
+        // component before either immutable definition is published: a failed
+        // deployment must leave a fresh registry unpinned and allow valid retry.
+        self.install_raft_configuration(configuration);
+        if let Some(cron) = cron {
+            self.raft_cron.get_or_init(|| cron);
+        }
         Ok(())
     }
 
@@ -448,13 +803,23 @@ impl Application for Registry {
         &self,
         class: &str,
     ) -> std::result::Result<Arc<consensus::RaftClass>, consensus::RegistrationError> {
-        self.raft_classes.get(class).cloned().ok_or_else(|| {
-            if self.cells.contains_key(class) || self.workflows.contains_key(class) {
-                consensus::RegistrationError::UnsupportedFactory(class.into())
-            } else {
-                consensus::RegistrationError::UnknownClass(class.into())
+        if class == cellar_logic::cron::RESERVED_CLASS {
+            if let Some(class) = self.raft_cron.get() {
+                return Ok(class.clone());
             }
-        })
+        }
+        self.raft_configuration
+            .get()
+            .map_or(&self.raft_classes, |config| &config.classes)
+            .get(class)
+            .cloned()
+            .ok_or_else(|| {
+                if self.cells.contains_key(class) || self.workflows.contains_key(class) {
+                    consensus::RegistrationError::UnsupportedFactory(class.into())
+                } else {
+                    consensus::RegistrationError::UnknownClass(class.into())
+                }
+            })
     }
 
     fn supports_workflow(&self, class: &str) -> bool {
@@ -524,12 +889,34 @@ impl Application for Registry {
 
 #[derive(Default)]
 pub(crate) struct EventState {
+    pub(crate) provider_operation: std::sync::atomic::AtomicU64,
+    pub(crate) container_observation:
+        std::sync::OnceLock<Arc<dyn containers::backend::Observation>>,
+    /// Only the Workflow command driver joins these retained continuations.
+    pub(crate) raft_workflow_turn: bool,
+    pub(crate) raft_retire_after_turn: std::sync::atomic::AtomicBool,
+    pub(crate) workflow_backgrounds: std::sync::atomic::AtomicUsize,
+    /// Immutable source declaration, including stateless native invocations.
+    /// Global SQL identities can resolve to another co-hosted script.
+    pub(crate) raft_sql: bool,
+    pub(crate) raft_queue: bool,
+    pub(crate) raft_kv: bool,
+    pub(crate) raft_event: bool,
+    /// Declared native classes and their immutable deployment configurations.
+    pub(crate) raft_cell_classes: Option<Arc<std::collections::BTreeMap<String, [u8; 32]>>>,
+    pub(crate) raft_ingress_cursor: std::sync::OnceLock<Arc<consensus::ingress_cursor::Cursor>>,
     pub background: Mutex<Vec<HandlerFuture<()>>>,
     pub(crate) blocks: concurrency::Blocks,
+    /// Shared-group critical sections of this invocation or constructor.
+    pub(crate) shared_blocks: concurrency_shared::Blocks,
+    // Keep framework cleanup behind the requesting event and its reply proof.
+    pub(crate) erasure_gate: Mutex<Option<Arc<crate::native_worker::InputGate>>>,
     pub(crate) retired: std::sync::atomic::AtomicBool,
     pub(crate) incoming_abort: Mutex<Option<cellar_native::web::WeakAbortSignal>>,
     pub(crate) unrefed: Mutex<Vec<HandlerFuture<()>>>,
     pub(crate) websocket_capture: Mutex<Option<crate::ws_registry::WsBatch>>,
+    /// Shared-group session scope and staged output of this one invocation.
+    pub(crate) shared_websocket: websocket_shared::Invocation,
 }
 
 impl EventState {
@@ -552,11 +939,13 @@ pub(crate) struct Activation {
 
 #[derive(Clone)]
 pub struct Context {
+    pub(crate) raft_storage: Option<storage::RaftStorageAuthority>,
     pub(crate) container_supervision: Option<Arc<containers::Supervision>>,
     pub(crate) rpc_catalog: Option<Arc<rpc::Catalog>>,
     pub(crate) event_authority: Option<event_stream::Authority>,
     pub(crate) name_authority: Option<event_stream::name_resolution::NameAuthority>,
     pub(crate) catalog_authority: Option<crate::runtime::rpc_authority::CatalogAuthority>,
+    pub(crate) sandbox_authority: Option<sandbox_catalog::shared::Authority>,
     pub(crate) io: Arc<crate::host_io::IoContext>,
     pub(crate) state: Arc<EventState>,
     pub(crate) identity: Option<CellIdentity>,
@@ -569,10 +958,10 @@ pub struct Context {
     pub(crate) workflow_bindings: Arc<HashMap<String, workflow::Workflow>>,
     pub(crate) blob_bindings: Arc<HashMap<String, blob::Bucket>>,
     pub(crate) asset_binding: Option<(Arc<str>, assets::Fetcher)>,
-    pub(crate) queue_config: Arc<queue::Config>,
+    pub(crate) queue_config: Option<Arc<queue::Config>>,
     pub(crate) generation: crate::generation::GenerationId,
     pub(crate) worker_config: Arc<crate::worker_config::WorkerConfig>,
-    pub(crate) loader_owner: Arc<loader::Owner>,
+    pub(crate) loader_owner: Option<Arc<loader::Owner>>,
     pub(crate) loaded_environment: Option<Arc<cellar_native::clone::StructuredValue>>,
 }
 
@@ -589,6 +978,10 @@ pub struct FacetContext {
 
 impl Context {
     pub fn assets(&self, name: &str) -> Result<assets::Fetcher> {
+        self.check_binding_turn()?;
+        if self.raft_storage.is_some() {
+            return assets::shared::fetcher(self, name);
+        }
         self.asset_binding
             .as_ref()
             .filter(|(binding, _)| binding.as_ref() == name)
@@ -651,6 +1044,10 @@ impl Context {
 
     pub(crate) fn check_turn(&self) -> Result<()> {
         anyhow::ensure!(
+            self.raft_storage.is_none(),
+            consensus::CommandFailure::UnsupportedCapability
+        );
+        anyhow::ensure!(
             crate::host_io::installed_context()
                 .as_ref()
                 .is_some_and(|io| Arc::ptr_eq(io, &self.io)),
@@ -680,19 +1077,14 @@ impl Context {
         }
         if let Some(activation) = &self.io.native_activation {
             anyhow::ensure!(
-                cellar_logic::event_stream::source_admitted(
+                activation.resources.source_admitted(
                     self.io.source_generation,
-                    activation
-                        .resources
-                        .source_generation
-                        .load(std::sync::atomic::Ordering::Acquire),
-                    activation
-                        .resources
-                        .source_closed
-                        .load(std::sync::atomic::Ordering::Acquire),
                     self.io
                         .framework_source
-                        .load(std::sync::atomic::Ordering::Acquire)
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    self.io
+                        .erasure_cleanup
+                        .load(std::sync::atomic::Ordering::Acquire),
                 ),
                 "source business admission is closed or its incarnation has changed"
             );
@@ -710,24 +1102,79 @@ impl Context {
         Ok(())
     }
 
+    pub(crate) fn check_binding_turn(&self) -> Result<()> {
+        if let Some(resources) = &self.raft_storage {
+            Storage::raft_command(resources.clone()).check_raft_turn()
+        } else {
+            self.check_turn()
+        }
+    }
+
     /// Background futures are polled by the same turn driver and retain the
     /// event's residency after the response has been sent.
     pub fn wait_until(
         &self,
         future: impl Future<Output = Result<()>> + Send + 'static,
     ) -> Result<()> {
-        self.check_turn()?;
-        self.state.background.lock().unwrap().push(Box::pin(future));
+        if self.raft_storage.is_some() {
+            self.check_binding_turn()?;
+            anyhow::ensure!(
+                self.state.raft_workflow_turn,
+                consensus::CommandFailure::UnsupportedCapability
+            );
+            use std::sync::atomic::Ordering;
+            self.state
+                .workflow_backgrounds
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    if count < 256 {
+                        Some(count + 1)
+                    } else {
+                        None
+                    }
+                })
+                .map_err(|_| consensus::CommandFailure::Overloaded)?;
+
+            struct Pending(std::sync::Weak<EventState>);
+
+            impl Drop for Pending {
+                fn drop(&mut self) {
+                    if let Some(state) = self.0.upgrade() {
+                        state.workflow_backgrounds.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            let pending = Pending(Arc::downgrade(&self.state));
+            self.state
+                .background
+                .lock()
+                .unwrap()
+                .push(Box::pin(async move {
+                    let _pending = pending;
+                    future.await
+                }));
+        } else {
+            self.check_turn()?;
+            self.state.background.lock().unwrap().push(Box::pin(future));
+        }
         Ok(())
     }
 
     pub fn storage(&self) -> Result<Storage> {
+        if let Some(resources) = &self.raft_storage {
+            anyhow::ensure!(
+                self.identity.is_some(),
+                "stateless handlers have no cell storage"
+            );
+            let storage = Storage::raft_command(resources.clone());
+            storage.check_raft_turn()?;
+            return Ok(storage);
+        }
         self.check_turn()?;
         anyhow::ensure!(
             self.identity.is_some(),
             "stateless handlers have no cell storage"
         );
-        Ok(Storage(
+        Ok(Storage::native(
             self.io
                 .native_activation
                 .clone()
@@ -786,12 +1233,15 @@ impl Context {
     /// Move an incoming body into an owned, backpressured stream. Dropping the
     /// stream cancels the source through the ordinary host ownership claim.
     pub fn take_body(&self, body: RequestBody) -> Result<crate::engine_api::HttpChunkStream> {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         match body {
             RequestBody::Bytes(bytes) => Ok(Box::pin(futures_util::stream::once(async move {
                 Ok(bytes.to_vec())
             }))),
-            RequestBody::Stream(id) => crate::native_worker::take_body(self, id),
+            RequestBody::Stream(id) => {
+                self.check_turn()?;
+                crate::native_worker::take_body(self, id)
+            }
         }
     }
 }

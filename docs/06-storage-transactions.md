@@ -15,6 +15,30 @@ Reads still pass through the framework's output proof and ownership checks.
 A declared SQL binding addresses a separate database. Updating that binding and
 the caller's cell storage does not form one transaction.
 
+Use `Database::prepare_read_only(sql)` for an explicitly read-only binding
+query. The returned `ReadOnlyStatement` supports `bind`, `bind_json`, `all`,
+`first` and `raw`. SQLite refuses mutations, transaction control and
+connection-changing PRAGMAs before execution. Each request contains one
+statement. `first` stops after its first row; `all` and `raw` retain the
+configured row and byte limits.
+
+For an already enrolled Raft database, this API reads an immutable image
+selected through a fresh linearizable quorum barrier. A stateful caller's
+preceding writes retain their required proof before the query can run. Reads
+through a follower still require a quorum; a cold database is refused without
+enrolling or initializing it. Other durability backends use ordinary owner
+routing with the same SQLite read-only checks.
+
+`all` returns a `ReadResultSet` whose `ReadMeta` reports duration, rows read and
+database size. It carries no writer or primary-status claim. Existing
+`prepare`, sessions, batches and writable statements keep their contracts;
+`prepare(...).first(...)` still completes the entire statement, including
+every write in `INSERT ... RETURNING`.
+
+Direct SQL errors retain their error family. Nested RPC/query admission
+context includes its underlying cause in the message. A deadline or lost reply
+still does not establish that a mutation rolled back.
+
 Retained handles also require their original execution domain. Ordinary storage
 access and commit recheck admission even within an already-entered callback.
 Forced domain closure refuses new access and rolls back an unfinished transaction
@@ -62,6 +86,33 @@ settle before the boundary commits or rolls back. Errors/panics roll back,
 and escaped views refuse access after termination. Synchronous helpers cannot
 start asynchronous transaction blocks. Use parameterized SQL and bound values
 for untrusted inputs. Close or drop cursors promptly and cap scans.
+
+For ordinary JSON cell RPC registered through `RaftClass::json_cell_rpc`,
+`Storage::transaction(&context, callback)` schedules an owned async transaction.
+Each root callback waits for its independently applied Raft checkpoint before
+returning its value. Explicit S3 durability additionally waits for that exact
+checkpoint's archive proof. Nested callbacks use savepoints within their root;
+errors and panics roll back that root or savepoint.
+
+Dropping the returned future leaves the callback owned by the invocation. The
+RPC waits for its children before producing its final successful receipt.
+Failure of a later transaction or the RPC preserves earlier committed roots.
+After interruption, retrying the original command ID and input cannot rerun the
+unfinished invocation. Its durable checkpoint remains an uncertain RPC outcome,
+and receipt lookup cannot describe it as completed or absent.
+
+Outside transaction callbacks, `Storage::sync()` owns a checkpoint in the same
+call-order queue as root transactions. It waits for the RPC's quorum/S3 proof;
+dropping its future leaves the queued boundary owned by the invocation. Calling
+sync inside an open synchronous or async transaction refuses before scheduling.
+Synchronous registered commands and immutable queries do not schedule these RPC
+checkpoints.
+
+Outstanding callbacks and explicit sync requests share
+`ExecutionLimits::max_pending_transactions` (32 by default); excess requests
+receive `Overloaded` before they run. The
+remaining primitive adapters and complete qualification remain in the
+[CG-17 implementation scope](design/multi-raft/cell-groups/remaining-work.md).
 
 ## Per-cell filesystem
 

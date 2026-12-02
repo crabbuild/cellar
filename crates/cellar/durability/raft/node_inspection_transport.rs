@@ -1,8 +1,12 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
 //! Owned, bounded read-only fleet metadata RPC; no group or member is invented.
 use super::inspections::{classify, Delivery, META_BYTES};
 use super::snapshots::{read_bulk_head, Wire};
 use super::*;
 use crate::application::consensus::{CommandFailure, RaftCells};
+use crate::raft::completion::RuntimeError;
+use crate::raft::group_host::{RouterRefreshClient, RouterRefreshKey, RouterRefreshOutcome};
 use crate::raft::host::RaftHostObservation;
 use crate::raft::inspection::InspectionError;
 use crate::raft::inspection_identity::PhysicalNode;
@@ -46,7 +50,62 @@ pub(crate) struct Received {
     _peer: Permit,
 }
 
+pub(super) struct InspectionTarget {
+    pub(super) peer: RaftPeerNode,
+    pub(super) route: NodeRoute,
+    pub(super) epoch: watch::Receiver<bool>,
+    pub(super) memory: Permit,
+}
+
+pub(super) enum InspectionStart {
+    Bound(Box<InspectionTarget>),
+    Refresh(Box<crate::raft::fleet_catalog::FleetTrustSnapshot>),
+    Discover(Box<(RouterRefreshClient, RouterRefreshKey)>),
+}
+
 impl RaftTransport {
+    pub(crate) fn install_group_fleet_gateway(
+        &self,
+        cells: &RaftCells,
+    ) -> Result<(), TransportError> {
+        let state = &self.handle.0;
+        let mut gateway = state
+            .fleet_gateway
+            .lock()
+            .map_err(|_| TransportError::Closed)?;
+        let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
+        state.admit(&registry)?;
+        if gateway
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some()
+            || cells.is_closed()
+            || !cells.handle.domain.same_owner(&state.domain)
+            || !cells.uses_transport(self)
+        {
+            return Err(TransportError::Refused);
+        }
+        *gateway = Some(Arc::downgrade(&cells.handle));
+        Ok(())
+    }
+
+    /// Read the exact complete trust cut already installed in this transport.
+    /// A separate catalog refresh cannot acknowledge installed routing state.
+    pub(crate) fn installed_fleet_node(
+        &self,
+        node: NodeId,
+    ) -> Result<crate::raft::fleet_catalog::FleetHostAuthorization, TransportError> {
+        let state = &self.handle.0;
+        let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
+        state.admit(&registry)?;
+        registry
+            .fleet_trust
+            .as_ref()
+            .and_then(|trust| trust.node(node))
+            .cloned()
+            .ok_or(TransportError::Refused)
+    }
+
     pub(crate) fn inspect_fleet_node(
         &self,
         node: NodeId,
@@ -55,6 +114,18 @@ impl RaftTransport {
         physical: bool,
     ) -> Result<Delivery<Received>, InspectionError> {
         self.begin_node_inspection(node, minimum_revision, deadline, physical)
+            .map_err(|error| classify(error, 0))
+    }
+
+    /// A local inspection needs the same installed revision floor as a remote
+    /// receiver. Clone a refresh basis only when the current cut is behind.
+    pub(crate) fn lagging_inspection_trust(
+        &self,
+        minimum_revision: u64,
+    ) -> Result<Option<crate::raft::fleet_catalog::FleetTrustSnapshot>, InspectionError> {
+        self.handle
+            .0
+            .lagging_node_inspection_trust(minimum_revision)
             .map_err(|error| classify(error, 0))
     }
 
@@ -81,13 +152,9 @@ impl RaftTransport {
         if deadline <= now || deadline - now > 60_000 {
             return Err(TransportError::Timeout);
         }
-        let (peer, route, peer_budget) = state.node_metadata_route(node, minimum_revision)?;
-        let epoch = state.seed_peer_epoch(&peer)?;
-        let node = state
+        let start = state.start_node_inspection(node, minimum_revision)?;
+        let node_memory = state
             .inspection_metadata
-            .acquire(META_BYTES)
-            .ok_or(TransportError::Overloaded)?;
-        let peer_bytes = peer_budget
             .acquire(META_BYTES)
             .ok_or(TransportError::Overloaded)?;
         let nonce = state
@@ -100,37 +167,44 @@ impl RaftTransport {
         let operation = state.clone();
         state.spawn(async move {
             let stage = Arc::new(AtomicU8::new(0));
-            let io = Box::pin(operation.node_inspection_exchange(
-                &peer,
-                &route,
-                nonce,
-                deadline,
-                stage.clone(),
-                physical,
-            ));
-            let result = if *cancelled.borrow() {
-                Err(TransportError::Closed)
-            } else {
-                operation.seed_process_until(&epoch, deadline, async {
-                    crate::asyncrt::select_biased! { "caller cancellation precedes node metadata";
-                        _ = cancelled.changed() => Err(TransportError::Closed),
-                        result = io => result,
-                    }
-                }).await
-            };
-            let result = result
-                .and_then(|(view, inventory)| {
-                    operation.validate_node_observation(&view, minimum_revision)?;
-                    if *epoch.borrow() || *cancelled.borrow() {
-                        return Err(TransportError::StalePeer);
-                    }
-                    Ok(Received {
-                        view,
-                        inventory,
-                        _node: node,
-                        _peer: peer_bytes,
-                    })
+            let result = async {
+                if *cancelled.borrow() {
+                    return Err(TransportError::Closed);
+                }
+                // The original eager transport owner retains discovery, quota
+                // and expiry even before the response future is polled.
+                let resolve = operation.resolve_node_inspection_target(
+                    start, node, minimum_revision, deadline,
+                );
+                let target = crate::asyncrt::select_biased! { "caller cancellation precedes inspection discovery";
+                    _ = cancelled.changed() => return Err(TransportError::Closed),
+                    result = operation.seed_until(deadline, resolve) => result?,
+                };
+                let InspectionTarget { peer, route, epoch, memory } = target;
+                let io = Box::pin(operation.node_inspection_exchange(
+                    &peer, &route, nonce, deadline, stage.clone(), physical,
+                ));
+                let (view, inventory) = if *cancelled.borrow() {
+                    return Err(TransportError::Closed);
+                } else {
+                    operation.seed_process_until(&epoch, deadline, async {
+                        crate::asyncrt::select_biased! { "caller cancellation precedes node metadata";
+                            _ = cancelled.changed() => Err(TransportError::Closed),
+                            result = io => result,
+                        }
+                    }).await?
+                };
+                operation.validate_node_observation(&view, minimum_revision)?;
+                if *epoch.borrow() || *cancelled.borrow() {
+                    return Err(TransportError::StalePeer);
+                }
+                Ok(Received {
+                    view,
+                    inventory,
+                    _node: node_memory,
+                    _peer: memory,
                 })
+            }.await
                 .map_err(|error| classify(error, stage.load(Ordering::Acquire)));
             let _ = reply.send(result);
         })?;
@@ -142,6 +216,313 @@ impl RaftTransport {
 }
 
 impl State {
+    /// Physical discovery is shared by node and group inspections. It grants
+    /// neither rooted group authority nor a weaker process/engine binding.
+    pub(super) fn start_node_inspection(
+        &self,
+        node: NodeId,
+        minimum_revision: u64,
+    ) -> Result<InspectionStart, TransportError> {
+        match self.bind_node_inspection(node, minimum_revision) {
+            Ok(target) => Ok(InspectionStart::Bound(Box::new(target))),
+            Err(TransportError::StalePeer) => Ok(InspectionStart::Refresh(Box::new(
+                self.lagging_node_inspection_trust(minimum_revision)?
+                    .ok_or(TransportError::StalePeer)?,
+            ))),
+            Err(TransportError::Refused) => {
+                let discovery = self
+                    .outbound_node_inspection_refresh(node, minimum_revision)?
+                    .ok_or(TransportError::Refused)?;
+                Ok(InspectionStart::Discover(Box::new(discovery)))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn resolve_node_inspection_target(
+        &self,
+        start: InspectionStart,
+        node: NodeId,
+        minimum_revision: u64,
+        deadline: u64,
+    ) -> Result<InspectionTarget, TransportError> {
+        match start {
+            InspectionStart::Bound(target) => return Ok(*target),
+            InspectionStart::Refresh(previous) => {
+                self.refresh_node_inspection_trust(*previous, minimum_revision, deadline)
+                    .await?;
+            }
+            InspectionStart::Discover(discovery) => {
+                let (client, key) = *discovery;
+                self.refresh_node_inspection_endpoint(client, key, deadline)
+                    .await?;
+                return self.bind_node_inspection(node, minimum_revision);
+            }
+        }
+        match self.bind_node_inspection(node, minimum_revision) {
+            Err(TransportError::Refused) => {
+                let (client, key) = self
+                    .outbound_node_inspection_refresh(node, minimum_revision)?
+                    .ok_or(TransportError::Refused)?;
+                self.refresh_node_inspection_endpoint(client, key, deadline)
+                    .await?;
+                self.bind_node_inspection(node, minimum_revision)
+            }
+            result => result,
+        }
+    }
+
+    // A catalog-enrolled current boot can have no cached process view yet.
+    // Discover its endpoint from the node directory, never from caller input.
+    // Discovery is advice: binding and response validation still use current
+    // installed trust, exact process/engine identity and epoch fencing.
+    fn outbound_node_inspection_refresh(
+        &self,
+        node: NodeId,
+        minimum_revision: u64,
+    ) -> Result<Option<(RouterRefreshClient, RouterRefreshKey)>, TransportError> {
+        let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
+        self.admit(&registry)?;
+        let trust = registry
+            .fleet_trust
+            .as_ref()
+            .ok_or(TransportError::Refused)?;
+        if trust.revision() < minimum_revision {
+            return Err(TransportError::StalePeer);
+        }
+        crate::raft::group_host::require_local_fleet_boot(trust, self.runtime.log())
+            .map_err(|_| TransportError::Refused)?;
+        let enrolled = trust.node(node).ok_or(TransportError::Refused)?;
+        if !enrolled.permits_transport() || node == self.local_physical()?.identity.node {
+            return Ok(None);
+        }
+        let boot = enrolled
+            .boot_binding()
+            .map_err(|_| TransportError::Refused)?;
+        let identity = NodeIdentity {
+            node: NodeId::new(boot.node).map_err(|_| TransportError::Identity)?,
+            disk: cellar_logic::consensus::DiskLineage::new(boot.disk)
+                .map_err(|_| TransportError::Identity)?,
+            process: cellar_logic::consensus::ProcessGeneration::new(boot.process)
+                .map_err(|_| TransportError::Identity)?,
+        };
+        let storage = cellar_logic::consensus::EngineInstanceId::new(boot.engine)
+            .map_err(|_| TransportError::Identity)?;
+        let view = registry.node_views.get(&node);
+        if view.is_some_and(|view| {
+            view.cluster() == trust.cluster()
+                && view.storage_instance() == storage
+                && view.peer().node == identity.node
+                && view.peer().disk == identity.disk
+                && view.peer().process == identity.process
+                && view.peer().label == enrolled.label()
+                && registry.check_node_view(view.peer()).is_ok()
+        }) {
+            return Ok(None);
+        }
+        let client = registry
+            .router_refresh
+            .clone()
+            .ok_or(TransportError::Refused)?;
+        let key = RouterRefreshKey::endpoint(
+            trust.cluster(),
+            identity,
+            view.map(|view| (view.storage_instance(), view.revision())),
+        );
+        Ok(Some((client, key)))
+    }
+
+    async fn refresh_node_inspection_endpoint(
+        &self,
+        client: RouterRefreshClient,
+        key: RouterRefreshKey,
+        deadline: u64,
+    ) -> Result<(), TransportError> {
+        self.performance
+            .increment(crate::raft::performance::Counter::CellEndpointRefreshes, 1);
+        self.seed_until(deadline, async {
+            match client
+                .request(key, deadline)
+                .await
+                .map_err(|error| match error {
+                    RuntimeError::Overloaded => TransportError::Overloaded,
+                    RuntimeError::Closed => TransportError::Closed,
+                    RuntimeError::DeadlineExceeded => TransportError::Timeout,
+                    _ => TransportError::StalePeer,
+                })? {
+                RouterRefreshOutcome::Current => Ok(()),
+                RouterRefreshOutcome::StalePlacement => Err(TransportError::StalePeer),
+            }
+        })
+        .await
+    }
+
+    pub(super) fn bind_node_inspection(
+        &self,
+        node: NodeId,
+        minimum_revision: u64,
+    ) -> Result<InspectionTarget, TransportError> {
+        let (peer, route, budget) = self.node_metadata_route(node, minimum_revision)?;
+        let epoch = self.seed_peer_epoch(&peer)?;
+        let memory = budget
+            .acquire(META_BYTES)
+            .ok_or(TransportError::Overloaded)?;
+        Ok(InspectionTarget {
+            peer,
+            route,
+            epoch,
+            memory,
+        })
+    }
+
+    pub(super) fn lagging_node_inspection_trust(
+        &self,
+        minimum_revision: u64,
+    ) -> Result<Option<crate::raft::fleet_catalog::FleetTrustSnapshot>, TransportError> {
+        let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
+        self.admit(&registry)?;
+        let trust = registry
+            .fleet_trust
+            .as_ref()
+            .ok_or(TransportError::Refused)?;
+        Ok((trust.revision() < minimum_revision).then(|| trust.as_ref().clone()))
+    }
+
+    pub(super) async fn refresh_node_inspection_trust(
+        &self,
+        previous: crate::raft::fleet_catalog::FleetTrustSnapshot,
+        minimum_revision: u64,
+        deadline: u64,
+    ) -> Result<(), TransportError> {
+        let handle = self
+            .fleet_gateway
+            .lock()
+            .map_err(|_| TransportError::Closed)?
+            .as_ref()
+            .and_then(|handle| handle.upgrade())
+            .ok_or(TransportError::Refused)?;
+        RaftCells::from_internal_handle(handle)
+            .refresh_inspection_trust(previous, minimum_revision, deadline)
+            .await
+            .map_err(|error| match error {
+                CommandFailure::Overloaded => TransportError::Overloaded,
+                _ => TransportError::StalePeer,
+            })
+    }
+
+    /// Catch up trust and a current enrolled caller's process view on demand.
+    /// Endpoint discovery supplies no group or application authority.
+    pub(super) async fn authorize_current_node_inspection(
+        &self,
+        route: &NodeRoute,
+        deadline: u64,
+    ) -> Result<(RaftPeerNode, Arc<Budget>), TransportError> {
+        let mut authorized = self.authorize_node_inspection(route);
+        if !matches!(
+            &authorized,
+            Err(TransportError::StalePeer | TransportError::Refused)
+        ) {
+            return authorized;
+        }
+        let (_, target) = route.identities()?;
+        if target != self.local_physical()? || route.target_label() != self.auth.source() {
+            return authorized;
+        }
+        let previous = {
+            let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
+            self.admit(&registry)?;
+            let trust = registry
+                .fleet_trust
+                .as_ref()
+                .ok_or(TransportError::Refused)?;
+            if trust.fleet() != route.fleet()
+                || trust.catalog() != route.catalog()
+                || trust.cluster().bytes() != route.cluster()
+            {
+                return authorized;
+            }
+            (trust.revision() < route.minimum_revision()?).then(|| trust.as_ref().clone())
+        };
+        if let Some(previous) = previous {
+            self.refresh_node_inspection_trust(previous, route.minimum_revision()?, deadline)
+                .await?;
+            authorized = self.authorize_node_inspection(route);
+        }
+        if matches!(
+            &authorized,
+            Err(TransportError::StalePeer | TransportError::Refused)
+        ) {
+            if let Some((client, key)) = self.node_inspection_peer_refresh(route)? {
+                self.refresh_node_inspection_endpoint(client, key, deadline)
+                    .await?;
+                return self.authorize_node_inspection(route);
+            }
+        }
+        authorized
+    }
+
+    /// Repair only the view of an independently enrolled, exact current boot.
+    /// A request never supplies endpoint addresses or substitutes for Fleet trust.
+    fn node_inspection_peer_refresh(
+        &self,
+        route: &NodeRoute,
+    ) -> Result<Option<(RouterRefreshClient, RouterRefreshKey)>, TransportError> {
+        let (source, target) = route.identities()?;
+        if target != self.local_physical()? || route.target_label() != self.auth.source() {
+            return Ok(None);
+        }
+        let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
+        self.admit(&registry)?;
+        let trust = registry
+            .fleet_trust
+            .as_ref()
+            .ok_or(TransportError::Refused)?;
+        if trust.revision() < route.minimum_revision()?
+            || trust.fleet() != route.fleet()
+            || trust.catalog() != route.catalog()
+            || trust.cluster().bytes() != route.cluster()
+        {
+            return Ok(None);
+        }
+        let Some(enrolled) = trust.node(source.identity.node) else {
+            return Ok(None);
+        };
+        let Ok(boot) = enrolled.boot_binding() else {
+            return Ok(None);
+        };
+        if !enrolled.permits_transport()
+            || boot.node != source.identity.node.bytes()
+            || boot.disk != source.identity.disk.bytes()
+            || boot.process != source.identity.process.bytes()
+            || boot.engine != source.storage_instance.bytes()
+            || enrolled.label() != route.source_label()
+        {
+            return Ok(None);
+        }
+        let view = registry.node_views.get(&source.identity.node);
+        if view.is_some_and(|view| {
+            let peer = view.peer();
+            view.cluster() == trust.cluster()
+                && view.storage_instance() == source.storage_instance
+                && peer.disk == source.identity.disk
+                && peer.process == source.identity.process
+                && peer.label == route.source_label()
+                && registry.check_node_view(peer).is_ok()
+        }) {
+            return Ok(None);
+        }
+        let client = registry
+            .router_refresh
+            .clone()
+            .ok_or(TransportError::Refused)?;
+        let key = RouterRefreshKey::endpoint(
+            trust.cluster(),
+            source.identity,
+            view.map(|view| (view.storage_instance(), view.revision())),
+        );
+        Ok(Some((client, key)))
+    }
+
     pub(super) fn node_metadata_route(
         &self,
         node: NodeId,
@@ -427,7 +808,12 @@ impl State {
         if frame::decimal(&request.nonce)? == 0 || !(1..=60_000).contains(&request.timeout_ms) {
             return Err(TransportError::Protocol);
         }
-        let authorized = self.authorize_node_inspection(&request.route);
+        let deadline = admitted
+            .checked_add(request.timeout_ms)
+            .ok_or(TransportError::Limit)?;
+        let authorized = self
+            .authorize_current_node_inspection(&request.route, deadline)
+            .await;
         let (peer, peer_budget) = match authorized {
             Ok(result) => result,
             Err(error) => {
@@ -448,18 +834,20 @@ impl State {
                     },
                     &[],
                 )?;
-                return self.bounded(None, write_head(stream, &response)).await;
+                return crate::asyncrt::timeout_at(
+                    deadline,
+                    self.bounded(None, write_head(stream, &response)),
+                )
+                .await
+                .map_err(|_| TransportError::Timeout)?;
             }
         };
         let _peer = peer_budget
             .acquire(META_BYTES)
             .ok_or(TransportError::Overloaded)?;
         let epoch = self.seed_peer_epoch(&peer)?;
-        let deadline = admitted
-            .checked_add(request.timeout_ms)
-            .ok_or(TransportError::Limit)?;
         let handle = self
-            .query_gateway
+            .fleet_gateway
             .lock()
             .map_err(|_| TransportError::Closed)?
             .as_ref()
@@ -471,7 +859,7 @@ impl State {
                 .filter(|ms| *ms > 0)
                 .ok_or(TransportError::Timeout)?;
             let result = if request.physical {
-                match (RaftCells { handle })
+                match RaftCells::from_internal_handle(handle)
                     .observe_physical_node(std::time::Duration::from_millis(remaining))
                     .await
                 {
@@ -482,7 +870,7 @@ impl State {
                     Err(error) => Err(error),
                 }
             } else {
-                match (RaftCells { handle })
+                match RaftCells::from_internal_handle(handle)
                     .observe_node(std::time::Duration::from_millis(remaining))
                     .await
                 {

@@ -606,6 +606,20 @@ impl Node {
             .configure_shutdown(command.clone());
         let owner = domain.clone();
         let executor = services.host_executor.clone();
+        // A node that holds a fleet lease renews it from its own thread, so a
+        // saturated host or core cannot delay authority. The thread outlives
+        // the domain's shutdown, which joins its requests.
+        let lease_runtime = if services.fleet.is_some() {
+            Some(
+                crate::lease_runtime::LeaseRuntime::start()
+                    .context("start the node lease thread")?,
+            )
+        } else {
+            None
+        };
+        let lease_executor = lease_runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone());
         let task_guard = CloseOnDrop(Some(domain.clone()));
         let supervisor = executor.spawn(async move {
             let _guard = task_guard;
@@ -614,7 +628,14 @@ impl Node {
                 let startup_timeout = config.startup.bootstrap_timeout;
                 let (prepared, info) = tokio::time::timeout(
                     startup_timeout,
-                    prepare(&owner, config, services, graph, applications),
+                    prepare(
+                        &owner,
+                        config,
+                        services,
+                        graph,
+                        applications,
+                        lease_executor,
+                    ),
                 )
                 .await
                 .context("node bootstrap deadline elapsed")??;
@@ -639,6 +660,8 @@ impl Node {
             // The entered root is gone before joining; joining inside it would
             // wait for the supervisor's own root and never complete.
             owner.shutdown().await;
+            // Shutdown joined every lease request; only now stop their thread.
+            drop(lease_runtime);
             let outcome = match boot {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Ok(NodeOutcome::Cancelled),
@@ -679,8 +702,14 @@ impl Node {
             .as_ref()
             .expect("embedded node has a runtime")
             .generation();
-        let supervisor =
-            wait_for_event_activation(&generation.event_readiness, &domain, supervisor).await?;
+        // Shared groups are installed through this handle after Node startup.
+        // Return a control-capable, publicly unready node until the caller has
+        // installed/provisioned Raft and activated its captured event resources.
+        let supervisor = if generation.has_raft_event_resources() {
+            supervisor
+        } else {
+            wait_for_event_activation(&generation.event_readiness, &domain, supervisor).await?
+        };
         // Transfer domain ownership to the handle; do not close it when the
         // successful startup guard is retired.
         startup_guard.0 = None;
@@ -723,12 +752,32 @@ impl Node {
                         .domain_token()
                         .ok_or(crate::asyncrt::DomainClosed)?,
                     data_dir: &self.info.data_dir,
-                    node: &self.info.node,
                     auth: self.raft_auth.clone(),
                 }
                 .start(config, services)
                 .await
             }))
+            .await?
+    }
+
+    /// Reconcile this generation's declared event resources after installing
+    /// Raft and provisioning its service groups. Public ingress remains closed
+    /// until catalog/stream proof and named binding activation succeed.
+    pub async fn activate_event_resources(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.is_closed() && !self.app.is_draining(),
+            "node is closing"
+        );
+        let app = self.app.clone();
+        self.domain
+            .run(async move {
+                let generation = app
+                    .runtime
+                    .as_ref()
+                    .context("node has no cell runtime")?
+                    .generation();
+                event_resources::activate(app, &generation).await
+            })
             .await?
     }
 
@@ -748,10 +797,9 @@ impl Node {
                 .domain_token()
                 .ok_or(crate::asyncrt::DomainClosed)?,
             data_dir: &self.info.data_dir,
-            node: &self.info.node,
             auth: self.raft_auth.clone(),
         }
-        .infrastructure(config, listeners, tls, None)
+        .infrastructure(config, listeners, tls, None, false)
         .await
     }
 
@@ -937,6 +985,7 @@ async fn prepare(
     services: StartupServices,
     graph: DeploymentGraph,
     applications: CompiledApplications,
+    lease_executor: Option<tokio::runtime::Handle>,
 ) -> anyhow::Result<(driver::PreparedDriver, NodeInfo)> {
     let StartupServices {
         core_executor,
@@ -976,16 +1025,18 @@ async fn prepare(
                 anyhow::bail!("fleet storage contract is violated: {reason}")
             }
         }
-        let ownership = Arc::new(
-            BucketOwnership::new(
-                fleet.bucket.clone(),
-                fleet.lease_bucket.clone(),
-                node.clone(),
-                probe_signer.public_key_hex(),
-            )
-            .with_lease_ttl_ms(config.actor.lease_ttl_ms)
-            .with_fleet_sample_ms(fleet_sample_ms),
-        );
+        let mut ownership = BucketOwnership::new(
+            fleet.bucket.clone(),
+            fleet.lease_bucket.clone(),
+            node.clone(),
+            probe_signer.public_key_hex(),
+        )
+        .with_lease_ttl_ms(config.actor.lease_ttl_ms)
+        .with_fleet_sample_ms(fleet_sample_ms);
+        if let Some(executor) = lease_executor {
+            ownership = ownership.with_lease_executor(executor);
+        }
+        let ownership = Arc::new(ownership);
         let wake = Arc::new(crate::wake::WakeFlusher::new());
         crate::wake_entry::set_arm_gate(ArmGate {
             bucket: fleet.bucket.clone(),
@@ -1031,6 +1082,11 @@ async fn prepare(
             bucket,
         },
     )?;
+    runtime
+        .retirements
+        .prepare()
+        .await
+        .context("prepare cell retirement storage")?;
     let (fence_tx, fence_rx) = mpsc::unbounded_channel();
     let drain_pins = DrainPinRegistry::default();
     let actor = Actor::new(
@@ -1201,6 +1257,7 @@ async fn prepare(
         data_dir: config.data_dir,
         durability_owner,
         policy: driver::RunPolicy {
+            defer_raft_events: true,
             shutdown: config.shutdown,
             local_cache_max_bytes: config.maintenance.local_cache_max_bytes,
             local_cache_prune_period: config.maintenance.local_cache_prune_period,

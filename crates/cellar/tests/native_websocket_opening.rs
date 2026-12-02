@@ -278,6 +278,7 @@ async fn run() -> Result<()> {
                     protocol: Some("chat.v1".into()),
                     headers: Some(vec![("x-opening".into(), "preserved".into())]),
                     declined: None,
+                    dialed: None,
                 }))
                 .ok()
                 .unwrap();

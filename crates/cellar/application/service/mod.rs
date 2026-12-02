@@ -9,6 +9,7 @@ use crate::worker_config::{EgressPolicy, LoaderEnvRoute, OutboundBroker};
 use cellar_native::clone::{Object, StructuredValue, Value};
 use tokio::sync::oneshot;
 mod persistent;
+pub(in crate::application) mod shared;
 pub(crate) use persistent::{HttpHandler, Persistent};
 
 pub(crate) const ENV_SERVICE_MARKER: &str = "__cellar$loaderSvc";
@@ -29,6 +30,15 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
+    fn shared_route_bytes(&self) -> Result<usize> {
+        self.script
+            .len()
+            .checked_add(self.entrypoint.as_ref().map_or(0, |entry| {
+                entry.name.len().saturating_add(entry.props.len())
+            }))
+            .ok_or_else(|| consensus::CommandFailure::Overloaded.into())
+    }
+
     /// Capture only deployment route values. No event, activation or guest
     /// callback may become the authority of a later container request.
     pub(crate) fn persistent(&self, context: &Context) -> Result<Persistent> {
@@ -87,7 +97,7 @@ impl Fetcher {
     }
 
     pub(crate) fn check_context(&self, context: &Context) -> Result<()> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         anyhow::ensure!(
             self.host.upgrade().is_some_and(
                 |host| Arc::ptr_eq(&host, context.io.host_services()) && host.accepts_work()
@@ -112,7 +122,16 @@ impl Fetcher {
         })
     }
 
-    pub fn fetch(&self, context: &Context, mut request: Request) -> HandlerFuture<HttpResponse> {
+    pub fn fetch(&self, context: &Context, request: Request) -> HandlerFuture<HttpResponse> {
+        self.fetch_scoped(context, request, None)
+    }
+
+    fn fetch_scoped(
+        &self,
+        context: &Context,
+        mut request: Request,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<HttpResponse> {
         if let Err(error) = self.check_context(context) {
             return Box::pin(async move { Err(error) });
         }
@@ -124,10 +143,39 @@ impl Fetcher {
                 .routed_entrypoint(self.entrypoint.as_ref())
                 .fetch(context, request);
         }
+        if context.raft_storage.is_some() && matches!(request.body, RequestBody::Stream(_)) {
+            // Read a shared request's stream inside the invocation, within the
+            // checkpoint bound, before the call proves its source.
+            let prepared = (|| -> Result<_> {
+                context.check_binding_turn()?;
+                request.method = super::http::normalize_method(&request.method)?;
+                shared::body_budget(
+                    context,
+                    &request.method,
+                    &request.url,
+                    &request.headers,
+                    self.shared_route_bytes()?,
+                )
+            })();
+            let fetcher = self.clone();
+            let context = context.clone();
+            return Box::pin(async move {
+                request.body = super::http::materialize(&context, request.body, prepared?).await?;
+                fetcher.fetch_scoped(&context, request, signal).await
+            });
+        }
         let prepared = (|| -> Result<_> {
-            context.check_turn()?;
+            context.check_binding_turn()?;
             request.method = super::http::normalize_method(&request.method)?;
             context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+            shared::request(
+                context,
+                &request.method,
+                &request.url,
+                &request.headers,
+                Some(&request.body),
+                self.shared_route_bytes()?,
+            )?;
             let guard = body_guard(context, Some(&request.body))?;
             Ok((
                 guard,
@@ -135,17 +183,19 @@ impl Fetcher {
             ))
         })();
         match prepared {
-            Ok((guard, gate)) => self.fetch_prepared(context, request, guard, gate),
+            Ok((guard, gate)) => self.fetch_prepared(context, request, guard, gate, signal),
             Err(error) => Box::pin(async move { Err(error) }),
         }
     }
 
+    /// `signal` lets a shared group's owned I/O end the call on abort.
     pub(crate) fn fetch_prepared(
         &self,
         context: &Context,
         request: Request,
         guard: RequestBodyGuard,
         gate: EgressGate,
+        signal: Option<cellar_native::web::AbortSignal>,
     ) -> HandlerFuture<HttpResponse> {
         if let Err(error) = self.check_context(context) {
             return Box::pin(async move { Err(error) });
@@ -157,7 +207,7 @@ impl Fetcher {
         }
         let fetcher = self.clone();
         let context = context.clone();
-        Box::pin(async move {
+        shared::call(&context.clone(), signal.as_ref(), move |limit| async move {
             let (_, cancel, mut cancellation) = begin_call_cancellation();
             let (reply, receive) = oneshot::channel();
             let result = crate::host_service::fetch(
@@ -179,8 +229,7 @@ impl Fetcher {
             .await
             .map_err(anyhow::Error::msg);
             cancellation.disarm();
-            context.check_turn()?;
-            result
+            super::http::buffer(result?, limit).await
         })
     }
 
@@ -188,6 +237,15 @@ impl Fetcher {
         &self,
         context: &Context,
         operation: crate::WorkerRpcOperation,
+    ) -> HandlerFuture<Vec<u8>> {
+        self.rpc_scoped(context, operation, None)
+    }
+
+    fn rpc_scoped(
+        &self,
+        context: &Context,
+        operation: crate::WorkerRpcOperation,
+        signal: Option<cellar_native::web::AbortSignal>,
     ) -> HandlerFuture<Vec<u8>> {
         if let Err(error) = self.check_context(context) {
             return Box::pin(async move { Err(error) });
@@ -198,13 +256,17 @@ impl Fetcher {
                 .rpc(context, operation);
         }
         let prepared = context
-            .check_turn()
+            .check_binding_turn()
             .and_then(|_| context.io.charge_subrequest().map_err(anyhow::Error::msg))
+            .and_then(|_| shared::rpc_request(context, &operation, self.shared_route_bytes()?))
             .map(|_| egress_gate_request(&context.io, cellar_logic::Channel::Service));
+        let gate = match prepared {
+            Ok(gate) => gate,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         let fetcher = self.clone();
         let context = context.clone();
-        Box::pin(async move {
-            let gate = prepared?;
+        shared::call(&context.clone(), signal.as_ref(), move |limit| async move {
             let (reply, receive) = oneshot::channel();
             let entry = fetcher.entrypoint.unwrap_or(crate::WorkerFetchEntrypoint {
                 name: "default".into(),
@@ -225,7 +287,9 @@ impl Fetcher {
             )
             .await
             .map_err(anyhow::Error::msg)?;
-            context.check_turn()?;
+            if let Some(limit) = limit {
+                anyhow::ensure!(bytes.len() <= limit, consensus::CommandFailure::Overloaded);
+            }
             Ok(bytes)
         })
     }
@@ -241,7 +305,7 @@ impl Fetcher {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.rpc(context, operation);
+        let call = self.rpc_scoped(context, operation, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "a service RPC caller abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()),result=call=>result,
@@ -258,7 +322,7 @@ impl Fetcher {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.fetch(context, request);
+        let call = self.fetch_scoped(context, request, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "a service caller abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()),result=call=>result,
@@ -282,7 +346,7 @@ pub(super) fn body_guard(
 
 impl Context {
     pub fn service(&self, name: &str) -> Result<Fetcher> {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         let (_, script, entrypoint) = self
             .worker_config
             .services
@@ -290,7 +354,7 @@ impl Context {
             .find(|(binding, _, _)| binding == name)
             .ok_or_else(|| anyhow!("no service binding named {name}"))?;
         Ok(Fetcher {
-            generation: self.generation,
+            generation: self.service_generation()?,
             script: script.clone(),
             loaded: None,
             host: Arc::downgrade(self.io.host_services()),
@@ -302,6 +366,25 @@ impl Context {
                     props: Vec::new(),
                 }),
         })
+    }
+
+    /// The deployment generation that serves this invocation's service calls.
+    /// A shared invocation resolves it from its class and source schema.
+    pub(crate) fn service_generation(&self) -> Result<crate::generation::GenerationId> {
+        if self.raft_storage.is_none() {
+            return Ok(self.generation);
+        }
+        self.io.host_services().raft_service_generation(
+            &self.worker_config.script_name,
+            &self
+                .identity
+                .as_ref()
+                .ok_or(consensus::CommandFailure::Unavailable)?
+                .class,
+            crate::storage::capture_raft_dispatch()?
+                .ok_or(consensus::CommandFailure::Unavailable)?
+                .source_schema()?,
+        )
     }
 
     pub fn exported_entrypoint(&self, name: impl Into<String>) -> Result<Fetcher> {
@@ -371,12 +454,51 @@ impl Context {
 
     /// Perform SDK outbound HTTP through this worker's configured authority.
     /// This policy does not sandbox arbitrary Rust network access.
-    pub fn fetch(&self, mut request: super::http::OutboundRequest) -> HandlerFuture<HttpResponse> {
+    ///
+    /// On a shared group a streamed request body is read inside the
+    /// invocation, within the source checkpoint bound and the original
+    /// deadline, before the call proves its source.
+    pub fn fetch(&self, request: super::http::OutboundRequest) -> HandlerFuture<HttpResponse> {
+        self.fetch_scoped(request, None)
+    }
+
+    fn fetch_scoped(
+        &self,
+        mut request: super::http::OutboundRequest,
+        signal: Option<cellar_native::web::AbortSignal>,
+    ) -> HandlerFuture<HttpResponse> {
+        if self.raft_storage.is_some() && matches!(request.body, Some(RequestBody::Stream(_))) {
+            let prepared = (|| -> Result<_> {
+                self.check_binding_turn()?;
+                request.method = super::http::normalize_method(&request.method)?;
+                let limit =
+                    shared::body_budget(self, &request.method, &request.url, &request.headers, 0)?;
+                let body = request
+                    .body
+                    .take()
+                    .ok_or(consensus::CommandFailure::UnsupportedCapability)?;
+                Ok((body, limit))
+            })();
+            let context = self.clone();
+            return Box::pin(async move {
+                let (body, limit) = prepared?;
+                request.body = Some(super::http::materialize(&context, body, limit).await?);
+                context.fetch_scoped(request, signal).await
+            });
+        }
         let prepared = (|| -> Result<_> {
-            self.check_turn()?;
+            self.check_binding_turn()?;
             request.method = super::http::normalize_method(&request.method)?;
             self.io.charge_subrequest().map_err(anyhow::Error::msg)?;
             anyhow::ensure!(self.worker_config.egress != EgressPolicy::Deny, "{DENIED}");
+            shared::request(
+                self,
+                &request.method,
+                &request.url,
+                &request.headers,
+                request.body.as_ref(),
+                0,
+            )?;
             let guard = body_guard(self, request.body.as_ref())?;
             Ok((
                 guard,
@@ -399,10 +521,11 @@ impl Context {
                 },
                 guard,
                 gate,
+                signal,
             );
         }
         let context = self.clone();
-        Box::pin(async move {
+        shared::call(&context.clone(), signal.as_ref(), move |limit| async move {
             let (_, cancel, mut cancellation) = begin_call_cancellation();
             let result = match context.worker_config.egress.clone() {
                 EgressPolicy::Broker(broker) => {
@@ -441,7 +564,6 @@ impl Context {
                     )
                     .await
                     .map_err(anyhow::Error::msg)?;
-                    context.check_turn()?;
                     head.into_http().map_err(anyhow::Error::msg)
                 }
                 EgressPolicy::Deny => {
@@ -449,8 +571,7 @@ impl Context {
                 }
             };
             cancellation.disarm();
-            context.check_turn()?;
-            result
+            super::http::buffer(result?, limit).await
         })
     }
 
@@ -462,7 +583,9 @@ impl Context {
         if let Err(reason) = signal.throw_if_aborted() {
             return Box::pin(async move { Err(reason.into()) });
         }
-        let call = self.fetch(request);
+        // On a shared group the owned I/O also observes the signal, so an
+        // abort ends a call whose writer is parked.
+        let call = self.fetch_scoped(request, Some(signal.clone()));
         Box::pin(async move {
             crate::asyncrt::select_biased! { "an outbound caller abort wins an undelivered reply";
                 reason=signal.cancelled()=>Err(reason.into()),result=call=>result,

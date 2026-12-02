@@ -17,13 +17,12 @@ It always requests an increment of three, regardless of prompt text.
 Use Node 24+ and the repository Rust toolchain on macOS or Linux:
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-<checkout-name>"
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/pi-agent --ignore-scripts
 npm run --prefix examples/pi-agent build
 npm test --prefix examples/pi-agent
 cargo build --locked -p cellar-javascript --no-default-features --features node --bin cellar-pi-agent-example
-CELLAR_PI_HOST="$CARGO_TARGET_DIR/debug/cellar-pi-agent-example" npm run --prefix examples/pi-agent test:e2e
+CELLAR_PI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-pi-agent-example" npm run --prefix examples/pi-agent test:e2e
 ```
 
 For local development, choose fresh writable locations for the development
@@ -40,7 +39,7 @@ export CELLAR_TEST_DATA_DIR="$PWD/.cellar/pi-demo-node"
 export CELLAR_DURABILITY=bucket
 export CELLAR_HANDLER_BUDGET_S=60
 mkdir -p .cellar
-"$CARGO_TARGET_DIR/debug/cellar-pi-agent-example" --listen 127.0.0.1:8080 --internal-listen 127.0.0.1:8081
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-pi-agent-example" --listen 127.0.0.1:8080 --internal-listen 127.0.0.1:8081
 ```
 
 Submit a task and poll its status:
@@ -69,7 +68,7 @@ provider token usage, saved decision replay, final answers and duplicate
 submission. Use a local environment file containing `OPENAI_API_KEY`:
 
 ```sh
-CELLAR_PI_HOST="$CARGO_TARGET_DIR/debug/cellar-pi-agent-example" \
+CELLAR_PI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-pi-agent-example" \
 CELLAR_PI_PROVIDER=openai CELLAR_PI_MODEL=gpt-4.1-mini CELLAR_PI_TEST_LIVE=1 \
   node --env-file=/path/to/openai.env examples/pi-agent/test/process.mjs
 ```
@@ -87,7 +86,7 @@ It defaults to OpenAI with `gpt-4.1-mini`; these calls incur provider charges.
 After the build steps above, start it from the repository root:
 
 ```sh
-CELLAR_PI_HOST="$CARGO_TARGET_DIR/debug/cellar-pi-agent-example" \
+CELLAR_PI_HOST="${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-pi-agent-example" \
   node --env-file=/path/to/openai.env examples/pi-agent/demo/launch.mjs
 ```
 

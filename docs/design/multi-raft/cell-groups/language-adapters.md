@@ -1,0 +1,756 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# JavaScript and Python cells on shared groups
+
+Purpose: Define how JavaScript and Python cells are declared, admitted, executed and qualified on shared-group Raft durability.
+
+Status: design for CG17-07 and formal cases 1, 10, 13 and 19, proposed on
+2026-12-01. The user accepted every recommendation the same day; see
+[Decisions](#decisions). Increments 1 to 3 are implemented; see
+[increment 1](#increment-1-status), [increment 2](#increment-2-status) and
+[increment 3](#increment-3-status). JavaScript and Python cells, including
+their paths of the [WebSocket design](websocket-sessions.md), run on shared
+groups. The
+[2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)
+schedules JavaScript cells after the work already started that day. No
+increment below qualifies a formal case or a complete primitive family.
+References are `path:line` at `main` revision `cc89421a0`. Statements marked
+*inferred* follow from reading the code and are not yet covered by a test.
+
+## Summary
+
+- **Gap.** Both language adapters implement only `Application` and `Cell`.
+  Neither overrides `Application::resolve_raft_class`, whose default refuses
+  with `UnsupportedFactory` (`crates/cellar/application/mod.rs:226-240`). The
+  host therefore never builds a Raft definition for a language class.
+- **Mechanism.** Each adapter composes a `Registry` that owns its shared
+  classes. `Registry::raft_cell` binds a factory that calls the adapter's
+  existing cell constructor, and the adapter delegates Raft resolution and
+  configuration admission to that Registry. No new `cellar` API is needed.
+- **Behavior.** Guest SDK operations already run inside the original native
+  invocation and call the Rust APIs that Rust cells call, so most of them
+  inherit shared-group behavior. The adapters add the declaration, a marker for
+  shared cells, a few refusals and a typed refusal code.
+- **Order.** The JavaScript WebSocket path comes first, on V8 and Node. Python
+  follows through the same increments.
+
+## Current state
+
+1. Neither adapter has a Raft hook. JavaScript implements `Application` at
+   `crates/cellar-javascript/application.rs:1028-1134`, and Python at
+   `crates/cellar-python/application.rs:686-790`. The JavaScript guide places
+   JavaScript-authored Raft commands outside the adapter's contract
+   (`crates/cellar-javascript/README.md:70-71`).
+2. `RaftClass::with_cell_factory` is `pub(in crate::application)`
+   (`crates/cellar/application/consensus/class.rs:1413-1429`). The public
+   `Registry::raft_cell` calls it (`crates/cellar/application/mod.rs:483-491`).
+   Its factory type, `Fn(Context, &CellIdentity) -> Result<Arc<dyn Cell>>`
+   (`mod.rs:279`), is the shape of both adapters' `create_cell`.
+3. A shared class serves only after configuration admission installs its
+   digest. See [configuration admission](#configuration-admission-and-the-route).
+4. Guest operations run in the original native invocation
+   (`crates/cellar-guest/README.md:52-55`) and call ordinary SDK methods
+   (`crates/cellar-guest/operations.rs:284-481`,
+   `crates/cellar-guest/transport.rs:302-617`). Those methods already branch on
+   a shared context, for example `WebSocketPair::new`
+   (`crates/cellar/application/websocket.rs:136-151`) and `Storage::sync`
+   (`crates/cellar/application/storage/mod.rs:796-806`).
+5. The coverage expander creates cell-group Raft cells only for the `native`
+   feature. `python` and `javascript` appear only in Fleet and bucket
+   compatibility cells (`tools/multi-raft/primitive_coverage.py:264-293`). As
+   written, CG-17 acceptance requires no language cell on a shared group.
+
+## Declaration
+
+A deployment declares a language shared class in two places: the compiled
+host, which is the Rust `main` that builds the adapter's `Source`, and the
+deployment configuration.
+
+### Compiled declaration
+
+The accepted adapter API (decision 1) adds one declaration per shared class.
+The class's events must already be registered:
+
+```rust
+// Accepted on 2026-12-01 and implemented in increment 1. Python's Source
+// takes the same declaration.
+let source = Source::new(include_str!("app.bundle.js"), "app.ts")
+    .events([EventKind::Fetch])
+    .cell_events("Room", [
+        EventKind::Fetch,
+        EventKind::Alarm,
+        EventKind::WebSocketMessage,
+        EventKind::WebSocketClose,
+    ])
+    .shared_cell("Room", SharedCell {
+        schema_version: 1,
+        schema_digest: ROOM_SCHEMA, // nonzero, owned by the application
+        initializer: include_str!("room.sql").into(),
+    })?;
+```
+
+The application owns `schema_version` and `schema_digest`, as it does with
+`RaftClass::new` (`class.rs:517-528`), and changes them when its SQL schema or
+stored formats change. Neither authorizes a migration (`class.rs:487-489`).
+Everything else is derived from registrations that the adapter already
+validates, so the Raft definition cannot disagree with the handlers.
+
+### Derived Raft definition
+
+The adapter makes these calls in this order:
+
+| Step | Registration | Raft definition | Reason |
+| --- | --- | --- | --- |
+| 1 | `shared_cell(class, …)` | `RaftClass::new(class, schema_version, contract digest)` | The [contract digest](#schema-identity-and-code-digest) binds the adapter |
+| 2 | Initializer SQL | `.initializer(sha256("cellar-language-initializer-1" ‖ sql), \|_, tx\| tx.execute_batch(sql))` | Enrollment requires an initializer (`crates/cellar/durability/raft/cell_groups/dispatch/enrollment.rs:208-210`). `CommandTransaction::execute_batch` is public (`crates/cellar/storage/sqlite/command.rs:73-77`). |
+| 3 | `EventKind::Fetch` | `.cell_fetch(sha256("cellar-language-cell-fetch-1"))` | Buffered fetch commands (`class.rs:1244-1259`) |
+| 4 | `EventKind::Alarm` or any WebSocket event | `.durable_callbacks()` | Alarms and session leases use this scheduler (`class.rs:1194-1208`, `1276-1281`) |
+| 5 | Any WebSocket event | `.cell_websockets()` | Shared sessions; needs steps 3 and 4 (`class.rs:1261-1294`) |
+| 6 | `Source::filesystem(class, policy)` | `.filesystem(policy)` | Installs durable callbacks only if step 4 did not; a second `durable_callbacks` call would refuse (`class.rs:680-698`, `1199-1205`) |
+| 7 | The class's factory | `Registry::raft_cell` | Binds the factory; the filesystem must precede it (`class.rs:689-691`) |
+| 8 | Typed RPC services and consumer contracts | `Registry::rpc_service`, `Registry::rpc_contract` | `configured_rpc` adds one command per method (`class.rs:1603-1632`); both catalogs keep the same codec limits |
+
+The adapter cannot read a class's capabilities back: `has_websockets` and
+`has_native_callbacks` are crate-private (`class.rs:1296`, `2132`). It derives
+every call from its own registrations instead. Any `RegistrationError` refuses
+runtime startup.
+
+### Schema identity and code digest
+
+`RaftClass::new` hashes the class name, version and supplied digest
+(`class.rs:607-652`). `bind_command_manifest` then folds in the initializer
+digest, every command digest, the filesystem policy, the fetch and WebSocket
+markers, the system commands and the admitted configuration digest
+(`class.rs:2453-2589`). Each namespace stores that schema digest, and
+`resolve_raft_namespace` compares it (`mod.rs:242-254`). It also binds images
+and archives (`crates/cellar/durability/raft/group_host/resources.rs:248-259`),
+so changing it requires a fresh namespace.
+
+The adapter passes a contract digest to `RaftClass::new`:
+
+```text
+sha256("cellar-language-shared-class-1"
+       ‖ backend         "javascript-v8" | "javascript-node" | "python"
+       ‖ bridge format   1, under the format-1 hard-cutover rule
+       ‖ schema_digest)
+```
+
+The backend term stops V8, Node and Python voters from serving one namespace
+together. Their runtime APIs differ, so a leader move between them could change
+which imports load. The event set needs no term of its own: each event maps to a
+command or system command that the manifest already binds.
+
+`Registry::raft_workflow` also binds compiled code. Its digest "must change
+with its code or replay contract" (`mod.rs:540-565`), because Workflow replays
+code across leaders. Ordinary shared cells replay nothing. The leader executes
+once, followers apply bytes (`class.rs:1194-1198`), and retries return receipts
+instead of rerunning code
+([shared execution](qualification.md#shared-execution-and-proof-contract)).
+
+Unlike Rust, the adapter can compute a code digest: the bundle bytes for V8,
+the packaged inventory hash for Node
+(`crates/cellar-javascript/runtime/node/package.rs:11-27`), and for Python the
+source, its distribution pins and the verified inventory
+(`crates/cellar-python/runtime/inventory.rs:14-21`). Decision 2 leaves that
+digest out of the voting identity for ordinary cells, as Rust cells do, and
+requires it for any future JavaScript or Python Workflow.
+
+### Initializer
+
+The initializer runs once per cell, in a private SQL transaction, under the
+framework callback guard (`class.rs:713-770`). It is synchronous and runs on a
+shared SQL worker, so it cannot call into a language runtime without blocking
+that worker. The accepted form (decision 3) is declarative: SQL text run
+with `execute_batch`, whose content digest is the initializer digest. The
+built-in Queue service already digests its schema text this way
+(`crates/cellar/application/consensus/native_services.rs:128-134`). A class
+without a schema declares empty SQL, because enrollment still needs an
+initializer.
+
+### Deployment configuration
+
+The deployment names the class in `do_classes` and its bindings, as it would
+for a Rust cell. Its namespace is provisioned in Raft mode with the configured
+class's schema digest, a minimum durability and an image storage form
+(`crates/cellar/durability/raft/catalog.rs:143-154`). Provisioning resolves that
+digest through the compiled application
+(`crates/cellar/node/native.rs:383-445`), and refuses when
+`supports_cell(class)` is true (`native.rs:436-439`). The composed adapter
+therefore reports Fleet classes only from `supports_cell`.
+
+### Declaration-time refusals
+
+`Source::validate` refuses these before the runtime starts:
+
+| Declaration | Reason |
+| --- | --- |
+| Any WebSocket event without `WebSocketClose` | Lease work calls the close callback for each lost session and requires `Output::Done` (`crates/cellar/application/consensus/native_cell.rs:1004-1043`). The adapter refuses an unregistered event (`crates/cellar-javascript/application.rs:545-548`), so a lost row would never be removed (*inferred*). |
+| `workers_lifetimes` or `workers_http_streams` on a Source with shared classes | Both run work through `Context::wait_until`, which refuses on a shared context outside Workflow turns (`mod.rs:1112-1121`; `crates/cellar-javascript/lifetime.rs:21-40`; `crates/cellar-guest/transport.rs:138-141`) |
+| Untyped `EventKind::CellRpc` on a shared class | A shared class declares each operation in advance (`class.rs:1221-1242`). A catch-all method has no equivalent. |
+| `WorkerRpc`, `Queue` or `Scheduled` handlers on a shared class | Application-level events; no command in the [derived definition](#derived-raft-definition) carries them to a cell |
+| Fleet and shared classes in one Source | A Registry holding a shared class admits every deployment in shared mode (`mod.rs:508-516`), and shared mode requires each class a deployment names to be a Raft cell class (`mod.rs:587-622`). The Fleet classes could never serve. |
+| Sandbox execution classes on a Source with shared classes | The adapters serve them through `Application::sandbox_executor`, not as Raft cell classes (`crates/cellar-javascript/application.rs:1029-1034`), so shared mode refuses them as it refuses Fleet classes |
+| A class name that `RaftClass::new` refuses | Reserved names and invalid scopes (`class.rs:517-528`, `2619-2624`) |
+
+## Mechanism
+
+### Composed Registry (accepted)
+
+At runtime start, after `Source::validate`, the adapter builds one `Registry`:
+
+```rust
+// Sketch of `crates/cellar-guest/shared.rs` and the adapters' constructors.
+// `Proxy` holds the existing runtime, Source and session registry, so the
+// Registry and its factories form no reference cycle.
+let mut registry = Registry::new({
+    let proxy = proxy.clone();
+    // Raft Queue consumers and cron call the application handler.
+    move |context, invocation| proxy.clone().invoke(context, invocation)
+});
+for (class, shared) in source.shared_classes() {
+    let proxy = proxy.clone();
+    registry = registry.raft_cell(
+        shared.definition(class, backend)?,
+        move |context, identity| proxy.create_shared_cell(context, identity),
+    )?;
+}
+// Mirror the typed RPC services of shared classes and every consumer contract.
+```
+
+`create_shared_cell` is today's `create_cell`, except that it marks the cell
+as shared. Its invocations use that marker to refuse the operations listed
+under [other bridge APIs](#other-bridge-apis). Language constructors take no
+SDK context (`crates/cellar-javascript/README.md:138-139`), so the constructor
+critical sections that `Factory::create` records stay empty
+(`native_cell.rs:44-53`).
+
+The adapter's `Application` implementation routes each hook:
+
+| Hook | Composed behavior |
+| --- | --- |
+| `uses_raft_primitives` | `Application::uses_raft_primitives(&registry)`. Call the trait method; the inherent method of the same name is private (`mod.rs:508`). |
+| `raft_event_definitions`, `resolve_raft_class` | Delegated. `resolve_raft_namespace` keeps its default, which calls `resolve_raft_class` (`mod.rs:242-254`). |
+| `validate_configuration`, `validate_deployment` | The adapter's checks (`crates/cellar-javascript/application.rs:1040-1066`), extended to accept shared classes, then the Registry's, which install the configuration |
+| `supports_cell`, `create_cell` | Fleet classes only. The native worker refuses Fleet execution of a class that resolves to a Raft definition (`crates/cellar/runtime/workers/native/mod.rs:958-968`). |
+| `rpc_catalog` | The Source's catalog, which the mirror copies |
+| `invoke` | Unchanged; stateless invocations stay on the native worker |
+
+The core already composes applications this way. The container supervision
+wrapper delegates every hook, including `uses_raft_primitives` and
+`raft_event_definitions`
+(`crates/cellar/application/container_supervision/registry.rs:248-330`).
+`AxumApplication` delegated configuration and Raft resolution, but not
+`uses_raft_primitives` (`crates/cellar-axum/application.rs:61-131`); increment
+2 adds that delegation (see [risks](#risks)).
+
+The composition is sound because the factory signature, admission, digests,
+built-in services and cron all run on the Registry's own code paths. Its
+caveats are those the table handles: delegate `uses_raft_primitives`, mirror the
+RPC catalog, forward Queue and cron batches, keep `supports_cell` for Fleet
+classes and avoid reference cycles.
+
+### New public binding API (not chosen)
+
+The alternative exposes enough of `cellar` for an adapter to build its own
+definitions: a public cell factory on `RaftClass` and public configuration
+admission (`AdmittedCellConfiguration` and `configured_rpc`). A larger variant
+moves admission out of `Registry` into the host, so that every `Application`
+that declares Raft classes is admitted the same way.
+
+| Concern | Composed Registry | New public API |
+| --- | --- | --- |
+| New `cellar` API | None | Factory binding and admission types become public contracts |
+| Admission policy | One path, `Registry::prepare_raft` (`mod.rs:569-684`) | The adapter repeats the shared-mode class checks, built-in services, cron and installation, or the host takes them over |
+| Built-in SQL, KV, Queue and Workflow services and cron | Reused (`mod.rs:646-680`, `750-781`) | Exposed or duplicated |
+| Partial delegation, such as Axum's | Unchanged | Host-owned admission would remove it |
+| Size | Two adapter changes | A cross-cutting core change |
+
+Decision, accepted on 2026-12-01: compose a Registry. Reconsider host-owned
+admission only if a third adapter needs the same delegation.
+
+### Configuration admission and the route
+
+1. The host constructs the application and calls `validate_deployment`
+   (`crates/cellar/node/native.rs:530-546`), or `validate_configuration` when
+   it provisions a namespace (`native.rs:396-435`).
+2. `prepare_raft` requires every class the deployment names, apart from
+   built-in services, to be a Raft cell class with a factory
+   (`mod.rs:587-622`). It builds an `AdmittedCellConfiguration` from the
+   options, services and assets, and takes its digest (`mod.rs:631-640`). Each
+   class is then configured: `configured_rpc` adds the generated RPC commands,
+   and `configured_cell` rebinds the factory with the configuration
+   (`class.rs:1557-1632`). The resulting `NativeCellFactory` holds
+   `configuration: Some(digest)` (`native_cell.rs:398-554`). Built-in services
+   are added (`mod.rs:646-680`), and the result is installed once
+   (`mod.rs:686-700`, `792-795`).
+3. `resolve_raft_class` now returns configured classes (`mod.rs:799-820`). The
+   native worker requires native ingress and the configuration digest for each
+   Raft cell class, and records the digest for stateless routing
+   (`crates/cellar/runtime/workers/native/mod.rs:245-264`;
+   `crates/cellar/application/consensus/native_ingress.rs:82-88`).
+4. The digest becomes the cell's `route` (`native_cell.rs:923-933`). A dialed
+   session refuses without it
+   (`crates/cellar/application/websocket_shared.rs:489-493`). Since #255, a
+   prober `Lease` wake also returns without effect when the route is missing
+   (`crates/cellar/application/websocket_shared/prober.rs:229-240` at
+   `61cbc1aee`).
+5. The schema digest binds the configuration digest (`class.rs:2535-2543`), so
+   one namespace serves one admitted configuration.
+
+Without delegated admission, `resolve_raft_class` returns the unconfigured
+class (`mod.rs:808-810`), and the native worker refuses it with
+`ContractMismatch`.
+
+The Registry installs one configuration and refuses a different digest
+(`mod.rs:686-700`). The adapters' host examples return the same application
+from every factory call (`crates/cellar-javascript/README.md:283-289`), so a
+language host pins its deployment until restart. Raft-enabled daemons already
+do (`crates/cellar/node/native.rs:122-123`).
+
+## API mapping
+
+The tables name each API as JavaScript, then Python where it differs. Rust
+behavior and its owning design are authoritative; this section records how the
+bridges reach it.
+
+### WebSockets
+
+A WebSocket class needs `cell_fetch`, `durable_callbacks` and
+`cell_websockets`, all derived from its events. Behavior follows the
+[session design](websocket-sessions.md).
+
+| API | Guest operation | Shared-group behavior |
+| --- | --- | --- |
+| `ctx.websocketPair()`; `ctx.websocket_pair()` | `websocket.pair` | Allocates a shared session id. Without `cell_websockets` it refuses with `UnsupportedCapability` (`websocket.rs:136-151`; `websocket_shared.rs:102-112`, `132-142`). |
+| `socket.accept({hibernating: true, tags})`; `accept(hibernating=True, tags=…)` | `websocket.accept` | Stages the session row, naming the ingress owner. Allowed only in an upgrade fetch (`websocket.rs:355-362`; `websocket_shared.rs:157-189`). |
+| `socket.accept()`, `accept({polled: true})`; `accept()` | `websocket.accept` | Refuses with `UnsupportedCapability`: activation-pinned and polled endpoints (`websocket.rs:252-262`, `307-352`). Both facades default to `hibernating: false` (`crates/cellar-javascript/runtime/runner.js:1516-1523`; `crates/cellar-python/python/cellar.py:261-262`). |
+| Return `webSocketResponse(socket)`; `WebSocketResponse(socket)` | Completion `{websocket}` | A 101 receipt holding the session id and headers (`transport.rs:279-290`; `websocket.rs:591-610`; `native_fetch.rs:167-180`) |
+| `webSocketResponse(socket, {run})`; `WebSocketResponse(socket, run=…)` | `response.upgrade`, `websocket.next` | Refuses. `next` refuses with `UnsupportedCapability` (`websocket.rs:531-535`), and the early head reaches `wait_until`, which refuses (`transport.rs:147-156`). The marker should refuse `response.upgrade` itself. |
+| `socket.send(data)`, `socket.close(code, reason)` | `websocket.send`, `websocket.close` | Staged, then released only after the invocation's proof. At most 512 KiB per invocation; more refuses with `Overloaded` (`websocket.rs:398-435`; `websocket_shared.rs:191-208`). |
+| `setAttachment`, `getAttachment`; `set_attachment`, `get_attachment` | `websocket.attachment.*` | The replicated row, at most 16 KiB, in the invocation's transaction (`websocket.rs:437-462`) |
+| `socket.tags()` | `websocket.tags` | Read from the replicated row (`websocket.rs:464-479`) |
+| `ctx.websockets(tag)`, `ctx.websocket(id)` | `websocket.list` | Live rows, wherever their owners are (`websocket.rs:960-995`) |
+| `setWebSocketAutoResponse`, `getWebSocketAutoResponse`; snake case in Python | `websocket.auto_response*` | The replicated pair (`websocket.rs:1012-1046`; `websocket_shared.rs:225-255`) |
+| `socket.autoResponseTimestamp()` | `websocket.auto_response_timestamp` | The owner's reported value (`websocket_shared.rs:257-270`) |
+| `ctx.connectWebSocket(url, protocols)`; `connect_websocket` | `websocket.connect` | Proves the invocation's writes, then dials from the leader process, which owns the session. Needs the route (`websocket.rs:858-873`; `websocket_shared.rs:482-498`). |
+| `ctx.acceptWebSocket(response)`; `accept_websocket(response)` | `websocket.from_response` | Refuses with `UnsupportedCapability` (`websocket.rs:643-648`) |
+| `websocket_open`, `websocket_message`, `websocket_close` handlers | Framework commands | Run on the cell's current leader (`native_cell.rs:893-922`) |
+| A stateless handler returning `ctx.cell(b, n).fetchStream(req)`; `fetch_stream` | `cell.fetch_stream`, `{forward}` | Forwards the upgrade. The stateless handler is not a shared context, and the retained response keeps its upgrade (`transport.rs:249-271`, `338-360`). `cell.fetch` refuses upgrades (`crates/cellar-guest/values.rs:113-116`). |
+
+### Storage, SQL and KV
+
+| API | Guest operation | Shared-group behavior |
+| --- | --- | --- |
+| `ctx.storage.read`; `read`, `read_many`, `initial_storage` | `storage.read`, `storage.read_many` | Reads the private image (`storage/mod.rs:695-697`) |
+| `ctx.storage.apply(batch)` | `storage.apply` | One synchronous private transaction with checks, puts, deletes and an optional alarm (`crates/cellar-guest/storage.rs:87-133`). Alarms need durable callbacks (`storage/mod.rs:300-313`). |
+| `ctx.storage.sync()` | `storage.sync` | An owned checkpoint at the namespace minimum (`storage/mod.rs:796-806`) |
+| `ctx.storage.sql(sql, params)` | `storage.sql` | SQL on the private image (`storage/mod.rs:809-811`) |
+| `ctx.storage.getAlarm()` | `alarm.get` | The replicated alarm (`storage/mod.rs:836-842`) |
+| `ctx.fs` | `filesystem.*` | The policy declared on the Raft class (`class.rs:680-698`). Family qualification belongs to case 27. |
+| `ctx.kv(binding)`, `ctx.sql(binding)` | `kv.*`, `sql.query` | The Raft KV and SQL services, when declared (`crates/cellar-guest/operations.rs:364-427`; `mod.rs:646-657`; [named bindings](named-bindings.md)) |
+
+### Fetch, cell calls and RPC
+
+| API | Guest operation | Shared-group behavior |
+| --- | --- | --- |
+| A buffered fetch handler | `cell_fetch` command | The response is part of the receipt. The result limit bounds its size, 64 KiB by default (`crates/cellar/durability/raft/execution/mod.rs:81`), rather than the bridge's 1 MiB `max_body_bytes`. A larger body fails with `Overloaded`. |
+| `sseResponse`, `streamResponse`; `StreamingResponse` | `response.start`, `response.write` | Refuses today: receipts carry buffered bodies only (`native_fetch.rs:182-189`; `crates/cellar/application/http/mod.rs:209-218`). By user decision on 2026-12-01, auxiliary increment 2 drains a streamed response before the receipt, within the result bound and original deadline; SSE stays a follow-up ([audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)). The bridges benefit only if a shared cell's producer stays inside the invocation. Today the guest transport publishes the head early and hands the producer to `wait_until_byte_stream` (`transport.rs:147-156`, `445-464`). |
+| `ctx.fetchStream(req)`; `fetch_stream` | `http.fetch_stream` | Outbound I/O after the invocation's source checkpoint ([shared execution facts](auxiliary-apis.md#shared-execution-facts)). Read the body inside the invocation; returning it is a streamed response. |
+| `ctx.cell(b, n).fetch(req)` | `cell.fetch` | A shared binding call (`crates/cellar/application/cells.rs:108-131`) |
+| Generated typed RPC clients | `cell.call` | A binding call within the parent's deadline (`crates/cellar/application/rpc/budget.rs:22-37`) |
+| Typed RPC provider methods | `Invocation::CellRpc` | One generated command per method, checked against the mirrored catalog (`class.rs:1603-1632`; `crates/cellar-javascript/application.rs:460-481`) |
+
+### Alarms, queues and cron
+
+| API | Shared-group behavior |
+| --- | --- |
+| Cell `alarm` handler | Durable callback work. The claim is proven before the handler runs, delivery is at least once, and failures back off (`native_cell.rs:609-666`, `1052-1150`). |
+| `ctx.queue(b).send`; `queue(b).send` | The Raft Queue service, when declared (`operations.rs:428-439`; `mod.rs:658-663`) |
+| Application `queue(batch, ctx)` and `settle` | Raft Queue consumers call the Registry's application handler (`native_services.rs:121-170`), which forwards to the adapter |
+| Application `scheduled` and `noRetry` | Raft cron calls the same handler (`mod.rs:750-781`) |
+
+An application without shared cells that uses Raft SQL, KV, Queue or cron from
+stateless handlers would declare the equivalent of `Registry::raft_primitives`
+(`mod.rs:493-506`). This is part of decision 1.
+
+### Other bridge APIs
+
+These refuse on shared cells. The shared marker lets the adapter refuse them
+with `UnsupportedCapability` before any effect:
+
+| API | Reason |
+| --- | --- |
+| The Workers profile: `workers.callback.*`, `workers.rpc*`, `workers.r2.*`, `workers.container.*` and result-session delegates | Built on `wait_until` and Fleet lifetimes. `workers.callback.begin` schedules the block or transaction before it calls `wait_until` (`crates/cellar-javascript/callbacks/mod.rs:189-193`), so on a shared context the joined work already exists when the call fails. The synchronous pump blocks its polling thread inside `transaction_sync` for up to `turn_timeout` (`crates/cellar-javascript/callbacks/synchronous.rs:142-158`); on a shared group, that thread is a shared SQL worker. |
+| `ctx.container`, `ctx.sandboxes` | The adapter-level provider has no shared-group design. The Registry refuses deployment containers in shared mode (`mod.rs:729-742`). |
+| Untyped cell RPC and capability-bearing RPC values | Leased capabilities need their own session adapter (`class.rs:1221-1222`) |
+
+Variables, the clock and other stateless reads work unchanged.
+
+### Typed refusal envelope
+
+Rust refuses these APIs with `CommandFailure::UnsupportedCapability`, but the
+guest envelope has no case for `CommandFailure`. It reports an unrecognized
+error as `HostError/unknown` for a known read and `Ambiguous/unknown` otherwise
+(`crates/cellar-guest/failure.rs:182-199`). A refused `websocket.accept`
+therefore reaches the application as an ambiguous mutation.
+
+Decision 4 adopts a fixed mapping. A native `UnsupportedCapability` from an
+invocation-local operation (`websocket.*`, `response.*`, `storage.*`,
+`alarm.*` and `request.body.*`) becomes its own code with outcome
+`not_committed`, as does `Overloaded` from WebSocket session allocation and
+staging (`websocket.pair`, `websocket.send` and `websocket.close`). Every other
+failure of a dial or a checkpoint keeps its classification, because they can
+fail after their effect began; their `UnsupportedCapability` refusals come
+before it (`websocket.rs:858-867`; `websocket_shared.rs:489-493`;
+`crates/cellar/application/storage/transaction.rs:417-423`). Binding
+operations keep their classification too, because a child's refusal can
+follow committed work. Adapter refusals of the operations in
+[other bridge APIs](#other-bridge-apis) use a dedicated marker that always
+reports `UnsupportedCapability/not_committed`. A dial from a class that does
+not handle `websocket_open` refuses the same way, because the dialed session's
+first event is an open
+([cell-dialed sessions](websocket-sessions.md#cell-dialed-sessions)).
+
+## Execution model
+
+**Leader and followers.** Only the leader's process runs V8, Node or CPython for
+a shared command. Followers apply the committed image and never run callbacks
+(`class.rs:1194-1198`). Every voter still needs the same compiled declaration,
+for the schema digest, and a running runtime, because any voter can become
+leader. One engine thread or event loop per process serves every cell that the
+process leads (`crates/cellar-javascript/README.md:50`;
+`crates/cellar-python/python/runner.py:3`).
+
+**Polling.** A language invocation is a Rust future, the adapter's `run_inner`,
+which the shared SQL owner polls inside the command's turn
+(`crates/cellar/durability/raft/execution/cell_rpc.rs:131-151`). The runtime
+runs on its own thread. The Rust side sends it messages with non-blocking
+`try_send` (`crates/cellar-javascript/runtime/mod.rs:209-211`, `239-262`;
+`crates/cellar-python/runtime/mod.rs:302-335`), so the asynchronous bridge never
+waits for guest code on a shared SQL worker. The Workers synchronous pump does
+wait, which is one reason it refuses.
+
+**Writer parking.** An invocation holds the cell writer while it runs. It can
+park only after a proven checkpoint, with no unproven private writes and no open
+transaction, and only when every active framework task is proven external I/O
+(`cell_rpc.rs:93-97`; `crates/cellar/storage/sqlite/command.rs:362-393`;
+`storage/mod.rs:71-77`). A language invocation waiting for its runtime has no
+framework task. Before its first proven checkpoint, it keeps the writer while
+guest code computes. After that checkpoint it is parkable, and the SQL owner
+parks it when no wake is pending
+(`crates/cellar/durability/raft/host_sql/cell_groups/suspended_rpc.rs:1029-1035`;
+`rpc_resume.rs:20-47`). Another invocation of the same cell may then commit,
+and later Storage calls read the latest committed image
+([cursor ownership](qualification.md#storage-sql-cursor-ownership)). A
+read-modify-write across `sync()` therefore needs a checked batch, which refuses
+with `Conflict/not_committed`. Rust cells follow the same rule: a proven SDK
+wait releases their writer too
+([shared execution](qualification.md#shared-execution-and-proof-contract)).
+
+**Framework tasks.** The bridge's pending operations belong to the root future
+and are not framework tasks. The Rust APIs those operations call may schedule
+framework tasks: binding and HTTP I/O enter through `RaftDispatch` after the
+source checkpoint, and `Storage::transaction` and `block_concurrency_while` run
+as [joined work](auxiliary-apis.md#increment-1-joined-invocation-work). These
+tasks join before the receipt even when the bridge drops its future, and a
+failed task fails the command.
+
+**No guest code in replicated SQL callbacks.** `storage.apply` and
+`storage.sql` execute marshalled values in Rust, and the initializer is
+declarative SQL. SDK network effects happen only after the source proof.
+Guest-native I/O bypasses these gates: Node's network and file APIs, and
+Python's sockets, are outside Cellar's guarantees
+(`crates/cellar-javascript/README.md:239-241`). On a shared group, such I/O can
+reveal private writes that never commit, for example from a leader whose term
+ends.
+
+**Deadlines.** A shared command keeps its original deadline, which the SQL owner
+checks before polling a suspended invocation (`suspended_rpc.rs:869-873`).
+Expiry ends the command and drops the root future. The bridge's `Lifetime` then
+revokes the invocation's authority
+(`crates/cellar-javascript/application.rs:550-553`, `1019-1026`), and pending
+guest promises settle with `ContextExpired/unknown`
+(`crates/cellar-javascript/README.md:492-498`). The V8 turn budget and the Node
+heartbeat bound liveness, not request time
+(`crates/cellar-javascript/README.md:567-571`). Typed RPC budgets derive from
+the parent's deadline (`budget.rs:22-37`).
+
+**Cancellation and leader loss.** A stale fence aborts staged WebSocket output
+and closes the targeted sessions with 1012
+([two-phase delivery](websocket-sessions.md#outbound-frames-two-phase-delivery)).
+Committed checkpoints survive, an unfinished receipt stays ambiguous, and retry
+admission never reruns the factory or handler
+([shared execution](qualification.md#shared-execution-and-proof-contract)).
+Guest code that keeps running after revocation can no longer call the SDK.
+
+**Joined shutdown.** JavaScript bootstrap returns from its host closure, after
+the node and its Raft owners have joined, and only then stops and joins the
+engine (`crates/cellar-javascript/runtime/mod.rs:497-527`). Python's runner
+keeps the interpreter serving until the host thread finishes, then joins that
+thread (`crates/cellar-python/runtime/mod.rs:686-723`). In both adapters, the
+runtime outlives every shared owner that can poll it.
+
+**Capacity.** The JavaScript adapter refuses a full invocation budget with an
+untyped error (`crates/cellar-javascript/application.rs:416-421`), and Python
+returns `ApplicationOverloaded` (`crates/cellar-python/application.rs:368-380`).
+Either refusal fails a command that has already entered. JavaScript should
+adopt `ApplicationOverloaded`; whether shared ingress maps it to 503 is
+unverified. The JavaScript limits of 64 invocations and 4,096 retained objects
+(`crates/cellar-javascript/README.md:556`) must be sized against the number of
+cells a process leads.
+
+## Increments
+
+Increments 1 to 5 land with owning unit tests and native RF3 tests in both image
+forms and both minima. None qualifies a formal case.
+
+1. **Declaration and admission.** The `SharedCell` declaration for V8, Node and
+   Python; the composed Registry, its factories and full delegation; the RPC
+   catalog mirror and the forwarded application handler; the shared marker,
+   declaration-time refusals and the typed refusal envelope. Tests check the
+   derived manifests and digests, configured admission, provisioning through
+   `namespace_class`, and a JavaScript counter cell that uses storage, `sync`
+   and an alarm through native ingress across a leader move.
+2. **JavaScript WebSocket path.** The streaming example's `Room` as a shared
+   class, on V8 and Node, through native ingress and through the Axum
+   `CellarService` ingress. The scenario follows
+   `shared_group_websocket_sessions_survive_leader_moves` and its Axum variant
+   (`crates/cellar/tests/native_cell_groups_primitives.rs:438-455`): upgrades on
+   any node, attachments, tags and auto-responses, frames across leader moves
+   and leader loss, owner loss with 1006 close callbacks, a dialed session
+   across a leader move, and typed refusals of polled endpoints. The real
+   RustFS profile follows.
+3. **Python parity.** Increments 1 and 2 for Python, plus `cell_initial_reads`.
+4. **Bindings, RPC and services.** Typed RPC providers and clients, `cell.fetch`
+   and `fetchStream`, SQL, KV and Queue bindings, and Raft Queue consumers and
+   cron through the forwarded handler, in both languages.
+5. **Lifecycle.** Guest handlers held across deadline expiry, cancellation,
+   capacity saturation, leader loss and joined shutdown, as CG17-08 requires.
+   Measure parks and resumes per invocation (risk 1), and type JavaScript's
+   overload refusal.
+6. **Coverage and runner.** The requirement change chosen under decision 6,
+   language inventory entries, and JavaScript and Python application packages
+   for the [runner](primitive-runner.md#components), where the application is
+   the package that the native voter loads.
+
+### Increment 1 status
+
+Implemented on branch `claude/cg17-js-shared-cells`:
+
+- `crates/cellar-guest/shared.rs` derives each class's `RaftClass` from its
+  `SharedCell` and registered events, in the order of the
+  [derived definition](#derived-raft-definition), and composes the Registry
+  with the forwarded application handler and the mirrored RPC catalog. It also
+  names the operations that the shared marker refuses.
+- Both adapters take `Source::shared_cell`, refuse the
+  [declarations](#declaration-time-refusals) that shared groups cannot serve,
+  delegate the Raft hooks to the composed Registry, and mark each shared cell's
+  invocations. V8, Node and Python pass their own backend into the contract
+  digest.
+- `crates/cellar-guest/failure.rs` maps refusals as the
+  [typed refusal envelope](#typed-refusal-envelope) describes, and the Python
+  facade adds `cellar.UnsupportedCapability`.
+
+Tests: the `shared` unit tests in `cellar-guest` cover the derived
+definitions, digests, declaration refusals, configured admission and the RPC
+mirror. Each adapter's `application` tests cover registration and
+declaration-time refusals; V8's also cover Registry delegation and the public
+checks of managed provisioning (`crates/cellar/node/native.rs:383-445`).
+The native RF3 test `crates/cellar-javascript/tests/shared_cells.rs` runs a V8
+counter cell on three voters in one process, in both image forms and both
+minima: increments through every node's ingress, the declarative initializer, a
+typed refusal, and an alarm before and after a leader move.
+
+Not covered yet: the Node and Python runtimes on a shared group (their
+declarations share V8's checks; Python's RF3 is increment 3), a managed
+namespace provisioned by the native voter command, process loss and real
+RustFS.
+
+### Increment 2 status
+
+Implemented on branch `claude/cg17-js-websockets`:
+
+- `crates/cellar-javascript/tests/shared_websockets.rs` runs the streaming
+  example's `Room` as a shared class. As in the example, the stateless handler
+  forwards every room request, upgrades included, with `fetchStream`, and the
+  cell accepts hibernating, tagged sessions and proves each counted message
+  before its echo. The example's own host stays a Fleet host: a shared class
+  needs a Raft voter host, which increment 6 packages for the runner.
+- The scenario follows `crates/cellar/tests/support/cell_group_websocket.rs`.
+  Sessions upgrade through a follower's and the leader's ingress and use an
+  attachment, tags, an auto-response pair and broadcasts to local and remote
+  owners. `accept()` and `accept({polled: true})` refuse with
+  `UnsupportedCapability/not_committed`, and the cell dials an external
+  server. After a leader move, attachments, broadcasts, the pair, two renewal
+  rounds of auto-response times and the dialed session keep working. The test
+  then stops the leader's voter while it owns a session: frames continue under
+  the re-elected leader, the lost session receives its 1006 close callback,
+  and a reconnect lists only live sessions.
+- Variants: V8 and Node through native ingress, and V8 through an Axum router
+  that mounts `CellarService` (`Node::start_external`), each in both image
+  forms and both minima. The `rustfs_` variants of the two native ones form
+  the `javascript-websockets` suite of `tools/multi-raft/cell_groups.py`,
+  which now builds an adapter crate's test target.
+- `crates/cellar-javascript/tests/support/shared_cluster.rs` takes the class,
+  binding, variables, store and ingress, and stops voters.
+- `AxumApplication` delegates `uses_raft_primitives` and
+  `raft_event_definitions` ([risk 9](#risks)).
+
+Every variant passed in all four configurations, on the local store and on
+real RustFS; the
+[progress record](progress.md#cg-17-javascript-websocket-sessions-language-adapters-increment-2)
+has the runs. Not covered yet: process kills, owner partitions, Axum ingress
+on real RustFS, Python, and the CG17-08 lifecycle matrix.
+
+### Increment 3 status
+
+Implemented on branch `claude/cg17-python-shared-cells`:
+
+- Python reuses increment 1's declaration, refusals and typed errors
+  unchanged. Increment 3 qualifies them with CPython 3.14 and adds the Python
+  scenarios.
+- `crates/cellar-python/tests/shared_cells.rs` runs a Python `Counter` through
+  the shared counter scenario. Its increments use `cell_initial_reads`: the
+  adapter captures the declared keys in the command's turn on the leader, from
+  the cell's private image (`crates/cellar-python/read_batch.rs:27-35`), and a
+  checked write against that snapshot would refuse a stale capture. Its early
+  response head refuses with `UnsupportedCapability/not_committed`.
+- `crates/cellar-python/tests/shared_websockets.rs` runs a Python `Room`, the
+  streaming example's Python `Room` with the scenario's routes, through
+  increment 2's session scenario. The Python facade has no polled accept, so
+  the `Room` sends that operation directly.
+- CPython starts once per process (`crates/cellar-python/runtime/mod.rs:541`),
+  so both targets use `harness = false`, and one application serves each
+  configuration's cluster in turn: the four configurations share one admitted
+  deployment. `shared_websockets` follows libtest's command line for
+  `--list`, `--ignored` and exact selection, so its `rustfs_` case runs as the
+  `python-websockets` suite of `tools/multi-raft/cell_groups.py`.
+- The JavaScript tests and the Python tests share one scenario module each:
+  `tests/support/shared_counter.rs` and `tests/support/shared_sessions.rs` in
+  `cellar-javascript`.
+
+Not covered yet: Python through the Axum `CellarService` ingress, process
+kills, owner partitions and the CG17-08 lifecycle matrix.
+
+## Qualification
+
+- **Native RF3.** Three voters, two groups per node and at least two cells per
+  group (case 13), in materialized and extent images and Quorum and S3 minima,
+  with managed namespaces before unmanaged ones. Decision 7 places the harness:
+  V8 and CPython must stay out of the `cellar` crate's build, and the managed
+  fixture lives in that crate's tests.
+- **Real RustFS.** `rustfs_` variants that require isolated real RustFS, as the
+  Rust WebSocket tests have (`native_cell_groups_primitives.rs:450-455`).
+  Acceptance then runs on the runner's Docker platform. By user decision on
+  2026-12-01, qualification runs on the development Mac, one campaign at a
+  time ([audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)), so
+  language profiles queue behind the existing campaigns.
+- **JavaScript WebSocket path.** Increment 2's scenario on V8 and Node, through
+  native and Axum ingress, leader moves and leader process loss, in every image
+  form and minimum. Case 10 also needs the CG17-08 lifecycle matrix and a
+  complete ledger.
+- **Python parity.** The same scenarios with a Python `Room` and counter.
+- **Coverage-ledger entries.** No cell-group Raft cell exists for `python` or
+  `javascript` (`primitive_coverage.py:264-293`), and the current matrix has
+  4,872 cells. Nine inventory entries are reachable through the bridges: cell
+  storage, SQL and KV bindings, Queue, alarms and cron, filesystem, HTTP and
+  RPC, named bindings, and WebSockets. Expanding them with the current scenario
+  and axis rules on the `native` path adds 800 cells per language, 1,600 in
+  all. Limiting language cells to `retry`, `leader` and `shutdown` adds 432 per
+  language. Language cells need language symbols, such as `@cellar/sdk` and
+  `cellar` facade methods, because a JavaScript driver cannot exercise
+  Rust-only symbols like `Storage::sql_cursor`.
+
+## Risks
+
+1. **A park per guest step.** After a proven checkpoint, each gap in which
+   guest code computes between SDK calls is a parkable pending poll, so the
+   owner parks the writer and later resumes it. A handler that makes several
+   calls after `sync()` may pay a park and resume for each (*inferred*; measured
+   in increment 5). A Rust handler continues in the same poll after its
+   checkpoint.
+2. **Refusals read as ambiguous.** Typed Rust refusals reach applications as
+   `Ambiguous/unknown` today, so an application cannot tell a refused operation
+   from one that may have committed.
+3. **Response size.** Shared fetch bodies are bounded by the 64 KiB default
+   result limit, while the bridge advertises 1 MiB. Applications that pass on
+   Fleet can fail on shared groups.
+4. **Workers profile paths.** `workers.callback.begin` schedules joined work
+   before it is refused, and the synchronous pump blocks its polling thread.
+   Both must refuse before scheduling anything.
+5. **Missing close handlers.** A WebSocket class without `WebSocketClose` would
+   leave lost sessions in place (*inferred*). Declaration validation must
+   prevent it.
+6. **Guest-native I/O.** Node and Python I/O outside the SDK bypasses source
+   proofs and fences. In trusted runtimes, documentation is the only control.
+7. **Blast radius.** A runaway V8 turn terminates the isolate, and a blocked
+   Node worker stops the application
+   (`crates/cellar-javascript/README.md:567-571`). The voter process then
+   stops, and every group it leads changes leader. The V8 budget is wall
+   time: in increment 1's first RF3 run on a swapping host, a 100 ms stall
+   with 1.3 ms of engine CPU exceeded the default `turn_timeout` and stopped
+   the runtime. The RF3 test now uses 2 s, as the other native tests do.
+8. **Coverage.** Until decision 6's requirement change lands, CG-17 can be
+   accepted with no language cell on a shared group.
+9. **Sibling delegation.** `AxumApplication` did not delegate
+   `uses_raft_primitives`. Its default resolves the EventStream class
+   (`mod.rs:171-176`), so an Axum application whose delegate has shared cells
+   but owns no stream reported false. The flag routes stateless EventStream calls
+   (`native_ingress.rs:19-24`); the effect on such calls is *inferred*.
+   Increment 2 delegates `uses_raft_primitives` and `raft_event_definitions`,
+   with a unit test. The `CellarService` ingress that increment 2 qualifies
+   mounts a node's embedded ingress and does not wrap the application, so it
+   never depended on this delegation.
+
+## Decisions
+
+The user accepted every recommendation below on 2026-12-01. Each entry keeps
+the options that were considered.
+
+1. **Declaration surface.** Options: (a) an adapter `SharedCell` declaration
+   from which the adapter derives the Raft class, as above; (b) a caller-built
+   `RaftClass`, passed to the Source through a builder closure; (c) a new
+   `Application` hook in `cellar`. **Accepted: (a).** It is an adapter-crate
+   API, keeps the Raft class consistent with the registered handlers, and needs
+   no `cellar` change. (b) cannot check that consistency, because class
+   capabilities are crate-private. Each adapter composes an internal Registry;
+   no new `cellar` API is added.
+2. **Code digest.** Options: (a) bind the adapter contract only: backend,
+   bridge format, initializer and the commands derived from events; (b) also
+   bind the code digest, as `raft_workflow` does, so that every code change
+   needs a fresh namespace, since no schema change protocol exists (case 29).
+   **Accepted: (a) for ordinary cells.** A code change keeps its namespace, as
+   with Rust cells. Any future JavaScript or Python Workflow binds its code
+   digest, as in (b).
+3. **Initializer.** Options: (a) declarative SQL, digested by content; (b) a
+   Rust closure with an explicit digest, as `RaftClass::initializer` takes;
+   (c) a guest initializer. **Accepted: (a).** (c) is refused, because it would
+   block a shared SQL worker on the runtime.
+4. **Refusal codes.** **Accepted:** invocation-local `UnsupportedCapability`
+   and staging `Overloaded` are reported with their own codes and outcome
+   `not_committed`, in `cellar-guest`, `@cellar/sdk` and the Python facade.
+   This changes errors that existing applications observe.
+5. **Workers profile.** Options: refuse it on shared classes, or move callbacks
+   and lifetimes onto joined framework work. **Accepted: refuse** until the
+   Cloudflare profile has its own shared-group design.
+6. **Coverage scope.** Counts are for both languages together. Options: (a) new
+   language inventory entries with language symbols, on the full matrix: 1,600
+   cells; (b) the same entries on `retry`, `leader` and `shutdown` only: 864
+   cells; (c) language features stay in Fleet and bucket compatibility, and
+   shared-group language support is recorded as outside CG-17. **Accepted: the
+   hybrid, 1,184 cells:** (a) for WebSockets, cell storage, alarms and the
+   filesystem, where the bridge adds its own code, and (b) for the bindings it
+   only forwards. With one public path per language entry, the runner's default
+   batching makes each cell its own execution. At the runner's assumed three to
+   five minutes per execution ([capacity](primitive-runner.md#capacity)), 1,184
+   executions take about 59 to 99 hours on the single serial host.
+7. **RF3 harness.** Options: (a) a harness in the adapter crates, built on the
+   public node and Raft startup APIs, as `examples/raft-counter/main.rs` is;
+   (b) a shared test-support crate extracted from the managed fixture; (c) the
+   runner only. **Accepted: (a) for development, and (c) for acceptance.**
+8. **Bridge limits.** The adapter cannot see the Raft host's limits when it
+   validates a deployment, because `validate_shared_host` is crate-private
+   (`class.rs:1006-1115`). Options: (a) keep typed runtime refusals and
+   document the effective limits; (b) add a host hook that exposes those limits
+   to applications, which is a new public API. **Accepted: (a)**, with case 1's
+   deployment bounds tracked separately.

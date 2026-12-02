@@ -1,6 +1,7 @@
 //! Purpose-specific remote safe-ReadIndex RPC. Node trust alone never creates
 //! group authority; the receiver independently authorizes the rooted history.
 use super::inspections::{classify, Delivery, META_BYTES};
+use super::node_inspections::{InspectionStart, InspectionTarget};
 use super::snapshots::{read_bulk_head, Wire};
 use super::*;
 use crate::application::consensus::{CommandFailure, RaftCells};
@@ -54,7 +55,18 @@ impl RaftTransport {
         minimum_revision: u64,
         deadline: u64,
     ) -> Result<Delivery<Received>, InspectionError> {
-        self.begin_fleet_inspection(node, authorization, minimum_revision, deadline)
+        self.begin_fleet_inspection(node, authorization, false, minimum_revision, deadline)
+            .map_err(|error| classify(error, 0))
+    }
+
+    pub(crate) fn inspect_fleet_partition(
+        &self,
+        node: NodeId,
+        authorization: &FleetGroupAuthorization,
+        minimum_revision: u64,
+        deadline: u64,
+    ) -> Result<Delivery<Received>, InspectionError> {
+        self.begin_fleet_inspection(node, authorization, true, minimum_revision, deadline)
             .map_err(|error| classify(error, 0))
     }
 
@@ -62,6 +74,7 @@ impl RaftTransport {
         &self,
         node: NodeId,
         authorization: &FleetGroupAuthorization,
+        partition: bool,
         minimum_revision: u64,
         deadline: u64,
     ) -> Result<Delivery<Received>, TransportError> {
@@ -70,15 +83,17 @@ impl RaftTransport {
         if deadline <= now || deadline - now > 60_000 {
             return Err(TransportError::Timeout);
         }
-        let (peer, route, peer_budget) = state.node_metadata_route(node, minimum_revision)?;
-        let history = History::new(authorization);
-        validate_history_route(&route, &history)?;
-        let epoch = state.seed_peer_epoch(&peer)?;
-        let node = state
+        let history = if partition {
+            History::for_partition(authorization)
+        } else {
+            History::new(authorization)
+        };
+        let start = state.start_node_inspection(node, minimum_revision)?;
+        if let InspectionStart::Bound(target) = &start {
+            validate_history_route(&target.route, &history)?;
+        }
+        let node_memory = state
             .inspection_metadata
-            .acquire(META_BYTES)
-            .ok_or(TransportError::Overloaded)?;
-        let peer_bytes = peer_budget
             .acquire(META_BYTES)
             .ok_or(TransportError::Overloaded)?;
         let nonce = state
@@ -91,36 +106,46 @@ impl RaftTransport {
         let operation = state.clone();
         state.spawn(async move {
             let stage = Arc::new(AtomicU8::new(0));
-            let io = Box::pin(operation.fleet_inspection_exchange(
-                &peer,
-                &route,
-                &history,
-                nonce,
-                deadline,
-                stage.clone(),
-            ));
-            let result = if *cancelled.borrow() {
-                Err(TransportError::Closed)
-            } else {
+            let result = async {
+                if *cancelled.borrow() {
+                    return Err(TransportError::Closed);
+                }
+                // Discover only the physical endpoint of the current enrolled
+                // boot. The receiver independently authorizes the rooted
+                // history and obtains fresh quorum proof. This eager owner
+                // retains the original deadline, quota and cancellation.
+                let resolve = operation.resolve_node_inspection_target(
+                    start, node, minimum_revision, deadline,
+                );
+                let target = crate::asyncrt::select_biased! { "caller cancellation precedes fleet inspection discovery";
+                    _ = cancelled.changed() => return Err(TransportError::Closed),
+                    result = operation.seed_until(deadline, resolve) => result?,
+                };
+                let InspectionTarget { peer, route, epoch, memory } = target;
+                validate_history_route(&route, &history)?;
+                if *cancelled.borrow() {
+                    return Err(TransportError::Closed);
+                }
+                let io = Box::pin(operation.fleet_inspection_exchange(
+                    &peer, &route, &history, nonce, deadline, stage.clone(),
+                ));
+                let view =
                 operation.seed_process_until(&epoch, deadline, async {
                     crate::asyncrt::select_biased! { "caller cancellation precedes node metadata";
                         _ = cancelled.changed() => Err(TransportError::Closed),
                         result = io => result,
                     }
-                }).await
-            };
-            let result = result
-                .and_then(|view| {
-                    operation.validate_node_observation(&view.node, minimum_revision)?;
-                    if *epoch.borrow() || *cancelled.borrow() {
-                        return Err(TransportError::StalePeer);
-                    }
-                    Ok(Received {
-                        observation: view,
-                        _node: node,
-                        _peer: peer_bytes,
-                    })
+                }).await?;
+                operation.validate_node_observation(&view.node, minimum_revision)?;
+                if *epoch.borrow() || *cancelled.borrow() {
+                    return Err(TransportError::StalePeer);
+                }
+                Ok(Received {
+                    observation: view,
+                    _node: node_memory,
+                    _peer: memory,
                 })
+            }.await
                 .map_err(|error| classify(error, stage.load(Ordering::Acquire)));
             let _ = reply.send(result);
         })?;
@@ -222,6 +247,7 @@ impl State {
         exporter: &[u8; 32],
         prefix: [u8; frame::PREFIX],
     ) -> Result<(), TransportError> {
+        let admitted = self.domain.mono_ms().map_err(|_| TransportError::Closed)?;
         let _node = self
             .inspection_metadata
             .acquire(META_BYTES)
@@ -242,8 +268,16 @@ impl State {
         if frame::decimal(&request.nonce)? == 0 || !(1..=60_000).contains(&request.timeout_ms) {
             return Err(TransportError::Protocol);
         }
-        let authorized = validate_history_route(&request.route, &request.history)
-            .and_then(|()| self.authorize_node_inspection(&request.route));
+        let deadline = admitted
+            .checked_add(request.timeout_ms)
+            .ok_or(TransportError::Limit)?;
+        let authorized = match validate_history_route(&request.route, &request.history) {
+            Ok(()) => {
+                self.authorize_current_node_inspection(&request.route, deadline)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         let (peer, peer_budget) = match authorized {
             Ok(result) => result,
             Err(error) => {
@@ -265,21 +299,20 @@ impl State {
                     },
                     &[],
                 )?;
-                return self.bounded(None, write_head(stream, &response)).await;
+                return crate::asyncrt::timeout_at(
+                    deadline,
+                    self.bounded(None, write_head(stream, &response)),
+                )
+                .await
+                .map_err(|_| TransportError::Timeout)?;
             }
         };
         let _peer = peer_budget
             .acquire(META_BYTES)
             .ok_or(TransportError::Overloaded)?;
         let epoch = self.seed_peer_epoch(&peer)?;
-        let deadline = self
-            .domain
-            .mono_ms()
-            .map_err(|_| TransportError::Closed)?
-            .checked_add(request.timeout_ms)
-            .ok_or(TransportError::Limit)?;
         let handle = self
-            .query_gateway
+            .fleet_gateway
             .lock()
             .map_err(|_| TransportError::Closed)?
             .as_ref()
@@ -290,7 +323,7 @@ impl State {
                 .checked_sub(self.domain.mono_ms().map_err(|_| TransportError::Closed)?)
                 .filter(|ms| *ms > 0)
                 .ok_or(TransportError::Timeout)?;
-            let work = RaftCells { handle }.observe_local_fleet_membership(
+            let work = RaftCells::from_internal_handle(handle).observe_local_fleet_membership(
                 request.history.clone(), request.route.minimum_revision()?, std::time::Duration::from_millis(remaining),
             );
             let mut extra = [0; 1];

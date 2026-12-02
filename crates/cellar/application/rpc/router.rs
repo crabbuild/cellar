@@ -59,7 +59,7 @@ impl Prepared {
         args: &RpcData,
     ) -> Result<Self, Failure> {
         context
-            .check_turn()
+            .check_binding_turn()
             .map_err(|_| Failure::new(Code::ContextExpired))?;
         let declared = context.identity().and_then(|identity| {
             context
@@ -193,7 +193,7 @@ impl Router {
         method: &str,
         args: &RpcData,
     ) -> Result<RpcData> {
-        context.check_turn()?;
+        context.check_binding_turn()?;
         let entry = self.entries.get(method);
         let declared = context.identity().and_then(|identity| {
             context
@@ -248,7 +248,7 @@ impl Router {
             &prepared.method.input,
             &request,
         ) {
-            Ok(_admission) => match context.check_turn() {
+            Ok(_admission) => match context.check_binding_turn() {
                 Ok(()) => (entry.handler)(context, request, limits).await,
                 Err(_) => Err(Failure::new(Code::ContextExpired)),
             },

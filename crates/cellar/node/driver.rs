@@ -9,6 +9,7 @@ use super::*;
 use crate::node_lifecycle::{FenceReport, NodeOutcome, ShutdownPolicy, ShutdownReport};
 
 pub(super) struct RunPolicy {
+    pub defer_raft_events: bool,
     pub shutdown: ShutdownPolicy,
     pub sandbox_erasure: SandboxErasurePolicy,
     pub local_cache_max_bytes: Option<u64>,
@@ -16,6 +17,8 @@ pub(super) struct RunPolicy {
 }
 
 pub(super) struct Channels {
+    pub shutdown_tx: mpsc::UnboundedSender<ShutdownMode>,
+    pub shutdown_rx: mpsc::UnboundedReceiver<ShutdownMode>,
     pub do_call_rx: mpsc::UnboundedReceiver<DoCallReq>,
     pub gate_rx: mpsc::UnboundedReceiver<crate::host_channels::GateReq>,
     pub facet_rx: mpsc::UnboundedReceiver<crate::host_channels::FacetReq>,
@@ -30,6 +33,7 @@ pub(super) struct Channels {
 
 impl Channels {
     /// Install dispatch once in the owning domain, after predecessor recovery.
+    /// The daemon's Raft stop reporter can start before the driver first polls.
     pub(super) fn install(websocket_rx: mpsc::UnboundedReceiver<WebSocketFuture>) -> Self {
         let (tx, do_call_rx) = mpsc::unbounded_channel();
         crate::host_channels::set_do_call_tx(tx);
@@ -49,7 +53,13 @@ impl Channels {
         crate::host_channels::set_asset_call_tx(tx);
         let (tx, outbound_ws_rx) = mpsc::unbounded_channel();
         crate::host_channels::set_outbound_ws_tx(tx);
+        let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
+        crate::asyncrt::services()
+            .raft_lifecycle()
+            .configure_shutdown(shutdown_tx.clone());
         Self {
+            shutdown_tx,
+            shutdown_rx,
             do_call_rx,
             gate_rx,
             facet_rx,
@@ -96,7 +106,7 @@ impl Drop for AdmissionFence {
     }
 }
 
-fn fence_outcome(report: Option<FenceReport>) -> NodeOutcome {
+pub(super) fn fence_outcome(report: Option<FenceReport>) -> NodeOutcome {
     // Forced closure aborts monitor owners. EOF in an already-entered driver
     // poll is cancellation; an actual report still preserves its fence cause.
     if report.is_none() && crate::asyncrt::services().is_closed() {
@@ -110,7 +120,7 @@ fn fence_outcome(report: Option<FenceReport>) -> NodeOutcome {
     }
 }
 
-fn core_outcome(report: Option<Result<(), String>>) -> NodeOutcome {
+pub(super) fn core_outcome(report: Option<Result<(), String>>) -> NodeOutcome {
     // Domain closure can retire the monitor before the root poll notices it.
     // Its empty channel alone is not evidence that the core actor panicked.
     if report.is_none() && crate::asyncrt::services().is_closed() {
@@ -229,6 +239,8 @@ where
         .and_then(|runtime| runtime.replication());
     let local_cache_max_bytes = policy.local_cache_max_bytes;
     let Channels {
+        shutdown_tx,
+        mut shutdown_rx,
         mut do_call_rx,
         mut gate_rx,
         mut facet_rx,
@@ -241,10 +253,6 @@ where
         mut outbound_ws_rx,
     } = channels;
     let mut stop = std::pin::pin!(stop);
-    let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
-    crate::asyncrt::services()
-        .raft_lifecycle()
-        .configure_shutdown(shutdown_tx.clone());
     #[cfg(all(test, cellar_internal_tests))]
     if shutdown_accept_failure_test_active {
         let _ = shutdown_tx.send(ShutdownMode::Handoff);
@@ -311,7 +319,14 @@ where
     let activation_app = app.clone();
     let mut activation = std::pin::pin!(async move {
         if let Some(generation) = generation {
-            event_resources::activate(activation_app, &generation).await?;
+            if policy.defer_raft_events && generation.has_raft_event_resources() {
+                // Embedded hosts install Raft and provision managed groups
+                // through their returned Node handle, then explicitly activate.
+                // The peer/control listeners run while public ingress stays shut.
+                generation.event_readiness.wait().await?;
+            } else {
+                event_resources::activate(activation_app, &generation).await?;
+            }
         }
         Ok::<(), anyhow::Error>(())
     });
@@ -568,37 +583,55 @@ where
         shutdown_accept_failure_test_active,
         "listener failure armed",
     );
+    // Forced closure can win during this poll. Refused shutdown work means
+    // cancellation and must never produce a graceful completion proof.
     #[cfg(all(test, cellar_internal_tests))]
     {
         if let Some(listener) = listener {
-            spawn_shutdown_acceptor(
+            if spawn_shutdown_acceptor(
                 listener,
                 HttpSurface::Public,
                 shutdown_connection_tx.clone(),
                 shutdown_accept_failure_test_active,
-            );
+            )
+            .is_err()
+            {
+                return Ok(NodeOutcome::Cancelled);
+            }
         }
-        spawn_shutdown_acceptor(
+        if spawn_shutdown_acceptor(
             internal_listener,
             HttpSurface::Internal,
             shutdown_connection_tx,
             false,
-        );
+        )
+        .is_err()
+        {
+            return Ok(NodeOutcome::Cancelled);
+        }
     }
     #[cfg(not(all(test, cellar_internal_tests)))]
     {
         if let Some(listener) = listener {
-            spawn_shutdown_acceptor(
+            if spawn_shutdown_acceptor(
                 listener,
                 HttpSurface::Public,
                 shutdown_connection_tx.clone(),
-            );
+            )
+            .is_err()
+            {
+                return Ok(NodeOutcome::Cancelled);
+            }
         }
-        spawn_shutdown_acceptor(
+        if spawn_shutdown_acceptor(
             internal_listener,
             HttpSurface::Internal,
             shutdown_connection_tx,
-        );
+        )
+        .is_err()
+        {
+            return Ok(NodeOutcome::Cancelled);
+        }
     }
     let mut drain_token_hold: Option<crate::drain_token::Hold> = None;
     let (admitted_work_drained, ingress_drained_before_cut) = {
@@ -617,7 +650,7 @@ where
                 let baseline_ownership = ready_ownership.clone();
                 let wait = std::time::Duration::from_millis(drain_token_wait_ms)
                     .min(handoff_deadline.saturating_duration_since(tokio::time::Instant::now()));
-                crate::asyncrt::spawn(async move {
+                let task = crate::asyncrt::try_spawn(async move {
                     let now_ms = crate::ownership_store::now_ms();
                     let restoration_baseline = match baseline_ownership {
                         Some(ownership) => match ownership.read_capacity_peers().await {
@@ -662,8 +695,11 @@ where
                     )
                     .await;
                     *slot.lock().expect("drain token slot") = Some(outcome);
-                })
-                .detach();
+                });
+                match task {
+                    Ok(task) => task.detach(),
+                    Err(_) => return Ok(NodeOutcome::Cancelled),
+                }
             }
             _ => {
                 *drain_token.lock().expect("drain token slot") =
@@ -874,6 +910,13 @@ where
         if shutdown_mode == ShutdownMode::Preserve {
             let _ = connection_drain_tx.send(true);
         }
+        // Shared-group sessions do not follow cells: this process owns their
+        // transports, so draining ends them and each cell's leader reports
+        // the loss through its close callback.
+        crate::asyncrt::services()
+            .websockets()
+            .shared()
+            .close_all(1012, "service restart");
         (admitted_drained, ingress_drained)
     };
     // Progress extends the stall deadline, but never the complete process

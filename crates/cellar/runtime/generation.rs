@@ -323,6 +323,7 @@ pub struct Generation {
     pub(crate) cell_isolates: HashMap<String, Arc<crate::pool::Pool>>,
     pub(crate) default_do_class: Option<Arc<str>>,
     pub(crate) assets: HashMap<String, AssetResolver>,
+    pub(crate) asset_bindings: HashMap<String, String>,
     /// Every container class of every script in the graph.
     pub(crate) containers: Vec<crate::container::ContainerSpec>,
     /// See `Manifest::fence_image`; the first script's, they are all the
@@ -332,6 +333,19 @@ pub struct Generation {
 }
 
 impl Generation {
+    pub(crate) fn has_raft_event_resources(&self) -> bool {
+        let shared = |script: &str| {
+            self.native_applications
+                .get(script)
+                .is_some_and(|app| app.uses_raft_primitives())
+        };
+        self.event_streams.iter().any(|(script, _)| shared(script))
+            || self
+                .event_bindings
+                .iter()
+                .any(|binding| shared(&binding.principal))
+    }
+
     pub(crate) fn event_bindings(&self) -> &[crate::application::event_stream::BindingConfig] {
         &self.event_bindings
     }
@@ -603,8 +617,10 @@ impl Generation {
         crate::asyncrt::services().loader_policy();
         let native_applications = applications.clone();
         let cell_limits = crate::application::limits::current();
-        let managed_events =
-            std::iter::once(&graph.primary)
+        let managed_events = native_applications
+            .values()
+            .any(|app| !app.raft_event_definitions().is_empty())
+            || std::iter::once(&graph.primary)
                 .chain(&graph.cohosted)
                 .any(|deployment| {
                     !deployment.event_streams.is_empty()
@@ -644,15 +660,22 @@ impl Generation {
             occupied.extend(deployment.loader_bindings.iter().cloned());
             occupied.extend(deployment.services.iter().map(|(name, _, _)| name.clone()));
             occupied.extend(deployment.asset_binding.iter().cloned());
+            let definitions = if deployment.event_streams.is_empty() {
+                native_applications
+                    .get(&deployment.script_name)
+                    .map_or(&[][..], |app| app.raft_event_definitions())
+            } else {
+                &deployment.event_streams
+            };
             crate::protocol::validate_event_resources(
                 &deployment.script_name,
-                &deployment.event_streams,
+                definitions,
                 &options.stream_bindings,
                 &occupied,
                 &cell_limits.events,
             )?;
             event_bindings.extend(options.stream_bindings.iter().cloned());
-            for definition in &deployment.event_streams {
+            for definition in definitions {
                 anyhow::ensure!(
                     stream_identities.insert(definition.resource.id.clone())
                         && stream_names.insert((
@@ -758,6 +781,7 @@ impl Generation {
         let mut cell_configs: HashMap<String, Arc<WorkerConfig>> = HashMap::new();
         let mut service_pools = HashMap::new();
         let mut assets = HashMap::new();
+        let mut asset_bindings = HashMap::new();
         // Primary first: shared reserved classes retain the first script's
         // config. Only this script owns ingress and the node's cron schedule;
         // bindings and runtime construction follow the same path for all scripts.
@@ -779,6 +803,9 @@ impl Generation {
             all_containers.extend(containers.iter().cloned());
             all_container_images.extend(container_images);
             fence_image = fence_image.or(fence);
+            if let Some(binding) = &asset_binding {
+                asset_bindings.insert(script.clone(), binding.clone());
+            }
             if let Some(resolver) = resolver {
                 assets.insert(script.clone(), resolver);
             }
@@ -889,6 +916,7 @@ impl Generation {
             cell_isolates,
             default_do_class,
             assets,
+            asset_bindings,
             containers: all_containers,
             container_images: all_container_images,
             fence_image,

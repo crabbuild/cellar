@@ -59,8 +59,8 @@ retain records for replay and independent subscriptions. See the
 [runnable example](../../../examples/durable-streams/README.md) for publication,
 consumption, retries and their durability boundaries.
 
-`Registry::raft_class` registers a `RaftClass` separately from mutable `Cell`
-factories and workflows. Synchronous commands receive a borrowed transaction
+`Registry::raft_class` registers a `RaftClass` with direct callbacks. Synchronous
+commands receive a borrowed transaction
 and captured inputs; queries receive only a pinned read-only image. Operation
 kind and contract digest are checked before callbacks. The namespace identity
 also binds required command names/digests, while query compatibility is checked
@@ -68,10 +68,84 @@ per request. `Node::start_raft_cells` connects these definitions to node-owned p
 bounded `RaftCellHandle` commands, stale queries, receipts and closure. A returned
 future is admitted immediately; its deadline and cancellation cannot discard a
 submitted producer. Native HTTP and Axum can call those same handles; see the
-[Raft counter](../../../examples/raft-counter/README.md). S3 archive and stronger
-read-consistency requests are refused until their work packages are implemented.
-The full delivery status is recorded in
-[MR-07](../../../docs/design/multi-raft/implementation-plan.md).
+[Raft counter](../../../examples/raft-counter/README.md).
+
+`CommandContext::storage()` opens the SDK's `Storage` view on the command's
+private SQLite image. Initializers can acquire the same view from
+`CommandTransaction::storage()`. SQL and KV changes join the command
+transaction, including work inside `Storage::tx` savepoints. The view expires
+with its callback. The cell handle returns the command receipt after the
+required Quorum or S3 proof. Ordinary `Context` activation and the remaining
+primitive adapters are tracked in the
+[cell-group implementation plan](../../../docs/design/multi-raft/cell-groups/implementation-plan.md).
+
+An ordinary Raft cell enables `Context::fs()` with
+`RaftClass::filesystem(Policy)` before `Registry::raft_cell` registration. The
+policy joins the namespace schema identity. Enrollment creates the filesystem;
+file changes and business updates share the private transaction and its required
+durability proof. Immutable queries can read that same filesystem through
+`QueryContext::storage().fs()`. Descriptors expire with their invocation and
+cannot enter another transaction. Bounded garbage collection uses the shared
+durable callback scheduler, including after retained restart.
+Filesystem views acquired by the cell constructor can be cached for that
+activation; descriptor checks still require the exact executing invocation.
+
+`Storage::inbox` also accepts records in a Raft command's transaction. Receipt
+deduplication and local business effects commit or roll back together; the
+command's required proof must precede external acknowledgement.
+
+`Registry::raft_event_stream(Definition)` compiles trusted resource ownership and
+exports managed broker/catalog classes. Explicit UUID bindings enable the usual
+`Context::stream`, transactional `emit`, leased subscriptions and autonomous
+outbox delivery. The source obligation and destination acceptance retain
+independent durability proofs. Inbox effects must be synced before ack. See
+[EventStream durable work](../../../docs/design/multi-raft/cell-groups/event-stream-durable-work.md)
+for namespace admission, authority, bounded work and current qualification limits.
+
+`QueryContext::storage()` reads SQL and KV from the immutable image selected
+by the query's consistency policy. The view and the returned query version
+describe the same image. KV reads on images with no KV schema return empty
+results. SQL writes and Storage mutations fail, and the view expires with the
+callback.
+
+`Registry::raft_cell` binds a normal `Cell` factory to a Raft class.
+`RaftClass::json_cell_rpc` routes a compiled command to
+`Cell::invoke(Invocation::CellRpc)` with JSON bytes. A live native activation may reuse its instance while ownership remains valid;
+retained restart can reconstruct it. Its factory and handler share
+`Context::storage()` and one private transaction. Return
+`Output::Rpc(RpcData::Json(...))`. The serialized reply follows the command's
+applied receipt and required durability proof. A suspended handler retains
+its private transaction under the original cell and route while the shared
+worker serves other cells. Storage is installed only during its polls. The
+worker rolls back on expiry or leadership loss before submission. Use an
+explicit compiled query for committed reads. Broader primitive recovery and
+backend conformance remain tracked by CG-17.
+
+For ordinary shared-group cells, `Context::fetch`, declared
+`Context::service` Fetch/RPC, Worker Loader loads and calls, and generated
+`sdk::rpc` clients and routers use the same original invocation. HTTP and service I/O first prove the source checkpoint
+at its requested Quorum or S3 minimum. Replies are buffered within the cell's
+result bound. A streamed request body is read inside the invocation, within the
+checkpoint bound, before that proof; a fetch handler's streamed response drains
+into its receipt. WebSocket upgrades use their separate session owner. The
+original deadline includes checkpoint preparation, network work and body
+collection. Expiry, leader revocation or a caller's abort signal cancels owned
+I/O; external effects with a lost reply remain uncertain. Arbitrary HTTP
+providers must supply application idempotency and reconciliation when required.
+A shared cell's activation owns its Worker Loader, and loaded workers retire
+with it. See [auxiliary APIs](../../../docs/design/multi-raft/cell-groups/auxiliary-apis.md)
+for abort timers, stream bounds and loaders.
+
+Service declarations and RPC exposure/codec policy participate in the immutable
+namespace definition. Provisioning accepts the deployment's `services` tuples.
+A service handle resolves the exact compiled source definition to a nonzero
+deployment generation; a missing or replaced generation refuses dispatch.
+Generated provider methods registered with `Registry::rpc_service` automatically
+become shared-group operations on the class registered with `Registry::raft_cell`.
+The host validates typed envelopes before cold business construction, and child
+calls retain the existing binding identities, durable receipts and recovery.
+These configuration additions use a format-1 hard cutover; existing namespace
+schemas cannot be silently reinterpreted.
 
 Within each component, private modules separate values, codecs and validation
 from runtime operations. Pass clocks and budgets explicitly to value helpers;

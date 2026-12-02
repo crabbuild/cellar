@@ -51,6 +51,8 @@ pyo3-build-config = { workspace = true, optional = true }
 serde_json.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+cellar-axum.workspace = true
 cellar-container.workspace = true
 tar.workspace = true
 http-body-util.workspace = true
@@ -63,6 +65,7 @@ async-trait.workspace = true
 object_store.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 rusqlite.workspace = true
+rustls.workspace = true
 tempfile.workspace = true
 tikv-jemallocator.workspace = true
 tracing-subscriber.workspace = true
@@ -110,6 +113,18 @@ required-features = ["embed"]
 [[test]]
 name = "streaming"
 path = "tests/streaming.rs"
+harness = false
+required-features = ["embed"]
+
+[[test]]
+name = "shared_cells"
+path = "tests/shared_cells.rs"
+harness = false
+required-features = ["embed"]
+
+[[test]]
+name = "shared_websockets"
+path = "tests/shared_websockets.rs"
 harness = false
 required-features = ["embed"]
 

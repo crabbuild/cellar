@@ -5,7 +5,7 @@
 # decisions; `crates/cellar` is only an effect executor and adapter host.
 [workspace]
 resolver = "2"
-members = ["crates/*", "examples/axum-counter", "examples/fleetcare", "tools/xtask", "tools/cellar-rpc-codegen", "tools/cellar-recovery-tests", "tools/rpc/host"]
+members = ["crates/*", "examples/axum-counter", "examples/fleetcare", "examples/primitive-coverage", "tools/xtask", "tools/cellar-rpc-codegen", "tools/cellar-recovery-tests", "tools/rpc/host"]
 exclude = ["vendor/raft-engine", "vendor/raft-proto", "vendor/raft"]
 
 # Size-tuned: fat LTO prunes unused dependency code, panic=abort drops
@@ -29,6 +29,15 @@ incremental = true
 # the shipped release profile stays stripped.
 strip = false
 debug = "line-tables-only"
+
+# Development and test builds keep file:line backtraces for workspace code
+# without full DWARF, and dependencies carry no debuginfo. This keeps checkout
+# build directories small. For a debugger session, pass
+# `--config profile.dev.debug=true`; it leaves dependency builds shared.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.rsa]

@@ -44,6 +44,88 @@ Raft metrics endpoint. The [operations contract](design/multi-raft/operations-de
 defines the measurements, sampling failures and byte exclusions. These are
 owner observations, not command receipts or physical-device I/O accounting.
 
+`cell_linearizable_read_barriers` counts cell ReadIndex submissions to the
+local Raft owner, including forwarded retries.
+`cell_linearizable_read_cohorts_started` counts the first submission for each
+cohort. `cell_linearizable_read_cohort_joins` counts reads added before that
+first submission. Each read retains its own deadline and image pin. A local
+group observation reports linearizable reads waiting in the actor queue.
+
+`cell_endpoint_demand_refreshes` counts selected-node endpoint repair requests.
+`cell_endpoint_discovery_owners` counts admitted discovery owners, and
+`cell_endpoint_refresh_joins` counts callers joining the same authenticated
+boot observation. These are separate from range/membership refresh and leader
+probe counters. They report bounded routing work; endpoint metadata grants no
+membership, application permission or durability proof.
+
+SQL refusal counters identify pressure at fixed admission boundaries.
+`sql_node_admission_refusals` and `sql_group_admission_refusals` count failed
+item/byte reservations; `sql_worker_admission_refusals` counts a full ordinary
+worker queue. The reserved progress lane is outside that last counter.
+`sql_stage_admission_refusals` counts overloaded staging requests refused before
+enqueue. `sql_stage_execution_refusals` counts overloaded replies received from
+the worker, including private-image opening failures and callback failures;
+it does not prove that a callback ran. Oversized compiled input refused before
+staging is outside these stage counters.
+
+`sql_private_open_refusals` counts overloaded private-image opening, including
+continuation reopening after earlier callback work.
+`cell_command_submission_rejections` counts rejected command submissions;
+`cell_command_settlement_overloads` counts overloaded settlement refusals.
+`cell_command_deadline_refusals` counts prepared writes refused as `Overloaded`
+before submission because the group's recent settle times predicted they would
+miss their deadline; each was cancelled before it could reach the log.
+Counters overlap and describe node-wide observations, not per-command outcomes.
+An owned command can wait and make another reservation attempt after a received
+capacity refusal; a refused stage attempt does not mean its public call failed.
+They do not authorize retries, establish that a mutation did not commit, or
+replace the original command identity, deadline and receipt reconciliation.
+
+`cell_binding_recovery_claims` counts observed nonempty claims of expired
+outgoing binding obligations. `cell_binding_recovery_settlements` counts observed
+successful source settlement replies, including the source's required durability
+proof. These fixed counters reset with their Raft owner; compare snapshots only
+while their `source` identity remains unchanged. A claim may repeat, and a lost
+reply can leave a committed settlement uncounted. They are historical observations,
+not unique-operation counts, serving authority, quiescence or durability proofs.
+Subtracting them does not measure pending work. Prometheus exports them with the
+`cellar_raft_` prefix and `_total` suffix, without per-cell labels.
+
+Trace targets `cellar::raft::sql_publish` and `cellar::raft::cell_reconciliation`
+report unresolved private-publication attempts and their receipt/authority phase.
+They distinguish an unchanged checkpoint from missing receipt or authority
+readiness. These traces describe an attempt, not whether a mutation committed.
+
+Trace target `cellar::raft::native_callbacks` records, at debug level, how each
+admitted native callback (alarm, Queue or other durable work) settled on its
+node, with its cell: the private result code, or the error and its ambiguity.
+Discovery drops callback responses, so this is the only record of a callback
+refused before its claim, which leaves the installed work unchanged. An
+ambiguous failure does not establish that the callback's effects did not commit.
+
+Read refusals have their own counters. `sql_read_admission_refusals` counts
+immutable reads refused by the node or group SQL bank; those refusals are also
+in the node and group counters, beside staging. `cell_read_execution_refusals`
+counts local read attempts that SQL execution refused as overloaded, at any
+site; the router may still serve that read from another replica.
+`cell_resource_history_discoveries` counts resource queries that had no applied
+history hint, for example after a route cache miss, and discovered the cell's
+history first. A public read discovers under its own admitted control
+reservation. `cell_name_discovery_admission_refusals` counts discoveries that
+reserve their own control credit and found the bank full. Debug targets
+`cellar::raft::read_refusal` and `cellar::raft::sql_admission` log each failed
+read attempt and refused SQL reservation, with the bank's usage; ordinary reads
+log nothing.
+
+Debug target `cellar::raft::name_discovery` logs each attempt of a cell-name or
+resource-history discovery: its group prefix, ordinal, member, whether the
+member was local or the routing hint, its share of the deadline, the time it
+took and its outcome. Debug target `cellar::raft::startup_election` logs each
+group replica's restart state (term, vote, commit and whether it is a startup
+candidate), each change of its term or known leader, each election timeout, and
+each startup election an admitted read began. Both describe attempts and
+protocol state; neither grants or proves authority.
+
 ## Event-delivery observations
 
 ### Host counters and histograms

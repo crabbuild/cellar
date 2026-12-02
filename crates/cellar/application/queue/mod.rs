@@ -3,10 +3,24 @@
 //! Native Queue producers, consumer settlement handles and the broker cell.
 //! Broker policy and fleet dispatch remain the existing Rust implementations.
 
+pub(crate) const OPERATOR: &str = "__queueOperator";
+
 mod broker;
 mod configuration;
 pub(crate) mod message;
+pub(crate) mod metadata;
+pub(crate) mod read;
+mod sql;
+mod transfer;
+mod transfers;
 mod wire;
+
+#[cfg(test)]
+mod schema_tests;
+
+pub(crate) fn provision_storage(storage: &super::Storage) -> anyhow::Result<()> {
+    storage.system_sql_schema(include_str!("schema.sql"))
+}
 
 use super::{decode_rpc_result, encode_rpc, Context, HandlerFuture, Output};
 use crate::engine_api::{
@@ -22,7 +36,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-pub(crate) use broker::create_cell;
+pub(crate) use broker::{create_cell, create_raft_cell};
 pub(crate) use configuration::{BrokerConfig as Config, ConsumerConfig as Consumer};
 
 #[derive(Clone, Debug)]

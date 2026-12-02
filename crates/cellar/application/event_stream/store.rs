@@ -72,6 +72,15 @@ pub(crate) fn authority(context: &Context, action: Action) -> Result<Authority> 
         .event_authority
         .clone()
         .ok_or_else(|| error(ErrorCode::Forbidden, "event RPC has no host authority"))?;
+    let scope = &context
+        .identity()
+        .ok_or_else(|| error(ErrorCode::Forbidden, "event RPC requires a system cell"))?
+        .scope;
+    validate_authority(scope, &authority, action)?;
+    Ok(authority)
+}
+
+pub(crate) fn validate_authority(scope: &str, authority: &Authority, action: Action) -> Result<()> {
     authority.validate()?;
     if authority.action != action {
         return Err(error(
@@ -79,12 +88,7 @@ pub(crate) fn authority(context: &Context, action: Action) -> Result<Authority> 
             "event RPC action does not match its authority",
         ));
     }
-    let scope = &context
-        .identity()
-        .ok_or_else(|| error(ErrorCode::Forbidden, "event RPC requires a system cell"))?
-        .scope;
-    super::validate_target(scope, &authority)?;
-    Ok(authority)
+    super::validate_target(scope, authority)
 }
 
 pub(crate) fn authorize<'a>(
@@ -159,6 +163,10 @@ pub(crate) fn clock(db: &Storage) -> Result<i64> {
 
 pub(crate) fn resolve(context: &Context, body: &Value) -> Result<Value> {
     let caller = authority(context, Action::Resolve)?;
+    resolve_read(&context.storage()?, &caller, body)
+}
+
+pub(crate) fn resolve_read(db: &Storage, caller: &Authority, body: &Value) -> Result<Value> {
     let encoded = body["binding"]
         .as_str()
         .context("binding resolution request missing")?;
@@ -177,28 +185,11 @@ pub(crate) fn resolve(context: &Context, body: &Value) -> Result<Value> {
     }
     let binding: super::Binding = serde_json::from_slice(&bytes)?;
     binding.validate()?;
-    let db = context.storage()?;
-    let (definition, _) = load(&db)?;
-    let grant = authorize(&definition, &caller, Action::Resolve, None)?;
-    if binding.principal != caller.principal
-        || binding.grant != caller.grant
-        || binding.resource != definition.resource
-        || (binding.publish && !grant.publish)
-        || (binding.read && !grant.read)
-        || (binding.administer && !grant.administer)
-        || binding
-            .subscriptions
-            .iter()
-            .any(|name| !grant.subscriptions.contains(name))
-    {
-        return Err(error(
-            ErrorCode::Forbidden,
-            "binding does not match current resource identity or grants",
-        ));
-    }
+    let (definition, _) = load(db)?;
+    authorize_binding(&definition, caller, &binding)?;
     for name in &binding.subscriptions {
         if db
-            .system_sql(
+            .system_sql_read(
                 "SELECT id FROM __sys_stream_subscriptions WHERE name=? AND state!='deleted'",
                 &[name.clone().into()],
             )?
@@ -215,8 +206,36 @@ pub(crate) fn resolve(context: &Context, body: &Value) -> Result<Value> {
     )
 }
 
+/// Check all captured capabilities against one definition. Activation may use
+/// this only when an independent current catalog proof binds that exact data;
+/// the broker still separately checks its own current grants and subscriptions.
+pub(super) fn authorize_binding(
+    definition: &Definition,
+    caller: &Authority,
+    binding: &super::Binding,
+) -> Result<()> {
+    let grant = authorize(definition, caller, Action::Resolve, None)?;
+    if binding.principal != caller.principal
+        || binding.grant != caller.grant
+        || binding.resource != definition.resource
+        || (binding.publish && !grant.publish)
+        || (binding.read && !grant.read)
+        || (binding.administer && !grant.administer)
+        || binding
+            .subscriptions
+            .iter()
+            .any(|name| !grant.subscriptions.contains(name))
+    {
+        return Err(error(
+            ErrorCode::Forbidden,
+            "binding does not match current resource identity or grants",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn load_state(db: &Storage) -> Result<(Definition, SqlRow)> {
-    let present = db.system_sql(
+    let present = db.system_sql_read(
         "SELECT name FROM sqlite_schema WHERE type='table' AND name='__sys_stream'",
         &[],
     )?;
@@ -227,7 +246,7 @@ pub(crate) fn load_state(db: &Storage) -> Result<(Definition, SqlRow)> {
         ));
     }
     let row = db
-        .system_sql("SELECT * FROM __sys_stream WHERE singleton=1", &[])?
+        .system_sql_read("SELECT * FROM __sys_stream WHERE singleton=1", &[])?
         .into_iter()
         .next()
         .ok_or_else(|| error(ErrorCode::NotInitialized, "stream is not provisioned"))?;
@@ -258,6 +277,27 @@ pub(crate) fn decode_definition(encoded: &str) -> Result<(Definition, String)> {
 
 pub(crate) fn initialize(context: &Context, body: &Value) -> Result<Value> {
     let caller = authority(context, Action::Configure)?;
+    let identity = context.identity().context("stream identity is missing")?;
+    initialize_storage(
+        &context.storage()?,
+        &identity.scope,
+        &caller,
+        body,
+        crate::asyncrt::wall_ms,
+    )
+}
+
+/// Inspect an exact compiled configuration without opening schema, sampling
+/// time, rearming maintenance or acquiring a command/lease sequence. Genesis
+/// already records this receipt; later configuration still needs a mutation.
+pub(super) fn configuration_receipt_read(
+    db: &Storage,
+    scope: &str,
+    caller: &Authority,
+    body: &Value,
+) -> Result<Value> {
+    validate_authority(scope, caller, Action::Configure)?;
+    caller.require_provisioning()?;
     let operation = body["operation"].as_str().ok_or_else(|| {
         error(
             ErrorCode::InvalidRequest,
@@ -270,15 +310,79 @@ pub(crate) fn initialize(context: &Context, body: &Value) -> Result<Value> {
         .ok_or_else(|| error(ErrorCode::InvalidRequest, "stream definition is missing"))?;
     let (desired, digest) = decode_definition(encoded)?;
     if !desired.resource.same_identity(&caller.resource)
-        || super::cell_scope(&desired.resource)? != context.identity().unwrap().scope
+        || super::cell_scope(&desired.resource)? != scope
     {
         return Err(error(
             ErrorCode::Forbidden,
             "configuration names a different resource",
         ));
     }
-    let db = context.storage()?;
-    super::schema::open(&db)?;
+    let (current, row) = load(db)?;
+    if !current.resource.same_identity(&caller.resource) {
+        return Err(error(
+            ErrorCode::Forbidden,
+            "stored configuration names a different resource",
+        ));
+    }
+    if text(&row, "config_operation")? != operation {
+        authorize(&current, caller, Action::Configure, None)?;
+        return Err(error(
+            ErrorCode::OperationUnknown,
+            "stream configuration operation is missing",
+        ));
+    }
+    // Preserve exact receipt replay for its original caller even if that
+    // accepted configuration removed the caller's grant. This is history, not
+    // deployment readiness; the catalog and partition resolve proofs still gate it.
+    if text(&row, "config_principal")? != caller.principal
+        || text(&row, "config_grant")? != caller.grant
+    {
+        return Err(error(
+            ErrorCode::Forbidden,
+            "configuration receipt belongs to another caller",
+        ));
+    }
+    if text(&row, "config_digest")? != digest {
+        return Err(error(
+            ErrorCode::ConfigConflict,
+            "configuration operation arguments differ",
+        ));
+    }
+    Ok(
+        json!({"revision":number(&row,"revision")?.to_string(),"resource":desired.resource.id,"operation":operation,"digest":digest}),
+    )
+}
+
+/// Configure an owned image; exact receipt replay never samples fresh time.
+/// Creation supplies its captured clock without constructing an activation.
+pub(super) fn initialize_storage(
+    db: &Storage,
+    scope: &str,
+    caller: &Authority,
+    body: &Value,
+    initial_time: impl FnOnce() -> i64,
+) -> Result<Value> {
+    validate_authority(scope, caller, Action::Configure)?;
+    let operation = body["operation"].as_str().ok_or_else(|| {
+        error(
+            ErrorCode::InvalidRequest,
+            "configuration operation is missing",
+        )
+    })?;
+    validate_id(operation)?;
+    let encoded = body["definition"]
+        .as_str()
+        .ok_or_else(|| error(ErrorCode::InvalidRequest, "stream definition is missing"))?;
+    let (desired, digest) = decode_definition(encoded)?;
+    if !desired.resource.same_identity(&caller.resource)
+        || super::cell_scope(&desired.resource)? != scope
+    {
+        return Err(error(
+            ErrorCode::Forbidden,
+            "configuration names a different resource",
+        ));
+    }
+    super::schema::open(db)?;
     let prior = db
         .system_sql("SELECT * FROM __sys_stream WHERE singleton=1", &[])?
         .into_iter()
@@ -303,12 +407,12 @@ pub(crate) fn initialize(context: &Context, body: &Value) -> Result<Value> {
             );
         }
         let current: Definition = serde_json::from_str(&text(prior, "definition")?)?;
-        authorize(&current, &caller, Action::Configure, None)?;
-        clock(&db)?
+        authorize(&current, caller, Action::Configure, None)?;
+        clock(db)?
     } else {
         caller.require_provisioning()?;
-        authorize(&desired, &caller, Action::Configure, None)?;
-        crate::asyncrt::wall_ms().max(0)
+        authorize(&desired, caller, Action::Configure, None)?;
+        initial_time().max(0)
     };
     db.tx(|tx| {
         let prior=tx.system_sql("SELECT * FROM __sys_stream WHERE singleton=1",&[])?.into_iter().next();
@@ -319,14 +423,14 @@ pub(crate) fn initialize(context: &Context, body: &Value) -> Result<Value> {
                 return Ok(json!({"revision":number(prior,"revision")?.to_string(),"resource":desired.resource.id,"operation":operation,"digest":digest}));
             }
             let current:Definition=serde_json::from_str(&text(prior,"definition")?)?;
-            authorize(&current,&caller,Action::Configure,None)?;
+            authorize(&current,caller,Action::Configure,None)?;
             if current.resource.name!=desired.resource.name || desired.revision<=current.revision || desired.max_bytes<number(prior,"bytes")?
                 || desired.max_records<number(prior,"rows")? {
                 return Err(error(ErrorCode::ConfigConflict,"configuration revision or live capacity conflicts"));
             }
         } else {
             caller.require_provisioning()?;
-            authorize(&desired,&caller,Action::Configure,None)?;
+            authorize(&desired,caller,Action::Configure,None)?;
             if desired.revision!=1 { return Err(error(ErrorCode::ConfigConflict,"new streams start at revision one")); }
         }
         let next=prior.as_ref().map(|row|number(row,"next_offset")).transpose()?.unwrap_or(1);
@@ -672,8 +776,19 @@ pub(crate) fn append(context: &Context, body: &Value) -> Result<Value> {
 pub(crate) fn read(context: &Context, body: &Value) -> Result<Value> {
     let caller = authority(context, Action::Read)?;
     let db = context.storage()?;
-    let (definition, row) = load(&db)?;
-    authorize(&definition, &caller, Action::Read, None)?;
+    read_selected(&db, &caller, body, command_result_limit()?)
+}
+
+/// Read the retained interval of one selected image. Expiry and reclamation
+/// belong to committed maintenance; inspection cannot advance that frontier.
+pub(crate) fn read_selected(
+    db: &Storage,
+    caller: &Authority,
+    body: &Value,
+    result_limit: usize,
+) -> Result<Value> {
+    let (definition, row) = load(db)?;
+    authorize(&definition, caller, Action::Read, None)?;
     let earliest = number(&row, "earliest_offset")?;
     let next = number(&row, "next_offset")?;
     let requested = match body.get("next") {
@@ -693,8 +808,10 @@ pub(crate) fn read(context: &Context, body: &Value) -> Result<Value> {
         failure.data = json!({"earliest":earliest.to_string()});
         return Err(failure.into());
     }
-    let (count, budget) = budgets(body)?;
-    let records = records(&db, requested, next - 1, count, budget)?;
+    // A selected query has no asynchronous command dispatch capability. Its
+    // owner supplies the response bound; only the command wrapper captures one.
+    let (count, budget) = budgets_for_result(body, result_limit)?;
+    let records = records(db, requested, next - 1, count, budget)?;
     let cursor = records
         .last()
         .map(|row| {
@@ -710,6 +827,17 @@ pub(crate) fn read(context: &Context, body: &Value) -> Result<Value> {
 }
 
 pub(crate) fn budgets(body: &Value) -> Result<(usize, usize)> {
+    budgets_for_result(body, command_result_limit()?)
+}
+
+fn command_result_limit() -> Result<usize> {
+    crate::storage::capture_raft_dispatch()?
+        .map(|dispatch| dispatch.result_limit())
+        .transpose()
+        .map(|limit| limit.unwrap_or(usize::MAX))
+}
+
+fn budgets_for_result(body: &Value, result_limit: usize) -> Result<(usize, usize)> {
     let limits = crate::application::limits::current().events;
     let count = match body.get("max_records") {
         Some(value) => value
@@ -718,13 +846,16 @@ pub(crate) fn budgets(body: &Value) -> Result<(usize, usize)> {
         None => 100,
     }
     .min(limits.batch_records() as u64) as usize;
-    let budget = match body.get("max_bytes") {
+    let mut budget = match body.get("max_bytes") {
         Some(value) => value
             .as_u64()
             .ok_or_else(|| error(ErrorCode::InvalidRequest, "invalid byte budget"))?,
         None => limits.batch_bytes() as u64,
     }
     .min(limits.batch_bytes() as u64) as usize;
+    // Base64, structured-value framing, cursors and lease receipts must fit
+    // the selected reader/command's retained reply and the caller's budget.
+    budget = budget.min(result_limit.saturating_sub(4096) / 4 * 3);
     if count == 0 || budget == 0 {
         return Err(error(
             ErrorCode::InvalidRequest,
@@ -743,7 +874,7 @@ pub(crate) fn records(
     count: usize,
     budget: usize,
 ) -> Result<Vec<Value>> {
-    let rows = db.system_sql("SELECT offset,size FROM __sys_stream_events WHERE offset>=? AND offset<=? ORDER BY offset LIMIT ?",
+    let rows = db.system_sql_read("SELECT offset,size FROM __sys_stream_events WHERE offset>=? AND offset<=? ORDER BY offset LIMIT ?",
         &[first.into(),last.into(),i64::try_from(count)?.into()])?;
     let mut records = Vec::new();
     let mut size = 0usize;
@@ -766,7 +897,7 @@ pub(crate) fn records(
             }
             break;
         }
-        let payload = db.system_sql(
+        let payload = db.system_sql_read(
             "SELECT envelope FROM __sys_stream_events WHERE offset=?",
             &[offset.into()],
         )?;

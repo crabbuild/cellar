@@ -85,6 +85,30 @@ pub(super) fn decode<T: DeserializeOwned + Serialize>(
     Ok(value)
 }
 
+/// Split the first framed record from a concatenated record sequence. Only the
+/// declared length is checked here; `decode` still validates the record.
+pub(super) fn split(bytes: &[u8], limit: usize) -> Result<(&[u8], &[u8]), CatalogError> {
+    let header = bytes
+        .get(..PREFIX)
+        .ok_or(CatalogError::Corrupt("catalog framing/domain"))?;
+    let length = u32::from_be_bytes(
+        header[9..13]
+            .try_into()
+            .map_err(|_| CatalogError::Corrupt("catalog length"))?,
+    ) as usize;
+    let end = PREFIX
+        .checked_add(length)
+        .and_then(|n| n.checked_add(TRAILER))
+        .ok_or(CatalogError::Limit)?;
+    if end > limit {
+        return Err(CatalogError::Limit);
+    }
+    if end > bytes.len() {
+        return Err(CatalogError::Corrupt("catalog length/digest"));
+    }
+    Ok(bytes.split_at(end))
+}
+
 pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -174,6 +198,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_frames_one_record_of_a_sequence() {
+        let first = encode(ROOT, &"first", 1024).unwrap();
+        let second = encode(BIRTH, &"second", 1024).unwrap();
+        let joined = [first.clone(), second.clone()].concat();
+        let (head, rest) = split(&joined, 1024).unwrap();
+        assert_eq!((head, rest), (&first[..], &second[..]));
+        assert_eq!(split(rest, 1024).unwrap(), (&second[..], &[][..]));
+        for end in 0..first.len() {
+            assert!(matches!(
+                split(&first[..end], 1024),
+                Err(CatalogError::Corrupt(_))
+            ));
+        }
+        assert!(matches!(
+            split(&first, first.len() - 1),
+            Err(CatalogError::Limit)
+        ));
+    }
+
+    #[test]
     fn managed_namespace_accepts_both_image_domains_and_enforces_raft_policy() {
         let mut config = NamespaceConfig::new(
             ClusterId::new([1; 16]).unwrap(),
@@ -220,6 +264,9 @@ mod tests {
         let mut root = Root::new(&config, "test".into());
         root.validate().unwrap();
         for protocol in [
+            "cellar-raft-ltx-1/members-1/seeds-1/s3-1/repairs-1/nodes-1/bundles-1/fleet-1/enrollment-1/node-probes-1/birth-admission-1/managed-genesis-1/group-reservations-1/birth-inventory-1/namespace-import-1/fleet-namespaces-1/catalog-trust-1/fleet-admission-1/fleet-quorum-1/fleet-cuts-1/empty-archives-1/archive-cuts-1/fleet-finalization-1/fleet-stop-1/fleet-stop-rpc-1/capacity-readiness-1/resource-reservations-1/physical-inventory-1/fleet-removal-1/resource-movement-1/movement-completion-1/node-isolation-1/isolated-removal-1/images-1/fenced-movement-1/fleet-execution-1/aborted-movement-1/topology-bindings-1/topology-intent-1/config-tails-1/restart-stop-1/restart-return-1/restart-resume-1/maintenance-operator-1/stop-consent-refresh-1/extent-owners-1/operator-lifecycle-1/extent-fleet-proofs-1/failure-recovery-1/cell-group-fleet-1/group-import-1/partition-cancellation-1",
+            "cellar-raft-ltx-1/members-1/seeds-1/s3-1/repairs-1/nodes-1/bundles-1/fleet-1/enrollment-1/node-probes-1/birth-admission-1/managed-genesis-1/group-reservations-1/birth-inventory-1/namespace-import-1/fleet-namespaces-1/catalog-trust-1/fleet-admission-1/fleet-quorum-1/fleet-cuts-1/empty-archives-1/archive-cuts-1/fleet-finalization-1/fleet-stop-1/fleet-stop-rpc-1/capacity-readiness-1/resource-reservations-1/physical-inventory-1/fleet-removal-1/resource-movement-1/movement-completion-1/node-isolation-1/isolated-removal-1/images-1/fenced-movement-1/fleet-execution-1/aborted-movement-1/topology-bindings-1/topology-intent-1/config-tails-1/restart-stop-1/restart-return-1/restart-resume-1/maintenance-operator-1/stop-consent-refresh-1/extent-owners-1/operator-lifecycle-1/extent-fleet-proofs-1/failure-recovery-1/cell-group-fleet-1/group-import-1",
+            "cellar-raft-ltx-1/members-1/seeds-1/s3-1/repairs-1/nodes-1/bundles-1/fleet-1/enrollment-1/node-probes-1/birth-admission-1/managed-genesis-1/group-reservations-1/birth-inventory-1/namespace-import-1/fleet-namespaces-1/catalog-trust-1/fleet-admission-1/fleet-quorum-1/fleet-cuts-1/empty-archives-1/archive-cuts-1/fleet-finalization-1/fleet-stop-1/fleet-stop-rpc-1/capacity-readiness-1/resource-reservations-1/physical-inventory-1/fleet-removal-1/resource-movement-1/movement-completion-1/node-isolation-1/isolated-removal-1/images-1/fenced-movement-1/fleet-execution-1/aborted-movement-1/topology-bindings-1/topology-intent-1/config-tails-1/restart-stop-1/restart-return-1/restart-resume-1/maintenance-operator-1/stop-consent-refresh-1/extent-owners-1/operator-lifecycle-1/extent-fleet-proofs-1/failure-recovery-1",
             "cellar-raft-ltx-1",
             "cellar-raft-ltx-1/members-1",
             "cellar-raft-ltx-1/members-1/seeds-1",

@@ -14,11 +14,9 @@ import os
 import pathlib
 import re
 import secrets
+import socket
 import subprocess
-import time
-import urllib.error
-import urllib.request
-from store_probe import probe
+from store_probe import probe, wait_store_ready
 
 GIB = 1024 ** 3
 RUSTFS_IMAGE = "ghcr.io/rustfs/rustfs@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858"
@@ -32,21 +30,23 @@ def command(argv):
     return result.stdout.strip()
 
 
-def required_resources(nodes):
+def required_resources(nodes, node_memory_gib=3):
     if type(nodes) is not int or nodes not in (1, 3, 5):
         raise ValueError("choose one, three or five local nodes")
-    # Each Cellar node: one CPU / 3 GiB. RustFS: one CPU / 2 GiB.
+    if type(node_memory_gib) is not int or node_memory_gib not in (2, 3):
+        raise ValueError("choose a two or three GiB voter limit")
+    # Each Cellar node: one CPU. RustFS: one CPU / 2 GiB.
     # Leave one CPU and at least 512 MiB for the guest and observation work.
-    return nodes + 2, (nodes * 3 + 2) * GIB + GIB // 2
+    return nodes + 2, (nodes * node_memory_gib + 2) * GIB + GIB // 2
 
 
-def preflight(profile, nodes):
+def preflight(profile, nodes, node_memory_gib=3):
     if not re.fullmatch(r"cellar-multi-raft(?:-[a-z0-9-]+)?", profile):
         raise ValueError("use a separate cellar-multi-raft[-NAME] Colima profile")
     context = "colima-" + profile
     docker = ["docker", "--context", context]
     info = json.loads(command(docker + ["info", "--format", "{{json .}} "]))
-    cpus, memory = required_resources(nodes)
+    cpus, memory = required_resources(nodes, node_memory_gib)
     if info["OSType"] != "linux" or not info.get("MemoryLimit") or not info.get("CpuCfsQuota"):
         raise RuntimeError("qualification requires Linux CPU and memory enforcement")
     if info["NCPU"] < cpus or info["MemTotal"] < memory:
@@ -60,7 +60,7 @@ def preflight(profile, nodes):
         "profile": profile, "context": context, "vm_cpus": info["NCPU"],
         "vm_memory_bytes": info["MemTotal"], "architecture": info["Architecture"],
         "docker_version": info["ServerVersion"], "kernel": info["KernelVersion"],
-        "planned_nodes": nodes, "node_limits": {"cpus": 1, "memory_bytes": 3 * GIB},
+        "planned_nodes": nodes, "node_limits": {"cpus": 1, "memory_bytes": node_memory_gib * GIB},
         "rustfs_limits": {"cpus": 1, "memory_bytes": 2 * GIB},
     }
 
@@ -72,7 +72,7 @@ def save(root, record):
 
 
 def prepare(args):
-    docker, record = preflight(args.profile, args.nodes)
+    docker, record = preflight(args.profile, args.nodes, args.node_memory_gib)
     if not re.fullmatch(r"[a-z0-9./-]+@sha256:[0-9a-f]{64}", args.rustfs_image):
         raise ValueError("pin the RustFS image by repository digest")
     root = args.output.resolve()
@@ -83,9 +83,17 @@ def prepare(args):
                   rustfs_image=args.rustfs_image, network=owner, volume=owner + "-objects",
                   container=owner + "-rustfs")
     save(root, record)
+    # Docker allocates ephemeral ports inside the guest. Another Colima profile
+    # may already forward that port on the host, silently reaching its service.
+    # Choose on the host instead; the signed probe still verifies connectivity.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        host_port = listener.getsockname()[1]
     credential_file = root / "rustfs.env"
     with open(credential_file, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
-        output.write("RUSTFS_ACCESS_KEY=" + secrets.token_hex(16) + "\n")
+        # The pinned image rejects longer access keys during signed S3 requests,
+        # even when its unauthenticated health endpoint reports readiness.
+        output.write("RUSTFS_ACCESS_KEY=" + secrets.token_hex(10) + "\n")
         output.write("RUSTFS_SECRET_KEY=" + secrets.token_hex(32) + "\n")
     command(docker + ["pull", args.rustfs_image])
     command(docker + ["network", "create", "--label", label, record["network"]])
@@ -95,7 +103,7 @@ def prepare(args):
         "--network", record["network"], "--network-alias", "rustfs",
         "--cpus", "1", "--memory", "2g", "--memory-swap", "2g",
         "--ulimit", "nofile=65536:65536", "--restart", "no",
-        "--publish", "127.0.0.1::9000", "--env-file", str(credential_file),
+        "--publish", f"127.0.0.1:{host_port}:9000", "--env-file", str(credential_file),
         "--env", "RUSTFS_CONSOLE_ENABLE=false", "--env", "RUSTFS_OBS_LOGGER_LEVEL=error",
         "--mount", f"type=volume,src={record['volume']},dst=/data",
         args.rustfs_image, "/data",
@@ -108,16 +116,7 @@ def prepare(args):
     record["endpoint"] = "http://127.0.0.1:" + ports[0]["HostPort"]
     record["image_id"] = command(docker + ["image", "inspect", "--format", "{{.Id}}", args.rustfs_image])
     save(root, record)
-    deadline = time.monotonic() + 60
-    while True:
-        try:
-            with urllib.request.urlopen(record["endpoint"] + "/health", timeout=2) as response:
-                if response.status == 200:
-                    break
-        except (OSError, urllib.error.HTTPError):
-            if time.monotonic() >= deadline:
-                raise RuntimeError("RustFS health deadline expired; retain this run for inspection") from None
-        time.sleep(0.25)
+    wait_store_ready(record["endpoint"])
     actual = json.loads(command(docker + ["inspect", "--format", "{{json .HostConfig}}", record["container"]]))
     if (actual["NanoCpus"], actual["Memory"], actual["MemorySwap"]) != (10**9, 2 * GIB, 2 * GIB):
         raise RuntimeError("RustFS resource limits were not captured")
@@ -163,11 +162,12 @@ def main():
     parser.add_argument("action", choices=("preflight", "prepare", "probe", "stop"))
     parser.add_argument("--profile", default="cellar-multi-raft")
     parser.add_argument("--nodes", type=int, choices=(1, 3, 5), default=3)
+    parser.add_argument("--node-memory-gib", type=int, choices=(2, 3), default=3)
     parser.add_argument("--rustfs-image", default=RUSTFS_IMAGE)
     parser.add_argument("--output", type=pathlib.Path)
     args = parser.parse_args()
     if args.action == "preflight":
-        print(json.dumps(preflight(args.profile, args.nodes)[1], indent=2))
+        print(json.dumps(preflight(args.profile, args.nodes, args.node_memory_gib)[1], indent=2))
     elif args.output is None:
         parser.error("--output is required for prepare/stop")
     elif args.action == "prepare":

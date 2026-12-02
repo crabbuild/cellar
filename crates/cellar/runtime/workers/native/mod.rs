@@ -48,6 +48,7 @@ pub(crate) struct NativeWorker {
     config: Arc<WorkerConfig>,
     application: Arc<dyn Application>,
     rpc_catalog: Option<Arc<crate::application::rpc::Catalog>>,
+    raft_cell_classes: Arc<std::collections::BTreeMap<String, [u8; 32]>>,
     registry: Arc<ContextRegistry>,
     instances: HashMap<String, Arc<dyn Cell>>,
     activations: HashMap<String, Arc<Activation>>,
@@ -107,6 +108,7 @@ impl NativeFlight {
 impl Drop for NativeFlight {
     fn drop(&mut self) {
         self.state.retired.store(true, Ordering::Release);
+        self.state.erasure_gate.lock().unwrap().take();
         self.state.discard_websocket_capture();
     }
 }
@@ -184,6 +186,9 @@ pub(crate) fn validate_application_classes<'a>(
                 || class == cellar_logic::cron::RESERVED_CLASS
                 || class == crate::deploy::workflow_class(script)
                 || application.supports_cell(class)
+                // Export validation accepts the hosted Raft factory. Fleet
+                // activation still requires its separate ordinary factory.
+                || application.resolve_raft_class(class).is_ok_and(|class| class.has_cell_factory())
                 || application.sandbox_executor(class).is_some(),
             "native application {script} has no factory for {class}"
         );
@@ -236,6 +241,29 @@ impl NativeWorker {
                 .iter()
                 .map(|binding| binding.class.as_str()),
         )?;
+        let mut raft_cell_classes = std::collections::BTreeMap::new();
+        for class in config
+            .do_classes
+            .iter()
+            .chain(config.bindings.iter().map(|(_, class)| class))
+        {
+            if crate::deploy::is_reserved_class(class) && !crate::deploy::is_workflow_class(class) {
+                continue;
+            }
+            if let Ok(definition) = application.resolve_raft_class(class) {
+                if definition.has_cell_factory() {
+                    anyhow::ensure!(
+                        definition.has_native_ingress(),
+                        crate::application::consensus::RegistrationError::ContractMismatch
+                    );
+                    let digest = definition.cell_configuration_digest().ok_or(
+                        crate::application::consensus::RegistrationError::ContractMismatch,
+                    )?;
+                    raft_cell_classes.insert(class.clone(), digest);
+                }
+            }
+        }
+        let raft_cell_classes = Arc::new(raft_cell_classes);
         let registry = Arc::new(ContextRegistry::default());
         let vars = Arc::new(config.vars.iter().cloned().collect());
         let sql_bindings = Arc::new(config.sql_bindings.iter().cloned().collect());
@@ -297,6 +325,7 @@ impl NativeWorker {
             cells: storage::Cells::default(),
             application,
             rpc_catalog,
+            raft_cell_classes,
             config,
             registry,
             vars,
@@ -357,7 +386,7 @@ impl NativeWorker {
             }
             let (source_generation, source_closed) =
                 storage::outbox_control::source_admission(scope)?;
-            let source_closed = source_closed || storage::sandbox_erasure::load(scope)?.is_some();
+            let erasure_closed = storage::sandbox_erasure::load(scope)?.is_some();
             let resources = crate::application::storage::Resources::default();
             resources
                 .source_generation
@@ -365,6 +394,9 @@ impl NativeWorker {
             resources
                 .source_closed
                 .store(source_closed, Ordering::Release);
+            resources
+                .erasure_closed
+                .store(erasure_closed, Ordering::Release);
             self.activations.insert(
                 scope.to_string(),
                 Arc::new(Activation {
@@ -433,15 +465,34 @@ impl NativeWorker {
                 root: storage::embedded_root_gate(&identity.scope),
             });
         }
-        let state = Arc::new(EventState::default());
+        let state = Arc::new(EventState {
+            raft_cell_classes: (!self.raft_cell_classes.is_empty())
+                .then(|| self.raft_cell_classes.clone()),
+            raft_sql: self
+                .application
+                .resolve_raft_class(crate::deploy::SQL_CLASS)
+                .is_ok(),
+            raft_queue: self
+                .application
+                .resolve_raft_class(crate::deploy::QUEUE_CLASS)
+                .is_ok(),
+            raft_kv: self
+                .application
+                .resolve_raft_class(crate::deploy::KV_CLASS)
+                .is_ok(),
+            raft_event: self.application.uses_raft_primitives(),
+            ..Default::default()
+        });
         io.native_event
             .set(Arc::downgrade(&state))
             .map_err(|_| anyhow!("native invocation already owns an event state"))?;
         Ok(Context {
+            raft_storage: None,
             container_supervision: self.application.container_supervision(),
             rpc_catalog: self.rpc_catalog.clone(),
             event_authority: None,
             catalog_authority: None,
+            sandbox_authority: None,
             name_authority: None,
             io,
             state,
@@ -455,10 +506,10 @@ impl NativeWorker {
             workflow_bindings: self.workflow_bindings.clone(),
             blob_bindings: self.blob_bindings.clone(),
             asset_binding: self.asset_binding.clone(),
-            queue_config: self.queue_config.clone(),
+            queue_config: Some(self.queue_config.clone()),
             generation: self.config.generation,
             worker_config: self.config.clone(),
-            loader_owner: self.loader_owner.clone(),
+            loader_owner: Some(self.loader_owner.clone()),
             loaded_environment: self.loaded_environment.clone(),
         })
     }
@@ -644,12 +695,13 @@ impl NativeWorker {
                 self.instances.remove(scope);
                 old.drain_resources();
                 storage::reset_native_resources(scope);
-                let (source_generation, source_closed) =
+                let (source_generation, source_closed, erasure_closed) =
                     match storage::outbox_control::source_admission(scope).and_then(
                         |(generation, closed)| {
                             Ok((
                                 generation,
-                                closed || storage::sandbox_erasure::load(scope)?.is_some(),
+                                closed,
+                                storage::sandbox_erasure::load(scope)?.is_some(),
                             ))
                         },
                     ) {
@@ -667,6 +719,9 @@ impl NativeWorker {
                 resources
                     .source_closed
                     .store(source_closed, Ordering::Release);
+                resources
+                    .erasure_closed
+                    .store(erasure_closed, Ordering::Release);
                 self.activations.insert(
                     scope.clone(),
                     Arc::new(Activation {
@@ -759,10 +814,23 @@ impl NativeWorker {
                 }),
             Ordering::Release,
         );
+        context.io.erasure_cleanup.store(
+            work.as_ref()
+                .is_some_and(|work| work.reason == cellar_logic::work::Reason::SandboxCleanup)
+                // An erasure intent requires a deleted child. Its authenticated
+                // destroy continuation still validates the exact saved identity
+                // and proves its terminal reply; closing admission must not
+                // strand the parent's acknowledgement. No other sandbox action
+                // can use this cleanup privilege.
+                || sandbox_authority.as_ref().is_some_and(|authority| {
+                    matches!(authority.action(), crate::runtime::sandbox_execution::Action::Destroy)
+                }),
+            Ordering::Release,
+        );
         if scope
             .as_ref()
             .and_then(|scope| self.activations.get(scope))
-            .is_some_and(|activation| activation.resources.source_closed.load(Ordering::Acquire))
+            .is_some_and(|activation| activation.resources.business_closed())
         {
             if let Some(scope) = &scope {
                 self.retire_facet_descendants(scope);
@@ -888,6 +956,18 @@ impl NativeWorker {
                 let mut entered = crate::application::rpc::Entered::new(&invocation);
                 match &context.identity {
                     Some(identity) => {
+                        // Reserved services otherwise bypass Application's
+                        // ordinary factory lookup. A declared Raft service
+                        // must never execute against Fleet-owned storage.
+                        anyhow::ensure!(
+                            self.application
+                                .resolve_raft_class(&identity.class)
+                                .is_err(),
+                            crate::application::consensus::RegistrationError::WrongMode {
+                                class: identity.class.clone(),
+                                mode: cellar_logic::NamespaceMode::Fleet,
+                            }
+                        );
                         if let Invocation::CellRpc { method, args } = &invocation {
                             if let Some(catalog) = self.rpc_catalog.as_deref() {
                                 if let Some(refusal) =
@@ -1231,14 +1311,10 @@ impl NativeWorker {
             .native_activation
             .as_ref()
             .is_some_and(|activation| {
-                !cellar_logic::event_stream::source_admitted(
+                !activation.resources.source_admitted(
                     entry.context.source_generation,
-                    activation
-                        .resources
-                        .source_generation
-                        .load(Ordering::Acquire),
-                    activation.resources.source_closed.load(Ordering::Acquire),
                     entry.context.framework_source.load(Ordering::Acquire),
+                    entry.context.erasure_cleanup.load(Ordering::Acquire),
                 )
             })
         {
@@ -1747,6 +1823,9 @@ fn settle(entry: &mut InFlight, state: &EventState, result: Result<Output>) {
         }
         _ => unreachable!("output shape was checked before consuming the reply"),
     };
+    if entry.gated_reply.is_none() {
+        entry.context.release_erasure_gate();
+    }
 }
 
 pub(crate) fn take_body(context: &Context, stream: u64) -> Result<HttpChunkStream> {
@@ -1909,6 +1988,26 @@ pub(crate) fn storage_sync(scope: &str) -> HandlerFuture<()> {
     })
 }
 
+fn check_fleet_sql(context: &Context, scope: &str) -> Result<()> {
+    let class = scope.split_once(':').map(|(class, _)| class);
+    let shared = match class {
+        Some(crate::deploy::SQL_CLASS) => context.state.raft_sql || context.raft_storage.is_some(),
+        Some(crate::deploy::QUEUE_CLASS) => {
+            context.state.raft_queue || context.raft_storage.is_some()
+        }
+        Some(crate::deploy::KV_CLASS) => context.state.raft_kv || context.raft_storage.is_some(),
+        _ => false,
+    };
+    anyhow::ensure!(
+        !shared,
+        crate::application::consensus::RegistrationError::WrongMode {
+            class: class.unwrap_or_default().into(),
+            mode: cellar_logic::NamespaceMode::Fleet,
+        }
+    );
+    Ok(())
+}
+
 pub(crate) fn fetch_cell(
     context: &Context,
     scope: String,
@@ -1916,8 +2015,23 @@ pub(crate) fn fetch_cell(
     request: Request,
     deliver_abort_to_handler: bool,
 ) -> HandlerFuture<HttpResponse> {
+    if context.raft_storage.is_some() {
+        return crate::application::cell_bindings::fetch(context, scope, name, request, None);
+    }
+    if context.identity().is_none()
+        && scope.split_once(':').is_some_and(|(class, _)| {
+            context
+                .state
+                .raft_cell_classes
+                .as_ref()
+                .is_some_and(|classes| classes.contains_key(class))
+        })
+    {
+        return crate::application::consensus::native_ingress::fetch(context, scope, name, request);
+    }
     if let Err(error) = context
         .check_turn()
+        .and_then(|()| check_fleet_sql(context, &scope))
         .and_then(|()| context.io.charge_subrequest().map_err(anyhow::Error::msg))
     {
         return Box::pin(async move { Err(error) });
@@ -1973,6 +2087,9 @@ pub(crate) fn kv_blob(
     request: serde_json::Value,
     value: Option<Vec<u8>>,
 ) -> HandlerFuture<crate::kv_blob::BlobReply> {
+    if context.raft_storage.is_some() {
+        return crate::application::kv::raft_blob::rpc(context, request, value);
+    }
     let prepared: Result<_> = (|| {
         context.check_turn()?;
         let identity = context
@@ -2001,6 +2118,30 @@ pub(crate) fn rpc_cell(
     args: RpcData,
     call_scope: crate::host_rpc::CallScope,
 ) -> HandlerFuture<RpcData> {
+    if context.raft_storage.is_some() {
+        return crate::application::cell_bindings::rpc(
+            context, scope, name, method, args, call_scope,
+        );
+    }
+    if context.identity().is_none()
+        && scope.split_once(':').is_some_and(|(class, _)| {
+            (class == crate::deploy::SQL_CLASS && context.state.raft_sql)
+                || (class == crate::deploy::QUEUE_CLASS && context.state.raft_queue)
+                || (class == crate::deploy::KV_CLASS && context.state.raft_kv)
+                || context
+                    .state
+                    .raft_cell_classes
+                    .as_ref()
+                    .is_some_and(|classes| classes.contains_key(class))
+        })
+    {
+        return crate::application::consensus::native_ingress::rpc(
+            context, scope, name, method, args, call_scope,
+        );
+    }
+    if let Err(error) = check_fleet_sql(context, &scope) {
+        return Box::pin(async move { Err(error) });
+    }
     if crate::application::event_stream::is_event_scope(&scope) {
         return Box::pin(async { Err(anyhow!("event stream calls require a bound capability")) });
     }
@@ -2025,6 +2166,30 @@ pub(crate) fn rpc_cell_resource(
     method: String,
     args: RpcData,
 ) -> HandlerFuture<RpcData> {
+    let call_scope = crate::host_rpc::CallScope::in_context(
+        context,
+        context.io.rpc_deadline_ms.get().copied(),
+        None,
+    );
+    if context.raft_storage.is_some() {
+        return crate::application::cell_bindings::resource_rpc(
+            context, scope, name, method, args, call_scope,
+        );
+    }
+    if context
+        .state
+        .raft_cell_classes
+        .as_ref()
+        .is_some_and(|classes| {
+            scope
+                .split_once(':')
+                .is_some_and(|(class, _)| classes.contains_key(class))
+        })
+    {
+        return crate::application::consensus::native_ingress::resource_rpc(
+            context, scope, name, method, args, call_scope,
+        );
+    }
     if let Err(error) = context.check_turn() {
         return Box::pin(async move { Err(error) });
     }
@@ -2052,6 +2217,26 @@ pub(crate) fn event_rpc(
     args: RpcData,
     authority: crate::application::event_stream::Authority,
 ) -> HandlerFuture<RpcData> {
+    if context.raft_storage.is_some() {
+        return crate::application::cell_bindings::event_rpc(
+            context,
+            scope,
+            name,
+            method,
+            args,
+            crate::application::consensus::native_event_rpc::Authority::Event(authority),
+        );
+    }
+    if context.state.raft_event {
+        return crate::application::consensus::native_ingress::event_rpc(
+            context,
+            scope,
+            name,
+            method,
+            args,
+            crate::application::consensus::native_event_rpc::Authority::Event(authority),
+        );
+    }
     if let Err(error) = context
         .check_turn()
         .and_then(|()| crate::application::event_stream::validate_target(&scope, &authority))
@@ -2080,6 +2265,26 @@ pub(crate) fn catalog_rpc(
     method: String,
     args: RpcData,
 ) -> HandlerFuture<RpcData> {
+    if context.raft_storage.is_some() {
+        return crate::application::cell_bindings::event_rpc(
+            context,
+            scope,
+            Some(name),
+            method,
+            args,
+            crate::application::consensus::native_event_rpc::Authority::Catalog(authority),
+        );
+    }
+    if context.state.raft_event {
+        return crate::application::consensus::native_ingress::event_rpc(
+            context,
+            scope,
+            Some(name),
+            method,
+            args,
+            crate::application::consensus::native_event_rpc::Authority::Catalog(authority),
+        );
+    }
     if let Err(error) = context
         .check_turn()
         .and_then(|()| authority.validate_target(&scope, &method))

@@ -13,9 +13,9 @@
 
 #[path = "execution/select.rs"]
 mod tokio_select;
-// The retained externally supplied daemon conformance sources previously
-// ran in the binary and may name its library dependency explicitly.
-#[cfg(cellar_internal_tests)]
+// Shared integration fixtures and retained daemon conformance sources may name
+// the library dependency explicitly when included in an in-crate test.
+#[cfg(any(test, cellar_internal_tests))]
 extern crate self as cellar;
 #[doc(hidden)]
 pub use tokio_select::__asyncrt_select_support;
@@ -152,6 +152,9 @@ pub mod http_streams;
 pub mod kv_blob;
 #[path = "cli/kv_cli.rs"]
 pub mod kv_cli;
+#[cfg(not(cellar_internal_tests))]
+#[path = "fleet/lease_runtime.rs"]
+pub(crate) mod lease_runtime;
 #[path = "runtime/workers/loader_policy.rs"]
 pub mod loader_policy;
 #[path = "storage/object/local_store.rs"]
@@ -260,6 +263,8 @@ pub mod wake_format;
 pub mod ws_client;
 #[path = "transport/websocket/registry.rs"]
 pub mod ws_registry;
+#[path = "transport/websocket/shared.rs"]
+pub(crate) mod ws_shared;
 #[path = "transport/websocket/upgrades.rs"]
 pub(crate) mod ws_tunnel;
 

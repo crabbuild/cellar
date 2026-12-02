@@ -17,6 +17,19 @@ pub use crate::rpc_response::Usage as RpcResponseUsage;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) type ServiceGenerationResolver =
+    dyn Fn(&str, &str, [u8; 32]) -> anyhow::Result<crate::generation::GenerationId> + Send + Sync;
+
+pub(crate) type AssetResolver = dyn Fn(
+        crate::generation::GenerationId,
+        &str,
+        &str,
+        [u8; 32],
+        &str,
+    ) -> anyhow::Result<crate::assets::AssetResolver>
+    + Send
+    + Sync;
+
 /// Complete application event lifetimes, including post-response background
 /// work. Maintenance tasks and idle resident cells do not hold these counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,6 +102,8 @@ pub struct HostServices {
     loader: Arc<dyn crate::host_loader::LoaderService>,
     facets: Arc<dyn crate::host_facets::FacetService>,
     containers: Arc<crate::container::ContainerService>,
+    service_generations: Mutex<Option<Arc<ServiceGenerationResolver>>>,
+    asset_resolver: Mutex<Option<Arc<AssetResolver>>>,
     node_load: OnceLock<Arc<LiveLoad>>,
     node_operations: OnceLock<Arc<crate::daemon::operations::NodeOperations>>,
     raft_lifecycle: Arc<crate::raft::operations::NodeLifecycle>,
@@ -108,6 +123,7 @@ pub struct HostServices {
     events: Arc<crate::application::event_stream::service::Service>,
     wake_entry: crate::wake_entry::WakeEntryService,
     websockets: crate::ws_registry::WebSocketService,
+    websocket_prober: Arc<crate::application::websocket_shared::Prober>,
     http_streams: Arc<crate::http_streams::HttpStreamService>,
     metrics: MetricsBackend,
     #[cfg(all(test, cellar_internal_tests))]
@@ -115,6 +131,60 @@ pub struct HostServices {
 }
 
 impl HostServices {
+    pub(crate) fn install_service_generations(&self, resolver: Arc<ServiceGenerationResolver>) {
+        *self.service_generations.lock().unwrap() = Some(resolver);
+    }
+
+    pub(crate) fn raft_service_generation(
+        &self,
+        script: &str,
+        class: &str,
+        schema: [u8; 32],
+    ) -> anyhow::Result<crate::generation::GenerationId> {
+        let resolver = self
+            .service_generations
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(crate::application::consensus::CommandFailure::Unavailable)?;
+        resolver(script, class, schema)
+    }
+
+    pub(crate) fn install_asset_resolver(&self, resolver: Arc<AssetResolver>) {
+        *self.asset_resolver.lock().unwrap() = Some(resolver);
+    }
+
+    pub(crate) fn asset_resolver(&self) -> anyhow::Result<Arc<AssetResolver>> {
+        anyhow::ensure!(
+            self.accepts_work(),
+            crate::application::consensus::CommandFailure::Unavailable
+        );
+        self.asset_resolver
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| crate::application::consensus::CommandFailure::Unavailable.into())
+    }
+
+    pub(crate) fn raft_assets(
+        &self,
+        authority: &Arc<AssetResolver>,
+        generation: crate::generation::GenerationId,
+        script: &str,
+        class: &str,
+        schema: [u8; 32],
+        binding: &str,
+    ) -> anyhow::Result<crate::assets::AssetResolver> {
+        let resolver = self.asset_resolver()?;
+        // Generation counters belong to one runtime graph. Reinstalling a
+        // manager in this domain must not reinterpret a saved graph capability.
+        anyhow::ensure!(
+            Arc::ptr_eq(&resolver, authority),
+            crate::application::consensus::CommandFailure::Unavailable
+        );
+        resolver(generation, script, class, schema, binding)
+    }
+
     pub(crate) fn production() -> Self {
         Self {
             domain: OnceLock::new(),
@@ -125,6 +195,8 @@ impl HostServices {
             loader: Arc::new(crate::host_loader::LoaderRegistry::default()),
             facets: Arc::new(crate::host_facets::FacetRegistry::default()),
             containers: Arc::new(crate::container::ContainerService::default()),
+            service_generations: Mutex::new(None),
+            asset_resolver: Mutex::new(None),
             node_load: OnceLock::new(),
             node_operations: OnceLock::new(),
             raft_lifecycle: Arc::new(crate::raft::operations::NodeLifecycle::default()),
@@ -144,6 +216,7 @@ impl HostServices {
             events: Arc::new(crate::application::event_stream::service::Service::default()),
             wake_entry: crate::wake_entry::WakeEntryService::default(),
             websockets: crate::ws_registry::WebSocketService::default(),
+            websocket_prober: Arc::default(),
             http_streams: Arc::new(crate::http_streams::HttpStreamService::default()),
             metrics: MetricsBackend::Production(Mutex::new(ProcessLoadSampler::default())),
             #[cfg(all(test, cellar_internal_tests))]
@@ -162,6 +235,8 @@ impl HostServices {
             loader: Arc::new(crate::host_loader::LoaderRegistry::default()),
             facets: Arc::new(crate::host_facets::FacetRegistry::default()),
             containers: Arc::new(crate::container::ContainerService::default()),
+            service_generations: Mutex::new(None),
+            asset_resolver: Mutex::new(None),
             node_load: OnceLock::new(),
             node_operations: OnceLock::new(),
             raft_lifecycle: Arc::new(crate::raft::operations::NodeLifecycle::default()),
@@ -181,6 +256,7 @@ impl HostServices {
             events: Arc::new(crate::application::event_stream::service::Service::default()),
             wake_entry: crate::wake_entry::WakeEntryService::default(),
             websockets: crate::ws_registry::WebSocketService::default(),
+            websocket_prober: Arc::default(),
             http_streams: Arc::new(crate::http_streams::HttpStreamService::default()),
             metrics: MetricsBackend::Scripted(Mutex::new(HostMetricsSample::default())),
             #[cfg(all(test, cellar_internal_tests))]
@@ -261,6 +337,19 @@ impl HostServices {
         options: crate::container::EngineOptions,
     ) -> anyhow::Result<()> {
         self.containers.configure_options(options)
+    }
+
+    /// Bind this host's Blob provider before admitting application work.
+    /// This does not enable Fleet ownership or supply a SQLite durability proof.
+    /// A second binding or a closed host refuses; providers are never replaced.
+    /// Entered multipart maintenance belongs to this host's execution domain.
+    pub async fn configure_blob_store(&self, bucket: crate::bucket::Bucket) -> anyhow::Result<()> {
+        let domain = self.domain_token().ok_or(crate::asyncrt::DomainClosed)?;
+        domain
+            .run(async move {
+                crate::host_channels::try_set_blob_store(bucket).map_err(anyhow::Error::msg)
+            })
+            .await?
     }
 
     /// Install this node's policy before building application generations.
@@ -403,7 +492,22 @@ impl HostServices {
             .admit(scope, name, method, args)
     }
 
-    /// SDK submission reservations, sampled independently. Counts include
+    pub(crate) fn admit_outbound_fetch(
+        &self,
+        scope: &str,
+        name: Option<&str>,
+        request: &crate::application::Request,
+    ) -> Option<crate::outbound_rpc::AdmittedFetch> {
+        if !self.accepts_work() {
+            return None;
+        }
+        self.outbound_rpc
+            .get_or_init(|| crate::outbound_rpc::Budget::new(self.runtime_policy()))
+            .admit_fetch(scope, name, request)
+    }
+
+    /// Shared cell RPC and buffered Fetch reservations, sampled independently.
+    /// Counts include
     /// gate/queue/routing waits, retained local native drivers and undelivered
     /// replies and aliases of dense structured inputs. Bytes cover normalized
     /// request/copy/control allowances, not allocator usable size, guest heaps,
@@ -658,6 +762,12 @@ impl HostServices {
 
     pub(crate) fn websockets(&self) -> &crate::ws_registry::WebSocketService {
         &self.websockets
+    }
+
+    /// This execution domain's renewal index for the shared-group sessions
+    /// of the cells it leads.
+    pub(crate) fn websocket_prober(&self) -> Arc<crate::application::websocket_shared::Prober> {
+        self.websocket_prober.clone()
     }
 
     pub(crate) fn http_streams(&self) -> Arc<crate::http_streams::HttpStreamService> {

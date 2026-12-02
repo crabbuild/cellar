@@ -21,10 +21,13 @@ pub enum RuntimeError {
     Protocol(String),
     NotLeader,
     NotReady,
+    DeadlineExceeded,
     NotFound,
     AlreadyAttached,
     Overloaded,
     StaleCompletion,
+    /// This process retains the failed group; serving requires recovery on restart.
+    GroupQuarantined,
     Closed,
 }
 
@@ -144,8 +147,8 @@ pub(crate) struct RestartLeadershipCheck {
 /// Leader-local replication observations. These are neither apply nor quorum
 /// proofs; the owner rechecks actual progress when accepting a transfer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplicationStatus {
-    pub replica: ReplicaIdentity,
+pub struct ReplicationStatus<S = cellar_logic::consensus::GroupScope> {
+    pub replica: ReplicaIdentity<S>,
     pub term: Term,
     pub membership_revision: LogIndex,
     pub committed: LogIndex,
@@ -256,28 +259,16 @@ pub enum RuntimeEventKind {
     },
 }
 
-/// Admission remains charged while this event is in either runtime queue.
+/// Admission remains charged while this event is queued or owned by delivery.
+/// Retain ordinary message events until their transport attempt completes:
+/// configuration apply waits for prior owners before revoking membership.
+/// Snapshot events transfer ownership to the separate snapshot protocol.
 pub struct RuntimeEvent {
     pub kind: RuntimeEventKind,
     pub(crate) _permit: std::sync::Arc<Permit>,
 }
 
-impl RuntimeEvent {
-    /// A deferred apply retains the same admission until both the blocking
-    /// effect and its retry owner release the immutable entry bytes.
-    pub(crate) fn clone_apply(&self) -> Option<Self> {
-        let RuntimeEventKind::Apply { ticket, entry } = &self.kind else {
-            return None;
-        };
-        Some(Self {
-            kind: RuntimeEventKind::Apply {
-                ticket: ticket.clone(),
-                entry: entry.clone(),
-            },
-            _permit: self._permit.clone(),
-        })
-    }
-}
+impl RuntimeEvent {}
 
 impl RuntimeEventKind {
     pub(crate) fn bytes(&self) -> usize {
@@ -303,11 +294,58 @@ pub(crate) fn entry_position(entry: &Entry) -> LogPosition {
     }
 }
 
+/// Canonical protobuf hashing uses bounded serializer scratch, including for a
+/// committed successor which has not obtained physical-apply input admission.
 pub(crate) fn entry_digest(entry: &Entry) -> Result<[u8; 32], RuntimeError> {
-    Ok(Sha256::digest(
-        entry
-            .write_to_bytes()
-            .map_err(|e| RuntimeError::Protocol(e.to_string()))?,
-    )
-    .into())
+    struct Sink(Sha256);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink(Sha256::new());
+    entry
+        .write_to_writer(&mut sink)
+        .map_err(|error| RuntimeError::Protocol(error.to_string()))?;
+    Ok(sink.0.finalize().into())
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_entry_digest_matches_canonical_protobuf() -> Result<(), RuntimeError> {
+        for length in [0, 1, 4095, 4096, 4097, 65536] {
+            let mut entry = Entry {
+                entry_type: ::raft::prelude::EntryType::EntryConfChangeV2,
+                index: u64::MAX - 1,
+                term: u64::MAX - 2,
+                data: (0..length)
+                    .map(|index| (index % 251) as u8)
+                    .collect::<Vec<_>>()
+                    .into(),
+                context: b"canonical-context".to_vec().into(),
+                sync_log: true,
+                ..Default::default()
+            };
+            entry
+                .mut_unknown_fields()
+                .add_length_delimited(99, b"unknown-field".to_vec());
+            let bytes = entry
+                .write_to_bytes()
+                .map_err(|error| RuntimeError::Protocol(error.to_string()))?;
+            assert_eq!(
+                entry_digest(&entry)?,
+                <[u8; 32]>::from(Sha256::digest(bytes))
+            );
+        }
+        Ok(())
+    }
 }

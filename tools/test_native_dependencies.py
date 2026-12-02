@@ -17,7 +17,7 @@ class NativeDependencies(unittest.TestCase):
         (self.root / "Cargo.toml").write_text(
             '[workspace]\nresolver="2"\nmembers=["crates/*", "tools/rpc/host"]\nexclude=["support/v8"]\n')
         self.package("support/v8", "v8")
-        self.package("crates/cellar", "cellar")
+        self.package("crates/cellar", "cellar-main")
         self.package("crates/cellar-python", "cellar-python")
         self.package("crates/native-app", "native-app")
         self.package("crates/cellar-javascript", "cellar-javascript", '''

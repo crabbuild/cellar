@@ -1,0 +1,33 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+[package]
+name = "cellar-primitive-coverage"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+publish = false
+description = "Representative CG-17 voter application for the primitive coverage runner"
+
+[[bin]]
+name = "cellar-primitive-coverage"
+path = "main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+cellar.workspace = true
+cellar-axum.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+object_store = { workspace = true, features = ["aws"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tikv-jemallocator.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[lints.clippy]
+disallowed_macros = "forbid"

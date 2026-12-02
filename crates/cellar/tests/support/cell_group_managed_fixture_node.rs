@@ -1,0 +1,730 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Managed namespace capability and actual node startup fixture.
+
+use super::*;
+use object_store::list::*;
+
+pub struct NoListing;
+
+#[async_trait::async_trait]
+impl PaginatedListStore for NoListing {
+    async fn list_paginated(
+        &self,
+        _: Option<&str>,
+        _: PaginatedListOptions,
+    ) -> object_store::Result<PaginatedListResult> {
+        Err(object_store::Error::NotSupported {
+            source: "managed discovery never lists".into(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Fixture {
+    pub(super) peer_ports: Arc<super::peer_ports::PeerPorts>,
+    pub domain: Arc<ExecutionDomain>,
+    pub store: Arc<fault::Store>,
+    /// Optional fault adapter for this host over the shared backing store.
+    pub host_store: Option<Arc<fault::Store>>,
+    pub catalog: FleetCatalog,
+    pub declaration: RaftNamespaceRegistration,
+    pub additional_namespaces: Vec<RaftNamespaceRegistration>,
+    pub application: Arc<dyn Application>,
+    /// One deployed application declaration, independent of each voter label.
+    pub configuration: Option<cellar::engine_api::WorkerConfigOptions>,
+    pub services: Vec<(String, String, Option<String>)>,
+    /// Worker Loader bindings of the deployed application.
+    pub loaders: Vec<String>,
+    pub assets: Option<cellar::assets::AssetResolver>,
+    pub crons: Vec<String>,
+    pub event_streams: Vec<cellar::sdk::event_stream::Definition>,
+    pub cohosted: Vec<(
+        cellar::engine_api::WorkerConfigOptions,
+        Arc<dyn Application>,
+    )>,
+    pub external_http: Option<Arc<http::Owner>>,
+    /// Captured physical I/O provider for the initial node owner.
+    pub filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    pub effects: Option<RaftEffectOptions>,
+    pub cell_limits: cellar::application::limits::CellLimits,
+    pub sql_workers: usize,
+    pub ordinary_admission: Option<(usize, usize)>,
+    pub max_pending_transactions: usize,
+    pub max_client_identities: usize,
+    pub max_input_bytes: usize,
+    /// An explicit, shorter source-observation lifetime for expiry drills.
+    pub stale_source_timeout_ms: Option<u64>,
+    pub small_segments: bool,
+    pub settle_periodic_purges: bool,
+    /// Explicit cache profile within the unchanged node namespace bank.
+    pub directory_cache_bytes: Option<usize>,
+    pub payloads: Option<CellGroupPayloadLimits>,
+    pub blob_bucket: Option<Bucket>,
+    pub image_bytes: u64,
+    /// Logical admission only; physical attestations and engine/image limits stay unchanged.
+    pub logical_byte_capacity: Option<u64>,
+    /// Declared fixture labels only; these do not prove independent hosts.
+    pub placement_domains: Option<std::collections::BTreeMap<NodeId, (String, String)>>,
+    pub spec: FleetNodeSpec,
+}
+
+impl Fixture {
+    pub fn version_keys() -> Result<VersionKeys> {
+        Ok(VersionKeys::new(
+            VersionSigningKey::new([31; 32], u64::MAX)?,
+            vec![],
+            Duration::from_secs(86400),
+        )?)
+    }
+
+    pub async fn new(rooted: bool) -> Result<Self> {
+        Box::pin(Self::with_class(
+            rooted,
+            RaftClass::new("Counter", 1, [81; 32])?,
+        ))
+        .await
+    }
+
+    pub async fn with_class(rooted: bool, class: RaftClass) -> Result<Self> {
+        Box::pin(Self::with_store(
+            rooted,
+            class,
+            Arc::new(fault::Store::default()),
+        ))
+        .await
+    }
+
+    pub async fn with_store(
+        rooted: bool,
+        class: RaftClass,
+        store: Arc<fault::Store>,
+    ) -> Result<Self> {
+        let name = class.name().to_owned();
+        let application: Arc<dyn Application> =
+            Arc::new(Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(class)?);
+        Box::pin(Self::with_application(rooted, &name, application, store)).await
+    }
+
+    pub async fn with_application(
+        rooted: bool,
+        name: &str,
+        application: Arc<dyn Application>,
+        store: Arc<fault::Store>,
+    ) -> Result<Self> {
+        Box::pin(Self::with_namespaces(rooted, &[name], application, store)).await
+    }
+
+    pub async fn with_namespaces(
+        rooted: bool,
+        names: &[&str],
+        application: Arc<dyn Application>,
+        store: Arc<fault::Store>,
+    ) -> Result<Self> {
+        let definitions = names
+            .iter()
+            .map(|name| application.resolve_raft_class(name))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Self::with_definitions(rooted, definitions, application, store).await
+    }
+
+    pub async fn with_definitions(
+        rooted: bool,
+        definitions: Vec<Arc<RaftClass>>,
+        application: Arc<dyn Application>,
+        store: Arc<fault::Store>,
+    ) -> Result<Self> {
+        Self::with_definition_policies(
+            rooted,
+            definitions
+                .into_iter()
+                .map(|class| (class, Durability::Quorum))
+                .collect(),
+            application,
+            store,
+        )
+        .await
+    }
+
+    pub async fn with_definition_policies(
+        rooted: bool,
+        definitions: Vec<(Arc<RaftClass>, Durability)>,
+        application: Arc<dyn Application>,
+        store: Arc<fault::Store>,
+    ) -> Result<Self> {
+        ensure!(!definitions.is_empty());
+        let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
+        let catalog = Self::open_catalog(&domain, store.clone(), ClusterId::new([1; 16])?)?;
+        catalog.initialize(TIMEOUT).await?;
+        let namespace_catalog = Catalog::new(
+            store.clone(),
+            CatalogOptions {
+                prefix: "managed/".into(),
+                ..Default::default()
+            },
+        )?;
+        let mut declarations = Vec::new();
+        for (index, (class, minimum)) in definitions.iter().enumerate() {
+            let namespace = NamespaceId::new(
+                [if index == 0 {
+                    2
+                } else {
+                    180 + u8::try_from(index)?
+                }; 16],
+            )?;
+            let cut = catalog.read(TIMEOUT).await?;
+            let identity = request(
+                if index == 0 {
+                    1
+                } else {
+                    200 + u8::try_from(index)?
+                },
+                cut.revision(),
+            );
+            let mut config = NamespaceConfig::new(
+                ClusterId::new([1; 16])?,
+                namespace,
+                NamespaceMode::Raft,
+                class.schema_digest(),
+            );
+            config.minimum_durability = *minimum;
+            if rooted {
+                config.image_storage = RaftImageStorage::Extents;
+            }
+            declarations.push(
+                catalog
+                    .provision_managed_namespace(
+                        &identity,
+                        &namespace_catalog,
+                        config,
+                        class,
+                        DirectoryLimits::default(),
+                        TIMEOUT,
+                    )
+                    .await?,
+            );
+        }
+        let declaration = declarations[0].clone();
+        let spec = FleetNodeSpec {
+            node: NodeId::new([4; 16])?,
+            disk: DiskLineage::new([14; 16])?,
+            physical_host: IncarnationId::new([90; 16])?,
+            label: "shared-managed".into(),
+            server_name: "localhost".into(),
+            capability_digest: RaftManagedHostOptions::capability_digest(&declarations)?,
+            storage_instance: None,
+        };
+        let cut = catalog.read(TIMEOUT).await?;
+        catalog
+            .register_node(&cut, &request(2, cut.revision()), &spec, TIMEOUT)
+            .await?;
+        Ok(Self {
+            peer_ports: Arc::new(super::peer_ports::PeerPorts::default()),
+            domain,
+            store,
+            host_store: None,
+            catalog,
+            declaration,
+            additional_namespaces: declarations.into_iter().skip(1).collect(),
+            application,
+            configuration: None,
+            services: Vec::new(),
+            loaders: Vec::new(),
+            assets: None,
+            crons: Vec::new(),
+            event_streams: Vec::new(),
+            cohosted: Vec::new(),
+            external_http: None,
+            filesystem: Arc::new(cellar_ltx::DirectFileSystem),
+            effects: None,
+            cell_limits: Default::default(),
+            sql_workers: 2,
+            ordinary_admission: None,
+            max_pending_transactions: 32,
+            max_client_identities: 1024,
+            max_input_bytes: 1024,
+            stale_source_timeout_ms: None,
+            small_segments: false,
+            settle_periodic_purges: false,
+            directory_cache_bytes: None,
+            payloads: None,
+            blob_bucket: None,
+            image_bytes: 256 * 1024 * 1024,
+            logical_byte_capacity: None,
+            placement_domains: None,
+            spec,
+        })
+    }
+
+    pub async fn start_node(&self, directory: &Path) -> Result<Node> {
+        Box::pin(start_configured_node(
+            directory,
+            self.application.clone(),
+            &self.spec.label,
+            self.filesystem.clone(),
+            Frontend {
+                options: self.configuration.clone(),
+                services: self.services.clone(),
+                loaders: self.loaders.clone(),
+                assets: self.assets.clone(),
+                crons: self.crons.clone(),
+                event_streams: self.event_streams.clone(),
+                external_http: self.external_http.clone(),
+                cell_limits: self.cell_limits,
+                cohosted: self.cohosted.clone(),
+                blob_bucket: self.blob_bucket.clone(),
+            },
+        ))
+        .await
+    }
+
+    pub fn open_catalog(
+        domain: &ExecutionDomain,
+        store: Arc<fault::Store>,
+        cluster: ClusterId,
+    ) -> Result<FleetCatalog> {
+        let bucket = Bucket::from_clients(
+            store.clone(),
+            store,
+            Arc::new(NoListing),
+            StorageBackend::S3,
+            "managed-component".into(),
+            "tenant/".into(),
+        )?;
+        Ok(FleetCatalog::new(
+            domain,
+            bucket,
+            cluster,
+            IncarnationId::new([80; 16])?,
+            "hosts/",
+        )?)
+    }
+
+    pub async fn config(
+        &self,
+        node: &Node,
+        mode: LogOpenMode,
+        generation: u8,
+    ) -> Result<(RaftCellsConfig, RaftCellsServices)> {
+        self.config_with_control_candidate(node, mode, generation, None)
+            .await
+    }
+
+    pub fn rejected_peer_addresses(&self) -> usize {
+        self.peer_ports.rejections()
+    }
+
+    pub async fn config_with_control_candidate(
+        &self,
+        node: &Node,
+        mode: LogOpenMode,
+        generation: u8,
+        candidate: Option<tokio::net::TcpListener>,
+    ) -> Result<(RaftCellsConfig, RaftCellsServices)> {
+        let cut = self
+            .catalog
+            .read(TIMEOUT)
+            .await
+            .context("read the Fleet head for host authorization")?;
+        let authorization = self
+            .catalog
+            .authorize_host(&cut, self.spec.node, TIMEOUT)
+            .await
+            .context("authorize the host against the Fleet head")?;
+        let listeners = self.peer_ports.bind(self.spec.node, candidate).await?;
+        let process = ProcessGeneration::new([generation; 16])?;
+        let peer = RaftPeerNode {
+            node: self.spec.node,
+            disk: self.spec.disk,
+            process,
+            label: self.spec.label.clone(),
+            server_name: "localhost".into(),
+            control_address: listeners.control.local_addr()?,
+            data_address: listeners.data.local_addr()?,
+            query_address: listeners.query.local_addr()?,
+        };
+        let groups = (1 + self.additional_namespaces.len()).max(2);
+        let mut host = RaftHostOptions {
+            max_groups: groups,
+            max_input_bytes: self.max_input_bytes,
+            effects: self.effects,
+            ..Default::default()
+        };
+        if let Some(timeout) = self.stale_source_timeout_ms {
+            host.stale_source_timeout_ms = timeout;
+        }
+        // Keep two group reservations plus the attested existing usage inside
+        // the fixture's unchanged 1-GiB platform budget. Tests can explicitly
+        // restore the oversized image profile to qualify its capacity refusal.
+        host.images.max_bytes = self.image_bytes;
+        // Snapshot/current/private/apply/incoming ownership admits eight copies.
+        host.execution.max_image_bytes = self.image_bytes / 8;
+        host.execution.max_pending_transactions = self.max_pending_transactions;
+        host.execution.max_client_identities = self.max_client_identities;
+        let (region, zone) = self
+            .placement_domains
+            .as_ref()
+            .and_then(|domains| domains.get(&self.spec.node))
+            .cloned()
+            .unwrap_or_else(|| ("local".into(), "node".into()));
+        host.node_profile = Some(RaftNodeProfile {
+            pool: "test".into(),
+            region,
+            zone,
+            group_capacity: u32::try_from(groups)?,
+            byte_capacity: self
+                .logical_byte_capacity
+                .unwrap_or(host.images.max_bytes * groups as u64),
+            bytes_per_group: host.images.max_bytes,
+            leader_capacity: u32::try_from(groups)?,
+            draining: false,
+        });
+        host.node_directory = Some(RaftNodeDirectoryOptions::default());
+        host.managed = Some(RaftManagedHostOptions {
+            authorization,
+            namespaces: std::iter::once(self.declaration.clone())
+                .chain(self.additional_namespaces.iter().cloned())
+                .collect(),
+        });
+        if self.settle_periodic_purges {
+            host.settle_periodic_raft_purges = true;
+            host.member_cleanup = Some(FleetMovementServiceOptions {
+                interval: Duration::from_millis(100),
+                turn_timeout: TIMEOUT,
+                ..Default::default()
+            });
+        }
+        if self.declaration.namespace.image_storage == RaftImageStorage::Extents {
+            host.extents = Some(Default::default());
+        }
+        let mut log = ReplicaLogOptions::new(
+            node.info().data_dir.join("raft"),
+            peer.node,
+            peer.disk,
+            process,
+            mode,
+        );
+        log.max_groups = groups;
+        if self.small_segments {
+            log.target_file_bytes = 4096;
+            log.purge_threshold_bytes = 8192;
+            log.purge_interval_ms = None;
+        }
+        if self.settle_periodic_purges {
+            log.purge_threshold_bytes = 64 * 1024;
+            log.purge_interval_ms = Some(500);
+        }
+        let mut shared = limits();
+        shared.payloads = self.payloads;
+        shared.controller.max_groups = groups;
+        if let Some((items, bytes)) = self.ordinary_admission {
+            shared.controller.max_commands = items;
+            shared.controller.max_command_bytes = bytes;
+        }
+        shared.namespaces.max_namespaces = 1 + self.additional_namespaces.len();
+        if let Some(bytes) = self.directory_cache_bytes {
+            shared.directory.max_cache_bytes = bytes;
+        }
+        shared.sql.workers = self.sql_workers;
+        shared.dispatch.max_input_bytes = self.max_input_bytes;
+        if self.small_segments {
+            shared.controller.checkpoints = Some(CellGroupCheckpointPolicy {
+                interval_entries: 1,
+                max_parallel: 1,
+            });
+        }
+        Ok((
+            RaftCellsConfig {
+                infrastructure: NodeRaftConfig {
+                    log,
+                    consensus: RaftRuntimeOptions {
+                        max_groups: groups,
+                        ..Default::default()
+                    },
+                    transport: TransportOptions::default(),
+                },
+                catalog: CatalogOptions {
+                    prefix: "managed/".into(),
+                    ..Default::default()
+                },
+                namespaces: std::iter::once(&self.declaration)
+                    .chain(self.additional_namespaces.iter())
+                    .map(|declaration| RaftNamespaceConfig {
+                        namespace: declaration.namespace.clone(),
+                        class: declaration.class.clone(),
+                        initialize: None,
+                    })
+                    .collect(),
+                groups: vec![],
+                peers: vec![peer],
+                query_origins: vec![],
+                command_origins: vec![],
+                host,
+                shared,
+            },
+            RaftCellsServices {
+                recovery: None,
+                listeners,
+                tls: RaftTls::new(
+                    vec![include_bytes!("../../transport/tcp/fixtures/ca.der")
+                        .to_vec()
+                        .into()],
+                    vec![include_bytes!("../../transport/tcp/fixtures/server.der")
+                        .to_vec()
+                        .into()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        include_bytes!("../../transport/tcp/fixtures/key.der").to_vec(),
+                    )
+                    .into(),
+                )?,
+                store: self.host_store.as_ref().unwrap_or(&self.store).clone(),
+                application: self.application.clone(),
+                versions: Self::version_keys()?,
+            },
+        ))
+    }
+}
+
+pub fn request(id: u8, revision: u64) -> FleetRequestIdentity {
+    FleetRequestIdentity {
+        id: [id; 16],
+        operation: [100; 16],
+        principal: "managed-test".into(),
+        expected_revision: revision,
+    }
+}
+
+pub fn limits() -> CellGroupNodeLimits {
+    CellGroupNodeLimits {
+        payloads: None,
+        namespaces: CellGroupHostLimits {
+            max_namespaces: 1,
+            namespace_bytes: 16 * 1024 * 1024,
+        },
+        controller: CellGroupControllerLimits {
+            max_groups: 2,
+            max_parallel_apply: 2,
+            retry_interval_ms: 5,
+            max_commands: 2,
+            max_command_bytes: 64 * 1024,
+            max_callbacks: 2,
+            checkpoints: None,
+        },
+        sql: CellSqlLimits {
+            workers: 2,
+            queue_per_worker: 4,
+            max_pending_cells: 8,
+            group_pending_cells: 8,
+            node_bytes: 512 * 1024 * 1024,
+            group_bytes: 512 * 1024 * 1024,
+        },
+        provisioning: CellGroupProvisionLimits {
+            max_preparations: 1,
+            max_preparation_bytes: 512 * 1024 * 1024,
+            max_parallel_preparations: 1,
+            max_waiters: 2,
+            peer_revision: 1,
+        },
+        directory: DirectoryLimits::default(),
+        dispatch: CellDispatchLimits {
+            max_cached_routes: 32,
+            route_cache_bytes: 256 * 1024,
+            max_invocations: 8,
+            retained_bytes: 1024 * 1024,
+            max_input_bytes: 1024,
+        },
+        manifest: ManifestLimits {
+            max_cells: 32,
+            max_depth: 16,
+        },
+        entries: Default::default(),
+        manifest_pages: 1024,
+        manifest_bytes: 16 * 1024 * 1024,
+        retained_roots: 16,
+        max_effect_rows: 100,
+        checkpoints: None,
+        archive: None,
+    }
+}
+
+pub async fn start_node(
+    directory: &Path,
+    application: Arc<dyn Application>,
+    label: &str,
+) -> Result<Node> {
+    Box::pin(start_node_with_filesystem(
+        directory,
+        application,
+        label,
+        Arc::new(cellar_ltx::DirectFileSystem),
+    ))
+    .await
+}
+
+pub async fn start_node_with_filesystem(
+    directory: &Path,
+    application: Arc<dyn Application>,
+    label: &str,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+) -> Result<Node> {
+    Box::pin(start_configured_node(
+        directory,
+        application,
+        label,
+        filesystem,
+        Frontend::default(),
+    ))
+    .await
+}
+
+#[derive(Default)]
+struct Frontend {
+    assets: Option<cellar::assets::AssetResolver>,
+    services: Vec<(String, String, Option<String>)>,
+    loaders: Vec<String>,
+    options: Option<cellar::engine_api::WorkerConfigOptions>,
+    crons: Vec<String>,
+    event_streams: Vec<cellar::sdk::event_stream::Definition>,
+    external_http: Option<Arc<http::Owner>>,
+    cell_limits: cellar::application::limits::CellLimits,
+    cohosted: Vec<(
+        cellar::engine_api::WorkerConfigOptions,
+        Arc<dyn Application>,
+    )>,
+    blob_bucket: Option<Bucket>,
+}
+
+async fn start_configured_node(
+    directory: &Path,
+    application: Arc<dyn Application>,
+    label: &str,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    frontend: Frontend,
+) -> Result<Node> {
+    let Frontend {
+        services: service_bindings,
+        loaders,
+        assets,
+        options,
+        crons,
+        event_streams,
+        external_http,
+        cell_limits,
+        cohosted,
+        blob_bucket,
+    } = frontend;
+    let classes = vec![];
+    let shutdown = ShutdownPolicy::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let probe_signer = Arc::new(PeerProbeSigner::generate());
+    let mut config = NodeConfig::new(
+        ActorIdentity {
+            node: label.into(),
+            advertise: internal_listener.local_addr()?.to_string(),
+            region: "test".into(),
+        },
+        ActorOptions {
+            core: ActorPolicy {
+                max_resident: 16,
+                max_cached_routes: 0,
+                max_activations: 8,
+                max_evictions: 4,
+                max_releases: 4,
+                max_outbound_websockets: 8,
+                ownership_on_evict: OwnershipOnEvict::Sticky,
+                require_node_lease: true,
+                peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                operation_deadline_ms: Some(3000),
+                owner_log_recovery_backoff_ms: 50,
+                owner_log_recovery_attempts: 3,
+                alarm_resident_ms: 100,
+                idle_evict_ms: None,
+                pressure: Default::default(),
+            },
+            lease_ttl_ms: 1000,
+            placement_weight: 1,
+            generation: probe_signer.public_key_hex(),
+            resume_generation: None,
+        },
+        directory.into(),
+    );
+    config.shutdown = shutdown;
+    config.cell_limits = cell_limits;
+    let peer_http = reqwest::Client::builder().no_proxy().build()?;
+    let peer_auth = Arc::new(PeerAuth::new([11; 32], label)?);
+    let services = NodeServices {
+        wall_clock: None,
+        http_client: None,
+        host_executor: tokio::runtime::Handle::current(),
+        core_executor: tokio::runtime::Handle::current(),
+        listener,
+        internal_listener,
+        peer_http,
+        peer_auth,
+        probe_signer,
+        fleet: None,
+        containers: None,
+        metrics: None,
+    };
+    let script = options
+        .as_ref()
+        .map_or(label, |options| &options.script_name);
+    let mut graph = graph::graph(script, "", classes);
+    graph.primary.asset_binding = assets.as_ref().map(|_| "ASSETS".into());
+    graph.primary.assets = assets;
+    graph.primary.services = service_bindings;
+    graph.primary.loader_bindings = loaders;
+    graph.primary.crons = crons;
+    graph.primary.event_streams = event_streams;
+    if let Some(options) = options {
+        graph.primary.options = options;
+    }
+    let mut compiled = CompiledApplications::default().register(
+        &graph.primary.script_name,
+        "test",
+        move || Ok(application.clone()),
+    )?;
+    for (options, application) in cohosted {
+        let script = options.script_name.clone();
+        let mut deployment = graph::graph(&script, "", Vec::new()).primary;
+        deployment.options = options;
+        graph.cohosted.push(deployment);
+        compiled = compiled.register(script, "test", move || Ok(application.clone()))?;
+    }
+    let node = if let Some(http) = external_http {
+        let public_address = services.listener.local_addr()?;
+        let (node, ingress) = Node::start_external(
+            config,
+            ExternalNodeServices {
+                wall_clock: services.wall_clock,
+                http_client: services.http_client,
+                host_executor: services.host_executor,
+                core_executor: services.core_executor,
+                public_address,
+                ingress_capacity: 16,
+                internal_listener: services.internal_listener,
+                peer_http: services.peer_http,
+                peer_auth: services.peer_auth,
+                probe_signer: services.probe_signer,
+                fleet: services.fleet,
+                containers: services.containers,
+                metrics: services.metrics,
+            },
+            graph,
+            compiled,
+        )
+        .await?;
+        http.serve(services.listener, ingress);
+        node
+    } else {
+        Node::start_with_filesystem(config, services, graph, compiled, filesystem).await?
+    };
+    if let Some(bucket) = blob_bucket {
+        if let Err(error) = node.services().configure_blob_store(bucket).await {
+            node.shutdown(ShutdownMode::Preserve).await?;
+            return Err(error).context("install explicit shared-group Blob provider");
+        }
+    }
+    Ok(node)
+}

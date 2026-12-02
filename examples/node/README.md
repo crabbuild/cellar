@@ -18,7 +18,6 @@ CPU: native addons and the Node executable are platform-specific. The current
 process supervisor supports Unix (macOS and Linux); Windows is refused.
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-<checkout-name>"
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/node --ignore-scripts
 npm run --prefix examples/node build
@@ -39,7 +38,7 @@ For development, select the application and Node executable at the CLI boundary:
 ```sh
 export CELLAR_NODE_ENTRY="$PWD/examples/node/dist/app.js"
 export CELLAR_NODE_EXECUTABLE="$(command -v node)"
-"$CARGO_TARGET_DIR/debug/cellar-node-example" --help
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-node-example" --help
 ```
 
 An unpackaged executable embeds a local Counter deployment graph. Start it with the same

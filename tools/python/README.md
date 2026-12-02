@@ -57,7 +57,7 @@ cargo build -p cellar-python --bin cellar-python-example --features embed --lock
 export CELLAR_PYTHON_INVENTORY="$CELLAR_PYTHON_PREFIX/inventory.json"
 export CELLAR_PYTHON_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 "$PYO3_PYTHON" tools/python/environment.py capture --python "$PYO3_PYTHON" \
-  --site-packages "$CELLAR_PYTHON_SITE_PACKAGES" --native-host "$CARGO_TARGET_DIR/debug/cellar-python-example" --source examples/python/app.py \
+  --site-packages "$CELLAR_PYTHON_SITE_PACKAGES" --native-host "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-python-example" --source examples/python/app.py \
   --filename app.py --descriptor examples/python/descriptor.json \
   --target "$CELLAR_PYTHON_TARGET" --output "$CELLAR_PYTHON_INVENTORY"
 "$PYO3_PYTHON" tools/python/environment.py bundle "$CELLAR_PYTHON_INVENTORY" \
@@ -66,7 +66,7 @@ export CELLAR_PYTHON_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
   --inventory "$CELLAR_PYTHON_INVENTORY" --archive "$CELLAR_PYTHON_PREFIX/environment.tar.gz" \
   --output "$CELLAR_PYTHON_PREFIX/project.json"
 cargo build -p cellar-main --bin cellar --example python-package-qualification --locked
-"$CARGO_TARGET_DIR/debug/cellar" build "$CELLAR_PYTHON_PREFIX/project.json" \
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" build "$CELLAR_PYTHON_PREFIX/project.json" \
   --output /absolute/private/path/python-package
 "$PYO3_PYTHON" tools/python/environment.py verify "$CELLAR_PYTHON_INVENTORY"
 ```
@@ -174,12 +174,12 @@ negative-oracle regression with `python3 tools/python/test_qualification_guards.
 
 ```sh
 python3 tools/python/qualify_inventory.py \
-  --host "$CARGO_TARGET_DIR/debug/cellar-python-example" \
+  --host "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-python-example" \
   --inventory "$CELLAR_PYTHON_INVENTORY" --scratch-prefix "$CELLAR_PYTHON_PREFIX"
 python3 tools/python/qualify_prerequisites.py \
-  --inventory "$CELLAR_PYTHON_INVENTORY" --native-host "$CARGO_TARGET_DIR/debug/cellar-python-example" \
-  --target-dir "$CARGO_TARGET_DIR" --output /absolute/private/path/prerequisite-qualification
-python3 examples/python/smoke.py --cellar "$CARGO_TARGET_DIR/debug/cellar" \
+  --inventory "$CELLAR_PYTHON_INVENTORY" --native-host "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-python-example" \
+  --target-dir "${CARGO_TARGET_DIR:-$PWD/target}" --output /absolute/private/path/prerequisite-qualification
+python3 examples/python/smoke.py --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
   --project "$CELLAR_PYTHON_PREFIX/project.json" --with-cron
 cargo run -p cellar-main --example python-package-qualification --locked -- \
   /absolute/private/path/python-package /absolute/private/path
@@ -202,14 +202,14 @@ package as the third qualification argument:
 
 ```sh
 python3 tools/python/rolling_project.py "$CELLAR_PYTHON_PREFIX/project.json" \
-  --native-host "$CARGO_TARGET_DIR/debug/cellar-python-example" \
+  --native-host "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-python-example" \
   --output /absolute/private/path/rolling-project
-"$CARGO_TARGET_DIR/debug/cellar" build /absolute/private/path/rolling-project/project.json \
+"${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" build /absolute/private/path/rolling-project/project.json \
   --output /absolute/private/path/python-package-v2
 cargo run -p cellar-main --example python-package-qualification --locked -- \
   /absolute/private/path/python-package /absolute/private/path \
   /absolute/private/path/python-package-v2 \
-  --supervisor "$CARGO_TARGET_DIR/debug/cellar"
+  --supervisor "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar"
 ```
 
 The generator creates a new directory, copies the example entry point, changes

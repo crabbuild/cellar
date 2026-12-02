@@ -5,15 +5,19 @@ import copy
 from pathlib import Path
 import re
 import unittest
-from raft_metrics import BOUNDS, COUNTERS, FIELDS, OPERATIONS, delta, phases, periodic, samples, snapshot
+from raft_metrics import (
+    BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
+    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, SETTLEMENT_COUNTERS,
+    SETTLEMENT_OPERATIONS, delta, periodic, phases, samples, snapshot,
+)
 
 
-def observation(source='1' * 32, stamp=1):
+def observation(source='1' * 32, stamp=1, operations=OPERATIONS, counters=COUNTERS):
     return {'source': source, 'available': True, 'saturated': False, 'sampled_at_us': str(stamp),
-            'counters': [{'name': name, 'value': '0'} for name in COUNTERS],
+            'counters': [{'name': name, 'value': '0'} for name in counters],
             'operations': [{'name': name, **dict.fromkeys(FIELDS, '0'),
                             'buckets': [{'upper_us': None if upper is None else str(upper), 'count': '0'} for upper in BOUNDS]}
-                           for name in OPERATIONS]}
+                           for name in operations]}
 
 
 def completed(raw, duration, outcome='succeeded'):
@@ -28,17 +32,21 @@ def completed(raw, duration, outcome='succeeded'):
 
 def rows(stamp, node_count=3):
     return [{'node': node, 'started_ns': stamp * 10 + node, 'finished_ns': stamp * 10 + node + 1,
-             'sample': {'performance': observation(str(node) * 32, stamp), 'resources': {'sql': {}, 'groups': {}}}}
+             'sample': {'performance': observation(str(node) * 32, stamp), 'resources': {'sql': {}, 'physical_counts': {}}}}
             for node in range(1, node_count + 1)]
 
 
 class Measurements(unittest.TestCase):
     def test_metric_contract_matches_the_native_owner(self):
         rust = (Path(__file__).resolve().parents[2] / 'crates/cellar/durability/raft/performance.rs').read_text()
-        operations = rust.split('impl Operation {', 1)[1].split('#[derive', 1)[0]
-        counters = rust.split('impl Counter {', 1)[1].split('#[derive', 1)[0]
-        self.assertEqual(OPERATIONS, tuple(re.findall(r'"([a-z_]+)"', operations)))
-        self.assertEqual(COUNTERS, tuple(re.findall(r'"([a-z_]+)"', counters)))
+        def native_names(kind):
+            names = dict(re.findall(r'Self::(\w+) =>\s*(?:\{\s*)?"([a-z0-9_]+)"',
+                                    rust.split(f'impl {kind} {{', 1)[1].split('#[derive', 1)[0]))
+            variants = re.findall(rf'{kind}::(\w+)',
+                                  rust.split(f'const {kind.upper()}S:', 1)[1].split('];', 1)[0])
+            return tuple(names[variant] for variant in variants)
+        self.assertEqual(OPERATIONS, native_names('Operation'))
+        self.assertEqual(COUNTERS, native_names('Counter'))
         bounds = rust.split('const BOUNDS_US:', 1)[1].split('= [', 1)[1].split('];', 1)[0]
         values = [value.strip().replace('_', '') for value in bounds.split(',') if value.strip()]
         self.assertEqual(BOUNDS, tuple(None if value == 'u64::MAX' else int(value) for value in values))
@@ -164,6 +172,71 @@ class Measurements(unittest.TestCase):
 
 
 class ReclamationVocabulary(unittest.TestCase):
+    def test_current_command_phases_require_the_complete_counter_inventory(self):
+        for boundary in ('cell_kv_local_payload_preparations', 'sql_node_admission_refusals'):
+            raw = observation()
+            raw['counters'] = raw['counters'][:COUNTERS.index(boundary)]
+            with self.subTest(boundary=boundary), self.assertRaises(ValueError):
+                snapshot(raw)
+
+    def test_retained_first_group_windows_keep_all_operations(self):
+        raw = observation(operations=FIRST_GROUP_OPERATIONS, counters=SETTLEMENT_COUNTERS)
+        later = copy.deepcopy(raw)
+        later['sampled_at_us'] = '2'
+        self.assertEqual(tuple(delta(raw, later)['operations']), FIRST_GROUP_OPERATIONS)
+        with self.assertRaises(ValueError):
+            delta(raw, observation(stamp=2))
+        raw['operations'].pop()
+        with self.assertRaises(ValueError):
+            snapshot(raw)
+
+    def test_primitive_snapshots_preserve_complete_historical_counter_inventories(self):
+        for boundary in ('cell_kv_local_payload_preparations', 'sql_node_admission_refusals'):
+            raw = observation(operations=FIRST_GROUP_OPERATIONS)
+            raw['counters'] = raw['counters'][:COUNTERS.index(boundary)]
+            later = copy.deepcopy(raw)
+            later['sampled_at_us'] = '2'
+            later['counters'][-1]['value'] = '3'
+            result = delta(raw, later)
+            self.assertEqual(result['counters'][raw['counters'][-1]['name']], 3)
+            self.assertNotIn('sql_node_admission_refusals', result['counters'])
+            with self.assertRaises(ValueError):
+                delta(raw, observation(stamp=2))
+            raw['counters'].pop()
+            with self.assertRaises(ValueError):
+                snapshot(raw)
+        # Retained evidence ends at a complete earlier vocabulary; every partial
+        # truncation of the two newest counter blocks still refuses.
+        oldest = COUNTERS.index('sql_worker_queue_waits')
+        retained = {oldest, COUNTERS.index('sql_read_admission_refusals')}
+        for kept in range(oldest + 1, len(COUNTERS)):
+            raw = observation()
+            raw['counters'] = raw['counters'][:kept]
+            with self.subTest(kept=kept):
+                if kept in retained:
+                    snapshot(raw)
+                else:
+                    with self.assertRaises(ValueError):
+                        snapshot(raw)
+
+    def test_retained_routing_windows_keep_their_complete_source_vocabulary(self):
+        for counter_count in (COUNTERS.index('cell_command_rpc_attempts'),
+                              COUNTERS.index('cell_group_ticks_executed')):
+            raw = observation(operations=FIRST_GROUP_OPERATIONS[:-3])
+            raw['counters'] = raw['counters'][:counter_count]
+            later = copy.deepcopy(raw)
+            later['sampled_at_us'] = '2'
+            later['counters'][-1]['value'] = '3'
+            result = delta(raw, later)
+            self.assertEqual(result['counters'][raw['counters'][-1]['name']], 3)
+            self.assertNotIn('first_group_quorum', result['operations'])
+            self.assertNotIn('cell_group_ticks_executed', result['counters'])
+            with self.assertRaises(ValueError):
+                delta(raw, observation(stamp=2))
+            raw['counters'].pop()
+            with self.assertRaises(ValueError):
+                snapshot(raw)
+
     def extended(self, purge):
         from raft_metrics import ARCHIVE_COUNTERS, ARCHIVE_OPERATIONS, LEGACY_BOUNDS
         raw = observation(); template = copy.deepcopy(raw['operations'][0])
@@ -189,6 +262,31 @@ class ReclamationVocabulary(unittest.TestCase):
         with self.assertRaises(ValueError): delta(before, after)
         after['operations'][-1]['name'] = 'unknown_purge'
         with self.assertRaises(ValueError): snapshot(after)
+
+    def test_routing_counters_preserve_historical_windows_and_refuse_mixed_windows(self):
+        from raft_metrics import RECOVERY_COUNTERS
+        before = observation(operations=FIRST_GROUP_OPERATIONS)
+        before['counters'] = [row for row in before['counters'] if row['name'] in RECOVERY_COUNTERS]
+        after = copy.deepcopy(before)
+        after['sampled_at_us'] = '2'
+        self.assertEqual(set(delta(before, after)['counters']), set(RECOVERY_COUNTERS))
+        self.assertIn('cell_linearizable_read_barriers', snapshot(observation())['counters'])
+        with self.assertRaises(ValueError):
+            delta(before, observation(stamp=2))
+
+    def test_command_phases_preserve_frozen_evidence_and_refuse_mixed_windows(self):
+        for operations, counters in ((COMMAND_OPERATIONS, SETTLEMENT_COUNTERS),
+                                     (SETTLEMENT_OPERATIONS, SETTLEMENT_COUNTERS),
+                                     (CHECKPOINT_OPERATIONS, CHECKPOINT_COUNTERS),
+                                     (OPERATIONS, COUNTERS)):
+            with self.subTest(operations=len(operations)):
+                before = observation(operations=operations, counters=counters)
+                after = observation(stamp=2, operations=operations, counters=counters)
+                measured = delta(before, after)
+                self.assertEqual(tuple(measured['operations']), operations)
+                self.assertEqual(tuple(measured['counters']), counters)
+        with self.assertRaises(ValueError):
+            delta(observation(operations=CHECKPOINT_OPERATIONS, counters=CHECKPOINT_COUNTERS), observation(stamp=2))
 
 
 if __name__ == '__main__':

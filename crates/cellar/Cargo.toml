@@ -31,6 +31,10 @@ name = "cellar-native-counter"
 path = "../../examples/native-counter/main.rs"
 
 [[bin]]
+name = "cellar-cloudflare-counter"
+path = "../../examples/cloudflare-counter/main.rs"
+
+[[bin]]
 name = "cellar-raft-counter"
 path = "../../examples/raft-counter/main.rs"
 
@@ -81,6 +85,10 @@ path = "../../tools/perf/raft_node.rs"
 [[bin]]
 name = "cellar-perf-baseline"
 path = "../../tools/perf/baseline_node.rs"
+
+[[bin]]
+name = "cellar-perf-cell-group"
+path = "../../tools/multi-raft/node/main.rs"
 
 [[bin]]
 name = "cellar-perf-storage"
@@ -178,8 +186,11 @@ nix.workspace = true
 tikv-jemallocator = { workspace = true, features = ["background_threads"] }
 
 [dev-dependencies]
+# Exercise ordinary provider sessions on the public shared-group host.
+cellar-container.workspace = true
 # Exercise the authenticated operator path against the real native fleet.
 cellar-admin.workspace = true
+cellar-axum.workspace = true
 lz4_flex.workspace = true
 
 [build-dependencies]

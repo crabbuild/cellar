@@ -37,6 +37,27 @@ identities, files, cached images and persistent storage live together in
 [`src/extent/`](src/extent/mod.rs), with the node inventory in `store/`.
 Public `Db`/`db` paths and the `internal` verification facade remain unchanged.
 
+`GenerationStore::recheck_owned` rereads a materialized image completely while
+reusing the file and directory barriers completed by that exact open inventory.
+Only the live local prepared-apply handoff uses this optimization. Read or sync
+failures invalidate the observation; subsequent reuse must sync again. Cold
+adoption and independent `GenerationPin::verify_and_sync` retain both barriers.
+Root publication, archive proof and consensus authority remain separate.
+
+`GenerationStore::pin_prepared` reopens an exactly identified materialized image
+for a preparation retry. It verifies cold image bytes and persistence barriers,
+preserves the existing host retention flag, and refuses missing or mismatched
+images. Its pin prevents reclamation while borrowed; it supplies no apply,
+publication or serving authority. The caller must obtain the expected state from
+its committed input and publish the resulting complete manifest separately.
+
+`GenerationReceive` independently checks the incoming anonymous spool without
+syncing it. The spool is never adopted or renamed into an immutable image. A new
+destination is copied, independently checked and synced with its directory;
+reusing an existing destination still rereads it and completes both barriers.
+Cancellation or spool loss cannot produce a pin, and a failed destination
+barrier still refuses the receive.
+
 `RootView::read_extent` supplies one complete dependency to an admitted blocking
 transfer owner. The caller reserves its at-most-4-MiB output. It refuses objects
 outside the pinned root and returns bytes only after the full extent identity
@@ -46,15 +67,74 @@ reads. This does not create a recovery or native admission capability.
 image seal. An identical root from another directory cannot substitute for that
 local physical capability.
 
+`NodeExtentStore::has_current_image_seal` checks the known persistence
+observations behind an existing local `SealedImageRoot` without I/O. It creates
+no seal and verifies no new bytes. Foreign inventory owners are ineligible;
+quarantine refuses reuse, and a known failed dependency read requires full
+verification before eligibility returns. Callers must separately bind any reuse
+to their exact verified input and current publication authority. Ordinary image
+preparation and untrusted archive replay retain their independent byte checks.
+
+`NodeExtentStore::prepare_transient_image_root` runs the same bounded LTX,
+geometry, closure and persistence checks as `prepare_image_root`, but a fresh
+root does not keep an additional permanent host reference. Its returned image
+pin protects the complete closure; an existing root keeps its prior retention.
+The shared-group host transfers that pin into its complete manifest graph,
+whose current, checkpoint and uncertain publication roots stay pinned. Startup
+recovers every local group's selected graphs before releasing conservative
+filename retention. Collection still requires a reconciled node inventory,
+respects reader/archive pins, and refunds capacity only after synced deletion.
+`NodeExtentStore::needs_reclaim` provides a metadata-only scheduling hint after
+reference reconciliation. It notices the last reader's release without requiring
+another write; an idle, already marked inventory needs no file scan. It supplies
+no collection authority. `reclaim_working_bytes` computes checked temporary-memory
+admission for a bounded physical turn. Marking includes only locally present
+objects, preserving dependencies imported under a pinned, incomplete receive.
+The shared-group host schedules one node-owned collector for the serving and
+independent verifier stores. Its existing control admission and shutdown registry
+retain inventory handles and working memory through physical completion. This
+does not authorize manifest-page collection, Raft log truncation or S3 coverage,
+and does not qualify sustained load.
+
+Image preparation shares one final inventory-directory barrier across the bounded
+LTX chain's changed extents and exact result-root file. Every new file still
+completes its file sync and independent destination verification. File-only
+observations remain distinct from complete local persistence; no closure seal
+escapes before the shared barrier succeeds and all dependency observations are
+rechecked. Existing unchanged files retain their completed barriers, while full
+byte verification still runs when reused by preparation. Ordinary imports and
+readers retain their own barriers. A failed shared directory sync quarantines
+mutation and preserves all charges until recovery; reopening clears volatile
+proofs and requires ordinary verification. Fresh transient root metadata adds no
+permanent host reference, including when final sealing fails. This batching adds
+neither an asynchronous wait nor a new quota, and supplies no Raft acknowledgement
+or archive authority by itself.
+
+Each committed LTX cut independently checks its physical SQLite header and
+lock-page geometry. The last cut supplies the final geometry check before the
+exact result binding and commitment are sealed. Empty chains are refused, and a
+later valid cut cannot hide invalid intermediate geometry. Destination byte
+verification and the existing file and directory barriers remain required.
+
+Root metadata keeps a volatile observation of completed file and directory
+barriers on its exact open inventory owner. A repeated seal still reads and
+checks the entire root file and SQLite image bytes, while reusing those completed
+barriers for unchanged immutable files. Reopening clears the observation; a failed
+root read also invalidates it. A metadata-only read supplies no persistence proof,
+and an incomplete or failed barrier cannot be reused. This observation supplies
+neither a SQLite image seal by itself nor remote archive coverage.
+
 `NodeExtentStore::put_extent_bytes` borrows a complete, already admitted extent
 through the existing at-most-4-MiB positional write window. Native providers
 avoid splitting it into allocated 64 KiB source chunks; injected providers keep
 their bounded positional-write fallback. Capacity admission, exclusive creation,
 source identity, file sync, independent destination verification and directory
-sync still precede a reusable local proof. Existing objects are independently
-reverified rather than overwritten. Peer and archive receives share this path,
-as does an image update whose changed extent already occupies its admitted
-workspace. Streaming source callbacks retain the separate 64 KiB contract.
+sync still precede a reusable local proof. Buffered imports check their supplied
+bytes against the extent identity even when the destination already exists.
+Existing objects are independently reverified rather than overwritten. Peer and
+archive receives share this path, as does an image update whose changed extent
+already occupies its admitted workspace. Streaming source callbacks retain the
+separate 64 KiB contract.
 
 `RootView::image` caches read-only handles to its pinned local extents. Full
 independent verification derives bounded block hashes that the inventory retains
@@ -100,6 +180,22 @@ restart must discard that workspace; captured bytes need a separate durability
 proof before acknowledgement. Ordinary `Db` constructors retain durable capture.
 The Raft host uses this mode only for private command execution: its verified
 preview, committed immutable image and Raft log keep their persistence barriers.
+
+`NodeWorkspace` is created under an exclusively locked extent inventory whose
+open already completed the ancestor barriers. `NodeExtentStore::create_workspace`
+syncs the new child directory and its parent before returning its owner.
+`create_disposable_workspace` reserves the same complete working image/WAL/capture
+bound but omits creation syncs: the path and its contents may disappear after a
+crash. Rooted private SQL uses this separate API and retains its exact owner;
+captured bytes still require independently persisted images and Raft proof before
+acknowledgement. Arbitrary materialized paths establish their own barriers.
+Both APIs retain the node lock and reservation until every physical user closes.
+Last-pin cleanup removes files and syncs deletion before refunding capacity.
+Failed creation or cleanup quarantines the inventory and keeps the complete
+reservation. Reopen discards leftover private directories before new admission.
+Anonymous read-cache directories use ordinary creation because they are rebuilt
+after a crash. Neither those files nor the directory owner supplies an immutable
+image seal, a Raft acknowledgement or recovery authority.
 
 `Db::require_incremental_capture` restricts disposable capture to incremental
 updates after its initial or seeded TXID. A lost WAL continuation or checkpoint
@@ -210,6 +306,11 @@ two matching, checksum-verified headers fix the committed frame boundary,
 geometry, salts and last-frame checksum. Corrupt or missing committed bytes
 refuse observation instead of selecting an older transaction with the same
 database length. Uncommitted spilled frames remain outside that boundary.
+WAL verification streams through 64 KiB read windows and reuses its frame
+buffers. Frames crossing a window, including 64 KiB SQLite pages, retain their
+ordinary checksum, salt and committed-boundary checks. Extent observations
+still hash the entire actual committed prefix on every call; no verified WAL
+bytes are cached across observations. Short reads refuse the observation.
 The metadata sample borrows the WAL write lock for its 96-byte copy and refuses
 contention; it does not checkpoint. Unsupported WAL-index formats also refuse
 observation.
@@ -323,8 +424,13 @@ unchanged extents are shared. `ExtentWorkspace` creates a disposable writable
 sparse main file from that exact base. `ExtentWorkspace::from_source` accepts
 an authenticated manifest and an `ExtentSource` whose owner retains its complete
 dependency closure, allowing private writes before the base is fully local.
-Both constructors fault extents through the same admitted, independently verified
-cache and track actual main-file changes across checkpoints. Open SQLite handles
+Local and source-backed constructors fault extents through the same admitted,
+independently verified cache and track actual main-file changes across checkpoints.
+`ExtentWorkspace::empty` validates a transaction-zero binding and opens an
+initializer without allocating or sealing a durable empty root. It retains the
+caller's private-file admission through every open SQLite/VFS handle. The
+initialized result still requires its independent publication and image proofs.
+Open SQLite handles
 retain the source even after the workspace registration closes; this includes an
 empty base. The source contract does not persist a remote reference or grant a
 durable image seal. Its caller must separately establish and maintain those proofs.

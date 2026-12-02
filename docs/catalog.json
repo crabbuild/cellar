@@ -554,6 +554,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/cloudflare-counter-latency.md",
+      "title": "Cloudflare counter latency qualification",
+      "summary": "Record resident retirement admission correctness, measured counter latency gains, proxy-path comparisons, and qualification limits.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/javascript-bridge-performance-2026-10-22.md",
       "title": "JS/TS bridge performance — 2026-10-22",
       "summary": "Compare recorded V8 and Node bridge measurements, failure cases, workload assumptions, and reproduction inputs.",
@@ -626,9 +638,524 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/README.md",
+      "title": "Cell group delivery package",
+      "summary": "Shared cell-group delivery status, execution commands and completion boundaries.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/design.md",
+      "title": "Cell group design",
+      "summary": "Physical group consensus over independent SQLite cells, identities and hard cutover.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/durable-alarms.md",
+      "title": "Ordinary durable alarms, cron and native ingress",
+      "summary": "Define shared-group alarm, cron and stateless named-cell ownership and qualification boundaries.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/event-stream-durability.md",
+      "title": "EventStream on shared groups",
+      "summary": "Define the source journal, callback ownership and remaining public EventStream adapters.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/event-stream-durable-work.md",
+      "title": "EventStream durable work on shared groups",
+      "summary": "Describe the shared-group adapter for publication, subscriptions and transactional outbox delivery.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/handoff.md",
+      "title": "Cell-group implementation handoff",
+      "summary": "Current implementation checkpoint, evidence transfer and next executor steps.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/implementation-plan.md",
+      "title": "Implementation order",
+      "summary": "Dependency order and status of the 17 cell-group implementation tasks.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/initial-range-pages.md",
+      "title": "Paged initial range maps",
+      "summary": "Let a Raft namespace select its first range map with up to its directory's `max_groups` groups.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/main-168-sql-followup-2026-11-14.md",
+      "title": "Main-168 SQL recovery and persistence follow-up, 2026-11-14 UTC",
+      "summary": "Record SQL recovery reruns and constrained sync profiling with retained failures and unchanged durability proofs.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/manifest-page-packs.md",
+      "title": "Immutable manifest page packs",
+      "summary": "Candidate page packing, publication barriers, physical accounting and bounded compaction.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/named-bindings.md",
+      "title": "Named-cell and SQL binding delivery",
+      "summary": "Specify the ordinary binding adapter and its remaining qualification boundary.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/optimization-progress.md",
+      "title": "TiKV-informed optimization implementation",
+      "summary": "Track implementation and validation against the",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/payload-storage.md",
+      "title": "Immutable cell payload storage",
+      "summary": "Define immutable payload publication, ordinary KV transport and recovery boundaries.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/primitive-acceptance-cases.md",
+      "title": "CG-17 full primitive acceptance cases",
+      "summary": "Explain the 32 required primitive compatibility cases and how their acceptance differs from focused test results.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/primitive-performance-2026-11-14.md",
+      "title": "Local SQL, KV and Queue measurements, 2026-11-14 UTC",
+      "summary": "Partial verified windows, resource observations and all six failed RustFS/Colima primitive-image cases.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/primitive-runner.md",
+      "title": "CG-17 primitive runner",
+      "summary": "Define how CG-17 turns primitive coverage cells into exact test executions against constrained voter processes, and how their evidence becomes an acceptance report.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/language-adapters.md",
+      "title": "JavaScript and Python cells on shared groups",
+      "summary": "Define how JavaScript and Python cells are declared, admitted, executed and qualified on shared-group Raft durability.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/unfinished-invocations.md",
+      "title": "Unfinished invocations on shared groups",
+      "summary": "Define the durable owner that drives every unfinished cell invocation to a settled outcome, and what a same-identity resend returns at each stage.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/progress.md",
+      "title": "Cell-group implementation progress",
+      "summary": "Source-pinned cell-group implementation checkpoints and qualification limits.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/protocols.md",
+      "title": "Durable protocols and crash cuts",
+      "summary": "Durable enrollment, apply, topology, hibernation and disaster-recovery protocols.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/qualification.md",
+      "title": "Qualification and evidence contract",
+      "summary": "Failure oracles, workload profiles and evidence required for release.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/queue-durable-work.md",
+      "title": "Durable native callbacks and Queue",
+      "summary": "Generation-fenced callback discovery and ordinary Queue delivery through shared-group quorum.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/remaining-work.md",
+      "title": "Remaining cell-group work and priorities",
+      "summary": "Prioritize the remaining cell-group MVP, merge gates and full architecture deliverables.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/three-node-primitive-admission-2026-11-14.md",
+      "title": "Three-node primitive refusal diagnosis",
+      "summary": "SQL group admission observations and distinct SQL/KV/Queue deadlines under unchanged constrained resources.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/three-node-primitive-admission-wait-2026-11-14.md",
+      "title": "Three-node bounded SQL admission wait",
+      "summary": "Received pre-enqueue capacity waits, focused regressions and retained SQL/KV/Queue deadline and lease failures.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/three-node-primitive-capacity-2026-11-14.md",
+      "title": "Three-node SQL, KV and Queue comparison with bounded writer overlap",
+      "summary": "Corrected Raft disk profile, matched Fleet/bucket baselines, throughput/tails and remaining overload/deadline/lease gaps.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/three-node-primitive-comparison-2026-11-14.md",
+      "title": "Three-node primitive comparison, initial disk profile, 2026-11-14 UTC",
+      "summary": "Separate 1-vCPU/2-GiB nodes, RustFS, 62 verified windows and retained Raft/Fleet Queue failures in the initial disk profile.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/three-node-primitive-main-168-2026-11-14.md",
+      "title": "Updated-main three-node primitive verification, 2026-11-14 UTC",
+      "summary": "Record native checks and constrained SQL/KV/Queue comparisons after main #168, with failures and source bindings.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/three-node-primitive-main-170-2026-11-15.md",
+      "title": "Three-node SQL, KV and Queue durability comparison",
+      "summary": "Record the complete constrained four-mode primitive matrix, failed correctness boundaries and descriptive passing results.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/three-node-primitive-main-172-2026-11-14.md",
+      "title": "Main-172 three-node primitive verification",
+      "summary": "Retain the complete frozen main-based control/candidate comparison and its failing correctness boundaries.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/three-node-primitive-main-173-2026-11-15.md",
+      "title": "Main-173 three-node primitive verification",
+      "summary": "Record the refreshed constrained SQL/KV/Queue comparison, complete verification ledgers and remaining progress failures.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/tikv-informed-optimization.md",
+      "title": "Cell-group routing, lifecycle and performance optimization",
+      "summary": "TiKV-informed design for direct routing, precise cache repair, sustainable group movement and bounded shared execution.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/websocket-sessions.md",
+      "title": "WebSocket sessions on shared groups",
+      "summary": "Define shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/container-sessions.md",
+      "title": "Container sessions on shared groups",
+      "summary": "Define provider-owned process, port and egress sessions for shared-group containers, and why admission refuses them today.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/container-port-sessions.md",
+      "title": "Long-lived container port sessions on shared groups",
+      "summary": "Define an owner that keeps a container port WebSocket open beyond its opening invocation and across leader moves, and how dialed WebSockets and TCP connections share its provider path.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/sdk-export-classification.md",
+      "title": "SDK export classification",
+      "summary": "Record how CG17-01 assigned compiled SDK exports to primitive inventory entries, and the options for those still unclassified.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/stable-managed-recovery.md",
+      "title": "Stable managed-group recovery",
+      "summary": "Define zero-quorum recovery of stable managed groups, which no transition owns, under the Fleet Recovery slot.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/rustfs-disaster-drivers.md",
+      "title": "rustfs_disaster scenario drivers",
+      "summary": "Define the six CG-13 scenario drivers, their Docker steps and the campaign run that produces the rustfs_disaster profile evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/unmanaged-sealed-split-recovery.md",
+      "title": "Unmanaged sealed-split recovery",
+      "summary": "Define zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/archive-verification-reuse.md",
+      "title": "Archive verification without re-downloading verified objects",
+      "summary": "Let a node verify each group archive cut without downloading again the immutable objects its own previous verification read, keeping every guarantee of independent verification.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/auxiliary-apis.md",
+      "title": "Auxiliary APIs on shared groups",
+      "summary": "Define shared-group behavior and delivery increments for the auxiliary APIs that still refuse through the Fleet-only turn guard.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/cell-groups/workflow-durability.md",
+      "title": "Workflow on shared-group Quorum durability",
+      "summary": "Define ordinary Workflow execution, journal proofs and remaining qualification boundaries.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/control-window-performance.md",
       "title": "Multi-Raft control-window performance",
       "summary": "Record the control-window comparison, matched measurements, retained evidence, and remaining performance work.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/multi-raft/density-decision.md",
+      "title": "Shared cell groups: architecture decision",
+      "summary": "TiKV investigation and the decision to share physical Raft groups across whole cells.",
       "roles": [
         "builder",
         "platform",

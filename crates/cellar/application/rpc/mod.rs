@@ -40,6 +40,22 @@ pub use native_decode::DecodeReservation;
 pub(crate) use provenance::Entered;
 pub use router::{HandlerFuture, Prepared, Router};
 
+/// Capture before codecs. A shared invocation must not mint a fresh host
+/// window after spending part of its original command budget on prior work.
+fn parent_deadline(context: &crate::application::Context) -> Result<Option<u64>, Failure> {
+    let parent = context.io.rpc_deadline_ms.get().copied();
+    if context.raft_storage.is_none() {
+        return Ok(parent);
+    }
+    let dispatch = crate::storage::capture_raft_dispatch()
+        .map_err(|_| Failure::refused(Code::ContextExpired))?
+        .ok_or_else(|| Failure::refused(Code::ContextExpired))?;
+    let deadline = dispatch
+        .source_deadline()
+        .map_err(|_| Failure::refused(Code::ContextExpired))?;
+    Ok(Some(parent.map_or(deadline, |parent| parent.min(deadline))))
+}
+
 /// Only the SDK submission boundary uses this: no request has left its host.
 /// Returning a typed envelope binds the refusal to this exact call's digest;
 /// arbitrary errors propagated by entered handlers remain conservative.

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+pub(crate) mod activation;
 pub(crate) mod authority;
 mod binding_config;
 pub(crate) mod broker;
@@ -37,8 +38,10 @@ mod error;
 mod inventory;
 mod lifecycle;
 mod lifecycle_store;
+pub(crate) mod metadata;
 pub(crate) mod name_resolution;
 mod producer;
+pub(crate) mod raft;
 pub(crate) mod readiness;
 mod retirement;
 pub(crate) mod retirement_proof;
@@ -340,7 +343,7 @@ impl<E> Stream<E> {
 
 impl Context {
     pub fn stream<E: Event>(&self, name: &str) -> Result<Stream<E>> {
-        self.check_turn()?;
+        self.check_binding_turn()?;
         let binding = self
             .worker_config
             .stream_bindings

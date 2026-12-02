@@ -9,7 +9,6 @@ bundle and runs the native Cellar host.
 From the repository root, with Node/npm and the repository Rust toolchain:
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/cellar-<checkout-name>"
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/javascript --ignore-scripts
 npm run --prefix examples/javascript build

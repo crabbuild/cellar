@@ -4,6 +4,7 @@
 use super::*;
 use crate::application::consensus::RaftCells;
 use crate::raft::fleet_catalog::deadline::Deadline;
+use crate::raft::host::RaftPeerFleetMembershipObservation;
 use crate::raft::member_state::{JoiningMember, RepairPlan};
 use cellar_logic::consensus::ProposalId;
 use cellar_logic::raft_fleet::{
@@ -21,6 +22,8 @@ pub(in super::super) struct Planning<'a, 'd> {
     pub observer: &'a RaftCells,
     pub identity: FleetRequestIdentity,
     pub deadline: &'a Deadline<'d>,
+    pub source: RaftPeerFleetMembershipObservation,
+    pub source_started: u64,
 }
 
 impl Planning<'_, '_> {
@@ -33,9 +36,15 @@ impl Planning<'_, '_> {
             observer,
             identity,
             deadline,
+            source: sample,
+            source_started,
         } = self;
+        catalog.require_resource_age(source_started)?;
         if inputs.nodes.is_empty() || inputs.nodes.len() > 64 || inputs.namespaces.len() > 64 {
             return Err(FleetCatalogError::Limit);
+        }
+        if inputs.policy.revision == 0 || !(1..=50_000_000).contains(&inputs.policy.max_work) {
+            return Err(FleetCatalogError::Invalid("isolated repair policy"));
         }
         let bounds = &inputs.history;
         if bounds.group != context.group
@@ -75,9 +84,6 @@ impl Planning<'_, '_> {
             .await?;
         let failed = NodeId::new(context.failed_boot.node)
             .map_err(|_| FleetCatalogError::Invalid("isolated repair node"))?;
-        let sample = catalog
-            .isolated_repair_source(cut, group, failed, observer, deadline)
-            .await?;
         // Managed startup binds the complete declared namespace/class/schema
         // set to this digest. Equality to a proven serving source is a
         // conservative capability witness; unknown supersets are ineligible.
@@ -87,10 +93,6 @@ impl Planning<'_, '_> {
             .as_ref()
             .ok_or(FleetCatalogError::Unconfirmed)?
             .capability_digest;
-        let source_started = catalog
-            .resource_now()?
-            .checked_sub(sample.sample_age_ms())
-            .ok_or(FleetCatalogError::Unconfirmed)?;
         let (failed_host, voters) = catalog
             .run(deadline.remaining()?, async {
                 if catalog.inner.current().await?.token != cut.token {
@@ -170,11 +172,7 @@ impl Planning<'_, '_> {
                 .inventory
                 .as_ref()
                 .ok_or(FleetCatalogError::InventoryIncomplete)?;
-            if inventory
-                .history(&context.group)
-                .map_err(|_| FleetCatalogError::Corrupt("isolated repair physical scope"))?
-                .is_some()
-            {
+            if inventory.group_history(&context.group).is_some() {
                 occupied.insert(node);
             }
             let observed_ms = catalog
@@ -203,10 +201,8 @@ impl Planning<'_, '_> {
             if let Some(initializing) = inventory.initializing() {
                 let mut attributed = false;
                 for reservation in &charged.reservations {
-                    attributed |=
-                        crate::raft::physical_inventory::scope_digest(&reservation.group).map_err(
-                            |_| FleetCatalogError::Corrupt("isolated repair initializer scope"),
-                        )? == initializing;
+                    attributed |= crate::raft::physical_inventory::group_digest(&reservation.group)
+                        == initializing;
                 }
                 if !attributed {
                     if group.voters.contains_key(&node) {
@@ -243,7 +239,7 @@ impl Planning<'_, '_> {
                         scope,
                         sequence: cut.revision(),
                         observed_ms,
-                        physical: charged.physical.resources(),
+                        physical: charged.admission_usage(),
                     },
                     reservations: charged.reservations,
                     complete: true,
@@ -263,14 +259,9 @@ impl Planning<'_, '_> {
         let policy = placement
             .as_ref()
             .map(|p| p.policy.clone())
-            .unwrap_or(FleetTopologyPolicy {
-                revision: 1,
-                distinct_zones: false,
-                distinct_regions: false,
-                max_work: 1_000_000,
-            });
+            .unwrap_or_else(|| inputs.policy.clone());
         let view = IsolatedRepairView {
-            scope: context.group.clone(),
+            scope: context.group,
             revision: sample.membership().membership_revision(),
             high_water: sample.membership().member_high_water(),
             voters: voters
@@ -318,7 +309,7 @@ impl Planning<'_, '_> {
             request: FleetMovementRequest {
                 resources: FleetResourceRequest {
                     identity,
-                    group: context.group.clone(),
+                    group: context.group,
                     attestation,
                     peak: bounds.peak,
                 },
