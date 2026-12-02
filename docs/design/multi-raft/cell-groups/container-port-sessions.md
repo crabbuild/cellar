@@ -19,8 +19,9 @@ It builds on these designs:
 - [WebSocket sessions](websocket-sessions.md): process owners, two-phase output,
   leases and renewals, from increments 2 to 4 (#228, #242, #255).
 
-Nothing here is implemented. Every port connection API still refuses with
-`UnsupportedCapability` before any effect.
+On 2026-12-02 the user accepted this design and each recommendation as a
+[decision](#decisions), D1 to D6. Nothing here is implemented yet. Every port
+connection API still refuses with `UnsupportedCapability` before any effect.
 
 ## Why a port connection cannot stay open today
 
@@ -37,7 +38,7 @@ Two rules of the current contract end every port connection:
    it.
 
 The first rule is a custody change. The second changes the provider's fencing
-contract, so it is open decision [D1](#open-decisions).
+contract; [decision D1](#decisions) settles it.
 
 ## Public API
 
@@ -45,7 +46,7 @@ The public API does not change.
 
 | Public API | Fleet | Shared group, this design |
 | --- | --- | --- |
-| `Port::upgrade_websocket` | A cell socket that retains its activation and delivers `WebSocketOpen`, `WebSocketMessage` and `WebSocketClose` invocations | A long-lived port session: a process owner with invocation delivery. It outlives its opening invocation, and with D1 it survives leader moves |
+| `Port::upgrade_websocket` | A cell socket that retains its activation and delivers `WebSocketOpen`, `WebSocketMessage` and `WebSocketClose` invocations | A long-lived port session: a process owner with invocation delivery. It outlives its opening invocation and survives leader moves (D1) |
 | `Port::connect_websocket` | A socket that its event polls, living while that event runs | Invocation-scoped: a polled WebSocket on an invocation-owned transport, with no continuity across leader moves |
 | `Port::connect` | An event-owned TCP socket | Invocation-scoped: the invocation-owned transport of [auxiliary increment 4](auxiliary-apis.md#contract), with no continuity across leader moves |
 | A port WebSocket returned as a fetch handler's upgrade response | The engine connects the client to the container | Refused at first; see D4 |
@@ -78,7 +79,7 @@ possible:
 | Failures that end the session | The provider | The owner process or the provider | The owner process or the provider |
 | Shared with `Port::connect` and `connect_websocket` | No | Yes: the same relay byte stream | Partly |
 
-**Recommendation: B.** It reuses everything the cell sees from #228, #242 and
+**Decision D2: B.** It reuses everything the cell sees from #228, #242 and
 #255 without change: rows, tokens, events as commands, two-phase output with
 term refusal, leases, renewals and lost-outcome resolution. It reuses #253's
 provider custody for the container leg; only that custody's end condition
@@ -91,7 +92,7 @@ remove both, but it needs a provider-to-cell command path. Interception
 (container increment 3) needs that same path for intercepted requests. A is
 worth revisiting once that path exists; see D2.
 
-## Recommended design
+## Design
 
 ### Opening
 
@@ -142,8 +143,8 @@ Two rules differ from an invocation-scoped session:
   custody. These durations mirror the owner's own lease toward the cell.
 - **Fence.** Calls are checked against the session name, the lease token and the
   binding generation, not against the opening claim. A generation change,
-  history revocation, `destroy` or backend shutdown closes the session. With D1,
-  a leader move does not.
+  history revocation, `destroy` or backend shutdown closes the session. A leader
+  move does not (D1).
 
 Leased sessions count against `DockerOptions::max_sessions`, like
 invocation-scoped ones; see D5.
@@ -194,8 +195,8 @@ specifies.
 | --- | --- | --- | --- | --- |
 | Opening invocation ends | Kept | Keeps the transport | Kept, leased | Runs |
 | Opening deadline passes | Kept | Unaffected | Kept: the lease replaces the opening deadline | Runs |
-| Leader move, a term-only claim change, with D1 | Kept; the new leader's first release, probe or renewal carries the higher term | Refuses older-term output | Kept | Namespace kept |
-| Leader move under today's fencing | Close callback with 1006 | Sees the session closed | Closed by revocation | Namespace stopped and joined |
+| Leader move, a term-only claim change (D1) | Kept; the new leader's first release, probe or renewal carries the higher term | Refuses older-term output | Kept | Namespace kept |
+| Leader move before increment 1 lands, under today's fencing | Close callback with 1006 | Sees the session closed | Closed by revocation | Namespace stopped and joined |
 | Generation change: a replacing `start`, or `destroy` | Close callback with 1006 | Sees the session closed | Closed and joined | Stopped and joined |
 | History revocation or disaster fence | Ends with its incarnation | Gone or refused | Closed | Stopped |
 | Owner process lost | Marked lost by the lease probe; close callback with 1006 | Gone | Lease expires within 90 seconds; relay closed | Runs |
@@ -228,12 +229,12 @@ rule from opening deadlines to generations.
 
 [Container sessions](container-sessions.md#fencing-and-revocation) and the #253
 qualification require processes to be stopped and joined before a successor's
-claim activates. Under D1 that requirement holds for generation changes. For
-leader moves it becomes: older-term sessions closed and joined, and older-term
-calls refused.
+claim activates. By decision D1, that requirement holds for generation changes.
+For leader moves it becomes: older-term sessions closed and joined, and
+older-term calls refused.
 
-Without D1, long-lived port sessions still outlive their invocations and
-deadlines, but every leader move closes them, as the table shows.
+Until increment 1 lands, every leader move still stops the namespace, as the
+table shows. Increment 3 therefore follows increment 1.
 
 ### Dialed and TCP variants
 
@@ -276,9 +277,7 @@ in each side's message invocations.
 
 1. **Generation and term fencing** (D1). Leader moves keep the namespace and
    close older-term invocation-scoped sessions. Generation changes still stop
-   and join. This updates #253's contract and its RF3 oracles. If D1 is
-   declined, this increment is dropped, and increment 3 closes its sessions at
-   leader moves.
+   and join. This updates #253's contract and its RF3 oracles.
 2. **Leased relay sessions.** The `container.port.connect_websocket` opening
    carries the handshake in its receipt. Also: lease custody and generation-scoped calls,
    counted against `max_sessions`. Component tests cover lease expiry,
@@ -288,7 +287,8 @@ in each side's message invocations.
    tags, auto-responses, leases and renewals.
 4. **Invocation-scoped `Port::connect` and `connect_websocket`,** after
    auxiliary increment 4 provides the invocation-owned transport.
-5. **Proxying to a client upgrade** (D4), if the user chooses it.
+5. **Proxying to a client upgrade** (D4), only if relaying through invocations
+   proves too costly.
 
 ## Qualification
 
@@ -327,9 +327,11 @@ The CG17-08 lifecycle matrix and the coverage ledger are also required. The
 evidence of an increment covers only its listed behavior; it accepts no formal
 case.
 
-## Open decisions
+## Decisions
 
-| Decision | Options | Recommendation |
+On 2026-12-02 the user accepted each recommendation below as a decision.
+
+| Decision | Options considered | Decided |
 | --- | --- | --- |
 | D1. Do leader moves keep the container's processes? | Keep today's stop-and-join at every claim change, so port sessions close at leader moves; or split generation and term fencing, so processes and leased sessions survive leader moves while older-term calls are refused | Split the fences. It is the only way to meet "survive leader moves", and it keeps case 11's refusal of revoked execution. Generation changes keep stop-and-join, and #253's qualification wording changes for leader moves. |
 | D2. Who owns the session? | A provider owner; a Cellar owner bridged to relay bytes; or a hybrid with a provider codec | The Cellar owner bridged to relay bytes (B) now. Revisit the provider owner (A) once interception's provider-to-cell command path exists and a measured cost justifies the move. |
