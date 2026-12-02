@@ -576,7 +576,7 @@ impl RaftCells {
                 bytes,
             ))
         })();
-        tracing::debug!(target: "cellar::raft::sql_ingress", phase = "prepared", success = prepared.is_ok());
+        tracing::debug!(target: "cellar::raft::sql_ingress", %method, phase = "prepared", success = prepared.is_ok());
         let owner = self.internal_observer();
         Box::pin(async move {
             let (
@@ -665,6 +665,7 @@ impl RaftCells {
                 let mut turn = lane.lock().await;
                 owner.check_open()?;
                 remaining()?;
+                tracing::debug!(target: "cellar::raft::sql_ingress", %method, phase = "lane_entered");
                 // A local applied history is only a locator. Neither it nor a
                 // handed-off sequence grants execution or durability authority.
                 let (history, enrollment) = if let Some(history) = history_hint {

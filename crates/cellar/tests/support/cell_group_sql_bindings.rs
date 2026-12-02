@@ -273,9 +273,16 @@ async fn public_sql(
         ))
         .body(serde_json::to_vec(&input)?)
         .send()
-        .await?;
+        .await
+        .with_context(|| {
+            let elapsed_ms = cellar::asyncrt::mono_ms().saturating_sub(started);
+            format!("public SQL {method} node={node} got no response headers after {elapsed_ms} ms")
+        })?;
     let status = response.status();
-    let body = response.text().await?;
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("public SQL {method} node={node} response body ({status})"))?;
     eprintln!(
         "public SQL {method} node={node}: elapsed_ms={} status={status}",
         cellar::asyncrt::mono_ms().saturating_sub(started)

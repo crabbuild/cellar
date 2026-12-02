@@ -3,12 +3,13 @@
 //! Bounded Node-owned guard work outlives disconnected request waiters.
 use super::*;
 use crate::actor::ShutdownMode;
+use crate::asyncrt::{TaskHandle, TaskPanic};
 use crate::node_lifecycle::NodeOutcome;
 use crate::peer_probe::PeerProbeSigner;
 use crate::raft::fleet_catalog::{FleetCatalog, FleetCatalogError, FleetHostAuthorization};
 use crate::raft::storage::{LogError, ReplicaLog};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -29,16 +30,87 @@ struct Job {
 }
 
 pub(crate) struct Reporter {
+    guard: Arc<GuardOwner>,
+    jobs: StopJobs<Job>,
+}
+
+struct GuardOwner {
     boot: BootBinding,
     log: ReplicaLog,
     catalog: FleetCatalog,
     signer: Arc<PeerProbeSigner>,
-    sender: mpsc::Sender<Job>,
     shutdown: mpsc::UnboundedSender<ShutdownMode>,
     signaled: OnceLock<bool>,
     maintenance: Arc<MaintenanceAdmission>,
     maintenance_dispatch: Arc<OnceLock<MaintenanceSender>>,
     gateway: crate::application::consensus::RaftCells,
+}
+
+/// The only sender belongs to the reporter. Sealing drops admission and lets
+/// the worker drain everything the reporter already accepted.
+struct StopJobs<J> {
+    sender: Mutex<Option<mpsc::Sender<J>>>,
+    join: tokio::sync::Mutex<StopJoin>,
+}
+
+enum StopJoin {
+    Running(TaskHandle<()>),
+    Joined(std::result::Result<(), TaskPanic>),
+}
+
+impl<J: Send + 'static> StopJobs<J> {
+    fn start<F>(mut apply: impl FnMut(J) -> F + Send + 'static) -> Result<Self>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (sender, mut jobs) = mpsc::channel(1);
+        let worker = crate::asyncrt::try_spawn(async move {
+            while let Some(job) = jobs.recv().await {
+                apply(job).await;
+            }
+        })
+        .map_err(|_| FleetCatalogError::Closed)?;
+        Ok(Self {
+            sender: Mutex::new(Some(sender)),
+            join: tokio::sync::Mutex::new(StopJoin::Running(worker)),
+        })
+    }
+
+    fn submit(&self, job: J) -> Result<()> {
+        self.sender
+            .lock()
+            .map_err(|_| FleetCatalogError::Closed)?
+            .as_ref()
+            .ok_or(FleetCatalogError::Closed)?
+            .try_send(job)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => FleetCatalogError::Overloaded,
+                mpsc::error::TrySendError::Closed(_) => FleetCatalogError::Closed,
+            })
+    }
+
+    fn seal(&self) {
+        // A poisoned sender still has to be dropped to let the worker end.
+        self.sender
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+
+    async fn close(&self) -> std::result::Result<(), TaskPanic> {
+        self.seal();
+        let mut join = self.join.lock().await;
+        // Keep the handle installed while waiting so another close can take
+        // over the join when this waiter is cancelled.
+        match &mut *join {
+            StopJoin::Joined(result) => result.clone(),
+            StopJoin::Running(worker) => {
+                let result = worker.await;
+                *join = StopJoin::Joined(result.clone());
+                result
+            }
+        }
+    }
 }
 
 impl Reporter {
@@ -62,33 +134,35 @@ impl Reporter {
         {
             return Err(FleetCatalogError::Conflict);
         }
-        let (sender, mut jobs) = mpsc::channel::<Job>(1);
-        let reporter = Arc::new(Self {
+        let guard = Arc::new(GuardOwner {
             boot,
             log: services.log,
             catalog: services.authorization.stop_catalog(),
             signer: services.signer,
-            sender,
             shutdown,
             signaled: OnceLock::new(),
             maintenance,
             maintenance_dispatch,
             gateway,
         });
-        let worker = reporter.clone();
-        crate::asyncrt::try_spawn(async move {
-            while let Some(job) = jobs.recv().await {
-                let result = worker
+        let worker = guard.clone();
+        let jobs = StopJobs::start(move |job: Job| {
+            let guard = worker.clone();
+            async move {
+                let result = guard
                     .apply(&job.request, job.origin.as_deref(), job.deadline)
                     .await;
                 // Dropping a caller never cancels an admitted engine update or
                 // the following stop signal. The Node owns this task and join.
                 let _ = job.reply.send(result);
             }
-        })
-        .map_err(|_| FleetCatalogError::Closed)?
-        .detach();
-        Ok(reporter)
+        })?;
+        Ok(Arc::new(Self { guard, jobs }))
+    }
+
+    /// Drain the reporter before shutting down the Raft services its jobs use.
+    pub(crate) async fn close(&self) -> std::result::Result<(), TaskPanic> {
+        self.jobs.close().await
     }
 
     pub async fn submit(
@@ -100,6 +174,7 @@ impl Reporter {
             return Err(FleetCatalogError::Invalid("stop timeout"));
         }
         let deadline = self
+            .guard
             .log
             .domain()
             .mono_ms()
@@ -136,10 +211,10 @@ impl Reporter {
                 .validate()
                 .map_err(|_| FleetCatalogError::Invalid("stop origin"))?;
         }
-        if request.selector.boot != self.boot {
+        if request.selector.boot != self.guard.boot {
             return Err(FleetCatalogError::Conflict);
         }
-        if self.remaining(deadline)? > Duration::from_secs(60) {
+        if self.guard.remaining(deadline)? > Duration::from_secs(60) {
             return Err(FleetCatalogError::Invalid("stop deadline"));
         }
         // Peer maintenance stop/resume renew proof via the survivor leader,
@@ -155,6 +230,7 @@ impl Reporter {
                 FleetStopAction::Stop | FleetStopAction::Resume
             ) {
             let guard = self
+                .guard
                 .log
                 .lifecycle_guard()
                 .map_err(log_error)?
@@ -173,38 +249,45 @@ impl Reporter {
             // Preserve typed authority/payload refusals before handing work to
             // the bounded owner. The worker rechecks this exact context after
             // queueing, then gathers fresh physical/quorum evidence before sync.
-            self.catalog
+            self.guard
+                .catalog
                 .verify_local_stop(
                     &request.selector,
                     request.action,
                     origin.as_deref(),
-                    self.remaining(deadline)?,
+                    self.guard.remaining(deadline)?,
                 )
                 .await?;
         }
         let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(Job {
-                request,
-                origin,
-                deadline,
-                reply,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => FleetCatalogError::Overloaded,
-                mpsc::error::TrySendError::Closed(_) => FleetCatalogError::Closed,
-            })?;
+        self.jobs.submit(Job {
+            request,
+            origin,
+            deadline,
+            reply,
+        })?;
         if release_peer_waiter {
             return Err(FleetCatalogError::Unconfirmed);
         }
-        let result = crate::asyncrt::timeout(self.remaining(deadline)?, response)
+        let result = crate::asyncrt::timeout(self.guard.remaining(deadline)?, response)
             .await
             .map_err(|_| FleetCatalogError::Unconfirmed)?
             .map_err(|_| FleetCatalogError::Unconfirmed)?;
-        self.remaining(deadline)?;
+        self.guard.remaining(deadline)?;
         result
     }
 
+    /// Called only by the surrounding host after the entire Node domain joins.
+    pub async fn joined(
+        &self,
+        outcome: &anyhow::Result<NodeOutcome>,
+        executor: tokio::runtime::Handle,
+    ) {
+        self.guard.report_closure(outcome, executor).await;
+    }
+}
+
+impl GuardOwner {
     fn remaining(&self, deadline: u64) -> Result<Duration> {
         let now = self
             .log
@@ -344,7 +427,7 @@ impl Reporter {
 
     /// Called only by the surrounding host after the entire Node domain joins.
     /// A separate bounded reporting domain owns this final store operation.
-    pub async fn joined(
+    async fn report_closure(
         &self,
         outcome: &anyhow::Result<NodeOutcome>,
         executor: tokio::runtime::Handle,
@@ -406,6 +489,47 @@ pub(super) fn log_error(error: LogError) -> FleetCatalogError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fleet_stop_close_drains_accepted_jobs_after_a_join_waiter_leaves() {
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        domain
+            .run(async {
+                let (entered, mut applied) = mpsc::unbounded_channel();
+                let release = Arc::new(tokio::sync::Notify::new());
+                let worker_release = release.clone();
+                let jobs = StopJobs::start(move |job| {
+                    let entered = entered.clone();
+                    let release = worker_release.clone();
+                    async move {
+                        entered.send(job).unwrap();
+                        if job == 1 {
+                            release.notified().await;
+                        }
+                    }
+                })
+                .unwrap();
+                jobs.submit(1).unwrap();
+                assert_eq!(applied.recv().await, Some(1));
+                jobs.submit(2).unwrap();
+
+                let mut close = Box::pin(jobs.close());
+                assert!(futures_util::poll!(&mut close).is_pending());
+                assert!(matches!(jobs.submit(3), Err(FleetCatalogError::Closed)));
+                drop(close);
+
+                release.notify_one();
+                jobs.close().await.unwrap();
+                assert_eq!(applied.try_recv().unwrap(), 2);
+                assert!(matches!(
+                    applied.try_recv(),
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                ));
+            })
+            .await
+            .unwrap();
+        domain.shutdown().await;
+    }
 
     #[test]
     fn fleet_stop_signal_retries_are_bounded() {

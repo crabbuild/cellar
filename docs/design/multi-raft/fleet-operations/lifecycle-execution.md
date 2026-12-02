@@ -62,7 +62,9 @@ Publication repeats exact quiescence and complete physical inventory, rejects re
 `admit_restart_stop` records an exact human stop request referring to its Ready request, node, process and stable child stop identity. This is intent only: the process remains alive and the disruption slot stays held. Retry a lost consent confirmation with that same payload. The `restart-stop/` and `restart-offline/` projections reject generic catalog writes.
 
 - `stop_restart_maintenance` submits that request through authenticated node control.
-- The receiving Node owns work beyond the caller's response lifetime.
+- The receiving Node owns admitted work beyond the caller's response lifetime.
+  During shutdown it seals the stop queue and joins that work before closing
+  its Raft controllers and log.
 - It independently renews complete physical inventory and every affected group's actual quorum, publication and surviving matched leadership.
 - No serialized health samples are restored.
 - A regained primary may request handoff, but that attempt returns unconfirmed until an exact retry observes its surviving leader.
