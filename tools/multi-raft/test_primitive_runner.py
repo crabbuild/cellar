@@ -8,7 +8,9 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, patch
 
 import primitive_coverage as coverage
 import primitive_control as control
@@ -322,6 +324,22 @@ class OperatorTests(unittest.TestCase):
 
 
 class FaultControlTests(unittest.TestCase):
+    def test_three_voter_clock_run_starts_its_control_mailbox(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            guest = MagicMock()
+            guest.run.return_value = "0"
+            guest.pull.side_effect = [{}, {"output.log": b"observed", "stderr.log": b""}]
+            fixture = SimpleNamespace(lab=guest, root="/lab", report="/report",
+                                      voters=[{}, {}, {}], deployment={"clock_control": True})
+            with patch.object(docker, "GuestMailbox") as mailbox, patch.object(docker, "serve_controls") as serve:
+                mailbox.return_value.directory = "/lab/secrets/control"
+                output, errors, code = docker.Docker.run_test(fixture, root, "clock", ["test"], 60)
+                mailbox.assert_called_once_with(guest, "/lab/secrets/control")
+                serve.assert_called_once_with(fixture, mailbox.return_value)
+            self.assertIn(f"{docker.CONTROL_ENV}=/lab/secrets/control ", guest.run.call_args.args[0])
+            self.assertEqual((output, errors, code), (b"observed", b"", 0))
+
     def test_control_accepts_only_the_next_sequence_and_integer_slot(self):
         request = {"sequence": 2, "action": "kill", "slot": 0, "process": "a" * 64}
         self.assertEqual(control.request_fields(json.dumps(request).encode(), 2), ("kill", 0, "a" * 64))

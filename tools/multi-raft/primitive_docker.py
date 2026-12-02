@@ -518,7 +518,7 @@ cat offset-ms
         self.lab.push(guest, files)
         self.lab.run(f"find {shlex.quote(guest)} -name .keep -delete")
         control, setting = nullcontext(), ""
-        if len(self.voters) > INITIAL_VOTERS:
+        if len(self.voters) > INITIAL_VOTERS or self.deployment.get("clock_control"):
             mailbox = GuestMailbox(self.lab, f"{self.root}/secrets/control")
             control = serve_controls(self, mailbox)
             setting = f"{CONTROL_ENV}={shlex.quote(mailbox.directory)} "
