@@ -68,6 +68,7 @@ and 7.0 at the end, with about 97% of swap in use.
 | JavaScript regression after the scenario move: `shared_cells` and `javascript_websocket_sessions_survive_leader_moves` | **PASS: 4/4** each, 227.3 s for the sessions |
 | `tools/multi-raft` tests | **PASS**: 264, one skipped |
 | `cargo check` of both crates' RF3 targets, docs check, coverage catalog | **PASS** |
+| Strict Clippy (`-D warnings --force-warn dead_code`) on both crates' RF3 targets, at `4df495016` | **PASS**; the only warnings are forced dead-code warnings for shared harness items that other targets use |
 | `rustfs_python_websocket_sessions_survive_leader_moves` through `cell_groups.py --suite python-websockets` | **Pending**: queued behind the lab lock |
 
 Not run: Python through the Axum `CellarService` ingress, process kills,
