@@ -4,6 +4,7 @@
 use crate::application::consensus::{RaftCells, RaftCellsConfig, RaftCellsServices};
 use crate::asyncrt::DomainToken;
 use crate::peer_auth::PeerAuth;
+use anyhow::Context as _;
 use std::{path::Path, sync::Arc};
 
 pub(super) struct Startup<'a> {
@@ -110,7 +111,8 @@ impl Startup<'_> {
                     services.versions,
                     services.recovery,
                 )
-                .await?;
+                .await
+                .context("assemble Raft cell host")?;
                 match service.fleet_stop_services() {
                     Ok(stop) => Ok((service, stop)),
                     Err(error) => {
@@ -155,13 +157,14 @@ impl Startup<'_> {
                     performance,
                     settle_periodic_purges,
                 )
-                .await?;
+                .await
+                .context("open Raft log")?;
                 let (runtime, events) =
                     match CellGroupRuntime::start(log.clone(), config.consensus).await {
                         Ok(runtime) => runtime,
                         Err(error) => {
                             let _ = log.close().await;
-                            return Err(anyhow::Error::new(error));
+                            return Err(anyhow::Error::new(error).context("start Raft runtime"));
                         }
                     };
                 let transport = match RaftTransport::start_shared(
@@ -179,7 +182,7 @@ impl Startup<'_> {
                     Err(error) => {
                         let _ = runtime.close().await;
                         let _ = log.close().await;
-                        return Err(anyhow::Error::new(error));
+                        return Err(anyhow::Error::new(error).context("start Raft transport"));
                     }
                 };
                 Ok(super::NodeRaftService {
