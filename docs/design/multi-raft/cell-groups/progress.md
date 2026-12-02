@@ -34,7 +34,7 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ### CG-17 shared-group Worker Loader, auxiliary increment 3
 
-Source: commit `99f1b6088` of [#PR](https://github.com/crabbuild/cellar/pull/PR):
+Source: commit `99f1b6088` of [#263](https://github.com/crabbuild/cellar/pull/263):
 the increment's commit `56cda4e4f`, a merge of main `61cbc1aee` and the
 refusal-test fix below. The branch then merged main `cf08a4c92` (#253, #259
 and #261), which touches none of this increment's files; the merged tree
