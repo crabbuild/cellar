@@ -50,11 +50,6 @@ pub enum ContainerRequest {
     /// Open an interactive process as one provider mutation. Only adapters
     /// whose `supports_sessions` is true receive it; the reply is `Session`.
     Exec(ExecOptions),
-    /// Open a TCP connection to `port` as one provider mutation. The reply is
-    /// a `Session` whose stdout and stdin carry the connection's bytes.
-    Connect {
-        port: u16,
-    },
     /// Wait until the container listens on `port`, at most `timeout`. One
     /// observation; the reply is `Running`, false when the wait elapsed.
     WaitPort {
@@ -154,8 +149,8 @@ pub trait ContainerSession: Send + Sync {
 /// Identity and body limits are immutable and participate in the class schema.
 /// Interactive processes and ports need provider-owned sessions
 /// (`docs/design/multi-raft/cell-groups/container-sessions.md`); only an
-/// adapter declaring `supports_sessions` receives `Exec`, `Connect`,
-/// `WaitPort` or `FetchPort`. WebSockets and egress interception have no
+/// adapter declaring `supports_sessions` receives `Exec`, `WaitPort` or
+/// `FetchPort`. Port connections, WebSockets and egress interception have no
 /// request here, so shared groups refuse them.
 pub trait ContainerAdapter: Send + Sync {
     fn identity(&self) -> BackendIdentity;
@@ -169,12 +164,12 @@ pub trait ContainerAdapter: Send + Sync {
         false
     }
 
-    /// Opt in to provider-owned sessions: `Exec` processes, `Connect` port
-    /// connections and the bounded port calls `WaitPort` and `FetchPort`. The
-    /// provider must own session streams, reach ports only through a fenced
-    /// path, check every call against the claim and close and join sessions
-    /// before a higher claim activates. Without this, `Container::exec` and
-    /// `Container::port` refuse before preparation or any provider I/O.
+    /// Opt in to provider-owned sessions: `Exec` processes and the bounded
+    /// port calls `WaitPort` and `FetchPort`. The provider must own session
+    /// streams, reach ports only through a fenced path, check every call
+    /// against the claim and close and join sessions before a higher claim
+    /// activates. Without this, `Container::exec` and `Container::port`
+    /// refuse before preparation or any provider I/O.
     fn supports_sessions(&self) -> bool {
         false
     }

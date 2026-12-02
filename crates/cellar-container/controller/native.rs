@@ -37,31 +37,24 @@ impl NativeContainerAdapter {
     fn prepare_session<'a>(
         &'a self,
         context: &'a Context,
-        operation: Operation,
         input: Value,
         lifecycle: Option<&'a BindingLifecycleGuard>,
     ) -> Result<PreparedContainerCall<'a>> {
-        let lifecycle = lifecycle.context("container session requires lifecycle admission")?;
+        let lifecycle = lifecycle.context("container exec requires lifecycle admission")?;
         values::check_depth(&input)?;
-        native::validate(operation.name(), &input, &self.limits)?;
+        native::validate(Operation::Exec.name(), &input, &self.limits)?;
         ensure!(
-            serde_json::to_vec(&super::Request::new(operation, input.clone()))?.len()
+            serde_json::to_vec(&super::Request::new(Operation::Exec, input.clone()))?.len()
                 <= self.provider.controller.limits().max_payload_bytes,
             "native container request exceeds the controller payload bound"
         );
-        self.provider
-            .prepare_session(context, operation, &input, lifecycle)?;
+        self.provider.prepare_session(context, &input, lifecycle)?;
         Ok(Box::new(move || {
             Box::pin(async move {
                 let (reply, grant, opening) = self
                     .provider
-                    .open_session(context, operation, input, lifecycle)
+                    .open_session(context, input, lifecycle)
                     .await?;
-                // A connection the relay could not open is a completed
-                // receipt without a session.
-                if let Some(failure) = port_failure(&reply.value) {
-                    return Err(failure);
-                }
                 let session = super::session::ControllerSession::new(
                     self.provider.controller.clone(),
                     grant,
@@ -181,7 +174,6 @@ fn encode(request: ContainerRequest) -> Result<(Operation, Value)> {
             json!({"options":{"cmd":options.cmd,"env":options.env,"cwd":options.cwd,"user":options.user,
                 "combined":options.combined,"pty":options.pty.map(|size|json!({"cols":size.cols(),"rows":size.rows()}))}}),
         ),
-        ContainerRequest::Connect { port } => (Operation::Connect, json!({ "port": port })),
         ContainerRequest::WaitPort { port, timeout } => (
             Operation::WaitPort,
             json!({"port":port,"timeout_ms":u64::try_from(timeout.as_millis())?}),
@@ -206,7 +198,6 @@ fn port_failure(value: &Value) -> Option<anyhow::Error> {
     let reason = value.get("failure")?.as_str().unwrap_or_default();
     Some(match reason {
         "relay" => cellar::sdk::consensus::CommandFailure::UnsupportedCapability.into(),
-        "refused" => anyhow::anyhow!("container port refused the connection"),
         "oversized" => anyhow::anyhow!("container port response exceeds the body bound"),
         "timeout" => {
             anyhow::anyhow!("container port exchange timed out; the request may have arrived")
@@ -313,8 +304,8 @@ impl ContainerAdapter for NativeContainerAdapter {
             );
         }
         let (operation, input) = encode(request)?;
-        if super::protocol::opens_session(operation) {
-            return self.prepare_session(context, operation, input, lifecycle);
+        if operation == Operation::Exec {
+            return self.prepare_session(context, input, lifecycle);
         }
         ensure!(
             if super::protocol::session(operation) {
@@ -415,12 +406,12 @@ mod tests {
     }
 
     #[test]
-    fn shared_profiles_journal_session_openings_and_refuse_other_session_operations() {
+    fn shared_profiles_journal_exec_and_port_calls_and_refuse_other_session_operations() {
         // Session calls need provider-owned custody
-        // (docs/design/multi-raft/cell-groups/container-sessions.md). Exec and
-        // port connection openings, port waits and port fetches are controller
-        // receipts, and only the Docker profile admits them, for the native
-        // adapter. Named provider sessions advertise none of them.
+        // (docs/design/multi-raft/cell-groups/container-sessions.md). An Exec
+        // opening, a port wait and a port fetch are controller receipts, and
+        // only the Docker profile admits them, for the native adapter. Named
+        // provider sessions advertise none of them.
         const BOUNDED: &[Operation] = &[
             Operation::Start,
             Operation::Destroy,
@@ -483,16 +474,10 @@ mod tests {
                 continue;
             }
             assert!(
-                ![
-                    Operation::Exec,
-                    Operation::Connect,
-                    Operation::WaitPort,
-                    Operation::Fetch
-                ]
-                .contains(&operation),
+                ![Operation::Exec, Operation::WaitPort, Operation::Fetch].contains(&operation),
                 "{operation:?}"
             );
-            // Stream calls, WebSockets and interception never become receipts.
+            // Stream calls, connections and interception never become receipts.
             assert!(
                 super::super::protocol::kind(operation).is_err(),
                 "{operation:?}"

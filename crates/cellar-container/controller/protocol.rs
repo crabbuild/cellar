@@ -146,7 +146,7 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
         | Operation::ReadFile
         | Operation::StatFile
         | Operation::ListFiles => ExecutionOperationKind::Inspect,
-        Operation::ExecOutput | Operation::Exec | Operation::Connect | Operation::Fetch => {
+        Operation::ExecOutput | Operation::Exec | Operation::Fetch => {
             ExecutionOperationKind::Execute
         }
         Operation::WaitPort => ExecutionOperationKind::Inspect,
@@ -158,16 +158,13 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
 }
 
 /// Operations the native adapter sends only to a provider declaring sessions.
-/// Named provider sessions do not advertise them: they have no session-call
-/// path, and port calls come as a family with connections.
+/// Named provider sessions do not advertise them: an exec needs session
+/// calls, and port calls come as a family with connections.
 pub(super) fn session(operation: Operation) -> bool {
-    opens_session(operation) || matches!(operation, Operation::WaitPort | Operation::Fetch)
-}
-
-/// One Execute mutation whose receipt names a provider session: a process,
-/// or a connection through the provider's port relay.
-pub(super) fn opens_session(operation: Operation) -> bool {
-    matches!(operation, Operation::Exec | Operation::Connect)
+    matches!(
+        operation,
+        Operation::Exec | Operation::WaitPort | Operation::Fetch
+    )
 }
 
 pub(super) fn hex_digest(bytes: &[u8]) -> String {

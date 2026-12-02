@@ -2,27 +2,11 @@
 
 //! Shared-group container ports reached through the provider's fenced relay;
 //! see `docs/design/multi-raft/cell-groups/container-sessions.md#ports`.
-use super::{
-    backend::{ContainerReply, ContainerRequest, Handle},
-    session,
-};
-use crate::application::{
-    consensus::CommandFailure,
-    http,
-    sockets::{Socket, SocketAddress, SocketOptions},
-    Context, HandlerFuture,
-};
+use super::backend::{ContainerReply, ContainerRequest, Handle};
+use crate::application::{consensus::CommandFailure, http, Context, HandlerFuture};
 use crate::engine_api::{HttpResponse, RequestBody};
 use anyhow::{anyhow, ensure, Result};
-use futures_util::future::BoxFuture;
-use std::{
-    io,
-    pin::Pin,
-    sync::Arc,
-    task::{ready, Poll},
-    time::Duration,
-};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use std::time::Duration;
 
 /// A port capability bound to the container handle. It holds no connection:
 /// each call is one provider operation under the calling invocation.
@@ -43,47 +27,15 @@ impl Port {
         Ok(Self { container, port })
     }
 
-    /// WebSockets need a provider session transport in the WebSocket host,
-    /// which no adapter supplies yet. The ownership check runs first; the
-    /// refusal precedes any provider I/O.
+    /// Connections and WebSockets need a shared-group owner for the socket
+    /// they return, which the socket and WebSocket hosts do not have yet; see
+    /// `container-sessions.md#increment-2-ports`. The ownership check runs
+    /// first; the refusal precedes any provider I/O.
     pub(super) fn unsupported(&self, context: &Context) -> anyhow::Error {
         match self.container.check(context) {
             Ok(()) => CommandFailure::UnsupportedCapability.into(),
             Err(error) => error,
         }
-    }
-
-    /// A TCP connection through the provider's relay. The socket opens as a
-    /// dial does, without an explicit wait: its opening is one provider
-    /// mutation under this invocation, and only this invocation can use it.
-    /// A lost opening reply is reconciled, never replayed.
-    pub(super) fn connect(&self, context: &Context, options: SocketOptions) -> Result<Socket> {
-        self.container.check(context)?;
-        let opening = self
-            .container
-            .call(context, ContainerRequest::Connect { port: self.port });
-        let container = self.container.clone();
-        let owner = context.clone();
-        let stream = async move {
-            let ContainerReply::Session(opened) = opening.await? else {
-                anyhow::bail!("invalid container port connection");
-            };
-            let exec = Arc::new(session::Exec::new(&owner, container, opened)?);
-            Ok(Box::new(Relayed {
-                exec,
-                context: owner,
-                unread: Vec::new(),
-                eof: false,
-                reading: None,
-                writing: None,
-                closing: None,
-            }) as crate::host_tcp::Duplex)
-        };
-        context.connect_relayed(
-            SocketAddress::new("127.0.0.1", self.port)?,
-            options,
-            Box::pin(stream),
-        )
     }
 
     /// One observation: the provider polls whether the port listens, without
@@ -166,90 +118,5 @@ impl Port {
                 _ => Err(anyhow!("invalid container port response")),
             }
         })
-    }
-}
-
-type Pending<T> = BoxFuture<'static, Result<T>>;
-
-/// A provider port session as the byte stream of an ordinary socket: reads
-/// are positional session reads, writes sequenced controls and shutdown
-/// closes the relay's stdin. Each passes the opening invocation's checks, so
-/// the socket fails once that invocation ends. Dropping it releases nothing;
-/// the provider ends the session at the opening deadline or revocation.
-struct Relayed {
-    exec: Arc<session::Exec>,
-    context: Context,
-    unread: Vec<u8>,
-    eof: bool,
-    reading: Option<Pending<Vec<u8>>>,
-    writing: Option<(Pending<()>, usize)>,
-    closing: Option<Pending<()>>,
-}
-
-fn failed(error: anyhow::Error) -> io::Error {
-    io::Error::other(format!("{error:#}"))
-}
-
-impl AsyncRead for Relayed {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        while this.unread.is_empty() && !this.eof {
-            let reading = this.reading.get_or_insert_with(|| {
-                let (exec, context) = (this.exec.clone(), this.context.clone());
-                Box::pin(async move { exec.read_stdout(&context).await })
-            });
-            let bytes = ready!(reading.as_mut().poll(cx));
-            this.reading = None;
-            this.unread = bytes.map_err(failed)?;
-            this.eof = this.unread.is_empty();
-        }
-        let count = this.unread.len().min(buf.remaining());
-        buf.put_slice(&this.unread[..count]);
-        this.unread.drain(..count);
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for Relayed {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        // A pending write keeps the bytes it started with; callers repeat
-        // the same buffer until it completes.
-        let (writing, count) = this.writing.get_or_insert_with(|| {
-            let (exec, context, bytes) = (this.exec.clone(), this.context.clone(), buf.to_vec());
-            let write: Pending<()> = Box::pin(async move { exec.write(&context, &bytes).await });
-            (write, buf.len())
-        });
-        let count = *count;
-        let written = ready!(writing.as_mut().poll(cx));
-        this.writing = None;
-        Poll::Ready(written.map(|()| count).map_err(failed))
-    }
-
-    /// A write completes only once the provider applied it.
-    fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let closing = this.closing.get_or_insert_with(|| {
-            let (exec, context) = (this.exec.clone(), this.context.clone());
-            Box::pin(async move { exec.close_stdin(&context).await })
-        });
-        let closed = ready!(closing.as_mut().poll(cx));
-        this.closing = None;
-        Poll::Ready(closed.map_err(failed))
     }
 }

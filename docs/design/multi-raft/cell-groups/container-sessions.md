@@ -6,11 +6,13 @@ Purpose: Define provider-owned process, port and egress sessions for shared-grou
 
 Status: design for CG17-07 and
 [formal case 11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing),
-`primitives_container_restart_and_fencing`. Increment 1, interactive exec, and
-increment 2, ports without WebSockets, are implemented on the Docker profile; see
-[Increment 1](#increment-1-interactive-exec) and [Increment 2](#increment-2-ports).
-Port WebSockets and outbound interception still refuse before any effect, as do
-`exec` and ports through an adapter without sessions. Fleet containers keep their existing
+`primitives_container_restart_and_fencing`. On the Docker profile, increment 1,
+interactive exec, is implemented, and so is increment 2's port relay with
+`Port::wait_ready` and `Port::fetch`; see [Increment 1](#increment-1-interactive-exec)
+and [Increment 2](#increment-2-ports). Port connections and WebSockets, which
+need a shared-group socket owner, and outbound interception still refuse before
+any effect, as do `exec` and ports through an adapter without sessions. Fleet
+containers keep their existing
 contract and implementation. Bounded `Container::exec_output` and the other
 shared Container calls are unchanged.
 
@@ -23,8 +25,8 @@ port connection or egress route that spans several provider calls. It follows th
 | Public API | Fleet | Shared group, designed | Shared group, today |
 | --- | --- | --- | --- |
 | `Container::exec`, `Exec` methods | Activation- and run-owned process | Invocation-scoped provider session | Docker profile: invocation-scoped provider session; other adapters refuse |
-| `Container::port`, `Port::connect` | Direct engine address | Invocation-scoped provider session | Docker profile: invocation-scoped provider session through the port relay; other adapters refuse |
-| `Port::connect_websocket`, `upgrade_websocket` | Direct engine address | Invocation-scoped provider session | Refuses |
+| `Container::port` | Direct engine address | Port capability | Docker profile: capability through the port relay; other adapters refuse |
+| `Port::connect`, `connect_websocket`, `upgrade_websocket` | Direct engine address | Invocation-scoped provider session | Refuses |
 | `Port::fetch`, `Port::wait_ready` | Direct engine address | One bounded mutation, or one observation | Docker profile: one bounded mutation through the port relay, or one observation; other adapters refuse |
 | `intercept_outbound_http`, `intercept_all_outbound_http`, `intercept_outbound_https` | Run-owned route through the `runc` network helper | Claim-bound provider route and replicated route row | Refuses |
 | `supports_outbound_http`, `supports_outbound_https` | Engine configuration | Provider capability | `false` |
@@ -169,8 +171,7 @@ revocation would have to remove routes as well as processes.
 
 The relay's cost is an image requirement: `/bin/busybox` with `nc` and `cat`, as
 in the scaffold's Alpine base. Without it, `wait_ready` and `fetch` refuse with
-`UnsupportedCapability` before any effect, as signals do without `/bin/sh`, and
-a connection fails to open for the same reason.
+`UnsupportedCapability` before any effect, as signals do without `/bin/sh`.
 
 `Port::wait_ready` is an observation. `Port::fetch` is one bounded mutation with
 a receipt, since an HTTP request may have effects. A lost reply reconciles from
@@ -201,8 +202,8 @@ deduplication.
 
 The only fenced shared provider is the
 [Docker controller profile](../../../../crates/cellar-container/docker.md),
-`docker-exec`. It implements process sessions and ports, not port WebSockets or
-interception:
+`docker-exec`. It implements process sessions and bounded port calls, not port
+connections, WebSockets or interception:
 
 | Requirement | `docker-exec` today |
 | --- | --- |
@@ -211,7 +212,7 @@ interception:
 | Interactive process I/O | Stdin, separate or combined output and terminals with resize |
 | Per-process signals | Only to a PID verified by the native shell handshake. The scaffold guarantees only `/bin/sleep`; an image without `/bin/sh` has no verified PID, and signals refuse |
 | Port reachability | `NetworkMode: none` and a relay inside the container's network namespace; see [Increment 2](#increment-2-ports) |
-| Port WebSockets | None |
+| Port connections and WebSockets | None: they need a shared-group socket owner; see [Increment 2](#increment-2-ports) |
 | Egress rule, proxy, per-run CA and provider-to-cell requests | None |
 
 CG-17's stop condition applies: a provider that cannot enforce execution fencing
@@ -221,8 +222,8 @@ or reconcile ambiguous operations keeps admission refused.
 
 On a shared-group `Container`, after the handle's ownership check:
 
-- The three `intercept_*` methods and a port's `connect_websocket` and
-  `upgrade_websocket` refuse with `CommandFailure::UnsupportedCapability`, as do
+- The three `intercept_*` methods and a port's `connect`, `connect_websocket`
+  and `upgrade_websocket` refuse with `CommandFailure::UnsupportedCapability`, as do
   `exec` and `port` when the adapter's `ContainerAdapter::supports_sessions` is
   false. They refuse before any source proof, lifecycle admission, adapter
   preparation, route capture or provider I/O. Interception refuses before
@@ -252,8 +253,9 @@ refusal as their final behavior, and CG-17 stays open.
    handles to the SDK. Signals require a verified PID, as in native.
    Implemented; see [Increment 1](#increment-1-interactive-exec).
 2. **Ports.** Add a fenced port path to the provider's isolation profile. Then
-   add bounded `fetch` and `wait_ready`, and TCP and WebSocket sessions.
-   Implemented except WebSockets; see [Increment 2](#increment-2-ports).
+   add bounded `fetch` and `wait_ready`, and TCP and WebSocket sessions. The
+   relay, `fetch` and `wait_ready` are implemented; the sessions wait on a
+   shared-group socket owner. See [Increment 2](#increment-2-ports).
 3. **Interception.** Add replicated route rows, a provider egress proxy and CA,
    and the authenticated provider-to-cell framework command.
 
@@ -325,13 +327,13 @@ described in [Ports](#ports).
 **Relay.** Before any port effect, the backend inspects the image for
 `/bin/busybox` through the Engine's archive API. Without it, the operation's
 receipt records `relay`, which the adapter reports as `UnsupportedCapability`.
-A socket reports a failed opening as text, as it does for a failed dial.
 
 **Observation.** `Port::wait_ready` sends `ContainerRequest::WaitPort` as one
 `Inspect` operation. The backend reads `/proc/net/tcp` and `/proc/net/tcp6` in
 the container's namespace through short execs, without connecting to the
-application. It answers once a listener on the port appears, or `false` at the
-requested timeout or the operation's deadline, whichever comes first.
+application or starting a stopped container. It answers once a listener on the
+port appears, or `false` at the requested timeout or the operation's deadline,
+whichever comes first.
 
 **Fetch.** `Port::fetch` sends `ContainerRequest::FetchPort` as one `Execute`
 mutation under lifecycle admission, proven with the invocation's writes. The
@@ -346,30 +348,22 @@ The adapter reports a failure as an error that says the request may have
 arrived. A lost reply reconciles from the receipt, and the request is never sent
 again.
 
-**Connections.** `Port::connect` returns an ordinary socket that opens without
-an explicit wait, as a dial does. Its opening is `ContainerRequest::Connect`, one
-`Execute` mutation like an exec opening. The backend first reads the socket
-tables and records `refused` when nothing listens, which fails the socket's
-opening as a refused dial would. Otherwise it opens a session
-of the relay, behind the PID handshake where the image has `/bin/sh`. The
-connection's bytes are the session's stdout and stdin, so custody, windows,
-sequenced writes, revocation and the opening deadline are those of
-[Increment 1](#increment-1-interactive-exec). Socket reads are positional stdout
-reads, writes are sequenced, and ending the socket's writes closes the relay's
-stdin. Each call passes the opening invocation's handle checks, so every other
-invocation refuses the socket. TLS, including `startTls`, runs over the relay as
-over a dial. Dropping or closing the socket releases nothing at the provider,
-which ends the session at the opening deadline or on revocation.
-
-**WebSockets.** `connect_websocket` and `upgrade_websocket` still refuse. The
-WebSocket host dials its own transport and would need to accept a provider
-stream instead. `upgrade_websocket` also hands its socket to a client that can
-outlive the opening invocation, while provider custody ends at the opening
-deadline; compare [WebSocket sessions](websocket-sessions.md).
+**Connections and WebSockets.** `connect`, `connect_websocket` and
+`upgrade_websocket` still refuse. `Port::connect` returns the ordinary `Socket`,
+and every socket operation passes the event-turn check that refuses in
+shared-group cells: TCP sockets have no shared-group owner until
+[auxiliary increment 4](auxiliary-apis.md#contract), the invocation-owned
+`Context::connect`. The WebSocket host likewise dials its own transport. With
+such an owner, a connection can be a session of the relay: its opening one
+`Execute` mutation, its bytes the session's stdout and stdin, with the custody,
+windows and sequenced writes of [Increment 1](#increment-1-interactive-exec).
+`upgrade_websocket` also hands its socket to a client that can outlive the
+opening invocation, while provider custody ends at the opening deadline; compare
+[WebSocket sessions](websocket-sessions.md).
 
 The owning tests are the relay unit tests, the provider-profile test and the RF3
 driver
-[`cell_group_docker_port_sessions.rs`](../../../../crates/cellar/tests/support/cell_group_docker_port_sessions.rs).
+[`cell_group_docker_ports.rs`](../../../../crates/cellar/tests/support/cell_group_docker_ports.rs).
 Their results are recorded in [progress](progress.md); none accepts formal case 11.
 
 ## Qualification
@@ -382,8 +376,9 @@ in both image modes and both durability minima. The evidence must show:
 - custody ending at the opening deadline;
 - reconnect through a new session under the new claim;
 - an unknown opening operation reconciled without replay;
-- for ports, a redirect returned rather than followed, and a lost fetch reply
-  reconciled without a resend.
+- for ports, a redirect returned rather than followed, an old-claim fetch
+  refused after leader SIGKILL and transfer, and a lost fetch reply reconciled
+  without a resend.
 
 The CG17-08 lifecycle matrix and the coverage ledger are also required. The
 refusal tests for the current contract are component evidence. They accept no

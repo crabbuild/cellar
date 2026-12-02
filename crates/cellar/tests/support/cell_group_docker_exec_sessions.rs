@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 
-#[path = "cell_group_docker_port_sessions.rs"]
+#[path = "cell_group_docker_ports.rs"]
 pub(super) mod ports;
 
 type Exercised<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
@@ -60,13 +60,9 @@ const CALLBACK_MS: u64 = 8000;
 /// A held process. Revocation must stop it; outliving custody, it must not.
 const HEARTBEAT: &str = "while :; do printf x >> /workspace/heartbeat; sleep 0.05; done";
 
-/// Provider operations the observer records: session openings and port
+/// Provider operations the observer records: exec openings and port
 /// fetches, the receipted calls whose replies a suite may lose.
-const RECORDED: &[&str] = &[
-    "container.exec",
-    "container.port.connect",
-    "container.port.fetch",
-];
+const RECORDED: &[&str] = &["container.exec", "container.port.fetch"];
 
 /// One recorded operation the controller submitted, with its original receipt.
 #[derive(Clone)]

@@ -762,35 +762,6 @@ impl Engine {
         }
     }
 
-    /// Open a connection to the granted port as a session of the relay: its
-    /// stdin and stdout carry the connection's bytes, with the custody,
-    /// windows and sequenced writes of a process session.
-    async fn connect_port(
-        &self,
-        backend: &Arc<DockerBackend>,
-        claim: &ExecutionClaim,
-        operation: &ExecutionOperation,
-        resource: &(ContainerId, Value),
-        input: &Value,
-        reservation: Reservation,
-    ) -> Result<Value> {
-        let port = u16::try_from(input["port"].as_u64().context("container port missing")?)?;
-        if !self.has_file(&resource.0, relay::RELAY).await? {
-            return Ok(relay::failure("relay"));
-        }
-        // Without a listener the relay could only report its own exit; refuse
-        // the connection as a dial would, before any session opens.
-        let table = self
-            .exec_text(backend, claim, operation, resource, &relay::sockets())
-            .await?;
-        if !relay::listening(&table, port) {
-            return Ok(relay::failure("refused"));
-        }
-        let options = json!({ "options": relay::relay(port) });
-        self.open_session(backend, claim, operation, resource, &options, reservation)
-            .await
-    }
-
     /// Run a short fixed command and return its bounded stdout as text.
     async fn exec_text(
         &self,
@@ -972,11 +943,6 @@ impl Engine {
             Operation::Exec => {
                 let reservation = session.context("Docker session reservation missing")?;
                 self.open_session(backend, claim, operation, &resource, input, reservation)
-                    .await?
-            }
-            Operation::Connect => {
-                let reservation = session.context("Docker session reservation missing")?;
-                self.connect_port(backend, claim, operation, &resource, input, reservation)
                     .await?
             }
             Operation::ReadFile => json!(STANDARD.encode(files.read(path()?, max()?).await?)),

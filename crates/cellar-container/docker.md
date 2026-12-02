@@ -16,8 +16,8 @@ with a fixed environment. Application commands run through bounded
 `Container::exec` session. Their environment is applied to the admitted
 command, never to the scaffold. A separately labeled volume at `/workspace`
 survives ownership fencing and retained backend restart. Custom root
-entrypoints, Internet access, inactivity timers and port WebSockets are outside
-this profile and refuse admission. The provider does not advertise its
+entrypoints, Internet access, inactivity timers, port connections and
+WebSockets are outside this profile and refuse admission. The provider does not advertise its
 unsupported operations.
 
 Interactive execs follow the
@@ -35,9 +35,9 @@ through a relay inside the container's network namespace: `/bin/busybox nc` to
 `127.0.0.1` on the granted port, carried on the backend's own exec stream, so
 nothing listens on any network. `wait_ready` reads the socket tables without
 connecting. `fetch` is one receipted HTTP exchange that returns redirects and
-records every outcome, ending before the operation's deadline. A TCP connection
-is a session of the relay. An image without `/bin/busybox` refuses port calls.
-Port WebSockets and egress interception still need later work.
+records every outcome, ending before the operation's deadline. An image without
+`/bin/busybox` refuses port calls. Port connections and WebSockets wait on a
+shared-group socket owner; egress interception still needs later work.
 
 Every higher execution claim first persists an inactive high-water mark, closes
 the binding's sessions, stops and joins the entire old process namespace, joins

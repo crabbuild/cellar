@@ -80,7 +80,7 @@ async fn docker_exec_sessions_fence_custody_and_reconcile_openings() -> anyhow::
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated Linux Docker and a pinned local scaffold image with busybox nc"]
-async fn docker_port_sessions_relay_fence_and_reconcile_fetches() -> anyhow::Result<()> {
+async fn docker_ports_relay_fence_and_reconcile_fetches() -> anyhow::Result<()> {
     docker_exec_sessions::ports::qualify().await
 }
 

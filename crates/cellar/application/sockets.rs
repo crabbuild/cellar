@@ -366,53 +366,6 @@ impl Context {
         address: SocketAddress,
         options: SocketOptions,
     ) -> Result<Socket> {
-        let request = host::ConnectArgs {
-            hostname: address.hostname.clone(),
-            port: address.port,
-            secure: options.secure_transport == SecureTransport::On,
-            expected_host: None,
-        };
-        self.open_socket(address, options, |service, id, gate| {
-            host::connect_in(service, id, request, gate).boxed()
-        })
-    }
-
-    /// A socket whose stream a shared-group container provider relays from
-    /// inside the container. The opening owns the provider call and publishes
-    /// its stream; reads, writes and TLS then follow the ordinary path.
-    pub(super) fn connect_relayed(
-        &self,
-        address: SocketAddress,
-        options: SocketOptions,
-        stream: BoxFuture<'static, Result<host::Duplex>>,
-    ) -> Result<Socket> {
-        let secure =
-            (options.secure_transport == SecureTransport::On).then(|| address.hostname.clone());
-        self.open_socket(address, options, move |service, id, gate| {
-            let opening = async move {
-                let stream = stream.await.map_err(|error| format!("{error:#}"))?;
-                let info = host::SocketInfo {
-                    id,
-                    remote_address: None,
-                    local_address: None,
-                };
-                Ok((stream, info))
-            };
-            host::attach_in(service, id, gate, secure, opening).boxed()
-        })
-    }
-
-    fn open_socket(
-        &self,
-        address: SocketAddress,
-        options: SocketOptions,
-        opening: impl FnOnce(
-            Arc<host::TcpService>,
-            u64,
-            host_gates::EgressGate,
-        )
-            -> BoxFuture<'static, std::result::Result<host::SocketInfo, String>>,
-    ) -> Result<Socket> {
         self.check_turn()?;
         address.validate()?;
         let service = self.io.host_services().tcp();
@@ -420,7 +373,13 @@ impl Context {
         let lifetime = host::reserve_in(&service, id);
         self.io.tcp_sockets.lock().unwrap().push(id);
         let gate = host_gates::egress_gate_request(&self.io, cellar_logic::Channel::Tcp);
-        let opening = opening(service, id, gate);
+        let request = host::ConnectArgs {
+            hostname: address.hostname.clone(),
+            port: address.port,
+            secure: options.secure_transport == SecureTransport::On,
+            expected_host: None,
+        };
+        let opening = host::connect_in(service, id, request, gate).boxed();
         Ok(socket(self, id, address, options, lifetime, opening))
     }
 }

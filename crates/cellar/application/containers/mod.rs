@@ -368,10 +368,9 @@ impl Container {
 
     /// Obtain a capability for one container port. On shared groups the
     /// provider reaches the port through a fenced relay inside the container:
-    /// `wait_ready` is one observation, `fetch` one receipted mutation and
-    /// `connect` a provider session of the opening invocation. WebSockets
-    /// still refuse there, as does every port call through an adapter without
-    /// sessions, with `UnsupportedCapability`.
+    /// `wait_ready` is one observation and `fetch` one receipted mutation.
+    /// Connections and WebSockets still refuse there, as does every port call
+    /// through an adapter without sessions, with `UnsupportedCapability`.
     pub fn port(&self, context: &Context, port: u16) -> Result<Port> {
         match &self.0 {
             Owner::Native(native) => Ok(Port(PortOwner::Native(native.port(context, port)?))),
@@ -469,7 +468,7 @@ impl Container {
 
 /// Port capability. A native port addresses the engine directly. A
 /// shared-group port is reached through the provider's relay; its
-/// WebSockets refuse with `UnsupportedCapability`. See `Container::port`.
+/// connections refuse with `UnsupportedCapability`. See `Container::port`.
 #[derive(Clone)]
 pub struct Port(PortOwner);
 
@@ -487,7 +486,7 @@ impl Port {
     ) -> Result<sockets::Socket> {
         match &self.0 {
             PortOwner::Native(native) => native.connect(context, options),
-            PortOwner::Shared(shared) => shared.connect(context, options),
+            PortOwner::Shared(shared) => Err(shared.unsupported(context)),
         }
     }
 

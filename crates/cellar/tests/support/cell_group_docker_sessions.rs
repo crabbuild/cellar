@@ -6,7 +6,7 @@
 //! run on actual RF3 groups. The Docker profile adds the real provider, whose
 //! backend and workspace observe that nothing entered. Sessions and ports of a
 //! declaring adapter are covered by `cell_group_docker_exec_sessions.rs` and
-//! `cell_group_docker_port_sessions.rs`.
+//! `cell_group_docker_ports.rs`.
 use super::{catalog_fault, configuration, docker_execution, managed_fixture};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
@@ -85,7 +85,6 @@ fn request_name(request: &ContainerRequest) -> &'static str {
         ContainerRequest::StatFile(_) => "stat_file",
         ContainerRequest::ListFiles { .. } => "list_files",
         ContainerRequest::Exec(_) => "exec",
-        ContainerRequest::Connect { .. } => "connect",
         ContainerRequest::WaitPort { .. } => "wait_port",
         ContainerRequest::FetchPort { .. } => "fetch_port",
     }

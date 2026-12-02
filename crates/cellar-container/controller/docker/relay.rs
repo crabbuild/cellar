@@ -53,8 +53,9 @@ pub(super) fn listening(table: &str, port: u16) -> bool {
     })
 }
 
-/// A port exchange that ended without a response. The receipt records it:
-/// the request may have reached the application, and it is never resent.
+/// A port call that ended without its result, recorded as the receipt: an
+/// image without the relay, or an exchange whose request may have reached
+/// the application and is never resent.
 pub(super) fn failure(reason: &str) -> Value {
     json!({ "failure": reason })
 }
