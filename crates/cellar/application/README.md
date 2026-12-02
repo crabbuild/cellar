@@ -133,8 +133,10 @@ collection. Expiry, leader revocation or a caller's abort signal cancels owned
 I/O; external effects with a lost reply remain uncertain. Arbitrary HTTP
 providers must supply application idempotency and reconciliation when required.
 A shared cell's activation owns its Worker Loader, and loaded workers retire
-with it. See [auxiliary APIs](../../../docs/design/multi-raft/cell-groups/auxiliary-apis.md)
-for abort timers, stream bounds and loaders.
+with it. `Context::connect` sockets belong to their invocation: each send
+follows the same source proof, and the socket closes when the invocation ends
+or its fence changes. See [auxiliary APIs](../../../docs/design/multi-raft/cell-groups/auxiliary-apis.md)
+for abort timers, stream bounds, loaders and sockets.
 
 Service declarations and RPC exposure/codec policy participate in the immutable
 namespace definition. Provisioning accepts the deployment's `services` tuples.
