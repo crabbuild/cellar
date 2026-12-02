@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::application::cell_bindings::{Intent, Route, Source};
-use crate::application::consensus::{CellHistory, CommandId};
+use crate::application::consensus::{CellHistory, ClientId, CommandId};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
@@ -225,6 +225,26 @@ pub(crate) fn clear_resolved(connection: &Connection, parent: CommandId) -> Resu
         if present(connection)? {
             connection.execute("DELETE FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND phase=3 AND format=1",
                 rusqlite::params![parent.client.bytes().as_slice(), parent.sequence().to_be_bytes().as_slice()])?;
+        }
+        Ok(())
+    })
+}
+
+/// A parent whose receipt has expired can no longer finish its own cleanup.
+/// Completed children can be removed with the floor. Other phases still
+/// belong to the binding recovery owner.
+pub(crate) fn prune_resolved(
+    connection: &Connection,
+    client: ClientId,
+    through: u64,
+) -> Result<()> {
+    as_framework_sql(|| {
+        if present(connection)? {
+            connection.execute(
+                "DELETE FROM __sys_raft_binding_intents
+                 WHERE parent_client=?1 AND parent_sequence<=?2 AND phase=3 AND format=1",
+                rusqlite::params![client.bytes().as_slice(), through.to_be_bytes().as_slice()],
+            )?;
         }
         Ok(())
     })

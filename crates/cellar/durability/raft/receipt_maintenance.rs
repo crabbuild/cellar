@@ -144,6 +144,29 @@ fn read_clients(
     Ok(())
 }
 
+/// A hold blocks every prefix that reaches it. Find the last prefix before
+/// the hold within the already scanned records, with bounded extra probes.
+fn prunable_through(
+    connection: &Connection,
+    client: &Client,
+    through: u64,
+) -> Result<u64, ExecutionError> {
+    if through == client.floor || receipts::dependents_prunable(connection, client.id, through)? {
+        return Ok(through);
+    }
+    let mut free = client.floor;
+    let mut blocked = through;
+    while blocked - free > 1 {
+        let candidate = free + (blocked - free) / 2;
+        if receipts::dependents_prunable(connection, client.id, candidate)? {
+            free = candidate;
+        } else {
+            blocked = candidate;
+        }
+    }
+    Ok(free)
+}
+
 pub(super) fn plan(
     connection: &Connection,
     now: u64,
@@ -171,7 +194,7 @@ pub(super) fn plan(
         }
         let maximum = older.min((limits.max_rows_per_command - plan.rows_scanned) as u64) as usize;
         let mut statement = connection.prepare(
-            "SELECT sequence,retry_until,rpc_owner FROM __sys_raft_receipts WHERE client_id=?1 AND sequence>?2 AND sequence<?3 ORDER BY sequence LIMIT ?4"
+            "SELECT sequence,retry_until FROM __sys_raft_receipts WHERE client_id=?1 AND sequence>?2 AND sequence<?3 ORDER BY sequence LIMIT ?4"
         ).map_err(storage)?;
         let mut rows = statement
             .query(params![
@@ -187,13 +210,12 @@ pub(super) fn plan(
         while let Some(row) = rows.next().map_err(storage)? {
             let sequence = number(row.get(0).map_err(storage)?)?;
             let deadline = number(row.get(1).map_err(storage)?)?;
-            let pending = row.get::<_, i64>(2).map_err(storage)? == 1;
             if through.checked_add(1) != Some(sequence) {
                 return Err(corrupt());
             }
             plan.rows_scanned += 1;
             visited += 1;
-            if pending || deadline >= now {
+            if deadline >= now {
                 retained = true;
                 break;
             }
@@ -202,6 +224,7 @@ pub(super) fn plan(
         if !retained && visited != maximum {
             return Err(corrupt());
         }
+        let through = prunable_through(connection, &client, through)?;
         if through > client.floor {
             plan.rows_removed += usize::try_from(through - client.floor).map_err(|_| corrupt())?;
             plan.prefixes.push(Prefix {

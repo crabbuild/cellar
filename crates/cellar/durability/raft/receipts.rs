@@ -564,7 +564,7 @@ pub(super) fn prune(
     let retained: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts
-        WHERE client_id=?1 AND sequence<=?2 AND (retry_until>=?3 OR rpc_owner=1))",
+        WHERE client_id=?1 AND sequence<=?2 AND retry_until>=?3)",
             params![
                 id.bytes().as_slice(),
                 through.to_be_bytes().as_slice(),
@@ -573,13 +573,7 @@ pub(super) fn prune(
             |r| r.get(0),
         )
         .map_err(storage)?;
-    if retained {
-        return Err(ExecutionError::RetentionNotExpired);
-    }
-    if !crate::storage::raft_payloads::prunable(connection, id, through).map_err(storage)? {
-        return Err(ExecutionError::RetentionNotExpired);
-    }
-    if !crate::storage::raft_binding_recovery::prunable(connection, id, through).map_err(storage)? {
+    if retained || !dependents_prunable(connection, id, through)? {
         return Err(ExecutionError::RetentionNotExpired);
     }
     connection
@@ -589,6 +583,7 @@ pub(super) fn prune(
         )
         .map_err(storage)?;
     crate::storage::raft_payloads::prune(connection, id, through).map_err(storage)?;
+    crate::storage::raft_bindings::prune_resolved(connection, id, through).map_err(storage)?;
     connection
         .execute(
             "UPDATE __sys_raft_clients SET expired_through=?2 WHERE client_id=?1",
@@ -596,6 +591,20 @@ pub(super) fn prune(
         )
         .map_err(storage)?;
     Ok(())
+}
+
+/// A contiguous prefix is eligible only if its receipts no longer own live
+/// payloads or stand in for an unconfirmed binding settlement.
+pub(super) fn dependents_prunable(
+    connection: &Connection,
+    id: ClientId,
+    through: u64,
+) -> Result<bool, ExecutionError> {
+    Ok(
+        crate::storage::raft_payloads::prunable(connection, id, through).map_err(storage)?
+            && crate::storage::raft_binding_recovery::prunable(connection, id, through)
+                .map_err(storage)?,
+    )
 }
 
 /// Consume an unused outgoing-binding sequence without invoking application

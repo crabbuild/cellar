@@ -388,10 +388,13 @@ invocation keeps every checkpoint it continued past
 it. Resends receive it until maintenance prunes the row and `CommandExpired`
 afterwards, the documented post-horizon behavior of case
 [28](primitive-acceptance-cases.md#28-primitives_receipt_retention_pruning_and_recreation).
-The owner pins nothing. A row pruned while still *Unfinished* ends the
-parent's obligation; its intents are keyed separately and stay with binding
-recovery. An unfinished parent's payload dependencies already block pruning of
-its client prefix (`raft_payloads.rs:233-256`) until settlement retires them.
+Pruning an expired *Unfinished* receipt advances the original client's floor
+and clears the parent's completed child rows in the same transaction.
+Unresolved intents stay with binding recovery. An unfinished parent's live
+payloads and a binding's unconfirmed settlement receipt can still hold the
+prefix. Automatic maintenance counts only the expired rows before those holds
+toward capacity and can reclaim a different client's eligible prefix in the
+same transaction.
 
 **Deadlines, clocks and cancellation.** The due time is the original wall
 deadline, pinned once. A wall-clock jump moves only this hint: a backward jump

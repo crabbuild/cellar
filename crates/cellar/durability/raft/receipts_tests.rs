@@ -312,10 +312,6 @@ fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
         prune(&connection, command.id.client, 1, 1000),
         Err(ExecutionError::RetentionNotExpired)
     ));
-    assert!(matches!(
-        prune(&connection, command.id.client, 1, 1001),
-        Err(ExecutionError::RetentionNotExpired)
-    ));
     let (selection, minimum) = due_invocation(&connection, 900)?.unwrap();
     connection.execute_batch("BEGIN")?;
     assert!(settle_invocation(&connection, selection, minimum, 900)?);
@@ -327,6 +323,46 @@ fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
     ));
     assert_eq!(client(&connection, command.id.client)?, Some((1, 1)));
     assert_eq!(retained_count(&connection)?, 0);
+    Ok(())
+}
+
+#[test]
+fn expired_invocation_prunes_completed_children_and_preserves_pending_work() -> anyhow::Result<()> {
+    let mut connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    crate::storage::raft_bindings::install(&connection)?;
+    let command = request(1, 1000);
+    let limits = ExecutionLimits::default();
+    record_rpc_step(&connection, &command, &limits, 1, 900)?;
+    let (selection, minimum) = due_invocation(&connection, 900)?.unwrap();
+    connection.execute(
+        "INSERT INTO __sys_raft_binding_intents
+         (parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,next_at)
+         VALUES(?1,?2,?2,1,zeroblob(32),x'',x'',3,900),
+               (?1,?2,?3,1,zeroblob(32),x'',x'',1,900)",
+        params![
+            command.id.client.bytes().as_slice(),
+            1_u64.to_be_bytes().as_slice(),
+            2_u64.to_be_bytes().as_slice()
+        ],
+    )?;
+
+    let transaction = connection.transaction()?;
+    prune(&transaction, command.id.client, 1, 1001)?;
+    assert!(!settle_invocation(&transaction, selection, minimum, 1001)?);
+    assert!(matches!(
+        lookup_rpc_identity(&transaction, &command, &limits),
+        Err(ExecutionError::Refused(CommandFailure::CommandExpired))
+    ));
+    assert!(record_rpc_step(&transaction, &command, &limits, 2, 900).is_err());
+    let children: (u64, u8) = transaction.query_row(
+        "SELECT count(*),min(phase) FROM __sys_raft_binding_intents",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(children, (1, 1));
+    transaction.commit()?;
+    assert_eq!(client(&connection, command.id.client)?, Some((1, 1)));
     Ok(())
 }
 
