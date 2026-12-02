@@ -41,7 +41,7 @@ pub(crate) struct Persistent {
 
 impl Persistent {
     pub(super) fn capture(fetcher: &Fetcher, context: &Context) -> Result<Self> {
-        let route = fetcher.deployed_route(context)?;
+        let (generation, route) = fetcher.deployed_route(context)?;
         let identity = context
             .identity()
             .context("persistent route requires a root cell")?;
@@ -57,7 +57,7 @@ impl Persistent {
             scope: identity.scope.clone(),
             epoch: identity.epoch,
             route: OutboundBroker {
-                generation: fetcher.generation,
+                generation,
                 script: route.script,
                 entrypoint: route.entrypoint.map(|name| crate::WorkerFetchEntrypoint {
                     name,

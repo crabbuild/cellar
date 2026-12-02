@@ -396,6 +396,14 @@ for review.
 After each execution, the runner stores the exit code, the redacted output and
 the journal. It then runs `check-run`, with the journal, on every cell.
 
+A settled partial commit on shared Raft uses the ledger outcome
+`interrupted`, error code `Interrupted`, and a positive `checkpoints` count.
+The observation must match the predicted count, result and state under the
+original command identity and carry its required Quorum or S3 proof. A partial
+commit does not count as a fully committed operation. The `retry` scenario
+requires the original operation to settle without interruption. Both `retry`
+and `leader` refuse unresolved operations.
+
 - **Failures.** A failed execution keeps its directory, and its attempt never
   satisfies a cell.
 - **Reruns.** A rerun gets a new execution ID.

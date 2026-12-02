@@ -181,7 +181,7 @@ pub(crate) fn due(connection: &Connection, now: u64) -> Result<Option<Pending>> 
             return Ok(None);
         }
         let key=connection.query_row(
-            "SELECT parent_client,parent_sequence,ordinal,fingerprint FROM __sys_raft_binding_intents WHERE next_at<=?1 ORDER BY next_at,parent_client,parent_sequence,ordinal LIMIT 1",
+            "SELECT parent_client,parent_sequence,ordinal,fingerprint FROM __sys_raft_binding_intents WHERE next_at<=?1 AND phase!=3 ORDER BY next_at,parent_client,parent_sequence,ordinal LIMIT 1",
             [now.min(i64::MAX as u64)], |row| Ok((row.get::<_,Vec<u8>>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,Vec<u8>>(3)?)),
         ).optional()?;
         let Some((client, sequence, ordinal, fingerprint)) = key else {
@@ -256,7 +256,7 @@ pub(crate) fn claim(
             return Ok(None);
         };
         source(&pending, history, origin, policy)?;
-        if phase == 5 {
+        if matches!(phase, 3 | 5) {
             // Only receipt confirmation may retire this row. A stale claim
             // must not erase the durable rediscovery obligation.
             return Ok(None);
@@ -265,12 +265,6 @@ pub(crate) fn claim(
             now >= pending.body.deadline_unix_ms,
             CommandFailure::Unavailable
         );
-        if phase == 3 {
-            // A completed lane may already be reused. Delete only this orphaned
-            // resolved row, never the lane's current reservation.
-            remove(connection, key)?;
-            return Ok(None);
-        }
         let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase IN(0,1,2,4)",params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),key.fingerprint.as_slice()])?;
         ensure!(changed == 1, CommandFailure::CorruptState);
         Ok(Some(pending))

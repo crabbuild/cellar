@@ -39,8 +39,9 @@ pub struct CellCommandError {
     /// the destination's authenticated reply rejects that attempt. A cell RPC
     /// sealed after committing a root checkpoint stays ambiguous, because that
     /// checkpoint and its child calls outlive the seal. A definite
-    /// error therefore means this command did not commit; retry an ambiguous
-    /// one with the same identity. Commits are returned separately.
+    /// `CommandFailure::Interrupted` reports committed checkpoints and a
+    /// final transaction that cannot commit. Other definite errors report
+    /// non-commit. Retry an ambiguous error with the same command identity.
     pub ambiguous: bool,
     pub cause: Box<CellDispatchError>,
 }
@@ -293,7 +294,11 @@ impl CellGroupDispatcher {
             .map_err(|e| error(CellDispatchError::Registration(e)))?;
         if admission_kind.is_system()
             && request.id.client
-                != crate::raft::effects::system_client(&cell).map_err(|failure| {
+                != crate::application::consensus::native_container_outbound::system_client(
+                    &cell,
+                    &request.contract.operation,
+                )
+                .map_err(|failure| {
                     error(CellDispatchError::Execution(ExecutionError::Refused(
                         failure,
                     )))
@@ -457,9 +462,11 @@ impl PendingCellCommand {
 
 impl CellCommandInvocation {
     fn error(&self, cause: CellDispatchError) -> CellCommandError {
+        let interrupted = matches!(cause.refusal(), Some(CommandFailure::Interrupted { command, .. })
+            if *command == self.request.id);
         CellCommandError {
             command: self.request.id,
-            ambiguous: self.ambiguous,
+            ambiguous: self.ambiguous && !interrupted,
             cause: Box::new(cause),
         }
     }
@@ -720,6 +727,7 @@ impl CellCommandInvocation {
                 archive: self.dispatcher.s3.clone(),
                 route: attempt.route().clone(),
                 limits: options.limits(),
+                max_unfinished_invocations: self.dispatcher.max_unfinished_invocations,
                 deadline: attempt.deadline_ms(),
                 admission: self.admission_kind,
                 bindings: self.dispatcher.bindings.get().cloned(),

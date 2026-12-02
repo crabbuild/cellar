@@ -279,14 +279,16 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
             );
             let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
             let recovered = cluster.hosts[leader].cell(sink.clone())?;
-            let error = recovered
-                .command(&recovered.contract("HoldAck")?, input, original)
-                .await
-                .err()
-                .context("original parent must stay unknown")?;
+            binding_recovery::interrupted(
+                &recovered,
+                &recovered.contract("HoldAck")?,
+                input,
+                original,
+            )
+            .await?;
             ensure!(
-                error.ambiguous && cut.calls.load(Ordering::Acquire) == 1,
-                "unknown parent was replayed or resolved"
+                cut.calls.load(Ordering::Acquire) == 1,
+                "settling the original parent replayed its callback"
             );
             let ack = invoke(&cluster, &sink, 3, minimum, "Ack", json!(receipt)).await?;
             ensure!(

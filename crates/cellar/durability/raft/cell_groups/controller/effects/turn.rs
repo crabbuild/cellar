@@ -414,7 +414,7 @@ pub(super) async fn run(
             .await?;
             Ok(true)
         }
-        DueEffect::Alarm(_) | DueEffect::Work { .. } | DueEffect::Payload(_) => {
+        DueEffect::Alarm(_) | DueEffect::Work { .. } | DueEffect::Invocation { .. } => {
             check_result(receipt.result())?;
             Ok(true)
         }

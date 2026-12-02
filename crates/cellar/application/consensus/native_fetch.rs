@@ -164,6 +164,16 @@ pub(super) fn decode_request(input: &[u8]) -> Result<(Option<String>, Request)> 
     ))
 }
 
+pub(super) fn decode_buffered_request(input: &[u8]) -> Result<Request> {
+    ensure!(
+        input.starts_with(REQUEST),
+        CommandFailure::UnsupportedCapability
+    );
+    let (name, request) = decode_request(input)?;
+    ensure!(name.is_none(), CommandFailure::UnsupportedCapability);
+    Ok(request)
+}
+
 pub(super) fn encode_response(response: &HttpResponse, limit: usize) -> Result<Vec<u8>> {
     if let Some(HttpResponseWebSocket::Shared(shared)) = &response.websocket {
         ensure!(

@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! An owned job outlives its caller, retaining the original transport and fence.
-use super::{hex, session::Reservation, Job, Reply, Request};
+use super::{hex, session::Reservation, submission::Work, Job};
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::containers::{
     ExecutionClaim, ExecutionOperation, ExecutionOperationKind, ExecutionOutcome,
@@ -20,7 +20,7 @@ impl Job {
         &self,
         claim: ExecutionClaim,
         operation: ExecutionOperation,
-        request: Request,
+        request: Work,
         deadline: u64,
         session: Option<Reservation>,
     ) -> Result<ExecutionOutcome> {
@@ -43,7 +43,7 @@ impl Job {
             .execute(&claim, &operation, request, deadline, session)
             .await;
         let settled = async {
-            let bytes = serde_json::to_vec(&result?)?;
+            let bytes = result?;
             ensure!(
                 bytes.len() <= service.options.max_body_bytes * 2 + 4096,
                 "Docker result exceeds bound"
@@ -72,15 +72,44 @@ impl Job {
         &self,
         claim: &ExecutionClaim,
         operation: &ExecutionOperation,
-        request: Request,
+        request: Work,
         deadline: u64,
         session: Option<Reservation>,
-    ) -> Result<Reply> {
+    ) -> Result<Vec<u8>> {
         let service = &self.backend;
         let remaining = deadline.saturating_sub(cellar::asyncrt::mono_ms());
-        let work = service
-            .engine
-            .execute(service, claim, operation, request, session);
+        let work = async {
+            match request {
+                Work::Native(request) => {
+                    let reply = service
+                        .engine
+                        .execute(service, claim, operation, request, session)
+                        .await?;
+                    Ok(serde_json::to_vec(&reply)?)
+                }
+                Work::Outbound(configuration) => {
+                    service.check_operation(claim, operation)?;
+                    let policy = service
+                        .options
+                        .outbound
+                        .as_ref()
+                        .context("Docker egress profile is disabled")?;
+                    let target = policy.target(&configuration)?;
+                    let (_, state) = service.engine.resource(claim).await?;
+                    let run = service.engine.require_network(claim, &state).await?;
+                    service.check_operation(claim, operation)?;
+                    run.install(
+                        operation.id,
+                        target,
+                        service.options.max_body_bytes,
+                        service.options.max_operation_ms,
+                    )
+                    .await?;
+                    service.check_operation(claim, operation)?;
+                    Ok(Vec::new())
+                }
+            }
+        };
         tokio::pin!(work);
         cellar::asyncrt::select! {
             result = &mut work => result,

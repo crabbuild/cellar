@@ -134,10 +134,20 @@ fn rule_budget_replaces_targets_and_a_new_claim_prunes_old_routes() -> Result<()
     }
     let existing = HttpTarget::parse("host1.example.test")?;
     stage_in(&mut connection, [90; 16], &existing, &first, 1, &route())?;
+    assert!(read_route(&connection, "sandbox", [1; 16]).is_err());
+    assert!(read_route(&connection, "different", [90; 16]).is_err());
+    let retained = read_route(&connection, "sandbox", [90; 16])?;
+    assert_eq!(retained.claim.sequence(), first.sequence());
+    assert_eq!(retained.target, existing);
+    assert_eq!(retained.deployment, 1);
+    assert_eq!(retained.service.script, "gateway");
+    assert_eq!(retained.service.entrypoint.as_deref(), Some("egress"));
+    assert_eq!(retained.service.props, [1, 2, 3]);
     let next = HttpTarget::all();
     let refused = stage_in(&mut connection, [91; 16], &next, &first, 1, &route()).unwrap_err();
     assert_eq!(refused.downcast_ref(), Some(&CommandFailure::Overloaded));
     let second = execution(&connection, &checkpoint, 'd')?;
+    assert!(read_route(&connection, "sandbox", [90; 16]).is_err());
     let refused = stage_in(&mut connection, [91; 16], &next, &first, 1, &route()).unwrap_err();
     assert_eq!(
         refused.downcast_ref(),

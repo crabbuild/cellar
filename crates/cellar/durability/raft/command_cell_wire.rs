@@ -234,6 +234,34 @@ pub(super) fn command_id(body: &mut Reader<'_>) -> Result<CommandId, TransportEr
     CommandId::new(client, u64::from_be_bytes(body.array()?)).map_err(|_| TransportError::Identity)
 }
 
+pub(super) fn put_command_id(body: &mut Vec<u8>, id: CommandId) {
+    body.extend_from_slice(&id.client.bytes());
+    body.extend_from_slice(&id.sequence().to_be_bytes());
+}
+
+pub(super) fn read_invocation_failure(
+    body: &mut Reader<'_>,
+    interrupted: bool,
+    expected: CommandId,
+) -> Result<CommandFailure, TransportError> {
+    let command = command_id(body)?;
+    if command != expected {
+        return Err(TransportError::Authentication);
+    }
+    if interrupted {
+        let checkpoints = u64::from_be_bytes(body.array()?);
+        if checkpoints == 0 {
+            return Err(TransportError::Protocol);
+        }
+        Ok(CommandFailure::Interrupted {
+            command,
+            checkpoints,
+        })
+    } else {
+        Ok(CommandFailure::Ambiguous { command })
+    }
+}
+
 pub(in crate::raft) fn encode_reply(
     result: &Result<CellCommandResponse, CommandFailure>,
     disposition: MutationDisposition,
@@ -286,6 +314,21 @@ pub(in crate::raft) fn encode_reply(
         Err(CommandFailure::NotLeader { leader }) => {
             body.push(12);
             body.extend_from_slice(&leader.map_or(0, MemberId::get).to_be_bytes());
+        }
+        Err(CommandFailure::Ambiguous { command }) => {
+            body.push(14);
+            put_command_id(&mut body, *command);
+        }
+        Err(CommandFailure::Interrupted {
+            command,
+            checkpoints,
+        }) => {
+            if *checkpoints == 0 || disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            body.push(15);
+            put_command_id(&mut body, *command);
+            body.extend_from_slice(&checkpoints.to_be_bytes());
         }
         Err(error) => body.push(failure_code(error)),
     }
@@ -361,6 +404,16 @@ pub(in crate::raft) fn decode_reply(
                     Some(MemberId::new(id).map_err(|_| TransportError::Identity)?)
                 },
             })
+        }
+        status @ (14 | 15) => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            Err(read_invocation_failure(
+                &mut body,
+                status == 15,
+                expected.0,
+            )?)
         }
         status => Err(decode_failure(status)?),
     };

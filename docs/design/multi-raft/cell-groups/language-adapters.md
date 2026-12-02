@@ -369,9 +369,11 @@ A WebSocket class needs `cell_fetch`, `durable_callbacks` and
 | Application `queue(batch, ctx)` and `settle` | Raft Queue consumers call the Registry's application handler (`native_services.rs:121-170`), which forwards to the adapter |
 | Application `scheduled` and `noRetry` | Raft cron calls the same handler (`mod.rs:750-781`) |
 
-An application without shared cells that uses Raft SQL, KV, Queue or cron from
-stateless handlers would declare the equivalent of `Registry::raft_primitives`
-(`mod.rs:493-506`). This is part of decision 1.
+An application without shared cells can select Raft SQL, KV, Queue and cron for
+stateless handlers with the JavaScript or Python `Source::raft_primitives()`
+builder. The composed Registry validates the configured services and the
+deployment names their Raft namespaces. A `SharedCell` declaration already
+selects the same service adapters.
 
 ### Other bridge APIs
 
@@ -631,6 +633,25 @@ Implemented on branch `claude/cg17-python-shared-cells`:
 
 Not covered yet: Python through the Axum `CellarService` ingress, process
 kills, owner partitions and the CG17-08 lifecycle matrix.
+
+### Increment 4 development fixtures
+
+`shared_bindings` exercises buffered and streamed child fetch, SQL, KV and Queue
+bindings, and forwarded Queue and cron handlers. The guest, SQL, KV, Queue and
+cron namespaces each have their own RF3 group. One voter reads the completed
+cron history entry and another serves the guest-written value for that exact
+occurrence through native ingress.
+
+`shared_typed_rpc` uses the existing generated Counter clients and provider
+registrations. It checks exact i64 values, replays the business receipt after
+moving provider leadership, verifies a changed delta conflicts with the
+original operation ID, and reads the count through a separate ingress.
+Build the JavaScript bundles and install the pinned Python protobuf distribution
+using the [named RPC fixture instructions](../../../../tools/rpc/README.md).
+
+The `javascript-bindings`, `python-bindings`, `javascript-typed-rpc` and
+`python-typed-rpc` RustFS suites select the V8, Node and CPython fixtures in
+both image forms and at both namespace minima. Runtime evidence remains pending.
 
 ## Qualification
 

@@ -368,7 +368,7 @@ impl BindingJournal {
     /// Verify a provider route against the current turn as well as the stored
     /// claim. A newly elected leader may see the old claim in SQLite before
     /// reserve has had a reason to advance it.
-    pub(super) fn check_outbound_claim(
+    pub(in crate::application) fn check_outbound_claim(
         &self,
         context: &Context,
         claim: &ExecutionClaim,

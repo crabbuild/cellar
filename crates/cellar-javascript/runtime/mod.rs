@@ -149,7 +149,7 @@ enum StopReason {
 
 pub(crate) struct Runtime {
     pub options: Options,
-    pub permits: Arc<Semaphore>,
+    permits: Arc<Semaphore>,
     pub bytes: Arc<Semaphore>,
     pub closed: AtomicBool,
     // The first stop wins. A later host return cannot relabel a fatal timeout.
@@ -182,6 +182,18 @@ impl Runtime {
                 (v < 9_007_199_254_740_991).then_some(v + 1)
             })
             .map_err(|_| anyhow::anyhow!("JavaScript identity space exhausted"))
+    }
+
+    pub(crate) fn admit_invocation(&self) -> Result<OwnedSemaphorePermit> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                tokio::sync::TryAcquireError::NoPermits => cellar::sdk::ApplicationOverloaded.into(),
+                tokio::sync::TryAcquireError::Closed => {
+                    anyhow::anyhow!("JavaScript runtime admission is closed")
+                }
+            })
     }
 
     pub fn reserve(&self, n: usize) -> Result<OwnedSemaphorePermit> {
@@ -270,6 +282,7 @@ impl Runtime {
     fn stop(&self, reason: StopReason) {
         self.record_stop(reason);
         self.closed.store(true, Ordering::Release);
+        self.permits.close();
         self.stopped.send_replace(true);
     }
 

@@ -3,9 +3,12 @@
 //! Discover work only from the published committed image. Both adapters share
 //! one client allocator, one metadata reservation and one owned scheduler turn.
 use super::{alarm, outbox, RaftOutbox};
-use crate::{application::consensus::RaftClass, raft::budget::Permit};
+use crate::{
+    application::consensus::RaftClass,
+    raft::{budget::Permit, receipts},
+};
 use anyhow::{ensure, Result};
-use cellar_logic::consensus::{CommandFailure, CommandId, Durability};
+use cellar_logic::consensus::{ClientId, CommandFailure, CommandId, Durability};
 use rusqlite::OptionalExtension;
 use std::sync::Arc;
 
@@ -20,7 +23,10 @@ pub(crate) enum DueEffect {
         minimum: Durability,
     },
     Binding(Box<crate::storage::raft_binding_recovery::Pending>),
-    Payload(crate::storage::raft_payloads::Retirement),
+    Invocation {
+        selection: receipts::InvocationSettlement,
+        minimum: Durability,
+    },
     Delivery {
         selected: outbox::Selected,
         minimum: Durability,
@@ -33,7 +39,7 @@ impl DueEffect {
         match self {
             Self::Alarm(due) => Ok(due.minimum),
             Self::Work { minimum, .. } => Ok(*minimum),
-            Self::Payload(_) => Ok(Durability::Quorum),
+            Self::Invocation { minimum, .. } => Ok(*minimum),
             Self::Binding(pending) => pending.minimum(),
             Self::Delivery { minimum, .. } => Ok(*minimum),
         }
@@ -56,9 +62,9 @@ impl DueEffect {
                     serde_json::to_vec(&pending.key)?,
                 )
             }
-            Self::Payload(key) => (
-                crate::storage::raft_payloads::RETIRE.into(),
-                serde_json::to_vec(key)?,
+            Self::Invocation { selection, .. } => (
+                receipts::SETTLE_INVOCATION.into(),
+                serde_json::to_vec(selection)?,
             ),
             Self::Delivery { selected, .. } => {
                 (outbox::CLAIM.into(), serde_json::to_vec(selected)?)
@@ -131,21 +137,24 @@ fn scan_connection(
         // The SQL owner has already observed that a live/parked private frame
         // would refuse retirement. Leave that obligation intact and discover
         // runnable work instead; the claim still rechecks exclusion at entry.
-        if !binding_ready || !class.has_binding_maintenance() {
+        if !binding_ready {
             return Ok(None);
         }
-        let pending = crate::storage::raft_binding_recovery::due(connection, now)?;
-        if let Some(pending) = &pending {
-            pending.minimum()?;
+        if class.has_binding_maintenance() {
+            if let Some(pending) = crate::storage::raft_binding_recovery::due(connection, now)? {
+                pending.minimum()?;
+                return Ok(Some(DueEffect::Binding(Box::new(pending))));
+            }
         }
-        Ok(match pending {
-            Some(pending) => Some(DueEffect::Binding(Box::new(pending))),
-            None => crate::storage::raft_payloads::due(connection)?.map(DueEffect::Payload),
-        })
+        if class.system_contract(receipts::SETTLE_INVOCATION).is_none() {
+            return Ok(None);
+        }
+        Ok(receipts::due_invocation(connection, now)?
+            .map(|(selection, minimum)| DueEffect::Invocation { selection, minimum }))
     };
     // Alternate existing work with binding recovery. A hot binding lane cannot
     // indefinitely starve alarms/outbox work in the same cell.
-    let previous_binding:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts r JOIN __sys_raft_clients c ON r.client_id=c.client_id AND r.sequence=c.last_sequence WHERE c.client_id=?1 AND r.operation IN('__sys_raft_binding_claim','__sys_raft_binding_settle','__sys_raft_binding_confirm','__sys_raft_payload_retire'))",[client.bytes().as_slice()],|row|row.get(0))?;
+    let previous_binding:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts r JOIN __sys_raft_clients c ON r.client_id=c.client_id AND r.sequence=c.last_sequence WHERE c.client_id=?1 AND r.operation IN('__sys_raft_binding_claim','__sys_raft_binding_settle','__sys_raft_binding_confirm','__sys_raft_invocation_settle'))",[client.bytes().as_slice()],|row|row.get(0))?;
     let other = if previous.is_some_and(|operation| {
         operation.starts_with("__sys_raft_alarm_")
             || operation == crate::application::consensus::native_work::OPERATION
@@ -176,7 +185,13 @@ pub(crate) fn next_command(
     connection: &rusqlite::Connection,
     scope: &cellar_logic::cell_group::CellHistory,
 ) -> Result<CommandId> {
-    let client = super::system_client(scope)?;
+    next_client_command(connection, super::system_client(scope)?)
+}
+
+pub(crate) fn next_client_command(
+    connection: &rusqlite::Connection,
+    client: ClientId,
+) -> Result<CommandId> {
     let last:Option<Vec<u8>>=connection.query_row("SELECT CASE WHEN typeof(last_sequence)='blob' AND length(last_sequence)=8 THEN last_sequence ELSE NULL END FROM __sys_raft_clients WHERE client_id=?1",[client.bytes().as_slice()],|row|row.get(0)).optional()?;
     let last = last
         .map(|bytes| {

@@ -611,8 +611,11 @@ impl CellPrivateExecutor {
             if let Some(step) = pending.rpc_step {
                 receipts::lookup_rpc_identity(connection, &pending.request, &self.options.limits)
                     .map(|receipt| {
-                        receipt
-                            .filter(|receipt| receipt.rpc_step.is_none_or(|actual| actual >= step))
+                        receipt.filter(|receipt| match receipt.rpc {
+                            RpcReceiptState::Completed => true,
+                            RpcReceiptState::Unfinished { step: actual, .. } => actual >= step,
+                            RpcReceiptState::Interrupted { .. } | RpcReceiptState::Sealed => false,
+                        })
                     })
             } else {
                 receipts::lookup_identity(connection, &pending.request, &self.options.limits)
@@ -658,8 +661,11 @@ impl CellPrivateExecutor {
                         &self.options.limits,
                     )
                     .map(|receipt| {
-                        receipt
-                            .filter(|receipt| receipt.rpc_step.is_none_or(|actual| actual >= step))
+                        receipt.filter(|receipt| match receipt.rpc {
+                            RpcReceiptState::Completed => true,
+                            RpcReceiptState::Unfinished { step: actual, .. } => actual >= step,
+                            RpcReceiptState::Interrupted { .. } | RpcReceiptState::Sealed => false,
+                        })
                     })
                 } else {
                     receipts::lookup_identity(connection, &pending.request, &self.options.limits)

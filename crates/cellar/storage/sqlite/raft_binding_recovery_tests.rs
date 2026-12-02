@@ -4,7 +4,7 @@
 use super::*;
 use cellar_logic::{
     cell_group::CellId,
-    consensus::{ClusterId, NamespaceId},
+    consensus::{ClientId, ClusterId, CommandId, NamespaceId},
 };
 
 fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
@@ -299,7 +299,7 @@ fn candidate_retirement_and_outer_failure_do_not_publish_half_settlement() -> Re
 }
 
 #[test]
-fn orphaned_resolved_intent_cleanup_never_releases_a_reused_lane() -> Result<()> {
+fn resolved_intents_belong_to_the_parent_and_cleanup_preserves_a_reused_lane() -> Result<()> {
     let (db, scope, origin, key) = fixture(3)?;
     db.execute(
         "UPDATE __sys_raft_binding_lanes SET sequence=?1,busy=1",
@@ -307,6 +307,11 @@ fn orphaned_resolved_intent_cleanup_never_releases_a_reused_lane() -> Result<()>
     )?;
     db.execute_batch("BEGIN")?;
     assert!(claim(&db, &scope, origin, Durability::S3, 1000, &key)?.is_none());
+    assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 1);
+    crate::storage::raft_bindings::clear_resolved(
+        &db,
+        CommandId::new(ClientId::new(key.client)?, key.sequence)?,
+    )?;
     db.execute_batch("COMMIT")?;
     assert!(busy(&db)?);
     assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 0);

@@ -435,8 +435,10 @@ loopback work needs the same SQL/archive slot.
 
 A final source command settles only the claimed metadata digest and exact lane
 serial at the original source minimum. It releases that lane, discards the
-expired business argument bytes and retains bounded confirmation metadata;
-the parent outcome stays unknown. A self-call rereads the private system allocator
+expired business argument bytes and retains bounded confirmation metadata.
+The parent stays ambiguous until its separate invocation owner proves that
+all journaled children have settled and records `CommandFailure::Interrupted`.
+A self-call rereads the private system allocator
 before settlement. The allocator reads only its fixed-size counter through the
 existing SQL query owner, under a linearizable barrier and exact route/history.
 It takes no command-byte reservation and decodes no pending effect payloads.

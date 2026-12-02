@@ -134,6 +134,9 @@ fn write(
         anyhow::ensure!(count < MAX_BINDINGS, "provider binding count exceeds limit");
     }
     connection.execute("INSERT INTO __sys_container_bindings(binding,revision,activation_epoch,record) VALUES(?1,?2,?3,?4) ON CONFLICT(binding) DO UPDATE SET revision=excluded.revision,activation_epoch=excluded.activation_epoch,record=excluded.record",rusqlite::params![name,revision,epoch,encoded])?;
+    if prior.is_some() {
+        super::container_outbound::remove_binding(connection, name)?;
+    }
     Ok(BindingCheckpoint {
         revision,
         activation_epoch,

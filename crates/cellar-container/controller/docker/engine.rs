@@ -2,7 +2,7 @@
 
 //! Physical operations use full immutable IDs and independently checked labels.
 use super::{
-    journal, relay,
+    journal, network, relay,
     session::{self, Reservation},
     upgrade, DockerBackend, DockerOptions, Reply, Request,
 };
@@ -20,23 +20,29 @@ use cellar::{
 use rand::RngCore as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, OnceLock, Weak};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 use tokio::io::AsyncReadExt;
 
-const OWNER: &str = "cellar.execution.owner";
-const KEY: &str = "cellar.execution.resource";
-const GENERATION: &str = "cellar.execution.generation";
-const REQUEST: &str = "cellar.execution.request";
+pub(super) const OWNER: &str = "cellar.execution.owner";
+pub(super) const KEY: &str = "cellar.execution.resource";
+pub(super) const GENERATION: &str = "cellar.execution.generation";
+pub(super) const REQUEST: &str = "cellar.execution.request";
 const VOLUME: &str = "cellar.execution.volume";
 const ENVIRONMENT: &str = "cellar.execution.environment";
+pub(super) const NETWORK: &str = "cellar.execution.network";
+pub(super) const NETWORK_OWNER: &str = "cellar.execution.network-owner";
 const CONTROL_BYTES: usize = 1024 * 1024;
 /// A port exchange ends this long before its operation's deadline.
 const EXCHANGE_MARGIN_MS: u64 = 500;
 
 pub(super) struct Engine {
-    docker: Docker,
-    options: DockerOptions,
+    pub(super) docker: Docker,
+    pub(super) options: DockerOptions,
     identity: OnceLock<String>,
+    pub(super) networks: Mutex<BTreeMap<String, Arc<network::Run>>>,
 }
 
 impl Engine {
@@ -45,10 +51,16 @@ impl Engine {
             docker: Docker::new(options.socket.clone()),
             options: options.clone(),
             identity: OnceLock::new(),
+            networks: Mutex::new(BTreeMap::new()),
         }
     }
 
-    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+    pub(super) async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
         if self.identity.get().is_some() {
             self.check_identity().await?;
         }
@@ -68,7 +80,7 @@ impl Engine {
         }
     }
 
-    async fn check_identity(&self) -> Result<()> {
+    pub(super) async fn check_identity(&self) -> Result<()> {
         let expected = self
             .identity
             .get()
@@ -262,7 +274,7 @@ impl Engine {
                 && value["Config"]["Image"].as_str() == Some(&self.options.image)
                 && value["HostConfig"]["RestartPolicy"]["Name"].as_str() == Some("no")
                 && value["HostConfig"]["ReadonlyRootfs"].as_bool() == Some(true)
-                && value["HostConfig"]["NetworkMode"].as_str() == Some("none")
+                && self.valid_network_attachment(&value)
                 && value["HostConfig"]["Privileged"].as_bool() == Some(false)
                 && value["HostConfig"]["CapDrop"] == json!(["ALL"])
                 && value["Config"]["Entrypoint"] == json!(["/bin/sleep"])
@@ -275,6 +287,27 @@ impl Engine {
     }
 
     pub async fn stop_all(&self, key: Option<&str>) -> Result<()> {
+        let detached = async {
+            let mut result = Ok(());
+            for run in self.take_networks(key)? {
+                result = result.and(run.shutdown().await);
+            }
+            result
+        }
+        .await;
+        let applications = self.stop_applications(key).await;
+        let helpers = async {
+            let mut result = Ok(());
+            for helper in self.network_inventory(key).await? {
+                result = result.and(self.stop_helper(&helper, key).await);
+            }
+            result
+        }
+        .await;
+        detached.and(applications).and(helpers)
+    }
+
+    async fn stop_applications(&self, key: Option<&str>) -> Result<()> {
         for id in self.resources(key).await? {
             let Some(value) = self.inspect(&id, key).await? else {
                 continue;
@@ -339,11 +372,9 @@ impl Engine {
             return Ok(());
         }
         let (id, state) = self.resource(claim).await?;
-        if preserve_running && state["State"]["Running"].as_bool() == Some(true) {
-            return Ok(());
-        }
+        let running = state["State"]["Running"].as_bool() == Some(true);
         ensure!(
-            state["State"]["Running"].as_bool() == Some(false),
+            preserve_running || !running,
             "old Docker process tree remains running"
         );
         // This is a fixed read-only infrastructure process, with no caller
@@ -360,6 +391,12 @@ impl Engine {
             );
             Ok(())
         })?;
+        if self.options.outbound.is_some() {
+            self.resume_network(claim, &id, &state, running).await?;
+        }
+        if running {
+            return Ok(());
+        }
         self.call("POST", &format!("/containers/{id}/start"), None)
             .await?;
         Ok(())
@@ -374,7 +411,7 @@ impl Engine {
         backend.check_operation(claim, operation)
     }
 
-    async fn resource(&self, claim: &ExecutionClaim) -> Result<(ContainerId, Value)> {
+    pub(super) async fn resource(&self, claim: &ExecutionClaim) -> Result<(ContainerId, Value)> {
         let record = &claim.checkpoint().record;
         let id = ContainerId::new(
             record
@@ -460,11 +497,24 @@ impl Engine {
         )
         .await?;
         self.before(backend, claim, operation)?;
+        let run = if self.options.outbound.is_some() {
+            Some(self.create_network(claim, &volume).await?)
+        } else {
+            None
+        };
+        let network_mode = match &run {
+            Some(run) => {
+                labels[NETWORK] = json!(run.helper.as_str());
+                format!("container:{}", run.helper)
+            }
+            None => "none".into(),
+        };
+        self.before(backend, claim, operation)?;
         let name = volume.clone();
         let created = self.call("POST", &format!("/containers/create?name={name}"), Some(json!({
             "Image":self.options.image,"Entrypoint":["/bin/sleep"],"Cmd":["2147483647"],"User":"0:0",
             "Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
-            "Labels":labels,"HostConfig":{"NetworkMode":"none","RestartPolicy":{"Name":"no"},
+            "Labels":labels,"HostConfig":{"NetworkMode":network_mode,"RestartPolicy":{"Name":"no"},
             "CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],"Privileged":false,
             "ReadonlyRootfs":true,"Mounts":[{"Type":"volume","Source":volume,"Target":"/workspace","VolumeOptions":{"NoCopy":true}}],
             "Memory":self.options.memory_bytes,"MemorySwap":self.options.memory_bytes,
@@ -474,6 +524,10 @@ impl Engine {
         self.inspect(&id, Some(&journal::key(claim)))
             .await?
             .context("created Docker resource missing")?;
+        if let Some(run) = run {
+            self.before(backend, claim, operation)?;
+            self.activate_network(&id, &run).await?;
+        }
         self.before(backend, claim, operation)?;
         self.call("POST", &format!("/containers/{id}/start"), None)
             .await?;
@@ -499,6 +553,9 @@ impl Engine {
     ) -> Result<ContainerId> {
         if state["State"]["Running"].as_bool() != Some(true) {
             self.before(backend, claim, operation)?;
+            if self.options.outbound.is_some() {
+                self.require_network(claim, state).await?;
+            }
             self.call("POST", &format!("/containers/{id}/start"), None)
                 .await?;
         }
@@ -530,6 +587,15 @@ impl Engine {
             .transpose()?
             .unwrap_or_default();
         env.extend(overrides);
+        if self
+            .options
+            .outbound
+            .as_ref()
+            .is_some_and(|options| options.https)
+        {
+            env.retain(|value| !value.starts_with("CELLAR_EGRESS_CA="));
+            env.push(format!("CELLAR_EGRESS_CA={}", network::PUBLIC_CA_PATH));
+        }
         let mut body = json!({
             "AttachStdout":true,"AttachStderr":true,"AttachStdin":interactive,"Tty":!terminal.is_null(),
             "Cmd":options["cmd"],"Env":env,"WorkingDir":options["cwd"].as_str().unwrap_or(""),"User":options["user"].as_str().unwrap_or("")
@@ -1001,6 +1067,7 @@ impl Engine {
                     .is_none(),
                 "Docker deletion not confirmed"
             );
+            self.delete_network(claim).await?;
             if self.volume(claim).await?.is_some() {
                 self.before(backend, claim, operation)?;
                 self.call(

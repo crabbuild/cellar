@@ -13,13 +13,15 @@ use tokio::{io::AsyncWriteExt, process::Command};
 pub(super) struct Policy {
     pub config: Config,
     rules: Arc<Mutex<Rules<()>>>,
+    isolate_inbound: bool,
 }
 
 impl Policy {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, isolate_inbound: bool) -> Self {
         Self {
             config,
             rules: Arc::new(Mutex::new(Rules::default())),
+            isolate_inbound,
         }
     }
 
@@ -28,12 +30,13 @@ impl Policy {
     }
 
     pub async fn install(&self, targets: Vec<HttpTarget>) -> Result<()> {
-        let program = Program::with_https(
+        let program = Program::render(
             &targets,
             self.config.http_port,
             self.config.dns_port,
             self.config.internet,
             self.config.https,
+            self.isolate_inbound,
         )?;
         let mut rules = Rules::default();
         for target in targets {

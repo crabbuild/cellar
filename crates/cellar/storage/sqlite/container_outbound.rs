@@ -27,6 +27,63 @@ const SCHEMA: event_schema::Schema = event_schema::Schema {
 };
 const MAX_CLAIM_BYTES: usize = MAX_BINDING_BYTES * 2;
 
+pub(crate) struct Route {
+    pub claim: ExecutionClaim,
+    pub target: HttpTarget,
+    pub deployment: u64,
+    pub service: LoaderEnvRoute,
+}
+
+pub(crate) fn load(binding: &str, id: [u8; 16]) -> Result<Route> {
+    super::container_bindings::validate_name(binding)?;
+    require_sql_healthy(RAFT_STORAGE_SCOPE).map_err(anyhow::Error::msg)?;
+    with(RAFT_STORAGE_SCOPE, |connection| {
+        as_framework_sql(|| read_route(connection, binding, id))
+    })
+    .ok_or(ExecutionControllerFailure::StaleClaim)?
+}
+
+pub(super) fn remove_binding(connection: &Connection, binding: &str) -> Result<()> {
+    if event_schema::check_version(connection, SCHEMA.marker)? {
+        connection.execute(
+            "DELETE FROM __sys_container_outbound_routes WHERE binding=?1",
+            [binding],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_route(connection: &Connection, binding: &str, id: [u8; 16]) -> Result<Route> {
+    ensure!(
+        event_schema::check_version(connection, SCHEMA.marker)?,
+        ExecutionControllerFailure::StaleClaim
+    );
+    let mut statement = connection.prepare(
+        "SELECT target,claim,deployment,script,entrypoint,props FROM __sys_container_outbound_routes
+         WHERE binding=?1 AND id=?2",
+    )?;
+    let mut rows = statement.query(rusqlite::params![binding, id.as_slice()])?;
+    let row = rows.next()?.ok_or(ExecutionControllerFailure::StaleClaim)?;
+    let claim_bytes = row.get_ref(1)?.as_blob()?;
+    ensure!(
+        claim_bytes.len() <= MAX_CLAIM_BYTES,
+        CommandFailure::CorruptState
+    );
+    let claim: ExecutionClaim = serde_json::from_slice(claim_bytes)?;
+    ensure!(claim.binding() == binding, CommandFailure::CorruptState);
+    let deployment = u64::from_be_bytes(row.get_ref(2)?.as_blob()?.try_into()?);
+    Ok(Route {
+        claim,
+        target: HttpTarget::try_from(row.get::<_, String>(0)?)?,
+        deployment,
+        service: LoaderEnvRoute {
+            script: row.get(3)?,
+            entrypoint: row.get(4)?,
+            props: row.get(5)?,
+        },
+    })
+}
+
 pub(super) fn check_schema(connection: &Connection) -> Result<()> {
     if !SCHEMA.check(connection)? {
         return Ok(());

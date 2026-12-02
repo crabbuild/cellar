@@ -202,6 +202,10 @@ impl CellActivationFence {
         &self.identity
     }
 
+    pub(crate) fn route(&self) -> &GroupRoute {
+        &self.route
+    }
+
     /// The leader term this fence admits.
     pub(crate) fn leader_term(&self) -> u64 {
         self.term.get()

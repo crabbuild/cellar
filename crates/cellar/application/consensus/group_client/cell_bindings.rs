@@ -27,6 +27,22 @@ impl BindingHost {
 }
 
 impl Host for BindingHost {
+    fn container_outbound(
+        &self,
+        history: CellHistory,
+        fence: crate::raft::cell_groups::CellActivationFence,
+        call: super::super::native_container_outbound::Call,
+        timeout: Duration,
+    ) -> HandlerFuture<crate::engine_api::HttpResponse> {
+        let owner = self.owner();
+        Box::pin(async move {
+            let owner = owner?;
+            let cell = owner.handle.core.host.cell(history)?;
+            let response = cell.container_outbound(fence, call, timeout).await?;
+            super::super::native_fetch::decode_response(response.result())
+        })
+    }
+
     fn sandbox_configuration(
         &self,
         source: &CellHistory,

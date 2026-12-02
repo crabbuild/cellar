@@ -34,6 +34,14 @@ pub(crate) struct Route {
 pub(crate) type BufferLease = Arc<dyn Send + Sync>;
 
 pub(crate) trait Host: Send + Sync {
+    fn container_outbound(
+        &self,
+        history: CellHistory,
+        fence: crate::raft::cell_groups::CellActivationFence,
+        call: super::consensus::native_container_outbound::Call,
+        timeout: Duration,
+    ) -> HandlerFuture<crate::engine_api::HttpResponse>;
+
     /// Immutable declared execution policy only; no enrollment or I/O authority.
     fn sandbox_configuration(
         &self,
@@ -1168,11 +1176,14 @@ async fn run(
         }
         Err(cause) => {
             *source.hint.lock().unwrap() = None;
-            let known = !uncertain
-                && cause
-                    .downcast_ref::<Arc<CellCommandError>>()
-                    .is_some_and(|error| !error.ambiguous);
-            if known {
+            let command_error = cause.downcast_ref::<Arc<CellCommandError>>();
+            let interrupted = command_error.is_some_and(|error| {
+                matches!(error.cause.refusal(), Some(CommandFailure::Interrupted { command, .. })
+                    if *command == intent.child)
+            });
+            let known =
+                interrupted || (!uncertain && command_error.is_some_and(|error| !error.ambiguous));
+            if known && !interrupted {
                 // Non-admission did not consume the target sequence. Preserve
                 // that reservation until target reconciliation can seal it.
                 io.resume_writer().await?;

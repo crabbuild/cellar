@@ -1,0 +1,118 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+#![cfg(any(feature = "embed", feature = "node"))]
+#![allow(clippy::disallowed_methods)]
+
+use anyhow::Result;
+use cellar::sdk::consensus::RaftImageStorage;
+use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
+use std::{sync::Arc, time::Duration};
+
+#[path = "support/shared_bindings.rs"]
+mod binding_fixture;
+#[path = "support/native.rs"]
+mod native;
+#[path = "../../cellar/tests/support/cell_group_rustfs.rs"]
+#[allow(dead_code)]
+mod rustfs;
+#[path = "support/shared_cluster.rs"]
+mod shared_cluster;
+
+const APP: &str = include_str!("shared_bindings.js");
+
+#[derive(Clone, Copy, Debug)]
+enum Backend {
+    #[cfg(feature = "embed")]
+    V8,
+    #[cfg(feature = "node")]
+    Node,
+}
+
+fn registrations(source: Source) -> Result<Source> {
+    source
+        .events([EventKind::Fetch, EventKind::Queue, EventKind::Scheduled])
+        .cell_events("BindingProbe", [EventKind::Fetch])
+        .shared_cell(
+            "BindingProbe",
+            SharedCell {
+                schema_version: 1,
+                schema_digest: [45; 32],
+                initializer: String::new(),
+            },
+        )
+}
+
+fn qualify(backend: Backend, real_rustfs: bool) -> Result<()> {
+    let options = Options {
+        turn_timeout: Duration::from_secs(2),
+        ..Options::default()
+    };
+    let host = move |application: Arc<JavaScriptApplication>| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()?;
+        shared_cluster::qualify(&format!("{backend:?} shared bindings"), |image, minimum| {
+            let case = format!("javascript-bindings-{backend:?}-{minimum:?}").to_lowercase();
+            let store = real_rustfs
+                .then(|| rustfs::store(&case, image == RaftImageStorage::Extents))
+                .transpose()?;
+            runtime.block_on(binding_fixture::run(
+                application.clone(),
+                image,
+                minimum,
+                store,
+            ))
+        })
+    };
+    match backend {
+        #[cfg(feature = "embed")]
+        Backend::V8 => cellar_javascript::JavaScriptRuntime::run(
+            options,
+            registrations(Source::new(APP, "shared-bindings.js"))?,
+            host,
+        ),
+        #[cfg(feature = "node")]
+        Backend::Node => {
+            let directory = tempfile::tempdir()?;
+            let entry = directory.path().join("shared-bindings.mjs");
+            std::fs::write(&entry, format!("{APP}\nexport default CellarApp;\n"))?;
+            let mut node = cellar_javascript::NodeOptions::new(&entry);
+            if let Some(executable) = std::env::var_os("CELLAR_TEST_NODE_EXECUTABLE") {
+                node.executable = executable.into();
+            }
+            cellar_javascript::NodeRuntime::run(
+                options,
+                node,
+                registrations(Source::module())?,
+                host,
+            )
+        }
+    }
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn javascript_shared_service_bindings_survive_leader_transfer() -> Result<()> {
+    qualify(Backend::V8, false)
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_javascript_shared_service_bindings_survive_leader_transfer() -> Result<()> {
+    qualify(Backend::V8, true)
+}
+
+#[cfg(feature = "node")]
+#[test]
+fn node_shared_service_bindings_survive_leader_transfer() -> Result<()> {
+    qualify(Backend::Node, false)
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_node_shared_service_bindings_survive_leader_transfer() -> Result<()> {
+    qualify(Backend::Node, true)
+}

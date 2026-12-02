@@ -38,19 +38,23 @@ pub(super) fn read(
     let (_, callback) = scan("__sys_raft_native_work", "due")?;
     let next_alarm_unix_millis = alarm.into_iter().chain(callback).min();
     let (pending_outbox, _) = scan("__sys_raft_outbox", "next_at")?;
-    let (calls, next_call_unix_millis) = scan("__sys_raft_binding_intents", "next_at")?;
-    let pending_calls = if calls == 0 {
-        0
+    let (calls, _) = scan("__sys_raft_binding_intents", "next_at")?;
+    let (pending_calls, next_call) = if calls == 0 {
+        (0_u64, None)
     } else {
-        let (pending, invalid): (u64, u64) = connection.query_row(
-            "SELECT COALESCE(SUM(phase!=3),0),COALESCE(SUM(CASE WHEN typeof(format)='integer' AND format=1 AND phase BETWEEN 0 AND 5 THEN 0 ELSE 1 END),0) FROM __sys_raft_binding_intents",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        let (pending, next, invalid): (u64, Option<u64>, u64) = connection.query_row(
+            "SELECT COALESCE(SUM(phase!=3),0),MIN(CASE WHEN phase!=3 THEN next_at END),
+             COALESCE(SUM(CASE WHEN typeof(format)='integer' AND format=1 AND phase BETWEEN 0 AND 5 THEN 0 ELSE 1 END),0) FROM __sys_raft_binding_intents",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).map_err(storage)?;
         if invalid != 0 {
             return Err(ExecutionError::Invalid("binding intent summary state"));
         }
-        pending
+        (pending, next)
     };
+    let (invocations, invocation_due) =
+        crate::raft::receipts::invocation_summary(connection, max as usize)?;
+    let next_call_unix_millis = next_call.into_iter().chain(invocation_due).min();
     let next_outbox_unix_millis = outbox_front(connection, pending_outbox)?;
     Ok(EffectSummary {
         next_alarm_unix_millis,
@@ -60,7 +64,7 @@ pub(super) fn read(
         // The current inbox is synchronous receipt/deduplication state, not an
         // asynchronous work queue. Retained inbox receipts cannot prevent parking.
         pending_inbox: 0,
-        pending_calls,
+        pending_calls: pending_calls + invocations,
     })
 }
 

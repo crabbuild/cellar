@@ -211,6 +211,7 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         ("voter-replaced", &[ids[0], ids[3]]),
     ];
     let symbols = evidence::inventory_symbols("cell-storage")?;
+    let first_symbol = symbols.first().context("cell-storage symbols")?;
     let fill = |execution: &mut evidence::Execution, skip: usize| -> Result<()> {
         for (kind, subjects) in schedule {
             execution.event(kind, subjects)?;
@@ -231,6 +232,17 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
                 let proof = if number == 0 { "quorum" } else { "none" };
                 let identity = format!("{path}-op-{number}");
                 cell.record(symbol, &identity, outcome.clone(), outcome, proof, 0)?;
+            }
+            if skip == 0 {
+                let outcome = evidence::Outcome::interrupted(2, b"checkpoint prefix", b"state")?;
+                cell.record(
+                    first_symbol,
+                    &format!("{path}-interrupted"),
+                    outcome.clone(),
+                    outcome,
+                    "quorum",
+                    0,
+                )?;
             }
         }
         Ok(())
@@ -304,7 +316,7 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         ensure!(
             checked["cell"] == context.cell.as_str()
                 && checked["platform"] == "docker"
-                && checked["records"].as_u64() == Some(symbols.len() as u64)
+                && checked["records"].as_u64() == Some(symbols.len() as u64 + 1)
                 && checked["events"] == 5,
             "unexpected run check result: {checked}"
         );

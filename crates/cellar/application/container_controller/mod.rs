@@ -50,7 +50,30 @@ struct RequestPermit {
     _observation: Option<OwnedSemaphorePermit>,
 }
 
+#[derive(Clone, Copy)]
+enum SessionAuthority {
+    Invocation,
+    Lease([u8; 32]),
+    Configuration,
+}
+
+impl SessionAuthority {
+    fn operation_kind(self) -> ExecutionOperationKind {
+        match self {
+            Self::Invocation | Self::Lease(_) => ExecutionOperationKind::Execute,
+            Self::Configuration => ExecutionOperationKind::Configure,
+        }
+    }
+}
+
 impl ExecutionController {
+    pub fn supports_outbound(
+        &self,
+        protocol: super::containers::ContainerOutboundProtocol,
+    ) -> bool {
+        self.backend.supports_outbound(protocol)
+    }
+
     pub async fn create(
         domain: Arc<ExecutionDomain>,
         mut options: ExecutionControllerOptions,
@@ -138,6 +161,10 @@ impl ExecutionController {
     }
 
     async fn request_admission(&self, key: &str, observation: bool) -> Result<Arc<Admission>> {
+        self.readmit(key, self.request_permit(observation)?).await
+    }
+
+    fn request_permit(&self, observation: bool) -> Result<Arc<RequestPermit>> {
         ensure!(
             !self.closed.load(Ordering::Acquire),
             ExecutionControllerFailure::Unavailable
@@ -158,14 +185,10 @@ impl ExecutionController {
             .clone()
             .try_acquire_owned()
             .map_err(|_| ExecutionControllerFailure::Busy)?;
-        self.readmit(
-            key,
-            Arc::new(RequestPermit {
-                _capacity: capacity,
-                _observation: observation,
-            }),
-        )
-        .await
+        Ok(Arc::new(RequestPermit {
+            _capacity: capacity,
+            _observation: observation,
+        }))
     }
 
     async fn readmit(&self, key: &str, permit: Arc<RequestPermit>) -> Result<Arc<Admission>> {
@@ -908,7 +931,8 @@ impl ExecutionController {
         opening: [u8; 16],
         payload: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        self.session_request(claim, opening, None, payload).await
+        self.session_request(claim, opening, SessionAuthority::Invocation, payload)
+            .await
     }
 
     /// One receipt-free call authorized by a provider session's lease token.
@@ -920,7 +944,20 @@ impl ExecutionController {
         token: [u8; 32],
         payload: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        self.session_request(claim, opening, Some(token), payload)
+        self.session_request(claim, opening, SessionAuthority::Lease(token), payload)
+            .await
+    }
+
+    /// Call a provider transport opened by a completed Configure operation.
+    /// The transport may outlive the installing invocation and shares its
+    /// exact execution claim. A successor must install a fresh transport.
+    pub async fn configured_session(
+        self: &Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.session_request(claim, opening, SessionAuthority::Configuration, payload)
             .await
     }
 
@@ -928,7 +965,7 @@ impl ExecutionController {
         self: &Arc<Self>,
         claim: ExecutionClaim,
         opening: [u8; 16],
-        token: Option<[u8; 32]>,
+        authority: SessionAuthority,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>> {
         let service = self.clone();
@@ -936,7 +973,7 @@ impl ExecutionController {
             .run(async move {
                 crate::asyncrt::timeout(
                     Duration::from_millis(service.journal.options.limits.operation_timeout_ms),
-                    service.session_inner(claim, opening, token, payload),
+                    service.session_inner(claim, opening, authority, payload),
                 )
                 .await
                 .map_err(|_| ExecutionControllerFailure::UnknownOperation)?
@@ -948,7 +985,7 @@ impl ExecutionController {
         self: &Arc<Self>,
         claim: ExecutionClaim,
         opening: [u8; 16],
-        token: Option<[u8; 32]>,
+        authority: SessionAuthority,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>> {
         ensure!(
@@ -962,12 +999,28 @@ impl ExecutionController {
         let key = journal::logical_key(claim.history(), claim.binding());
         // Session calls share the observations' class: one slot stays free for
         // lifecycle control, so a held stream call cannot prevent revocation.
-        let admission = self.request_admission(&key, true).await?;
-        let mut slot = self
-            .load(&admission, &key)
-            .await?
-            .context(ExecutionControllerFailure::StaleClaim)?;
-        let current = if token.is_some() {
+        let (slot, permit) = if matches!(authority, SessionAuthority::Configuration) {
+            // An entered process may be waiting for this very HTTP exchange
+            // while its Execute still owns the binding gate. Read one atomic
+            // slot snapshot, keeping the normal bounded observation permit.
+            // The independent backend rechecks the exact fence around I/O.
+            let permit = self.request_permit(true)?;
+            let read_permit = permit.clone();
+            let journal = self.journal.clone();
+            let slot = self
+                .domain
+                .blocking(move || {
+                    let _permit = read_permit;
+                    journal.load(&key)
+                })?
+                .await??;
+            (slot, permit)
+        } else {
+            let admission = self.request_admission(&key, true).await?;
+            (self.load(&admission, &key).await?, admission.permit.clone())
+        };
+        let mut slot = slot.context(ExecutionControllerFailure::StaleClaim)?;
+        let current = if matches!(authority, SessionAuthority::Lease(_)) {
             let history = slot
                 .histories
                 .get(&slot.current)
@@ -991,23 +1044,24 @@ impl ExecutionController {
             .get(&hex::encode(opening))
             .filter(|opened| {
                 opened.claim == claim
-                    && opened.request.kind == ExecutionOperationKind::Execute
+                    && opened.request.kind == authority.operation_kind()
                     && matches!(opened.outcome, Some(ExecutionOutcome::Completed(_)))
             })
             .context(ExecutionControllerFailure::StaleClaim)?;
         ensure!(
-            token.is_some()
+            !matches!(authority, SessionAuthority::Invocation)
                 || u64::try_from(crate::asyncrt::wall_ms())? < opened.request.expires_unix_ms,
             ExecutionControllerFailure::StaleClaim
         );
-        // Release the binding's serialization before the backend can wait for
-        // output: revocation takes it and closes the session underneath us.
-        let permit = admission.permit.clone();
-        drop(admission);
+        // The backend enters without binding serialization: revocation closes
+        // the session underneath a waiting call.
         let backend = self.backend.clone();
-        let call = match token {
-            Some(token) => backend.leased_session(claim, opening, token, payload),
-            None => backend.session(claim, opening, payload),
+        let call = match authority {
+            SessionAuthority::Lease(token) => {
+                backend.leased_session(claim, opening, token, payload)
+            }
+            SessionAuthority::Invocation => backend.session(claim, opening, payload),
+            SessionAuthority::Configuration => backend.configured_session(claim, opening, payload),
         };
         let result = call.await.map_err(|error| {
             let typed = error.downcast_ref::<ExecutionControllerFailure>().is_some()

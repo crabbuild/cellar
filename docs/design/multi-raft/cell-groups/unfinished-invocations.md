@@ -7,8 +7,9 @@ Purpose: Define the durable owner that drives every unfinished cell invocation t
 Status: design for CG17-03 and CG17-04 and formal cases 3, 9, 22 and 23,
 proposed on 2026-12-02, when the user chose to design an owner first. The user
 decided every open question the same day and accepted each recommendation; see
-[Decisions](#decisions). Dependent-call retries are implemented. The receipt
-owner and public outcome remain open.
+[Decisions](#decisions). Dependent-call retries are on main. This worktree
+implements the receipt owner and public outcome through a format-1 hard
+cutover. Qualification remains in progress.
 References are `path:line` at `main` revision `9d6107c0b`. Statements marked
 *inferred* follow from reading the code and are not covered by a test.
 

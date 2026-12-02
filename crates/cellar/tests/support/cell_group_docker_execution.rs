@@ -461,6 +461,7 @@ pub async fn qualify(outage: bool) -> Result<()> {
                 max_sessions: 4,
                 max_body_bytes: 4096,
                 max_operation_ms: 5000,
+                outbound: None,
             };
             let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
             let backend = DockerBackend::create(

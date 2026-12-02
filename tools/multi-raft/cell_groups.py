@@ -181,8 +181,8 @@ SUITES = {
         "Both image modes and Quorum/S3 source durability with a Quorum target minimum. "
         "The ordinary case checks exact calls, structured values, cancellation, recursive "
         "cursors and retained restart. Recovery joins the interrupted producer, restarts "
-        "retained RF3, waits for autonomous settlement, preserves the parent's unknown "
-        "result and target value, and advances the sealed target sequence. Each case "
+        "retained RF3, waits for autonomous settlement, verifies Interrupted for the "
+        "original parent and preserves the target value, then advances the target sequence. Each case "
         "must emit all four completed configurations. Target S3 minimum, cross-class "
         "selection, concurrent creation, movement/disaster and full CG-17 remain open.",
     ),
@@ -293,8 +293,8 @@ SUITES = {
         "committed target S3 Ack with a lost Quorum/S3 parent response",
         "Both images and live/retained-restart cuts, with the original five-second "
         "parent budget and independent target S3 minima. Observe autonomous "
-        "settlement before application traffic; preserve the original unknown "
-        "parent, one callback/inbox effect and the next acknowledgement sequence. "
+        "settlement before application traffic; verify the original parent was "
+        "interrupted, preserve one callback/inbox effect and check the next acknowledgement sequence. "
         "Voters share one native process; this does not qualify full EventStream "
         "acceptance, deployment/clock faults, load or all-voter disk loss.",
     ),
@@ -304,8 +304,8 @@ SUITES = {
         "controlled loss of a private S3 binding-settlement output",
         "Actual settlement-image archive writes are denied beyond the admitted "
         "maintenance operation window, then restored without application traffic. "
-        "Both images must retain the unknown parent, retire the exact target "
-        "sequence and confirm autonomous source settlement. No original deadline "
+        "Both images must settle the original parent as Interrupted, retire the "
+        "exact target sequence and confirm autonomous source settlement. No original deadline "
         "or proof is weakened; voters share one process.",
     ),
     "binding-settlement-diagnostic": (
@@ -325,7 +325,7 @@ SUITES = {
         "one SQL worker per voter and original request budgets. After a child "
         "checkpoint or rolled-back refusal, synchronous host snapshots must observe "
         "autonomous settlement before any further application request. Committed "
-        "obligations, exact business state, original parent replay and next child "
+        "obligations, exact business state, the original parent outcome and next child "
         "sequence are then checked. Metrics do not authorize serving. RF3 voters "
         "share a process; no independent voter crash, all-voter disk loss, provider "
         "execution or complete primitive family is qualified.",
@@ -438,6 +438,46 @@ SUITES = {
         "uncommitted failures. One CPython application serves the four configurations in "
         "turn. No Axum ingress, independent voter processes, owner partition or complete "
         "WebSocket family is qualified.",
+    ),
+    "javascript-bindings": (
+        "shared_bindings",
+        (
+            "rustfs_javascript_shared_service_bindings_survive_leader_transfer",
+            "rustfs_node_shared_service_bindings_survive_leader_transfer",
+        ),
+        "V8 and Node language bindings, Queue and cron on shared RF3",
+        "Both image forms and Quorum/S3 minima. Check SQL, KV, Queue producer and consumer "
+        "delivery, buffered child fetch and fetchStream before and after a leader transfer. "
+        "Observe the completed cron occurrence and its committed guest effect through different "
+        "voters. Three voters share one host process. Typed RPC has a separate gate.",
+    ),
+    "python-bindings": (
+        "shared_bindings",
+        ("rustfs_python_shared_service_bindings_survive_leader_transfer",),
+        "CPython language bindings, Queue and cron on shared RF3",
+        "Both image forms and Quorum/S3 minima. Check SQL, KV, Queue producer and consumer "
+        "delivery, buffered child fetch and fetch_stream before and after a leader transfer. "
+        "Observe the completed cron occurrence and its committed guest effect through different "
+        "voters. Three voters share one host process. Typed RPC has a separate gate.",
+    ),
+    "javascript-typed-rpc": (
+        "shared_typed_rpc",
+        (
+            "rustfs_javascript_shared_typed_rpc_preserves_the_counter_receipt",
+            "rustfs_node_shared_typed_rpc_preserves_the_counter_receipt",
+        ),
+        "generated typed RPC callers and providers on V8 and Node shared RF3",
+        "Both image forms and Quorum/S3 minima. Check exact i64 counts, a replayed "
+        "business receipt, operation conflict and an independent read after leader transfer. "
+        "Three voters share one host process. Requires the built tools/rpc fixtures.",
+    ),
+    "python-typed-rpc": (
+        "shared_typed_rpc",
+        ("rustfs_python_shared_typed_rpc_preserves_the_counter_receipt",),
+        "generated typed RPC callers and providers on CPython shared RF3",
+        "Both image forms and Quorum/S3 minima. Check exact i64 counts, a replayed "
+        "business receipt, operation conflict and an independent read after leader transfer. "
+        "Three voters share one host process. Requires the pinned protobuf distribution.",
     ),
     "auxiliary-streams": (
         "native_cell_groups_primitives",
@@ -1095,6 +1135,10 @@ SUITES = {
 ADAPTER_PACKAGES = {
     "javascript-websockets": ("cellar-javascript", "embed,node"),
     "python-websockets": ("cellar-python", "embed"),
+    "javascript-bindings": ("cellar-javascript", "embed,node"),
+    "python-bindings": ("cellar-python", "embed"),
+    "javascript-typed-rpc": ("cellar-javascript", "embed,node"),
+    "python-typed-rpc": ("cellar-python", "embed"),
 }
 
 ROUTING_SUITES = ("routing-range-repairs", "routing-authority", "routing-endpoint", "routing-advice", "routing-boot", "routing-removed", "routing-read-cohorts")
@@ -1405,7 +1449,7 @@ def main():
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
-    if args.keep_going and not docker_suite and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
+    if args.keep_going and not docker_suite and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
     if not args.target_directory.is_absolute():
@@ -1480,7 +1524,7 @@ def main():
         if docker_suite:
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if docker_suite or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
+        if docker_suite or args.suite in ADAPTER_PACKAGES or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1510,9 +1554,9 @@ def main():
             if (selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                               "rustfs_queue_four_in_flight_preserves_acknowledged_messages")):
                 argv.append("--nocapture")
-            elif number and (docker_suite or args.suite in ROUTING_SUITES
+            elif number and (docker_suite or args.suite in ROUTING_SUITES or args.suite in ADAPTER_PACKAGES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
-                             or args.suite in ("controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets")):
+                             or args.suite in ("controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. One decision: libtest exits 101 on a repeated
                 # --show-output. The strict success verifier remains unchanged.

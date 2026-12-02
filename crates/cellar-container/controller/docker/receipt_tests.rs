@@ -47,6 +47,7 @@ pub(super) async fn fixture_in_domain(domain: Arc<ExecutionDomain>) -> Result<Fi
         max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
+        outbound: None,
     };
     let identity = options.identity()?;
     let history = CellHistory {

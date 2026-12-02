@@ -49,7 +49,7 @@ impl Fetcher {
     pub(in crate::application) fn deployed_route(
         &self,
         context: &Context,
-    ) -> Result<LoaderEnvRoute> {
+    ) -> Result<(crate::generation::GenerationId, LoaderEnvRoute)> {
         self.check_context(context)?;
         context.container_provider_authority()?.check(context)?;
         anyhow::ensure!(
@@ -57,11 +57,11 @@ impl Fetcher {
             "persistent container routes require a deployed Worker"
         );
         anyhow::ensure!(
-            self.generation != 0 && self.generation == context.generation,
+            self.generation != 0 && self.generation == context.service_generation()?,
             "persistent container routes require the current explicit deployment generation"
         );
         let mut remaining = MAX_DEPLOYED_ROUTE_BYTES;
-        self.route(&mut remaining)
+        Ok((self.generation, self.route(&mut remaining)?))
     }
 
     pub(crate) fn from_route(

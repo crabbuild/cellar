@@ -82,6 +82,7 @@ pub(super) enum CellRpcMethod<'a> {
     Json(&'a str),
     Work,
     Event,
+    ContainerOutbound,
     Fetch,
     WebSocket,
     Owned { method: &'a str, json_only: bool },
@@ -699,7 +700,7 @@ impl NativeCellFactory {
                 fetch.as_ref().and_then(|(name, _, _)| name.clone()),
                 None,
             ),
-            CellRpcMethod::Work | CellRpcMethod::WebSocket => {
+            CellRpcMethod::Work | CellRpcMethod::WebSocket | CellRpcMethod::ContainerOutbound => {
                 (String::new(), RpcData::Json("null".into()), None, None)
             }
             CellRpcMethod::Json(operation) => {
@@ -767,6 +768,26 @@ impl NativeCellFactory {
                 self.accepts(cached) && Arc::ptr_eq(&cached.resources(), &authority.resources),
                 "Raft activation factory or storage changed"
             );
+        }
+        if matches!(method, CellRpcMethod::ContainerOutbound) {
+            let call = super::native_container_outbound::Call::decode(input)?;
+            let limit = transaction.result_limit()?;
+            if activation.is_none() {
+                *activation = Some(CellRpcActivation(Arc::new(NativeActivation {
+                    owner: self.identity.clone(),
+                    instance: Mutex::new(Some(Instance::deferred(self.clone()))),
+                    resources: authority.resources.clone(),
+                })));
+            }
+            let keepalive = activation
+                .as_ref()
+                .ok_or(CommandFailure::Unavailable)?
+                .clone();
+            let context = self.context(identity, authority)?;
+            return Ok(Box::pin(async move {
+                let _activation = keepalive;
+                call.dispatch(context, limit).await
+            }));
         }
         if let Some((work, leased_until)) = work
             .as_ref()

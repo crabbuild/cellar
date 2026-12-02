@@ -348,6 +348,8 @@ pub(crate) enum Counter {
     SqlStageAdmissionRefusals,
     SqlStageExecutionRefusals,
     SqlPrivateOpenRefusals,
+    SqlInvocationWriterParks,
+    SqlInvocationWriterResumes,
     CellCommandSubmissionRejections,
     CellCommandSettlementOverloads,
     CellNameSelections,
@@ -363,7 +365,7 @@ pub(crate) enum Counter {
     CellCommandDeadlineRefusals,
 }
 
-const COUNTERS: [Counter; 101] = [
+const COUNTERS: [Counter; 103] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -440,6 +442,8 @@ const COUNTERS: [Counter; 101] = [
     Counter::SqlStageAdmissionRefusals,
     Counter::SqlStageExecutionRefusals,
     Counter::SqlPrivateOpenRefusals,
+    Counter::SqlInvocationWriterParks,
+    Counter::SqlInvocationWriterResumes,
     Counter::CellCommandSubmissionRejections,
     Counter::CellCommandSettlementOverloads,
     Counter::CellNameSelections,
@@ -488,6 +492,8 @@ impl Counter {
             Self::SqlStageAdmissionRefusals => "sql_stage_admission_refusals",
             Self::SqlStageExecutionRefusals => "sql_stage_execution_refusals",
             Self::SqlPrivateOpenRefusals => "sql_private_open_refusals",
+            Self::SqlInvocationWriterParks => "sql_invocation_writer_parks",
+            Self::SqlInvocationWriterResumes => "sql_invocation_writer_resumes",
             Self::CellCommandSubmissionRejections => "cell_command_submission_rejections",
             Self::CellCommandSettlementOverloads => "cell_command_settlement_overloads",
             Self::CellCommandDeadlineRefusals => "cell_command_deadline_refusals",

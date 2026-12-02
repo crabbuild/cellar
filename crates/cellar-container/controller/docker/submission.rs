@@ -3,6 +3,7 @@
 //! Bounded submission custody spans reservation and physical-job installation.
 //! Caller cancellation cannot strand a joined, never-entered reservation.
 use super::{hex, journal, session::Reservation, DockerBackend, Job, PhysicalOperation, Request};
+use crate::controller::outbound::Configuration;
 use crate::{Limits, Operation};
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::containers::{
@@ -17,11 +18,16 @@ use tokio::sync::OwnedSemaphorePermit;
 pub(super) struct Submission {
     claim: ExecutionClaim,
     operation: ExecutionOperation,
-    request: Request,
+    request: Work,
     deadline: u64,
     capacity: OwnedSemaphorePermit,
     observation: Option<OwnedSemaphorePermit>,
     session: Option<Reservation>,
+}
+
+pub(super) enum Work {
+    Native(Request),
+    Outbound(Configuration),
 }
 
 impl DockerBackend {
@@ -52,15 +58,37 @@ impl DockerBackend {
             )? == operation,
             ExecutionControllerFailure::ConflictingRequest
         );
-        let request = Request::decode(
-            &claim,
-            &operation,
-            &payload,
-            &Limits {
-                max_body_bytes: self.options.max_body_bytes,
-            },
-        )?;
-        self.engine.validate(&request)?;
+        let outbound = if operation.kind == ExecutionOperationKind::Configure {
+            serde_json::from_slice::<Configuration>(&payload).ok()
+        } else {
+            None
+        };
+        let request = if let Some(configuration) = outbound {
+            self.options
+                .outbound
+                .as_ref()
+                .ok_or(cellar::sdk::consensus::CommandFailure::UnsupportedCapability)?
+                .target(&configuration)?;
+            let record = &claim.checkpoint().record;
+            ensure!(
+                record.intent == cellar::sdk::containers::BindingIntent::Running
+                    && record.observation == cellar::sdk::containers::BindingObservation::Confirmed
+                    && record.resource_id.is_some(),
+                ExecutionControllerFailure::StaleClaim
+            );
+            Work::Outbound(configuration)
+        } else {
+            let request = Request::decode(
+                &claim,
+                &operation,
+                &payload,
+                &Limits {
+                    max_body_bytes: self.options.max_body_bytes,
+                },
+            )?;
+            self.engine.validate(&request)?;
+            Work::Native(request)
+        };
         // An opening charges its binding's session bound before anything is
         // journaled, so exhausted capacity refuses before any effect. A
         // duplicate of a recorded opening returns its receipt instead.
@@ -70,11 +98,14 @@ impl DockerBackend {
                 .get(&journal::key(&claim))
                 .is_some_and(|slot| slot.operations.contains_key(&hex(&operation.id))))
         })?;
-        let session = if matches!(
-            Operation::parse(&request.operation)?,
-            Operation::Exec | Operation::Connect | Operation::ConnectWebSocket
-        ) && !recorded
-        {
+        let opens_session = match &request {
+            Work::Native(request) => matches!(
+                Operation::parse(&request.operation)?,
+                Operation::Exec | Operation::Connect | Operation::ConnectWebSocket
+            ),
+            Work::Outbound(_) => false,
+        };
+        let session = if opens_session && !recorded {
             Some(self.sessions.reserve(&journal::key(&claim))?)
         } else {
             None

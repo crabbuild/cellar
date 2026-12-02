@@ -91,6 +91,7 @@ async fn run(domain: Arc<ExecutionDomain>) -> Result<()> {
         max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
+        outbound: None,
     };
     let backend =
         DockerBackend::create(domain.clone(), options.clone(), Arc::new(RefuseHistory)).await?;

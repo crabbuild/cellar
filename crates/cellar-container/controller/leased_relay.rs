@@ -150,7 +150,8 @@ impl Relay {
             encoded.len() == token.len() * 2,
             "invalid relay token length"
         );
-        for (byte, pair) in token.iter_mut().zip(encoded.chunks_exact(2)) {
+        let (pairs, _) = encoded.as_chunks::<2>();
+        for (byte, pair) in token.iter_mut().zip(pairs) {
             *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)
                 .context("invalid relay token")?;
         }

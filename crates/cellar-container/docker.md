@@ -16,9 +16,9 @@ with a fixed environment. Application commands run through bounded
 `Container::exec` session. Their environment is applied to the admitted
 command, never to the scaffold. A separately labeled volume at `/workspace`
 survives ownership fencing and retained backend restart. Custom root
-entrypoints, Internet access, inactivity timers and outbound interception
-remain outside this profile. The named provider does not advertise session
-operations.
+entrypoints, Internet access and inactivity timers remain outside this
+profile. Outbound interception is an opt-in policy. The named provider does
+not advertise session operations.
 
 Interactive execs follow the
 [shared-group container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md#increment-1-interactive-exec).
@@ -104,6 +104,18 @@ Register the backend with `ExecutionController`, then pass its
 the backend, controller and class. Use the existing authenticated controller
 endpoint when the service is outside the voter process. Private Engine access
 must remain exclusive to that service.
+
+To enable the shared native `intercept_*` methods, set
+`DockerOptions.outbound` to a `DockerOutboundOptions` policy. Install the
+egress helper image by immutable local ID. Set the helper executable and
+`nft` paths inside that image, its resolver address and whether to intercept
+HTTPS. The Docker Engine must support `runc`, network namespace sharing and
+the helper's `NET_ADMIN` capability. With remote custody, configure the
+node's `RemoteController::new_with_docker_outbound` with the same Docker
+policy. The helper and proxy handle traffic for the exact active claim. An
+HTTPS application uses the public CA file named by `CELLAR_EGRESS_CA` to
+verify the proxy. Reopen with the original policy to preserve the backend
+identity. See the [outbound session contract](../../docs/design/multi-raft/cell-groups/container-sessions.md#outbound-interception).
 
 Quorum protects the cell's SQLite state and source admission. The workspace
 retains the provider's separate storage, disk-capacity and recovery contract;

@@ -461,7 +461,7 @@ impl RaftTransport {
                 result: std::mem::take(&mut value.value.value.result),
                 minimum_durability: value.minimum_durability.ok_or(TransportError::Protocol)?,
                 retry_until_ms: value.value.retry_until_ms,
-                rpc_step: None,
+                rpc: crate::raft::execution::RpcReceiptState::Completed,
             })
         } else {
             None
@@ -956,6 +956,7 @@ impl State {
             epoch: call.route_epoch,
             birth: call.birth_digest,
         };
+        let command = call.request.id;
         let result = async {
             let mut invocation = gateway
                 .dispatcher
@@ -968,7 +969,7 @@ impl State {
                     },
                     None,
                 )
-                .map_err(|e| command_failure(&e))?;
+                .map_err(|e| invocation_failure(&e, command))?;
             invocation.bind_remote_route(binding);
             self.authorize_cell_command(route)
                 .map_err(|_| CommandFailure::Unavailable)?;
@@ -976,7 +977,7 @@ impl State {
                 .controller
                 .lookup_receipt(invocation, options, None)
                 .await
-                .map_err(|e| command_failure(&e))
+                .map_err(|e| invocation_failure(&e, command))
         }
         .await;
         super::query_replies::Reply::receipt(result, self.options.max_query_response_bytes)
@@ -1127,6 +1128,7 @@ impl State {
         admission: crate::application::consensus::CommandAdmission,
     ) -> Result<super::query_replies::Reply, TransportError> {
         use crate::application::consensus::CommandAdmission;
+        let command = call.request.id;
         match admission {
             CommandAdmission::Public if route.is_command() => (),
             CommandAdmission::Event if route.is_event_command() => (),
@@ -1192,13 +1194,13 @@ impl State {
                     Some(call.inputs),
                     admission,
                 )
-                .map_err(|error| command_failure(&error.cause))?
+                .map_err(|error| invocation_failure(&error.cause, command))?
                 .finish()
                 .await
-                .map_err(|error| command_failure(&error.cause))?;
+                .map_err(|error| invocation_failure(&error.cause, command))?;
             invocation
                 .bind_remote_route(binding, deadline)
-                .map_err(|error| command_failure(&error.cause))?;
+                .map_err(|error| invocation_failure(&error.cause, command))?;
             if !gateway.accepting.load(Ordering::Acquire) {
                 return Err(CommandFailure::Unavailable);
             }
@@ -1209,7 +1211,7 @@ impl State {
             let call = gateway
                 .controller
                 .command(invocation, options)
-                .map_err(|error| command_failure(&error.error.cause))?;
+                .map_err(|error| invocation_failure(&error.error.cause, command))?;
             // From here the controller retains physical ownership even when
             // its response waiter expires, so a generic error is never a
             // rejection. A delivered definite error is one: a command becomes
@@ -1221,12 +1223,17 @@ impl State {
                 if !error.ambiguous {
                     disposition = MutationDisposition::RejectedBeforeAdmission;
                 }
-                command_failure(&error.cause)
+                invocation_failure(&error.cause, command)
             })
         }
         .await;
         if result.is_ok() {
             disposition = MutationDisposition::Applied;
+        } else if matches!(
+            result,
+            Err(CommandFailure::Interrupted { .. } | CommandFailure::Ambiguous { .. })
+        ) {
+            disposition = MutationDisposition::AdmittedOrUnknown;
         }
         super::query_replies::Reply::command(
             result,
@@ -1235,6 +1242,19 @@ impl State {
             self.options.max_query_response_bytes,
         )
     }
+}
+
+fn invocation_failure(
+    error: &CellDispatchError,
+    command: cellar_logic::consensus::CommandId,
+) -> CommandFailure {
+    if matches!(
+        error,
+        CellDispatchError::Execution(crate::raft::execution::ExecutionError::Uncertain)
+    ) {
+        return CommandFailure::Ambiguous { command };
+    }
+    command_failure(error)
 }
 
 fn command_failure(error: &CellDispatchError) -> CommandFailure {

@@ -168,6 +168,7 @@ pub async fn qualify_failed_shutdown() -> Result<()> {
         max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
+        outbound: None,
     };
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     let backend =
@@ -279,6 +280,7 @@ pub async fn qualify() -> Result<()> {
         max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
+        outbound: None,
     };
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     let backend =

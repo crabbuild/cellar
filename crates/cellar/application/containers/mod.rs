@@ -41,7 +41,9 @@ pub use backend::{
 pub(crate) use lifecycle::{
     BackgroundAdmission, ForegroundProbe, InspectionAdmission, LifecycleHold, LifecycleLocks,
 };
-pub use outbound::{ContainerOutboundProtocol, ContainerOutboundRegistration};
+pub use outbound::{
+    ContainerOutboundIngress, ContainerOutboundProtocol, ContainerOutboundRegistration,
+};
 use std::{sync::Arc, time::Duration};
 pub use values::{ExecInfo, ExecOptions, ExecOutput, StartOptions};
 

@@ -62,7 +62,7 @@ fn sql_ingress_reuses_one_floor_and_proves_only_other_consumed_requests() -> any
     // A partial committed receipt still fixes its immutable request identity.
     let mut parked = request(33, 1000);
     parked.id = CommandId::new(ingress::client(), 33)?;
-    record_rpc_step(&connection, &parked, &limits, 1)?;
+    record_rpc_step(&connection, &parked, &limits, 1, 900)?;
     let parked = Observation::decode(&ingress::observe(&connection, 34, &33u64.to_be_bytes())?)?;
     assert!(parked.consumed_other(33, [99; 32]));
     Ok(())
@@ -264,7 +264,7 @@ fn rpc_checkpoints_never_become_completed_or_absent_receipts() -> anyhow::Result
     let request = request(1, 1000);
     let limits = ExecutionLimits::default();
     connection.execute_batch("BEGIN")?;
-    record_rpc_step(&connection, &request, &limits, 1)?;
+    record_rpc_step(&connection, &request, &limits, 1, 900)?;
     connection.execute_batch("COMMIT")?;
     assert_eq!(retained_count(&connection)?, 1);
     assert_eq!(client(&connection, request.id.client)?, Some((1, 0)));
@@ -277,7 +277,7 @@ fn rpc_checkpoints_never_become_completed_or_absent_receipts() -> anyhow::Result
         Err(ExecutionError::Uncertain)
     ));
     assert_eq!(
-        rpc_receipt(&connection, &request, &limits, 1)?.rpc_step,
+        rpc_receipt(&connection, &request, &limits, 1)?.unfinished_step(),
         Some(1)
     );
     let mut conflict = request.clone();
@@ -286,18 +286,18 @@ fn rpc_checkpoints_never_become_completed_or_absent_receipts() -> anyhow::Result
         lookup_identity(&connection, &conflict, &limits),
         Err(ExecutionError::Refused(CommandFailure::CommandConflict))
     ));
-    assert!(record_rpc_step(&connection, &request, &limits, 3).is_err());
+    assert!(record_rpc_step(&connection, &request, &limits, 3, 900).is_err());
     assert!(complete_rpc(&connection, &request, &limits, 2, vec![4]).is_err());
     assert_eq!(
-        rpc_receipt(&connection, &request, &limits, 1)?.rpc_step,
+        rpc_receipt(&connection, &request, &limits, 1)?.unfinished_step(),
         Some(1)
     );
-    record_rpc_step(&connection, &request, &limits, 2)?;
+    record_rpc_step(&connection, &request, &limits, 2, 900)?;
     assert!(rpc_receipt(&connection, &request, &limits, 1).is_err());
     complete_rpc(&connection, &request, &limits, 2, vec![4])?;
     let complete = lookup_identity(&connection, &request, &limits)?.unwrap();
     assert_eq!(complete.result(), &[4]);
-    assert_eq!(complete.rpc_step, None);
+    assert_eq!(complete.unfinished_step(), None);
     assert_eq!(retained_count(&connection)?, 1);
     Ok(())
 }
@@ -307,11 +307,19 @@ fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
     let connection = Connection::open_in_memory()?;
     install(&connection)?;
     let command = request(1, 1000);
-    record_rpc_step(&connection, &command, &ExecutionLimits::default(), 1)?;
+    record_rpc_step(&connection, &command, &ExecutionLimits::default(), 1, 900)?;
     assert!(matches!(
         prune(&connection, command.id.client, 1, 1000),
         Err(ExecutionError::RetentionNotExpired)
     ));
+    assert!(matches!(
+        prune(&connection, command.id.client, 1, 1001),
+        Err(ExecutionError::RetentionNotExpired)
+    ));
+    let (selection, minimum) = due_invocation(&connection, 900)?.unwrap();
+    connection.execute_batch("BEGIN")?;
+    assert!(settle_invocation(&connection, selection, minimum, 900)?);
+    connection.execute_batch("COMMIT")?;
     prune(&connection, command.id.client, 1, 1001)?;
     assert!(matches!(
         lookup_identity(&connection, &command, &ExecutionLimits::default()),
@@ -319,6 +327,67 @@ fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
     ));
     assert_eq!(client(&connection, command.id.client)?, Some((1, 1)));
     assert_eq!(retained_count(&connection)?, 0);
+    Ok(())
+}
+
+#[test]
+fn settlement_observes_deadline_step_child_phase_and_original_minimum() -> anyhow::Result<()> {
+    let db = Connection::open_in_memory()?;
+    install(&db)?;
+    db.execute_batch(
+        "CREATE TABLE __sys_raft_binding_intents(parent_client,parent_sequence,format,phase);",
+    )?;
+    let mut invocation = request(1, 1000);
+    invocation.durability = Durability::S3;
+    let limits = ExecutionLimits::default();
+    record_rpc_step(&db, &invocation, &limits, 1, 900)?;
+    assert_eq!(invocation_summary(&db, 1)?, (1, Some(900)));
+    assert!(invocation_summary(&db, 0).is_err());
+    assert!(due_invocation(&db, 899)?.is_none());
+    let (stale, minimum) = due_invocation(&db, 900)?.unwrap();
+    assert_eq!(minimum, Durability::S3);
+    assert!(record_rpc_step(&db, &invocation, &limits, 2, 901).is_err());
+    record_rpc_step(&db, &invocation, &limits, 2, 900)?;
+    let (current, _) = due_invocation(&db, 950)?.unwrap();
+    assert!(settle_invocation(&db, current, minimum, 950).is_err());
+    db.execute(
+        "INSERT INTO __sys_raft_binding_intents VALUES(?1,?2,1,5)",
+        params![
+            invocation.id.client.bytes().as_slice(),
+            1_u64.to_be_bytes().as_slice()
+        ],
+    )?;
+    assert!(due_invocation(&db, 950)?.is_none());
+    db.execute_batch("BEGIN")?;
+    assert!(!settle_invocation(&db, stale, minimum, 950)?);
+    assert!(!settle_invocation(&db, current, minimum, 899)?);
+    assert!(!settle_invocation(&db, current, minimum, 950)?);
+    assert!(settle_invocation(&db, current, Durability::Quorum, 950).is_err());
+    db.execute("UPDATE __sys_raft_binding_intents SET phase=3", [])?;
+    assert_eq!(due_invocation(&db, 950)?, Some((current, minimum)));
+    assert!(settle_invocation(&db, current, minimum, 950)?);
+    assert!(!settle_invocation(&db, current, minimum, 950)?);
+    assert!(rpc_receipt(&db, &invocation, &limits, 2).is_err());
+    assert!(record_rpc_step(&db, &invocation, &limits, 3, 900).is_err());
+    assert!(complete_rpc(&db, &invocation, &limits, 2, vec![8]).is_err());
+    let interrupted = preflight(&db, &invocation, &limits)?.unwrap();
+    assert_eq!(
+        interrupted.interruption(),
+        Some(CommandFailure::Interrupted {
+            command: invocation.id,
+            checkpoints: 2
+        })
+    );
+    assert_eq!(invocation_summary(&db, 1)?, (0, None));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM __sys_raft_binding_intents",
+            [],
+            |row| row.get::<_, u64>(0)
+        )?,
+        0
+    );
+    db.execute_batch("COMMIT")?;
     Ok(())
 }
 
@@ -401,7 +470,7 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
         &[7, 8]
     );
     let partial = binding(2);
-    record_rpc_step(&connection, &partial, &limits, 1)?;
+    record_rpc_step(&connection, &partial, &limits, 1, 900)?;
     assert_eq!(
         seal_binding_sequence(&connection, &partial, request(1, 2000).id.client, &limits)?,
         BindingSequenceState::Retained
@@ -409,7 +478,7 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
     assert_eq!(
         lookup_rpc_identity(&connection, &partial, &limits)?
             .unwrap()
-            .rpc_step,
+            .unfinished_step(),
         Some(1)
     );
     assert!(matches!(

@@ -55,12 +55,33 @@ async fn rustfs_native_docker_refuses_execution_without_source_proof() -> anyhow
     docker_execution::qualify(true).await
 }
 
+#[path = "support/cell_group_container_outbound.rs"]
+mod container_outbound;
 #[path = "support/cell_group_docker_sessions.rs"]
 mod docker_sessions;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_container_sessions_refuse_before_provider_effects() -> anyhow::Result<()> {
     docker_sessions::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_container_outbound_checks_rule_and_term_before_service_dispatch(
+) -> anyhow::Result<()> {
+    container_outbound::qualify().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Docker, a pinned egress helper and a pinned curl scaffold"]
+async fn docker_container_intercepts_http_and_https_after_leader_transfer() -> anyhow::Result<()> {
+    container_outbound::qualify_docker(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Docker, pinned helper and curl images, and real RustFS"]
+async fn rustfs_docker_container_intercepts_http_and_https_after_leader_transfer(
+) -> anyhow::Result<()> {
+    container_outbound::qualify_docker(true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

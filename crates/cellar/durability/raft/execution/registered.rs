@@ -76,7 +76,11 @@ pub(crate) fn validate_admission(
                 )
             })?;
     } else if request.id.client
-        != crate::raft::effects::system_client(history).map_err(ExecutionError::Refused)?
+        != crate::application::consensus::native_container_outbound::system_client(
+            history,
+            &request.operation,
+        )
+        .map_err(ExecutionError::Refused)?
     {
         return Err(ExecutionError::Refused(
             CommandFailure::UnsupportedCapability,

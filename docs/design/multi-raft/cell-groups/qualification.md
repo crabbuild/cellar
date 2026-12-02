@@ -437,7 +437,11 @@ The ordinary RPC adapter uses these identities and transitions:
 - An unfinished marker is an ambiguous invocation. Public receipt lookup refuses
   to describe it as completed or absent, and retry admission refuses to rerun its
   factory or callback. A new leader restores the marker, fences the obsolete
-  in-memory continuation and preserves the already committed state.
+  in-memory continuation and preserves the already committed state. The effect
+  owner settles an abandoned marker after its original deadline and after its
+  journaled children settle. The resulting `CommandFailure::Interrupted`
+  is definite and carries the number of committed checkpoints. A receipt or
+  resend with an S3 minimum waits for verified archive coverage of settlement.
 - The root callback retains its ordered slot and Rust return value until the
   exact checkpoint is applied. Explicit S3 durability additionally verifies that
   checkpoint's pending receipt from recovered archive bytes before continuation.

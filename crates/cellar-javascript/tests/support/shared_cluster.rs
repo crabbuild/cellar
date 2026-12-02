@@ -80,17 +80,18 @@ pub struct Cluster {
     _root: tempfile::TempDir,
 }
 
-fn ids() -> Result<(ClusterId, NamespaceId)> {
-    Ok((ClusterId::new([1; 16])?, NamespaceId::new([2; 16])?))
+fn history() -> Result<GroupHistory> {
+    history_at(0)
 }
 
-fn history() -> Result<GroupHistory> {
-    let (cluster, namespace) = ids()?;
+pub(super) fn history_at(slot: usize) -> Result<GroupHistory> {
+    let slot = u8::try_from(slot)?;
+    ensure!(slot <= 32, "too many fixture namespaces");
     Ok(GroupHistory {
-        cluster,
-        namespace,
-        group: GroupId::new([5; 16])?,
-        incarnation: IncarnationId::new([4; 16])?,
+        cluster: ClusterId::new([1; 16])?,
+        namespace: NamespaceId::new([2 + slot; 16])?,
+        group: GroupId::new([5 + slot; 16])?,
+        incarnation: IncarnationId::new([4 + slot; 16])?,
     })
 }
 
@@ -107,23 +108,30 @@ fn catalog() -> CatalogOptions {
 
 fn namespace(
     deployment: &Deployment,
+    class: &str,
+    history: GroupHistory,
     schema: [u8; 32],
     peers: &[RaftPeerNode],
     initialize: bool,
 ) -> Result<RaftNamespaceConfig> {
-    let (cluster, namespace) = ids()?;
-    let mut config = NamespaceConfig::new(cluster, namespace, NamespaceMode::Raft, schema);
+    let mut config = NamespaceConfig::new(
+        history.cluster,
+        history.namespace,
+        NamespaceMode::Raft,
+        schema,
+    );
     config.voters = VoterPolicy::ThreeVoters;
     config.minimum_durability = deployment.minimum;
     config.image_storage = deployment.image;
     let initialize = if initialize {
+        let slot = history.namespace.bytes()[0] - 2;
         Some(RaftNamespaceInitialization {
-            operation: ProposalId::new([11; 16])?,
+            operation: ProposalId::new([11 + 2 * slot; 16])?,
             groups: vec![CellGroupBirthSpec {
-                history: history()?,
+                history,
                 range: CellRange::all(),
                 epoch: RouteEpoch::new(1)?,
-                creation: ProposalId::new([12; 16])?,
+                creation: ProposalId::new([12 + 2 * slot; 16])?,
                 voters: peers
                     .iter()
                     .enumerate()
@@ -142,7 +150,7 @@ fn namespace(
     };
     Ok(RaftNamespaceConfig {
         namespace: config,
-        class: deployment.class.into(),
+        class: class.into(),
         initialize,
     })
 }
@@ -166,15 +174,20 @@ fn tls() -> Result<RaftTls> {
     )?)
 }
 
-fn limits() -> CellGroupNodeLimits {
+fn limits(groups: usize, kv: bool) -> CellGroupNodeLimits {
     CellGroupNodeLimits {
-        payloads: None,
+        // Match the native KV fixture's wire and decode-copy admission profile.
+        payloads: kv.then_some(CellGroupPayloadLimits {
+            max_retained_bytes: 600 * 1024 * 1024,
+            max_payload_bytes: 64 * 1024 * 1024 + 4096,
+            ..Default::default()
+        }),
         namespaces: CellGroupHostLimits {
-            max_namespaces: 1,
+            max_namespaces: groups,
             namespace_bytes: 32 * 1024 * 1024,
         },
         controller: CellGroupControllerLimits {
-            max_groups: 1,
+            max_groups: groups,
             max_parallel_apply: 1,
             retry_interval_ms: 5,
             max_commands: 8,
@@ -218,7 +231,7 @@ fn limits() -> CellGroupNodeLimits {
         retained_roots: 16,
         max_effect_rows: 100,
         checkpoints: Some(CellGroupCheckpointLimits {
-            max_sources: 1,
+            max_sources: groups,
             max_retained_bytes: 32 * 1024 * 1024,
             max_cells: 64,
             max_transfer_bytes: 256 * 1024 * 1024,
@@ -235,6 +248,8 @@ fn limits() -> CellGroupNodeLimits {
 async fn provision(
     store: Arc<dyn object_store::ObjectStore>,
     config: RaftNamespaceConfig,
+    history: GroupHistory,
+    directory: DirectoryLimits,
 ) -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = async {
@@ -243,12 +258,12 @@ async fn provision(
             store,
             catalog(),
             config,
-            limits().directory,
+            directory,
             CellGroupArchiveLimits::default(),
         )
         .await?;
         setup
-            .prepare_archive(&domain, history()?)
+            .prepare_archive(&domain, history)
             .await?
             .commit(&domain)
             .await?;
@@ -302,7 +317,24 @@ async fn start_axum(
 
 /// Start three nodes serving `application`, provision the namespace with the
 /// class's admitted schema digest and start one shared group across them.
+#[allow(dead_code)] // Binding scenarios call start_with_bindings directly.
 pub async fn start(application: Arc<dyn Application>, deployment: Deployment) -> Result<Cluster> {
+    start_with_bindings(application, deployment, &[], |_| {}).await
+}
+
+/// Provision each configured binding service in its own shared RF3 group.
+/// `configure` declares the services in the deployment, including any schedule.
+pub async fn start_with_bindings(
+    application: Arc<dyn Application>,
+    deployment: Deployment,
+    binding_classes: &[&str],
+    configure: impl Fn(&mut cellar::fleet::LoadedDeployment),
+) -> Result<Cluster> {
+    let classes: Vec<_> = std::iter::once(deployment.class)
+        .chain(binding_classes.iter().copied())
+        .collect();
+    let groups = classes.len();
+    let shared = limits(groups, classes.contains(&cellar::deploy::KV_CLASS));
     let root = tempfile::tempdir()?;
     let mut nodes = Vec::new();
     let mut urls = Vec::new();
@@ -319,6 +351,7 @@ pub async fn start(application: Arc<dyn Application>, deployment: Deployment) ->
         // Shared commands answer after their durability proof.
         prepared.config.runtime.handler_budget = TIMEOUT;
         prepared.graph.primary.options.vars = deployment.vars.clone();
+        configure(&mut prepared.graph.primary);
         urls.push(prepared.url.clone());
         let (node, server) = match deployment.ingress {
             Ingress::Native => (
@@ -339,11 +372,6 @@ pub async fn start(application: Arc<dyn Application>, deployment: Deployment) ->
         nodes.push(node);
         servers.push(server);
     }
-    // Starting a node validated its deployment: the class carries the admitted
-    // configuration digest from here on.
-    let schema = application
-        .resolve_raft_class(deployment.class)?
-        .schema_digest();
     let mut peers = Vec::new();
     let mut listeners = Vec::new();
     for index in 0..3u8 {
@@ -370,8 +398,15 @@ pub async fn start(application: Arc<dyn Application>, deployment: Deployment) ->
         Some(store) => store.clone(),
         None => cellar::bucket::Bucket::open_dev(&root.path().join("catalog.sqlite"))?.raft_store(),
     };
-    provision(store.clone(), namespace(&deployment, schema, &peers, true)?).await?;
-    let (cluster, namespace_id) = ids()?;
+    let mut bindings = Vec::with_capacity(groups);
+    for (slot, class) in classes.into_iter().enumerate() {
+        let history = history_at(slot)?;
+        // Node startup admitted the deployment and bound its class digest.
+        let schema = application.resolve_raft_class(class)?.schema_digest();
+        let config = namespace(&deployment, class, history, schema, &peers, true)?;
+        provision(store.clone(), config, history, shared.directory).await?;
+        bindings.push((class, history, schema));
+    }
     let mut cells = Vec::new();
     for (index, listeners) in listeners.into_iter().enumerate() {
         let peer = &peers[index];
@@ -382,46 +417,74 @@ pub async fn start(application: Arc<dyn Application>, deployment: Deployment) ->
             peer.process,
             LogOpenMode::Create,
         );
-        log.max_groups = 1;
+        log.max_groups = groups;
         let mut host = RaftHostOptions {
-            max_groups: 1,
+            max_groups: groups,
             max_input_bytes: 64 * 1024,
             ..Default::default()
         };
         if deployment.image == RaftImageStorage::Extents {
             host.extents = Some(Default::default());
         }
+        let command_origins: Vec<_> = bindings
+            .iter()
+            .flat_map(|(_, history, _)| {
+                peers
+                    .iter()
+                    .filter(|other| other.node != peer.node)
+                    .map(move |other| NamespaceCommandOrigin {
+                        cluster: history.cluster,
+                        namespace: history.namespace,
+                        revision: 1,
+                        peer: other.clone(),
+                    })
+            })
+            .collect();
+        // Binding reads may reach a different group's leader. Give the test's
+        // exact voter processes independent read grants for those namespaces.
+        let query_origins = if binding_classes.is_empty() {
+            vec![]
+        } else {
+            command_origins
+                .iter()
+                .map(|origin| NamespaceQueryOrigin {
+                    cluster: origin.cluster,
+                    namespace: origin.namespace,
+                    revision: origin.revision,
+                    peer: origin.peer.clone(),
+                })
+                .collect()
+        };
         let config = RaftCellsConfig {
             infrastructure: NodeRaftConfig {
                 log,
                 consensus: RaftRuntimeOptions {
                     tick_interval_ms: Some(50),
-                    max_groups: 1,
+                    max_groups: groups,
                     ..Default::default()
                 },
                 transport: TransportOptions::default(),
             },
             catalog: catalog(),
-            namespaces: vec![namespace(&deployment, schema, &peers, false)?],
-            groups: vec![RaftGroupAssignment {
-                history: history()?,
-                placement: RaftGroupPlacement::Replica,
-            }],
-            // Native ingress on any node submits commands to the leader.
-            command_origins: peers
+            namespaces: bindings
                 .iter()
-                .filter(|other| other.node != peer.node)
-                .map(|other| NamespaceCommandOrigin {
-                    cluster,
-                    namespace: namespace_id,
-                    revision: 1,
-                    peer: other.clone(),
+                .map(|(class, history, schema)| {
+                    namespace(&deployment, class, *history, *schema, &peers, false)
+                })
+                .collect::<Result<_>>()?,
+            groups: bindings
+                .iter()
+                .map(|(_, history, _)| RaftGroupAssignment {
+                    history: *history,
+                    placement: RaftGroupPlacement::Replica,
                 })
                 .collect(),
+            // Native ingress on any node submits commands to the leader.
+            command_origins,
             peers: peers.clone(),
-            query_origins: vec![],
+            query_origins,
             host,
-            shared: limits(),
+            shared,
         };
         let services = RaftCellsServices {
             recovery: None,

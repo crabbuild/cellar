@@ -219,6 +219,7 @@ impl DockerProfile {
             max_sessions: 4,
             max_body_bytes: 4096,
             max_operation_ms: 5000,
+            outbound: None,
         };
         let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
         let backend = DockerBackend::create(
@@ -520,7 +521,7 @@ async fn call(
     .with_context(|| format!("container session {operation}"))
 }
 
-async fn transfer_leadership(cluster: &ManagedCluster) -> Result<()> {
+pub(super) async fn transfer_leadership(cluster: &ManagedCluster) -> Result<()> {
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
     let group = cluster.hosts[leader].group(cluster.history)?;
     let status = group.replication_status(TIMEOUT).await?;

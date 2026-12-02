@@ -279,6 +279,16 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub(crate) fn supports_outbound(&self) -> bool {
+        self.adapter
+            .outbound_authority(ContainerOutboundProtocol::Http)
+            .is_some()
+            || self
+                .adapter
+                .outbound_authority(ContainerOutboundProtocol::Https)
+                .is_some()
+    }
+
     pub(crate) fn supports_bounded_sandbox(&self) -> bool {
         self.adapter.supports_bounded_sandbox()
     }

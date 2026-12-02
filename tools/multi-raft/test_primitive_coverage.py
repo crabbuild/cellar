@@ -731,6 +731,47 @@ class RunCheckTests(unittest.TestCase):
         self.assertEqual((result["cell"], result["platform"], result["records"]),
                          (self.cell, "docker", len(self.entry["symbols"])))
 
+    def test_interrupted_partial_commit_requires_checkpoint_count_and_proof(self):
+        success = next(row for row in self.ledger["records"] if row["expected"]["outcome"] == "committed")
+        outcome = {**success["expected"], "outcome": "interrupted", "error_code": "Interrupted",
+                   "checkpoints": 1}
+        interrupted = {**success, "identity": "original-interrupted-command",
+                       "expected": outcome, "observed": dict(outcome)}
+        self.ledger["records"].append(interrupted)
+        self.check()
+
+        interrupted["observed"]["checkpoints"] = True
+        with self.assertRaisesRegex(coverage.CoverageError, "nonzero committed checkpoint count"):
+            self.check()
+        interrupted["observed"]["checkpoints"] = 1
+        for count in (0, -1, 2**64):
+            interrupted["expected"]["checkpoints"] = interrupted["observed"]["checkpoints"] = count
+            with self.assertRaisesRegex(coverage.CoverageError, "nonzero committed checkpoint count"):
+                self.check()
+        interrupted["expected"]["checkpoints"] = interrupted["observed"]["checkpoints"] = 1
+        interrupted["proof"] = "none"
+        with self.assertRaisesRegex(coverage.CoverageError, "required durability proof"):
+            self.check()
+
+    def test_retry_refuses_partial_commit_and_retry_and_leader_refuse_unresolved(self):
+        success = next(row for row in self.ledger["records"] if row["expected"]["outcome"] == "committed")
+        outcome = {**success["expected"], "outcome": "interrupted", "error_code": "Interrupted",
+                   "checkpoints": 1}
+        evidence = {**success, "identity": "original-interrupted-command",
+                    "expected": outcome, "observed": dict(outcome)}
+        self.ledger["records"].append(evidence)
+        def check_ledger(scenario):
+            coverage.check_ledger(self.ledger, self.entry, scenario, self.config, self.revision,
+                                  self.context["case"], coverage.Artifacts(self.root))
+        with self.assertRaisesRegex(coverage.CoverageError, "retry scenario"):
+            check_ledger("retry")
+        outcome = {**success["expected"], "outcome": "unresolved"}
+        evidence.update(expected=outcome, observed=dict(outcome), proof="none")
+        for scenario in ("retry", "leader"):
+            with self.subTest(scenario=scenario), self.assertRaisesRegex(
+                    coverage.CoverageError, "settle the operation"):
+                check_ledger(scenario)
+
     def test_docker_run_needs_its_docker_journal(self):
         with self.assertRaisesRegex(coverage.CoverageError, "needs its Docker event journal"):
             self.check(journal=False)

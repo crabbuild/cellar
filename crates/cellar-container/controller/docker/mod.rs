@@ -8,6 +8,7 @@
 mod admission;
 mod engine;
 mod journal;
+mod network;
 #[cfg(test)]
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
@@ -25,6 +26,7 @@ use cellar::{
 };
 use engine::Engine;
 use journal::{Journal, PhysicalOperation, Slot};
+pub use network::DockerOutboundOptions;
 use serde::{Deserialize, Serialize};
 use session::Scope;
 use sha2::{Digest, Sha256};
@@ -130,10 +132,17 @@ pub struct DockerOptions {
     pub max_sessions: usize,
     pub max_body_bytes: usize,
     pub max_operation_ms: u64,
+    /// Install the offline helper namespace and permit explicitly configured
+    /// routes through the provider's fenced proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<DockerOutboundOptions>,
 }
 
 impl DockerOptions {
     fn validate(&self) -> Result<()> {
+        if let Some(outbound) = &self.outbound {
+            outbound.validate()?;
+        }
         ensure!(
             self.directory.is_absolute() && self.socket.is_absolute(),
             "Docker storage/socket paths must be absolute"
@@ -280,7 +289,11 @@ impl DockerBackend {
         if create {
             ensure!(
                 domain.run(engine.resources(None)).await??.is_empty()
-                    && domain.run(engine.volumes()).await??.is_empty(),
+                    && domain.run(engine.volumes()).await??.is_empty()
+                    && domain
+                        .run(engine.network_inventory(None))
+                        .await??
+                        .is_empty(),
                 "Docker owner already has resources; restore its original backend store"
             );
         }
@@ -313,7 +326,7 @@ impl DockerBackend {
                 Ok(())
             })?;
         }
-        Ok(Arc::new(Self {
+        let backend = Arc::new(Self {
             capacity: Arc::new(Semaphore::new(options.max_inflight)),
             observations: Arc::new(Semaphore::new(options.max_inflight - 1)),
             sessions: session::Sessions::new(options.max_sessions, options.max_body_bytes),
@@ -327,7 +340,27 @@ impl DockerBackend {
             changed: Notify::new(),
             closed: AtomicBool::new(false),
             history_fence,
-        }))
+        });
+        if !create && backend.options.outbound.is_some() {
+            // Recover the original Engine resources after proving that the
+            // old processes and attach transport cannot still serve requests.
+            let service = backend.clone();
+            backend
+                .domain
+                .run(async move {
+                    service
+                        .update(|state| {
+                            for slot in state.slots.values_mut() {
+                                slot.active = false;
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                    service.engine.stop_all(None).await
+                })
+                .await??;
+        }
+        Ok(backend)
     }
 
     async fn update<T: Send + 'static>(
@@ -579,6 +612,10 @@ impl DockerBackend {
         self.sessions.join(scope).await?;
         if stop_namespace {
             self.engine.stop_all(Some(&key)).await?;
+        } else if let Some(run) = self.engine.network(&key)? {
+            // A retained process namespace gets a new proxy activation. Old
+            // routes and requests are joined before the successor is admitted.
+            run.clear().await?;
         }
         self.journal.view(|state| {
             let slot = state.slots.get(&key).context("Docker fence missing")?;
@@ -700,6 +737,13 @@ impl DockerBackend {
 }
 
 impl ExecutionControllerBackend for DockerBackend {
+    fn supports_outbound(&self, protocol: ContainerOutboundProtocol) -> bool {
+        self.options
+            .outbound
+            .as_ref()
+            .is_some_and(|options| options.supports(protocol))
+    }
+
     fn identity(&self) -> BackendIdentity {
         self.identity.clone()
     }
@@ -786,6 +830,34 @@ impl ExecutionControllerBackend for DockerBackend {
                     service
                         .session_call(claim, opening, Some(token), payload)
                         .await
+                })
+                .await?
+        })
+    }
+
+    fn configured_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            let service = self.clone();
+            self.domain
+                .run(async move {
+                    ensure!(
+                        !service.closed.load(Ordering::Acquire),
+                        ExecutionControllerFailure::Unavailable
+                    );
+                    service.journal.check(&claim)?;
+                    let run = service
+                        .engine
+                        .network(&journal::key(&claim))?
+                        .context(ExecutionControllerFailure::StaleClaim)?;
+                    let mailbox = run.mailbox(opening)?;
+                    let response = mailbox.exchange(&payload).await?;
+                    service.journal.check(&claim)?;
+                    Ok(response)
                 })
                 .await?
         })

@@ -506,6 +506,23 @@ class PythonWebSocketCampaignTests(unittest.TestCase):
         self.campaign("zero", "python-websockets")
 
 
+class LanguageBindingCampaignTests(unittest.TestCase):
+    campaign = SqlCampaignTests.campaign
+
+    def test_binding_suites_select_their_adapter_and_exact_case(self):
+        for language in ("javascript", "python"):
+            with self.subTest(language=language):
+                suite = f"{language}-bindings"
+                target, cases, _, _ = cell_groups.SUITES[suite]
+                self.assertEqual(target, "shared_bindings")
+                engines = ("javascript", "node") if language == "javascript" else ("python",)
+                self.assertEqual(cases, tuple(
+                    f"rustfs_{engine}_shared_service_bindings_survive_leader_transfer" for engine in engines))
+                features = "embed,node" if language == "javascript" else "embed"
+                self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellar-{language}", features))
+                self.campaign(suite=suite)
+
+
 class SharedTcpSocketsCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 

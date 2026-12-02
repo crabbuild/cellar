@@ -405,11 +405,26 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
         require(text(row["identity"]) and row["identity"] not in identities, "Duplicate/empty operation identity")
         identities.add(row["identity"])
         expected = row["expected"]
-        fields(expected, "outcome result_sha256 state_sha256 error_code", "expected state")
-        require(expected["outcome"] in ("committed", "observed", "refused", "unresolved")
+        interrupted = isinstance(expected, dict) and expected.get("outcome") == "interrupted"
+        outcome_fields = "outcome result_sha256 state_sha256 error_code"
+        fields(expected, outcome_fields + (" checkpoints" if interrupted else ""), "expected state")
+        require(expected["outcome"] in ("committed", "observed", "refused", "unresolved", "interrupted")
                 and matches(expected["result_sha256"], SHA) and matches(expected["state_sha256"], SHA)
                 and (expected["error_code"] is None or text(expected["error_code"]))
                 and row["observed"] == expected, "State/result or unresolved outcome mismatch")
+        # Python equates True and 1. Check the observed checkpoint count's type
+        # as well as its equality with the independently expected count.
+        if interrupted:
+            require(config["backend"] == "cell-group-raft" and scenario != "retry",
+                    "Interrupted cannot qualify this backend or the retry scenario")
+            require(expected["error_code"] == "Interrupted"
+                    and type(expected["checkpoints"]) is int and 0 < expected["checkpoints"] < 2**64
+                    and type(row["observed"]["checkpoints"]) is int,
+                    "Interrupted must name a nonzero committed checkpoint count")
+        else:
+            require(expected["error_code"] != "Interrupted", "Interrupted must record its partial commit")
+        require(expected["outcome"] != "unresolved" or scenario not in ("retry", "leader"),
+                "The scenario must settle the operation under its original identity")
         require(expected["outcome"] != "refused" or text(expected["error_code"]), "Missing typed primitive refusal")
         if symbol in entry["refusals"]:
             require(expected["outcome"] == "refused" and expected["error_code"] == entry["refusals"][symbol],
@@ -418,9 +433,10 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
                 "Duplicate committed primitive mutation")
         if expected["outcome"] == "committed":
             committed += 1
+        if expected["outcome"] == "committed" or interrupted:
             allowed = ({"quorum", "s3"} if config["minimum"] == "quorum" else {config["minimum"]})
             require(text(row["proof"]) and row["proof"] in allowed,
-                    "Primitive committed without the required durability proof")
+                    "Primitive outcome lacks the required durability proof")
         else:
             require(row["proof"] in ("none", "quorum", "s3", "fleet", "bucket", "provider"), "Unknown proof kind")
     if entry["state"] == "replicated":

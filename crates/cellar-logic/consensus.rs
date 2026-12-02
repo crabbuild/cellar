@@ -335,6 +335,12 @@ pub enum CommandFailure {
     Ambiguous {
         command: CommandId,
     },
+    /// The original invocation committed these root checkpoints. Its final
+    /// transaction will never commit, and its journaled children have settled.
+    Interrupted {
+        command: CommandId,
+        checkpoints: u64,
+    },
     CommandConflict,
     SequenceGap {
         next: u64,

@@ -345,6 +345,77 @@ impl ContainerAdapter for NativeContainerAdapter {
         self.provider.supports_sessions()
     }
 
+    fn outbound_authority(
+        &self,
+        protocol: ContainerOutboundProtocol,
+    ) -> Option<Arc<dyn ExecutionFenceAuthority>> {
+        self.provider
+            .controller
+            .supports_outbound(protocol)
+            .then(|| self.provider.controller.clone() as Arc<dyn ExecutionFenceAuthority>)
+    }
+
+    fn prepare_outbound<'a>(
+        &'a self,
+        context: &'a Context,
+        registration: ContainerOutboundRegistration,
+        _lifecycle: &'a BindingLifecycleGuard,
+    ) -> Result<PreparedContainerCall<'a>> {
+        ensure!(
+            self.provider
+                .controller
+                .supports_outbound(registration.protocol()),
+            cellar::sdk::consensus::CommandFailure::UnsupportedCapability
+        );
+        let endpoint = self.provider.controller.clone();
+        let ingress = registration.ingress();
+        let max_body = self.limits.max_body_bytes;
+        let payload = serde_json::to_vec(&super::outbound::Configuration {
+            format: 1,
+            id: registration.id(),
+            target: registration.target().to_owned(),
+        })?;
+        ensure!(
+            payload.len() <= endpoint.limits().max_payload_bytes,
+            ExecutionControllerFailure::Capacity
+        );
+        let prepared = registration.configure(
+            context,
+            payload,
+            move |claim, operation, payload| async move {
+                let opening = operation.id;
+                endpoint.clone().activate(claim.clone()).await?;
+                let outcome =
+                    ControllerProvider::submit(endpoint.clone(), claim.clone(), operation, payload)
+                        .await?;
+                match outcome {
+                    ExecutionOutcome::Completed(bytes) if bytes.is_empty() => {
+                        Ok((endpoint, claim, opening))
+                    }
+                    ExecutionOutcome::Completed(_) => {
+                        Err(ExecutionControllerFailure::UnknownOperation.into())
+                    }
+                    ExecutionOutcome::Refused | ExecutionOutcome::ExpiredBeforeSubmission => {
+                        Err(super::OperationRefused.into())
+                    }
+                }
+            },
+        )?;
+        Ok(Box::new(move || {
+            Box::pin(async move {
+                let (endpoint, claim, opening) = prepared.await?;
+                // The node domain joins this task on shutdown. Provider-side
+                // revocation wakes the poll and prevents another HTTP dispatch.
+                cellar::asyncrt::try_spawn(async move {
+                    let _ =
+                        super::outbound::bridge(endpoint, claim, opening, ingress, max_body).await;
+                })?
+                .detach();
+                Ok(ContainerReply::Done)
+            })
+        }))
+    }
+
     fn connect_port(
         &self,
         context: &Context,
