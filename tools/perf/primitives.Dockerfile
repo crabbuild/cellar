@@ -13,7 +13,7 @@ RUN --mount=type=cache,id=cellar-linux-daemon-registry,target=/usr/local/cargo/r
     --mount=type=cache,id=${TARGET_CACHE_ID},target=/src/target \
     find Cargo.toml Cargo.lock crates examples tools vendor -type f -exec touch {} + && \
     CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never \
-    cargo test -j 1 --locked --profile lab -p cellar --test native_cell_groups_primitives \
+    cargo test -j 1 --locked --profile lab -p cellar-main --test native_cell_groups_primitives \
       --no-run --message-format=json > /tmp/build.jsonl && \
     fixture=$(python3 -c 'import json; rows=[json.loads(s) for s in open("/tmp/build.jsonl")]; print(next(r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r["target"]["name"]=="native_cell_groups_primitives" and r.get("executable")))') && \
     mkdir /out && cp "$fixture" /out/cellar-perf-primitives && \

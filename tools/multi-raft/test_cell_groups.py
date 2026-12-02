@@ -47,7 +47,7 @@ class SqlCampaignTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, "")
                 self.assertEqual(argv[0], "cargo")
                 self.assertEqual(argv[argv.index("--test") + 1], target)
-                package, features = cell_groups.ADAPTER_PACKAGES.get(suite, ("cellar", None))
+                package, features = cell_groups.ADAPTER_PACKAGES.get(suite, ("cellar-main", None))
                 self.assertEqual(argv[argv.index("-p") + 1], package)
                 self.assertEqual(argv[argv.index("--features") + 1] if features else None,
                                  features)

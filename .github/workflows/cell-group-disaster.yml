@@ -43,14 +43,14 @@ jobs:
         run: rustup toolchain install 1.98.1 --profile minimal
       - name: Build the existing disaster target
         run: |
-          cargo test --locked -p cellar --all-features --test native_cell_groups_disaster --no-run
+          cargo test --locked -p cellar-main --all-features --test native_cell_groups_disaster --no-run
           # Finish compilation writeback before entering original-budget voters.
           # The test retains all of its existing file/directory syncs and limits.
           sync -f "$CARGO_TARGET_DIR"
       - name: Run the original serial disaster sequence
         # This focused Linux diagnostic supplements the full SDK matrix. It
         # retains the same tests and never retries a failed case or mutation.
-        run: cargo test --locked -p cellar --all-features --test native_cell_groups_disaster -- --test-threads=1
+        run: cargo test --locked -p cellar-main --all-features --test native_cell_groups_disaster -- --test-threads=1
       - name: Preserve structured transition observations
         if: always()
         uses: actions/upload-artifact@v6

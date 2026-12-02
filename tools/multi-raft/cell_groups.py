@@ -1470,7 +1470,7 @@ def main():
             record["test_profile"] = {key: env[key] for key in (
                 "CARGO_PROFILE_TEST_OPT_LEVEL", "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
                 "CARGO_PROFILE_TEST_OVERFLOW_CHECKS", "CARGO_PROFILE_TEST_DEBUG")}
-        package, features = ADAPTER_PACKAGES.get(args.suite, ("cellar", None))
+        package, features = ADAPTER_PACKAGES.get(args.suite, ("cellar-main", None))
         cargo = ["cargo", "+1.98.1", "test", "-p", package,
                  *(["--features", features] if features else []),
                  "--locked", "--test", target, "--"]

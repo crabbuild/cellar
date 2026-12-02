@@ -12,7 +12,7 @@ ARG CELLAR_COMMIT=development
 ENV CELLAR_COMMIT=$CELLAR_COMMIT CARGO_BUILD_JOBS=2 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++
 RUN --mount=type=cache,id=cellar-cloudflare-counter-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cellar-cloudflare-counter-linux-target,target=/src/target \
-    cargo build --locked --profile lab --target x86_64-unknown-linux-gnu -p cellar --bin cellar-cloudflare-counter && mkdir /out && cp target/x86_64-unknown-linux-gnu/lab/cellar-cloudflare-counter /out/
+    cargo build --locked --profile lab --target x86_64-unknown-linux-gnu -p cellar-main --bin cellar-cloudflare-counter && mkdir /out && cp target/x86_64-unknown-linux-gnu/lab/cellar-cloudflare-counter /out/
 FROM debian:bookworm-slim
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/cellar-cloudflare-counter /usr/local/bin/

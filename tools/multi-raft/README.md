@@ -282,7 +282,7 @@ standard error beside it. It then checks every cell with `check-run
 
 ```sh
 cargo build --locked -p cellar-primitive-coverage --bin cellar-primitive-coverage
-cargo build --locked -p cellar --bin cellar --test native_cell_groups_primitives
+cargo build --locked -p cellar-main --bin cellar --test native_cell_groups_primitives
 python3 tools/multi-raft/primitive_runner.py run --platform development \
   --entry sql-binding --scenario retry \
   --report /absolute/report --private /absolute/private \
@@ -1643,8 +1643,8 @@ Phase-by-phase crash, full effect continuity, remote closure after all local
 copies are erased, and complete retirement acceptance remain explicit gates.
 
 ```sh
-cargo +1.98.1 test -p cellar --test native_cell_groups_transitions --locked -- --list
-cargo +1.98.1 test -p cellar --test native_cell_groups_transitions --locked \
+cargo +1.98.1 test -p cellar-main --test native_cell_groups_transitions --locked -- --list
+cargo +1.98.1 test -p cellar-main --test native_cell_groups_transitions --locked \
   -- child_requires_install_and_publication --exact --test-threads=1
 python3 tools/multi-raft/cell_groups.py --suite managed-transition \
   --backend /tmp/cellar-raft-local-001 \

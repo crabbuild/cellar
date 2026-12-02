@@ -148,8 +148,8 @@ For native compilation and Clippy, select a checkout-specific target directory
 as required by the repository's `AGENTS.md`:
 
 ```sh
-cargo check --locked -p cellar --bin cellar-cloudflare-counter
-cargo clippy --locked -p cellar --bin cellar-cloudflare-counter -- -D warnings
+cargo check --locked -p cellar-main --bin cellar-cloudflare-counter
+cargo clippy --locked -p cellar-main --bin cellar-cloudflare-counter -- -D warnings
 ```
 
 Deleting browser measurements does not reset durable state. Reset changes the

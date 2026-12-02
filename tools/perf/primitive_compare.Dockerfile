@@ -11,7 +11,7 @@ COPY tools ./tools
 RUN --mount=type=cache,id=cellar-linux-daemon-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=${TARGET_CACHE_ID},target=/src/target \
     find Cargo.toml Cargo.lock crates examples tools vendor -type f -exec touch {} + && \
-    CARGO_INCREMENTAL=0 cargo build -j 1 --locked --profile lab -p cellar \
+    CARGO_INCREMENTAL=0 cargo build -j 1 --locked --profile lab -p cellar-main \
         --bin cellar-perf-raft --bin cellar-perf-baseline && \
     mkdir /out && cp target/lab/cellar-perf-raft target/lab/cellar-perf-baseline /out/ && \
     cp tools/perf/primitive_load.py /out/ && \

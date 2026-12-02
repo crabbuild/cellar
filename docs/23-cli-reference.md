@@ -53,7 +53,7 @@ CLI; use the actual binary's help for the full command.
 When running from source, prefix commands with:
 
 ```sh
-cargo run -p cellar --bin cellar --locked --
+cargo run -p cellar-main --bin cellar --locked --
 ```
 
 Follow the [repository build rules](../AGENTS.md#build-and-validation). Native

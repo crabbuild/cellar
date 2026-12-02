@@ -18,7 +18,7 @@ development machine, follow the [repository build rules](../AGENTS.md#build-and-
 so that checkouts share dependency builds:
 
 ```sh
-cargo run -p cellar --bin cellar --locked -- \
+cargo run -p cellar-main --bin cellar --locked -- \
   dev examples/native-counter/project.json
 ```
 
@@ -64,7 +64,7 @@ mutations to retrying clients.
 ## Build a package
 
 ```sh
-cargo run -p cellar --bin cellar --locked -- \
+cargo run -p cellar-main --bin cellar --locked -- \
   build examples/native-counter/project.json --output counter-package
 ```
 

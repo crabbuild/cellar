@@ -726,9 +726,9 @@ committed entries and applied manifests select the same batch.
 ```sh
 python3 tools/perf/raft_run.py --profile tools/perf/raft_profiles.json \
   --profile-name q1-capacity-plan --capacity-only
-cargo test --locked -p cellar --test native_cell_groups_execution many_groups_mixed_roles
-cargo test --locked -p cellar --test native_cell_groups_execution hot_group_fairness
-cargo test --locked -p cellar --test native_cell_groups_storage cross_group_batch_crash
+cargo test --locked -p cellar-main --test native_cell_groups_execution many_groups_mixed_roles
+cargo test --locked -p cellar-main --test native_cell_groups_execution hot_group_fairness
+cargo test --locked -p cellar-main --test native_cell_groups_storage cross_group_batch_crash
 python3 -m unittest discover -s tools/perf -p test_raft_run.py
 ```
 

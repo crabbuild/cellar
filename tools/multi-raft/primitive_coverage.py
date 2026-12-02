@@ -69,7 +69,7 @@ RUSTDOC_FLAGS = ("-Zunstable-options", "--output-format", "json", "--document-hi
 # unify as in an application build of those packages.
 EXPORT_MODES = {"native": (), "native-no-default": ("--no-default-features",), "mixed": ("--all-features",)}
 # Audited roots and the workspace crates whose items they re-export.
-EXPORT_CRATES = {"cellar": "cellar", "cellar_container": "cellar-container", "cellar_native": "cellar-native",
+EXPORT_CRATES = {"cellar": "cellar-main", "cellar_container": "cellar-container", "cellar_native": "cellar-native",
                  "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx"}
 EXPORT_ROOTS = (("cellar::sdk", "cellar", ("sdk",)), ("cellar_container", "cellar_container", ()))
 TYPE_KINDS = {"struct", "enum", "union", "trait"}

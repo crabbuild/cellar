@@ -21,9 +21,9 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/regi
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never \
       CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 \
       CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=1 && \
-    (cargo build -j "${BUILD_JOBS}" --locked -p cellar -p cellar-primitive-coverage \
+    (cargo build -j "${BUILD_JOBS}" --locked -p cellar-main -p cellar-primitive-coverage \
         --bin cellar --bin cellar-primitive-coverage >/tmp/build.log 2>&1 && \
-      cargo test -j "${BUILD_JOBS}" --locked -p cellar --test native_cell_groups_primitives --no-run \
+      cargo test -j "${BUILD_JOBS}" --locked -p cellar-main --test native_cell_groups_primitives --no-run \
         >>/tmp/build.log 2>&1 \
       || (cat /tmp/build.log && exit 1)) && \
     test_executable=$(sed -n 's/^ *Executable tests\/native_cell_groups_primitives.rs (\(.*\))$/\1/p' /tmp/build.log) && \
