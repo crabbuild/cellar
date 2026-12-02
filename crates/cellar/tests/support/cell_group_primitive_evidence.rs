@@ -349,11 +349,23 @@ struct Group {
     replacement: Option<Replacement>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(super) struct ClockCut {
+    pub offset_before_ms: i64,
+    pub offset_after_ms: i64,
+    pub wall_before_ms: i64,
+    pub wall_after_ms: i64,
+    pub mono_before_ms: u64,
+    pub mono_after_ms: u64,
+}
+
 #[derive(Debug, Serialize)]
 struct Event {
     sequence: u64,
     kind: String,
     subjects: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock: Option<ClockCut>,
 }
 
 #[derive(Serialize)]
@@ -621,6 +633,15 @@ impl Evidence {
 
     /// Append one fault the run actually caused or observed, in order.
     pub fn event(&mut self, kind: &str, subjects: &[&str]) -> Result<()> {
+        self.event_with_clock(kind, subjects, None)
+    }
+
+    pub(super) fn event_with_clock(
+        &mut self,
+        kind: &str,
+        subjects: &[&str],
+        clock: Option<ClockCut>,
+    ) -> Result<()> {
         ensure!(!subjects.is_empty(), "fault event without subjects");
         self.events.push(Event {
             sequence: self.events.len() as u64 + 1,
@@ -629,6 +650,7 @@ impl Evidence {
                 .iter()
                 .map(|subject| (*subject).to_owned())
                 .collect(),
+            clock,
         });
         Ok(())
     }

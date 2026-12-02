@@ -81,6 +81,7 @@ struct Fault {
     path: Option<Path>,
     kind: &'static str,
     subjects: Vec<String>,
+    clock: Option<evidence::ClockCut>,
 }
 
 impl Faults {
@@ -89,6 +90,7 @@ impl Faults {
             path: Some(path),
             kind,
             subjects: vec![subject.to_owned()],
+            clock: None,
         });
     }
 
@@ -97,6 +99,21 @@ impl Faults {
             path: None,
             kind,
             subjects: subjects.iter().map(|slot| slot.process.clone()).collect(),
+            clock: None,
+        });
+    }
+
+    pub(super) fn clock(&mut self, slot: &Slot, cut: evidence::ClockCut) {
+        let kind = if cut.offset_after_ms > cut.offset_before_ms {
+            "clock-forward"
+        } else {
+            "clock-backward"
+        };
+        self.events.push(Fault {
+            path: None,
+            kind,
+            subjects: vec![slot.process.clone()],
+            clock: Some(cut),
         });
     }
 }
@@ -117,6 +134,15 @@ pub trait FamilyDriver: Send {
         deployment: &'a Deployment,
         faults: &'a mut Faults,
     ) -> BoxFuture<'a, Result<()>>;
+
+    fn clock<'a>(
+        &'a mut self,
+        _plan: &'a evidence::Plan,
+        _deployment: &'a Deployment,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { anyhow::bail!("this family has no durable clock driver") })
+    }
 
     /// The records for one cell's public path.
     fn records(&mut self, path: Path) -> Result<Vec<Record>>;
@@ -390,12 +416,12 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     );
     let scenario = execution.cells()[0].context().scenario.clone();
     ensure!(
-        matches!(scenario.as_str(), "retry" | "leader")
+        matches!(scenario.as_str(), "retry" | "leader" | "clock")
             && execution
                 .cells()
                 .iter()
                 .all(|cell| cell.context().scenario == scenario),
-        "expected a single retry or leader scenario"
+        "expected a single deployed scenario"
     );
     drivers.retain(|driver| {
         driver
@@ -419,6 +445,13 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     phase(&mut drivers, Phase::Baseline, &deployment, &mut faults).await?;
     let replacements = if leader {
         primitive_leader::run(execution.plan(), &deployment, &mut drivers, &mut faults).await?
+    } else if scenario == "clock" {
+        for driver in &mut drivers {
+            driver
+                .clock(execution.plan(), &deployment, &mut faults)
+                .await?;
+        }
+        Vec::new()
     } else {
         phase(
             &mut drivers,
@@ -451,7 +484,7 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
             .filter(|event| event.path.is_none_or(|other| other == path))
         {
             let subjects: Vec<_> = event.subjects.iter().map(String::as_str).collect();
-            cell.event(event.kind, &subjects)?;
+            cell.event_with_clock(event.kind, &subjects, event.clock)?;
         }
         let entry = cell.context().entry.clone();
         let driver = drivers

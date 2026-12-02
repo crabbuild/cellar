@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[path = "cell_group_primitive_kv_clock.rs"]
+mod clock;
+
 const ENTRY: &str = "kv-binding";
 const TTL: u64 = 600;
 const TEXT: &str = r#"{"title":"durable"}"#;
@@ -590,6 +593,15 @@ impl FamilyDriver for KvBinding {
             }
             Ok(())
         })
+    }
+
+    fn clock<'a>(
+        &'a mut self,
+        plan: &'a super::evidence::Plan,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(clock::exercise(plan, deployment, faults, &mut self.records))
     }
 
     fn records(&mut self, path: Path) -> Result<Vec<Record>> {

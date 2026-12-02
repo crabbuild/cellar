@@ -460,9 +460,10 @@ durability minima.
    existing provisioning deadline. Campaign verification under load and
    initial catalog provisioning reconciliation remain open. See the runner's
    [development status](primitive-runner.md#development-status).
-3. The runner, the only path that produces evidence: #271's Docker campaign
-   evidence, then increment 4 (SQL and KV under `retry` and `leader`) and
-   increment 5 (each family's scenarios).
+3. The runner produces the evidence. The first constrained lane passed all 48
+   SQL binding `retry` cells at `313acc57b`. Increment 4 still needs constrained
+   KV `retry` and SQL/KV `leader` results. Increment 5 carries the same checks
+   into the other families. See the [SQL campaign](primitive-runner.md#constrained-sql-retry-matrix).
 4. The three P0 native failures, all inside these families: EventStream
    initial activation, Axum SQL managed startup and the loaded public SQL read.
 
@@ -565,6 +566,13 @@ durability minima.
 
 **Cases shared across families:**
 
+- 2, 3, 21 and 22 need a public Storage, SQL and KV run that proves the real
+  shared activation, group history and output boundary. Hold a nested
+  transaction after its first private write, transfer leadership, and verify
+  that no partial state is visible and the old continuation cannot settle.
+- 7 needs alarms and cron to preserve the same occurrence identity after
+  leader failure, parked wake and retained restart. Cancellation and rearming
+  must fence completions from earlier schedule generations.
 - 24: after a kill, or park and wake, pending work resumes without client
   traffic.
 - 28: every receipt kind keeps its documented retention through pruning,
@@ -573,33 +581,49 @@ durability minima.
 - 29: every framework schema is inventoried. Each change either has a
   supported path with pending queues, steps, streams and cleanup, or is refused
   before activation.
-- 30 has a tooling gap:
-  - Embedded nodes can inject a UTC clock through `NodeServices::wall_clock`
-    for development controls. The runner's [faults](primitive-runner.md#faults)
-    have no per-voter clock control or journal entry.
-  - Containers share the VM's wall clock, and Linux time namespaces do not
-    cover `CLOCK_REALTIME`. Skewing one voter's clock needs either a time shim
-    in the voter image or one VM per voter.
-  - Suspension is simpler: `docker pause` works, and the Docker event journal
-    records it.
+- 30 requires separate timer oracles for KV TTL, Queue leases and delay,
+  Workflow sleeps and retries, and cron. The test-only Docker image can shift
+  an individual voter's wall clock while its monotonic clock advances. The
+  runner verifies the offset readback and suspension journal. The KV driver
+  checks the original TTL and SDK receipt after a leader transfer, then waits
+  for expiry without KV traffic and reads after a backward clock step. The
+  constrained KV clock run and the other timer drivers remain open. See the
+  runner's [faults](primitive-runner.md#faults).
 
 **Order:**
 
-1. Clear the four prerequisites.
-2. SQL and KV through runner increment 4. This sets the pattern for every
-   family driver.
-3. Queue, the most mature, then EventStream, then Workflow, which needs the
-   owner for case 23.
-4. Filesystem and payload GC, after its design is reviewed.
-5. Add clock faults to the runner before any family claims case 30.
+1. Reproduce the managed extent/S3 KV baseline deadline in the constrained
+   runner. Separate enrollment, payload pinning, archive proof and the
+   independent read in the retained trace. Complete KV `retry`, then SQL and
+   KV `leader` across both groups, including replacement and retained restart.
+2. Prove unfinished parent and child identity after a lost child reply and
+   owner failure on RustFS. Establish the exact replay or proved `Interrupted`
+   outcome before porting provider-step failure to the Workflow driver.
+3. Port Queue and then EventStream to their exact runner cases. Reuse the
+   before/after-horizon oracle for Queue transfer, inbox and stream-ack receipts.
+   Queue must settle each original batch member after lost DLQ replies.
+   EventStream must preserve original event bytes and fence stale generations
+   after pruning. Keep EventStream's cold activation budget in the gate.
+4. Finish the KV revision and clock cases, then reuse the per-voter clock
+   schedule for Queue, Workflow and cron. Qualify Workflow cancellation during
+   compensation and startup with compatible or refused changes while work is
+   pending.
+5. Run shared-backend filesystem conformance and the three typed sync outcomes.
+   For payload GC, prove that an older retained cut restores its exact bytes
+   and that recovery refuses when required content is missing. Cover preserved
+   readers, transfers and uploads before proving reclamation.
+6. Review the compiled export inventory alongside the driver work. Its 20
+   entries still leave 2,795 exports unclassified. Formal admission requires
+   passing coverage and scope review on the same source and binaries.
 
 **Open decisions for the user:**
 
-1. Clock faults: a time shim in the voter image, or one VM per voter.
-2. Queue `max_concurrency`: shared groups run one callback at a time per
+1. Clock faults. Choose whether formal qualification uses the test-only
+   voter-image shim or one VM per voter.
+2. Queue `max_concurrency`. Shared groups run one callback at a time per
    broker per node. Either build real concurrency, or record that ceiling as
    the supported contract. CG-16 forbids narrowing support without saying so.
-3. Deployment changes: for each family, which schema and deployment changes
+3. Deployment changes. For each family, which schema and deployment changes
    are supported, and which are refused before activation (case 29).
 
 ### User decisions

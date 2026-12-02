@@ -21,26 +21,26 @@ const RECOVERED: &[usize] = &[SURVIVOR, FOLLOWER, JOINED];
 const OBSERVE: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Deserialize)]
-struct Group {
+pub(super) struct Group {
     namespace: String,
     group: String,
     incarnation: String,
-    member: usize,
+    pub(super) member: usize,
     leader: Option<usize>,
-    term: u64,
+    pub(super) term: u64,
     ready: bool,
-    applied: u64,
+    pub(super) applied: u64,
     committed: u64,
     cells: u64,
 }
 
 impl Group {
-    fn history(&self) -> (&str, &str, &str) {
+    pub(super) fn history(&self) -> (&str, &str, &str) {
         (&self.namespace, &self.group, &self.incarnation)
     }
 }
 
-async fn view(deployment: &Deployment, slot: usize, namespace: &str) -> Result<Group> {
+pub(super) async fn view(deployment: &Deployment, slot: usize, namespace: &str) -> Result<Group> {
     let (status, body) = deployment
         .get(&format!(
             "{}/{namespace}",
@@ -56,7 +56,7 @@ async fn view(deployment: &Deployment, slot: usize, namespace: &str) -> Result<G
     Ok(group)
 }
 
-async fn settled(
+pub(super) async fn settled(
     deployment: &Deployment,
     slots: &[usize],
     namespace: &str,
@@ -93,7 +93,7 @@ async fn settled(
     }
 }
 
-async fn select_leader(
+pub(super) async fn select_leader(
     deployment: &Deployment,
     slots: &[usize],
     namespace: &str,

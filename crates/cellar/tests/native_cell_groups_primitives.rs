@@ -357,6 +357,16 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
     .await
 }
 
+/// CG-17 case 30 currently exercises the public KV timer in the runner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitives_clock_discontinuities_and_timer_generations() -> Result<()> {
+    primitive_driver::run_case(
+        "primitives_clock_discontinuities_and_timer_generations",
+        vec![Box::new(primitive_kv::KvBinding::default())],
+    )
+    .await
+}
+
 /// CG-17 case 14 currently delivers the managed SQL and KV leader slice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {

@@ -207,7 +207,9 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     slots, initial = SLOTS[planned["scenario"]]
     managed_leader = (planned["scenario"] == "leader" and planned["deployment"]["namespace"] == "managed"
                       and planned["entry"] in {"sql-binding", "kv-binding"})
-    require((planned["scenario"] == "retry" and slots == initial) or managed_leader,
+    kv_clock = (planned["scenario"] == "clock" and planned["entry"] == "kv-binding"
+                and platform.name == "docker")
+    require((planned["scenario"] == "retry" and slots == initial) or managed_leader or kv_clock,
             f"No deployed driver for {planned['name']}")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
