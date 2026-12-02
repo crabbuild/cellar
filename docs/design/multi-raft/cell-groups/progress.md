@@ -34,7 +34,7 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ### CG-17 shared-group TCP sockets, auxiliary increment 4
 
-Source: branch `claude/cg17-tcp-sockets` at `bfd0dac28`: the increment's commit
+Source: [#270](https://github.com/crabbuild/cellar/pull/270) at `bfd0dac28`: the increment's commit
 `3a79010a5`, a merge of main `fdd0ba897` (#262 to #264, #266 and #267) and a
 follow-up that ties the socket seam to the accepted
 [port session design](container-port-sessions.md#dialed-and-tcp-variants).

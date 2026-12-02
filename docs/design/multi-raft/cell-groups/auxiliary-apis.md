@@ -14,6 +14,9 @@ Increment 2, abort timers and streams, is delivered in
 Increment 3, the Worker Loader, is delivered in
 [#263](https://github.com/crabbuild/cellar/pull/263); see its
 [checkpoint](progress.md#cg-17-shared-group-worker-loader-auxiliary-increment-3).
+Increment 4, TCP sockets, is delivered in
+[#270](https://github.com/crabbuild/cellar/pull/270); see its
+[checkpoint](progress.md#cg-17-shared-group-tcp-sockets-auxiliary-increment-4).
 No increment qualifies the formal case or any complete primitive family.
 Ordinary Fleet behavior is unchanged.
 
