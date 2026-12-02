@@ -84,6 +84,17 @@
         "owner-revoked",
         "request-cancelled"
       ]
+    },
+    "clock": {
+      "case": "primitives_clock_discontinuities_and_timer_generations",
+      "faults": [
+        "clock-backward",
+        "clock-forward",
+        "clock-leader-changed",
+        "process-resumed",
+        "process-suspended",
+        "timer-recovered"
+      ]
     }
   }
 }

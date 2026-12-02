@@ -26,7 +26,7 @@ class PlanningTests(unittest.TestCase):
         executions = runner.plan(self.inventory)
         cells = sum(len(execution["cells"]) for execution in executions)
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
-        self.assertEqual(len(executions), 1952)
+        self.assertEqual(len(executions), 2016)
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
 
     def test_first_sql_slice_is_sixteen_executions_managed_first(self):
@@ -76,6 +76,18 @@ class PlanningTests(unittest.TestCase):
             (report / "executions" / first).mkdir(parents=True)
             self.assertEqual((first, runner.execution_id(report, "sql-binding-retry-mmq1")),
                              ("sql-binding-retry-mmq1-1", "sql-binding-retry-mmq1-2"))
+
+
+    def test_clock_case_plans_all_four_timer_families_and_their_public_paths(self):
+        executions = runner.plan(runner.load_inventory(), scenarios=["clock"])
+        self.assertEqual(len(executions), 64)
+        self.assertEqual({e["entry"] for e in executions}, {"alarms-cron", "kv-binding", "queue", "workflow"})
+        for execution in executions:
+            self.assertEqual(execution["case"], "primitives_clock_discontinuities_and_timer_generations")
+            self.assertEqual({c["configuration"]["path"] for c in execution["cells"]}, {"sdk", "native", "axum"})
+            self.assertTrue(runner.voter_deployment(execution)["clock_control"])
+        retry, = runner.plan(runner.load_inventory(), entries=["sql-binding"], scenarios=["retry"])[:1]
+        self.assertNotIn("clock_control", runner.voter_deployment(retry))
 
 
 class PlanWriterTests(unittest.TestCase):
@@ -271,7 +283,7 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(commands[-2:], [["nodes", "qualify", standby], ["nodes", "activate", standby]])
 
     def test_kv_execution_provisions_the_kv_namespace(self):
-        planned = {"entry": "kv-binding", "deployment": {"image": "extents", "minimum": "s3"}}
+        planned = {"entry": "kv-binding", "scenario": "retry", "deployment": {"image": "extents", "minimum": "s3"}}
         deployment = runner.voter_deployment(planned)
         self.assertNotIn("target", planned["deployment"])
         target = deployment["target"]

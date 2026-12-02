@@ -21,7 +21,7 @@ use axum::{
 use cellar::sdk::consensus::*;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq as _;
 
 pub struct Ingress {
@@ -36,6 +36,7 @@ pub struct Ingress {
     standby: bool,
     namespaces: [Namespace; 2],
     deployment: Value,
+    started_at: Instant,
 }
 
 type Reply = (StatusCode, Json<Value>);
@@ -61,6 +62,7 @@ impl Ingress {
             slot: config.slot,
             standby: config.is_standby(),
             namespaces: config.target.namespaces(),
+            started_at: Instant::now(),
             deployment: json!({
                 "mode": match config.mode {
                     crate::configuration::Mode::Managed => "managed",
@@ -494,11 +496,34 @@ async fn capacity(
     }
 }
 
+async fn observe_clock(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Ok(wall) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "invalid realtime clock",
+            false,
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "slot": ingress.slot,
+            "node": hex::encode(ingress.node.bytes()),
+            "wall_ms": wall.as_millis(),
+            "monotonic_ms": ingress.started_at.elapsed().as_millis(),
+        })),
+    )
+}
+
 pub fn router(ingress: Arc<Ingress>) -> Router {
     Router::new()
         .route("/sdk/{cell}/{operation}", post(command))
         .route("/enroll/{cell}", post(enroll))
         .route("/observe", get(observe))
+        .route("/observe-clock", get(observe_clock))
         .route("/observe/{namespace}", get(observe_namespace))
         .route("/membership/{namespace}", get(membership))
         .route("/transfer/{namespace}", post(transfer))

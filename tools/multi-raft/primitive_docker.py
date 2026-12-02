@@ -174,6 +174,7 @@ class Docker:
         self.private.mkdir(parents=True)
         self.voters, self.containers, self.restarts, self.events = [], {}, {}, None
         self.operator = None
+        self.clock_events = []
         self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
         self.labels = ["--label", f"{LABEL}={ident}"]
@@ -428,16 +429,23 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
             clock = voter.get("clock_directory")
             require(clock is not None, f"Slot {slot} has no planned clock control")
             offset = clock_offset(offset_ms)
+            require(len(self.clock_events) < 256, "Clock action budget exhausted")
             observed = self.lab.run(f'''set -eu
 cd {shlex.quote(clock)}
+cat offset-ms
 pending=$(mktemp offset.XXXXXX)
 trap 'rm -f -- "$pending"' EXIT
 printf '%s\n' {offset} > "$pending"
 chmod 444 "$pending"
 mv -f -- "$pending" offset-ms
 cat offset-ms
-''', timeout=15).strip()
-            require(observed == str(offset), f"Slot {slot} clock offset did not confirm")
+''', timeout=15).splitlines()
+            require(len(observed) == 2 and observed[1] == str(offset), f"Slot {slot} clock offset did not confirm")
+            before = clock_offset(int(observed[0]))
+            self.clock_events.append({
+                "Type": "runner-clock", "Action": "offset",
+                "Actor": {"ID": process, "Attributes": {"before": str(before), "after": str(offset)}},
+            })
             return {"process": process, "offset_ms": offset}
         require(offset_ms is None, "Only a clock action can set an offset")
         if action == "start":
@@ -581,6 +589,12 @@ cat offset-ms
             time.sleep(2)
             self.events.terminate()
             self.events.wait(30)
+            if self.clock_events:
+                # Runner readbacks have a distinct type and retain their own
+                # order. They do not impersonate events from the Docker daemon.
+                with self.journal_path.open("a", encoding="utf-8") as journal:
+                    for event in self.clock_events:
+                        journal.write(json.dumps(event) + "\n")
         if failures:
             results["teardown"] = failures
         return results

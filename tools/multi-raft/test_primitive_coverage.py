@@ -35,8 +35,14 @@ def replacement_cuts(group, removed, joining):
     }
 
 
+def clock_cut(before, after):
+    return {"offset_before_ms": before, "offset_after_ms": after,
+            "wall_before_ms": 25_000 + before, "wall_after_ms": 25_100 + after,
+            "mono_before_ms": 1000, "mono_after_ms": 1100}
+
+
 def fault_kinds(faults):
-    return sorted(faults, key=lambda kind: (kind == "retained-restart", kind))
+    return sorted(faults, key=lambda kind: (kind in {"retained-restart", "process-resumed"}, kind))
 
 
 class CoverageTests(unittest.TestCase):
@@ -90,6 +96,11 @@ class CoverageTests(unittest.TestCase):
                     "retained-restart": [process_ids[3]],
                 }.get(kind, process_ids)} for number, kind in enumerate(fault_kinds(faults), 1)],
             }
+            if scenario == "clock":
+                for event in observations["events"]:
+                    if event["kind"] in coverage.CLOCK_DIRECTIONS:
+                        event["subjects"] = process_ids[:1]
+                        event["clock"] = clock_cut(0, -200) if event["kind"] == "clock-backward" else clock_cut(-200, 0)
             if "voter-replaced" in faults:
                 for group in observations["groups"]:
                     group["voters"] = process_ids[:3]
@@ -111,7 +122,11 @@ class CoverageTests(unittest.TestCase):
             events = [docker_event("container", "create", process_ids[0])]
             for event in observations["events"]:
                 kind = event["kind"]
-                if kind in coverage.RUSTFS_RULES:
+                if kind in coverage.CLOCK_DIRECTIONS:
+                    events.append(docker_event("runner-clock", "offset", event["subjects"][0],
+                                               before=str(event["clock"]["offset_before_ms"]),
+                                               after=str(event["clock"]["offset_after_ms"])))
+                elif kind in coverage.RUSTFS_RULES:
                     events.append(docker_event("container", coverage.RUSTFS_RULES[kind], "9" * 64,
                                                **{coverage.ROLE_LABEL: "rustfs"}))
                 elif kind in coverage.JOURNAL_RULES:
@@ -892,6 +907,22 @@ class RunCheckTests(unittest.TestCase):
         events.pop()
         with self.assertRaisesRegex(coverage.CoverageError, "suspension has no matching resume"):
             self.check()
+
+    def test_voter_clock_jump_requires_matching_samples_and_runner_readback(self):
+        first, second = [p["id"] for p in self.observations["processes"][:2]]
+        event = {"sequence": self.observations["events"][-1]["sequence"] + 1,
+                 "kind": "clock-forward", "subjects": [first], "clock": clock_cut(-200, 150)}
+        self.observations["events"].append(event)
+        self.journal.append(self.event("runner-clock", "offset", first, before="-200", after="150"))
+        self.check()
+        event["clock"]["wall_after_ms"] -= 350
+        with self.assertRaisesRegex(coverage.CoverageError, "prove the requested jump"):
+            self.check()
+        event["clock"] = clock_cut(-200, 150)
+        for subject, after in ((second, "150"), (first, "151")):
+            self.journal[-1] = self.event("runner-clock", "offset", subject, before="-200", after=after)
+            with self.assertRaisesRegex(coverage.CoverageError, "lacks clock-forward offset readback"):
+                self.check()
 
     def test_journal_must_keep_the_observed_fault_order(self):
         # Docker started the voter before it was killed, so the observed

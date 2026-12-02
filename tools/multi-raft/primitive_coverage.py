@@ -31,6 +31,8 @@ DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
 FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
             "filesystem", "payload", "http-rpc", "websocket", "container", "other"}
 STATEFUL_FAMILIES = FAMILIES - {"http-rpc", "websocket", "other"}
+CLOCK_ENTRIES = {"kv-binding", "queue", "workflow", "alarms-cron"}
+CLOCK_DIRECTIONS = {"clock-forward", "clock-backward"}
 FEATURES = ("native", "native-no-default", "python", "javascript", "mixed")
 AXES = {"image": ["materialized", "extents"], "namespace": ["managed", "unmanaged"],
         "minimum": ["quorum", "s3"], "occupancy": [1, 2]}
@@ -46,6 +48,9 @@ SCENARIOS = {
                  {"old-writers-fenced", "voter-disk-erased", "fresh-incarnation", "fresh-quorum", "old-token-refused"}),
     "shutdown": ("primitives_cancellation_capacity_and_joined_shutdown",
                  {"request-cancelled", "capacity-refused", "owner-revoked", "joined-close", "obligations-resumed"}),
+    "clock": ("primitives_clock_discontinuities_and_timer_generations",
+              {"clock-forward", "clock-backward", "clock-leader-changed",
+               "process-suspended", "process-resumed", "timer-recovered"}),
 }
 ROLES = {"application", "voter", "cli", "test"}
 # Only constrained Docker voters are evidence. Development runs execute the same
@@ -267,6 +272,8 @@ def cells(inventory):
         state = entry["state"]
         scenarios = tuple(SCENARIOS) if state == "replicated" else (
             ("retry", "leader", "movement", "shutdown") if state == "ephemeral" else ("retry",))
+        if entry["id"] not in CLOCK_ENTRIES:
+            scenarios = tuple(scenario for scenario in scenarios if scenario != "clock")
         for scenario, image, namespace, minimum, occupancy, path in itertools.product(
                 scenarios, AXES["image"], AXES["namespace"], AXES["minimum"], AXES["occupancy"], entry["paths"]):
             config = {"backend": "cell-group-raft", "feature": "native", "image": image, "namespace": namespace,
@@ -360,6 +367,24 @@ def check_replacement(group, processes, replacements, restarts):
     return removed, joining
 
 
+def check_clock_cut(event, voters):
+    cut = event["clock"]
+    fields(cut, "offset_before_ms offset_after_ms wall_before_ms wall_after_ms mono_before_ms mono_after_ms",
+           "voter clock cut")
+    require(all(type(number) is int for number in cut.values())
+            and all(abs(cut[field]) <= 86_400_000 for field in ("offset_before_ms", "offset_after_ms"))
+            and cut["wall_before_ms"] > 0 and cut["wall_after_ms"] > 0
+            and 0 <= cut["mono_before_ms"] <= cut["mono_after_ms"]
+            and len(event["subjects"]) == 1 and event["subjects"][0] in voters,
+            "Invalid voter clock sample or process")
+    offset = cut["offset_after_ms"] - cut["offset_before_ms"]
+    elapsed = cut["mono_after_ms"] - cut["mono_before_ms"]
+    wall_delta = cut["wall_after_ms"] - cut["wall_before_ms"]
+    require(abs(offset) >= 50 and (offset > 0) == (event["kind"] == "clock-forward")
+            and abs(wall_delta - elapsed - offset) <= 30,
+            "Clock samples do not prove the requested jump relative to monotonic time")
+
+
 def check_observations(observation, config, binaries, revision, case, faults, development=False):
     fields(observation, "format platform source_revision case configuration binaries groups processes events",
            "physical observations")
@@ -403,12 +428,15 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     suspended = set()
     previous = 0
     for event in events:
-        fields(event, "sequence kind subjects", "fault event")
+        is_clock = isinstance(event, dict) and isinstance(event.get("kind"), str) and event["kind"] in CLOCK_DIRECTIONS
+        fields(event, "sequence kind subjects clock" if is_clock else "sequence kind subjects", "fault event")
         require(type(event["sequence"]) is int and event["sequence"] > previous
                 and matches(event["kind"], ID), "Invalid or unordered fault event")
         previous = event["sequence"]
         subjects = unique(array(event["subjects"], 1024, "fault subjects"), "fault subject")
         require(all(text(subject) for subject in subjects), "Empty fault subject")
+        if is_clock:
+            check_clock_cut(event, voters)
         if event["kind"] in ("leader-killed", "voter-disk-erased", "old-writers-fenced"):
             require(subjects <= voters, "Fault targets an unobserved voter process")
         if event["kind"] == "voter-replaced":
@@ -635,9 +663,20 @@ def journal_match(entries, start, steps, subject=None):
 def check_journal(entries, observation):
     """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
     voters = {process["id"] for process in observation["processes"]}
-    cursor = 0
+    cursor = clock_cursor = 0
     for event in observation["events"]:
         kind = event["kind"]
+        if kind in CLOCK_DIRECTIONS:
+            subject, = event["subjects"]
+            before = str(event["clock"]["offset_before_ms"])
+            after = str(event["clock"]["offset_after_ms"])
+            end = next((index + 1 for index in range(clock_cursor, len(entries))
+                        if entries[index][:3] == ("runner-clock", "offset", subject)
+                        and entries[index][3].get("before") == before
+                        and entries[index][3].get("after") == after), None)
+            require(end is not None, f"Runner journal lacks {kind} offset readback for the selected voter")
+            clock_cursor = end
+            continue
         if kind in RUSTFS_RULES:
             end = journal_match(entries, cursor, (("container", RUSTFS_RULES[kind], None, None),))
             require(end is not None, f"Docker journal lacks {kind} after the preceding fault")

@@ -25,7 +25,7 @@ cell's entry. The producer has the following components.
   deployment axes: backend, feature, image and namespace mode. They may differ in
   entry, minimum, occupancy and path. The default batch is one entry, minimum and
   occupancy across all of that entry's public paths. The current inventory
-  produces 1,952 executions for 5,184 cells.
+  produces 2,016 executions for 5,376 cells.
 - **Physical facts.** The runner creates every process slot a scenario needs
   before the test starts. It starts the initial voters, checks their effective
   limits and provisions the deployment. Every process identity therefore exists
@@ -102,7 +102,7 @@ result. Batching therefore trades isolation for fewer deployments:
 
 | Cells batched into one execution | Executions | Largest execution |
 | --- | ---: | ---: |
-| One entry, minimum and occupancy, across its paths (default) | 1,952 | 5 cells |
+| One entry, minimum and occupancy, across its paths (default) | 2,016 | 5 cells |
 | One entry, across its minima, occupancies and paths | 668 | 20 cells |
 | Every entry of the case, for one minimum and occupancy | 316 | 56 cells |
 | Every entry of the case, across all minima and occupancies | 88 | 224 cells |
@@ -318,9 +318,14 @@ operation deadlines, waits and measurement keep their original time base.
 Unreadable or invalid offsets refuse the clock sample. An enabled voter
 receives its own read-only offset directory. The runner accepts a numbered
 `clock-offset` action only for an owned voter with this directory and
-confirms the new offset by reading back its atomic replacement. The exact
-clock case still needs to select these controls and check the family's
-durable timers.
+confirms the new offset by reading back its atomic replacement. A completed
+write adds a runner offset record with the previous and current offsets for
+the selected process. The independent checker requires a matching record
+and voter samples that show the jump relative to monotonic elapsed time.
+
+The clock scenario plans 64 executions and 192 cells for KV, Queue, Workflow
+and alarms/cron. It selects the case 30 test and enables the wall-clock
+controls in its voter deployment. The exact family drivers are still open.
 
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |

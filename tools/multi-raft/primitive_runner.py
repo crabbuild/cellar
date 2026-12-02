@@ -41,7 +41,7 @@ TEST = "native_cell_groups_primitives"
 # Process slots and initial voters per scenario. Every slot exists, with its
 # process identity, before the test starts.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
-         "disaster": (6, 3), "shutdown": (3, 3)}
+         "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
 # The deployment axes every cell of an execution shares, plus the batched
 # entry, minimum and occupancy of the default batching.
 SHARED = ("backend", "feature", "image", "namespace", "minimum", "occupancy", "provider")
@@ -109,7 +109,10 @@ def execution_id(report, name, private=None):
 def voter_deployment(planned):
     """Select the application binding without changing the evidence axes."""
     kv_entries = {"kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
-    return {**planned["deployment"], "target": "kv" if planned["entry"] in kv_entries else "sql"}
+    deployment = {**planned["deployment"], "target": "kv" if planned["entry"] in kv_entries else "sql"}
+    if planned["scenario"] == "clock":
+        deployment["clock_control"] = True
+    return deployment
 
 
 def stage_binaries(report, voter, cli, test):
