@@ -204,8 +204,9 @@ constrained voter processes and hashes the four executables. Then it writes a
 format-1 plan and one run context per cell:
 
 - **The plan** names the `execution`, `platform`, `case`, `source_revision`,
-  `binaries` (one digest per role), the voter `processes` and the cells'
-  report-relative context paths.
+  `binaries` (one digest per role), the voter `processes`, every process
+  `slots` entry with its role and endpoints, the execution's `rustfs` and the
+  cells' report-relative context paths.
 - **Each context** names `platform`, `cell`, `entry`, `scenario`, `case`,
   `source_revision`, `configuration`, the scenario's `faults`, `binaries`,
   `processes` and the report-relative `artifact_prefix` of the cell's empty
@@ -258,8 +259,48 @@ shape instead, and reports its platform.
 
 The [runner design](../../docs/design/multi-raft/cell-groups/primitive-runner.md)
 describes executions, faults, drivers and report assembly. The plan, platform
-and journal contract above is its first increment. The runner itself is not
-implemented yet.
+and journal contract above is its first increment.
+
+### Primitive runner and development platform
+
+`primitive_runner.py` plans executions with the default batching: one entry,
+minimum and occupancy across the entry's public paths. `plan` prints them;
+the first SQL slice is 16 executions of 48 cells, managed namespaces first:
+
+```sh
+python3 tools/multi-raft/primitive_runner.py plan --entry sql-binding --scenario retry
+```
+
+`run --platform development` runs each planned execution against native voter
+processes and a native RustFS server on loopback. For each execution it
+starts RustFS, provisions the deployment through the voter's `provision`
+mode, starts every slot, writes the plan and contexts and runs the exact case
+from the report root. It stores the command's redacted standard output, which
+holds libtest's status and the evidence markers, as `output.log`, and its
+standard error beside it. It then checks every cell with `check-run
+--development`. Build the three executables first:
+
+```sh
+cargo build --locked -p cellar-primitive-coverage --bin cellar-primitive-coverage
+cargo build --locked -p cellar --bin cellar --test native_cell_groups_primitives
+python3 tools/multi-raft/primitive_runner.py run --platform development \
+  --entry sql-binding --scenario retry \
+  --report /absolute/report --private /absolute/private \
+  --voter target/debug/cellar-primitive-coverage --cli target/debug/cellar \
+  --test target/debug/deps/native_cell_groups_primitives-HASH
+```
+
+Keep `--private` outside the report root; it holds credentials, voter disks
+and logs. `--voter-log` sets the voters' `RUST_LOG`. `attempts.json` lists
+every attempt, and a failed execution keeps its directories. A rerun gets a
+new execution ID. Managed voters start one at a time, because each roots its
+cold boot with a fleet compare-and-swap.
+
+Development runs are never primitive evidence. Nothing constrains their
+voters: each process records `unconstrained:<pid>` as its cgroup with the
+requested one-CPU and 3-GiB limits. Their plans, contexts and observations say
+`development`, which acceptance refuses. The Docker platform, its compiled-CLI
+provisioning and journal, and `assemble` are the next increment.
 
 ## Cache and response-body conformance
 

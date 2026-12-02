@@ -652,6 +652,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cellar-primitive-coverage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "cellar",
+ "cellar-axum",
+ "futures-util",
+ "hex",
+ "object_store",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tikv-jemallocator",
+ "tokio",
+]
+
+[[package]]
 name = "cellar-python"
 version = "0.1.0"
 dependencies = [

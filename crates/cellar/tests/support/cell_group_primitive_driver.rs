@@ -1,0 +1,391 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! CG-17 case orchestration over family drivers.
+//!
+//! A case function opens the runner's plan, connects to the deployment the
+//! runner started, verifies its groups and occupancy, lets each family driver
+//! run the scenario on every public path, and records each cell's ledger,
+//! groups and faults. Without a plan it only checks that each driver covers
+//! every public symbol of the entries it serves, and emits nothing.
+// Runner-owned host paths and the test process's own clock, outside every
+// node's execution domain.
+#![allow(clippy::disallowed_methods)]
+use super::evidence;
+use anyhow::{ensure, Context as _, Result};
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+/// How a driver's request reaches the application code under test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Path {
+    /// A canonical command to a registered Raft cell, through command ingress.
+    Sdk,
+    /// A native fetch handler on the public listener.
+    Native,
+    /// An `AxumApplication` handler on the same listener.
+    Axum,
+}
+
+impl Path {
+    pub const ALL: [Self; 3] = [Self::Sdk, Self::Native, Self::Axum];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sdk => "sdk",
+            Self::Native => "native",
+            Self::Axum => "axum",
+        }
+    }
+
+    pub fn parse(name: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|path| path.name() == name)
+            .with_context(|| format!("no driver path {name}"))
+    }
+}
+
+/// The scenario steps a family driver runs. Retry is the only scenario with
+/// a delivered driver; physical scenarios add their phases with their slices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Create resources and run every symbol's baseline operation.
+    Baseline,
+    /// Lose a committed reply and reconcile it with the original identity.
+    Retry,
+}
+
+/// One ledger record, before it is written into its cell.
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub symbol: &'static str,
+    pub identity: String,
+    pub expected: evidence::Outcome,
+    pub observed: evidence::Outcome,
+    pub proof: String,
+    pub duplicate_commits: u64,
+}
+
+/// Faults a driver caused, in order, for every cell of the execution.
+#[derive(Default)]
+pub struct Faults {
+    events: Vec<(&'static str, Vec<String>)>,
+}
+
+impl Faults {
+    pub fn push(&mut self, kind: &'static str, subject: &str) {
+        self.events.push((kind, vec![subject.to_owned()]));
+    }
+}
+
+pub trait FamilyDriver: Send {
+    /// The inventory entries this driver serves.
+    fn entries(&self) -> &'static [&'static str];
+
+    /// Each public symbol the driver exercises, with the paths that do so.
+    fn coverage(&self) -> Vec<(&'static str, Vec<Path>)>;
+
+    /// Create the driver's resource cells.
+    fn prepare<'a>(&'a mut self, deployment: &'a Deployment) -> BoxFuture<'a, Result<()>>;
+
+    fn phase<'a>(
+        &'a mut self,
+        phase: Phase,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// The records for one cell's public path.
+    fn records(&mut self, path: Path) -> Result<Vec<Record>>;
+}
+
+/// Refuse a driver whose coverage misses a public symbol of its entries, on
+/// any of the entries' public paths.
+pub fn check_coverage(driver: &dyn FamilyDriver) -> Result<()> {
+    let coverage = driver.coverage();
+    for entry in driver.entries() {
+        let symbols = evidence::inventory_symbols(entry)?;
+        let paths = inventory_paths(entry)?;
+        let covered: BTreeSet<_> = coverage
+            .iter()
+            .filter(|(_, covered)| paths.iter().all(|path| covered.contains(path)))
+            .map(|(symbol, _)| (*symbol).to_owned())
+            .collect();
+        let missing: Vec<_> = symbols.difference(&covered).collect();
+        ensure!(
+            missing.is_empty(),
+            "{entry} driver misses public symbols on some paths: {missing:?}"
+        );
+        let foreign: Vec<_> = covered.difference(&symbols).collect();
+        ensure!(
+            foreign.is_empty(),
+            "{entry} driver claims symbols outside its entry: {foreign:?}"
+        );
+    }
+    Ok(())
+}
+
+fn inventory_paths(entry: &str) -> Result<Vec<Path>> {
+    let path = super::acceptance::repository()
+        .join("docs/design/multi-raft/cell-groups/primitive-inventory.json");
+    let inventory: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    inventory["entries"]
+        .as_array()
+        .context("inventory entries")?
+        .iter()
+        .find(|candidate| candidate["id"] == entry)
+        .with_context(|| format!("unknown inventory entry {entry}"))?["paths"]
+        .as_array()
+        .context("inventory entry paths")?
+        .iter()
+        .map(|path| Path::parse(path.as_str().context("path")?))
+        .collect()
+}
+
+/// One voter slot of the deployment, as the runner's plan names it.
+pub struct Slot {
+    pub index: usize,
+    pub process: String,
+    pub public: String,
+    pub command: String,
+    pub observation: String,
+}
+
+/// The deployment an execution runs against, and its shared configuration.
+pub struct Deployment {
+    pub slots: Vec<Slot>,
+    pub token: String,
+    pub client: reqwest::Client,
+    pub configuration: evidence::Configuration,
+    pub execution: String,
+}
+
+/// One replicated group as every voter observes it.
+#[derive(Debug)]
+pub struct ObservedGroup {
+    pub history: String,
+    pub voters: Vec<String>,
+    pub cells: u64,
+}
+
+impl Deployment {
+    fn open(execution: &evidence::Execution) -> Result<Self> {
+        let plan = execution.plan();
+        let secrets =
+            std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets directory")?;
+        let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?
+            .trim()
+            .to_owned();
+        let mut slots: Vec<_> = plan
+            .slots
+            .iter()
+            .filter(|slot| slot.role == "voter")
+            .map(|slot| Slot {
+                index: slot.slot as usize,
+                process: slot.process.clone(),
+                public: slot.endpoints.public.clone(),
+                command: slot.endpoints.command.clone(),
+                observation: slot.endpoints.observation.clone(),
+            })
+            .collect();
+        slots.sort_by_key(|slot| slot.index);
+        ensure!(
+            slots.len() == 3 && slots.iter().enumerate().all(|(n, slot)| slot.index == n),
+            "the retry scenario needs three voter slots"
+        );
+        let mut configurations = execution.cells().iter().map(|cell| cell.configuration());
+        let first = configurations.next().context("execution without cells")?;
+        let mut shared = first.clone();
+        shared.path = String::new();
+        for configuration in configurations {
+            let mut other = configuration.clone();
+            other.path = String::new();
+            ensure!(
+                other == shared,
+                "an execution's cells must share every axis but the path"
+            );
+        }
+        Ok(Self {
+            slots,
+            token,
+            // One request per connection, so the relay sees one exchange.
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .pool_max_idle_per_host(0)
+                .timeout(Duration::from_secs(45))
+                .build()?,
+            configuration: shared,
+            execution: plan.execution.clone(),
+        })
+    }
+
+    pub async fn get(&self, url: &str) -> Result<(u16, Value)> {
+        let response = self.client.get(url).bearer_auth(&self.token).send().await?;
+        let status = response.status().as_u16();
+        Ok((status, response.json().await.unwrap_or(Value::Null)))
+    }
+
+    /// Observe every slot until both groups have one ready leader in one term
+    /// and every replica holds exactly `cells` cells.
+    pub async fn groups(&self, cells: u64, timeout: Duration) -> Result<Vec<ObservedGroup>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut observed = Vec::new();
+            for slot in &self.slots {
+                let (status, body) = self.get(&slot.observation).await?;
+                ensure!(
+                    status == 200,
+                    "slot {} observation: {status} {body}",
+                    slot.index
+                );
+                ensure!(
+                    body["slot"] == slot.index
+                        && body["deployment"]["mode"] == self.configuration.namespace
+                        && body["deployment"]["image"] == self.configuration.image
+                        && body["deployment"]["minimum"] == self.configuration.minimum,
+                    "slot {} serves another deployment: {body}",
+                    slot.index
+                );
+                observed.push(body);
+            }
+            if let Some(groups) = settled(&observed, &self.slots, cells)? {
+                return Ok(groups);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "groups did not settle at {cells} cells per group: {observed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Every group with one agreed ready leader and `cells` cells on each replica.
+fn settled(observed: &[Value], slots: &[Slot], cells: u64) -> Result<Option<Vec<ObservedGroup>>> {
+    let mut histories: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    for body in observed {
+        for group in body["groups"].as_array().context("observed groups")? {
+            let history = format!(
+                "{}/{}/{}",
+                group["namespace"].as_str().context("namespace")?,
+                group["group"].as_str().context("group")?,
+                group["incarnation"].as_str().context("incarnation")?
+            );
+            histories.entry(history).or_default().push(group);
+        }
+    }
+    ensure!(histories.len() == 2, "expected two groups: {histories:?}");
+    let mut groups = Vec::new();
+    for (history, replicas) in histories {
+        ensure!(replicas.len() == slots.len(), "{history} lacks a replica");
+        let leader = &replicas[0]["leader"];
+        let leaders = replicas
+            .iter()
+            .filter(|replica| replica["leader"] == *leader && replica["member"] == *leader)
+            .count();
+        let agreed = !leader.is_null()
+            && leaders == 1
+            && replicas.iter().all(|replica| {
+                replica["leader"] == *leader
+                    && replica["term"] == replicas[0]["term"]
+                    && replica["cells"] == cells
+                    && (replica["member"] != *leader || replica["ready"] == true)
+            });
+        if !agreed {
+            return Ok(None);
+        }
+        groups.push(ObservedGroup {
+            history,
+            voters: slots.iter().map(|slot| slot.process.clone()).collect(),
+            cells,
+        });
+    }
+    Ok(Some(groups))
+}
+
+/// Run one case over its family drivers.
+pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Result<()> {
+    let Some(mut execution) = evidence::Execution::from_env(case)? else {
+        // Not evidence: no marker is printed.
+        for driver in &drivers {
+            check_coverage(driver.as_ref())?;
+        }
+        return Ok(());
+    };
+    let entries: BTreeSet<_> = execution
+        .cells()
+        .iter()
+        .map(|cell| cell.context().entry.clone())
+        .collect();
+    let served: BTreeSet<_> = drivers
+        .iter()
+        .flat_map(|driver| driver.entries().iter().map(|entry| (*entry).to_owned()))
+        .collect();
+    let unserved: Vec<_> = entries.difference(&served).collect();
+    ensure!(
+        unserved.is_empty(),
+        "the plan names entries with no driver in {case}: {unserved:?}"
+    );
+    let scenario = execution.cells()[0].context().scenario.clone();
+    ensure!(
+        scenario == "retry"
+            && execution
+                .cells()
+                .iter()
+                .all(|cell| cell.context().scenario == scenario),
+        "only the retry scenario has delivered drivers"
+    );
+    drivers.retain(|driver| {
+        driver
+            .entries()
+            .iter()
+            .any(|entry| entries.contains(*entry))
+    });
+    for driver in &drivers {
+        check_coverage(driver.as_ref())?;
+    }
+    let deployment = Deployment::open(&execution)?;
+    let mut faults = Faults::default();
+    for driver in &mut drivers {
+        driver.prepare(&deployment).await?;
+    }
+    // Occupancy is verified by observation before any scenario step.
+    let groups = deployment
+        .groups(deployment.configuration.occupancy, Duration::from_secs(60))
+        .await?;
+    for phase in [Phase::Baseline, Phase::Retry] {
+        for driver in &mut drivers {
+            driver.phase(phase, &deployment, &mut faults).await?;
+        }
+    }
+    for (kind, subjects) in &faults.events {
+        let subjects: Vec<_> = subjects.iter().map(String::as_str).collect();
+        execution.event(kind, &subjects)?;
+    }
+    for cell in execution.cells_mut() {
+        for group in &groups {
+            let voters: Vec<_> = group.voters.iter().map(String::as_str).collect();
+            cell.group(&group.history, &voters, group.cells)?;
+        }
+        let path = Path::parse(&cell.configuration().path)?;
+        let entry = cell.context().entry.clone();
+        let driver = drivers
+            .iter_mut()
+            .find(|driver| driver.entries().contains(&entry.as_str()))
+            .context("cell without a driver")?;
+        for record in driver.records(path)? {
+            cell.record(
+                record.symbol,
+                &record.identity,
+                record.expected,
+                record.observed,
+                &record.proof,
+                record.duplicate_commits,
+            )?;
+        }
+    }
+    execution.finish()?;
+    Ok(())
+}

@@ -32,6 +32,52 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 primitive runner and development platform
+
+The second [runner increment](primitive-runner.md#development-status) adds the
+planner, plans and contexts, the development platform,
+`examples/primitive-coverage` and the `sql-binding` `retry` driver for case
+`primitives_sql_sessions_kv_ttl_and_revision_conditions`. **Development runs
+are never evidence; no CG-17 cell has evidence.**
+
+Source: commit `1ae73e65d` of this branch, based on main `cc89421a0`, with a
+clean tree. Development runs on this Mac, one execution at a time under the
+shared lab lock:
+
+- The planner reproduces the design's counts: 1,736 executions for the 4,872
+  current cells. `sql-binding` under `retry` is 16 executions of 48 cells,
+  managed namespaces first.
+- All 16 planned executions ran: 13 passed at their first attempt and 3 at
+  a rerun. In every passing attempt the case exited 0, every voter exited 0
+  after a joined stop, and `check-run --development` passed its three cells,
+  each with 55 ledger records, two RF3 groups and six fault events. That
+  covers all 48 cells; without `--development`, `check-run` refuses each one
+  as evidence. Passing quorum executions took 71–116 s and S3 executions
+  235–434 s, while other sessions' builds shared the Mac (load average 6–18 on
+  12 cores).
+- The three failed first attempts are kept. In each, an `sdk` probe command
+  never resolved: every same-identity resend for the driver's one-minute
+  window answered `Uncertain` (`mmq1`, `session`) or was refused
+  `Unavailable` (`ueq1`, `errors`; `ums1`, `migrations`).
+- The full run before it, from the parent commit's code without the
+  classifier fix, passed 14 of 16 executions. Reruns of its two failures passed, and all their
+  directories are kept. In `mes1` (managed, extents, S3, occupancy 1) the
+  `sdk` `read_only` probe command failed `Unavailable`, and every
+  same-identity resend for the next minute returned `Uncertain`, because the
+  probe cell retained the unfinished invocation. In `ueq2` (unmanaged,
+  extents, quorum, occupancy 2) the `sdk` `session` command's update
+  committed, but the command reported a typed `SQL_ERROR`, so `check-run`
+  refused that cell's ledger. A state read in `mms1` showed the cause: the
+  example reported a failed binding call (`NotLeader`, ambiguous) as a typed
+  SQL refusal, because it did not match `CellBindingCallError`. The example
+  now reports every failed binding call as unresolved.
+- Earlier development attempts are kept beside these. They found managed cold
+  boots that conflicted on the fleet root when started together, five-second
+  budgets too short for S3 probe commands and a dispatch failure observed as
+  SQL error data, which the runner and application now handle. They also found
+  `RaftFleetControl::connect` refusing S3-minimum namespaces, which the voter
+  avoids by opening its declared namespaces directly.
+
 ### CG-17 shared-group WebSocket sessions, increment 4
 
 This follow-up implements increment 4 of the
