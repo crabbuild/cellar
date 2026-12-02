@@ -418,6 +418,17 @@ that source as unresolved. A fresh run is needed with the same deadlines.
 The verifier now requires the initial, joined and retained quorum membership
 cuts for both group histories, plus the joined process's Docker restart.
 
+The constrained SQL `retry` run at `313acc57b` passed all 16 profiles
+and independently verified all 48 SDK, Native HTTP and Axum cells. The
+[runner record](primitive-runner.md#constrained-sql-retry-matrix) pins the
+retained report. SQL `leader`, KV and the rest of the family matrix remain
+open.
+
+The Docker suspension smoke check froze one owned cgroup, thawed the same
+PID, and joined an independently suspended process after cleanup thawed it.
+The verifier checked both pairs against the Docker daemon journal. Per-voter
+realtime jumps still need an exact primitive driver.
+
 The case 30 embedded clock drill injects distinct UTC samples at the caller
 and receiver, moves leadership to a voter with an earlier clock, and checks
 for autonomous reclamation after a bounded jump across expiry. The initial

@@ -608,6 +608,20 @@ platform. The Docker execution is still required.
 These runs are never evidence, and no cell has evidence. Their results are in
 [progress](progress.md#cg-17-primitive-runner-and-development-platform).
 
+## Constrained SQL retry matrix
+
+At source `313acc57b`, all 16 Docker SQL `retry` profiles passed across
+materialized and extent images, managed and unmanaged namespaces, Quorum and
+S3 minima, and occupancies one and two. The independent checker accepted all
+48 SDK, Native HTTP and Axum cells with 60 records and two RF3 group histories
+per cell. All voter processes exited zero. The campaign used the same
+source-pinned image for the pilot and the remaining 15 profiles.
+
+The retained report has SHA-256
+`b995e93cdf1ffcdf4101c2b78c8f3fb048a8981597d44a1ef90146c11988da5f`.
+The report status is diagnostic while the remaining primitive/scenario
+matrix and inventory review are open.
+
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);
