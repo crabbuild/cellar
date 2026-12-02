@@ -56,6 +56,8 @@ pub(crate) struct Resources {
     pub(crate) provider_supervision:
         std::sync::OnceLock<Arc<super::container_supervision::Supervision>>,
     pub(crate) container_adapter: std::sync::OnceLock<Arc<super::containers::backend::Binding>>,
+    /// A shared activation's Worker Loader owner, created on first use.
+    pub(crate) loader: std::sync::OnceLock<Arc<super::loader::Owner>>,
     open_transaction: Mutex<Option<Arc<Transaction>>>,
     transaction_queue: transaction::Queue,
     transaction_serial: AtomicU64,

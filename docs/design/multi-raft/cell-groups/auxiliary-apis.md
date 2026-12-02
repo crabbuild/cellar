@@ -11,6 +11,9 @@ in [#229](https://github.com/crabbuild/cellar/pull/229); see its
 Increment 2, abort timers and streams, is delivered in
 [#256](https://github.com/crabbuild/cellar/pull/256); see its
 [checkpoint](progress.md#cg-17-shared-group-abort-timers-and-streams-auxiliary-increment-2).
+Increment 3, the Worker Loader, is delivered in
+[#263](https://github.com/crabbuild/cellar/pull/263); see its
+[checkpoint](progress.md#cg-17-shared-group-worker-loader-auxiliary-increment-3).
 No increment qualifies the formal case or any complete primitive family.
 Ordinary Fleet behavior is unchanged.
 
@@ -46,7 +49,7 @@ path:
 | `*_with_signal` SDK calls | The owned I/O task observes the signal, so an abort ends a call whose writer is parked. HTTP and service I/O stops; a cell binding still completes its admitted child. | 2 |
 | `Request::with_byte_stream`, `Context::wait_until_byte_stream`, `write_stream_chunk`, `finish_stream` | The producer is joined work. The sending call reads the whole request body before its source proof, within the checkpoint bound. | 2 |
 | `Response::into_http` with a streamed body | Admitted. A fetch invocation drains the body into its receipt, within the result bound and the original deadline. | 2 |
-| `Context::loader` and Worker Loader calls | An activation-owned loader on the shared activation, admitted by deployment validation. Every load, `fetch` and RPC enters through proven owned I/O, as service bindings do. | 3 |
+| `Context::loader` and Worker Loader calls | An activation-owned loader on the shared activation, admitted by deployment validation. Every load, `fetch` and RPC enters through proven owned I/O, as service bindings do. Loaded workers retire with their activation. | 3 |
 | `Context::connect` (TCP) | An invocation-owned transport that closes when the invocation ends or its fence changes. Each write leaves only after the invocation's preceding writes are proven. There is no continuity across leader moves. A provider-backed byte stream can sit behind the same `Socket` later. | 4 |
 | `Context::facets` | Facets own separate SQLite databases. Shared groups need a reviewed layout for child databases inside the replicated cell image, its archive and its recovery closure. Refused until that design is accepted. | Design |
 | `Context::assets` | Delivered in [#220](https://github.com/crabbuild/cellar/pull/220) by the shared Assets owner. | — |
@@ -151,6 +154,41 @@ Server-sent events and other long-lived streams remain unsupported on shared
 groups: they need a session owner that outlives the invocation, as WebSocket
 sessions have. Until that follow-up lands, such a stream fails at its deadline.
 
+## Increment 3: Worker Loader
+
+A deployment's `worker_loaders` bindings are admitted for shared classes.
+Deployment validation checks each name against the class's other bindings and
+vars and adds the sorted names to the configuration digest, so a cell group
+refuses a deployment whose loaders differ from the ones its cells were
+admitted with. A configuration without loaders keeps its digest.
+
+The cell's shared activation owns its loader. `Context::loader` returns a
+loader for a declared binding; the handles it creates belong to that
+activation. A named load is shared by later invocations of the same
+activation while a handle keeps it alive, as on Fleet. Every loaded worker
+retires with the activation, for example after its leader term ends, and a
+new activation, such as one on a new leader, loads again. There is no
+continuity across activations.
+
+| Operation | Shared-group behavior |
+| --- | --- |
+| `Loader::load`, `Loader::get` | The returned handle is usable at once. The code callback runs as joined work of the invocation: it holds the cell writer and can use Storage. The worker is then admitted and started as owned I/O, after the source proof of every preceding write, including the callback's. The command joins the load before its receipt. A failed load fails later calls to that worker, as on Fleet, not the invocation. |
+| `Entrypoint::fetch`, `fetch_with_tail`, `rpc` | Owned I/O after the source proof, as service bindings. A request is bounded by the source checkpoint bound less its route, which adds the entrypoint's name and properties; a streamed body is read inside the invocation first. Responses and RPC results are bounded by the result bound, and the original deadline applies. A request over its bound refuses with `Overloaded` before anything is sent; a response or result over its bound fails the call with `Overloaded`. |
+| `Entrypoint::rpc_with_signal` | The owned I/O observes the signal, so an abort ends a call whose writer is parked. |
+| Ending a call | An abort, the deadline or a dropped caller ends the owned I/O and cancels the loaded event. |
+| `Worker::dispose`, `Worker::wait_ready` | As on Fleet. Disposal releases the load at once and sends nothing outside the group. |
+| Environment and outbound service fetchers | Route through the deployment generation that serves the invocation's own service bindings. |
+| `Worker::cell_class` | Refused with `Context::facets`. |
+
+Loaded code runs as an ordinary worker outside the cell group, like a service
+binding's target. Its own effects are not part of the invocation's receipt;
+the invocation receives a call's response inside the bounds above.
+
+Like other owned I/O, a load or call refuses inside an open Storage
+transaction. Because the load's owned I/O starts from joined work after its
+callback, a load whose callback finishes while the root holds a transaction
+open fails, and later calls to that worker report the failure.
+
 ## Increment 4: TCP sockets
 
 The invocation owns every socket it opens. Its command holds each transport
@@ -216,6 +254,22 @@ modes and both durability minima. It covers:
 - request streams under and over the checkpoint bound;
 - drained streamed and rewritten responses;
 - responses over the result bound and past the deadline.
+
+Increment 3 adds the owning unit test for loader binding admission and the
+native RF3 test `shared_worker_loads_and_calls_are_owned_io_of_the_activation`
+in both image modes and both durability minima. It covers:
+
+- a named load whose callback writes Storage, reused by a later invocation of
+  the same activation, with its environment and entrypoint properties;
+- fetch, fetch with tail, RPC and a streamed request body;
+- requests over the checkpoint bound, refused before loaded code runs, and a
+  response and an RPC result over the result bound;
+- an abort that ends a parked loaded RPC and cancels its event;
+- disposal, which releases the loaded application before a new load;
+- at the S3 minimum, an archive outage that refuses before a load starts or a
+  call reaches loaded code;
+- leader moves: each new activation loads again, and a retired activation's
+  loaded worker is released.
 
 Increment 4 adds an owning unit test for resources that a command owns until it
 ends, and the native RF3 test

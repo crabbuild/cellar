@@ -4188,6 +4188,20 @@ async fn rustfs_shared_abort_timers_and_streams_stay_inside_their_invocation() -
     streams::qualify(true).await
 }
 
+#[path = "support/cell_group_loader.rs"]
+mod worker_loader;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_worker_loads_and_calls_are_owned_io_of_the_activation() -> Result<()> {
+    worker_loader::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_shared_worker_loads_and_calls_are_owned_io_of_the_activation() -> Result<()> {
+    worker_loader::qualify(true).await
+}
+
 #[path = "support/cell_group_sockets.rs"]
 mod sockets;
 

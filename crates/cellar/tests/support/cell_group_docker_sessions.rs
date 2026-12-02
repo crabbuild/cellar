@@ -1,11 +1,12 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Shared-group port and egress sessions refuse before any provider effect, as
-//! does `exec` through an adapter that declares no process sessions; see
+//! Shared-group egress interception refuses before any provider effect, as do
+//! `exec` and ports through an adapter that declares no sessions; see
 //! docs/design/multi-raft/cell-groups/container-sessions.md. Normal SDK calls
 //! run on actual RF3 groups. The Docker profile adds the real provider, whose
-//! backend and workspace observe that nothing entered. Process sessions of a
-//! declaring adapter are covered by `cell_group_docker_exec_sessions.rs`.
+//! backend and workspace observe that nothing entered. Sessions and ports of a
+//! declaring adapter are covered by `cell_group_docker_exec_sessions.rs` and
+//! `cell_group_docker_ports.rs`.
 use super::{catalog_fault, configuration, docker_execution, managed_fixture};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
@@ -84,12 +85,14 @@ fn request_name(request: &ContainerRequest) -> &'static str {
         ContainerRequest::StatFile(_) => "stat_file",
         ContainerRequest::ListFiles { .. } => "list_files",
         ContainerRequest::Exec(_) => "exec",
+        ContainerRequest::WaitPort { .. } => "wait_port",
+        ContainerRequest::FetchPort { .. } => "fetch_port",
     }
 }
 
 /// Counts every preparation except entry observations. Without a provider it
 /// fails each counted call; the Docker profile delegates to the real adapter.
-/// It declares no process sessions, so `exec` refuses even over that adapter.
+/// It declares no sessions, so `exec` and `port` refuse even over that adapter.
 struct Counted {
     inner: Option<NativeContainerAdapter>,
     track: Arc<Track>,

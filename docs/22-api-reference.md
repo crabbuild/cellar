@@ -43,7 +43,7 @@ Rust documentation, run the command below from the repository root.
 | Containers | `containers::Container`, `Port`, `Exec`; lifecycle, files and forwarding | [containers](../crates/cellar/application/containers/mod.rs) |
 | Provider binding journal | `containers::BindingJournal`, `BindingRecord`, `BindingCheckpoint`; host-only durable resource intent | [journal contract](../crates/cellar-container/bindings.md) |
 | Facets | `facets::Class`, `Facets`, `Facet`, `Startup`; create/get/abort/delete | [facets](../crates/cellar/application/facets.rs) |
-| Compiled workers | `loader::WorkerCode`, `Loader`, `Worker`, `Entrypoint` | [loader](../crates/cellar/application/loader.rs) |
+| Compiled workers | `loader::WorkerCode`, `Loader`, `Worker`, `Entrypoint` | [loader](../crates/cellar/application/loader/mod.rs) |
 | Structured values | `encode_rpc`, `decode_rpc`, `decode_rpc_result`; `clone`, `rpc`, `primitives` | [contracts](../crates/cellar/application/mod.rs), [native primitives](../crates/cellar-native/lib.rs) |
 | Start embedded host | `Node`, `NodeConfig`, `NodeServices`, `NodeFleet`, `DeploymentGraph`, `CompiledApplications` | [Node](../crates/cellar/node/embedded.rs), [SDK facade](../crates/cellar/sdk.rs) |
 | Supervise / stop | `NodeOutcome`, `ShutdownMode`, `ShutdownPolicy`, `ShutdownReport`, `FenceReason` | [lifecycle](../crates/cellar/node/lifecycle.rs) |

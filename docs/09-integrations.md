@@ -20,7 +20,7 @@ consistency with each external system.
 | TCP/TLS | Select transport explicitly; own readers/writers, close and handle cancellation | [sockets](../crates/cellar/application/sockets/mod.rs) |
 | Containers | A cell owns the lifecycle; wait for port readiness and budget resource use | [container example](../examples/native-container/README.md) |
 | Facets | Use cell-owned facet lifecycle and properties; test parent cancellation | [facets](../crates/cellar/application/facets.rs) |
-| Compiled loader | Load registered native application objects with host quotas | [loader](../crates/cellar/application/loader.rs) |
+| Compiled loader | Load registered native application objects with host quotas | [loader](../crates/cellar/application/loader/mod.rs) |
 
 See [streaming and WebSockets across languages](27-streaming-and-websockets.md)
 for Rust, Python, JavaScript and TypeScript APIs.

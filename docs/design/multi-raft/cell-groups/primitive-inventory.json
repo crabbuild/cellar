@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "7a70326e04635a581b51442c71f8dbbd3a9fd84b240ed1d3f62f39d4ab622c9b",
-    "crates/cellar/application/mod.rs": "2a307f0734be983637404402ef042c7029f0bf24a3d19ff5d6ab95fc43338e4b"
+    "crates/cellar/application/mod.rs": "c1a2303ae227203b96bfb6b57ce18de69ecef10566917b4973fed76e429b4fe2"
   },
   "entries": [
     {
@@ -2256,7 +2256,8 @@
         "crates/cellar/application/http/mod.rs",
         "crates/cellar/application/http/body.rs",
         "crates/cellar/application/http/buffer.rs",
-        "crates/cellar/application/loader.rs",
+        "crates/cellar/application/loader/mod.rs",
+        "crates/cellar/application/loader/shared.rs",
         "crates/cellar/application/facets.rs",
         "crates/cellar/application/sockets/mod.rs",
         "crates/cellar/application/sockets/shared.rs",
@@ -2283,7 +2284,7 @@
       ],
       "permission": "Invocation, loader and resource policy",
       "proof": "Disposable resources do not imply durability",
-      "ordering": "Streaming, cancellation and ownership; critical sections and stream producers hold the cell writer as joined invocation work; abort timers are unreferenced invocation work; shared request streams are read before the source proof and fetch response streams drain into the receipt; shared sockets belong to their invocation, send after its source proof and close when it ends or its fence changes",
+      "ordering": "Streaming, cancellation and ownership; critical sections and stream producers hold the cell writer as joined invocation work; abort timers are unreferenced invocation work; shared request streams are read before the source proof and fetch response streams drain into the receipt; shared loads and loaded-worker calls are owned I/O after the source proof, and loaded workers retire with their activation; shared sockets belong to their invocation, send after its source proof and close when it ends or its fence changes",
       "recovery": "Recreate disposable resources and join old owners",
       "case": "primitives_stateless_bindings_and_ephemeral_resources",
       "refusals": {}
