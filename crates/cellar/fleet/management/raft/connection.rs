@@ -3,7 +3,7 @@
 //! Explicit existing-root configuration for the standalone management server.
 use super::*;
 use crate::raft::catalog::{Catalog, CatalogOptions, NamespaceConfig};
-use cellar_logic::consensus::{ClusterId, IncarnationId, NamespaceId};
+use cellar_logic::consensus::{ClusterId, Durability, IncarnationId, NamespaceId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,12 +32,48 @@ pub struct RaftFleetNamespace {
     /// Must match the existing namespace Root; opening never changes its mode.
     #[serde(default = "materialized")]
     pub image_storage: crate::raft::catalog::RaftImageStorage,
+    /// The Root's minimum durability, `Quorum` (the default when omitted) or
+    /// `S3`. Like `image_storage`, it must match; opening never changes it.
+    #[serde(default = "quorum", with = "minimum_durability")]
+    pub minimum_durability: Durability,
     /// Explicit bounded physical-group directory discovery and operation limits.
     pub group_directory: crate::raft::cell_groups::DirectoryLimits,
 }
 
 fn materialized() -> crate::raft::catalog::RaftImageStorage {
     crate::raft::catalog::RaftImageStorage::Materialized
+}
+
+fn quorum() -> Durability {
+    Durability::Quorum
+}
+
+/// `Durability` names, spelled like `RaftImageStorage`'s variants.
+mod minimum_durability {
+    use cellar_logic::consensus::Durability;
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    const NAMES: &[&str] = &["Quorum", "S3"];
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Durability,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match value {
+            Durability::Quorum => NAMES[0],
+            Durability::S3 => NAMES[1],
+        })
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Durability, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "Quorum" => Ok(Durability::Quorum),
+            "S3" => Ok(Durability::S3),
+            other => Err(D::Error::unknown_variant(other, NAMES)),
+        }
+    }
 }
 
 fn managed() -> bool {
@@ -108,6 +144,7 @@ impl RaftFleetControl {
                 schema,
             );
             namespace_config.image_storage = entry.image_storage;
+            namespace_config.minimum_durability = entry.minimum_durability;
             if entry.managed {
                 namespace_config = catalog.bind_namespace(namespace_config)?;
             }

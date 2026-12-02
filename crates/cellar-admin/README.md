@@ -99,6 +99,7 @@ For an existing managed fleet, add `raft` to its private dashboard configuration
       "scope": "bucket",
       "managed": true,
       "image_storage": "Materialized",
+      "minimum_durability": "Quorum",
       "group_directory": {
         "max_groups": 1000000,
         "max_mutations": 1000000,
@@ -115,8 +116,9 @@ These are example identities: use the original cluster, fleet incarnation,
 namespace schema and storage prefixes. Supply the complete rooted namespace
 inventory, including previously imported namespaces with their original
 `managed` setting. Set `image_storage` to the original immutable namespace choice,
-`Materialized` (the default when omitted) or `Extents`; connecting with the wrong
-choice refuses without changing the Root. `bucket` resolves namespace metadata within the fleet's bucket
+`Materialized` (the default when omitted) or `Extents`, and `minimum_durability`
+to the namespace's minimum, `Quorum` (the default when omitted) or `S3`.
+Connecting with the wrong choice for either refuses without changing the Root. `bucket` resolves namespace metadata within the fleet's bucket
 prefix; explicit `store_root` is for deployments whose existing namespace metadata
 is outside that prefix. Connection opens existing roots and verifies inventory;
 it never initializes a missing fleet or namespace. A separately started,

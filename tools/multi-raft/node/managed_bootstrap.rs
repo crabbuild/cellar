@@ -136,6 +136,7 @@ async fn initialize(
             scope: RaftFleetNamespaceScope::StoreRoot,
             managed: true,
             image_storage: config.image_storage,
+            minimum_durability: registration.namespace.minimum_durability,
             group_directory: DirectoryLimits::default(),
         }],
     };
