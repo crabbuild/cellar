@@ -2509,6 +2509,7 @@ impl RaftClass {
         hash.update(b"raft-receipt-owner-state-1");
         if self.uses_cell_factory() {
             hash.update(crate::raft::receipts::SETTLE_INVOCATION.as_bytes());
+            hash.update(b"raft-invocation-owner-admission-1");
         }
         if self.sandbox_catalog {
             hash.update(b"shared-sandbox-catalog-1");

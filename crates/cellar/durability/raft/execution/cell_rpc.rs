@@ -422,6 +422,10 @@ impl CellPrivateExecutor {
         let due = turn
             .due
             .ok_or(ExecutionError::Invalid("RPC checkpoint deadline"))?;
+        let owner = (step == 1)
+            .then(|| crate::raft::effects::system_client(&self.authority.cell().version.history))
+            .transpose()
+            .map_err(ExecutionError::Refused)?;
         turn.transaction
             .turn(|tx| {
                 let connection = tx.framework()?;
@@ -432,6 +436,13 @@ impl CellPrivateExecutor {
                     step,
                     due,
                 )?;
+                if let Some(owner) = owner {
+                    receipts::check_owner_identity_capacity(
+                        &connection,
+                        owner,
+                        self.options.limits.max_client_identities,
+                    )?;
+                }
                 command::check_capacity(self.options.limits, &connection)
             })
             .map_err(private_failure)?;

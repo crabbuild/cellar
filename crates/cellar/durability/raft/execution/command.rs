@@ -4,6 +4,10 @@
 
 use super::*;
 
+#[cfg(test)]
+#[path = "command_tests.rs"]
+mod tests;
+
 pub(super) enum Admission {
     Duplicate,
     New(Option<crate::raft::receipt_maintenance::Plan>),
@@ -15,14 +19,17 @@ pub(super) fn prepare(
     cursor: &mut Option<ClientId>,
     attempt: &CommandAttempt,
     allow_new: bool,
+    invocation_owner: Option<ClientId>,
 ) -> Result<Admission, ExecutionError> {
     if attempt.request.operation.is_empty() || attempt.request.operation.len() > 128 {
         return Err(ExecutionError::Invalid("command operation"));
     }
-    if receipts::preflight_identity(connection, &attempt.request, &limits)?.is_some() {
+    if receipts::preflight_identity(connection, &attempt.request, &limits, invocation_owner)?
+        .is_some()
+    {
         return Ok(Admission::Duplicate);
     }
-    let count = receipts::retained_count(connection)?;
+    let count = receipts::occupied_slots(connection)?;
     let ceiling = limits.max_retained_receipts;
     let maintenance = match limits.receipt_maintenance {
         Some(limits) if count >= ceiling - ceiling / 4 => {
@@ -37,10 +44,18 @@ pub(super) fn prepare(
         }
         _ => None,
     };
-    let removed = maintenance.as_ref().map_or(0, |plan| plan.rows_removed);
+    let removed = maintenance
+        .as_ref()
+        .map_or(0, |plan| plan.reclaimed_slots());
+    // The owner may exchange the parent's reserved slot for the maintenance
+    // receipt. The final check in the same transaction verifies the exchange
+    // actually happened, including for stale or already settled work.
+    let settling = invocation_owner == Some(attempt.request.id.client)
+        && attempt.request.operation == receipts::SETTLE_INVOCATION;
     if count
         .checked_sub(removed)
-        .is_none_or(|count| count >= ceiling)
+        .and_then(|count| count.checked_add(usize::from(!settling)))
+        .is_none_or(|count| count > ceiling)
     {
         return Err(ExecutionError::Refused(CommandFailure::Overloaded));
     }
@@ -110,6 +125,10 @@ pub(super) fn check_capacity(
     limits: ExecutionLimits,
     connection: &rusqlite::Connection,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        receipts::occupied_slots(connection)? <= limits.max_retained_receipts,
+        CommandFailure::Overloaded
+    );
     if limits.receipt_reserve_bytes != 0 {
         let usage = crate::storage::CommandDatabase::capacity(connection, limits.max_image_bytes)?;
         limits

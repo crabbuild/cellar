@@ -114,6 +114,23 @@ fn confirmation_holds_preserve_their_prefix_without_blocking_other_clients() -> 
 }
 
 #[test]
+fn expiring_an_unfinished_parent_releases_its_reserved_slot() -> anyhow::Result<()> {
+    let mut connection = database(&[])?;
+    let limits = ExecutionLimits::default();
+    receipts::record_rpc_step(&connection, &request(1, 1, 10), &limits, 1, 5)?;
+    receipts::record(&connection, &request(1, 2, 10), vec![2])?;
+    assert_eq!(receipts::occupied_slots(&connection)?, 3);
+
+    let selected = plan(&connection, 20, ReceiptMaintenanceLimits::default(), None)?;
+    assert_eq!(selected.rows_removed, 1);
+    assert_eq!(selected.reclaimed_slots(), 2);
+    apply(&mut connection, &selected, 20)?;
+    assert_eq!(receipts::occupied_slots(&connection)?, 1);
+    assert_eq!(receipts::client(&connection, id(1))?, Some((2, 1)));
+    Ok(())
+}
+
+#[test]
 fn bounded_cursor_reaches_cold_clients_behind_unexpired_client() -> anyhow::Result<()> {
     let mut connection = database(&[1, 2, 3, 4])?;
     connection.execute(

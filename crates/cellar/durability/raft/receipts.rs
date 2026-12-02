@@ -221,12 +221,45 @@ pub(super) fn retained_count(connection: &Connection) -> Result<usize, Execution
         .map_err(storage)
 }
 
+/// An unfinished parent owns a slot for its eventual maintenance receipt.
+/// Settlement changes the original row in place and uses that slot for the
+/// command that publishes the change.
+pub(super) fn occupied_slots(connection: &Connection) -> Result<usize, ExecutionError> {
+    connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM __sys_raft_receipts) +
+                    (SELECT count(*) FROM __sys_raft_receipts WHERE rpc_owner=1)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage)
+}
+
+fn client_count(connection: &Connection) -> Result<usize, ExecutionError> {
+    connection
+        .query_row("SELECT count(*) FROM __sys_raft_clients", [], |row| {
+            row.get(0)
+        })
+        .map_err(storage)
+}
+
+pub(super) fn check_owner_identity_capacity(
+    connection: &Connection,
+    owner: ClientId,
+    limit: usize,
+) -> Result<(), ExecutionError> {
+    if client(connection, owner)?.is_none() && client_count(connection)? >= limit {
+        return Err(ExecutionError::Refused(CommandFailure::Overloaded));
+    }
+    Ok(())
+}
+
 pub(super) fn preflight(
     connection: &Connection,
     request: &CommandRequest,
     limits: &ExecutionLimits,
 ) -> Result<Option<StoredReceipt>, ExecutionError> {
-    let receipt = preflight_identity(connection, request, limits)?;
+    let receipt = preflight_identity(connection, request, limits, None)?;
     if receipt.is_none() && retained_count(connection)? >= limits.max_retained_receipts {
         return Err(ExecutionError::Refused(CommandFailure::Overloaded));
     }
@@ -237,15 +270,28 @@ pub(super) fn preflight_identity(
     connection: &Connection,
     request: &CommandRequest,
     limits: &ExecutionLimits,
+    owner_to_reserve: Option<ClientId>,
 ) -> Result<Option<StoredReceipt>, ExecutionError> {
     match inspect_identity(connection, request, limits)? {
         Identity::Retained(receipt) => Ok(Some(receipt)),
         Identity::Vacant { new_client } => {
             if new_client {
-                let count: usize = connection
-                    .query_row("SELECT count(*) FROM __sys_raft_clients", [], |r| r.get(0))
-                    .map_err(storage)?;
-                if count >= limits.max_client_identities {
+                let reserved = match owner_to_reserve {
+                    Some(owner) if owner != request.id.client && client(connection, owner)?.is_none() => {
+                        connection
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts WHERE rpc_owner=1)",
+                                [],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .map_err(storage)?
+                    }
+                    _ => false,
+                };
+                let limit = limits
+                    .max_client_identities
+                    .saturating_sub(usize::from(reserved));
+                if client_count(connection)? >= limit {
                     return Err(ExecutionError::Refused(CommandFailure::Overloaded));
                 }
             }
@@ -648,7 +694,7 @@ pub(super) fn seal_binding_sequence(
     }
     // The outer maintenance command also needs a receipt. The ordinary command
     // preflight reserved only that outer row, not this second retained identity.
-    if retained_count(connection)?
+    if occupied_slots(connection)?
         .checked_add(2)
         .is_none_or(|count| count > limits.max_retained_receipts)
     {
@@ -659,7 +705,7 @@ pub(super) fn seal_binding_sequence(
         original_limits.max_client_identities =
             original_limits.max_client_identities.saturating_sub(1);
     }
-    preflight_identity(connection, request, &original_limits)?;
+    preflight_identity(connection, request, &original_limits, None)?;
     record(connection, request, Vec::new()).map_err(storage)?;
     connection.execute(
         "UPDATE __sys_raft_receipts SET rpc_step=X'0000000000000001',rpc_owner=3 WHERE client_id=?1 AND sequence=?2",

@@ -396,6 +396,16 @@ prefix. Automatic maintenance counts only the expired rows before those holds
 toward capacity and can reclaim a different client's eligible prefix in the
 same transaction.
 
+**Receipt admission.** The first checkpoint charges its own receipt and one
+slot for settlement against the retained-receipt limit. It also leaves room
+for the cell's private owner identity if the owner has yet to issue a command.
+Subsequent admissions account for these reservations. Completing or pruning
+the parent releases its slot. The owner can use it for its maintenance
+receipt when the same transaction changes the parent to *Interrupted*.
+A stale selection that leaves the parent *Unfinished* cannot spend the slot.
+The target of a dependent call owns its own receipt budget, and the namespace's
+byte quota also applies to recovery.
+
 **Deadlines, clocks and cancellation.** The due time is the original wall
 deadline, pinned once. A wall-clock jump moves only this hint: a backward jump
 delays settlement, a forward jump makes discovery earlier, and the exclusion

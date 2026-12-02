@@ -49,11 +49,16 @@ pub(super) struct Plan {
     prefixes: Vec<Prefix>,
     pub next_cursor: Option<ClientId>,
     pub rows_removed: usize,
+    reservations_removed: usize,
     pub clients_scanned: usize,
     pub rows_scanned: usize,
 }
 
 impl Plan {
+    pub fn reclaimed_slots(&self) -> usize {
+        self.rows_removed + self.reservations_removed
+    }
+
     /// Apply only inside the same command transaction and captured input clock.
     /// The normal receipt check revalidates deadlines and contiguous floors.
     pub fn apply(&self, connection: &Connection, now: u64) -> Result<(), ExecutionError> {
@@ -179,6 +184,7 @@ pub(super) fn plan(
         prefixes: Vec::new(),
         next_cursor: cursor,
         rows_removed: 0,
+        reservations_removed: 0,
         clients_scanned: 0,
         rows_scanned: 0,
     };
@@ -227,6 +233,18 @@ pub(super) fn plan(
         let through = prunable_through(connection, &client, through)?;
         if through > client.floor {
             plan.rows_removed += usize::try_from(through - client.floor).map_err(|_| corrupt())?;
+            plan.reservations_removed += connection
+                .query_row(
+                    "SELECT count(*) FROM __sys_raft_receipts
+                     WHERE client_id=?1 AND sequence>?2 AND sequence<=?3 AND rpc_owner=1",
+                    params![
+                        client.id.bytes().as_slice(),
+                        client.floor.to_be_bytes().as_slice(),
+                        through.to_be_bytes().as_slice()
+                    ],
+                    |row| row.get::<_, usize>(0),
+                )
+                .map_err(storage)?;
             plan.prefixes.push(Prefix {
                 client: client.id,
                 last: client.last,

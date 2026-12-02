@@ -59,6 +59,7 @@ pub struct ExecutionLimits {
     pub max_image_bytes: u64,
     pub max_result_bytes: usize,
     pub max_client_identities: usize,
+    /// Retained receipts plus one slot for each unfinished invocation's owner.
     pub max_retained_receipts: usize,
     /// Outstanding async transaction callbacks and explicit sync requests
     /// within one private RPC. Zero disables scheduling either kind of work.
@@ -837,6 +838,7 @@ impl PrivateExecutor {
             &mut self.receipt_cursor,
             &attempt,
             allow_new,
+            None,
         )? {
             command::Admission::Duplicate => {
                 let receipt = self.read_committed(

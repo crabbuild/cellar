@@ -144,7 +144,7 @@ fn committed_lookup_does_not_admit_new_client_at_capacity() -> anyhow::Result<()
     absent.id = CommandId::new(ClientId::new([9; 16])?, 1)?;
     assert!(lookup_identity(&connection, &absent, &limits)?.is_none());
     assert!(matches!(
-        preflight_identity(&connection, &absent, &limits),
+        preflight_identity(&connection, &absent, &limits, None),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert_eq!(
@@ -155,7 +155,7 @@ fn committed_lookup_does_not_admit_new_client_at_capacity() -> anyhow::Result<()
     );
     // Existing client admission remains independent from the new-client bound;
     // the separate retained-receipt ceiling still refuses a new command.
-    assert!(preflight_identity(&connection, &request(2, 1000), &limits)?.is_none());
+    assert!(preflight_identity(&connection, &request(2, 1000), &limits, None)?.is_none());
     assert!(matches!(
         preflight(&connection, &request(2, 1000), &limits),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))

@@ -151,7 +151,7 @@ and the infrastructure needed to prove it.
 
 | Order | Gap | Closing check |
 | --- | --- | --- |
-| 1 | Durable invocation recovery can run out of receipt or client capacity. Parent settlement and the owner commands for unfinished child bindings use ordinary admission. A child sequence seal may add both the sealed original and the maintenance receipt at its target. Expiry cannot guarantee room for either. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
+| 1 | The first checkpoint now reserves a receipt slot and the private owner identity for parent settlement. Child recovery commands still use ordinary admission. A target-side sequence seal may add both the sealed original and the maintenance receipt. Recovery also needs room under the byte quota. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
 | 2 | The first Docker SQL `retry` execution passed. The rest of the 16-execution matrix is running. The `leader` scenario requires standby slots and a physical failure driver. | Verify the completed matrix, then exercise real leader loss and joined shutdown using the same process, disk and RustFS evidence contracts. Record each failed startup at its original deadline. |
 | 3 | A crash between Docker `Configure` admission and its recorded outcome can leave the backend unable to reopen. The follow-up joins old processes and gates callbacks on the synced `Configure` receipt. The original outcome still needs provider proof, and the container lease and owner lifecycle needs independent voters. | Kill the owner after durable admission and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
 | 4 | Language bindings need V8, Node and CPython coverage through forwarded calls and real RustFS. Lifecycle also needs a typed adapter overload at the shared-group boundary and an outcome that preserves ambiguity after a durable checkpoint. The 1,184 language cells still need inventory and driver entries. | Prove guest expiry, cancellation, overload, leader loss and joined shutdown with park/resume and effect observations. Run the full matrix for guest-owned paths and the three reviewed scenarios for forwarded bindings. |
@@ -166,8 +166,16 @@ receipt checks before changing a configured limit. The retention follow-up
 applies decision 5 to `Unfinished` receipts and skips prefixes pinned by
 payloads or an unconfirmed child settlement. Its regression fixtures check
 that a pruned invocation returns `CommandExpired`, drops completed child rows,
-and leaves pending children for recovery. The saturated-client and target
-seal cases still need a recovery path and physical evidence.
+and leaves pending children for recovery. The saturated child-recovery and
+byte-quota cases still need a recovery path and physical evidence.
+
+A failed target retirement can currently leave the source at phase 4, where
+the next turn commits another claim receipt. Before assigning a fixed source
+reservation to claim, settlement and confirmation, let a successor discover
+and prove the existing claim at the source minimum. Test repeated target
+outages and source leader changes with the ordinary receipt budget full.
+Separately, the target must be able to retire an admitted child sequence under
+its own capacity limits, including when the child request lost its reply.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |

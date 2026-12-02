@@ -414,12 +414,16 @@ impl CellPrivateExecutor {
             .working
             .as_ref()
             .ok_or(ExecutionError::RebuildRequired)?;
+        let invocation_owner =
+            crate::raft::effects::system_client(&self.authority.cell().version.history)
+                .map_err(ExecutionError::Refused)?;
         let maintenance = match command::prepare(
             working.database().framework(),
             self.options.limits,
             &mut self.receipt_cursor,
             attempt,
             allow_new,
+            Some(invocation_owner),
         )? {
             command::Admission::Duplicate => {
                 return self
