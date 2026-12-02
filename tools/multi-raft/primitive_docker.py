@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+"""The CG-17 primitive runner's Docker platform, on a dedicated Colima lab.
+
+Each voter runs in its own container with one CPU, 3 GiB and no swap, a
+read-only root, a private /tmp, no capabilities, a non-root user and one
+bind-mounted disk. Its process record comes from the guest's view of that
+container's cgroup. The runner records the execution's Docker events in its
+journal, from before the first resource exists, so `check-run --journal` can
+refuse a physical fault the Docker daemon did not record.
+"""
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import tarfile
+import time
+
+from primitive_lab import (CPU_MILLIS, GIB, MEMORY_BYTES, RESTARTS, TLS, Operator, RunnerError, evidence,
+                           free_ports, probe_bucket, redact, require, slot_configuration)
+
+LABEL = "io.cellar.primitive.run"
+ROLE = "io.cellar.primitive.role"
+RUSTFS_IMAGE = ("ghcr.io/rustfs/rustfs@sha256:"
+                "bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858")
+BINARIES = {"voter": "cellar-primitive-coverage", "cli": "cellar", "test": "native_cell_groups_primitives"}
+MANIFEST = "primitive-source.sha256"
+
+
+def docker_process(container, disk, cgroup, limits, voter_sha256):
+    """The observation record of one voter container, from its effective limits.
+
+    `limits` holds the container's `cpu.max`, `memory.max` and
+    `memory.swap.max`. The voter must have one CPU, 3 GiB and no swap.
+    """
+    quota, period = limits["cpu.max"].split()
+    require(re.fullmatch(r"[0-9a-f]{64}", container) is not None, "Invalid container identity")
+    require(quota.isdigit() and period.isdigit() and int(quota) * 1000 // int(period) == CPU_MILLIS
+            and limits["memory.max"] == str(MEMORY_BYTES) and limits["memory.swap.max"] == "0",
+            f"Effective voter limits differ: {limits}")
+    require(cgroup.startswith("/") and container in cgroup, f"Unexpected voter cgroup {cgroup}")
+    return {"id": container, "disk": disk, "cgroup": cgroup, "cpu_millis": CPU_MILLIS,
+            "memory_bytes": MEMORY_BYTES, "voter_sha256": voter_sha256}
+
+
+class Colima:
+    """One dedicated Colima profile: its Docker context and its guest shell."""
+
+    def __init__(self, profile, home):
+        require(re.fullmatch(r"cellar-multi-raft(?:-[a-z0-9-]+)?", profile) is not None,
+                "The lab must be a dedicated cellar-multi-raft Colima profile")
+        self.profile, self.home, self.context = profile, Path(home), "colima-" + profile
+        require(self.home.is_absolute() and self.home.is_dir(), "An explicit existing Colima home is required")
+
+    def docker(self, *args, environment=None, timeout=600):
+        completed = subprocess.run(["docker", "--context", self.context, *args], capture_output=True, text=True,
+                                   timeout=timeout, env={**os.environ, **(environment or {})})
+        require(completed.returncode == 0, f"docker {args[0]} failed: {completed.stderr.strip()[-600:]}")
+        return completed.stdout.strip()
+
+    def guest(self, script, data=None, timeout=900):
+        """Run a shell script in the guest.
+
+        The script arrives on standard input, so the secrets it sets never
+        appear in a command line. With `data`, the script is the command
+        line instead, it must hold no secret, and `data` is its input.
+        """
+        command = ["colima", "ssh", "--profile", self.profile, "--", "sh"]
+        command += ["-s"] if data is None else ["-c", script]
+        completed = subprocess.run(command, input=script.encode() if data is None else data, capture_output=True,
+                                   timeout=timeout, cwd=Path.home(),
+                                   env={**os.environ, "COLIMA_HOME": str(self.home),
+                                        "LIMA_HOME": str(self.home / "_lima")})
+        return completed.returncode, completed.stdout, completed.stderr
+
+    def run(self, script, data=None, timeout=900):
+        code, output, errors = self.guest(script, data, timeout)
+        require(code == 0, f"guest command failed ({code}): {errors.decode(errors='replace').strip()[-600:]}")
+        return output.decode()
+
+    def push(self, directory, files):
+        """Write files under a guest directory, each as {relative path: (bytes, mode)}."""
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for name, (data, mode) in sorted(files.items()):
+                info = tarfile.TarInfo(name)
+                info.size, info.mode, info.mtime = len(data), mode, int(time.time())
+                archive.addfile(info, io.BytesIO(data))
+        self.run(f"mkdir -p -m 700 {shlex.quote(directory)} && tar -x -C {shlex.quote(directory)}",
+                 buffer.getvalue())
+
+    def pull(self, directory):
+        """Every regular file under a guest directory, with its guest-side digest checked."""
+        quoted = shlex.quote(directory)
+        digests = dict(reversed(line.split("  ", 1)) for line in self.run(
+            f"cd {quoted} && find . -type f -exec sha256sum {{}} +").splitlines())
+        code, data, errors = self.guest(f"tar -c -C {quoted} .", timeout=900)
+        require(code == 0, f"could not copy {directory} from the guest: {errors.decode(errors='replace')[-300:]}")
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            for member in archive.getmembers():
+                if member.isfile():
+                    content = archive.extractfile(member).read()
+                    require(hashlib.sha256(content).hexdigest() == digests.get(member.name),
+                            f"guest file {member.name} changed in transfer")
+                    files[member.name.removeprefix("./")] = content
+        return files
+
+
+class Docker:
+    """One execution's constrained voters, RustFS and network on a Colima lab.
+
+    Each voter is a container with one CPU, 3 GiB and no swap, a read-only
+    root, a private /tmp, no capabilities, a non-root user and one bind-mounted
+    disk. The runner records the execution's Docker events in its journal.
+    The test runs in the guest, outside every container, from a mirror of
+    the report that it copies back with every digest checked.
+    """
+
+    name = "docker"
+    PORTS = {"public": 8080, "internal": 8081, "ingress": 8090, "admin": 8091,
+             "control": 7001, "data": 7002, "query": 7003}
+
+    def __init__(self, lab, image, guest_root, private, mode, deployment, ident, log="warn"):
+        self.lab, self.image, self.private, self.log = lab, image, Path(private), log
+        self.mode, self.deployment, self.ident = mode, deployment, ident
+        self.root = f"{guest_root}/{ident}"
+        self.report = f"{guest_root}/report"
+        self.private.mkdir(parents=True)
+        self.voters, self.containers, self.restarts, self.events = [], {}, {}, None
+        self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
+                        "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
+        self.labels = ["--label", f"{LABEL}={ident}"]
+
+    def secret_values(self):
+        return list(self.secrets.values())
+
+    def keys(self):
+        return {"AWS_ACCESS_KEY_ID": self.secrets["access"], "AWS_SECRET_ACCESS_KEY": self.secrets["secret"]}
+
+    def journal(self):
+        """Record the execution's Docker events from before its first resource exists."""
+        self.journal_path = self.private / "journal.jsonl"
+        output = open(self.journal_path, "wb")
+        self.events = subprocess.Popen(["docker", "--context", self.lab.context, "events", "--filter",
+                                        f"label={LABEL}={self.ident}", "--format", "{{json .}}"],
+                                       stdout=output, stderr=subprocess.DEVNULL)
+        output.close()
+        time.sleep(1)
+
+    def network(self):
+        used = set()
+        for name in self.lab.docker("network", "ls", "--format", "{{.ID}}").split():
+            used.update(re.findall(r"10\.231\.(\d+)\.0/24", self.lab.docker(
+                "network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", name)))
+        octet = next(octet for octet in range(1, 255) if str(octet) not in used)
+        self.prefix = f"10.231.{octet}"
+        self.network_name = f"cprim-{self.ident}"
+        self.lab.docker("network", "create", "--driver", "bridge", "--subnet", f"{self.prefix}.0/24",
+                        *self.labels, self.network_name)
+
+    def start_rustfs(self):
+        port, = free_ports(1)
+        name = f"cprim-{self.ident}-rustfs"
+        self.containers["rustfs"] = self.lab.docker(
+            "run", "--detach", "--name", name, *self.labels, "--label", f"{ROLE}=rustfs",
+            "--network", self.network_name, "--ip", f"{self.prefix}.2", "--cpus", "1", "--memory", "2g",
+            "--memory-swap", "2g", "--restart", "no", "--publish", f"127.0.0.1:{port}:9000",
+            "--env", "RUSTFS_ACCESS_KEY", "--env", "RUSTFS_SECRET_KEY", "--env", "RUSTFS_CONSOLE_ENABLE=false",
+            "--env", "RUSTFS_OBS_LOGGER_LEVEL=error", "--mount", f"type=volume,src={name}-objects,dst=/data",
+            RUSTFS_IMAGE, "/data",
+            environment={"RUSTFS_ACCESS_KEY": self.secrets["access"], "RUSTFS_SECRET_KEY": self.secrets["secret"]})
+        # The host reaches RustFS through Colima's loopback forward; voters
+        # reach it on the execution's bridge.
+        self.bucket = probe_bucket(f"http://127.0.0.1:{port}", self.secrets)
+        return {"endpoint": f"http://{self.prefix}.2:9000", "bucket": self.bucket, "prefix": "run"}
+
+    def address(self, slot, port):
+        return f"{self.prefix}.{10 + slot}:{self.PORTS[port]}"
+
+    def configure(self, slots, store):
+        uid, gid = self.lab.run("id -u && id -g").split()
+        self.user = f"{uid}:{gid}"
+        voters = [{"slot": slot, "disk": f"{self.root}/slot-{slot}", "identity": {
+            "node": secrets.token_hex(16), "disk": secrets.token_hex(16), "process": secrets.token_hex(16),
+            "label": f"primitive-{slot}", "control": self.address(slot, "control"),
+            "data": self.address(slot, "data"), "query": self.address(slot, "query")}} for slot in range(slots)]
+        files = {}
+        for voter in voters:
+            disk = voter["disk"]
+            paths = {"token": f"{disk}/token", "version_key": f"{disk}/version-key", "ca": f"{disk}/ca.der",
+                     "certificate": f"{disk}/server.der", "key": f"{disk}/key.der"}
+            admin = ({"listen": self.address(0, "admin"), "state": f"{disk}/operator"}
+                     if self.mode == "managed" and voter["slot"] == 0 else None)
+            config = slot_configuration(voter["slot"], self.mode, self.deployment, paths, store,
+                                        self.address(voter["slot"], "ingress"), admin,
+                                        [other["identity"] for other in voters])
+            prefix = f"slot-{voter['slot']}"
+            files[f"{prefix}/config.json"] = (json.dumps(config, indent=2).encode(), 0o600)
+            files[f"{prefix}/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
+            files[f"{prefix}/version-key"] = ((self.secrets["version_key"] + "\n").encode(), 0o600)
+            for name in ("ca.der", "server.der", "key.der"):
+                files[f"{prefix}/{name}"] = ((TLS / name).read_bytes(), 0o600)
+        files["secrets/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
+        self.lab.push(self.root, files)
+        self.lab.run(f"mkdir -p {' '.join(shlex.quote(voter['disk'] + '/node') for voter in voters)} "
+                     f"{shlex.quote(self.root + '/cli')} && chmod 700 {shlex.quote(self.root)}/*")
+        self.voters = voters
+
+    def provision(self):
+        """Declare the namespaces with the voter's `provision` mode, from the guest."""
+        config = shlex.quote(self.voters[0]["disk"] + "/config.json")
+        code, output, errors = self.lab.guest(
+            f"export CELLAR_PRIMITIVE_COVERAGE={config} AWS_ACCESS_KEY_ID={self.secrets['access']} "
+            f"AWS_SECRET_ACCESS_KEY={self.secrets['secret']} AWS_REGION=us-east-1 "
+            f"AWS_EC2_METADATA_DISABLED=true RUST_LOG={shlex.quote(self.log)}\n"
+            f"exec {shlex.quote(self.report)}/binaries/native/voter provision {shlex.quote(self.root + '/provision')}\n",
+            timeout=300)
+        (self.private / "provision.log").write_text(redact((output + errors).decode(errors="replace"),
+                                                           self.secret_values()))
+        require(code == 0, f"provisioning failed ({code}); see {self.private / 'provision.log'}")
+
+    def create(self, voter):
+        disk, slot = voter["disk"], voter["slot"]
+        environment = {**self.keys(), "AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true",
+                       "CELLAR_PRIMITIVE_COVERAGE": f"{disk}/config.json", "RUST_LOG": self.log,
+                       "CELLAR_NODE": voter["identity"]["label"], "CELLAR_TOKIO_THREADS": "2",
+                       "CELLAR_SHUTDOWN_TOTAL_MS": "10000", "CELLAR_SHUTDOWN_REPORT_JSON": "1"}
+        arguments = ["create", "--name", f"cprim-{self.ident}-slot-{slot}", *self.labels, "--label", f"{ROLE}=voter",
+                     "--label", f"io.cellar.primitive.slot={slot}", "--network", self.network_name,
+                     "--ip", f"{self.prefix}.{10 + slot}", "--restart", "no", "--cpus", "1",
+                     "--memory", str(MEMORY_BYTES), "--memory-swap", str(MEMORY_BYTES), "--cap-drop", "ALL",
+                     "--security-opt", "no-new-privileges", "--read-only",
+                     "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728", "--user", self.user,
+                     "--log-driver", "local", "--log-opt", "max-size=8m", "--log-opt", "max-file=2",
+                     "--mount", f"type=bind,src={disk},dst={disk}"]
+        for key in environment:
+            arguments += ["--env", key]
+        arguments += [self.image, "--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
+                      "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
+                      "--endpoint", f"http://{self.prefix}.2:9000", "--region", "us-east-1"]
+        voter["container"] = self.lab.docker(*arguments, environment=environment)
+        self.containers[f"slot-{slot}"] = voter["container"]
+
+    def wait(self, voter, timeout, ready):
+        """Wait in the guest until the voter's ingress answers, or answers 200.
+
+        A container that exits first gets a retained restart: `docker start`
+        of the same container keeps its identity, disk and cgroup.
+        """
+        address = self.address(voter["slot"], "ingress")
+        script = f'''deadline=$(( $(date +%s) + {int(timeout)} ))
+while :; do
+  [ "$(docker inspect -f '{{{{.State.Running}}}}' {voter["container"]})" = true ] || {{ echo exited; exit 0; }}
+  code=$(curl -s -o /dev/null -w '%{{http_code}}' -H "authorization: Bearer $TOKEN" http://{address}/observe || true)
+  if [ "$code" = 200 ] || {{ [ "$code" != 000 ] && [ -z "$READY" ]; }}; then echo "$code"; exit 0; fi
+  [ "$(date +%s)" -lt "$deadline" ] || {{ echo timeout; exit 0; }}
+  sleep 0.25
+done'''
+        while True:
+            result = self.lab.run(f"TOKEN={self.secrets['token']}\nREADY={'1' if ready else ''}\n{script}\n",
+                                  timeout=timeout + 60).strip()
+            if result == "exited":
+                restarts = self.restarts.get(voter["slot"], 0)
+                require(restarts < RESTARTS, f"voter slot {voter['slot']} exited during startup")
+                self.restarts[voter["slot"]] = restarts + 1
+                self.lab.docker("start", voter["container"])
+                continue
+            require(result != "timeout", f"voter slot {voter['slot']} did not open its ingress")
+            return
+
+    def identity(self, voter, voter_sha256):
+        """The slot's process record, from the guest's view of its cgroup."""
+        container = voter["container"]
+        pid = self.lab.docker("inspect", "--format", "{{.State.Pid}}", container)
+        lines = self.lab.run(f'''cgroup=$(sed -n 's/^0:://p' /proc/{int(pid)}/cgroup)
+echo "$cgroup"
+for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(cat /sys/fs/cgroup$cgroup/$name)"; done''').splitlines()
+        cgroup, limits = lines[0], dict(line.split(" ", 1) for line in lines[1:])
+        voter["limits"] = limits
+        return docker_process(container, voter["disk"], cgroup, limits, voter_sha256)
+
+    def execute(self, argv, environment):
+        settings = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in environment.items())
+        code, output, errors = self.lab.guest(
+            settings + f"exec {shlex.quote(self.report)}/binaries/native/cli " + " ".join(map(shlex.quote, argv))
+            + "\n", timeout=180)
+        return code, output.decode(errors="replace"), errors.decode(errors="replace")
+
+    def put(self, name, data):
+        self.lab.push(f"{self.root}/cli", {name: (data, 0o600)})
+        return f"{self.root}/cli/{name}"
+
+    def capacity(self, index, revision):
+        """The limits this runner read from the voter's cgroup, and that record's digest."""
+        voter = self.voters[index]
+        record = {"container": voter["container"], "cgroup": voter["process"]["cgroup"], **voter["limits"]}
+        quota, period = voter["limits"]["cpu.max"].split()
+        body = json.dumps({
+            "revision": revision, "cpu_millis": int(quota) * 1000 // int(period),
+            "memory_bytes": int(voter["limits"]["memory.max"]),
+            "memory_swap_disabled": voter["limits"]["memory.swap.max"] == "0",
+            "used_memory_bytes": int(voter["limits"]["memory.current"]), "used_durable_bytes": 64 * 1024 * 1024,
+            "evidence_sha256": evidence(record), "evidence_reference": f"docker:{voter['container']}"})
+        path = f"{self.root}/cli/capacity-{index}.json"
+        self.lab.run(f"TOKEN={self.secrets['token']}\n"
+                     f'curl -sf -m 90 --retry 5 --retry-all-errors --retry-delay 2 -o {shlex.quote(path)} '
+                     f'-H "authorization: Bearer $TOKEN" '
+                     f"-H 'content-type: application/json' --data-binary @- "
+                     f"http://{self.address(index, 'ingress')}/capacity <<'BODY'\n{body}\nBODY\n", timeout=120)
+        return path
+
+    def deploy(self, slots, voter_sha256, execution, timeout=600):
+        self.journal()
+        self.network()
+        store = self.start_rustfs()
+        self.configure(slots, store)
+        self.provision()
+        for voter in self.voters:
+            self.create(voter)
+        started = time.monotonic()
+        for voter in self.voters:
+            self.lab.docker("start", voter["container"])
+            self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=False)
+        for voter in self.voters:
+            voter["process"] = self.identity(voter, voter_sha256)
+        if self.mode == "managed":
+            Operator(self.execute, self.put, f"http://{self.address(0, 'admin')}", self.secrets["token"]).provision(
+                [voter["identity"]["node"] for voter in self.voters], self.capacity)
+        for voter in self.voters:
+            self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
+        # A retained restart keeps the container, disk and cgroup; read the
+        # record again in case startup restarted a voter.
+        processes = [self.identity(voter, voter_sha256) for voter in self.voters]
+        records = [{"slot": voter["slot"], "role": "voter", "process": process["id"], "endpoints": {
+            "public": f"http://{self.address(voter['slot'], 'public')}",
+            "command": f"http://{self.address(voter['slot'], 'ingress')}",
+            "observation": f"http://{self.address(voter['slot'], 'ingress')}/observe",
+            "peer": self.address(voter["slot"], "internal")}} for voter, process in zip(self.voters, processes)]
+        return processes, records, {"container": self.containers["rustfs"], **store}
+
+    def run_test(self, report, ident, argv, timeout):
+        """Mirror the execution into the guest, run the exact case there and copy it back."""
+        directory = report / "executions" / ident
+        files = {}
+        for path in directory.rglob("*"):
+            if path.is_file():
+                files[str(path.relative_to(directory))] = (path.read_bytes(), 0o600)
+        for path in directory.rglob("artifacts"):
+            files[str(path.relative_to(directory)) + "/.keep"] = (b"", 0o600)
+        guest = f"{self.report}/executions/{ident}"
+        self.lab.push(guest, files)
+        self.lab.run(f"find {shlex.quote(guest)} -name .keep -delete")
+        script = (f"cd {shlex.quote(self.report)} && env CELLAR_PRIMITIVE_PLAN={shlex.quote(guest)}/plan.json "
+                  f"CELLAR_PRIMITIVE_REPORT={shlex.quote(self.report)} "
+                  f"CELLAR_PRIMITIVE_SECRETS={shlex.quote(self.root)}/secrets RUST_BACKTRACE=1 "
+                  f"timeout --signal=TERM --kill-after=10s {int(timeout)} "
+                  + " ".join(map(shlex.quote, argv))
+                  + f" > {shlex.quote(self.root)}/logs/output.log 2> {shlex.quote(self.root)}/logs/stderr.log; echo $?")
+        self.lab.run(f"mkdir -p -m 700 {shlex.quote(self.root)}/logs")
+        code = int(self.lab.run(script, timeout=timeout + 120).strip())
+        for name, data in self.lab.pull(guest).items():
+            target = directory / name
+            if target.exists():
+                require(target.read_bytes() == data, f"the test changed the runner's {name}")
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+        logs = self.lab.pull(f"{self.root}/logs")
+        return logs["output.log"], logs["stderr.log"], None if code == 124 else code
+
+    def stop(self):
+        """Stop each voter with SIGTERM and record its exit, then remove the execution's resources.
+
+        Every step runs even if an earlier one fails; failures are returned
+        beside the exits, and the execution's journal is closed last.
+        """
+        results, failures = {}, []
+
+        def attempt(step, *args, **options):
+            try:
+                return step(*args, **options)
+            except (RunnerError, OSError, subprocess.SubprocessError) as error:
+                failures.append(redact(str(error), self.secret_values()))
+                return None
+
+        for voter in self.voters:
+            container = voter.get("container")
+            results[voter["slot"]] = None
+            if container is not None and attempt(self.lab.docker, "stop", "--time", "60", container,
+                                                 timeout=120) is not None:
+                code = attempt(self.lab.docker, "inspect", "--format", "{{.State.ExitCode}}", container)
+                results[voter["slot"]] = None if code is None else int(code)
+        for name, container in self.containers.items():
+            logs = attempt(subprocess.run, ["docker", "--context", self.lab.context, "logs", container],
+                           capture_output=True, timeout=120)
+            if logs is not None:
+                (self.private / f"{name}.log").write_text(
+                    redact((logs.stdout + logs.stderr).decode(errors="replace"), self.secret_values()))
+        if "rustfs" in self.containers:
+            attempt(self.lab.docker, "stop", "--time", "30", self.containers["rustfs"], timeout=120)
+        for container in self.containers.values():
+            attempt(self.lab.docker, "rm", container)
+        if getattr(self, "network_name", None):
+            attempt(self.lab.docker, "network", "rm", self.network_name)
+        if self.events is not None:
+            # The daemon delivers the last events shortly after the action.
+            time.sleep(2)
+            self.events.terminate()
+            self.events.wait(30)
+        if failures:
+            results["teardown"] = failures
+        return results
+
+
+def preflight(lab, image, revision, manifest):
+    """Check the lab and the image before any resource exists.
+
+    The lab is Linux with cgroup v2 and room for three voters, RustFS, the test
+    and the CLI. No other execution's container is live. The image was built
+    from this committed source, and its embedded manifest matches it.
+    Returns each role's executable digest inside the image.
+    """
+    os_type, cgroups, cpus, memory = lab.docker(
+        "info", "--format", "{{.OSType}} {{.CgroupVersion}} {{.NCPU}} {{.MemTotal}}").split()
+    require(os_type == "linux" and cgroups == "2", "The lab needs Linux with cgroup v2")
+    require(int(cpus) >= 5 and int(memory) >= 3 * MEMORY_BYTES + 2 * GIB + GIB // 2,
+            "The lab needs five CPUs and 11.5 GiB for three voters, RustFS, the test and the CLI")
+    require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
+    require(lab.docker("image", "inspect", "--format",
+                       '{{index .Config.Labels "org.opencontainers.image.revision"}}', image) == revision,
+            "The image was built from another source revision")
+    isolated = ("run", "--rm", "--network", "none", "--entrypoint")
+    embedded = {}
+    for line in lab.docker(*isolated, "cat", image, f"/usr/local/bin/{MANIFEST}").splitlines():
+        digest, path = line.split("  ", 1)
+        embedded[path] = digest
+    require(embedded == manifest, "The image's embedded source manifest differs from this checkout")
+    digests = {role: lab.docker(*isolated, "sha256sum", image, f"/usr/local/bin/{name}").split()[0]
+               for role, name in BINARIES.items()}
+    require(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests.values()),
+            "Invalid executable digest inside the image")
+    return digests
+
+
+def stage_image(lab, image, report, guest_report, digests):
+    """Copy the image's executables under the host report and the guest mirror, checking each digest."""
+    directory = report / "binaries" / "native"
+    directory.mkdir(parents=True, exist_ok=True)
+    helper = lab.docker("create", "--network", "none", "--label", f"{LABEL}=staging", image)
+    try:
+        for role, name in BINARIES.items():
+            target = directory / role
+            if not target.exists():
+                lab.docker("cp", f"{helper}:/usr/local/bin/{name}", str(target))
+                target.chmod(0o755)
+            with open(target, "rb") as stream:
+                require(hashlib.file_digest(stream, "sha256").hexdigest() == digests[role],
+                        f"The report binds a different {role} executable; use a new report")
+        quoted = shlex.quote(guest_report)
+        lab.run(f"mkdir -p -m 700 {quoted}/binaries/native && " + " && ".join(
+            f"docker cp {helper}:/usr/local/bin/{name} {quoted}/binaries/native/{role}"
+            for role, name in BINARIES.items()))
+        listed = dict(reversed(line.split("  ", 1)) for line in lab.run(
+            f"cd {quoted}/binaries/native && sha256sum voter cli test").splitlines())
+        require(all(listed[role] == digests[role] for role in BINARIES), "The guest mirror's executables differ")
+    finally:
+        lab.docker("rm", helper)
+    return {**digests, "application": digests["voter"]}
