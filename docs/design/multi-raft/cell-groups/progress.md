@@ -27223,7 +27223,7 @@ and 4.
 
 ## CG-17 container sessions increment 2: ports — 2026-12-02
 
-Source: `9cec57512`, stacked on #253 at `c7ef960db`, which merges main at
+Source: `9cec57512` of #264, stacked on #253 at `c7ef960db`, which merges main at
 `1e68dc242`. It implements part of
 [increment 2 of the container session design](container-sessions.md#increment-2-ports)
 on the `docker-exec` profile, toward
