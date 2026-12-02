@@ -75,13 +75,25 @@ mod docker_exec_sessions;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated Linux Docker and a pinned local scaffold image with /bin/sh"]
 async fn docker_exec_sessions_fence_custody_and_reconcile_openings() -> anyhow::Result<()> {
-    docker_exec_sessions::qualify().await
+    docker_exec_sessions::qualify(false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated Linux Docker and a pinned local scaffold image with busybox nc"]
 async fn docker_ports_relay_fence_and_reconcile_fetches() -> anyhow::Result<()> {
-    docker_exec_sessions::ports::qualify().await
+    docker_exec_sessions::ports::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker, a pinned local scaffold image and real RustFS"]
+async fn rustfs_docker_exec_sessions_fence_custody_and_reconcile_openings() -> anyhow::Result<()> {
+    docker_exec_sessions::qualify(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Linux Docker, a pinned local scaffold image and real RustFS"]
+async fn rustfs_docker_ports_relay_fence_and_reconcile_fetches() -> anyhow::Result<()> {
+    docker_exec_sessions::ports::qualify(true).await
 }
 
 #[path = "support/cell_group_sandbox_execution.rs"]

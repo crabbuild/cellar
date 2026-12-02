@@ -4,7 +4,7 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current CG-17 handoff at main `da9e084a6`
+## Current CG-17 handoff at main `4ce2ba59d`
 
 Written on 2026-12-02 for the next session. Next focus: finish CG-17, then
 CG-13, CG-15 and CG-16.
@@ -12,8 +12,8 @@ CG-13, CG-15 and CG-16.
 - No CG pull request is open, and no worker is running.
 - The lab lock is free.
 - The runner's lab VM is stopped, with its disk and Docker build cache kept.
-- Main CI for `da9e084a6` was still queued at handoff. #271 merged while its
-  pull-request checks were pending, so check main CI first.
+- Main CI for `4ce2ba59d` was queued or pending at this checkpoint. #271 also
+  merged while its pull-request checks were pending.
 - CG-17 accepts **0/32** formal cases. The runs below are implementation
   evidence, not acceptance.
 
@@ -28,7 +28,11 @@ Merged since the [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2
 - Container:
   - interactive exec (#253);
   - ports (#264);
-  - the port-session design (#266).
+  - the port-session design (#266);
+  - the generation and term fence split, leased relay sessions, and the shared
+    `Port::upgrade_websocket` path (#273);
+  - the proposed [provider-volume recovery design](provider-volume-recovery.md)
+    (#273).
 - Language adapters:
   - the design (#254);
   - JavaScript WebSockets (#265);
@@ -37,7 +41,8 @@ Merged since the [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2
   - increment 2 (#259, #262);
   - increment 3, the Docker platform, with `minimum_durability` on
     `RaftFleetNamespace` (#271).
-- The unfinished-invocation design (#267) and its decisions (#268).
+- The unfinished-invocation design (#267), its decisions (#268), and retrying
+  dependent calls with their original identity (#273).
 - CI and test budget fixes (#260, #261).
 
 ### Read first
@@ -72,7 +77,7 @@ The [remaining-work audit](remaining-work.md) reflects the adapter and runner
 updates through main `c8eaf3af2`. The local `codex/cg17-atomic-kv-expiry`
 worktree is superseded by main.
 
-### Local implementation checkpoint
+### Evidence from the #273 branch
 
 - Docker term fencing passed the native exec fixture in both image modes and
   both durability minima. The standalone physical test passed after correcting
@@ -134,22 +139,23 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
 
 1. Container port sessions, in the order of their
    [increments](container-port-sessions.md#increments):
-   1. Qualify the D1 generation and term fencing split. The Docker backend
-      and #253's RF3 oracles now distinguish term changes from deletion.
-   2. Qualify provider-side leased relay sessions, including bounded custody
-      after the original WebSocket upgrade deadline.
-   3. Qualify the shared `Port::upgrade_websocket` adapter and its existing
-      WebSocket owner path.
-   4. Invocation-scoped `Port::connect` and `connect_websocket`.
+   - Increments 1–3 are on main in #273. Run the merged-head fencing, relay,
+     and public WebSocket qualification. The remaining evidence includes
+     provider custody after the opening deadline and lifecycle runs with
+     real RustFS and independent voters.
+     The `native-docker-sessions` suite runs the existing in-process RF3
+     scenarios with real RustFS, in both image modes and both minima.
+   - Start implementation at increment 4, invocation-scoped `Port::connect`
+     and `connect_websocket`.
 
    After them:
    - [container sessions](container-sessions.md#increments) increment 3,
      outbound interception;
-   - review and implement the proposed [provider-volume recovery design](provider-volume-recovery.md).
+   - review the proposed [provider-volume recovery design](provider-volume-recovery.md).
 2. Unfinished invocations, in the order of their
    [increments](unfinished-invocations.md#increments):
-   1. Qualify dependent calls retrying their original identity. The retry
-      increment leaves the existing receipt format intact.
+   1. Qualify the original-identity retries merged in #273. The existing
+      receipt format is unchanged in this increment.
    2. The owner. This is a hard cutover of the receipt schema.
    3. The public `CommandFailure::Interrupted` outcome.
 

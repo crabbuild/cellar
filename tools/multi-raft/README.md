@@ -433,6 +433,13 @@ provider-volume/fresh-history disaster qualification.
 The scaffold profile and its separate workspace contract are described in the
 [Docker backend guide](../../crates/cellar-container/docker.md).
 
+Use `--suite native-docker-sessions` with the same pinned fixture to qualify
+interactive exec, port fetch and leased WebSocket openings with real RustFS.
+It runs two cases independently in both image modes and both namespace minima
+for eight configurations. The leader stop is within one host-native process.
+Independent voter loss and the full public WebSocket lifecycle have separate
+oracles in the [port-session design](../../docs/design/multi-raft/cell-groups/container-port-sessions.md#qualification).
+
 ## Ordinary cell RPC and Storage checkpoints
 
 Run the scoped ordinary JSON RPC adapter against an owned RustFS backend:

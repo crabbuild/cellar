@@ -578,6 +578,6 @@ async fn exercise(
 }
 
 /// Both image modes and both durability minima, through normal SDK calls.
-pub(crate) async fn qualify() -> Result<()> {
-    qualify_suite(&PORTS, "CG17_CONTAINER_PORT_PASS").await
+pub(crate) async fn qualify(real_rustfs: bool) -> Result<()> {
+    qualify_suite(&PORTS, "CG17_CONTAINER_PORT_PASS", real_rustfs).await
 }

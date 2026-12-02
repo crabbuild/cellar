@@ -217,7 +217,7 @@ impl Cell for Root {
                     },4096).await?;
                     ensure!(output.exit_code == 0 && output.stdout == b"spawned");
                 }
-                "Fence" => {
+                "Continuity" => {
                     let path = FilePath::new("/workspace/heartbeat")?;
                     let before = self
                         .container
@@ -228,9 +228,10 @@ impl Cell for Root {
                         "detached process never entered execution"
                     );
                     cellar::asyncrt::sleep(std::time::Duration::from_millis(250)).await;
+                    let after = self.container.read_file(&context, path, 4096).await?;
                     ensure!(
-                        self.container.read_file(&context, path, 4096).await? == before,
-                        "old detached execution survived revocation"
+                        after.starts_with(&before) && after.len() > before.len(),
+                        "leader transfer stopped the detached process"
                     );
                 }
                 "Read" => {
@@ -573,9 +574,10 @@ pub async fn qualify(outage: bool) -> Result<()> {
                     while managed_fixture::leader(&cluster.hosts,cluster.history).await?!=next {cellar::asyncrt::sleep(std::time::Duration::from_millis(10)).await;}
                     Ok::<_,anyhow::Error>(())
                 }).await??;
-                call(&cluster,&a,minimum,7,"Fence").await?;
+                call(&cluster,&a,minimum,7,"Continuity").await?;
                 let current=fault.latest.lock().unwrap().clone().context("successor Docker execution claim missing")?;
-                ensure!(current.history()==old.history() && current.sequence()>old.sequence());
+                ensure!(current.history()==old.history() && current.sequence()>old.sequence()
+                    && current.checkpoint().record==old.checkpoint().record);
                 let payload=serde_json::to_vec(&cellar_container::controller::Request{format:1,operation:cellar_container::Operation::ExecOutput.name().into(),
                     input:json!({"options":{"cmd":["/bin/sh","-c","printf stale >> /workspace/heartbeat"]},"max_bytes":4096})})?;
                 let operation=ExecutionOperation::new([209;16],ExecutionOperationKind::Execute,&payload,u64::try_from(cellar::asyncrt::wall_ms())?+5000)?;
