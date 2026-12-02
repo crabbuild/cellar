@@ -175,15 +175,12 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
 - Then the original RustFS gates, each run on its own, without extending any
   budget.
 
-**P0, full family semantics** (cases 2–8 and 21–30):
+**P0, full family semantics** (cases 2–8 and 21–30), detailed under
+[Full family semantics](#full-family-semantics):
 
 1. SQL sessions, and KV TTL and revisions with clocks (cases 26 and 30),
    through runner increment 4.
 2. Queue batches, DLQ and leases (cases 4 and 28).
-   - Seed this from `codex/queue-c16-qualification`. It is in a local Codex
-     worktree, not on origin.
-   - It holds `primitive_compare.py` failed-batch evidence, Queue case isolation
-     in `cell_groups.py`, and a Queue C16 failure record.
 3. EventStream replay and pruning (cases 5 and 28).
 4. Workflow cancellation, compensation and deployment changes (cases 6, 23
    and 29).
@@ -232,6 +229,159 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
 - CG-16 then covers release qualification, the default switch, legacy removal
   and the supported envelope.
 
+### Full family semantics
+
+No family is complete yet: each has scoped passes, and none of the 32 formal
+cases is accepted. Full semantics means each family passes its formal cases,
+2–8 and 21–30, through ordinary public APIs on shared groups. Results,
+receipts and restored bytes must stay exact through leader kills, movement,
+park and wake, clock jumps, retention expiry and deployment changes. The
+oracles are in [primitive-acceptance-cases.md](primitive-acceptance-cases.md),
+and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
+
+**Prerequisites that block every family:**
+
+1. Unfinished invocations, [increments](unfinished-invocations.md#increments)
+   1–3. Until they land, a resend with the same identity gets `Uncertain` or
+   `Unavailable`, so a family run cannot reconcile its commands.
+2. Startup refusals under load. A voter whose first-group publication or
+   catalog write comes back unconfirmed refuses to start, and nothing retries
+   it. See the runner's [development status](primitive-runner.md#development-status).
+3. The runner, the only path that produces evidence: #271's Docker campaign
+   evidence, then increment 4 (SQL and KV under `retry` and `leader`) and
+   increment 5 (each family's scenarios).
+4. The three P0 native failures, all inside these families: EventStream
+   initial activation, Axum SQL managed startup and the loaded public SQL read.
+
+**SQL sessions and KV** (cases 2 and 26, with 22 for nested transactions and
+30 for TTL clocks):
+
+- On main:
+  - sessions use one primary bookmark through the ordinary binding;
+  - KV expiry commits through `kv/raft_expiry.rs`;
+  - real RustFS SQL passed 3/3 and KV 2/2 functions at `1b6dfb3f7`.
+- Needed: the full public Database, Session and KV binding surface, not
+  `CommandContext.sql` stand-ins:
+  - batches, migrations and rollback;
+  - bookmarks under the binding's read policy;
+  - rejection of foreign or stale minimum-version tokens;
+  - KV revision conditions, metadata, TTL, bulk operations, list cursors and
+    large values, each before and after movement and restart.
+- Qualification: runner increment 4.
+- Retire `codex/cg17-atomic-kv-expiry`, which main supersedes.
+
+**Filesystem and payload GC** (cases 8, 25 and 27):
+
+- On main: filesystem and payload storage on shared groups pass their scoped
+  checkpoints.
+- No shared-group filesystem design exists, so one comes first. It should
+  cover:
+  - the existing filesystem conformance profile on the shared backend;
+  - descriptor lifetimes: never persisted or borrowed across leaders or cells;
+  - rename and unlink with open handles, offsets, directory cookies, sparse
+    chunks and quotas;
+  - bounded revision-aware GC;
+  - `delete_all` refusing live entries, pins and unfinished reclamation;
+  - sync and fsync faults with `NotApplied`, `LocallyCommitted` and `Unknown`
+    outcomes.
+- Payload GC:
+  - keep four kinds distinct: external KV and Blob objects, Blob bytes in SQL,
+    SQLite filesystem chunks and provider volumes;
+  - inject faults before and after the upload, the reference commit and the
+    archive publication;
+  - collect against every live image, retained cut, reader, transfer and
+    pending upload;
+  - restore real bytes from an older cut, and fail closed when content is
+    missing.
+- Provider-volume recovery has no shared-group design either.
+
+**Queue** (cases 4, 28 and 30; [remaining scope](queue-durable-work.md#qualification-and-remaining-scope)):
+
+- On main:
+  - `queue-primitives` passed 12/12 real RustFS configurations: ack, retry,
+    DLQ, purge, retention replay and a lost S3 DLQ transfer between groups;
+  - transfer payload identity passed 3 cases in 6 configurations.
+- Needed:
+  - partial batch acknowledgement across failover;
+  - settlement by an old lease, where a stale consumer cannot acknowledge a
+    newer delivery;
+  - purge during delivery;
+  - fixes for the failed load runs: producer 15's ambiguous expiry and the
+    cold DLQ start with an S3 minimum;
+  - leases and delays under clock jumps;
+  - deployment changes, movement and wake.
+- Seed this from `codex/queue-c16-qualification`. It is in a local Codex
+  worktree, not on origin, and holds `primitive_compare.py` failed-batch
+  evidence, Queue case isolation in `cell_groups.py` and a Queue C16 failure
+  record.
+
+**EventStream** (cases 5, 24 and 28; [qualification boundary](event-stream-durable-work.md#qualification-boundary)):
+
+- On main: publication, subscriptions and the outbox run on shared groups.
+  Linux passed 11 binding, Consume and Ack functions in 34 configurations; the
+  macOS gates still fail.
+- Needed:
+  - initial activation within its 3 s deadline;
+  - checkpoint and receipt pruning;
+  - delete and recreate;
+  - slow consumers and retained-reader GC;
+  - name-only selectors and operator catalog routing;
+  - grant changes across deployments;
+  - stale subscription generations;
+  - a reply lost after commit, redelivered with a byte-identical identity.
+
+**Workflow** (cases 6, 23, 29 and 30; [remaining gates](workflow-durability.md#qualification-and-remaining-gates)):
+
+- On main: the lifecycle fixture passes 8 configurations at `c6e9f7e95`,
+  covering compensation, retries, streams, voter replacement, and park and
+  wake.
+- Needed:
+  - cancellation and compensation across a leader kill, with stale settlement
+    refused;
+  - kills before and after a step result is persisted;
+  - unknown external steps reconciled or reported unresolved, never rerun
+    under a new identity. This needs the unfinished-invocation owner;
+  - definition and deployment changes with pending steps;
+  - sleeps and retries under clock jumps.
+
+**Cases shared across families:**
+
+- 24: after a kill, or park and wake, pending work resumes without client
+  traffic.
+- 28: every receipt kind keeps its documented retention through pruning,
+  expiry, purge, delete and recreate, movement and archive recovery. The kinds
+  are command, inbox, queue-transfer, stream-ack and workflow receipts.
+- 29: every framework schema is inventoried. Each change either has a
+  supported path with pending queues, steps, streams and cleanup, or is refused
+  before activation.
+- 30 has a tooling gap:
+  - The runner's [faults](primitive-runner.md#faults) include no clock fault,
+    and no clock tooling exists in the repository.
+  - Containers share the VM's wall clock, and Linux time namespaces do not
+    cover `CLOCK_REALTIME`. Skewing one voter's clock needs either a time shim
+    in the voter image or one VM per voter.
+  - Suspension is simpler: `docker pause` works, and the Docker event journal
+    records it.
+
+**Order:**
+
+1. Clear the four prerequisites.
+2. SQL and KV through runner increment 4. This sets the pattern for every
+   family driver.
+3. Queue, the most mature, then EventStream, then Workflow, which needs the
+   owner for case 23.
+4. Filesystem and payload GC, after its design is reviewed.
+5. Add clock faults to the runner before any family claims case 30.
+
+**Open decisions for the user:**
+
+1. Clock faults: a time shim in the voter image, or one VM per voter.
+2. Queue `max_concurrency`: shared groups run one callback at a time per
+   broker per node. Either build real concurrency, or record that ceiling as
+   the supported contract. CG-16 forbids narrowing support without saying so.
+3. Deployment changes: for each family, which schema and deployment changes
+   are supported, and which are refused before activation (case 29).
+
 ### User decisions
 
 - **Workers:**
@@ -256,8 +406,11 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
   - Unfinished invocations: the
     [five decisions](unfinished-invocations.md#decisions).
   - Container port sessions: [D1 to D6](container-port-sessions.md#decisions).
-- **Still open:** the runner's [decisions for review](primitive-runner.md#decisions-for-review).
-  The lab host is effectively decided: the development Mac, serially.
+- **Still open:**
+  - the runner's [decisions for review](primitive-runner.md#decisions-for-review).
+    The lab host is effectively decided: the development Mac, serially;
+  - the three family-semantics decisions under
+    [Full family semantics](#full-family-semantics).
 
 ### Operational notes
 
