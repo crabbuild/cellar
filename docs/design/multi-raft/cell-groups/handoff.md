@@ -175,13 +175,16 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
   - a loaded public SQL read with no response.
 
   Both original gates passed on `4ce2ba59d` and with the managed stop change.
-  A second baseline run under shared-host load passed the traced EventStream
-  gate and original Axum SQL gate. All three intermittent failures remain open.
+  On `8f3913515`, the traced EventStream and original Axum SQL tests passed
+  again under ambient load and bounded disk-sync contention. All three
+  intermittent failures remain open.
 - The managed stop reporter seals its queue and joins admitted work before
   the Node closes Raft. The cancelled join waiter, retained-boot, directory
   shutdown, pending SQL proposal and signed maintenance tests passed.
-- Then the original RustFS gates, each run on its own, without extending any
-  budget.
+- On `8f3913515`, the original RustFS HTTP/service/generated RPC (97.8 s),
+  EventStream (54.3 s), and Cache/response-body (58.3 s) gates passed in
+  separate runs using the existing debug test binary. A separate RustFS
+  Axum SQL diagnostic passed in 139.6 s. All runs used the original budgets.
 
 **P0, full family semantics** (cases 2–8 and 21–30), detailed under
 [Full family semantics](#full-family-semantics):
