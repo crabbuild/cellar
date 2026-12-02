@@ -55,6 +55,8 @@ The plan runner requires Python 3.11 or newer and Git; it has no Python package 
    [qualification](qualification.md). These define the target, including crash
    behavior and final release gates; they supersede fixed assignment as the final
    target. Fixed assignment is an intermediate milestone only.
+   The [TLA+ checks](qualification.md#bounded-tla-model-checking) exercise the
+   write, transfer and disaster-recovery contracts.
 2. Run the commands below from the repository root. `ready` reports dependency
    eligibility; `show CG-07` emits a complete executor brief, source excerpts,
    scope, steps, exact test commands and completion rules. It never runs them.
