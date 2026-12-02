@@ -134,6 +134,42 @@ impl RunContext {
     }
 }
 
+/// How a driver reaches one process slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoints {
+    /// The public listener, serving both native and Axum routes.
+    pub public: String,
+    /// The application's canonical command ingress.
+    pub command: String,
+    /// The authenticated observation endpoint.
+    pub observation: String,
+    /// The node's peer listener.
+    pub peer: String,
+}
+
+/// One process slot the runner created before the test started.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    pub slot: u64,
+    pub role: String,
+    /// The [`Process`] identity this slot runs.
+    pub process: String,
+    pub endpoints: Endpoints,
+}
+
+/// The execution's object store. Credentials stay in the secrets directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rustfs {
+    /// The labelled container on the Docker platform; none in development.
+    pub container: Option<String>,
+    pub endpoint: String,
+    pub bucket: String,
+    pub prefix: String,
+}
+
 /// The runner's description of one execution: one exact case on one fresh
 /// deployment, covering every cell whose context it lists. Every context
 /// repeats the plan's platform, source, executables and processes.
@@ -147,6 +183,9 @@ pub struct Plan {
     pub source_revision: String,
     pub binaries: BTreeMap<String, String>,
     pub processes: Vec<Process>,
+    /// Every process slot, with its role and endpoints.
+    pub slots: Vec<Slot>,
+    pub rustfs: Rustfs,
     /// Report-relative paths of the cells' run contexts.
     pub cells: Vec<String>,
 }
@@ -164,6 +203,19 @@ impl Plan {
             "invalid execution identity"
         );
         validate_shared(&self.source_revision, &self.binaries, &self.processes)?;
+        let processes: BTreeSet<_> = self.processes.iter().map(|p| p.id.as_str()).collect();
+        let mut slots = BTreeSet::new();
+        for slot in &self.slots {
+            ensure!(
+                slots.insert(slot.slot) && processes.contains(slot.process.as_str()),
+                "plan slot {} repeats or names an unlisted process",
+                slot.slot
+            );
+        }
+        ensure!(
+            slots.len() == processes.len(),
+            "every planned process needs exactly one slot"
+        );
         ensure!(!self.cells.is_empty(), "primitive plan names no cells");
         Ok(())
     }
@@ -366,6 +418,10 @@ impl Execution {
 
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+
+    pub fn cells(&self) -> &[Evidence] {
+        &self.cells
     }
 
     pub fn cells_mut(&mut self) -> &mut [Evidence] {

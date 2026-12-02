@@ -28,6 +28,12 @@ mod dispatch_reply;
 mod acceptance;
 #[path = "support/cell_group_primitive_evidence.rs"]
 mod evidence;
+#[path = "support/cell_group_primitive_driver.rs"]
+mod primitive_driver;
+#[path = "support/cell_group_primitive_relay.rs"]
+mod primitive_relay;
+#[path = "support/cell_group_primitive_sql.rs"]
+mod primitive_sql;
 
 /// The validator's negative suite. Lowering it requires reviewing case 31.
 const COVERAGE_REJECTION_TESTS: usize = 15;
@@ -112,6 +118,20 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         .map(|role| (role.to_owned(), evidence::sha256(role.as_bytes())))
         .collect();
     binaries.insert("voter".into(), voter);
+    let slots = (0..)
+        .zip(&processes)
+        .map(|(slot, process)| evidence::Slot {
+            slot,
+            role: if slot < 3 { "voter" } else { "standby" }.into(),
+            process: process.id.clone(),
+            endpoints: evidence::Endpoints {
+                public: format!("http://10.0.0.{slot}:8080"),
+                command: format!("http://10.0.0.{slot}:8081"),
+                observation: format!("http://10.0.0.{slot}:8081/observe"),
+                peer: format!("10.0.0.{slot}:7000"),
+            },
+        })
+        .collect();
     let plan = evidence::Plan {
         format: 1,
         execution: "leader-0".into(),
@@ -120,6 +140,13 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         source_revision: "f".repeat(40),
         binaries,
         processes,
+        slots,
+        rustfs: evidence::Rustfs {
+            container: Some("7".repeat(64)),
+            endpoint: "http://rustfs:9000".into(),
+            bucket: "cellar-primitive".into(),
+            prefix: "run".into(),
+        },
         cells: Vec::new(),
     };
     // One execution covers the entry's `sdk` and `native` cells together.
@@ -191,6 +218,8 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         for cell in execution.cells_mut() {
             cell.group("range-a/initial", &ids[..3], 1)?;
             cell.group("range-b/initial", &ids[..3], 1)?;
+            // Restored bytes become report artifacts the check rehashes.
+            cell.payload(&evidence::sha256(b"restored bytes"), b"restored bytes")?;
             let path = cell.configuration().path.clone();
             for (number, symbol) in symbols.iter().enumerate().skip(skip) {
                 let kind = if number == 0 {
@@ -280,6 +309,194 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
             "unexpected run check result: {checked}"
         );
     }
+    Ok(())
+}
+
+/// CG-17 case 26. With a runner's plan this runs the SQL binding's retry
+/// scenario on every public path of the planned deployment and writes each
+/// cell's evidence. Without a plan it checks only that the drivers cover every
+/// symbol of their entries, and prints no marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> {
+    primitive_driver::run_case(
+        "primitives_sql_sessions_kv_ttl_and_revision_conditions",
+        vec![Box::new(primitive_sql::SqlBinding::default())],
+    )
+    .await
+}
+
+/// A driver that omits one public symbol of its entry fails the coverage
+/// check that every case runs without a plan.
+#[test]
+fn primitive_drivers_must_cover_every_symbol_of_their_entries() -> Result<()> {
+    struct Partial(primitive_sql::SqlBinding, usize);
+
+    impl primitive_driver::FamilyDriver for Partial {
+        fn entries(&self) -> &'static [&'static str] {
+            self.0.entries()
+        }
+
+        fn coverage(&self) -> Vec<(&'static str, Vec<primitive_driver::Path>)> {
+            let mut coverage = self.0.coverage();
+            if self.1 == 0 {
+                coverage.pop();
+            } else {
+                coverage[0].1.pop();
+            }
+            coverage
+        }
+
+        fn prepare<'a>(
+            &'a mut self,
+            deployment: &'a primitive_driver::Deployment,
+        ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+            self.0.prepare(deployment)
+        }
+
+        fn phase<'a>(
+            &'a mut self,
+            phase: primitive_driver::Phase,
+            deployment: &'a primitive_driver::Deployment,
+            faults: &'a mut primitive_driver::Faults,
+        ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+            self.0.phase(phase, deployment, faults)
+        }
+
+        fn records(
+            &mut self,
+            path: primitive_driver::Path,
+        ) -> Result<Vec<primitive_driver::Record>> {
+            self.0.records(path)
+        }
+    }
+    primitive_driver::check_coverage(&primitive_sql::SqlBinding::default())?;
+    for omission in [0, 1] {
+        ensure!(
+            primitive_driver::check_coverage(&Partial(Default::default(), omission)).is_err(),
+            "a driver missing a symbol or a path passed its coverage check"
+        );
+    }
+    Ok(())
+}
+
+/// The SQL driver's model predicts each scripted result and state before the
+/// call, and counts duplicate effects from independent state.
+#[test]
+fn sql_binding_model_predicts_results_states_and_duplicates() -> Result<()> {
+    use evidence::OutcomeKind;
+    let mut model = primitive_sql::Model::default();
+    let script = [
+        ("migrate", json!(null), OutcomeKind::Committed),
+        (
+            "write",
+            json!({"id": 1, "v": "one"}),
+            OutcomeKind::Committed,
+        ),
+        ("run", json!({"id": 1}), OutcomeKind::Committed),
+        ("exec", json!(null), OutcomeKind::Committed),
+        ("batch_refused", json!(null), OutcomeKind::Refused),
+        ("session", json!(null), OutcomeKind::Committed),
+        ("reads", json!(null), OutcomeKind::Observed),
+        ("dump", json!(null), OutcomeKind::Refused),
+    ];
+    for (operation, input, kind) in &script {
+        let expected = model.expect(operation, input, &format!("key-{operation}"))?;
+        ensure!(
+            expected.kind == *kind,
+            "{operation} predicted {:?}",
+            expected.kind
+        );
+        ensure!(
+            (expected.kind == OutcomeKind::Refused) == expected.error.is_some(),
+            "{operation} refusal code"
+        );
+    }
+    let state = model.state();
+    ensure!(
+        state["items"] == json!([[1, "one", 1, ""], [10, "ten", 1, ""], [11, "eleven", 0, ""]])
+            && state["ops"] == json!([["key-write", "{\"id\":1,\"v\":\"one\"}"]])
+            && state["migrations"] == json!(["init"]),
+        "unexpected model state {state}"
+    );
+    let reads = model.expect("reads", &json!(null), "key-reads-2")?;
+    ensure!(
+        reads.result["first"] == "one" && reads.result["raw"][0] == json!(["id", "v", "n"]),
+        "unexpected read prediction {}",
+        reads.result
+    );
+    // The same key twice, or an increment applied twice, is a duplicate commit.
+    let mut doubled = state.clone();
+    doubled["ops"] = json!([["key-write", "a"], ["key-write", "a"]]);
+    doubled["items"][0][2] = json!(2);
+    ensure!(model.duplicates("write", &json!({"id": 1}), "key-write", &doubled) == 1);
+    ensure!(model.duplicates("run", &json!({"id": 1}), "key-run", &doubled) == 1);
+    ensure!(model.duplicates("write", &json!({"id": 1}), "key-write", &state) == 0);
+    ensure!(
+        primitive_sql::canonical(&json!({"b": 1, "a": [{"d": 2, "c": 3}]}))
+            == br#"{"a":[{"c":3,"d":2}],"b":1}"#.to_vec()
+    );
+    Ok(())
+}
+
+/// The relay forwards the whole request, then loses exactly one successful
+/// reply when armed. A failed reply passes through while it stays armed, and
+/// later exchanges pass through unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::disallowed_methods)] // A loopback upstream in the test process.
+async fn primitive_relay_loses_one_reply_after_the_request_completes() -> Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let upstream = server.local_addr()?;
+    let received = Arc::new(AtomicUsize::new(0));
+    let counted = received.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = server.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 5];
+                if stream.read_exact(&mut request).await.is_ok() {
+                    let reply: &[u8] = match &request {
+                        b"hello" => b"HTTP/1.1 200 OK\r\n\r\n",
+                        _ => b"HTTP/1.1 503 Service Unavailable\r\n\r\n",
+                    };
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(reply).await;
+                }
+            });
+        }
+    });
+    let relay = primitive_relay::Relay::start(upstream).await?;
+    let exchange = |request: &'static [u8]| {
+        let address = relay.address();
+        async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await?;
+            stream.write_all(request).await?;
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await?;
+            Ok::<_, anyhow::Error>(reply)
+        }
+    };
+    relay.arm();
+    ensure!(
+        exchange(b"fails").await?.starts_with(b"HTTP/1.1 503"),
+        "an armed relay lost a failed reply"
+    );
+    ensure!(relay.dropped() == 0, "a failed reply disarmed the relay");
+    ensure!(
+        exchange(b"hello").await?.is_empty(),
+        "an armed relay forwarded the reply"
+    );
+    ensure!(
+        received.load(Ordering::SeqCst) == 2,
+        "the request did not complete"
+    );
+    relay.settled(1)?;
+    ensure!(
+        exchange(b"hello").await?.starts_with(b"HTTP/1.1 200"),
+        "a disarmed relay changed the reply"
+    );
+    relay.settled(1)?;
+    ensure!(received.load(Ordering::SeqCst) == 3);
     Ok(())
 }
 
