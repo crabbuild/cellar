@@ -68,6 +68,24 @@ generation cannot authorize recovery. If the run is lost after the provider
 seals its manifest, the owner queries that same checkpoint operation before
 attempting publication again.
 
+### Transferring the retention hold
+
+The provider records the checkpoint operation and its upload hold before the
+first chunk is written. The hold covers the sealed manifest and all referenced
+chunks until the provider receives proof that the exact cell archive cut
+retains them. A Quorum-committed reference alone cannot release the hold. A
+lost proof response leaves the hold in place and is recovered by reading the
+same archive cut and verifying its manifest reference. The provider releases an
+abandoned hold only after the cell owner proves that publication cannot still
+commit and that no retained cut references its manifest.
+
+The operator's checkpoint receipt names the cell archive cut, provider
+checkpoint operation and manifest digest. A retry returns the same receipt
+after both proofs exist. Provider operations that write to the volume stay
+fenced until publication settles. The cell can continue committing unrelated
+SQLite work because the selected archive cut identifies the transaction that
+contains the manifest reference.
+
 ## Restore and collection
 
 For a retained engine, verify the original provider journal and volume identity
@@ -101,6 +119,10 @@ affected binding unavailable.
 - Inject lost replies and crash after each of the physical seal, first object
   upload, manifest addition, cell reference and archive publication. Replay
   the original checkpoint identity, and verify exactly one selected manifest.
+- Interrupt the transfer of the retention hold after each owner records its
+  proof. Run collection before retrying and verify that the selected cut still
+  restores every chunk. Collect an abandoned upload after proving its reference
+  cannot commit.
 - Restore an older retained cut after replacing and deleting newer volumes.
   Verify original bytes, metadata and operation receipts. Inject missing and
   corrupt objects and an unconfirmed old-host fence.

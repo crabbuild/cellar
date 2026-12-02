@@ -18,8 +18,6 @@ use anyhow::{ensure, Context as _, Result};
 use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, oneshot};
 
-const MAX_ROUTE_BYTES: usize = 64 * 1024;
-
 pub(crate) trait HttpHandler: Send + Sync {
     fn dispatch(
         &self,
@@ -43,16 +41,7 @@ pub(crate) struct Persistent {
 
 impl Persistent {
     pub(super) fn capture(fetcher: &Fetcher, context: &Context) -> Result<Self> {
-        fetcher.check_context(context)?;
-        context.container_provider_authority()?.check(context)?;
-        ensure!(
-            fetcher.loaded.is_none(),
-            "persistent container routes require a deployed Worker"
-        );
-        ensure!(
-            fetcher.generation != 0 && fetcher.generation == context.generation,
-            "persistent container routes require the current explicit deployment generation"
-        );
+        let route = fetcher.deployed_route(context)?;
         let identity = context
             .identity()
             .context("persistent route requires a root cell")?;
@@ -63,8 +52,6 @@ impl Persistent {
         let calls = SVC_CALL_TX
             .get_in(host)
             .context("persistent route has no service channel")?;
-        let mut remaining = MAX_ROUTE_BYTES;
-        let route = fetcher.route(&mut remaining)?;
         Ok(Self {
             host: Arc::downgrade(host),
             scope: identity.scope.clone(),

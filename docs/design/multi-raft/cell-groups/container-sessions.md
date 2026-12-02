@@ -199,6 +199,13 @@ and the next framework command purges them. Delivery to the target keeps the
 at-least-once and unknown-outcome contract of arbitrary HTTP. Cellar adds no
 deduplication.
 
+The shared SDK now stages the canonical target, deployment route and exact
+claim in a private SQLite row. A trusted adapter declares an enforcing
+authority per protocol and receives the route identity during preparation.
+The SDK checks the claim again against the current group, term and binding
+after source proof and on return. The Docker adapter still needs the helper
+and authenticated request path before it can declare support.
+
 ## Current provider
 
 The only fenced shared provider is the
@@ -222,9 +229,10 @@ or reconcile ambiguous operations keeps admission refused.
 
 On a shared-group `Container`, after the handle's ownership check:
 
-- The three `intercept_*` methods refuse with
-  `CommandFailure::UnsupportedCapability` before parsing the target or starting
-  an effect. `exec` and `port` require `ContainerAdapter::supports_sessions`.
+- Without an interception authority for the requested protocol, the three
+  `intercept_*` methods refuse with `CommandFailure::UnsupportedCapability`
+  before parsing the target or starting an effect. `exec` and `port` require
+  `ContainerAdapter::supports_sessions`.
   A port's `connect` and `connect_websocket` require
   `ContainerAdapter::supports_port_connections`, and `upgrade_websocket`
   requires `ContainerAdapter::supports_port_websocket`. Missing adapter support

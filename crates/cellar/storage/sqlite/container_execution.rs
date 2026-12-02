@@ -78,7 +78,7 @@ fn validate_owner(owner: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read(connection: &Connection, binding: &str) -> anyhow::Result<Option<Claim>> {
+pub(super) fn read(connection: &Connection, binding: &str) -> anyhow::Result<Option<Claim>> {
     if !SCHEMA.check(connection)? {
         return Ok(None);
     }
@@ -98,7 +98,7 @@ fn read(connection: &Connection, binding: &str) -> anyhow::Result<Option<Claim>>
         .optional()?)
 }
 
-fn reserve(
+pub(super) fn reserve(
     connection: &Connection,
     binding: &str,
     expected: &BindingCheckpoint,

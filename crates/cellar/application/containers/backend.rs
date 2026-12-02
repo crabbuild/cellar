@@ -2,7 +2,8 @@
 
 //! Host-selected container adapters and exact invocation observations.
 use super::{
-    BackendIdentity, BindingJournal, BindingLifecycleGuard, ExecInfo, ExecOptions, ExecOutput,
+    BackendIdentity, BindingJournal, BindingLifecycleGuard, ContainerOutboundProtocol,
+    ContainerOutboundRegistration, ExecInfo, ExecOptions, ExecOutput, ExecutionFenceAuthority,
     FileMetadata, FilePath, StartOptions, TerminalSize,
 };
 use crate::application::{
@@ -229,6 +230,28 @@ pub trait ContainerAdapter: Send + Sync {
         false
     }
 
+    /// The enforcing authority for a protocol the provider can intercept.
+    /// Declaring support requires claim-bound rule custody and authenticated
+    /// provider ingress back to Cellar.
+    fn outbound_authority(
+        &self,
+        _protocol: ContainerOutboundProtocol,
+    ) -> Option<Arc<dyn ExecutionFenceAuthority>> {
+        None
+    }
+
+    /// Prepare installation of one rule without provider I/O. The route row
+    /// and preceding business writes are proven before the returned call runs.
+    /// Reconcile the original Configure operation if its reply is lost.
+    fn prepare_outbound<'a>(
+        &'a self,
+        _context: &'a Context,
+        _registration: ContainerOutboundRegistration,
+        _lifecycle: &'a BindingLifecycleGuard,
+    ) -> Result<PreparedContainerCall<'a>> {
+        anyhow::bail!(CommandFailure::UnsupportedCapability)
+    }
+
     /// Schedule an invocation-owned TCP relay. The adapter must retain
     /// lifecycle admission and establish source proof before provider entry.
     fn connect_port(
@@ -250,7 +273,7 @@ pub trait ContainerAdapter: Send + Sync {
 }
 
 pub(crate) struct Binding {
-    adapter: Arc<dyn ContainerAdapter>,
+    pub(super) adapter: Arc<dyn ContainerAdapter>,
     pub(crate) identity: BackendIdentity,
     pub(crate) max_body_bytes: usize,
 }
@@ -301,7 +324,7 @@ impl Binding {
 
 #[derive(Clone)]
 pub(super) struct Handle {
-    binding: Arc<Binding>,
+    pub(super) binding: Arc<Binding>,
     resources: Weak<crate::application::storage::Resources>,
     scope: Arc<str>,
     epoch: u64,

@@ -4,6 +4,7 @@
 pub(crate) mod backend;
 mod lifecycle;
 mod native;
+mod outbound;
 mod port;
 mod session;
 mod values;
@@ -40,6 +41,7 @@ pub use backend::{
 pub(crate) use lifecycle::{
     BackgroundAdmission, ForegroundProbe, InspectionAdmission, LifecycleHold, LifecycleLocks,
 };
+pub use outbound::{ContainerOutboundProtocol, ContainerOutboundRegistration};
 use std::{sync::Arc, time::Duration};
 pub use values::{ExecInfo, ExecOptions, ExecOutput, StartOptions};
 
@@ -389,33 +391,27 @@ impl Container {
         }
     }
 
-    /// Whether this activation can intercept container HTTP egress. Shared-group
-    /// cells report `false`: no provider owns a fenced egress route yet.
+    /// Whether the selected container adapter can own an HTTP interceptor.
     pub fn supports_outbound_http(&self, context: &Context) -> Result<bool> {
         match &self.0 {
             Owner::Native(native) => native.supports_outbound_http(context),
             Owner::Shared(shared) => {
-                shared.check(context)?;
-                Ok(false)
+                shared.supports_outbound(context, ContainerOutboundProtocol::Http)
             }
         }
     }
 
-    /// Whether this activation can intercept container HTTPS egress.
-    /// Shared-group cells report `false`, as for HTTP.
+    /// Whether the selected container adapter can own an HTTPS interceptor.
     pub fn supports_outbound_https(&self, context: &Context) -> Result<bool> {
         match &self.0 {
             Owner::Native(native) => native.supports_outbound_https(context),
             Owner::Shared(shared) => {
-                shared.check(context)?;
-                Ok(false)
+                shared.supports_outbound(context, ContainerOutboundProtocol::Https)
             }
         }
     }
 
     /// Route container HTTP to `target` through a declared service or export.
-    /// Shared-group cells refuse with `UnsupportedCapability` before parsing the
-    /// target or capturing the route, as for the other interception methods.
     pub fn intercept_outbound_http(
         &self,
         context: &Context,
@@ -424,12 +420,12 @@ impl Container {
     ) -> HandlerFuture<()> {
         match &self.0 {
             Owner::Native(native) => native.intercept_outbound_http(context, target, fetcher),
-            Owner::Shared(shared) => {
-                if let Err(error) = shared.check(context) {
-                    return Box::pin(async move { Err(error) });
-                }
-                unowned_session()
-            }
+            Owner::Shared(shared) => shared.install_outbound(
+                context,
+                ContainerOutboundProtocol::Http,
+                || cellar_egress::HttpTarget::parse(target),
+                fetcher,
+            ),
         }
     }
 
@@ -440,12 +436,12 @@ impl Container {
     ) -> HandlerFuture<()> {
         match &self.0 {
             Owner::Native(native) => native.intercept_all_outbound_http(context, fetcher),
-            Owner::Shared(shared) => {
-                if let Err(error) = shared.check(context) {
-                    return Box::pin(async move { Err(error) });
-                }
-                unowned_session()
-            }
+            Owner::Shared(shared) => shared.install_outbound(
+                context,
+                ContainerOutboundProtocol::Http,
+                || Ok(cellar_egress::HttpTarget::all()),
+                fetcher,
+            ),
         }
     }
 
@@ -457,12 +453,12 @@ impl Container {
     ) -> HandlerFuture<()> {
         match &self.0 {
             Owner::Native(native) => native.intercept_outbound_https(context, target, fetcher),
-            Owner::Shared(shared) => {
-                if let Err(error) = shared.check(context) {
-                    return Box::pin(async move { Err(error) });
-                }
-                unowned_session()
-            }
+            Owner::Shared(shared) => shared.install_outbound(
+                context,
+                ContainerOutboundProtocol::Https,
+                || cellar_egress::HttpTarget::https(target),
+                fetcher,
+            ),
         }
     }
 }

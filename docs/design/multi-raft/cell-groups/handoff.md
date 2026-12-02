@@ -136,6 +136,25 @@ campaign used one host-native process for three voters. The full lease and
 owner lifecycle, independent-voter failure and formal acceptance gates remain
 open.
 
+### Outbound interception checkpoint
+
+The SDK now stages a deployed service route and canonical target in the
+shared cell image under the binding's exact execution claim. The adapter can
+reserve the original `Configure` receipt before provider entry. The SDK proves
+the staged row and business writes together and rechecks the current term,
+group and binding around installation. The authenticated provider callback and
+Docker proxy with its per-run CA remain the next implementation work. The
+[volume recovery design](provider-volume-recovery.md#transferring-the-retention-hold)
+now specifies when the provider can release an upload hold to the archive
+owner.
+
+The seven focused library tests passed. They cover the route budget,
+replacement and stale-claim pruning, transaction rollback, guest SQL refusal,
+retained execution claims and the Fleet deployment route's existing epoch
+gate. The native RF3 refusal fixture also passed in both image modes and
+both namespace minima. Adapters without interception authority refused before
+provider preparation, and application writes still committed.
+
 ### Evidence still owed on merged work
 
 Never push to a merged branch. This has happened twice already: #267's
