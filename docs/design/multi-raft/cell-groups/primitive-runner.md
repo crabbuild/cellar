@@ -486,6 +486,13 @@ scenarios, entries and feature modes stay open.
 
 ## Development status
 
+The third increment's Docker slice passed all 16 SQL `retry` executions and
+48 independently checked cells at `8c0b576d3`. It used independent voter
+containers and real RustFS in both namespace modes, image modes, durability
+minima and occupancies. The assembled report has diagnostic status. The
+[handoff checkpoint](handoff.md#runner-verification-checkpoint) records the
+source and evidence location.
+
 The second increment delivers the slice in development form:
 
 - **Runner.** [`primitive_runner.py`](../../../../tools/multi-raft/primitive_runner.py)

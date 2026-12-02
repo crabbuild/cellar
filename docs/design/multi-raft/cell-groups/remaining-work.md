@@ -43,7 +43,7 @@ records follow-up implementation and qualification.
 | Unfinished invocations | [Owner and dependent-call retry design](unfinished-invocations.md) and decisions (#267, #268). Same-identity dependent retries are on main (#273). | Qualify the merged retries, then implement the receipt owner and its typed `CommandFailure::Interrupted` outcome. |
 | Language adapters | JavaScript WebSockets (#265) and Python cells (#269) on shared groups. | [Increments 4–6](language-adapters.md#increments) cover bindings, RPC and services, lifecycle, and the runner with the accepted 1,184-cell hybrid across both languages. |
 | Managed stop | Managed-stop work joins before Node shutdown, with gate diagnostics (#274). | Repeat the [original P0 gates](handoff.md#remaining-work-in-the-users-order) under their existing budgets. EventStream activation, Axum SQL startup and a loaded public SQL read have intermittent failures. |
-| Combined recovery | Runner increments 2 and 3 (#259, #262, #271), including CLI provisioning, Docker platform and `RaftFleetNamespace::minimum_durability`. The native development SQL `retry` run passed `check-run --development` in all 16 executions. | Build the Docker image and run the 16 SQL `retry` executions. Startup refusals and unfinished invocations remain open. Increments 4 and 5 add the SQL and KV matrix and the other families. Cases 14–18 cover leader kill, quorum loss, replacement, split/merge, park/wake, archive outage and zero-quorum restoration. |
+| Combined recovery | Runner increments 2 and 3 (#259, #262, #271), including CLI provisioning, Docker platform and `RaftFleetNamespace::minimum_durability`. All 16 native development SQL `retry` executions passed, and the [follow-up Docker campaign](handoff.md#runner-verification-checkpoint) passed 16/16 at `8c0b576d3`. | Repeat the SQL `retry` slice after integrating the receipt owner. Increments 4 and 5 add the SQL and KV matrix and the other families. Cases 14–18 cover leader kill, quorum loss, replacement, split/merge, park/wake, archive outage and zero-quorum restoration. |
 | CG-13 | Six formal cases pass in memory and against real RustFS. [Stable managed recovery](stable-managed-recovery.md) (#237, #239), [sealed split recovery](unmanaged-sealed-split-recovery.md) (#240), the unmanaged drivers (#244) and the managed drivers on the native development platform (#249). | The managed Docker replacement engine; development runs on a reduced catalog in both image modes; the 36-deployment campaign, its verification and its evidence record. Restore DONE-task evidence custody or rerun the unchanged gates. |
 
 Qualification runs on the development Mac, one campaign at a time, by user
@@ -151,8 +151,8 @@ and the infrastructure needed to prove it.
 
 | Order | Gap | Closing check |
 | --- | --- | --- |
-| 1 | The first checkpoint now reserves a receipt slot and the private owner identity for parent settlement. Child recovery commands still use ordinary admission. A target-side sequence seal may add both the sealed original and the maintenance receipt. Recovery also needs room under the byte quota. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
-| 2 | The first Docker SQL `retry` execution passed. The rest of the 16-execution matrix is running. The `leader` scenario requires standby slots and a physical failure driver. | Verify the completed matrix, then exercise real leader loss and joined shutdown using the same process, disk and RustFS evidence contracts. Record each failed startup at its original deadline. |
+| 1 | The first checkpoint reserves a receipt slot and the private owner identity for parent settlement. The source reserves the remaining claim, settlement and confirmation slots for each pending child. A target-side sequence seal may add both the sealed original and the maintenance receipt. Recovery also needs room under the byte quota. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
+| 2 | The Docker SQL `retry` campaign passed all 16 configurations on `8c0b576d3`. The `leader` scenario requires standby slots and a physical failure driver. | Repeat the retry slice with the integrated owner, then exercise real leader loss and joined shutdown using the same process, disk and RustFS evidence contracts. Record each failed startup at its original deadline. |
 | 3 | A crash between Docker `Configure` admission and its recorded outcome can leave the backend unable to reopen. The follow-up joins old processes and gates callbacks on the synced `Configure` receipt. The original outcome still needs provider proof, and the container lease and owner lifecycle needs independent voters. | Kill the owner after durable admission and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
 | 4 | Language bindings need V8, Node and CPython coverage through forwarded calls and real RustFS. Lifecycle also needs a typed adapter overload at the shared-group boundary and an outcome that preserves ambiguity after a durable checkpoint. The 1,184 language cells still need inventory and driver entries. | Prove guest expiry, cancellation, overload, leader loss and joined shutdown with park/resume and effect observations. Run the full matrix for guest-owned paths and the three reviewed scenarios for forwarded bindings. |
 | 5 | Formal closure still depends on classifying the remaining compiled exports, the broader native family drivers, CG-13's disaster gate and restoration of prior evidence custody. | A single source passes the reviewed inventory, every required cell and the unchanged prerequisite gates. |
@@ -169,13 +169,12 @@ that a pruned invocation returns `CommandExpired`, drops completed child rows,
 and leaves pending children for recovery. The saturated child-recovery and
 byte-quota cases still need a recovery path and physical evidence.
 
-A failed target retirement can currently leave the source at phase 4, where
-the next turn commits another claim receipt. Before assigning a fixed source
-reservation to claim, settlement and confirmation, let a successor discover
-and prove the existing claim at the source minimum. Test repeated target
-outages and source leader changes with the ordinary receipt budget full.
-Separately, the target must be able to retire an admitted child sequence under
-its own capacity limits, including when the child request lost its reply.
+A failed target retirement leaves the source at phase 4 with the original
+claim receipt pinned. A successor proves that receipt at the source minimum
+before trying the exact child sequence again. Test repeated target outages and
+source leader changes with the ordinary receipt budget full. The target must
+also be able to retire an admitted child sequence under its own capacity
+limits, including when the child request lost its reply.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |

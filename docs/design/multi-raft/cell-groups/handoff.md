@@ -197,13 +197,11 @@ decisions needed #268, and #269 received a stray commit after it merged.
 Record post-merge evidence in a follow-up PR from a fresh branch off main.
 
 1. **#271, runner increment 3.**
-   - The original image build stopped at step 9 of 10. The follow-up image
-     built at `8c0b576d3`, passed preflight and ran the first managed SQL
-     `retry` profile. See the [runner checkpoint](#runner-verification-checkpoint).
-   - The remaining 15 configurations are running on `cellar-multi-raft-p`,
-     with `COLIMA_HOME` set to `/Volumes/Workspace/crabbuild-target/crun/c`.
-   - Record the full matrix and its `check-run` results, including any
-     original startup refusals. The `leader` scenario still needs its driver.
+   - The original image build stopped at step 9 of 10. The follow-up at
+     `8c0b576d3` built the image and passed all 16 SQL `retry` configurations.
+     See the [runner checkpoint](#runner-verification-checkpoint).
+   - Repeat the slice on current source after integrating the receipt owner.
+     The `leader` scenario still needs standby slots and a physical driver.
 2. **#270, TCP sockets.**
    - Before main was merged into its branch, `3a79010a5` passed native RF3 4/4
      and the RustFS campaign 4/4.
@@ -300,14 +298,16 @@ and rejects a missing or altered journal. The image manifest is compared with
 the committed Git archive of the named source revision, so generated local
 guest bundles cannot change the source hash.
 
-The first Docker execution at `8c0b576d3` used managed namespaces,
-materialized images, a Quorum minimum and occupancy 1. It passed in 67.7 s
-with independent voter containers and real RustFS. `check-run` passed the SDK,
-native and Axum cells, each with two groups and 55 ledger records. The report
-cites three cells and has diagnostic status. The full SQL retry matrix is
-running from the same pinned image and adds the remaining 15 executions to
-the same report. The pilot's original report, build output, journal and run
-records are retained under `cg17-sql-docker.3etAGTiP` on the workspace volume.
+The Docker SQL `retry` campaign at `8c0b576d3` passed 16/16 executions and
+48/48 `check-run` cells with independent voter containers and real RustFS.
+It covered managed and unmanaged namespaces, materialized and extent images,
+Quorum and S3 minima and both occupancies. Each execution exercised SDK,
+native and Axum ingress across two groups. The total execution time was about
+34 minutes. There were no retained startup restarts. The assembled report
+has diagnostic status, and the formal CG-17 count remains 0/32. The recorded
+image predates the receipt capacity follow-ups. The pilot, full report, build
+output and journals are under `cg17-sql-docker.3etAGTiP` on the workspace
+volume. Colima `cellar-multi-raft-p` stopped and released the lab lock.
 
 ### Remaining work, in the user's order
 
@@ -350,9 +350,9 @@ records are retained under `cg17-sql-docker.3etAGTiP` on the workspace volume.
    3. Validate the local public `CommandFailure::Interrupted` result through
       retry and receipt lookup, including the namespace durability proof.
 
-   Integrate increments 2 and 3 together. Use that build for the 16-execution
-   Docker SQL `retry` campaign, then verify the new settlement oracle under
-   `leader` and run `check-run` on both ledgers.
+   Integrate increments 2 and 3 together. Repeat the 16-execution Docker
+   SQL `retry` campaign from the integrated source, then verify the settlement
+   oracle under `leader` and run `check-run` on both ledgers.
 3. Language adapters, from their [increments](language-adapters.md#increments):
    - 4. Run and finish the binding, child fetch, forwarded cron and typed RPC
      fixtures for V8, Node and CPython, in both image modes and both minima.
