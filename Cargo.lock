@@ -660,6 +660,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "cellar-admin",
  "cellar-axum",
  "cellar-main",
  "futures-util",

@@ -293,14 +293,66 @@ python3 tools/multi-raft/primitive_runner.py run --platform development \
 Keep `--private` outside the report root; it holds credentials, voter disks
 and logs. `--voter-log` sets the voters' `RUST_LOG`. `attempts.json` lists
 every attempt, and a failed execution keeps its directories. A rerun gets a
-new execution ID. Managed voters start one at a time, because each roots its
-cold boot with a fleet compare-and-swap.
+new execution ID. Voters start one at a time, because a managed voter roots
+its cold boot with a fleet compare-and-swap. A voter that exits before it
+serves gets at most two retained restarts on the same disk, and the attempt
+records them. In managed namespaces the compiled CLI then admits each node's
+capacity and creates both first groups through the operator API that slot 0
+serves, replaying a request exactly when its outcome is unknown.
 
 Development runs are never primitive evidence. Nothing constrains their
 voters: each process records `unconstrained:<pid>` as its cgroup with the
 requested one-CPU and 3-GiB limits. Their plans, contexts and observations say
-`development`, which acceptance refuses. The Docker platform, its compiled-CLI
-provisioning and journal, and `assemble` are the next increment.
+`development`, which acceptance refuses.
+
+### Primitive runner Docker platform
+
+`run --platform docker` deploys each execution on a dedicated Colima lab. It
+needs the image built from the committed, clean source it runs:
+
+```sh
+revision=$(git rev-parse HEAD)
+git archive "$revision" | docker --context colima-cellar-multi-raft-p build \
+  --build-arg "SOURCE_REVISION=$revision" --build-arg BUILD_JOBS=4 \
+  -f tools/multi-raft/primitive.Dockerfile -t cellar-primitive-coverage:run -
+image=$(docker --context colima-cellar-multi-raft-p image inspect --format '{{.Id}}' \
+  cellar-primitive-coverage:run)
+python3 tools/multi-raft/primitive_runner.py run --platform docker \
+  --entry sql-binding --scenario retry --image "$image" \
+  --colima-profile cellar-multi-raft-p --colima-home /absolute/colima-home \
+  --report /absolute/report --private /absolute/private
+python3 tools/multi-raft/primitive_runner.py assemble --report /absolute/report
+```
+
+The image holds the voter, the CLI and the test executable, which compiles the
+reviewed inventory in. Before any resource exists, preflight checks that the
+lab is Linux with cgroup v2 and room for three voters, RustFS, the test and the
+CLI; that no other execution's container is live; that the image's revision
+label is `HEAD` and its embedded source manifest matches the checkout; and each
+executable's digest inside it. The runner copies the executables into the
+report and into the guest, checking each digest.
+
+For each execution the runner records `docker events` for the execution's
+label, from before its first resource exists, as `journal.jsonl`. It creates
+one bridge network on a free `10.231.N.0/24`, one RustFS container on a fresh
+volume, and one container per slot: one CPU, 3 GiB and no swap, no restart
+policy, a read-only root, a private `/tmp`, no capabilities, the guest user and
+one bind-mounted disk. Each slot's process record is its container ID, disk
+and cgroup, from the limits the guest reads in `cpu.max`, `memory.max` and
+`memory.swap.max`. A capacity attestation carries those limits and the
+digest of that record. A retained restart is `docker start` of the same
+container, which keeps its identity, disk and cgroup.
+
+The test runs in the guest, outside every container, from a mirror of the
+report. The runner copies the execution back with every file's digest
+checked, then checks each cell with `check-run --journal`. `assemble` writes
+`report.json` and `source-inputs.json`. It cites one passing Docker run per
+cell, never a development run, and its status is `acceptance` only when the
+inventory is reviewed and every cell has a passing run.
+
+Colima's socket paths must stay under 104 characters, so keep the home and
+profile names short, for example `/Volumes/Workspace/crabbuild-target/crun/c`
+and `cellar-multi-raft-p`.
 
 ## Cache and response-body conformance
 

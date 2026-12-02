@@ -127,6 +127,89 @@ async fn managed_namespace_provisioning_replays_lost_confirmation() -> Result<()
     result
 }
 
+/// The management connection names each namespace's minimum: an S3-minimum
+/// managed namespace opens only from an entry that says `S3`, and an omitted
+/// minimum means Quorum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_fleet_connection_requires_each_namespace_minimum() -> Result<()> {
+    use cellar::bucket::{Bucket, StorageBackend};
+    use cellar::sdk::fleet_operations::{RaftFleetConnection, RaftFleetControl};
+    use serde_json::json;
+    let application: Arc<dyn Application> = Arc::new(
+        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(counter_class()?)?,
+    );
+    let class = application.resolve_raft_class("Counter")?;
+    let f = Fixture::with_definition_policies(
+        false,
+        vec![(class.clone(), Durability::Quorum), (class, Durability::S3)],
+        application,
+        Arc::new(fault::Store::default()),
+    )
+    .await?;
+    let result = async {
+        let bucket = Bucket::from_clients(
+            f.store.clone(),
+            f.store.clone(),
+            Arc::new(crate::managed_fixture::NoListing),
+            StorageBackend::S3,
+            "managed-component".into(),
+            "tenant/".into(),
+        )?;
+        let connection = |s3: Option<&str>| -> Result<RaftFleetConnection> {
+            let namespaces: Vec<_> = std::iter::once(&f.declaration)
+                .chain(&f.additional_namespaces)
+                .map(|declaration| {
+                    let namespace = &declaration.namespace;
+                    let mut entry = json!({
+                        "namespace_id": hex::encode(namespace.namespace.bytes()),
+                        "schema_digest": hex::encode(namespace.schema_digest),
+                        "catalog_prefix": "managed/",
+                        "scope": "store_root",
+                        "group_directory": DirectoryLimits::default(),
+                    });
+                    if let (Durability::S3, Some(name)) = (namespace.minimum_durability, s3) {
+                        entry["minimum_durability"] = name.into();
+                    }
+                    entry
+                })
+                .collect();
+            Ok(serde_json::from_value(json!({
+                "cluster_id": hex::encode(f.declaration.namespace.cluster.bytes()),
+                "incarnation_id": hex::encode([80; 16]),
+                "coordination_prefix": "hosts/",
+                "namespaces": namespaces,
+            }))?)
+        };
+        ensure!(
+            f.declaration.namespace.minimum_durability == Durability::Quorum
+                && f.additional_namespaces.len() == 1
+                && f.additional_namespaces[0].namespace.minimum_durability == Durability::S3
+        );
+        ensure!(
+            serde_json::from_value::<RaftFleetConnection>(json!({
+                "cluster_id": "", "incarnation_id": "", "coordination_prefix": "",
+                "namespaces": [{"namespace_id": "", "schema_digest": "", "catalog_prefix": "",
+                    "group_directory": DirectoryLimits::default(), "minimum_durability": "s3"}],
+            }))
+            .is_err(),
+            "minimum names are Quorum and S3"
+        );
+        let connect =
+            |config| RaftFleetControl::connect(&f.domain, bucket.clone(), config, TIMEOUT);
+        ensure!(
+            connect(connection(None)?).await.is_err(),
+            "an omitted minimum is Quorum, which must not open an S3 namespace"
+        );
+        connect(connection(Some("S3"))?)
+            .await
+            .context("connect with each namespace's minimum")?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    f.domain.shutdown().await;
+    result
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_namespace_provisioning_reuses_standby_after_root_conflict() -> Result<()> {
     let f = Fixture::new(false).await?;

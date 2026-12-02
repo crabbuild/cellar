@@ -34,6 +34,7 @@ pub(super) async fn verify_rustfs_operator(
             scope: RaftFleetNamespaceScope::StoreRoot,
             managed: true,
             image_storage: fixture.declaration.namespace.image_storage,
+            minimum_durability: fixture.declaration.namespace.minimum_durability,
             group_directory: DirectoryLimits::default(),
         }],
     };

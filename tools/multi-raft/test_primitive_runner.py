@@ -1,6 +1,8 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Runner planning, plan writing and development identities. No process starts here."""
+"""Runner planning, plan writing, platforms' identities, CLI provisioning and assembly.
+
+No process or container starts here."""
 
 import json
 from pathlib import Path
@@ -8,6 +10,8 @@ import tempfile
 import unittest
 
 import primitive_coverage as coverage
+import primitive_docker as docker
+import primitive_lab as lab
 import primitive_runner as runner
 
 
@@ -64,7 +68,7 @@ class PlanWriterTests(unittest.TestCase):
         self.planned = runner.plan(inventory, ["sql-binding"], ["retry"])[0]
         self.binaries = {role: coverage.sha(role.encode()) for role in runner.ROLES}
         self.binaries["application"] = self.binaries["voter"]
-        self.processes = [runner.development_process("x-1", slot, 100 + slot, 7, f"/private/slot-{slot}",
+        self.processes = [lab.development_process("x-1", slot, 100 + slot, 7, f"/private/slot-{slot}",
                                                      self.binaries["voter"]) for slot in range(3)]
         self.slots = [{"slot": slot, "role": "voter", "process": process["id"], "endpoints": {}}
                       for slot, process in enumerate(self.processes)]
@@ -81,7 +85,7 @@ class PlanWriterTests(unittest.TestCase):
         self.assertTrue(coverage.matches(process["id"], coverage.SHA))
         self.assertEqual((process["cgroup"], process["cpu_millis"], process["memory_bytes"]),
                          ("unconstrained:100", 1000, 3 * 1024 ** 3))
-        restarted = runner.development_process("x-1", 0, 100, 8, "/private/slot-0", self.binaries["voter"])
+        restarted = lab.development_process("x-1", 0, 100, 8, "/private/slot-0", self.binaries["voter"])
         self.assertNotEqual(restarted["id"], process["id"])
 
     def test_plan_and_contexts_repeat_the_same_facts(self):
@@ -158,8 +162,168 @@ class PlanWriterTests(unittest.TestCase):
 class RedactionTests(unittest.TestCase):
     def test_secrets_never_reach_stored_output(self):
         text = "token=abcdef access=ab secret=abcdef12 tail"
-        self.assertEqual(runner.redact(text, ["abcdef", "abcdef12", "", None]),
+        self.assertEqual(lab.redact(text, ["abcdef", "abcdef12", "", None]),
                          "token=[redacted] access=ab secret=[redacted] tail")
+
+
+class OperatorTests(unittest.TestCase):
+    """The CLI provisioning sequence, against a scripted CLI."""
+
+    def setUp(self):
+        self.calls, self.files, self.failures = [], {}, {}
+        self.revision = 10
+
+    def execute(self, argv, environment):
+        self.calls.append((argv, environment))
+        verb = " ".join(argv[2:4])
+        if self.failures.get(verb, 0):
+            self.failures[verb] -= 1
+            return 1, "", "Fleet state is unavailable or unconfirmed"
+        if argv[2] == "status":
+            return 0, json.dumps({"catalog_id": "c" * 32, "observed_revision": self.revision}), ""
+        self.revision += 1
+        if argv[2:4] == ["first-group", "standby"]:
+            return 0, json.dumps({"standby": "s" * 64}), ""
+        if argv[2:4] == ["first-group", "apply"]:
+            return 0, json.dumps({"archive": {"stage": "archive_initialized"}}), ""
+        return 0, json.dumps({"admission": {}}), ""
+
+    def put(self, name, data):
+        self.files[name] = json.loads(data)
+        return f"/cli/{name}"
+
+    def provision(self):
+        operator = lab.Operator(self.execute, self.put, "http://10.0.0.10:8091", "t" * 64)
+        operator.provision(["a" * 32, "b" * 32, "e" * 32], lambda index, revision: f"/cli/capacity-{index}.json")
+        return [argv for argv, _ in self.calls]
+
+    def test_capacity_then_first_groups_with_exact_identities(self):
+        mutations = [argv[2:argv.index("--fleet")] for argv in self.provision() if argv[2] != "status"]
+        qualify = [argv for argv in mutations if argv[:2] == ["nodes", "qualify"]]
+        self.assertEqual([argv[2] for argv in qualify], ["a" * 32, "b" * 32, "e" * 32])
+        self.assertEqual([argv[argv.index("--operation-id") + 1] for argv in mutations if argv[0] == "nodes"],
+                         [lab.hex16(30 + n) for n in range(6)])
+        self.assertEqual([argv[:3] for argv in mutations if argv[0] == "first-group"],
+                         [["first-group", "standby", "02" * 16], ["first-group", "apply", "02" * 16],
+                          ["first-group", "standby", "03" * 16], ["first-group", "apply", "03" * 16]])
+        setup = self.files["first-group-40.json"]
+        reservation = setup["reservation"]
+        self.assertEqual((reservation["group_id"], reservation["incarnation_id"], reservation["standby"]),
+                         ("05" * 16, "04" * 16, "s" * 64))
+        self.assertEqual([voter["member_id"] for voter in reservation["voters"]], [1, 2, 3])
+        self.assertEqual((setup["publication"]["expected_revision"], setup["archive"]["expected_revision"]),
+                         (reservation["expected_revision"] + 1, reservation["expected_revision"] + 2))
+
+    def test_a_failed_call_is_replayed_exactly(self):
+        self.failures["first-group apply"] = 2
+        argvs = self.provision()
+        applies = [argv for argv in argvs if argv[2:4] == ["first-group", "apply"]]
+        self.assertEqual(len(applies), 4)
+        self.assertEqual(applies[0], applies[1])
+        self.assertEqual(applies[1], applies[2])
+
+    def test_the_token_reaches_the_cli_only_through_its_environment(self):
+        self.provision()
+        for argv, environment in self.calls:
+            self.assertNotIn("t" * 64, " ".join(argv))
+            self.assertEqual(environment, {"CELLAR_ADMIN_TOKEN": "t" * 64})
+            self.assertTrue(argv[:2] == ["raft", "fleet"] and "--json" in argv and "--admin-url" in argv)
+
+
+class DockerContractTests(unittest.TestCase):
+    """Each voter container's constraints and its process record."""
+
+    CONTAINER = "f" * 64
+    LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
+              "memory.current": "1"}
+
+    def test_the_record_names_the_container_its_disk_and_its_cgroup(self):
+        record = docker.docker_process(self.CONTAINER, "/guest/slot-0", f"/system.slice/docker-{self.CONTAINER}.scope",
+                                       self.LIMITS, "v" * 64)
+        self.assertEqual(record, {"id": self.CONTAINER, "disk": "/guest/slot-0",
+                                  "cgroup": f"/system.slice/docker-{self.CONTAINER}.scope", "cpu_millis": 1000,
+                                  "memory_bytes": 3 * 1024 ** 3, "voter_sha256": "v" * 64})
+
+    def test_other_effective_limits_or_a_foreign_cgroup_refuse(self):
+        cgroup = f"/system.slice/docker-{self.CONTAINER}.scope"
+        for change in ({"cpu.max": "200000 100000"}, {"cpu.max": "max 100000"}, {"memory.swap.max": "max"},
+                       {"memory.max": str(4 * 1024 ** 3)}):
+            with self.subTest(change=change), self.assertRaisesRegex(lab.RunnerError, "limits differ"):
+                docker.docker_process(self.CONTAINER, "/d", cgroup, {**self.LIMITS, **change}, "v" * 64)
+        with self.assertRaisesRegex(lab.RunnerError, "cgroup"):
+            docker.docker_process(self.CONTAINER, "/d", "/system.slice/docker-other.scope", self.LIMITS, "v" * 64)
+
+    def test_voter_containers_are_constrained_and_keep_secrets_out_of_arguments(self):
+        commands = []
+
+        class Lab:
+            context = "colima-cellar-multi-raft-test"
+
+            def docker(self, *args, environment=None, timeout=600):
+                commands.append((args, environment))
+                return "c" * 64
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = docker.Docker(Lab(), "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
+                                     {"image": "materialized", "minimum": "s3"}, "sql-binding-retry-mms1-1")
+            platform.prefix, platform.network_name, platform.bucket, platform.user = "10.231.7", "n", "b", "501:20"
+            platform.create({"slot": 1, "disk": "/guest/x/slot-1", "identity": {"label": "primitive-1"}})
+        (args, environment), = commands
+        options = list(args)
+
+        def value(flag):
+            return options[options.index(flag) + 1]
+
+        self.assertEqual((value("--cpus"), value("--memory"), value("--memory-swap")),
+                         ("1", str(3 * 1024 ** 3), str(3 * 1024 ** 3)))
+        self.assertEqual((value("--restart"), value("--cap-drop"), value("--security-opt"), value("--user")),
+                         ("no", "ALL", "no-new-privileges", "501:20"))
+        self.assertIn("--read-only", options)
+        self.assertTrue(value("--tmpfs").startswith("/tmp:"))
+        self.assertEqual([options[n + 1] for n, flag in enumerate(options) if flag == "--mount"],
+                         ["type=bind,src=/guest/x/slot-1,dst=/guest/x/slot-1"])
+        self.assertIn("io.cellar.primitive.run=sql-binding-retry-mms1-1", options)
+        for secret in platform.secret_values():
+            self.assertNotIn(secret, " ".join(options))
+        self.assertEqual(environment["AWS_SECRET_ACCESS_KEY"], platform.secrets["secret"])
+
+
+class AssemblyTests(unittest.TestCase):
+    def test_the_report_cites_one_passing_docker_run_per_cell(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            (report / "binaries/native").mkdir(parents=True)
+            for role in ("voter", "cli", "test"):
+                (report / "binaries/native" / role).write_bytes(role.encode())
+            planned = runner.plan(runner.load_inventory(), ["sql-binding"], ["retry"])[0]
+            contexts = []
+            for index, cell in enumerate(planned["cells"]):
+                prefix = f"executions/x-1/cells/{index}"
+                (report / prefix / "artifacts").mkdir(parents=True)
+                for name in ("observations.json", "ledger.json"):
+                    (report / prefix / "artifacts" / name).write_text("{}")
+                context = {"cell": cell["cell"], "case": planned["case"], "configuration": cell["configuration"],
+                           "artifact_prefix": f"{prefix}/artifacts"}
+                (report / prefix / "context.json").write_text(json.dumps(context))
+                contexts.append(f"{prefix}/context.json")
+            (report / "executions/x-1/output.log").write_text("ok\n")
+            attempt = {"execution": "x-1", "cells": [cell["cell"] for cell in planned["cells"]], "passed": True,
+                       "evidence": True, "source_revision": "a" * 40, "exit_code": 0,
+                       "argv": ["binaries/native/test", planned["case"], "--exact", "--test-threads=1",
+                                "--nocapture"], "checks": {path: {"passed": True} for path in contexts}}
+            failed = {**attempt, "execution": "y-1", "cells": ["sql-binding/never-passed"], "passed": False,
+                      "evidence": False}
+            (report / "attempts.json").write_text(json.dumps([attempt, attempt, failed]))
+            summary = runner.assemble(report)
+            value = json.loads((report / "report.json").read_text())
+        self.assertEqual(set(value), set("format status source_revision source_inputs_sha256 contracts binaries "
+                                         "runs".split()))
+        self.assertEqual((summary["status"], summary["cited_cells"]), ("failed", 3))
+        self.assertEqual(sorted(run["cell"] for run in value["runs"]), sorted(attempt["cells"]))
+        for run in value["runs"]:
+            self.assertEqual(set(run), set("cell case configuration binaries command observations ledger".split()))
+            self.assertEqual(set(run["binaries"]), set(runner.ROLES))
+        self.assertEqual({binary["role"] for binary in value["binaries"]}, set(runner.ROLES))
 
 
 if __name__ == "__main__":

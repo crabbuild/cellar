@@ -7,12 +7,15 @@ An execution runs one exact case once, on one fresh deployment, and covers every
 cell of its plan. The runner owns the physical facts. It starts the voter
 processes, hashes the executables and writes the plan and one context per cell
 before the test starts. It then runs the exact case from the report root and
-checks each cell with `primitive_coverage.check_run`.
+checks each cell with `primitive_coverage.check_run`. `assemble` writes the
+format-1 report from the passing runs.
 
-The development platform runs the same drivers against unconstrained native
-voters and a native RustFS server on loopback. It checks flow and artifact shape
-only. Its plans, contexts and observations say `development`, which acceptance
-refuses, so a development run is never primitive evidence.
+The Docker platform runs each voter in its own constrained container on a
+Colima lab, and its runs are checked against the execution's Docker event
+journal. The development platform runs the same drivers against unconstrained
+native voters and a native RustFS server on loopback. It checks flow and
+artifact shape only: its plans, contexts and observations say `development`,
+which acceptance refuses, so a development run is never primitive evidence.
 """
 
 import argparse
@@ -20,20 +23,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 import primitive_coverage as coverage
-import store_probe
+from primitive_docker import Colima, Docker, preflight, stage_image
+from primitive_lab import Development, RunnerError, redact, require, write_json
 
 ROOT = coverage.ROOT
+sys.path.insert(0, str(ROOT / "tools/perf"))
+from raft_run import source_manifest  # noqa: E402
+
 TEST = "native_cell_groups_primitives"
 # Process slots and initial voters per scenario. Every slot exists, with its
 # process identity, before the test starts.
@@ -43,29 +46,11 @@ SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3
 # entry, minimum and occupancy of the default batching.
 SHARED = ("backend", "feature", "image", "namespace", "minimum", "occupancy", "provider")
 ROLES = ("application", "cli", "test", "voter")
-GIB = 1024 ** 3
-# Requested voter limits. The development platform enforces neither.
-CPU_MILLIS = 1000
-MEMORY_BYTES = 3 * GIB
-TLS = ROOT / "crates/cellar/transport/tcp/fixtures"
-
-
-class RunnerError(RuntimeError):
-    pass
-
-
-def require(condition, message):
-    if not condition:
-        raise RunnerError(message)
 
 
 def sha_file(path):
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
 def load_inventory(repository=ROOT):
@@ -173,211 +158,6 @@ def write_plan(report, ident, planned, platform, revision, binaries, processes, 
     return directory / "plan.json", contexts
 
 
-def development_process(execution, slot, pid, started_ns, disk, voter_sha256):
-    """The observation record of one unconstrained native voter.
-
-    Nothing enforces limits on this platform: the cgroup names the process and
-    the limits are the requested ones, never measured.
-    """
-    ident = hashlib.sha256(f"development\0{execution}\0{slot}\0{pid}\0{started_ns}".encode()).hexdigest()
-    return {"id": ident, "disk": str(disk), "cgroup": f"unconstrained:{pid}", "cpu_millis": CPU_MILLIS,
-            "memory_bytes": MEMORY_BYTES, "voter_sha256": voter_sha256}
-
-
-def redact(text, values):
-    for value in sorted((value for value in values if value), key=len, reverse=True):
-        text = text.replace(value, "[redacted]")
-    return text
-
-
-def free_ports(count):
-    sockets = []
-    try:
-        for _ in range(count):
-            listener = socket.socket()
-            listener.bind(("127.0.0.1", 0))
-            sockets.append(listener)
-        return [listener.getsockname()[1] for listener in sockets]
-    finally:
-        for listener in sockets:
-            listener.close()
-
-
-def request(url, token, method="GET", timeout=5):
-    query = urllib.request.Request(url, method=method, headers={"authorization": f"Bearer {token}"})
-    try:
-        with urllib.request.urlopen(query, timeout=timeout) as response:
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        with error:
-            return error.code, None
-    except (OSError, ValueError):
-        return None, None
-
-
-class Development:
-    """Native voters and a native RustFS server on loopback for one execution.
-
-    Faults signal processes, restart them on the same directory and stop
-    RustFS. Development only: never primitive evidence.
-    """
-
-    name = "development"
-
-    def __init__(self, private, voter, rustfs, mode, deployment, log="warn"):
-        self.private, self.voter, self.rustfs, self.log = Path(private), Path(voter), rustfs, log
-        self.mode, self.deployment = mode, deployment
-        self.private.mkdir(parents=True)
-        self.voters, self.store = [], None
-        self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
-                        "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
-
-    def secret_values(self):
-        return list(self.secrets.values())
-
-    def write_secrets(self, directory):
-        """The test's private directory: only the application bearer token."""
-        directory.mkdir(parents=True)
-        (directory / "token").write_text(self.secrets["token"] + "\n")
-        (directory / "token").chmod(0o600)
-
-    def start_rustfs(self):
-        port, = free_ports(1)
-        data = self.private / "rustfs"
-        data.mkdir()
-        environment = {"PATH": os.environ.get("PATH", ""), "RUSTFS_ACCESS_KEY": self.secrets["access"],
-                       "RUSTFS_SECRET_KEY": self.secrets["secret"], "RUSTFS_CONSOLE_ENABLE": "false",
-                       "RUSTFS_OBS_LOGGER_LEVEL": "error"}
-        log = open(self.private / "rustfs.log", "wb")
-        self.store = subprocess.Popen([self.rustfs, "server", "--address", f"127.0.0.1:{port}", str(data)],
-                                      env=environment, stdout=log, stderr=subprocess.STDOUT)
-        log.close()
-        self.endpoint = f"http://127.0.0.1:{port}"
-        store_probe.wait_store_ready(self.endpoint)
-        # Creates the bucket and checks the conditional operations Raft relies
-        # on. A server that reports ready can still refuse its first writes.
-        for attempt in range(30):
-            self.bucket = "primitive-" + secrets.token_hex(6)
-            try:
-                store_probe.probe(self.endpoint, self.bucket, self.secrets["access"], self.secrets["secret"])
-                break
-            except RuntimeError:
-                require(attempt < 29, "RustFS refused the bucket probe")
-                time.sleep(1)
-        return {"endpoint": self.endpoint, "bucket": self.bucket, "prefix": "run"}
-
-    def environment(self, config):
-        return {"PATH": os.environ.get("PATH", ""), "CELLAR_PRIMITIVE_COVERAGE": str(config),
-                "AWS_ACCESS_KEY_ID": self.secrets["access"], "AWS_SECRET_ACCESS_KEY": self.secrets["secret"],
-                "AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true", "RUST_LOG": self.log,
-                "CELLAR_TOKIO_THREADS": "2", "CELLAR_SHUTDOWN_TOTAL_MS": "10000",
-                "CELLAR_SHUTDOWN_REPORT_JSON": "1"}
-
-    def configure(self, slots):
-        """Allocate every slot's endpoints and write each voter's configuration."""
-        (self.private / "token").write_text(self.secrets["token"] + "\n")
-        (self.private / "version-key").write_text(self.secrets["version_key"] + "\n")
-        for path in ("token", "version-key"):
-            (self.private / path).chmod(0o600)
-        voters = []
-        for slot in range(slots):
-            public, internal, ingress, control, data, query = free_ports(6)
-            voters.append({
-                "slot": slot, "disk": self.private / f"slot-{slot}", "public": public, "internal": internal,
-                "ingress": ingress, "identity": {
-                    "node": secrets.token_hex(16), "disk": secrets.token_hex(16), "process": secrets.token_hex(16),
-                    "label": f"primitive-{slot}", "control": f"127.0.0.1:{control}",
-                    "data": f"127.0.0.1:{data}", "query": f"127.0.0.1:{query}"}})
-        for voter in voters:
-            voter["disk"].mkdir()
-            voter["config"] = self.private / f"slot-{voter['slot']}.json"
-            write_json(voter["config"], {
-                "format": 1, "slot": voter["slot"], "mode": self.mode, "image": self.deployment["image"],
-                "minimum": self.deployment["minimum"], "token": str(self.private / "token"),
-                "version_key": str(self.private / "version-key"),
-                "tls": {"ca": str(TLS / "ca.der"), "certificate": str(TLS / "server.der"),
-                        "key": str(TLS / "key.der")},
-                "store": self.store_config, "ingress": f"127.0.0.1:{voter['ingress']}",
-                "voters": [other["identity"] for other in voters]})
-        self.voters = voters
-        return voters
-
-    def provision(self):
-        directory = self.private / "provision"
-        log = self.private / "provision.log"
-        with open(log, "wb") as output:
-            code = subprocess.run([self.voter, "provision", str(directory)],
-                                  env=self.environment(self.voters[0]["config"]), stdout=output,
-                                  stderr=subprocess.STDOUT, timeout=300).returncode
-        require(code == 0, f"provisioning failed ({code}); see {log}")
-
-    def start(self, voter):
-        arguments = [self.voter, "--data-dir", str(voter["disk"]), "--listen", f"127.0.0.1:{voter['public']}",
-                     "--internal-listen", f"127.0.0.1:{voter['internal']}", "--bucket",
-                     f"s3://{self.bucket}/run/node", "--endpoint", self.endpoint, "--region", "us-east-1"]
-        environment = {**self.environment(voter["config"]), "CELLAR_NODE": voter["identity"]["label"]}
-        log = open(self.private / f"slot-{voter['slot']}.log", "ab")
-        voter["process"] = subprocess.Popen(arguments, env=environment, stdout=log, stderr=subprocess.STDOUT)
-        log.close()
-        voter["started_ns"] = time.time_ns()
-
-    def wait(self, voter, deadline, ready):
-        """Wait until the voter's ingress answers, or answers 200 when `ready`."""
-        while True:
-            code = voter["process"].poll()
-            require(code is None, f"voter slot {voter['slot']} exited with {code}")
-            status, _ = request(f"http://127.0.0.1:{voter['ingress']}/observe", self.secrets["token"])
-            if status == 200 or status is not None and not ready:
-                return
-            require(time.monotonic() < deadline, f"voter slot {voter['slot']} did not open its ingress")
-            time.sleep(0.25)
-
-    def deploy(self, slots, voter_sha256, execution, timeout=300):
-        self.store_config = self.start_rustfs()
-        self.configure(slots)
-        self.provision()
-        deadline = time.monotonic() + timeout
-        # A managed voter roots its cold boot in the fleet catalog with a
-        # compare-and-swap, so voters start one at a time: each opens its
-        # ingress only after its boot is rooted.
-        for voter in self.voters:
-            self.start(voter)
-            self.wait(voter, deadline, ready=False)
-        for voter in self.voters:
-            self.wait(voter, deadline, ready=True)
-        processes = [development_process(execution, voter["slot"], voter["process"].pid, voter["started_ns"],
-                                         voter["disk"], voter_sha256) for voter in self.voters]
-        slots = [{"slot": voter["slot"], "role": "voter", "process": process["id"], "endpoints": {
-            "public": f"http://127.0.0.1:{voter['public']}",
-            "command": f"http://127.0.0.1:{voter['ingress']}",
-            "observation": f"http://127.0.0.1:{voter['ingress']}/observe",
-            "peer": f"127.0.0.1:{voter['internal']}"}} for voter, process in zip(self.voters, processes)]
-        return processes, slots, {"container": None, **self.store_config}
-
-    def stop(self):
-        """Stop every voter with SIGTERM and join it, then stop RustFS."""
-        results = {}
-        for voter in self.voters:
-            process = voter.get("process")
-            if process is None or process.poll() is not None:
-                results[voter["slot"]] = None if process is None else process.returncode
-                continue
-            process.send_signal(signal.SIGTERM)
-            try:
-                results[voter["slot"]] = process.wait(60)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                results[voter["slot"]] = process.wait(10)
-        if self.store is not None and self.store.poll() is None:
-            self.store.terminate()
-            try:
-                self.store.wait(30)
-            except subprocess.TimeoutExpired:
-                self.store.kill()
-                self.store.wait(10)
-        return results
-
-
 def source_revision(repository=ROOT):
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repository, check=True,
                               capture_output=True, text=True).stdout.strip()
@@ -393,68 +173,119 @@ def record_attempt(report, attempt):
     write_json(path, attempts)
 
 
-def check_cells(report, directory, contexts, development):
+def check_cells(report, directory, contexts, platform):
+    """Check every cell; a Docker run against its execution's event journal."""
     checks = {}
+    journal = directory / "journal.jsonl" if platform == "docker" else None
     for context in contexts:
         try:
-            result = coverage.check_run(report, report / context, directory / "output.log",
-                                        development=development)
+            result = coverage.check_run(report, report / context, directory / "output.log", journal_path=journal,
+                                        development=platform == "development")
             checks[context] = {"passed": True, **result}
         except (OSError, ValueError, KeyError, TypeError) as error:
             checks[context] = {"passed": False, "error": str(error)}
     return checks
 
 
-def run_execution(args, report, planned, binaries, revision, dirty):
-    """Run one planned execution on the development platform and check every cell."""
+def run_execution(platform, report, planned, binaries, revision, dirty, timeout):
+    """Deploy one planned execution on `platform`, run its exact case and check every cell."""
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
     slots, initial = SLOTS[planned["scenario"]]
-    require(slots == initial, "This platform starts every slot before the test; standby slots are not delivered")
-    ident = execution_id(report, planned["name"], args.private.resolve())
-    private = args.private.resolve() / ident
-    platform = Development(private, report / "binaries/native/voter", args.rustfs,
-                           planned["deployment"]["namespace"], planned["deployment"], args.voter_log)
+    require(slots == initial, "The runner starts every slot before the test; standby slots are not delivered")
+    ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,
                "dirty_source": dirty, "evidence": False, "passed": False}
     directory = report / "executions" / ident
     started = time.monotonic()
+    contexts = []
     try:
         processes, slot_records, rustfs = platform.deploy(slots, binaries["voter"], ident)
-        plan_path, contexts = write_plan(report, ident, planned, platform.name, revision, binaries,
-                                         processes, slot_records, rustfs)
-        secret_dir = private / "secrets"
-        platform.write_secrets(secret_dir)
-        environment = {"PATH": os.environ.get("PATH", ""), "CELLAR_PRIMITIVE_PLAN": str(plan_path),
-                       "CELLAR_PRIMITIVE_REPORT": str(report), "CELLAR_PRIMITIVE_SECRETS": str(secret_dir),
-                       "RUST_BACKTRACE": "1"}
+        _, contexts = write_plan(report, ident, planned, platform.name, revision, binaries, processes,
+                                 slot_records, rustfs)
         argv = ["binaries/native/test", planned["case"], "--exact", "--test-threads=1", "--nocapture"]
         # libtest's status lines and the evidence markers are the command's
         # standard output, which the verifier reads intact. Diagnostics and
         # failures go to standard error, kept beside it.
-        try:
-            completed = subprocess.run(argv, cwd=report, env=environment, capture_output=True,
-                                       timeout=args.timeout)
-            output, errors, code = completed.stdout, completed.stderr, completed.returncode
-        except subprocess.TimeoutExpired as error:
-            output, errors, code = error.stdout or b"", (error.stderr or b"") + b"\ntest deadline expired\n", None
+        output, errors, code = platform.run_test(report, ident, argv, timeout)
         for name, data in (("output.log", output), ("stderr.log", errors)):
             (directory / name).write_text(redact(data.decode(errors="replace"), platform.secret_values()))
         attempt.update(argv=argv, exit_code=code)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         attempt["error"] = redact(str(error), platform.secret_values())
-        contexts = []
     finally:
         attempt["voter_exits"] = platform.stop()
+        attempt["restarts"] = platform.restarts
         attempt["seconds"] = round(time.monotonic() - started, 1)
+    if getattr(platform, "journal_path", None) is not None and directory.exists():
+        shutil.copy2(platform.journal_path, directory / "journal.jsonl")
     if contexts and attempt.get("exit_code") == 0:
-        attempt["checks"] = check_cells(report, directory, contexts, development=True)
+        attempt["checks"] = check_cells(report, directory, contexts, platform.name)
         attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
+    attempt["evidence"] = attempt["passed"] and platform.name == "docker" and not dirty
     if directory.exists():
         write_json(directory / "attempt.json", attempt)
     record_attempt(report, attempt)
     return attempt
+
+
+def artifact(report, path):
+    return {"path": str(path.relative_to(report)), "sha256": sha_file(path)}
+
+
+def assemble(report, repository=ROOT):
+    """Write the format-1 report from the passing Docker runs and return it.
+
+    It cites one passing run per cell. Its status is `acceptance` only when the
+    inventory is reviewed and every cell has a passing run; it is `failed` when
+    a cell was attempted and none of its runs passed, and `diagnostic`
+    otherwise. Development runs are never cited.
+    """
+    attempts = json.loads((report / "attempts.json").read_text())
+    passing = [attempt for attempt in attempts if attempt["passed"] and attempt["evidence"]]
+    revisions = {attempt["source_revision"] for attempt in passing}
+    require(len(revisions) <= 1, "Passing runs come from more than one source revision")
+    inventory = load_inventory(repository)
+    expected = dict(coverage.cells(inventory))
+    binaries = [{"id": f"native-{role}", "role": role, "source_revision": next(iter(revisions), None),
+                 "feature": "native", "artifact": artifact(report, report / "binaries/native" / role)}
+                for role in ("voter", "cli", "test")]
+    binaries.append({**binaries[0], "id": "native-application", "role": "application"})
+    runs, cited = [], set()
+    for attempt in passing:
+        directory = report / "executions" / attempt["execution"]
+        for context_path in sorted(attempt["checks"]):
+            context = json.loads((report / context_path).read_text())
+            if context["cell"] in cited:
+                continue
+            cited.add(context["cell"])
+            artifacts = report / context["artifact_prefix"]
+            runs.append({"cell": context["cell"], "case": context["case"], "configuration": context["configuration"],
+                         "binaries": {binary["role"]: binary["id"] for binary in binaries},
+                         "command": {"argv": attempt["argv"], "exit_code": attempt["exit_code"],
+                                     "output": artifact(report, directory / "output.log")},
+                         "observations": artifact(report, artifacts / "observations.json"),
+                         "ledger": artifact(report, artifacts / "ledger.json")})
+    attempted = {cell for attempt in attempts for cell in attempt["cells"]}
+    if inventory["status"] == "reviewed" and cited == set(expected):
+        status = "acceptance"
+    elif attempted - cited:
+        status = "failed"
+    else:
+        status = "diagnostic"
+    # The source inputs are the image's embedded manifest, which preflight
+    # matched to this checkout; a task evidence record carries the same list.
+    inputs = [{"path": path, "sha256": digest} for path, digest in sorted(source_manifest(repository).items())]
+    write_json(report / "source-inputs.json", inputs)
+    package = repository / coverage.PACKAGE
+    value = {"format": 1, "status": status, "source_revision": next(iter(revisions), None),
+             "source_inputs_sha256": coverage.source_digest(inputs),
+             "contracts": {name: coverage.sha((package / name).read_bytes()) for name in coverage.CONTRACTS},
+             "binaries": binaries, "runs": sorted(runs, key=lambda run: run["cell"])}
+    write_json(report / "report.json", value)
+    return {"status": status, "inventory_cells": len(expected), "cited_cells": len(cited),
+            "attempted_cells": len(attempted), "attempts": len(attempts)}
 
 
 def interrupted(signum, _frame):
@@ -467,31 +298,39 @@ def main():
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, interrupted)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("plan", "run"))
+    parser.add_argument("command", choices=("plan", "run", "assemble"))
     parser.add_argument("--entry", action="append", help="limit to these inventory entries")
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
-    parser.add_argument("--platform", choices=("development",), help="run: development is the only platform yet")
-    parser.add_argument("--report", type=Path, help="run: the report root")
+    parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
+    parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
-    parser.add_argument("--voter", type=Path, help="run: the representative application's voter executable")
-    parser.add_argument("--cli", type=Path, help="run: the compiled cellar CLI")
-    parser.add_argument("--test", type=Path, help=f"run: the {TEST} test executable")
-    parser.add_argument("--rustfs", default=shutil.which("rustfs") or "rustfs", help="run: native RustFS server")
     parser.add_argument("--timeout", type=int, default=1800, help="run: seconds for each test command")
     parser.add_argument("--voter-log", default="warn", help="run: the voters' RUST_LOG filter")
+    development = parser.add_argument_group("development platform")
+    development.add_argument("--voter", type=Path, help="the representative application's voter executable")
+    development.add_argument("--cli", type=Path, help="the compiled cellar CLI")
+    development.add_argument("--test", type=Path, help=f"the {TEST} test executable")
+    development.add_argument("--rustfs", default=shutil.which("rustfs") or "rustfs", help="native RustFS server")
+    docker = parser.add_argument_group("Docker platform")
+    docker.add_argument("--image", help="the primitive coverage image's immutable ID (sha256:...)")
+    docker.add_argument("--colima-profile", help="the dedicated cellar-multi-raft Colima profile")
+    docker.add_argument("--colima-home", type=Path, help="the Colima home that holds the profile")
     args = parser.parse_args()
     try:
+        if args.command == "assemble":
+            require(args.report is not None, "assemble needs --report")
+            print(json.dumps(assemble(args.report.resolve()), indent=2))
+            return 0
         executions = plan(load_inventory(), args.entry, args.scenario, args.namespace)
         if args.command == "plan":
             print(json.dumps({"executions": len(executions),
                               "cells": sum(len(execution["cells"]) for execution in executions),
                               "names": [execution["name"] for execution in executions]}, indent=2))
             return 0
-        require(args.platform == "development", "run needs --platform development")
-        require(all(value is not None for value in (args.report, args.private, args.voter, args.cli, args.test)),
-                "run needs --report, --private, --voter, --cli and --test")
+        require(args.platform is not None and args.report is not None and args.private is not None,
+                "run needs --platform, --report and --private")
         report, private = args.report.resolve(), args.private.resolve()
         require(not private.is_relative_to(report) and not report.is_relative_to(private),
                 "Keep private state outside the report root")
@@ -500,16 +339,40 @@ def main():
             require(len(executions) == len(set(args.only)), "Unknown planned execution name")
         require(executions, "No planned execution selected")
         report.mkdir(parents=True, exist_ok=True)
-        binaries = stage_binaries(report, args.voter, args.cli, args.test)
         revision, dirty = source_revision()
+        if args.platform == "docker":
+            require(None not in (args.image, args.colima_profile, args.colima_home),
+                    "the Docker platform needs --image, --colima-profile and --colima-home")
+            require(not dirty, "The Docker platform runs only a committed, clean source")
+            lab = Colima(args.colima_profile, args.colima_home)
+            guest = lab.run('printf %s "$HOME"') + f"/cellar-primitive/{report.name}"
+            binaries = stage_image(lab, args.image, report, f"{guest}/report",
+                                   preflight(lab, args.image, revision, source_manifest()))
+            binaries = {role: binaries[role] for role in sorted(ROLES)}
+
+            def platform(planned, ident):
+                return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
+                              planned["deployment"], ident, args.voter_log)
+        else:
+            require(None not in (args.voter, args.cli, args.test),
+                    "the development platform needs --voter, --cli and --test")
+            binaries = stage_binaries(report, args.voter, args.cli, args.test)
+            staged = {role: report / "binaries/native" / role for role in ("voter", "cli")}
+
+            def platform(planned, ident):
+                return Development(private / ident, staged, args.rustfs, planned["deployment"]["namespace"],
+                                   planned["deployment"], args.voter_log)
         failed = 0
         for planned in executions:
-            attempt = run_execution(args, report, planned, binaries, revision, dirty)
+            ident = execution_id(report, planned["name"], private)
+            selected = platform(planned, ident)
+            selected.ident = ident
+            attempt = run_execution(selected, report, planned, binaries, revision, dirty, args.timeout)
             failed += not attempt["passed"]
             print(json.dumps({key: attempt.get(key) for key in ("execution", "passed", "exit_code", "seconds",
-                                                                 "error")}), flush=True)
-        print(json.dumps({"executions": len(executions), "failed": failed, "platform": "development",
-                          "evidence": False}))
+                                                                 "restarts", "error")}), flush=True)
+        print(json.dumps({"executions": len(executions), "failed": failed, "platform": args.platform,
+                          "evidence": args.platform == "docker" and not dirty}))
         return 1 if failed else 0
     except (OSError, ValueError, RunnerError, subprocess.SubprocessError) as error:
         print(f"primitive runner: {error}", file=sys.stderr)

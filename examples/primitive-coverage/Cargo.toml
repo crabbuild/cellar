@@ -17,6 +17,7 @@ path = "main.rs"
 anyhow.workspace = true
 axum.workspace = true
 cellar.workspace = true
+cellar-admin.workspace = true
 cellar-axum.workspace = true
 futures-util.workspace = true
 hex.workspace = true

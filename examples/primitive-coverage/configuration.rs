@@ -22,8 +22,14 @@ pub const PROBE: &str = "Probe";
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound for provisioning and first-group startup on loaded hosts.
 pub const STARTUP: Duration = Duration::from_secs(60);
+/// How long a managed voter waits for the operator's CLI to create the first
+/// groups: every voter must start before capacity admission can observe it.
+pub const PROVISIONING: Duration = Duration::from_secs(300);
+/// The operator API's fleet name, as the CLI's `--fleet` names it.
+pub const FLEET: &str = "primitive";
 const CATALOG_PREFIX: &str = "raft/";
 const COORDINATION_PREFIX: &str = "fleet/";
+const FLEET_INCARNATION: [u8; 16] = [81; 16];
 const PRINCIPAL: &str = "primitive-coverage-operator";
 
 /// Namespaces are managed by the fleet catalog, or statically configured.
@@ -54,6 +60,15 @@ pub struct Store {
     pub prefix: String,
 }
 
+/// The fleet operator API one managed voter serves for the compiled CLI.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admin {
+    pub listen: SocketAddr,
+    /// Private directory for the operator API's audit log.
+    pub state: PathBuf,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tls {
@@ -81,6 +96,9 @@ pub struct Config {
     pub store: Store,
     /// Application-owned listener for canonical commands and observation.
     pub ingress: SocketAddr,
+    /// Set on the one managed voter that serves the fleet operator API.
+    #[serde(default)]
+    pub admin: Option<Admin>,
     pub voters: Vec<Voter>,
 }
 
@@ -190,9 +208,38 @@ impl Config {
             domain,
             self.bucket()?,
             cluster()?,
-            IncarnationId::new([81; 16])?,
+            IncarnationId::new(FLEET_INCARNATION)?,
             COORDINATION_PREFIX,
         )?)
+    }
+
+    /// The management server's existing-root connection to this fleet. Each
+    /// entry names its namespace's durability minimum, which opening checks.
+    pub fn connection(
+        &self,
+        declarations: &[RaftNamespaceRegistration],
+    ) -> Result<cellar::sdk::fleet_operations::RaftFleetConnection> {
+        use cellar::sdk::fleet_operations::{
+            RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
+        };
+        Ok(RaftFleetConnection {
+            cluster_id: hex::encode(cluster()?.bytes()),
+            incarnation_id: hex::encode(FLEET_INCARNATION),
+            coordination_prefix: COORDINATION_PREFIX.into(),
+            namespaces: declarations
+                .iter()
+                .map(|declaration| RaftFleetNamespace {
+                    namespace_id: hex::encode(declaration.namespace.namespace.bytes()),
+                    schema_digest: hex::encode(declaration.namespace.schema_digest),
+                    catalog_prefix: CATALOG_PREFIX.into(),
+                    scope: RaftFleetNamespaceScope::Bucket,
+                    managed: true,
+                    image_storage: declaration.namespace.image_storage,
+                    minimum_durability: declaration.namespace.minimum_durability,
+                    group_directory: DirectoryLimits::default(),
+                })
+                .collect(),
+        })
     }
 
     /// A namespace with the runner's image form and durability minimum.
@@ -236,6 +283,16 @@ pub fn id(value: &str) -> Result<[u8; 16]> {
 
 pub fn cluster() -> Result<ClusterId> {
     Ok(ClusterId::new([1; 16])?)
+}
+
+/// A first boot creates the voter's replica log; a retained restart, which
+/// the runner gives a voter that exits before it serves, resumes it.
+pub fn log_mode(data_dir: &Path) -> LogOpenMode {
+    if data_dir.join("raft").exists() {
+        LogOpenMode::Resume
+    } else {
+        LogOpenMode::Create
+    }
 }
 
 /// The deployment's two namespaces, in the order the observation reports them.
