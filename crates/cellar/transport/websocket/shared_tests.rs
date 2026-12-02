@@ -290,6 +290,74 @@ async fn probes_renew_the_pair_and_revoke_unlisted_transports() -> Result<()> {
 }
 
 #[tokio::test]
+async fn renewals_extend_the_lease_without_resolving_or_revoking() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let mut first = open(&sessions, KEY, 1, term(1))?;
+        let mut second = open(&sessions, OTHER, 2, term(1))?;
+        let opened = sessions
+            .contact_ms(&CELL)
+            .ok_or_else(|| anyhow::anyhow!("contact"))?;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
+        assert_eq!(
+            sessions.prepare(CELL, term(1), 7, frames(vec![text(KEY.id, "held")])),
+            Outcome::Prepared
+        );
+        let Outcome::Held(held) = sessions.renew(CELL, term(1), &[KEY.id, 77]) else {
+            anyhow::bail!("renew")
+        };
+        assert_eq!(held, [(KEY.id, None)], "only held listed ids are reported");
+        assert!(
+            sessions
+                .contact_ms(&CELL)
+                .ok_or_else(|| anyhow::anyhow!("contact"))?
+                > opened,
+            "a renewal is leader contact"
+        );
+        assert_eq!(
+            closed(&mut second),
+            None,
+            "an unlisted transport stays open"
+        );
+        assert_eq!(
+            sessions.release(CELL, term(1), 7),
+            Outcome::Released,
+            "a renewal leaves the pending batch of its term pending"
+        );
+        assert!(matches!(first.frames.try_recv(), Ok(WsOut::Text(text)) if text == "held"));
+
+        assert!(matches!(
+            sessions.renew(CELL, term(2), &[KEY.id]),
+            Outcome::Held(_)
+        ));
+        assert_eq!(
+            sessions.prepare(CELL, term(1), 8, frames(vec![text(KEY.id, "old")])),
+            Outcome::Stale,
+            "a renewal adopts the newer term"
+        );
+        assert_eq!(sessions.renew(CELL, term(1), &[KEY.id]), Outcome::Stale);
+        let foreign = Term {
+            group: [6; 32],
+            term: 3,
+        };
+        assert_eq!(sessions.renew(CELL, foreign, &[KEY.id]), Outcome::Refused);
+
+        let unknown = [4; 32];
+        assert_eq!(
+            sessions.renew(unknown, term(1), &[1]),
+            Outcome::Held(Vec::new())
+        );
+        assert_eq!(
+            sessions.contact_ms(&unknown),
+            None,
+            "a renewal creates no stream for a cell without transports"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn abandoned_upgrades_release_their_transport_slot() -> Result<()> {
     in_domain(async {
         let sessions = Arc::new(SharedSessions::default());

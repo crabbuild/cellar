@@ -387,6 +387,17 @@ SUITES = {
         "and supplies no durability proof. No streaming ingress/egress, WebSocket, "
         "independent voter processes or complete auxiliary API family is qualified.",
     ),
+    "shared-websockets": (
+        "native_cell_groups_primitives",
+        ("rustfs_shared_group_websocket_sessions_survive_leader_moves",),
+        "shared-group WebSocket sessions through leader moves over shared RF3",
+        "Both image forms and requested Quorum/S3 minima, native ingress, one SQL worker per "
+        "voter and original deadlines. Ingress-owned and cell-dialed sessions keep their "
+        "transports, attachments and pair across a leader move; renewals report owner "
+        "auto-response times between lease commands; a stopped owner's session receives its "
+        "1006 close callback. Polled endpoints refuse. No JavaScript cells, independent "
+        "voter processes, owner partition or complete WebSocket family is qualified.",
+    ),
     "auxiliary-streams": (
         "native_cell_groups_primitives",
         (
@@ -1406,7 +1417,7 @@ def main():
         if args.suite == "native-docker":
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-worker-loader"):
+        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1435,7 +1446,7 @@ def main():
                 argv.append("--nocapture")
             elif number and (args.suite in ROUTING_SUITES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
-                             or args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-worker-loader")):
+                             or args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader")):
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. One decision: libtest exits 101 on a repeated
                 # --show-output. The strict success verifier remains unchanged.
