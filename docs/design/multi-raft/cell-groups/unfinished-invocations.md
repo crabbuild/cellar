@@ -5,10 +5,11 @@
 Purpose: Define the durable owner that drives every unfinished cell invocation to a settled outcome, and what a same-identity resend returns at each stage.
 
 Status: design for CG17-03 and CG17-04 and formal cases 3, 9, 22 and 23,
-proposed on 2026-12-02, when the user chose to design an owner first. Nothing
-is implemented. The public outcome of a settled invocation and the retry of
-dependent calls by identity need the user; see [Decisions](#decisions). No
-increment below qualifies a formal case or a complete primitive family.
+proposed on 2026-12-02, when the user chose to design an owner first. The user
+decided every open question the same day and accepted each recommendation; see
+[Decisions](#decisions). Nothing is implemented: increment 1 comes first, then
+the owner. No increment below qualifies a formal case or a complete primitive
+family.
 References are `path:line` at `main` revision `9d6107c0b`. Statements marked
 *inferred* follow from reading the code and are not covered by a test.
 
@@ -35,8 +36,8 @@ References are `path:line` at `main` revision `9d6107c0b`. Statements marked
   own child identity, as [#255](https://github.com/crabbuild/cellar/pull/255)
   does for WebSocket events, so a lost child reply no longer interrupts its
   parent.
-- **Increments.** Retry by identity first, then the owner without a public API
-  change, then the public outcome.
+- **Increments.** Retry by identity first, then the owner, then its public
+  outcome; the last two may land together.
 
 ## Facts on main
 
@@ -145,13 +146,24 @@ The owner adds:
    *Interrupted* under the original command identity.
 8. A child is recovered only by its own identity and receipt.
 
+[Decision 1](#decisions) amends the contract that a definite error means the
+command did not commit:
+
+9. A definite error means that the command did not commit, except
+   `CommandFailure::Interrupted { command, checkpoints }`. *Interrupted* is
+   definite and reports a partial commit: `checkpoints` root transactions
+   committed, and the final transaction never will. It is not a rejection, so
+   a caller cannot treat the operation as unapplied. The current text in
+   `CellCommandError` (`dispatch/command/mod.rs:34-46`) and `CommandFailure`
+   (`crates/cellar-logic/consensus.rs:323-351`) changes with increment 3.
+
 ## The owner
 
 ### Where it lives
 
 | Candidate | Assessment |
 | --- | --- |
-| **Framework due work on the shared effect owner** (recommended) | Discovers committed work through the manifest index; no cell owns a task, timer or cache (`crates/cellar/durability/raft/cell_groups/controller/effects/mod.rs:1-4`). Already runs binding claims and settlements under the SQL-worker exclusion this owner needs. Survives restart, leader moves and movement, because its input is committed state. |
+| **Framework due work on the shared effect owner** (this design) | Discovers committed work through the manifest index; no cell owns a task, timer or cache (`crates/cellar/durability/raft/cell_groups/controller/effects/mod.rs:1-4`). Already runs binding claims and settlements under the SQL-worker exclusion this owner needs. Survives restart, leader moves and movement, because its input is committed state. |
 | The controller's command owner | Owns an admitted invocation through response loss and joined shutdown (`crates/cellar/durability/raft/cell_groups/controller/commands.rs:34-36`), but only in memory on one node. It cannot find a marker after a restart or a leader move. It keeps the live phase. |
 | The ingress, as #255 | Needs client traffic and ends at the request deadline. It can resolve a lost reply but cannot settle an abandoned invocation. It becomes the [prevention layer](#dependent-call-retry-by-identity). |
 | A `native_work` reason, as `websocket-lease` | Runs as a native callback in the cell's activation, with one row per reason (`native_work.rs:54-65`). Settlement needs no application code and is per invocation. |
@@ -283,19 +295,20 @@ during an archive outage it stays ambiguous.
 
 ## Dependent-call retry by identity
 
-**Recommendation: yes, as the first increment. It does not replace the owner.**
+**Decided on 2026-12-02 ([decision 2](#decisions)): yes, as increment 1. It
+does not replace the owner.**
 
 Today a binding task retries only a typed refusal before admission
 (`cell_bindings.rs:1095-1134`). Any other failure returns `CallError`
-(`cell_bindings.rs:1166-1186`), and the binding contract does not retry
-transmitted or ambiguous requests
+(`cell_bindings.rs:1166-1186`), and until increment 1 lands the binding
+contract does not retry transmitted or ambiguous requests
 ([named bindings](named-bindings.md#source-intent-and-target-proof)). The
 dispatcher's own repair for forwarded public commands reads receipts only
 (`reconcile.rs:15-113`): it returns a committed receipt but never resubmits, so
 a child whose entry a newer term excluded stays unknown (*inferred*).
 
-The binding task should retry its child as #255 retries a WebSocket event
-(`crates/cellar/application/consensus/group_client/sql_ingress.rs:924-941`,
+Increment 1 makes the binding task retry its child as #255 retries a WebSocket
+event (`crates/cellar/application/consensus/group_client/sql_ingress.rs:924-941`,
 `sql_ingress.rs:1177-1190`):
 
 - with the same child identity, target history, contract, input and options;
@@ -414,9 +427,9 @@ EventStream ingress are cell RPCs and settle the same way.
    the phase-3 claim. The S3 receipt verifier compares the owner state as a
    stored field (`crates/cellar/durability/raft/cell_groups/archive/receipt.rs:53-62`).
    This is a format-1 hard cutover of the receipt schema and of each cell RPC
-   class's schema digest: fresh namespaces and matching binaries. Resends of an
-   *Interrupted* row keep answering ambiguous `Uncertain`, so no public outcome
-   changes yet.
+   class's schema digest: fresh namespaces and matching binaries. Until
+   increment 3 lands, resends of an *Interrupted* row keep answering ambiguous
+   `Uncertain`.
 3. **The public outcome.** `CommandFailure::Interrupted { command, checkpoints }`
    ([decision 1](#decisions)); reply codes in the command and receipt wires
    (`crates/cellar/durability/raft/command_cell_wire.rs:237-378`), including
@@ -427,8 +440,7 @@ EventStream ingress are cell RPCs and settle the same way.
    qualification, protocols and named bindings. The recovery drills' oracles
    change from unknown to *Interrupted*.
 
-If decision 1 is settled before increment 2 starts, increments 2 and 3 can
-land together.
+Increments 2 and 3 may land together.
 
 ## Qualification
 
@@ -458,7 +470,8 @@ a formal case.
 - **A new meaning for a definite error.** *Interrupted* is the first definite
   error that reports a partial commit. A caller that reads every definite error
   as non-commit may repeat the operation under a new identity and duplicate its
-  checkpointed writes.
+  checkpointed writes. The amended contract, [rule 9](#contract), and the typed
+  variant name this case, but callers must still learn it.
 - **Exclusion gaps.** A gap cannot corrupt state, because the row states
   serialize through the log, but it can interrupt an invocation that would have
   finished.
@@ -481,36 +494,30 @@ a formal case.
 
 ## Decisions
 
-1. **The public outcome of a settled invocation.**
-   - (a) A new `CommandFailure::Interrupted { command, checkpoints }`, not
-     ambiguous. `CellCommandError`'s contract becomes: a definite error means
-     the command did not commit, except *Interrupted*, which reports committed
-     checkpoints and a final transaction that will never commit. Pending
-     invocations answer ambiguous `Uncertain` on every path, forwarded resends
-     included.
-   - (b) No public change: resends keep answering ambiguous `Uncertain`, and
-     the owner provides cleanup and quiescence only.
-   - (c) A framework error stored as the invocation's result.
+The user decided these on 2026-12-02, accepting each recommendation:
 
-   **Recommended: (a).** With (b), a resend cannot tell a running invocation
-   from a finished one. (c) would claim a final transaction that never
-   committed and depend on each handler's result format.
-2. **When to settle.** After every framework-journaled child has its final
-   outcome, or at the deadline regardless of children. **Recommended: after the
-   children.** *Interrupted* then means that nothing the invocation started can
-   still take effect through the framework, at the cost of staying ambiguous
+1. **Public outcome.** A settled unfinished invocation returns the new public
+   `CommandFailure::Interrupted { command, checkpoints }`: a definite outcome
+   that reports a partial commit. [Rule 9](#contract) records the amended
+   contract that a definite error means the command did not commit. Pending
+   invocations answer ambiguous `Uncertain` on every path, forwarded resends
+   included. Not chosen: leaving resends ambiguous, which cannot tell a running
+   invocation from a finished one, and storing a framework error as the
+   result, which would claim a final transaction that never committed.
+2. **Dependent-call retry.** Binding calls retry their own child identity
+   until the parent's original deadline, with sticky ambiguity, in cell
+   bindings and stateless ingress. This is increment 1, and it amends the
+   no-retry rule of the
+   [named-binding contract](named-bindings.md#source-intent-and-target-proof).
+3. **When to settle.** Only after every framework-journaled child has its final
+   outcome. *Interrupted* therefore means that nothing the invocation started
+   can still take effect through the framework, and a parent stays ambiguous
    while a target is unreachable.
-3. **Retry dependent calls by identity** within the original deadline, for cell
-   bindings and stateless ingress, amending the named-binding contract.
-   **Recommended: yes**, as increment 1.
-4. **Canonical SDK calls from RPCs.** Keep them application-owned and outside
-   *Interrupted*'s claim, or journal them as framework intents.
-   **Recommended: keep them application-owned** and document the limit;
-   revisit with case 9.
-5. **Retention.** Pin *Unfinished* rows past their retry horizon, or keep
-   ordinary retention. **Recommended: ordinary retention.** `CommandExpired` is
-   the documented answer after the horizon, and pinning could fill the receipt
-   ceiling while a target is unreachable.
+4. **Canonical SDK calls from RPCs** stay application-owned. *Interrupted*
+   makes no claim about them, a limit this design documents under
+   [Children](#children). Revisit with case 9.
+5. **Retention.** Ordinary receipt retention, with no pinned rows:
+   `CommandExpired` is the answer after the horizon.
 
 Three follow-ups need no decision: a resend that waits for a live original
 continuation instead of answering ambiguous, earlier settlement of an
