@@ -32,6 +32,37 @@ pub(crate) struct Request {
     pub retry_until_ms: u64,
 }
 
+impl Request {
+    pub(crate) fn original(&self, class: &RaftClass) -> anyhow::Result<CommandRequest> {
+        anyhow::ensure!(
+            self.format == 1 && self.client.starts_with(b"RCB1") && self.operation.len() <= 128,
+            CommandFailure::UnsupportedCapability
+        );
+        let contract = OperationContract {
+            operation: self.operation.clone(),
+            kind: OperationKind::Command,
+            digest: self.contract,
+        };
+        if class.event_contract().as_ref() == Some(&contract) {
+            class.validate_command_admission(&contract, CommandAdmission::Event)?;
+        } else {
+            class.validate_operation(&contract)?;
+        }
+        anyhow::ensure!(
+            class.is_cell_rpc(&self.operation),
+            CommandFailure::UnsupportedCapability
+        );
+        Ok(CommandRequest {
+            id: CommandId::new(ClientId::new(self.client)?, self.sequence)?,
+            operation: self.operation.clone(),
+            contract_digest: self.contract,
+            request_digest: self.request_digest,
+            durability: crate::storage::raft_binding_recovery::durability(self.durability)?,
+            retry_until_ms: self.retry_until_ms,
+        })
+    }
+}
+
 pub(crate) fn execute(
     class: &RaftClass,
     maintenance: CommandId,
@@ -42,40 +73,11 @@ pub(crate) fn execute(
 ) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(input.len() <= MAX_INPUT, CommandFailure::Overloaded);
     let request: Request = serde_json::from_slice(input)?;
+    let original = request.original(class)?;
     anyhow::ensure!(
-        request.format == 1
-            && request.client.starts_with(b"RCB1")
-            && request.operation.len() <= 128,
+        durability >= original.durability,
         CommandFailure::UnsupportedCapability
     );
-    let contract = OperationContract {
-        operation: request.operation.clone(),
-        kind: OperationKind::Command,
-        digest: request.contract,
-    };
-    if class.event_contract().as_ref() == Some(&contract) {
-        class.validate_command_admission(&contract, CommandAdmission::Event)?;
-    } else {
-        class.validate_operation(&contract)?;
-    }
-    anyhow::ensure!(
-        class.is_cell_rpc(&request.operation),
-        CommandFailure::UnsupportedCapability
-    );
-    let minimum = match request.durability {
-        1 => Durability::Quorum,
-        2 => Durability::S3,
-        _ => anyhow::bail!(CommandFailure::CorruptState),
-    };
-    anyhow::ensure!(durability >= minimum, CommandFailure::UnsupportedCapability);
-    let original = CommandRequest {
-        id: CommandId::new(ClientId::new(request.client)?, request.sequence)?,
-        operation: request.operation,
-        contract_digest: request.contract,
-        request_digest: request.request_digest,
-        durability: minimum,
-        retry_until_ms: request.retry_until_ms,
-    };
     anyhow::ensure!(
         original.id.client != maintenance.client,
         CommandFailure::CommandConflict

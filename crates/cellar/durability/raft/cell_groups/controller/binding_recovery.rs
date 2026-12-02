@@ -5,7 +5,7 @@
 use super::*;
 use crate::raft::cell_groups::dispatch::mutation_route::MutationSelectionError;
 use crate::raft::cell_groups::{
-    CellCommandRequest, CellCommandResponse, CellDispatchError, CellGroupDispatcher,
+    BindingRetirement, CellCommandRequest, CellDispatchError, CellGroupDispatcher,
     CellReadConsistency, CellRoutingLimits, CellSqlOptions,
 };
 use crate::raft::execution::binding_seal;
@@ -145,7 +145,7 @@ impl CellGroupController {
         cell: CellHistory,
         target: (GroupRoute, u64),
         request: binding_seal::Request,
-    ) -> Result<CellCommandResponse, CellDispatchError> {
+    ) -> Result<BindingRetirement, CellDispatchError> {
         let shared = &self.handle.0;
         let _work = shared
             .registration()
@@ -153,6 +153,23 @@ impl CellGroupController {
             .work
             .take();
         let (route, deadline) = target;
+        let sql = shared
+            .sql
+            .upgrade()
+            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        if let Some(proof) = dispatcher
+            .observe_binding_retirement(
+                &shared.runtime,
+                &sql,
+                options.clone(),
+                &cell,
+                (&route, deadline),
+                &request,
+            )
+            .await?
+        {
+            return Ok(proof);
+        }
         let minimum = crate::storage::raft_binding_recovery::durability(request.durability)
             .map_err(|_| CellDispatchError::Invalid("binding retirement policy"))?;
         let id = self
@@ -221,7 +238,7 @@ impl CellGroupController {
         {
             return Err(CellDispatchError::Invalid("binding retirement proof"));
         }
-        Ok(response)
+        Ok(BindingRetirement::Command(response))
     }
 }
 

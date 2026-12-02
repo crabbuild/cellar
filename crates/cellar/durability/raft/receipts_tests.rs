@@ -448,6 +448,12 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
         BindingSequenceState::SealedUnused
     );
     assert_eq!(client(&connection, original.id.client)?, Some((1, 0)));
+    assert!(has_terminal_binding_receipt(
+        &connection,
+        &original,
+        &limits,
+        2
+    )?);
     assert!(matches!(
         lookup_identity(&connection, &original, &limits),
         Err(ExecutionError::Uncertain)
@@ -507,6 +513,12 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
     );
     let partial = binding(2);
     record_rpc_step(&connection, &partial, &limits, 1, 900)?;
+    assert!(!has_terminal_binding_receipt(
+        &connection,
+        &partial,
+        &limits,
+        2
+    )?);
     assert_eq!(
         seal_binding_sequence(&connection, &partial, request(1, 2000).id.client, &limits)?,
         BindingSequenceState::Retained
@@ -537,6 +549,12 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
         ));
     }
     prune(&connection, original.id.client, 1, 1001)?;
+    assert!(!has_terminal_binding_receipt(
+        &connection,
+        &original,
+        &limits,
+        2
+    )?);
     assert_eq!(
         seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
         BindingSequenceState::Expired
@@ -546,6 +564,64 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
         Err(ExecutionError::Refused(CommandFailure::CommandExpired))
     ));
     connection.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+#[test]
+fn binding_observation_proves_terminal_identity_at_full_capacity() -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    let limits = ExecutionLimits {
+        max_retained_receipts: 1,
+        max_client_identities: 1,
+        ..Default::default()
+    };
+    let original = binding(1);
+    assert!(!has_terminal_binding_receipt(
+        &connection,
+        &original,
+        &limits,
+        1
+    )?);
+    assert!(has_terminal_binding_receipt(&connection, &original, &limits, 2).is_err());
+    install(&connection)?;
+    record(&connection, &original, vec![3])?;
+    assert!(matches!(
+        preflight(&connection, &request(1, 2000), &limits),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert!(has_terminal_binding_receipt(
+        &connection,
+        &original,
+        &limits,
+        2
+    )?);
+    assert!(!has_terminal_binding_receipt(
+        &connection,
+        &binding(2),
+        &limits,
+        2
+    )?);
+    for conflicting in [
+        CommandRequest {
+            request_digest: [99; 32],
+            ..original.clone()
+        },
+        CommandRequest {
+            retry_until_ms: original.retry_until_ms + 1,
+            ..original.clone()
+        },
+        CommandRequest {
+            durability: Durability::S3,
+            ..original.clone()
+        },
+    ] {
+        assert!(matches!(
+            has_terminal_binding_receipt(&connection, &conflicting, &limits, 2),
+            Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+        ));
+    }
+    assert_eq!(client_count(&connection)?, 1);
+    assert_eq!(retained_count(&connection)?, 1);
     Ok(())
 }
 

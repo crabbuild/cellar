@@ -1671,6 +1671,34 @@ fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
     let mut invalid = binding::Call::decode(&body, 8192).unwrap();
     invalid.request.client = [19; 16];
     assert!(invalid.encode(8192).is_err());
+    let observation = cell_observation();
+    let keys = keys();
+    let token = keys.issue_cell(&observation, [9; 32], 1000).unwrap();
+    let decode = |reply: &[u8], request| {
+        binding::decode_reply(
+            reply,
+            (
+                request,
+                &observation.version.history,
+                [9; 32],
+                &keys,
+                1000,
+                8192,
+                MemberId::new(2).unwrap(),
+            ),
+        )
+    };
+    let proof = binding::encode_observation(&token, Durability::S3, &call.request, 8192).unwrap();
+    decode(&proof, &call.request).unwrap();
+    assert!(decode(&proof, &invalid.request).is_err());
+    assert!(decode(&proof[..proof.len() - 1], &call.request).is_err());
+    assert!(
+        binding::encode_observation(&token, Durability::S3, &call.request, proof.len() - 1)
+            .is_err()
+    );
+    let weak =
+        binding::encode_observation(&token, Durability::Quorum, &call.request, 8192).unwrap();
+    assert!(decode(&weak, &call.request).is_err());
     let read = Route::new_shared(
         identity(1).node_identity(),
         "node-1",

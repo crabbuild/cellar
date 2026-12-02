@@ -176,16 +176,15 @@ source leader changes with the ordinary receipt budget full. The target must
 also be able to retire an admitted child sequence under its own capacity
 limits, including when the child request lost its reply.
 
-There are two target states to qualify. A target that already retained an
-exact terminal receipt can potentially prove that receipt using a private
-quorum read, with matching archive coverage at the S3 minimum. Today the
-retirement path allocates a new maintenance command before it examines that
-state. An untouched sequence needs a durable seal so a delayed request can
-never enter. That transition needs space for its receipt and any client row,
-including when a dependent request was delayed before target admission.
-Keep both paths bound to the original target history, command ID, request
-digest, retry horizon and durability minimum. Test full count and byte quotas
-with independent source and target outages before accepting the owner.
+The target retirement path can now prove an exact terminal receipt using a
+private linearizable read, with independent archive coverage at the S3
+minimum. That path consumes no receipt or client slot. Unfinished checkpoints
+and expired-through floors still go through writer exclusion. An untouched
+sequence needs a durable seal so a delayed request can never enter. That
+transition needs space for its receipt and any client row, including when a
+dependent request was delayed before target admission.
+Test full count and byte quotas with independent source and target outages
+before accepting the owner.
 
 Reuse the SQL `retry` campaign's process, disk, public-path and archive
 verification for the physical `leader` scenario. Provision three initial

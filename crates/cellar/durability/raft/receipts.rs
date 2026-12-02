@@ -346,24 +346,29 @@ pub(super) fn lookup_cell_identity_admitted(
     cell_sequence: u64,
     mut reserve_result: impl FnMut(usize) -> Result<(), ExecutionError>,
 ) -> Result<Option<StoredReceipt>, ExecutionError> {
+    if !has_receipt_schema(connection, cell_sequence)? {
+        return if request.id.sequence() == 1 {
+            Ok(None)
+        } else {
+            Err(ExecutionError::Refused(CommandFailure::SequenceGap {
+                next: 1,
+            }))
+        };
+    }
+    match inspect_identity_admitted(connection, request, limits, &mut reserve_result)? {
+        Identity::Retained(receipt) => Ok(Some(receipt)),
+        Identity::Vacant { .. } => Ok(None),
+    }
+}
+
+fn has_receipt_schema(connection: &Connection, cell_sequence: u64) -> Result<bool, ExecutionError> {
     let tables: u64 = connection.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('__sys_raft_clients','__sys_raft_receipts')",
         [], |row| row.get(0),
     ).map_err(storage)?;
     match tables {
-        0 if cell_sequence == 1 => {
-            if request.id.sequence() == 1 {
-                Ok(None)
-            } else {
-                Err(ExecutionError::Refused(CommandFailure::SequenceGap {
-                    next: 1,
-                }))
-            }
-        }
-        2 => match inspect_identity_admitted(connection, request, limits, &mut reserve_result)? {
-            Identity::Retained(receipt) => Ok(Some(receipt)),
-            Identity::Vacant { .. } => Ok(None),
-        },
+        0 if cell_sequence == 1 => Ok(false),
+        2 => Ok(true),
         _ => Err(corrupt()),
     }
 }
@@ -675,6 +680,56 @@ pub(super) enum BindingSequenceState {
     Expired = 2,
 }
 
+enum BindingIdentity {
+    Vacant,
+    Unfinished,
+    Terminal,
+    Expired,
+}
+
+fn binding_identity(
+    connection: &Connection,
+    request: &CommandRequest,
+    limits: &ExecutionLimits,
+) -> Result<BindingIdentity, ExecutionError> {
+    match lookup_rpc_identity(connection, request, limits) {
+        Err(ExecutionError::Refused(CommandFailure::CommandExpired)) => {
+            Ok(BindingIdentity::Expired)
+        }
+        Err(error) => Err(error),
+        Ok(None) => Ok(BindingIdentity::Vacant),
+        Ok(Some(receipt)) => {
+            if receipt.minimum_durability != request.durability
+                || receipt.retry_until_ms != request.retry_until_ms
+            {
+                return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
+            }
+            if matches!(receipt.rpc, RpcReceiptState::Unfinished { .. }) {
+                Ok(BindingIdentity::Unfinished)
+            } else {
+                Ok(BindingIdentity::Terminal)
+            }
+        }
+    }
+}
+
+/// An exact terminal receipt excludes future entry of this sequence. A floor
+/// does not retain whether the expired row was terminal or unfinished.
+pub(super) fn has_terminal_binding_receipt(
+    connection: &Connection,
+    request: &CommandRequest,
+    limits: &ExecutionLimits,
+    cell_sequence: u64,
+) -> Result<bool, ExecutionError> {
+    if !has_receipt_schema(connection, cell_sequence)? {
+        return Ok(false);
+    }
+    Ok(matches!(
+        binding_identity(connection, request, limits)?,
+        BindingIdentity::Terminal
+    ))
+}
+
 pub(super) fn seal_binding_sequence(
     connection: &Connection,
     request: &CommandRequest,
@@ -687,21 +742,16 @@ pub(super) fn seal_binding_sequence(
     {
         return Err(ExecutionError::Invalid("binding seal transaction/client"));
     }
-    let receipt = match lookup_rpc_identity(connection, request, limits) {
-        Err(ExecutionError::Refused(CommandFailure::CommandExpired)) => {
+    match binding_identity(connection, request, limits)? {
+        BindingIdentity::Expired => {
             // The replicated non-reusable floor proves consumption, but no
             // longer retains input/result identity. Report that weaker fact.
             return Ok(BindingSequenceState::Expired);
         }
-        result => result?,
-    };
-    if let Some(receipt) = receipt {
-        if receipt.minimum_durability != request.durability
-            || receipt.retry_until_ms != request.retry_until_ms
-        {
-            return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
+        BindingIdentity::Unfinished | BindingIdentity::Terminal => {
+            return Ok(BindingSequenceState::Retained);
         }
-        return Ok(BindingSequenceState::Retained);
+        BindingIdentity::Vacant => {}
     }
     // The outer maintenance command also needs a receipt. The ordinary command
     // preflight reserved only that outer row, not this second retained identity.

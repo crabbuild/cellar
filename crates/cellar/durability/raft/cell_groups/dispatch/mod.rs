@@ -5,6 +5,7 @@
 
 mod accepted_apply;
 mod binding_recovery;
+pub(crate) use binding_recovery::BindingRetirement;
 pub(in crate::raft::cell_groups) mod mutation_route;
 pub(crate) use mutation_route::MutationRouting;
 pub(super) use mutation_route::MutationSelectionError;

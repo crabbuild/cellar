@@ -265,8 +265,11 @@ checkpoint now reserves a receipt slot and the private owner's client slot.
 Dependent recovery also reserves room for the source claim, settlement and
 confirmation. A failed target attempt retains the original claim receipt and
 its durability proof requirement for the next turn. The host library and
-native RF3 test target type-checked with these changes. A target-side seal may
-still need two ordinary receipts, and recovery must fit the byte quota.
+native RF3 test target type-checked with the source-side changes. The target
+can prove an existing terminal receipt with a private linearizable read and
+archive coverage at the S3 minimum. A seal for
+an untouched sequence may still need two ordinary receipts, and recovery
+must fit the byte quota.
 
 ### Language adapter bindings and services checkpoint
 
