@@ -397,6 +397,15 @@ impl RaftDispatch {
         self.schedule_owned_io(action, SourceProof::Effect)
     }
 
+    pub(crate) fn try_schedule_effect<T, F, Fut>(self, action: F) -> Result<DispatchCall<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(Duration) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        self.try_schedule_inner(action, Arc::new(AtomicBool::new(true)), SourceProof::Effect)
+    }
+
     fn schedule_owned_io<T, F, Fut>(self, action: F, proof: SourceProof) -> DispatchCall<T>
     where
         T: Send + 'static,

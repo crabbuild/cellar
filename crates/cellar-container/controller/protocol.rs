@@ -149,6 +149,7 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
         Operation::ExecOutput
         | Operation::Exec
         | Operation::Fetch
+        | Operation::Connect
         | Operation::ConnectWebSocket => ExecutionOperationKind::Execute,
         Operation::WaitPort => ExecutionOperationKind::Inspect,
         Operation::Signal => ExecutionOperationKind::Signal,
@@ -164,7 +165,11 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
 pub(super) fn session(operation: Operation) -> bool {
     matches!(
         operation,
-        Operation::Exec | Operation::WaitPort | Operation::Fetch | Operation::ConnectWebSocket
+        Operation::Exec
+            | Operation::WaitPort
+            | Operation::Fetch
+            | Operation::Connect
+            | Operation::ConnectWebSocket
     )
 }
 

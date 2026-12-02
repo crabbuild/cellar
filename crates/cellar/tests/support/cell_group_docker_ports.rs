@@ -7,7 +7,11 @@
 //! server, so `nc -lk -e` serves a script that records every request.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::application::http::OutboundRequest;
+use cellar::application::{
+    http::{Headers, OutboundRequest},
+    sockets::{Socket, SocketOptions},
+    websocket::{SocketEvent, UpgradeResponse, WebSocket},
+};
 
 const HTTP: u16 = 8080;
 const CLOSED: u16 = 8099;
@@ -17,6 +21,7 @@ const CLOSED: u16 = 8099;
 const SERVE: &str = r#"set -e
 mkdir -p /workspace/bin
 cat > /workspace/bin/http <<'EOF'
+set -e
 CR=$(printf '\r')
 read -r method target version
 key=''
@@ -26,10 +31,24 @@ done
 printf x >> "/workspace/hits$(printf %s "$target" | tr / -)"
 case "$target" in
 /dir) printf 'HTTP/1.1 302 Found\r\nLocation: /dir/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' ;;
-/upgrade|/ws)
+/tcp) cat >/dev/null; printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello' ;;
+/upgrade|/ws|/poll)
   accept=$(printf '%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11' "$key" | sha1sum | cut -d ' ' -f 1 | xxd -r -p | base64)
   printf 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: cellar.test\r\n\r\n' "$accept"
-  if [ "$target" = /upgrade ]; then printf hello; cat; else printf '\201\005hello'; cat >/dev/null; fi ;;
+  case "$target" in
+  /upgrade) printf hello; cat ;;
+  /ws) printf '\201\005hello'; cat >/dev/null ;;
+  /poll)
+    printf '\211\001p\201\005hello'
+    set -- $(dd bs=1 count=7 2>/dev/null | od -An -tu1 -v)
+    [ "$#" = 7 ] && [ "$1" = 138 ] && [ "$2" = 129 ] && [ "$(($3 ^ $7))" = 112 ] || exit 1
+    set -- $(dd bs=1 count=11 2>/dev/null | od -An -tu1 -v)
+    [ "$#" = 11 ] && [ "$1" = 129 ] && [ "$2" = 133 ] || exit 1
+    [ "$(($3 ^ $7))" = 119 ] && [ "$(($4 ^ $8))" = 111 ] && [ "$(($5 ^ $9))" = 114 ] || exit 1
+    [ "$(($6 ^ ${10}))" = 108 ] && [ "$(($3 ^ ${11}))" = 100 ] || exit 1
+    printf '\201\004echo\210\002\003\350'
+    dd bs=1 count=8 of=/dev/null 2>/dev/null ;;
+  esac ;;
 *) printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello' ;;
 esac
 EOF
@@ -45,6 +64,7 @@ const PORTS: Suite = Suite {
         Ok(Arc::new(Ports {
             storage: context.storage()?,
             container: context.container()?,
+            transports: Mutex::new(None),
         }))
     },
     exercise: |cluster, profile, minimum| Box::pin(exercise(cluster, profile, minimum)),
@@ -53,6 +73,7 @@ const PORTS: Suite = Suite {
 struct Ports {
     storage: Storage,
     container: Container,
+    transports: Mutex<Option<(Socket, WebSocket)>>,
 }
 
 fn get(target: &str) -> OutboundRequest {
@@ -120,6 +141,83 @@ impl Ports {
         );
         Ok(())
     }
+
+    async fn invocation_ports(&self, context: &Context) -> Result<()> {
+        let closed = self
+            .container
+            .port(context, CLOSED)?
+            .connect(context, SocketOptions::default())?;
+        ensure!(
+            closed.closed().await.is_err(),
+            "an unopened TCP relay settled as closed successfully"
+        );
+        ensure!(
+            closed.opened().await.is_err(),
+            "TCP connected to a closed port"
+        );
+        let port = self.container.port(context, HTTP)?;
+        let socket = port.connect(
+            context,
+            SocketOptions {
+                allow_half_open: true,
+                ..Default::default()
+            },
+        )?;
+        socket.opened().await?;
+        let writer = socket.writable.get_writer()?;
+        writer
+            .write(
+                context,
+                b"GET /tcp HTTP/1.1\r\nHost: container\r\n\r\n".to_vec(),
+            )
+            .await?;
+        writer.close(context).await?;
+        writer.release_lock();
+        let reader = socket.readable.get_reader()?;
+        let mut response = Vec::new();
+        loop {
+            let chunk = reader.read(context).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            response.extend(chunk);
+        }
+        ensure!(
+            response.starts_with(b"HTTP/1.1 200 OK\r\n") && response.ends_with(b"hello"),
+            "incorrect TCP exchange"
+        );
+        reader.closed().await?;
+        socket.close(context).await?;
+        socket.closed().await?;
+        eprintln!("invocation TCP port exchange completed");
+
+        let declined = port
+            .connect_websocket(context, "ws://container/dir", Headers::new())
+            .await?;
+        ensure!(matches!(declined, UpgradeResponse::Declined(response) if response.status == 302));
+        let headers = Headers::new();
+        headers.set("sec-websocket-protocol", "cellar.test")?;
+        let UpgradeResponse::Upgraded(websocket) = port
+            .connect_websocket(context, "ws://container/poll", headers)
+            .await?
+        else {
+            anyhow::bail!("polled port upgrade declined");
+        };
+        ensure!(websocket.protocol() == "cellar.test");
+        ensure!(
+            matches!(websocket.next(context).await?, SocketEvent::Text(message) if message == "hello")
+        );
+        self.storage.put_json("polled-before-send", &json!(true))?;
+        websocket.send_text(context, "world")?;
+        ensure!(
+            matches!(websocket.next(context).await?, SocketEvent::Text(message) if message == "echo")
+        );
+        ensure!(
+            matches!(websocket.next(context).await?, SocketEvent::Close(1000, reason, true) if reason.is_empty())
+        );
+        *self.transports.lock().unwrap() = Some((socket, websocket));
+        Ok(())
+    }
 }
 
 impl Cell for Ports {
@@ -181,6 +279,18 @@ impl Cell for Ports {
                     );
                 }
                 "UpgradeOnce" => ensure!(self.hits(&context, "upgrade").await? == 1),
+                "InvocationPorts" => self.invocation_ports(&context).await?,
+                "RetiredPorts" => {
+                    let (socket, websocket) = self
+                        .transports
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .context("opening invocation did not retain test handles")?;
+                    ensure!(socket.close(&context).await.is_err());
+                    ensure!(websocket.next(&context).await.is_err());
+                    ensure!(websocket.send_text(&context, "retired").is_err());
+                }
                 "PublicUpgrade" => {
                     let headers = cellar::application::http::Headers::new();
                     headers.set("sec-websocket-protocol", "cellar.test")?;
@@ -549,6 +659,8 @@ async fn exercise(
     })
     .await??;
     profile.checked_term_move(&transferred, &processes).await?;
+    calls.call(cluster, "InvocationPorts").await?;
+    calls.call(cluster, "RetiredPorts").await?;
     calls.call(cluster, "Destroy").await?;
     let ended = profile
         .relay_call(

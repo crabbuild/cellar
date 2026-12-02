@@ -38,6 +38,7 @@ pub(super) const LEASE_MS: u64 = 90_000;
 
 pub(super) enum Custody {
     Invocation(u64),
+    InvocationRelay(u64),
     Leased {
         token: [u8; 32],
         expires: AtomicU64,
@@ -56,7 +57,7 @@ impl Custody {
 
     fn deadline(&self) -> u64 {
         match self {
-            Self::Invocation(deadline) => *deadline,
+            Self::Invocation(deadline) | Self::InvocationRelay(deadline) => *deadline,
             Self::Leased { expires, .. } => expires.load(Ordering::Acquire),
         }
     }
@@ -65,10 +66,14 @@ impl Custody {
         matches!(self, Self::Leased { .. })
     }
 
+    fn is_relay(&self) -> bool {
+        !matches!(self, Self::Invocation(_))
+    }
+
     fn expire(&self) -> bool {
         let now = cellar::asyncrt::mono_ms();
         match self {
-            Self::Invocation(deadline) => now >= *deadline,
+            Self::Invocation(deadline) | Self::InvocationRelay(deadline) => now >= *deadline,
             Self::Leased { expires, .. } => expires
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |deadline| {
                     (now >= deadline).then_some(0)
@@ -101,6 +106,21 @@ pub(super) trait Process: Send + Sync {
     fn close_relay(&self) -> HandlerFuture<()> {
         Box::pin(async { Ok(()) })
     }
+}
+
+/// Verify physical exit before acknowledging cleanup or admitting a new term.
+pub(super) async fn join_relay(process: &dyn Process) -> Result<()> {
+    cellar::asyncrt::timeout(Duration::from_secs(3), async {
+        if process.exit().await?.is_none() {
+            process.close_relay().await?;
+        }
+        while process.exit().await?.is_none() {
+            cellar::asyncrt::sleep(Duration::from_millis(EXIT_POLL_MS)).await;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("relay process did not exit"))?
 }
 
 /// Every binding's live sessions, bounded by the provider's declared limit.
@@ -334,7 +354,16 @@ impl Sessions {
     pub async fn join(&self, scope: Scope<'_>) -> Result<()> {
         let mut result = Ok(());
         for session in self.matching(scope, true)? {
-            result = result.and(session.join().await);
+            let joined = session.join().await.and_then(|()| {
+                // A term-only fence cannot admit the successor with an old
+                // relay still connected. A full fence also joins the namespace.
+                ensure!(
+                    !matches!(scope, Scope::Invocations(_)) || !session.state()?.relay_unjoined,
+                    ExecutionControllerFailure::RecoveryPending
+                );
+                Ok(())
+            });
+            result = result.and(joined);
         }
         result
     }
@@ -499,7 +528,7 @@ impl Session {
     /// Serve one call. Reads and waits observe; controls are queued to
     /// custody, which alone applies them.
     pub async fn call(&self, call: SessionCall, max_wait_ms: u64) -> Result<SessionResult> {
-        if self.custody_policy.is_leased() {
+        if self.custody_policy.is_relay() {
             ensure!(
                 matches!(
                     call,
@@ -509,8 +538,8 @@ impl Session {
                     } | SessionCall::Control {
                         control: Control::Write { .. } | Control::CloseStdin | Control::Close,
                         ..
-                    } | SessionCall::Renew
-                ),
+                    }
+                ) || (self.custody_policy.is_leased() && matches!(call, SessionCall::Renew)),
                 ExecutionControllerFailure::ConflictingRequest
             );
         } else {
@@ -765,7 +794,7 @@ impl Session {
     /// Demultiplex engine frames, or a raw terminal, into the windows.
     async fn pump<S: AsyncRead + Send>(self: Arc<Self>, mut read: ReadHalf<S>) -> Result<()> {
         let mut chunk = vec![0; CHUNK];
-        if self.terminal || self.custody_policy.is_leased() {
+        if self.terminal || self.custody_policy.is_relay() {
             loop {
                 let room = self.room(OutputStream::Stdout).await?.min(CHUNK);
                 let length = read.read(&mut chunk[..room]).await?;
@@ -843,13 +872,19 @@ impl Session {
                 let Some(mut half) = stdin.take() else {
                     return settle(Answer::Applied);
                 };
+                let exact_close = self.custody_policy.is_relay();
                 (
                     true,
                     Box::pin(async move {
                         // Half-closing the hijacked connection is how the
                         // engine learns that stdin reached EOF.
-                        let _ = half.shutdown().await;
-                        (Answer::Applied, None)
+                        let result = half.shutdown().await;
+                        let answer = if exact_close && result.is_err() {
+                            Answer::Uncertain
+                        } else {
+                            Answer::Applied
+                        };
+                        (answer, None)
                     }),
                 )
             }
@@ -988,23 +1023,9 @@ impl Session {
             };
             self.answer(interrupted.sequence, answer);
         }
-        let relay_exited = if self.custody_policy.is_leased() {
-            // Keep idle relays alive until the lease ends. Closing Engine
-            // stdin may leave nc waiting for an unresponsive peer.
-            let joined = cellar::asyncrt::timeout(Duration::from_secs(3), async {
-                if self.process.exit().await?.is_none() {
-                    self.process.close_relay().await?;
-                }
-                while self.process.exit().await?.is_none() {
-                    cellar::asyncrt::sleep(Duration::from_millis(EXIT_POLL_MS)).await;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await;
-            matches!(joined, Ok(Ok(())))
-        } else {
-            true
-        };
+        // Closing Engine stdin can leave nc waiting for an unresponsive peer.
+        let relay_exited =
+            !self.custody_policy.is_relay() || join_relay(self.process.as_ref()).await.is_ok();
         let consumed = !expired && self.state().is_ok_and(|state| state.consumed());
         if let Ok(mut state) = self.state() {
             state.relay_unjoined = !relay_exited;

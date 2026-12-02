@@ -72,7 +72,7 @@ impl DockerBackend {
         })?;
         let session = if matches!(
             Operation::parse(&request.operation)?,
-            Operation::Exec | Operation::ConnectWebSocket
+            Operation::Exec | Operation::Connect | Operation::ConnectWebSocket
         ) && !recorded
         {
             Some(self.sessions.reserve(&journal::key(&claim))?)

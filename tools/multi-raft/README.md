@@ -434,7 +434,8 @@ The scaffold profile and its separate workspace contract are described in the
 [Docker backend guide](../../crates/cellar-container/docker.md).
 
 Use `--suite native-docker-sessions` with the same pinned fixture to qualify
-interactive exec, port fetch and leased WebSocket openings with real RustFS.
+interactive exec, port fetch, leased WebSocket openings and invocation-owned
+TCP and WebSockets with real RustFS.
 It runs two cases independently in both image modes and both namespace minima
 for eight configurations. The leader stop is within one host-native process.
 Independent voter loss and the full public WebSocket lifecycle have separate

@@ -59,6 +59,15 @@ reference and its retention. Shutdown joins both sides of an entered
 transition. A deleting or replacing binding waits for settlement, or receives
 a typed refusal while its outcome remains unknown.
 
+The checkpoint operation first reconciles earlier unresolved provider
+mutations for the binding. A failed reconciliation keeps the cut unavailable.
+The cell checkpoint stores the exact immutable manifest digest and length
+alongside the provider's checkpoint identity. The selected archive cut must
+contain that reference. Reading a newer manifest for the same volume name or
+generation cannot authorize recovery. If the run is lost after the provider
+seals its manifest, the owner queries that same checkpoint operation before
+attempting publication again.
+
 ## Restore and collection
 
 For a retained engine, verify the original provider journal and volume identity
@@ -72,6 +81,11 @@ unavailable until both the provider attestation and the group's fresh-quorum
 activation are durable. Recover completed provider receipts with their original
 provenance. Resolve pending effects before admitting new ones. Restore application
 files without executing an old application command.
+
+Recovery records the new resource identity alongside the source manifest and
+the original checkpoint identity. It leaves identifiers in historical receipts
+intact. Authorization for a new provider operation uses the replacement's
+fresh binding and claim.
 
 Collection must cover live references, parked and retained archive generations,
 readers, transfers, recovery holds and pending uploads. A delete operation

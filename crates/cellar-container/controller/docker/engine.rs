@@ -3,7 +3,7 @@
 //! Physical operations use full immutable IDs and independently checked labels.
 use super::{
     journal, relay,
-    session::{self, Process as _, Reservation},
+    session::{self, Reservation},
     upgrade, DockerBackend, DockerOptions, Reply, Request,
 };
 use crate::Operation;
@@ -11,7 +11,7 @@ use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
     container::{exec_identity, EngineFiles, FilePath},
-    docker::{ContainerId, Docker},
+    docker::{ContainerId, Docker, Stream},
     sdk::{
         containers::{ExecutionClaim, ExecutionControllerFailure, ExecutionOperation},
         HandlerFuture,
@@ -838,30 +838,41 @@ impl Engine {
         relay::exchange(stream, port, &request, self.options.max_body_bytes, until).await
     }
 
-    async fn upgrade_port(
+    async fn open_port(
         &self,
         backend: &Arc<DockerBackend>,
         claim: &ExecutionClaim,
         operation: &ExecutionOperation,
         resource: &(ContainerId, Value),
-        input: &Value,
+        request: &Request,
         reservation: Reservation,
     ) -> Result<Value> {
+        let input = &request.input;
         let port = u16::try_from(input["port"].as_u64().context("container port missing")?)?;
+        let websocket = Operation::parse(&request.operation)? == Operation::ConnectWebSocket;
         let mut rng = cellar::asyncrt::rng("docker-port-websocket");
-        let mut key_bytes = [0; 16];
-        rng.fill_bytes(&mut key_bytes);
-        let key = STANDARD.encode(key_bytes);
-        let outgoing = upgrade::request(input, &key)?;
+        let upgrade = websocket
+            .then(|| {
+                let mut key_bytes = [0; 16];
+                rng.fill_bytes(&mut key_bytes);
+                let key = STANDARD.encode(key_bytes);
+                let outgoing = upgrade::request(input, &key)?;
+                Ok::<_, anyhow::Error>((key, outgoing))
+            })
+            .transpose()?;
         if !self.has_file(&resource.0, relay::RELAY).await? || !self.has_shell(&resource.0).await? {
             return Ok(relay::failure("relay"));
         }
         let relay_id = super::hex(&operation.id);
         let marker = format!("CELLAR_PORT_RELAY={relay_id}");
-        let mut options = relay::relay(port);
+        let mut options = if websocket {
+            relay::relay(port)
+        } else {
+            relay::connect(port)
+        };
         let argv: Vec<String> = serde_json::from_value(options["cmd"].clone())?;
         options["cmd"] = json!(exec_identity::command(&argv)?);
-        options["env"] = json!([["CELLAR_PORT_RELAY", relay_id]]);
+        options["env"] = json!([["CELLAR_PORT_RELAY", relay_id], ["LC_ALL", "C"]]);
         let exec = self
             .create_exec(backend, claim, operation, resource, &options, true)
             .await?;
@@ -874,10 +885,6 @@ impl Engine {
             )
             .await?;
         let identity = exec_identity::receive(&mut stream).await?;
-        ensure!(
-            identity.stdout.is_empty(),
-            "relay sent bytes before the upgrade"
-        );
         let process = Arc::new(ExecProcess {
             backend: Arc::downgrade(backend),
             claim: claim.clone(),
@@ -885,19 +892,49 @@ impl Engine {
             exec,
             relay: Some((u32::try_from(identity.pid)?, marker)),
         });
-        let until = backend
-            .job_deadline(claim, operation)?
-            .saturating_sub(EXCHANGE_MARGIN_MS);
-        let (mut head, stream) =
+        let deadline = backend.job_deadline(claim, operation)?;
+        let until = deadline.saturating_sub(EXCHANGE_MARGIN_MS);
+        let mut stdout = identity.stdout.to_vec();
+        let (mut head, stream): (_, Box<dyn Stream>) = if let Some((key, outgoing)) = upgrade {
+            ensure!(stdout.is_empty(), "relay sent bytes before the upgrade");
             match upgrade::open(stream, outgoing, &key, self.options.max_body_bytes, until).await {
                 upgrade::Opened::Ended(result) => {
-                    process.close_relay().await?;
+                    session::join_relay(process.as_ref()).await?;
                     return Ok(result);
                 }
-                upgrade::Opened::Upgraded { head, stream } => (head, stream),
-            };
-        let mut token = [0; 32];
-        rng.fill_bytes(&mut token);
+                upgrade::Opened::Upgraded { head, stream } => (head, Box::new(stream)),
+            }
+        } else {
+            let connected = cellar::asyncrt::timeout_at(
+                until,
+                relay::confirm_connect(
+                    &mut stream,
+                    port,
+                    self.options.max_body_bytes,
+                    &mut stdout,
+                    identity.stderr.concat(),
+                ),
+            )
+            .await;
+            if !matches!(connected, Ok(Ok(()))) {
+                drop(stream);
+                session::join_relay(process.as_ref()).await?;
+                return Ok(relay::failure(if connected.is_err() {
+                    "timeout"
+                } else {
+                    "connect"
+                }));
+            }
+            (json!({}), Box::new(relay::Demux::new(stream)))
+        };
+        let custody = if input["custody"] == "leased" {
+            let mut token = [0; 32];
+            rng.fill_bytes(&mut token);
+            head["lease_token"] = json!(super::hex(&token));
+            session::Custody::leased(token, session::LEASE_MS)
+        } else {
+            session::Custody::InvocationRelay(deadline)
+        };
         backend
             .sessions
             .start(
@@ -910,8 +947,8 @@ impl Engine {
                     pid: None,
                     terminal: false,
                     combined: false,
-                    custody: session::Custody::leased(token, session::LEASE_MS),
-                    stdout: Vec::new(),
+                    custody,
+                    stdout,
                     stderr: Vec::new(),
                 },
                 process,
@@ -919,7 +956,6 @@ impl Engine {
             )
             .await?;
         head["id"] = json!(super::hex(&operation.id));
-        head["lease_token"] = json!(super::hex(&token));
         Ok(head)
     }
 
@@ -998,13 +1034,13 @@ impl Engine {
             )?)
         };
         let value = match method {
-            Operation::ConnectWebSocket => {
-                self.upgrade_port(
+            Operation::Connect | Operation::ConnectWebSocket => {
+                self.open_port(
                     backend,
                     claim,
                     operation,
                     &resource,
-                    input,
+                    &request,
                     session.context("Docker relay session reservation missing")?,
                 )
                 .await?

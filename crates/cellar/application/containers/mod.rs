@@ -33,8 +33,9 @@ pub use crate::container::{FileKind, FileMetadata, FilePath, TerminalSize, MAX_F
 use crate::{application::consensus::CommandFailure, host_gates};
 use anyhow::{anyhow, Result};
 pub use backend::{
-    ContainerAdapter, ContainerFuture, ContainerPortRelay, ContainerReply, ContainerRequest,
-    ContainerSession, ContainerSessionRequest, PreparedContainerCall,
+    AttachContainerPort, ContainerAdapter, ContainerFuture, ContainerPortRelay,
+    ContainerPortStream, ContainerReply, ContainerRequest, ContainerSession,
+    ContainerSessionRequest, PreparedContainerCall,
 };
 pub(crate) use lifecycle::{
     BackgroundAdmission, ForegroundProbe, InspectionAdmission, LifecycleHold, LifecycleLocks,
@@ -467,8 +468,7 @@ impl Container {
 }
 
 /// Port capability. A native port addresses the engine directly. A
-/// shared-group port is reached through the provider's relay; its
-/// connections refuse with `UnsupportedCapability`. See `Container::port`.
+/// shared-group port is reached through the provider's fenced relay.
 #[derive(Clone)]
 pub struct Port(PortOwner);
 
@@ -486,7 +486,7 @@ impl Port {
     ) -> Result<sockets::Socket> {
         match &self.0 {
             PortOwner::Native(native) => native.connect(context, options),
-            PortOwner::Shared(shared) => Err(shared.unsupported(context)),
+            PortOwner::Shared(shared) => shared.connect(context, options),
         }
     }
 
@@ -519,7 +519,7 @@ impl Port {
     ) -> HandlerFuture<websocket::UpgradeResponse> {
         match &self.0 {
             PortOwner::Native(native) => native.connect_websocket(context, url, headers),
-            PortOwner::Shared(shared) => port::refused(shared.unsupported(context)),
+            PortOwner::Shared(shared) => shared.connect_websocket(context, url, headers),
         }
     }
 

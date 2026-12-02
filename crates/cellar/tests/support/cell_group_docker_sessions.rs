@@ -88,6 +88,7 @@ fn request_name(request: &ContainerRequest) -> &'static str {
         ContainerRequest::WaitPort { .. } => "wait_port",
         ContainerRequest::FetchPort { .. } => "fetch_port",
         ContainerRequest::UpgradePort { .. } => "upgrade_port",
+        ContainerRequest::ConnectPortWebSocket { .. } => "connect_port_websocket",
     }
 }
 

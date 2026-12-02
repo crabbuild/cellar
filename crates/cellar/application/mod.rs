@@ -47,6 +47,7 @@ pub mod sql;
 pub mod storage;
 pub mod streams;
 pub mod websocket;
+mod websocket_port;
 pub(crate) mod websocket_shared;
 pub mod workflow;
 #[doc(hidden)]

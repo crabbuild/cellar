@@ -6,6 +6,7 @@ mod endpoint;
 mod leased_relay;
 mod lifecycle;
 mod native;
+mod port_stream;
 mod preparation;
 mod protocol;
 pub mod remote;

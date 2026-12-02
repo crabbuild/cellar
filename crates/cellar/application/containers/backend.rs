@@ -73,6 +73,12 @@ pub enum ContainerRequest {
         url: String,
         headers: Vec<(String, String)>,
     },
+    /// An HTTP upgrade whose byte relay stays with this invocation.
+    ConnectPortWebSocket {
+        port: u16,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
 }
 
 /// Typed results retain the native SDK's values and byte ownership.
@@ -99,6 +105,12 @@ pub enum ContainerReply {
         headers: Vec<(String, String)>,
         relay: Box<dyn ContainerPortRelay>,
     },
+    /// A negotiated WebSocket over the original invocation's transport.
+    PolledPortUpgrade {
+        protocol: String,
+        headers: Vec<(String, String)>,
+        stream: Box<dyn ContainerPortStream>,
+    },
 }
 
 /// Host-side transport for a leased container port WebSocket. The framework
@@ -108,6 +120,19 @@ pub trait ContainerPortRelay: Send + 'static {
     /// Pump both sides of the byte stream and keep the provider lease alive.
     fn run(self: Box<Self>, pipe: tokio::io::DuplexStream) -> HandlerFuture<()>;
 }
+
+/// An invocation-scoped port transport. Operations run through the original
+/// invocation's socket owner and its durability gates.
+pub trait ContainerPortStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T> ContainerPortStream for T where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+{
+}
+
+/// Publish the opened transport into the source invocation's socket owner.
+pub type AttachContainerPort =
+    Box<dyn FnOnce(Box<dyn ContainerPortStream>) -> HandlerFuture<()> + Send>;
 
 pub type ContainerFuture<'a> = Pin<Box<dyn Future<Output = Result<ContainerReply>> + Send + 'a>>;
 /// Construct external work only after its prepared metadata passes the source gate.
@@ -199,6 +224,23 @@ pub trait ContainerAdapter: Send + Sync {
         false
     }
 
+    /// Opt in to an invocation-scoped TCP or WebSocket relay.
+    fn supports_port_connections(&self) -> bool {
+        false
+    }
+
+    /// Schedule an invocation-owned TCP relay. The adapter must retain
+    /// lifecycle admission and establish source proof before provider entry.
+    fn connect_port(
+        &self,
+        _context: &Context,
+        _port: u16,
+        _lifecycle: BindingLifecycleGuard,
+        _attach: AttachContainerPort,
+    ) -> Result<HandlerFuture<()>> {
+        anyhow::bail!(CommandFailure::UnsupportedCapability)
+    }
+
     fn prepare<'a>(
         &'a self,
         context: &'a Context,
@@ -266,6 +308,28 @@ pub(super) struct Handle {
 }
 
 impl Handle {
+    pub(super) fn connect_port(
+        &self,
+        context: &Context,
+        port: u16,
+        options: crate::application::sockets::SocketOptions,
+    ) -> Result<crate::application::sockets::Socket> {
+        self.check(context)?;
+        ensure!(
+            self.binding.adapter.supports_port_connections(),
+            CommandFailure::UnsupportedCapability
+        );
+        let journal = BindingJournal::open(context, &self.binding.identity.binding)?;
+        let lifecycle = journal
+            .try_lock_lifecycle(context, super::BackgroundAdmission::Required)?
+            .ok_or(CommandFailure::Overloaded)?;
+        context.connect_port_relay(port, options, move |attach| {
+            self.binding
+                .adapter
+                .connect_port(context, port, lifecycle, attach)
+        })
+    }
+
     pub(super) fn new(context: &Context, binding: Arc<Binding>) -> Result<Self> {
         context.check_binding_turn()?;
         let storage = context
@@ -327,6 +391,12 @@ impl Handle {
             if matches!(request, ContainerRequest::UpgradePort { .. }) {
                 ensure!(
                     self.binding.adapter.supports_port_websocket(),
+                    CommandFailure::UnsupportedCapability
+                );
+            }
+            if matches!(request, ContainerRequest::ConnectPortWebSocket { .. }) {
+                ensure!(
+                    self.binding.adapter.supports_port_connections(),
                     CommandFailure::UnsupportedCapability
                 );
             }

@@ -16,9 +16,9 @@ with a fixed environment. Application commands run through bounded
 `Container::exec` session. Their environment is applied to the admitted
 command, never to the scaffold. A separately labeled volume at `/workspace`
 survives ownership fencing and retained backend restart. Custom root
-entrypoints, Internet access, inactivity timers, port connections and
-WebSockets are outside this profile and refuse admission. The provider does not advertise its
-unsupported operations.
+entrypoints, Internet access, inactivity timers and outbound interception
+remain outside this profile. The named provider does not advertise session
+operations.
 
 Interactive execs follow the
 [shared-group container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md#increment-1-interactive-exec).
@@ -35,14 +35,15 @@ Ports follow [increment 2](../../docs/design/multi-raft/cell-groups/container-se
 through a relay inside the container's network namespace: `/bin/busybox nc` to
 `127.0.0.1` on the granted port, carried on the backend's own exec stream.
 `wait_ready` reads the socket tables and `fetch` returns a receipted HTTP
-response, including redirects. `upgrade_websocket` gives the released
-WebSocket owner a leased byte relay scoped to the binding generation. Its
-handshake has one receipt. The owner renews the lease and sequences writes
-through the controller. The Docker backend closes the exact relay exec when
-custody ends. It verifies the namespace PID and a private exec marker before
-ending a relay whose peer kept the connection open. The scaffold needs
-`/bin/busybox` for port calls and `/bin/sh` for relay custody. Invocation-scoped
-connections and outbound interception remain separate increments.
+response, including redirects. `connect` and `connect_websocket` open
+invocation-owned relays. The TCP opening waits for the relay to confirm the
+connection. `upgrade_websocket` gives the released WebSocket owner a leased
+byte relay scoped to the binding generation. Each opening has one receipt.
+The invocation or the lease owner sequences writes through the controller.
+The Docker backend joins the exact relay exec when custody ends. It verifies
+the namespace PID and a private exec marker before ending a relay whose peer
+kept the connection open. The scaffold needs `/bin/busybox` for port calls and
+`/bin/sh` for relay custody.
 
 Every higher execution claim first persists an inactive high-water mark and
 joins old invocation sessions and started Engine I/O. If the running binding

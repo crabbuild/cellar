@@ -337,6 +337,50 @@ impl ExecutionGrant {
 }
 
 impl BindingJournal {
+    /// Prepare and schedule one provider mutation of a synchronous SDK
+    /// opening. The same owned effect proves the reserved claim, activates
+    /// it, and submits the original operation. It has no SQLite authority.
+    pub fn dispatch_prepared_execution<T, F, Fut>(
+        &self,
+        context: &Context,
+        lifecycle: BindingLifecycleGuard,
+        authority: Arc<dyn ExecutionFenceAuthority>,
+        payload: Vec<u8>,
+        submit: F,
+    ) -> Result<HandlerFuture<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(ExecutionClaim, super::containers::ExecutionOperation, Vec<u8>) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        let claim = self.prepare_execution_claim(context, &lifecycle, authority.as_ref())?;
+        let grant = ExecutionGrant {
+            journal: self.clone(),
+            claim,
+            lifecycle: Some(Arc::new(lifecycle)),
+            authority,
+        };
+        let operation = grant.next_operation(
+            context,
+            super::containers::ExecutionOperationKind::Execute,
+            &payload,
+        )?;
+        let dispatch = crate::storage::capture_raft_dispatch()?
+            .ok_or(super::consensus::CommandFailure::UnsupportedCapability)?;
+        let call = dispatch.try_schedule_effect(move |_| async move {
+            let claim = grant.claim.clone();
+            grant.authority.clone().activate(claim.clone()).await?;
+            // Keep the original local lifecycle admission until the provider
+            // opening settled. Subsequent transport calls do not own it.
+            let result = submit(claim, operation, payload).await;
+            drop(grant);
+            result
+        })?;
+        Ok(Box::pin(async move { call.future.await? }))
+    }
+
     pub(super) fn inspect_execution<T, F, Fut>(
         &self,
         context: &Context,

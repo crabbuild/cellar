@@ -3,7 +3,7 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "7a70326e04635a581b51442c71f8dbbd3a9fd84b240ed1d3f62f39d4ab622c9b",
-    "crates/cellar/application/mod.rs": "c1a2303ae227203b96bfb6b57ce18de69ecef10566917b4973fed76e429b4fe2"
+    "crates/cellar/application/mod.rs": "9e08458f091d08ea64237a735724419c7b5ae3869244f4c383431d8ca8fd4928"
   },
   "entries": [
     {
@@ -1653,6 +1653,7 @@
         "cellar_container::controller::SessionFailure",
         "cellar_container::ProviderSession::lifecycle_admission",
         "cellar::sdk::containers::BindingJournal::prepare_execution_claim",
+        "cellar::sdk::containers::BindingJournal::dispatch_prepared_execution",
         "cellar::sdk::containers::MaintenancePreparation",
         "cellar::sdk::containers::FencedMaintenanceBackend::prepare",
         "cellar_container::PreparedProviderCall",
@@ -1696,8 +1697,12 @@
         "cellar::sdk::containers::ContainerAdapter::supports_bounded_sandbox",
         "cellar::sdk::containers::ContainerAdapter::supports_sessions",
         "cellar::sdk::containers::ContainerAdapter::supports_port_websocket",
+        "cellar::sdk::containers::ContainerAdapter::supports_port_connections",
+        "cellar::sdk::containers::ContainerAdapter::connect_port",
         "cellar::sdk::containers::ContainerPortRelay",
         "cellar::sdk::containers::ContainerPortRelay::run",
+        "cellar::sdk::containers::ContainerPortStream",
+        "cellar::sdk::containers::AttachContainerPort",
         "cellar::sdk::RaftClass::sandbox_catalog",
         "cellar::sdk::RaftClass::sandbox_execution",
         "cellar::sdk::QueryContext::sandbox_parent",

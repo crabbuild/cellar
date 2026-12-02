@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::sdk::{containers::*, Context};
+use cellar::sdk::{containers::*, Context, HandlerFuture};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -41,6 +41,13 @@ impl NativeContainerAdapter {
         lifecycle: Option<&'a BindingLifecycleGuard>,
     ) -> Result<PreparedContainerCall<'a>> {
         let lifecycle = lifecycle.context("container exec requires lifecycle admission")?;
+        let invocation_relay = input["custody"] == "invocation";
+        if invocation_relay {
+            super::leased_relay::RelayLimits::new(
+                self.provider.controller.as_ref(),
+                self.limits.max_body_bytes,
+            )?;
+        }
         values::check_depth(&input)?;
         native::validate(operation.name(), &input, &self.limits)?;
         ensure!(
@@ -66,6 +73,20 @@ impl NativeContainerAdapter {
                     }
                     let headers = serde_json::from_value(reply.value["headers"].clone())?;
                     let protocol = values::field(&reply.value, "protocol")?.to_owned();
+                    if invocation_relay {
+                        let stream = super::port_stream::PortStream::new(
+                            self.provider.controller.clone(),
+                            grant.claim().clone(),
+                            opening.id,
+                            &reply.value,
+                            self.limits.max_body_bytes,
+                        )?;
+                        return Ok(ContainerReply::PolledPortUpgrade {
+                            protocol,
+                            headers,
+                            stream: Box::new(stream),
+                        });
+                    }
                     let relay = super::leased_relay::Relay::new(
                         self.provider.controller.clone(),
                         grant.claim().clone(),
@@ -216,6 +237,10 @@ fn encode(request: ContainerRequest) -> Result<(Operation, Value)> {
             Operation::ConnectWebSocket,
             json!({"port": port, "url": url, "headers": headers, "custody": "leased"}),
         ),
+        ContainerRequest::ConnectPortWebSocket { port, url, headers } => (
+            Operation::ConnectWebSocket,
+            json!({"port":port,"url":url,"headers":headers,"custody":"invocation"}),
+        ),
     })
 }
 
@@ -226,6 +251,7 @@ fn port_failure(value: &Value) -> Option<anyhow::Error> {
     let reason = value.get("failure")?.as_str().unwrap_or_default();
     Some(match reason {
         "relay" => cellar::sdk::consensus::CommandFailure::UnsupportedCapability.into(),
+        "connect" => anyhow::anyhow!("container TCP connection could not be established"),
         "oversized" => anyhow::anyhow!("container port response exceeds the body bound"),
         "timeout" => {
             anyhow::anyhow!("container port exchange timed out; the request may have arrived")
@@ -313,6 +339,64 @@ impl ContainerAdapter for NativeContainerAdapter {
 
     fn supports_port_websocket(&self) -> bool {
         self.provider.supports_sessions()
+    }
+
+    fn supports_port_connections(&self) -> bool {
+        self.provider.supports_sessions()
+    }
+
+    fn connect_port(
+        &self,
+        context: &Context,
+        port: u16,
+        lifecycle: BindingLifecycleGuard,
+        attach: AttachContainerPort,
+    ) -> Result<HandlerFuture<()>> {
+        ensure!(
+            self.supports_port_connections(),
+            cellar::sdk::consensus::CommandFailure::UnsupportedCapability
+        );
+        let controller = self.provider.controller.clone();
+        let max_bytes = self.limits.max_body_bytes;
+        super::leased_relay::RelayLimits::new(controller.as_ref(), max_bytes)?;
+        let operation = Operation::Connect;
+        let request = super::Request::new(operation, json!({"port":port, "custody":"invocation"}));
+        let payload = serde_json::to_vec(&request)?;
+        ensure!(
+            payload.len() <= controller.limits().max_payload_bytes,
+            "native container request exceeds the controller payload bound"
+        );
+        let journal = BindingJournal::open(context, &self.identity().binding)?;
+        journal.check_retention(context)?;
+        ControllerProvider::confirmed(journal.load(context)?)?;
+        journal.dispatch_prepared_execution(
+            context,
+            lifecycle,
+            controller.clone(),
+            payload,
+            move |claim, operation_request, payload| async move {
+                let opening = operation_request.id;
+                let outcome = ControllerProvider::submit(
+                    controller.clone(),
+                    claim.clone(),
+                    operation_request,
+                    payload,
+                )
+                .await?;
+                let reply = ControllerProvider::reply(outcome, &claim, operation)?;
+                if let Some(failure) = port_failure(&reply.value) {
+                    return Err(failure);
+                }
+                let stream = super::port_stream::PortStream::new(
+                    controller,
+                    claim,
+                    opening,
+                    &reply.value,
+                    max_bytes,
+                )?;
+                attach(Box::new(stream)).await
+            },
+        )
     }
 
     fn identity(&self) -> BackendIdentity {
@@ -441,9 +525,9 @@ mod tests {
     fn shared_profiles_journal_exec_and_port_calls_and_refuse_other_session_operations() {
         // Session calls need provider-owned custody
         // (docs/design/multi-raft/cell-groups/container-sessions.md). An Exec
-        // opening, a port wait and a port fetch are controller receipts, and
-        // only the Docker profile admits them, for the native adapter. Named
-        // provider sessions advertise none of them.
+        // opening and port calls use the controller, and only the Docker
+        // profile admits them for the native adapter. Named provider sessions
+        // advertise none of them.
         const BOUNDED: &[Operation] = &[
             Operation::Start,
             Operation::Destroy,
@@ -495,6 +579,14 @@ mod tests {
                         ExecutionOperationKind::Inspect,
                         json!({"port":8080,"timeout_ms":100}),
                     ),
+                    Operation::Connect => (
+                        ExecutionOperationKind::Execute,
+                        json!({"port":8080,"custody":"invocation"}),
+                    ),
+                    Operation::ConnectWebSocket => (
+                        ExecutionOperationKind::Execute,
+                        json!({"port":8080,"custody":"leased","url":"http://container/ws","headers":[]}),
+                    ),
                     _ => (ExecutionOperationKind::Execute, json!({"port":8080})),
                 };
                 assert_eq!(
@@ -506,10 +598,17 @@ mod tests {
                 continue;
             }
             assert!(
-                ![Operation::Exec, Operation::WaitPort, Operation::Fetch].contains(&operation),
+                ![
+                    Operation::Exec,
+                    Operation::WaitPort,
+                    Operation::Fetch,
+                    Operation::Connect,
+                    Operation::ConnectWebSocket,
+                ]
+                .contains(&operation),
                 "{operation:?}"
             );
-            // Stream calls, connections and interception never become receipts.
+            // Stream controls and interception remain outside this profile.
             assert!(
                 super::super::protocol::kind(operation).is_err(),
                 "{operation:?}"
@@ -522,6 +621,15 @@ mod tests {
                 "{operation:?}"
             );
         }
+        let ws =
+            json!({"port":8080,"custody":"invocation","url":"http://container/ws","headers":[]});
+        assert!(
+            super::super::docker::validate_parameters(Operation::ConnectWebSocket, &ws).is_ok()
+        );
+        let wrong_custody = json!({"port":8080,"custody":"leased"});
+        assert!(
+            super::super::docker::validate_parameters(Operation::Connect, &wrong_custody).is_err()
+        );
     }
 
     #[test]

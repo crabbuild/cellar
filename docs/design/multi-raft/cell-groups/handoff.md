@@ -77,6 +77,13 @@ The [remaining-work audit](remaining-work.md) reflects the adapter and runner
 updates through main `c8eaf3af2`. The local `codex/cg17-atomic-kv-expiry`
 worktree is superseded by main.
 
+The fast-forward pull of `origin/main` confirmed `4ce2ba59d` as the base for
+this follow-up. The P0 implementation resumes with invocation-scoped port
+connections, outbound interception, the unfinished receipt owner and its
+public outcome, then language adapters 4–6. The provider-volume recovery
+design is already present and requires review. The 1,184-cell hybrid and all
+formal acceptance oracles remain in scope.
+
 ### Evidence from the #273 branch
 
 - Docker term fencing passed the native exec fixture in both image modes and
@@ -105,6 +112,23 @@ The `native-docker-sessions` campaign at `b34cc72e2` passed both real RustFS
 tests and all eight configurations on `cellar-multi-raft-p`. The exec fixture
 took 115.8 s and the port fixture took 124.0 s. The run record and original
 logs are retained outside the repository under `cg17-sessions.7oMFab/evidence`.
+
+### Invocation-scoped port follow-up
+
+The current worktree adds `Port::connect` and `Port::connect_websocket` over
+the claim-bound provider relay. It checks TCP connect acknowledgement, orders
+provider writes under the invocation's source proof and closes the transport
+with that invocation. The pinned Docker scaffold returned a response after
+the client half-closed its TCP write side. All 66 `cellar-container` library
+tests passed and the native Docker exec fixture passed all four configurations.
+The first port-fixture run hit the invocation deadline in all four
+configurations, after both TCP opening receipts settled. The fixture now
+checks read EOF and explicitly closes the half-open socket. The native rerun
+passed all four configurations in 83.8 s, including the polled WebSocket
+exchange and refusal when a later invocation tried to reuse either handle.
+Both native fixtures used the in-memory object store and a real Docker
+Engine. The real RustFS fixture remains a qualification gate for this
+increment.
 
 ### Evidence still owed on merged work
 
@@ -156,8 +180,10 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
    - Increments 1–3 are on main in #273. The in-process native and real RustFS
      reruns passed. The remaining qualification covers the full lease and
      owner lifecycle with RustFS, independent voters, and a real SIGKILL.
-   - Start implementation at increment 4, invocation-scoped `Port::connect`
-     and `connect_websocket`.
+   - Increment 4 implements invocation-scoped `Port::connect` and
+     `connect_websocket` over a claim-bound relay. The native RF3 rerun passed
+     both image modes and both durability minima. Qualify the same fixture
+     with real RustFS.
 
    After them:
    - [container sessions](container-sessions.md#increments) increment 3,

@@ -93,8 +93,17 @@ pub(super) fn validate_parameters(
         );
     }
     if operation == crate::Operation::ConnectWebSocket {
-        ensure!(input["custody"] == "leased", "leased port custody required");
+        ensure!(
+            matches!(input["custody"].as_str(), Some("leased" | "invocation")),
+            "invalid port custody"
+        );
         upgrade::request(input, "cellar-handshake-validation")?;
+    }
+    if operation == crate::Operation::Connect {
+        ensure!(
+            input["custody"] == "invocation",
+            "TCP relay requires invocation custody"
+        );
     }
     Ok(())
 }

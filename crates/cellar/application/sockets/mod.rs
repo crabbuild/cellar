@@ -36,7 +36,7 @@ use std::sync::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-mod shared;
+pub(super) mod shared;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SocketAddress {
@@ -425,6 +425,65 @@ impl Context {
         let opening = host::connect_in(service, id, request, gate).boxed();
         socket(self, id, address, options, lifetime, opening)
     }
+
+    pub(super) fn connect_port_relay(
+        &self,
+        port: u16,
+        options: SocketOptions,
+        prepare: impl FnOnce(super::containers::AttachContainerPort) -> Result<HandlerFuture<()>>,
+    ) -> Result<Socket> {
+        self.check_binding_turn()?;
+        let address = SocketAddress::new("127.0.0.1", port)?;
+        let service = self.io.host_services().tcp();
+        let id = service.next_id();
+        let lifetime = host::reserve_in(&service, id);
+        let prepared = (|| {
+            shared::own(self, &service, id)?;
+            let transport = service.clone();
+            let hostname = address.hostname.clone();
+            prepare(Box::new(move |stream| {
+                Box::pin(async move {
+                    host::attach_relay(
+                        &transport,
+                        id,
+                        Box::new(stream),
+                        hostname,
+                        options.secure_transport == SecureTransport::On,
+                    )
+                    .await
+                    .map_err(anyhow::Error::msg)
+                })
+            }))
+        })();
+        let open = match prepared {
+            Ok(open) => open,
+            Err(error) => {
+                host::free_in(&service, id);
+                return Err(error);
+            }
+        };
+        let result = host::SocketInfo {
+            id,
+            remote_address: Some(format!("127.0.0.1:{port}")),
+            local_address: None,
+        };
+        let failure = service.clone();
+        let opening = async move {
+            match open.await {
+                Ok(()) => Ok(result),
+                Err(error) => {
+                    let error = error.to_string();
+                    host::fail_in(&failure, id, error.clone());
+                    Err(error)
+                }
+            }
+        }
+        .boxed()
+        .shared();
+        Ok(handles(
+            self, service, id, address, options, lifetime, opening,
+        ))
+    }
 }
 
 impl Socket {
@@ -448,7 +507,17 @@ impl Socket {
     /// A completion value, with no transport authority or event retention.
     pub fn closed(&self) -> HandlerFuture<()> {
         let lifetime = self.state.lifetime.clone();
-        Box::pin(async move { lifetime.closed().await.map_err(anyhow::Error::msg) })
+        let opening = self.state.opening.clone();
+        Box::pin(async move {
+            crate::asyncrt::select_biased! { "closure can be observed before an opening settles";
+                outcome = lifetime.closed() => outcome,
+                outcome = opening => {
+                    outcome.map_err(anyhow::Error::msg)?;
+                    lifetime.closed().await
+                }
+            }
+            .map_err(anyhow::Error::msg)
+        })
     }
 
     pub fn close(&self, context: &Context) -> HandlerFuture<()> {

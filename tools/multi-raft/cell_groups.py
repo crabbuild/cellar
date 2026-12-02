@@ -211,8 +211,9 @@ SUITES = {
         ),
         "Interactive exec and port sessions over a pinned Docker Engine and real RustFS.",
         "Both image modes and Quorum/S3 namespace minima per case. The port case covers "
-        "bounded HTTP fetch and leased WebSocket openings, and checks same-generation server "
-        "continuity and stale-claim refusal. Voters share one native process. Independent-voter "
+        "bounded HTTP fetch, leased WebSocket openings and invocation-owned TCP and WebSockets. "
+        "It checks same-generation server continuity and stale-claim refusal. Voters share one "
+        "native process. Independent-voter "
         "SIGKILL, complete WebSocket lifecycle and formal CG-17 evidence remain separate.",
     ),
     "controller-provider": (

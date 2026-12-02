@@ -22,15 +22,44 @@ pub(super) fn refused<T: Send + 'static>(error: anyhow::Error) -> HandlerFuture<
 }
 
 impl Port {
+    pub(super) fn connect(
+        &self,
+        context: &Context,
+        options: super::sockets::SocketOptions,
+    ) -> Result<super::sockets::Socket> {
+        self.container.connect_port(context, self.port, options)
+    }
+
     pub(super) fn upgrade_websocket(
         &self,
         context: &Context,
         url: &str,
         headers: http::Headers,
     ) -> HandlerFuture<websocket::UpgradeResponse> {
+        self.websocket(context, url, headers, false)
+    }
+
+    pub(super) fn connect_websocket(
+        &self,
+        context: &Context,
+        url: &str,
+        headers: http::Headers,
+    ) -> HandlerFuture<websocket::UpgradeResponse> {
+        self.websocket(context, url, headers, true)
+    }
+
+    fn websocket(
+        &self,
+        context: &Context,
+        url: &str,
+        headers: http::Headers,
+        polled: bool,
+    ) -> HandlerFuture<websocket::UpgradeResponse> {
         let prepared = (|| -> Result<_> {
             self.container.check(context)?;
-            websocket_shared::check_dial(context)?;
+            if !polled {
+                websocket_shared::check_dial(context)?;
+            }
             let mut url = url::Url::parse(url)?;
             ensure!(
                 matches!(url.scheme(), "http" | "https" | "ws" | "wss"),
@@ -39,10 +68,13 @@ impl Port {
             url.set_scheme("http")
                 .map_err(|_| anyhow!("invalid container port URL"))?;
             context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
-            Ok(ContainerRequest::UpgradePort {
-                port: self.port,
-                url: url.into(),
-                headers: headers.entries().collect(),
+            let headers = headers.entries().collect();
+            let port = self.port;
+            let url = url.into();
+            Ok(if polled {
+                ContainerRequest::ConnectPortWebSocket { port, url, headers }
+            } else {
+                ContainerRequest::UpgradePort { port, url, headers }
             })
         })();
         let call = match prepared {
@@ -50,13 +82,26 @@ impl Port {
             Err(error) => return refused(error),
         };
         let context = context.clone();
+        let url = url.to_owned();
         Box::pin(async move {
             match call.await? {
                 ContainerReply::PortUpgrade {
                     protocol,
                     headers,
                     relay,
-                } => websocket_shared::stage_port_dial(&context, protocol, headers, relay),
+                } if !polled => {
+                    websocket_shared::stage_port_dial(&context, protocol, headers, relay)
+                }
+                ContainerReply::PolledPortUpgrade {
+                    protocol,
+                    headers,
+                    stream,
+                } if polled => {
+                    let socket = websocket::WebSocket::dialed_port(
+                        &context, protocol, headers, url, stream,
+                    )?;
+                    Ok(websocket::UpgradeResponse::Upgraded(socket))
+                }
                 ContainerReply::Response {
                     status,
                     headers,
@@ -79,15 +124,6 @@ impl Port {
         container.check(context)?;
         ensure!(port != 0, "container port must be nonzero");
         Ok(Self { container, port })
-    }
-
-    /// Invocation-scoped port connects still require a transport adapter.
-    /// The ownership check runs before the typed capability refusal.
-    pub(super) fn unsupported(&self, context: &Context) -> anyhow::Error {
-        match self.container.check(context) {
-            Ok(()) => CommandFailure::UnsupportedCapability.into(),
-            Err(error) => error,
-        }
     }
 
     /// One observation: the provider polls whether the port listens, without

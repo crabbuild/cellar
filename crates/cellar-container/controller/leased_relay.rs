@@ -27,29 +27,40 @@ const RETRY: Duration = Duration::from_millis(50);
 const RENEW: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
-struct Endpoint {
+pub(super) struct Endpoint {
     controller: Arc<dyn ControllerEndpoint>,
     claim: ExecutionClaim,
     opening: [u8; 16],
-    token: [u8; 32],
+    token: Option<[u8; 32]>,
 }
 
 impl Endpoint {
-    async fn call(&self, call: SessionCall) -> Result<SessionResult> {
+    pub(super) fn invocation(
+        controller: Arc<dyn ControllerEndpoint>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+    ) -> Self {
+        Self {
+            controller,
+            claim,
+            opening,
+            token: None,
+        }
+    }
+
+    pub(super) async fn call(&self, call: SessionCall) -> Result<SessionResult> {
         let payload = SessionRequest::encode(call)?;
         cellar::asyncrt::timeout(RENEW, async {
             loop {
-                match self
-                    .controller
-                    .clone()
-                    .leased_session(
-                        self.claim.clone(),
-                        self.opening,
-                        self.token,
-                        payload.clone(),
-                    )
-                    .await
-                {
+                let controller = self.controller.clone();
+                let claim = self.claim.clone();
+                let reply = match self.token {
+                    Some(token) => {
+                        controller.leased_session(claim, self.opening, token, payload.clone())
+                    }
+                    None => controller.session(claim, self.opening, payload.clone()),
+                };
+                match reply.await {
                     Ok(bytes) => return SessionReply::decode(&bytes),
                     Err(error)
                         if matches!(
@@ -71,7 +82,7 @@ impl Endpoint {
         .context(SessionFailure::Ambiguous)?
     }
 
-    async fn control(&self, sequence: u64, control: Control) -> Result<()> {
+    pub(super) async fn control(&self, sequence: u64, control: Control) -> Result<()> {
         let result = self
             .call(SessionCall::Control { sequence, control })
             .await?;
@@ -84,6 +95,30 @@ impl Endpoint {
             } => anyhow::bail!(reason.message()),
             _ => anyhow::bail!(SessionFailure::Ambiguous),
         }
+    }
+}
+
+pub(super) struct RelayLimits {
+    pub read_max: u32,
+    pub write_max: usize,
+    pub wait_ms: u32,
+}
+
+impl RelayLimits {
+    pub(super) fn new(controller: &dyn ControllerEndpoint, max_bytes: usize) -> Result<Self> {
+        let limits = controller.limits();
+        let fits = |bound: usize| bound.saturating_sub(256) / 4 * 3;
+        let read_max = u32::try_from(max_bytes.min(fits(limits.max_result_bytes)))?;
+        let write_max = max_bytes.min(fits(limits.max_payload_bytes));
+        ensure!(
+            read_max != 0 && write_max != 0,
+            "controller cannot carry relay bytes"
+        );
+        Ok(Self {
+            read_max,
+            write_max,
+            wait_ms: u32::try_from((limits.operation_timeout_ms / 2).clamp(1, 1000))?,
+        })
     }
 }
 
@@ -119,24 +154,17 @@ impl Relay {
             *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)
                 .context("invalid relay token")?;
         }
-        let limits = controller.limits();
-        let fits = |bound: usize| bound.saturating_sub(256) / 4 * 3;
-        let read_max = u32::try_from(max_bytes.min(fits(limits.max_result_bytes)))?;
-        let write_max = max_bytes.min(fits(limits.max_payload_bytes));
-        ensure!(
-            read_max != 0 && write_max != 0,
-            "controller cannot carry relay bytes"
-        );
+        let limits = RelayLimits::new(controller.as_ref(), max_bytes)?;
         Ok(Self {
             endpoint: Endpoint {
                 controller,
                 claim,
                 opening,
-                token,
+                token: Some(token),
             },
-            read_max,
-            write_max,
-            wait_ms: u32::try_from((limits.operation_timeout_ms / 2).clamp(1, 1000))?,
+            read_max: limits.read_max,
+            write_max: limits.write_max,
+            wait_ms: limits.wait_ms,
             next: AtomicU64::new(1),
         })
     }
