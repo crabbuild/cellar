@@ -32,6 +32,37 @@ their earlier delivery, causal controls and qualification boundaries.
 
 ## Current integration checkpoint
 
+### CG-17 shared-group Worker Loader, auxiliary increment 3
+
+Source: commit `56cda4e4f` of [#PR](https://github.com/crabbuild/cellar/pull/PR),
+based on main `4d6cc1f17`, after [#256](https://github.com/crabbuild/cellar/pull/256).
+This delivers increment 3 of the [auxiliary API design](auxiliary-apis.md#increment-3-worker-loader).
+**It is a component delivery toward formal case 12, not acceptance of that
+case or of any family.**
+
+- Deployment validation admits a deployment's `worker_loaders` bindings for
+  shared classes. Names are checked against the class's other bindings and
+  vars, and the sorted names join the configuration digest; a configuration
+  without loaders keeps its digest.
+- `Context::loader` works in shared-group cells. The cell's shared activation
+  owns the loader, created on first use; its loaded workers retire with the
+  activation, and a new activation loads again.
+- A load's code callback runs as joined invocation work, with the writer and
+  Storage. The worker is admitted and started as owned I/O after the source
+  proof of every preceding write, including the callback's.
+- Loaded-worker fetch, fetch with tail and RPC run as owned I/O after the
+  source proof, like service bindings: requests within the checkpoint bound
+  (streamed bodies are read first), responses and RPC results within the
+  result bound, and the original deadline. `rpc_with_signal` passes its signal
+  into the owned I/O; ending a call cancels the loaded event.
+- Environment and outbound service fetchers route through the generation that
+  serves the invocation's own service bindings (`Context::service_generation`,
+  shared with `Context::service`).
+- Fleet behavior is unchanged; its loaded fetch and RPC share the new call
+  helpers. `application/loader.rs` moved to `application/loader/mod.rs`.
+
+**Results.** ...
+
 ### CG-17 shared-group abort timers and streams, auxiliary increment 2
 
 Source: commit `25b3d533b` of [#256](https://github.com/crabbuild/cellar/pull/256),

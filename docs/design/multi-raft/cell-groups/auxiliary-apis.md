@@ -163,14 +163,14 @@ The cell's shared activation owns its loader. `Context::loader` returns a
 loader for a declared binding; the handles it creates belong to that
 activation. A named load is shared by later invocations of the same
 activation while a handle keeps it alive, as on Fleet. Every loaded worker
-retires with the activation, for example when its leader term ends or its
-cell is retired, and a new activation, such as one on a new leader, loads
-again. There is no continuity across activations.
+retires with the activation, for example after its leader term ends, and a
+new activation, such as one on a new leader, loads again. There is no
+continuity across activations.
 
 | Operation | Shared-group behavior |
 | --- | --- |
 | `Loader::load`, `Loader::get` | The returned handle is usable at once. The code callback runs as joined work of the invocation: it holds the cell writer and can use Storage. The worker is then admitted and started as owned I/O, after the source proof of every preceding write, including the callback's. The command joins the load before its receipt. A failed load fails later calls to that worker, as on Fleet, not the invocation. |
-| `Entrypoint::fetch`, `fetch_with_tail`, `rpc` | Owned I/O after the source proof, as service bindings. A request is bounded by the source checkpoint bound less its route, which adds the entrypoint's name and properties; a streamed body is read inside the invocation first. Responses and RPC results are bounded by the result bound, and the original deadline applies. Over either bound, the call refuses with `Overloaded`; a refused request sends nothing. |
+| `Entrypoint::fetch`, `fetch_with_tail`, `rpc` | Owned I/O after the source proof, as service bindings. A request is bounded by the source checkpoint bound less its route, which adds the entrypoint's name and properties; a streamed body is read inside the invocation first. Responses and RPC results are bounded by the result bound, and the original deadline applies. A request over its bound refuses with `Overloaded` before anything is sent; a response or result over its bound fails the call with `Overloaded`. |
 | `Entrypoint::rpc_with_signal` | The owned I/O observes the signal, so an abort ends a call whose writer is parked. |
 | Ending a call | An abort, the deadline or a dropped caller ends the owned I/O and cancels the loaded event. |
 | `Worker::dispose`, `Worker::wait_ready` | As on Fleet. Disposal releases the load at once and sends nothing outside the group. |
