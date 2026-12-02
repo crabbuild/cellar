@@ -34,7 +34,7 @@ pub struct Ingress {
     durability: Durability,
     slot: usize,
     standby: bool,
-    namespaces: [Namespace; 2],
+    namespaces: &'static [Namespace],
     deployment: Value,
     started_at: Instant,
 }
@@ -112,7 +112,8 @@ async fn membership(
     };
     let Some(namespace) = ingress
         .namespaces
-        .into_iter()
+        .iter()
+        .copied()
         .find(|selected| selected.name() == namespace)
     else {
         return failure(
@@ -330,7 +331,7 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
         Err(reply) => return reply,
     };
     let mut groups = Vec::new();
-    for namespace in ingress.namespaces {
+    for &namespace in ingress.namespaces {
         match observe_group(&service, namespace).await {
             Ok(group) => groups.push(group),
             Err(error)
@@ -390,7 +391,8 @@ async fn observe_namespace(
     };
     let Some(namespace) = ingress
         .namespaces
-        .into_iter()
+        .iter()
+        .copied()
         .find(|selected| selected.name() == namespace)
     else {
         return failure(
@@ -429,7 +431,8 @@ async fn transfer(
     let prepared = (|| -> anyhow::Result<_> {
         let selected = ingress
             .namespaces
-            .into_iter()
+            .iter()
+            .copied()
             .find(|selected| selected.name() == namespace)
             .ok_or_else(|| anyhow::anyhow!("unknown deployment namespace"))?;
         anyhow::ensure!(request.term != 0, "term must be nonzero");

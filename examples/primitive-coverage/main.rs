@@ -16,13 +16,14 @@ mod configuration;
 mod ingress;
 mod kv;
 mod managed;
+mod queue;
 mod replacement;
 mod sql;
 mod unmanaged;
 
 use anyhow::{Context as _, Result};
 use cellar::sdk::{ExecutionDomain, Host};
-use configuration::{Config, Mode, SCRIPT, VERSION};
+use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -79,10 +80,15 @@ fn serve() -> Result<()> {
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
     let target = config.target;
-    let host =
+    let mut host =
         Host::local(application::deployment(target)).register(SCRIPT, VERSION, move || {
             application::application(factory.clone(), target)
         })?;
+    if target == Target::Queue {
+        for script in [queue::SOURCE_SCRIPT, queue::DESTINATION_SCRIPT] {
+            host = host.register(script, VERSION, || Ok(Arc::new(queue::broker()?)))?;
+        }
+    }
     let prepare = {
         let (config, domain, declarations) = (config.clone(), domain.clone(), declarations.clone());
         move |native| async move {

@@ -37,9 +37,9 @@ fn namespaces(
     config
         .target
         .namespaces()
-        .into_iter()
-        .map(|namespace| {
-            let class = application.resolve_raft_class(namespace.class())?;
+        .iter()
+        .map(|&namespace| {
+            let class = namespace.definition(application)?;
             Ok(RaftNamespaceRegistration {
                 namespace: fleet
                     .bind_namespace(config.namespace(namespace.id()?, class.schema_digest())?)?,
@@ -68,8 +68,8 @@ pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Re
                 .await?;
             let adapter = Catalog::new(config.store()?, config.catalog())?;
             let mut declarations = Vec::new();
-            for (index, namespace) in (0u8..).zip(config.target.namespaces()) {
-                let class = application.resolve_raft_class(namespace.class())?;
+            for (index, &namespace) in (0u8..).zip(config.target.namespaces()) {
+                let class = namespace.definition(application.as_ref())?;
                 let revision = fleet.read(TIMEOUT).await?.revision();
                 declarations.push(
                     fleet
@@ -344,7 +344,7 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
     for peer in (0..INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
         let node = config.node(peer)?;
         inspect(service, node, revision).await?;
-        for namespace in config.target.namespaces() {
+        for &namespace in config.target.namespaces() {
             service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
             service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
         }
@@ -354,7 +354,7 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
 
 async fn start_first_groups(config: &Config, service: &RaftCells) -> Result<()> {
     let deadline = Instant::now() + PROVISIONING;
-    for namespace in config.target.namespaces() {
+    for &namespace in config.target.namespaces() {
         let history = namespace.group()?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());

@@ -631,6 +631,18 @@ The retained report has SHA-256
 The report status is diagnostic while the remaining primitive/scenario
 matrix and inventory review are open.
 
+The first constrained KV retry pilot at the same source used managed
+extents, S3 minimum and occupancy one. The SDK streamed-value put and
+streamed read had passed when the sixth SDK binding call, a JSON read of
+inline text, returned an ambiguous HTTP 504. The SQL publication trace shows
+the preceding SDK probe sequence through five. It contains no accepted
+source publication for sequence six during the attempt. The run stopped
+before the lost-reply schedule and produced no cell evidence. All three voters
+exited zero.
+
+The retained attempt manifest has SHA-256
+`ae8eaaac92237a6b133a5b7045fd5848e6b886d0fb677f5f6999fd612d26c6f1`.
+
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);
@@ -688,3 +700,9 @@ matrix and inventory review are open.
    resumes the original session bookmark. Constrained Docker runs, unmanaged
    replacement, and the remaining `leader` entries still need qualification.
 5. **Remaining scenarios and families**, as their CG-17 packages land.
+   The Queue voter provisions the SDK probe, source broker and dead-letter
+   broker as separate RF3 namespaces. The broker schemas bind the consumer
+   and the storage-only destination to their respective deployments. The
+   application exposes producer sends, batches and metrics through SDK,
+   Native HTTP and Axum. The Queue case driver still needs to exercise and
+   verify the delivery, settlement and receipt history.

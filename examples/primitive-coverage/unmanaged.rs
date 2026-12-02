@@ -18,7 +18,7 @@ fn namespace(
     namespace: Namespace,
     initialize: bool,
 ) -> Result<RaftNamespaceConfig> {
-    let class = application.resolve_raft_class(namespace.class())?;
+    let class = namespace.definition(application)?;
     Ok(RaftNamespaceConfig {
         namespace: config.namespace(namespace.id()?, class.schema_digest())?,
         class: namespace.class().into(),
@@ -29,6 +29,8 @@ fn namespace(
                         Namespace::Probe => [10; 16],
                         Namespace::Sql => [11; 16],
                         Namespace::Kv => [18; 16],
+                        Namespace::Queue => [25; 16],
+                        Namespace::DeadLetter => [30; 16],
                     })?,
                     groups: vec![namespace.birth(config)?],
                 })
@@ -51,7 +53,7 @@ pub async fn provision(
     std::fs::create_dir_all(directory)?;
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = async {
-        for selected in config.target.namespaces() {
+        for &selected in config.target.namespaces() {
             let setup = RaftNamespaceProvisioning::open(
                 &domain,
                 config.store()?,
@@ -118,7 +120,7 @@ pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<Nati
     let mut groups = Vec::new();
     let mut query_origins = Vec::new();
     let mut command_origins = Vec::new();
-    for selected in config.target.namespaces() {
+    for &selected in config.target.namespaces() {
         namespaces.push(namespace(
             &config,
             native.application.as_ref(),

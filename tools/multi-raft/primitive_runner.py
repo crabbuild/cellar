@@ -110,6 +110,8 @@ def voter_deployment(planned):
     """Select the application binding without changing the evidence axes."""
     kv_entries = {"kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
     deployment = {**planned["deployment"], "target": "kv" if planned["entry"] in kv_entries else "sql"}
+    if planned["entry"] == "queue":
+        deployment["target"] = "queue"
     if planned["scenario"] == "clock":
         deployment["clock_control"] = True
     return deployment
@@ -209,7 +211,9 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
                       and planned["entry"] in {"sql-binding", "kv-binding"})
     kv_clock = (planned["scenario"] == "clock" and planned["entry"] == "kv-binding"
                 and platform.name == "docker")
-    require((planned["scenario"] == "retry" and slots == initial) or managed_leader or kv_clock,
+    retry = (planned["scenario"] == "retry" and slots == initial
+             and planned["entry"] in {"sql-binding", "kv-binding", "kv-stateless-identity"})
+    require(retry or managed_leader or kv_clock,
             f"No deployed driver for {planned['name']}")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],

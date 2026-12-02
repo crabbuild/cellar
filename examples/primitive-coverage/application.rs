@@ -2,8 +2,9 @@
 
 //! The application under test: one registered Raft class for the `sdk` path,
 //! a native fetch handler and an Axum router on the same public listener.
-use crate::configuration::{Target, PROBE, SCRIPT};
+use crate::configuration::{Namespace, Target, PROBE, SCRIPT};
 use crate::kv;
+use crate::queue;
 use crate::sql::{self, Request};
 use anyhow::{Context as _, Result};
 use cellar::engine_api::{HttpResponse, RpcData, WorkerConfigOptions};
@@ -37,8 +38,9 @@ pub fn deployment(target: Target) -> DeploymentGraph {
                 ("KV1".into(), "primitive/k1".into()),
             ],
         ),
+        Target::Queue => (vec![], vec![]),
     };
-    DeploymentGraph::single(LoadedDeployment {
+    let mut graph = DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
         native: None,
         script_name: SCRIPT.into(),
@@ -52,7 +54,11 @@ pub fn deployment(target: Target) -> DeploymentGraph {
             blob_bindings: vec![],
             sql_bindings,
             kv_bindings,
-            queue_bindings: vec![],
+            queue_bindings: if target == Target::Queue {
+                queue::producer_bindings()
+            } else {
+                vec![]
+            },
             stream_bindings: vec![],
             queue_consumers: vec![],
             workflow_bindings: vec![],
@@ -70,7 +76,14 @@ pub fn deployment(target: Target) -> DeploymentGraph {
         containers: vec![],
         fence_image: None,
         container_images: vec![],
-    })
+    });
+    if target == Target::Queue {
+        graph.cohosted = [Namespace::Queue, Namespace::DeadLetter]
+            .into_iter()
+            .map(queue::deployment)
+            .collect();
+    }
+    graph
 }
 
 fn digest(label: &str) -> [u8; 32] {
@@ -85,6 +98,7 @@ fn probe(target: Target) -> Result<RaftClass> {
     let operations: &[&str] = match target {
         Target::Sql => &sql::OPERATIONS,
         Target::Kv => &kv::OPERATIONS,
+        Target::Queue => queue::OPERATIONS,
     };
     for &operation in operations {
         class = class.json_cell_rpc(operation, digest(operation))?;
@@ -116,6 +130,16 @@ impl Cell for Probe {
                 return Ok(Output::Rpc(RpcData::Json(
                     json!({"ok": result}).to_string(),
                 )));
+            }
+            if self.0 == Target::Queue {
+                let request: queue::Request = serde_json::from_str(&input)?;
+                anyhow::ensure!(
+                    method.strip_prefix("queue-") == Some(request.operation.as_str())
+                        && request.path == "sdk",
+                    "probe request names another Queue operation or path"
+                );
+                let value = queue::execute(&context, request).await?;
+                return Ok(Output::Rpc(RpcData::Json(json!({"ok":value}).to_string())));
             }
             let request: Request = serde_json::from_str(&input)?;
             anyhow::ensure!(
@@ -221,7 +245,7 @@ fn authorized(headers: &[(String, String)], token: &str) -> bool {
         && bool::from(value.as_bytes().ct_eq(format!("Bearer {token}").as_bytes()))
 }
 
-/// `POST /{native|axum}/{sql|kv}/{operation}` exercises the selected binding.
+/// `POST /{native|axum}/{sql|kv|queue}/{operation}` exercises the selected binding.
 async fn respond(
     context: &Context,
     adapter: &str,
@@ -247,6 +271,28 @@ async fn respond(
     match target {
         Target::Sql => respond_sql(context, adapter, operation, body).await,
         Target::Kv => respond_kv(context, adapter, operation, body).await,
+        Target::Queue => respond_queue(context, adapter, operation, body).await,
+    }
+}
+
+async fn respond_queue(
+    context: &Context,
+    adapter: &str,
+    operation: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    let request = match serde_json::from_slice::<queue::Request>(body) {
+        Ok(request) if request.path == adapter && request.operation == operation => request,
+        _ => {
+            return (
+                400,
+                json!({"error":"request names another Queue operation or path"}),
+            )
+        }
+    };
+    match queue::execute(context, request).await {
+        Ok(value) => (200, json!({"ok":value})),
+        Err(error) => (503, json!({"unresolved":format!("{error:#}")})),
     }
 }
 

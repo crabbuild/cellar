@@ -48,6 +48,7 @@ pub enum Target {
     #[default]
     Sql,
     Kv,
+    Queue,
 }
 
 impl Target {
@@ -55,11 +56,16 @@ impl Target {
         match self {
             Self::Sql => Namespace::Sql,
             Self::Kv => Namespace::Kv,
+            Self::Queue => Namespace::Queue,
         }
     }
 
-    pub fn namespaces(self) -> [Namespace; 2] {
-        [Namespace::Probe, self.namespace()]
+    pub fn namespaces(self) -> &'static [Namespace] {
+        match self {
+            Self::Sql => &[Namespace::Probe, Namespace::Sql],
+            Self::Kv => &[Namespace::Probe, Namespace::Kv],
+            Self::Queue => &[Namespace::Probe, Namespace::Queue, Namespace::DeadLetter],
+        }
     }
 }
 
@@ -100,9 +106,8 @@ pub struct Tls {
     pub key: PathBuf,
 }
 
-/// One deployment of two RF3 namespaces: the `Probe` source class and the
-/// runtime's selected binding class. Both namespaces share the image form and
-/// durability minimum the runner selected.
+/// One deployment of the probe and its selected binding namespaces. All
+/// groups share the image form and durability minimum the runner selected.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -327,12 +332,14 @@ pub fn log_mode(data_dir: &Path) -> LogOpenMode {
     }
 }
 
-/// The deployment's two namespaces, in the order the observation reports them.
+/// Namespaces in the order the observation reports them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Namespace {
     Probe,
     Sql,
     Kv,
+    Queue,
+    DeadLetter,
 }
 
 impl Namespace {
@@ -341,6 +348,8 @@ impl Namespace {
             Self::Probe => [2; 16],
             Self::Sql => [3; 16],
             Self::Kv => [14; 16],
+            Self::Queue => [21; 16],
+            Self::DeadLetter => [26; 16],
         })?)
     }
 
@@ -349,6 +358,14 @@ impl Namespace {
             Self::Probe => PROBE,
             Self::Sql => cellar::deploy::SQL_CLASS,
             Self::Kv => cellar::deploy::KV_CLASS,
+            Self::Queue | Self::DeadLetter => cellar::deploy::QUEUE_CLASS,
+        }
+    }
+
+    pub fn definition(self, application: &dyn cellar::sdk::Application) -> Result<Arc<RaftClass>> {
+        match self {
+            Self::Queue | Self::DeadLetter => crate::queue::definition(self),
+            _ => Ok(application.resolve_raft_class(self.class())?),
         }
     }
 
@@ -357,6 +374,8 @@ impl Namespace {
             Self::Probe => "probe",
             Self::Sql => "sql",
             Self::Kv => "kv",
+            Self::Queue => "queue",
+            Self::DeadLetter => "dlq",
         }
     }
 
@@ -366,6 +385,8 @@ impl Namespace {
             Self::Probe => ([5; 16], [4; 16]),
             Self::Sql => ([6; 16], [7; 16]),
             Self::Kv => ([15; 16], [16; 16]),
+            Self::Queue => ([22; 16], [23; 16]),
+            Self::DeadLetter => ([27; 16], [28; 16]),
         };
         Ok(GroupHistory {
             cluster: cluster()?,
@@ -384,6 +405,8 @@ impl Namespace {
                 Self::Probe => [12; 16],
                 Self::Sql => [13; 16],
                 Self::Kv => [17; 16],
+                Self::Queue => [24; 16],
+                Self::DeadLetter => [29; 16],
             })?,
             voters: (0..INITIAL_VOTERS)
                 .map(|index| {
@@ -398,8 +421,9 @@ impl Namespace {
     }
 }
 
-/// Bounds for two single-group namespaces of at most a few cells each.
+/// Bounds for the selected single-group namespaces.
 pub fn limits(target: Target) -> CellGroupNodeLimits {
+    let groups = target.namespaces().len();
     CellGroupNodeLimits {
         payloads: (target == Target::Kv).then_some(CellGroupPayloadLimits {
             max_operations: 2,
@@ -408,11 +432,11 @@ pub fn limits(target: Target) -> CellGroupNodeLimits {
             io_timeout: Duration::from_secs(10),
         }),
         namespaces: CellGroupHostLimits {
-            max_namespaces: 2,
+            max_namespaces: groups,
             namespace_bytes: 32 * 1024 * 1024,
         },
         controller: CellGroupControllerLimits {
-            max_groups: 2,
+            max_groups: groups,
             max_parallel_apply: 1,
             retry_interval_ms: 5,
             max_commands: 16,
@@ -456,7 +480,7 @@ pub fn limits(target: Target) -> CellGroupNodeLimits {
         retained_roots: 16,
         max_effect_rows: 100,
         checkpoints: Some(CellGroupCheckpointLimits {
-            max_sources: 2,
+            max_sources: groups,
             max_retained_bytes: 32 * 1024 * 1024,
             max_cells: 64,
             max_transfer_bytes: 256 * 1024 * 1024,

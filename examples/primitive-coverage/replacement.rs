@@ -25,7 +25,7 @@ struct Operator {
     principal: &'static str,
     fleet: FleetCatalog,
     observer: RaftCells,
-    namespaces: [Namespace; 2],
+    namespaces: &'static [Namespace],
     directories: Vec<RangeDirectory>,
     nodes: Vec<NodeId>,
     standby_disk: DiskLineage,
@@ -67,7 +67,8 @@ impl Operator {
         self.validate_standby(&request.attestation)?;
         let namespace = self
             .namespaces
-            .into_iter()
+            .iter()
+            .copied()
             .find(|namespace| namespace.name() == request.namespace)
             .context("unknown deployment namespace")?;
         ensure!(

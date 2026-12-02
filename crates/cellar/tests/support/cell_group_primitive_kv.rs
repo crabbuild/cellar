@@ -171,8 +171,12 @@ impl Baseline<'_> {
             ),
         };
         reply.with_context(|| {
+            let command = match self.path {
+                Path::Sdk => Command::id(self.client, self.next),
+                Path::Native | Path::Axum => format!("slot {}", slot.index),
+            };
             format!(
-                "{} KV {} (operation {}, read type {})",
+                "{} KV {} (operation {}, read type {}, {command})",
                 self.path.name(),
                 operation["name"],
                 self.next,

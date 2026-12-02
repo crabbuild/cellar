@@ -253,6 +253,20 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual((setup["publication"]["expected_revision"], setup["archive"]["expected_revision"]),
                          (reservation["expected_revision"] + 1, reservation["expected_revision"] + 2))
 
+    def test_queue_provisions_separate_source_and_dead_letter_groups(self):
+        planned = {"entry": "queue", "scenario": "retry", "deployment": {"image": "extents", "minimum": "s3"}}
+        deployment = runner.voter_deployment(planned)
+        self.assertEqual(deployment["target"], "queue")
+        self.provision(deployment["target"])
+        self.assertEqual(len(self.files), 3)
+        groups = []
+        for tag in (40, 50, 60):
+            reservation = self.files[f"first-group-{tag}.json"]["reservation"]
+            groups.append(tuple(reservation[name] for name in ("namespace_id", "group_id", "incarnation_id")))
+            self.assertEqual([voter["member_id"] for voter in reservation["voters"]], [1, 2, 3])
+        self.assertEqual(groups, [tuple(part * 16 for part in identity)
+                                  for identity in [("02", "05", "04"), ("15", "16", "17"), ("1a", "1b", "1c")]])
+
     def test_a_failed_call_is_replayed_exactly(self):
         self.failures["first-group apply"] = 2
         argvs = self.provision()

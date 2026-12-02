@@ -45,8 +45,10 @@ INITIAL_VOTERS = 3
 FLEET = "primitive"
 PROBE_FIRST_GROUP = ("02" * 16, "05" * 16, "04" * 16)
 TARGET_FIRST_GROUPS = {
-    "sql": ("03" * 16, "06" * 16, "07" * 16),
-    "kv": ("0e" * 16, "0f" * 16, "10" * 16),
+    "sql": (("03" * 16, "06" * 16, "07" * 16),),
+    "kv": (("0e" * 16, "0f" * 16, "10" * 16),),
+    "queue": (("15" * 16, "16" * 16, "17" * 16),
+              ("1a" * 16, "1b" * 16, "1c" * 16)),
 }
 # A voter that exits before it serves is restarted on its retained disk at
 # most this many times. Its startup may refuse on an unconfirmed fleet write.
@@ -183,8 +185,9 @@ class Operator:
         for index, node in enumerate(nodes):
             self.admit(index, node, capacity)
         voters = [{"node_id": node, "member_id": index + 1} for index, node in enumerate(nodes)]
-        first_groups = (PROBE_FIRST_GROUP, TARGET_FIRST_GROUPS[target])
-        for tag, (namespace, group, incarnation) in zip((40, 50), first_groups):
+        first_groups = (PROBE_FIRST_GROUP, *TARGET_FIRST_GROUPS[target])
+        for index, (namespace, group, incarnation) in enumerate(first_groups):
+            tag = 40 + 10 * index
             standby = self.call("first-group", "standby", namespace)["standby"]
             revision = self.call("status")["observed_revision"]
             reservation = {"catalog_id": self.catalog, "namespace_id": namespace, "standby": standby,
