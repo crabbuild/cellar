@@ -323,6 +323,7 @@ deliverable, not those implementation or deployment gates.
 | `initial-range-pages.md` | Paged initial range maps up to the directory's group bound, and their one-pass first publication |
 | `websocket-sessions.md` | Shared-group WebSocket session ownership, replicated socket state, fenced output and delivery increments |
 | `container-sessions.md` | Provider-owned process, port and egress sessions for shared-group containers, and their current admission refusal |
+| `container-port-sessions.md` | Long-lived container port WebSockets that outlive their invocation and leader moves, and how dialed WebSockets and TCP share the provider relay |
 | `stable-managed-recovery.md` | Zero-quorum recovery of stable managed groups under the Fleet `Recovery` slot |
 | `archive-verification-reuse.md` | Archive cut verification that reuses objects the node's own completed verification read, under its still-held coverage hold |
 | `unmanaged-sealed-split-recovery.md` | Zero-quorum recovery of the parent of an interrupted, sealed and unpublished unmanaged split |

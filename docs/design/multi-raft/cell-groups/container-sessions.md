@@ -99,6 +99,14 @@ provider must:
    children;
 3. join the session custody tasks.
 
+By the user's 2026-12-02
+[decision D1](container-port-sessions.md#decisions), step 2 applies to
+generation changes: a replacing `start`, `destroy`, history revocation and
+backend shutdown. A leader move is a term-only claim change. It closes and
+joins the sessions of older claims and refuses their calls, but keeps the
+container's processes and its leased port sessions. Until that change lands on
+the Docker profile, every claim change still stops the namespace.
+
 `ExecutionFenceAuthority::activate` already requires revoking open handles. The
 cell's local checks only decide whether a result may be published.
 
@@ -153,6 +161,8 @@ A port session forwards only to the granted port inside the container's network
 namespace. It returns redirects without following them. The provider must reach
 that port without exposing it on a shared network. Options are a backend-owned
 relay inside the namespace, or a private network that only the backend can route.
+[Long-lived port sessions](container-port-sessions.md) design how
+`upgrade_websocket` outlives its opening invocation and leader moves.
 
 The Docker profile uses the relay. `NetworkMode: none` leaves the container only
 its loopback interface, so the backend starts a relay inside the container's
@@ -372,7 +382,10 @@ Each increment needs public SDK paths on actual RF3 with the real Docker provide
 in both image modes and both durability minima. The evidence must show:
 
 - stale-claim session calls refused after leader SIGKILL and transfer;
-- processes stopped and joined before the successor's claim activates;
+- processes stopped and joined before the successor's claim activates. By
+  [decision D1](container-port-sessions.md#decisions), this holds for
+  generation changes; at leader moves, older-term sessions are closed and
+  joined and their calls refused;
 - custody ending at the opening deadline;
 - reconnect through a new session under the new claim;
 - an unknown opening operation reconciled without replay;
