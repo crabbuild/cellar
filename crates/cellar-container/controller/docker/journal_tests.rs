@@ -286,6 +286,71 @@ async fn durable_snapshot_reads_do_not_wait_for_directory_sync() -> Result<()> {
 }
 
 #[tokio::test]
+async fn configured_callbacks_require_the_published_original_receipt() -> Result<()> {
+    use cellar::sdk::containers::ExecutionControllerBackend;
+
+    let files = Arc::new(Files::default());
+    let domain = Arc::new(ExecutionDomain::with_filesystem(
+        tokio::runtime::Handle::current(),
+        files.clone(),
+        None,
+    ));
+    let f = super::super::receipt_tests::fixture_in_domain(domain.clone()).await?;
+    let result = domain
+        .run(async {
+            let opening = [3; 16];
+            let claim = f.current.clone();
+            let key = key(&claim);
+            let id = super::super::hex(&opening);
+            f.backend
+                .update(move |state| {
+                    state.reserve(PhysicalOperation {
+                        claim,
+                        operation: ExecutionOperation::new(
+                            opening,
+                            ExecutionOperationKind::Configure,
+                            b"outbound rule",
+                            1,
+                        )?,
+                        outcome: None,
+                    })
+                })
+                .await?;
+
+            files.arm(false);
+            let backend = f.backend.clone();
+            let writer = domain.spawn(async move {
+                backend
+                    .record_outcome(key, id, ExecutionOutcome::Completed(Vec::new()))
+                    .await
+            })?;
+            files.wait_entered().await?;
+            let pending = f
+                .backend
+                .clone()
+                .configured_session(f.current.clone(), opening, vec![])
+                .await;
+            ensure!(matches!(
+                pending
+                    .err()
+                    .and_then(|error| error.downcast::<ExecutionControllerFailure>().ok()),
+                Some(ExecutionControllerFailure::RecoveryPending)
+            ));
+            files.release();
+            writer.await??;
+            f.backend.journal.view(|state| {
+                state.check_configured_session(&f.current, opening)?;
+                ensure!(state.check_configured_session(&f.current, [1; 16]).is_err());
+                Ok(())
+            })
+        })
+        .await;
+    files.release();
+    domain.shutdown().await;
+    result?
+}
+
+#[tokio::test]
 async fn serialized_writers_preserve_both_durable_updates() -> Result<()> {
     let f = Fixture::new().await?;
     let result = f

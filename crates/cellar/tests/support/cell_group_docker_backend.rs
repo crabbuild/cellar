@@ -351,11 +351,20 @@ pub async fn qualify() -> Result<()> {
     );
     ensure!(read(&controller, &domain, &current, 3, "/workspace/once").await? == b"x");
     controller.shutdown().await?;
-    backend.shutdown().await?;
+    let running = process_state(&domain, &options, &resource).await?;
+    ensure!(running["Running"] == true && running["Pid"].as_u64().is_some_and(|pid| pid > 0));
+    // Drop the owner without its normal joined backend shutdown. The process
+    // remains on the Engine until the reopened backend fences it.
     drop(controller);
     drop(backend);
 
-    let backend = DockerBackend::open(domain.clone(), options, Arc::new(RefuseHistory)).await?;
+    let backend =
+        DockerBackend::open(domain.clone(), options.clone(), Arc::new(RefuseHistory)).await?;
+    let joined = process_state(&domain, &options, &resource).await?;
+    if joined["Running"] != false || joined["Pid"] != 0 {
+        backend.shutdown().await?;
+        anyhow::bail!("Docker reopen returned before joining its old process: {joined}");
+    }
     let controller =
         ExecutionController::open(domain.clone(), configuration, backend.clone()).await?;
     let replay = result(&controller, &current, request, command).await?;

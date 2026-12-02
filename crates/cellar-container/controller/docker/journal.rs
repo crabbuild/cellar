@@ -4,8 +4,8 @@
 use super::DockerOptions;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::containers::{
-    ExecutionClaim, ExecutionControllerFailure, ExecutionOperation, ExecutionOutcome,
-    ExecutionPendingOperation,
+    ExecutionClaim, ExecutionControllerFailure, ExecutionOperation, ExecutionOperationKind,
+    ExecutionOutcome, ExecutionPendingOperation,
 };
 use cellar_ltx::{FileSystem, HostFileLock};
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,32 @@ impl State {
         );
         ensure!(slot.active, ExecutionControllerFailure::Busy);
         Ok(())
+    }
+
+    pub fn check_configured_session(
+        &self,
+        claim: &ExecutionClaim,
+        opening: [u8; 16],
+    ) -> Result<()> {
+        let slot = self.current_slot(claim)?;
+        ensure!(slot.high == *claim, ExecutionControllerFailure::StaleClaim);
+        ensure!(slot.active, ExecutionControllerFailure::RecoveryPending);
+        let operation = slot
+            .operations
+            .get(&super::hex(&opening))
+            .filter(|operation| {
+                operation.claim == *claim
+                    && operation.operation.kind == ExecutionOperationKind::Configure
+            })
+            .context(ExecutionControllerFailure::StaleClaim)?;
+        // The helper can install its route before the replacement journal is
+        // synced. Receiving or acknowledging callbacks requires the original
+        // operation's published receipt.
+        match &operation.outcome {
+            Some(ExecutionOutcome::Completed(bytes)) if bytes.is_empty() => Ok(()),
+            None => anyhow::bail!(ExecutionControllerFailure::RecoveryPending),
+            Some(_) => anyhow::bail!(ExecutionControllerFailure::StaleClaim),
+        }
     }
 
     pub fn original_operation(

@@ -266,9 +266,9 @@ impl DockerBackend {
     }
 
     /// Open the original independently durable store. Missing/corrupt state or
-    /// another daemon/image refuses. Submitted mutations whose physical result
-    /// was not durably recorded refuse reopening; operator reconciliation is
-    /// required, never a fresh store or automatic mutation replay.
+    /// another daemon/image refuses. Opening fences the old application and
+    /// helper processes before admitting any effects. Submitted mutations whose
+    /// physical result was not durably recorded require operator reconciliation.
     pub async fn open(
         domain: Arc<ExecutionDomain>,
         options: DockerOptions,
@@ -309,6 +309,10 @@ impl DockerBackend {
             })?
             .await??;
         if !create {
+            // Journal::open has made every slot durably inactive under the
+            // original store lock. Join the old processes even if an unresolved
+            // mutation prevents opening the backend for further operations.
+            domain.run(engine.stop_all(None)).await??;
             journal.view(|state| {
                 ensure!(
                     state
@@ -341,25 +345,6 @@ impl DockerBackend {
             closed: AtomicBool::new(false),
             history_fence,
         });
-        if !create && backend.options.outbound.is_some() {
-            // Recover the original Engine resources after proving that the
-            // old processes and attach transport cannot still serve requests.
-            let service = backend.clone();
-            backend
-                .domain
-                .run(async move {
-                    service
-                        .update(|state| {
-                            for slot in state.slots.values_mut() {
-                                slot.active = false;
-                            }
-                            Ok(())
-                        })
-                        .await?;
-                    service.engine.stop_all(None).await
-                })
-                .await??;
-        }
         Ok(backend)
     }
 
@@ -849,14 +834,19 @@ impl ExecutionControllerBackend for DockerBackend {
                         !service.closed.load(Ordering::Acquire),
                         ExecutionControllerFailure::Unavailable
                     );
-                    service.journal.check(&claim)?;
+                    let check = || {
+                        service
+                            .journal
+                            .view(|state| state.check_configured_session(&claim, opening))
+                    };
+                    check()?;
                     let run = service
                         .engine
                         .network(&journal::key(&claim))?
                         .context(ExecutionControllerFailure::StaleClaim)?;
                     let mailbox = run.mailbox(opening)?;
                     let response = mailbox.exchange(&payload).await?;
-                    service.journal.check(&claim)?;
+                    check()?;
                     Ok(response)
                 })
                 .await?

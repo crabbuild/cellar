@@ -214,12 +214,15 @@ the previous routes. The Docker adapter opts in with a pinned helper image.
 
 The controller can carry bounded proxy requests and responses on receipt-free
 calls over its authenticated endpoint. A receipted `Configure` installs one
-rule. Each later call checks that rule's creation identity and exact active
-claim before returning a request or accepting its response. The node-side
-adapter owns the ingress capability and passes the proxy's original destination
-and request deadline through to the cell. A provider mailbox can reoffer a
-delivery whose poll reply was lost. Once the adapter handles it, it can retry
-the completion acknowledgement by delivery ID without dispatching HTTP again.
+rule. Each later call checks the published original `Configure` receipt and
+its exact active claim before returning a request or accepting its response.
+The helper can install the route while the provider is still syncing the
+receipt. During that interval the mailbox cannot dispatch a callback.
+The node-side adapter owns the ingress capability and passes the proxy's
+original destination and request deadline through to the cell. A provider
+mailbox can reoffer a delivery whose poll reply was lost. After handling the
+delivery, the adapter can retry its acknowledgement by delivery ID without
+dispatching HTTP again.
 Revocation closes the mailbox and releases the proxy's waiters. The helper
 acknowledges an empty target revision before a successor can install its rules
 in a retained namespace. The Docker backend associates each mailbox with the
@@ -232,6 +235,10 @@ it admits successor rules. The real Docker and RustFS fixtures exercise HTTP,
 HTTPS and a leader transfer in both image modes and durability minima.
 The helper keeps `127.0.0.1` available for the in-namespace port relay and
 intercepts resolved HTTP targets on its separate synthetic address.
+
+Reopening the original provider store durably deactivates its claims and joins
+its old application and helper processes before any reactivation. An entered
+mutation with no recorded outcome still requires proof of that operation.
 
 ## Current provider
 
