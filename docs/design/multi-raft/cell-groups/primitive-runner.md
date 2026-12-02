@@ -296,13 +296,19 @@ joins its controller before cleanup. A timed-out request leaves the physical
 outcome unconfirmed.
 
 Both platforms handle `kill`, `stop` and `start` for voter slots. Docker also
-handles `disconnect` and `connect` using the execution's labelled bridge
+handles `pause` and `resume` for process suspension, and `disconnect` and
+`connect` using the execution's labelled bridge
 and the slot's original IP address. Before acting it checks the container
 identity and run, role and slot labels. A kill or joined stop returns the
 measured exit code. A retained start waits for the rooted host to open its
 ingress. It can confirm the boot before the group has quorum. A successful
 first standby start returns the capacity attestation and operator endpoint
 for the membership step.
+
+A suspension leaves the voter container and its disk in place. Resume can
+thaw a process that then exits because its lease expired. A lost pause reply
+keeps cleanup responsible for checking the owned container and thawing it
+before the joined stop.
 
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
@@ -311,6 +317,7 @@ for the membership step.
 | `leader-killed` | Move the cell's group leaders to one slot, then `kill` it | Process ID | `kill` with signal 9, then `die` with exit code 137 |
 | `quorum-refused` | `disconnect` or `kill` a second voter. Minority writes and strong reads refuse. | The unavailable process IDs | `disconnect` or `die` of each |
 | `follower-caught-up` | `connect` or `start` it again. Its applied index reaches the commit index. | Process ID | `connect` or `start` |
+| `process-suspended`, `process-resumed` | `pause` then `resume` the owned voter while the test clock and deadline continue | The same process ID | `pause` then `unpause` |
 | `voter-replaced` | Replace a member with the standby through the public membership API | Removed voter, then joining process | `start` of the joining process |
 | `retained-restart` | `start` the same container on its retained disk | Process ID | `start` |
 | `rustfs-unavailable`, `rustfs-returned` | `stop`, then `start`, the execution's RustFS container | RustFS | `die`, then `start`, of the container labelled `io.cellar.primitive.role=rustfs` |

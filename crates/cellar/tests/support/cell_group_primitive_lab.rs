@@ -21,6 +21,8 @@ pub(super) enum Action {
     Start,
     Disconnect,
     Connect,
+    Pause,
+    Resume,
 }
 
 #[derive(Serialize)]
@@ -258,5 +260,12 @@ async fn check_running_lab() -> Result<()> {
     let admitted = lab.action(Action::Start, standby.slot).await?;
     ensure!(admitted.capacity.is_some() && admitted.admin.is_some());
     ensure!(lab.action(Action::Stop, standby.slot).await?.exit_code == Some(0));
+    Ok(())
+}
+
+#[test]
+fn suspension_actions_use_the_runner_mailbox_protocol() -> Result<()> {
+    assert_eq!(serde_json::to_value(Action::Pause)?, "pause");
+    assert_eq!(serde_json::to_value(Action::Resume)?, "resume");
     Ok(())
 }

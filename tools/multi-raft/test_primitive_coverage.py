@@ -868,6 +868,31 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "lacks retained-restart"):
             self.check()
 
+    def test_suspension_needs_the_same_voter_in_both_observations_and_docker_events(self):
+        first, second = [process["id"] for process in self.observations["processes"][:2]]
+        events = self.observations["events"]
+        sequence = events[-1]["sequence"]
+        events += [{"sequence": sequence + 1, "kind": "process-suspended", "subjects": [first]},
+                   {"sequence": sequence + 2, "kind": "process-resumed", "subjects": [first]}]
+        pause = self.event("container", "pause", first)
+        unpause = self.event("container", "unpause", first)
+        self.journal += [pause, unpause]
+        self.check()
+
+        self.journal[-1] = self.event("container", "unpause", second)
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks process-resumed"):
+            self.check()
+        self.journal[-2:] = [unpause, pause]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks process-resumed"):
+            self.check()
+        self.journal[-2:] = [pause, unpause]
+        events[-1]["subjects"] = [second]
+        with self.assertRaisesRegex(coverage.CoverageError, "preceding suspension of the same voter"):
+            self.check()
+        events.pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "suspension has no matching resume"):
+            self.check()
+
     def test_journal_must_keep_the_observed_fault_order(self):
         # Docker started the voter before it was killed, so the observed
         # restart after the kill never happened.

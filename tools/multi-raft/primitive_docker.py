@@ -424,6 +424,19 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
                 return self.admit_standby(voter, record)
             self.wait(voter, 120, ready=False, restart_exits=False)
             return {"process": process}
+        if action in ("pause", "resume"):
+            pausing = action == "pause"
+            expected = "running" if pausing else "paused"
+            require(state == expected, f"Slot {slot} is not {expected}")
+            # The request can take effect even if the Docker reply is lost.
+            # Keep cleanup responsible until we confirm the process thawed.
+            voter["may_be_paused"] = True
+            self.lab.docker("pause" if pausing else "unpause", process, timeout=30)
+            state = self.lab.docker("inspect", "--format", "{{.State.Status}}", process, timeout=15)
+            valid = ("paused",) if pausing else ("running", "exited")
+            require(state in valid, f"Slot {slot} did not confirm {action}: {state}")
+            voter["may_be_paused"] = pausing
+            return {"process": process}
         require(state == "running", f"Slot {slot} is not running")
         if action in ("connect", "disconnect"):
             owner = self.lab.docker("network", "inspect", "--format", "{{json .Labels}}",
@@ -513,7 +526,14 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
         for voter in self.voters:
             container = voter.get("container")
             results[voter["slot"]] = None
-            if container is not None and attempt(self.lab.docker, "stop", "--time", "60", container,
+            if container is None:
+                continue
+            if voter.get("may_be_paused"):
+                state = attempt(self.lab.docker, "inspect", "--format", "{{.State.Status}}",
+                                container, timeout=15)
+                if state == "paused":
+                    attempt(self.lab.docker, "unpause", container, timeout=30)
+            if attempt(self.lab.docker, "stop", "--time", "60", container,
                                                  timeout=120) is not None:
                 code = attempt(self.lab.docker, "inspect", "--format", "{{.State.ExitCode}}", container)
                 results[voter["slot"]] = None if code is None else int(code)

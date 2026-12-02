@@ -415,6 +415,55 @@ class DockerContractTests(unittest.TestCase):
             self.assertEqual(platform.control_voter("kill", 0, container), {"process": container, "exit_code": 137})
             self.assertEqual(commands[-2:], [("kill", "--signal", "KILL", container), ("wait", container)])
 
+    def test_suspension_confirms_state_and_cleanup_thaws_a_lost_pause_reply(self):
+        container = self.CONTAINER
+        labels = {docker.LABEL: "owned", docker.ROLE: "voter", docker.SLOT: "0"}
+
+        class Lab:
+            def __init__(self):
+                self.state = "running"
+                self.lose_pause = False
+                self.commands = []
+
+            def docker(self, *args, timeout=15):
+                action = args[0]
+                self.commands.append(action)
+                if action == "inspect":
+                    if args[1] == "--type":
+                        return f"{container} {self.state} {json.dumps(labels)}"
+                    return "0" if args[-2] == "{{.State.ExitCode}}" else self.state
+                if action == "pause":
+                    self.state = "paused"
+                    if self.lose_pause:
+                        raise lab.RunnerError("pause response lost")
+                elif action == "unpause":
+                    self.state = "running"
+                elif action == "stop":
+                    if self.state == "paused":
+                        raise lab.RunnerError("stop refused on suspended voter")
+                    self.state = "exited"
+                return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            owned_lab = Lab()
+            platform = docker.Docker(owned_lab, "image", "/guest", Path(directory) / "private",
+                                     "managed", {}, "owned")
+            platform.voters = [{"slot": 0, "container": container, "plan": {"id": container}}]
+            with self.assertRaisesRegex(lab.RunnerError, "not paused"):
+                platform.control_voter("resume", 0, container)
+            self.assertEqual(platform.control_voter("pause", 0, container), {"process": container})
+            self.assertEqual(owned_lab.state, "paused")
+            with self.assertRaisesRegex(lab.RunnerError, "not running"):
+                platform.control_voter("pause", 0, container)
+            self.assertEqual(platform.control_voter("resume", 0, container), {"process": container})
+            self.assertEqual(owned_lab.state, "running")
+
+            owned_lab.lose_pause = True
+            with self.assertRaisesRegex(lab.RunnerError, "response lost"):
+                platform.control_voter("pause", 0, container)
+            self.assertEqual(platform.stop(), {0: 0})
+            self.assertEqual(owned_lab.commands[-4:], ["inspect", "unpause", "stop", "inspect"])
+
     def test_voter_containers_are_constrained_and_keep_secrets_out_of_arguments(self):
         commands = []
 

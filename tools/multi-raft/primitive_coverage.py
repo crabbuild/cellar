@@ -400,6 +400,7 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     require(isinstance(events, list) and len(events) <= 16384, "Invalid observed fault schedule")
     seen, erased, fenced, lost_replies = set(), set(), set(), set()
     replacements, restarts = {}, {}
+    suspended = set()
     previous = 0
     for event in events:
         fields(event, "sequence kind subjects", "fault event")
@@ -423,6 +424,14 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             require(subjects and subjects <= voters, "Retained restart must name an observed voter process")
             for process in subjects:
                 restarts[process] = event["sequence"]
+        if event["kind"] == "process-suspended":
+            require(subjects and subjects <= voters and subjects.isdisjoint(suspended),
+                    "Suspension must name a running observed voter")
+            suspended.update(subjects)
+        if event["kind"] == "process-resumed":
+            require(subjects and subjects <= suspended,
+                    "Resume must name a preceding suspension of the same voter")
+            suspended.difference_update(subjects)
         if event["kind"] == "voter-disk-erased":
             erased |= subjects
         if event["kind"] == "old-writers-fenced":
@@ -436,6 +445,7 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             lost_replies.difference_update(subjects)
         seen.add(event["kind"])
     require(faults <= seen, f"Missing physical fault observations: {sorted(faults - seen)}")
+    require(not suspended, "Observed process suspension has no matching resume")
     if has_replacement:
         witnessed = {check_replacement(group, voters, replacements, restarts) for group in groups}
         require(witnessed == set(replacements), "Replacement fault lacks matching group membership cuts")
@@ -579,6 +589,8 @@ JOURNAL_RULES = {
     "follower-caught-up": ((("container", "start", None, None),), (("network", "connect", None, None),)),
     "retained-restart": ((("container", "die", None, None), ("container", "start", None, None)),),
     "voter-replaced": ((("container", "start", None, None),),),
+    "process-suspended": ((("container", "pause", None, None),),),
+    "process-resumed": ((("container", "unpause", None, None),),),
     "old-writers-fenced": ((("container", "destroy", None, None),),),
     "joined-close": ((("container", "die", "exitCode", {"0"}),),),
 }
