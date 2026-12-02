@@ -319,6 +319,13 @@ history and command ID. Both consume the original deadline through the existing
 parked binding task. Transmitted/ambiguous requests, initializer failures and
 application failures are not automatically retried.
 
+That no-retry rule changes for business dispatch when increment 1 of the
+[unfinished-invocation design](unfinished-invocations.md#decisions) lands, by user
+decision on 2026-12-02. The binding task then retries its child command under the
+same identity, history and input until the parent's original deadline, and an
+earlier ambiguous attempt keeps the call's outcome ambiguous. Initializer and
+application failures are still not retried.
+
 Within an admitted enrollment, a refused logical writer or SQL byte reservation
 may wait only with the SQL pool's explicit pre-enqueue proof. It retains the
 original captured initializer inputs, preview, creation ID, route attempt and
