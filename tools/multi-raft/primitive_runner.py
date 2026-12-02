@@ -56,7 +56,7 @@ def sha_file(path):
 def source_manifest(repository=ROOT, revision="HEAD"):
     """Hash the committed inputs copied into the primitive Docker image."""
     command = ["git", "archive", revision, "--", "Cargo.toml", "Cargo.lock", "crates", "vendor",
-               "examples", "tools"]
+               "examples", "tools", "packages/cellar-sdk"]
     inputs = {}
     links = {}
     with subprocess.Popen(command, cwd=repository, stdout=subprocess.PIPE) as archive:

@@ -22,9 +22,9 @@ class SourceManifestTests(unittest.TestCase):
             repository = Path(directory)
             subprocess.run(["git", "init", "-q"], cwd=repository, check=True)
             for name in ["Cargo.toml", "Cargo.lock", "crates/source", "vendor/source",
-                         "examples/source", "tools/source"]:
+                         "examples/source", "tools/source", "packages/cellar-sdk/index.d.ts"]:
                 path = repository / name
-                path.parent.mkdir(exist_ok=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(name.encode())
             (repository / "examples/link").symlink_to("../crates/source")
             (repository / ".gitignore").write_text("*.bundle.js\n")
@@ -39,6 +39,8 @@ class SourceManifestTests(unittest.TestCase):
             manifest = runner.source_manifest(repository, revision)
             self.assertEqual(manifest["crates/source"], coverage.sha(b"crates/source"))
             self.assertEqual(manifest["examples/link"], manifest["crates/source"])
+            self.assertEqual(manifest["packages/cellar-sdk/index.d.ts"],
+                             coverage.sha(b"packages/cellar-sdk/index.d.ts"))
             self.assertNotIn("examples/generated.bundle.js", manifest)
 
 

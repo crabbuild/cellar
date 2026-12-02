@@ -30,7 +30,10 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/regi
     test -x "$test_executable" && mkdir /out && \
     cp target/debug/cellar target/debug/cellar-primitive-coverage /out/ && \
     cp "$test_executable" /out/native_cell_groups_primitives
-RUN find Cargo.toml Cargo.lock crates vendor examples tools \
+# Coverage binds the public guest SDK sources even when a native run uses
+# only the Rust driver. Python's facade is already under crates/.
+COPY packages/cellar-sdk ./packages/cellar-sdk
+RUN find Cargo.toml Cargo.lock crates vendor examples tools packages/cellar-sdk \
     \( -name .git -o -name .cellar -o -name node_modules -o -name __pycache__ \) -prune -o \
     \( -type f -o -type l \) ! -name '*.pyc' ! -name .DS_Store -print0 | \
     LC_ALL=C sort -z | xargs -0 sha256sum > /out/primitive-source.sha256
