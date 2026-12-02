@@ -71,6 +71,18 @@ fn http_wrapper_preserves_delegate_deployment_validation() -> Result<()> {
 }
 
 #[test]
+fn http_wrapper_selects_the_delegates_shared_primitive_host() -> Result<()> {
+    let shared =
+        cellar::sdk::Registry::new(|_, _| Box::pin(async { anyhow::bail!("no non-HTTP handler") }))
+            .raft_primitives()?;
+    ensure!(
+        AxumApplication::with_application(Router::new(), Arc::new(shared)).uses_raft_primitives()
+    );
+    ensure!(!AxumApplication::new(Router::new()).uses_raft_primitives());
+    Ok(())
+}
+
+#[test]
 fn deployment_validation_retains_gateway_binding_requirements() -> Result<()> {
     let application = ApplicationBuilder::default()
         .cell("Counter", |_, _| Ok(Arc::new(AxumCell::new(Router::new()))))?

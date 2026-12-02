@@ -20,7 +20,7 @@ mod native;
 #[path = "support/shared_cluster.rs"]
 mod shared_cluster;
 
-use shared_cluster::{Cluster, TIMEOUT};
+use shared_cluster::{Cluster, Deployment, Ingress, TIMEOUT};
 
 const APP: &str = r#"
 function reply(ctx, value) {
@@ -195,7 +195,16 @@ fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
             .build()?
             .block_on(async move {
                 let application: Arc<JavaScriptApplication> = app;
-                let cluster = shared_cluster::start(application, image, minimum).await?;
+                let deployment = Deployment {
+                    class: "Counter",
+                    binding: "COUNTERS",
+                    vars: vec![],
+                    image,
+                    minimum,
+                    ingress: Ingress::Native,
+                    store: None,
+                };
+                let cluster = shared_cluster::start(application, deployment).await?;
                 let exercised = exercise(&cluster).await;
                 let closed = cluster.close().await;
                 exercised.and(closed)

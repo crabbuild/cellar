@@ -2,22 +2,47 @@
 
 //! A three-voter shared group for language cells, built on the public node
 //! and Raft startup APIs as `examples/raft-counter` is. One process hosts the
-//! three nodes: leader moves are real, process loss and RustFS are not.
+//! three nodes, behind native ingress or an application-owned Axum router that
+//! mounts `CellarService`. Leader moves and voter shutdowns are real; process
+//! kills are not.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{consensus::*, *};
 use std::{sync::Arc, time::Duration};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, task::JoinHandle};
 
-/// The shared class every scenario serves; `native.rs` binds it as `COUNTERS`.
-pub const CLASS: &str = "Counter";
 pub const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Public ingress: each node's native listener, or the same embedded ingress
+/// mounted in an application-owned Axum router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Each test target uses a subset of this harness.
+pub enum Ingress {
+    Native,
+    Axum,
+}
+
+/// The shared class a scenario serves and how its voters host it.
+pub struct Deployment {
+    pub class: &'static str,
+    pub binding: &'static str,
+    /// Every voter admits one configuration, so they share these variables.
+    pub vars: Vec<(String, String)>,
+    pub image: RaftImageStorage,
+    pub minimum: Durability,
+    pub ingress: Ingress,
+    /// An isolated object store, or `None` for a local development bucket.
+    pub store: Option<Arc<dyn object_store::ObjectStore>>,
+}
 
 pub struct Cluster {
     pub nodes: Vec<Node>,
     pub urls: Vec<String>,
     pub cells: Vec<RaftCells>,
+    /// Each remaining voter's member id; a stopped voter leaves every list.
+    pub members: Vec<u64>,
+    servers: Vec<Option<JoinHandle<std::io::Result<()>>>>,
     _root: tempfile::TempDir,
 }
 
@@ -47,17 +72,16 @@ fn catalog() -> CatalogOptions {
 }
 
 fn namespace(
+    deployment: &Deployment,
     schema: [u8; 32],
-    image: RaftImageStorage,
-    minimum: Durability,
     peers: &[RaftPeerNode],
     initialize: bool,
 ) -> Result<RaftNamespaceConfig> {
     let (cluster, namespace) = ids()?;
     let mut config = NamespaceConfig::new(cluster, namespace, NamespaceMode::Raft, schema);
     config.voters = VoterPolicy::ThreeVoters;
-    config.minimum_durability = minimum;
-    config.image_storage = image;
+    config.minimum_durability = deployment.minimum;
+    config.image_storage = deployment.image;
     let initialize = if initialize {
         Some(RaftNamespaceInitialization {
             operation: ProposalId::new([11; 16])?,
@@ -84,7 +108,7 @@ fn namespace(
     };
     Ok(RaftNamespaceConfig {
         namespace: config,
-        class: CLASS.into(),
+        class: deployment.class.into(),
         initialize,
     })
 }
@@ -201,35 +225,91 @@ async fn provision(
     result
 }
 
+/// Serve `prepared` through an Axum router that mounts its embedded ingress.
+async fn start_axum(
+    prepared: super::native::Prepared,
+) -> Result<(Node, JoinHandle<std::io::Result<()>>)> {
+    let services = prepared.services;
+    let listener = services.listener;
+    let (node, ingress) = Node::start_external(
+        prepared.config,
+        ExternalNodeServices {
+            wall_clock: services.wall_clock,
+            http_client: services.http_client,
+            host_executor: services.host_executor,
+            core_executor: services.core_executor,
+            public_address: listener.local_addr()?,
+            ingress_capacity: 16,
+            internal_listener: services.internal_listener,
+            peer_http: services.peer_http,
+            peer_auth: services.peer_auth,
+            probe_signer: services.probe_signer,
+            fleet: services.fleet,
+            containers: services.containers,
+            metrics: services.metrics,
+        },
+        prepared.graph,
+        prepared.applications,
+    )
+    .await?;
+    let router =
+        axum::Router::new().fallback_service(cellar_axum::CellarService::new(ingress.clone()));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                while !ingress.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+    });
+    Ok((node, server))
+}
+
 /// Start three nodes serving `application`, provision the namespace with the
 /// class's admitted schema digest and start one shared group across them.
-pub async fn start(
-    application: Arc<dyn Application>,
-    image: RaftImageStorage,
-    minimum: Durability,
-) -> Result<Cluster> {
+pub async fn start(application: Arc<dyn Application>, deployment: Deployment) -> Result<Cluster> {
     let root = tempfile::tempdir()?;
     let mut nodes = Vec::new();
     let mut urls = Vec::new();
+    let mut servers = Vec::new();
     for index in 0..3 {
-        let (node, url) = super::native::start_named(
+        let mut prepared = super::native::prepare_named(
             &root.path().join(label(index)),
             application.clone(),
             &label(index),
-            |config, _, graph| {
-                // Shared commands answer after their durability proof.
-                config.runtime.handler_budget = TIMEOUT;
-                // Voters share one admitted configuration, so one schema digest.
-                graph.primary.options.vars.clear();
-            },
+            vec![deployment.class.into()],
+            vec![(deployment.binding.into(), deployment.class.into())],
         )
         .await?;
+        // Shared commands answer after their durability proof.
+        prepared.config.runtime.handler_budget = TIMEOUT;
+        prepared.graph.primary.options.vars = deployment.vars.clone();
+        urls.push(prepared.url.clone());
+        let (node, server) = match deployment.ingress {
+            Ingress::Native => (
+                Node::start(
+                    prepared.config,
+                    prepared.services,
+                    prepared.graph,
+                    prepared.applications,
+                )
+                .await?,
+                None,
+            ),
+            Ingress::Axum => {
+                let (node, server) = start_axum(prepared).await?;
+                (node, Some(server))
+            }
+        };
         nodes.push(node);
-        urls.push(url);
+        servers.push(server);
     }
     // Starting a node validated its deployment: the class carries the admitted
     // configuration digest from here on.
-    let schema = application.resolve_raft_class(CLASS)?.schema_digest();
+    let schema = application
+        .resolve_raft_class(deployment.class)?
+        .schema_digest();
     let mut peers = Vec::new();
     let mut listeners = Vec::new();
     for index in 0..3u8 {
@@ -252,12 +332,11 @@ pub async fn start(
             query,
         });
     }
-    let store = cellar::bucket::Bucket::open_dev(&root.path().join("catalog.sqlite"))?.raft_store();
-    provision(
-        store.clone(),
-        namespace(schema, image, minimum, &peers, true)?,
-    )
-    .await?;
+    let store = match &deployment.store {
+        Some(store) => store.clone(),
+        None => cellar::bucket::Bucket::open_dev(&root.path().join("catalog.sqlite"))?.raft_store(),
+    };
+    provision(store.clone(), namespace(&deployment, schema, &peers, true)?).await?;
     let (cluster, namespace_id) = ids()?;
     let mut cells = Vec::new();
     for (index, listeners) in listeners.into_iter().enumerate() {
@@ -275,7 +354,7 @@ pub async fn start(
             max_input_bytes: 64 * 1024,
             ..Default::default()
         };
-        if image == RaftImageStorage::Extents {
+        if deployment.image == RaftImageStorage::Extents {
             host.extents = Some(Default::default());
         }
         let config = RaftCellsConfig {
@@ -289,7 +368,7 @@ pub async fn start(
                 transport: TransportOptions::default(),
             },
             catalog: catalog(),
-            namespaces: vec![namespace(schema, image, minimum, &peers, false)?],
+            namespaces: vec![namespace(&deployment, schema, &peers, false)?],
             groups: vec![RaftGroupAssignment {
                 history: history()?,
                 placement: RaftGroupPlacement::Replica,
@@ -333,19 +412,21 @@ pub async fn start(
         nodes,
         urls,
         cells,
+        members: (1..=3).collect(),
+        servers,
         _root: root,
     })
 }
 
 impl Cluster {
-    /// The member that leads the group once it is ready.
-    pub async fn leader(&self) -> Result<u64> {
+    /// The index of the voter that leads the ready group.
+    pub async fn leader(&self) -> Result<usize> {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
             for (index, cells) in self.cells.iter().enumerate() {
                 let status = cells.group(history()?)?.status().await?;
-                if status.ready && status.leader == Some(index as u64 + 1) {
-                    return Ok(index as u64 + 1);
+                if status.ready && status.leader == Some(self.members[index]) {
+                    return Ok(index);
                 }
             }
             ensure!(
@@ -356,29 +437,64 @@ impl Cluster {
         }
     }
 
-    /// Hand leadership to the next member and wait until it leads.
-    pub async fn move_leader(&self) -> Result<u64> {
-        let from = self.leader().await?;
-        let to = from % 3 + 1;
+    /// The current index of the voter with member id `member`.
+    #[allow(dead_code)]
+    pub fn index(&self, member: u64) -> Result<usize> {
+        self.members
+            .iter()
+            .position(|candidate| *candidate == member)
+            .context("the voter was stopped")
+    }
+
+    /// Hand leadership to the voter at `target` and wait until it leads.
+    pub async fn transfer(&self, target: usize) -> Result<()> {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
+            let from = self.leader().await?;
+            if from == target {
+                return Ok(());
+            }
             // Admission is not election; observe the group afterwards.
-            let _ = self.cells[usize::try_from(from)? - 1]
+            let _ = self.cells[from]
                 .group(history()?)?
-                .transfer_leader(MemberId::new(to)?)
+                .transfer_leader(MemberId::new(self.members[target])?)
                 .await;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if self.leader().await? == to {
-                return Ok(to);
-            }
             ensure!(
                 tokio::time::Instant::now() < deadline,
-                "leadership did not move from member {from} to {to}"
+                "leadership did not move to member {}",
+                self.members[target]
             );
         }
     }
 
-    /// Join every node and group owner, reporting any incomplete closure.
+    /// Hand leadership to the next voter; returns its index.
+    #[allow(dead_code)]
+    pub async fn move_leader(&self) -> Result<usize> {
+        let target = (self.leader().await? + 1) % self.nodes.len();
+        self.transfer(target).await?;
+        Ok(target)
+    }
+
+    /// Stop the voter at `index`. Its node, its ingress and every transport it
+    /// owns end; the remaining two voters keep the group's quorum.
+    #[allow(dead_code)]
+    pub async fn stop(&mut self, index: usize) -> Result<()> {
+        let node = self.nodes.remove(index);
+        let cells = self.cells.remove(index);
+        let server = self.servers.remove(index);
+        self.urls.remove(index);
+        self.members.remove(index);
+        let outcome = node.shutdown(ShutdownMode::Preserve).await?;
+        ensure!(
+            matches!(outcome, NodeOutcome::Stopped(_)),
+            "voter shutdown: {outcome:?}"
+        );
+        closed(cells.close().await?)?;
+        join(server).await
+    }
+
+    /// Join every node, ingress and group owner, reporting any incomplete closure.
     pub async fn close(self) -> Result<()> {
         let mut failures = Vec::new();
         for node in self.nodes {
@@ -387,16 +503,39 @@ impl Cluster {
             }
         }
         for cells in self.cells {
-            match cells.close().await {
-                Ok(report)
-                    if report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
-                        && report.groups.iter().all(|group| !group.failed) => {}
-                Ok(_) => failures
-                    .push("shared group closed with unresolved producers or failed groups".into()),
-                Err(error) => failures.push(format!("shared group close: {error:#}")),
+            let result = match cells.close().await {
+                Ok(report) => closed(report),
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result {
+                failures.push(format!("shared group close: {error:#}"));
+            }
+        }
+        for server in self.servers {
+            if let Err(error) = join(server).await {
+                failures.push(format!("Axum ingress: {error:#}"));
             }
         }
         ensure!(failures.is_empty(), "incomplete shutdown: {failures:?}");
         Ok(())
     }
+}
+
+fn closed(report: RaftCloseReport) -> Result<()> {
+    ensure!(
+        report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers
+            && report.groups.iter().all(|group| !group.failed),
+        "shared group closed with unresolved producers or failed groups"
+    );
+    Ok(())
+}
+
+/// An Axum ingress stops once its node closes the embedded ingress.
+async fn join(server: Option<JoinHandle<std::io::Result<()>>>) -> Result<()> {
+    let Some(server) = server else {
+        return Ok(());
+    };
+    Ok(tokio::time::timeout(TIMEOUT, server)
+        .await
+        .context("Axum ingress did not stop with its node")???)
 }
