@@ -319,7 +319,7 @@ impl NodeLifecycle {
 
     pub(crate) async fn close(&self) -> Option<RaftNodeShutdownReport> {
         self.quiesce(None);
-        let (service, deadline) = {
+        let (service, stop, deadline) = {
             let state = match self.state.lock() {
                 Ok(state) => state,
                 Err(_) => {
@@ -327,7 +327,7 @@ impl NodeLifecycle {
                         result: Err(CommandFailure::Unavailable.into()),
                         startup_incomplete: true,
                         drain: None,
-                    })
+                    });
                 }
             };
             if let Some(report) = &state.report {
@@ -336,10 +336,20 @@ impl NodeLifecycle {
             if !state.started {
                 return None;
             }
-            (state.service.clone(), state.deadline)
+            (state.service.clone(), state.stop.clone(), state.deadline)
         };
         let report = match service {
             Some(service) => {
+                // The stop owner can still be syncing the accepted local
+                // guard, or using the gateway to collect maintenance proof.
+                // It must join before the Raft controllers and log close.
+                let stopped = match stop {
+                    Some(stop) => stop.close().await.map_err(|error| {
+                        tracing::error!(%error, "managed stop owner did not join cleanly");
+                        RaftNodeShutdownError::Admission(CommandFailure::Unavailable)
+                    }),
+                    None => Ok(()),
+                };
                 let drain = match deadline {
                     Some(deadline) => Some(service.drain_node(deadline).await),
                     None => None,
@@ -348,7 +358,8 @@ impl NodeLifecycle {
                     result: service
                         .close()
                         .await
-                        .map_err(RaftNodeShutdownError::Closure),
+                        .map_err(RaftNodeShutdownError::Closure)
+                        .and_then(|closed| stopped.map(|()| closed)),
                     startup_incomplete: false,
                     drain,
                 }
@@ -386,6 +397,10 @@ impl Starting {
         if state.sealed {
             return Err(CommandFailure::Unavailable);
         }
+        service
+            .handle
+            .admission
+            .bind_maintenance(self.owner.maintenance.clone())?;
         if let Some(stop) = stop {
             let shutdown = self
                 .owner
@@ -404,10 +419,6 @@ impl Starting {
                 .map_err(|_| CommandFailure::Unavailable)?,
             );
         }
-        service
-            .handle
-            .admission
-            .bind_maintenance(self.owner.maintenance.clone())?;
         state.service = Some(service);
         self.armed = false;
         Ok(())

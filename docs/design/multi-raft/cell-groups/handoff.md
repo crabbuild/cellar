@@ -173,7 +173,13 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
   - EventStream initial activation past its 3 s deadline;
   - Axum SQL managed startup failing with `Raft storage: Closed`;
   - a loaded public SQL read with no response.
-- Managed stop ownership.
+
+  Both original gates passed on `4ce2ba59d` and with the managed stop change.
+  A second baseline run under shared-host load passed the traced EventStream
+  gate and original Axum SQL gate. All three intermittent failures remain open.
+- The managed stop reporter seals its queue and joins admitted work before
+  the Node closes Raft. The cancelled join waiter, retained-boot, directory
+  shutdown, pending SQL proposal and signed maintenance tests passed.
 - Then the original RustFS gates, each run on its own, without extending any
   budget.
 
