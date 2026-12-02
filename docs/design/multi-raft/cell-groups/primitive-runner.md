@@ -7,10 +7,13 @@ executions against constrained voter processes, and how their evidence becomes
 an acceptance report.
 
 Status: design for CG17-01 and CG17-08, proposed on 2026-11-30. The per-cell
-evidence library and `check-run` exist (#246). The first increment under
-[Delivery](#delivery), covering plans, `platform` and the journal check, is
-implemented. The runner, platforms and drivers are planned. No cell has
-evidence yet.
+evidence library and `check-run` exist (#246). The first two increments under
+[Delivery](#delivery) are implemented: plans, `platform` and the journal check;
+then the runner's planning, plans and contexts, the development platform,
+`examples/primitive-coverage` and the SQL `retry` driver. The Docker platform,
+its provisioning and journal, and `assemble` are planned. Development runs are
+never evidence, so no cell has evidence yet. See
+[Development status](#development-status).
 
 ## Summary
 
@@ -473,6 +476,72 @@ result, and the state shows one effect.
 This slice qualifies only those 48 cells, on the Docker platform. Other
 scenarios, entries and feature modes stay open.
 
+## Development status
+
+The second increment delivers the slice in development form:
+
+- **Runner.** [`primitive_runner.py`](../../../../tools/multi-raft/primitive_runner.py)
+  `plan` batches cells with the default batching, giving the counts above.
+  `run --platform development` stages the executables under the report, starts
+  the execution's RustFS, provisions, starts every slot and writes the plan and
+  contexts. It then runs the exact case from the report root, keeps its
+  redacted output, and checks each cell with `check-run --development`.
+  `attempts.json` lists every attempt, failures included.
+- **Plan.** The plan also lists each slot's role, process and endpoints, and
+  the execution's RustFS.
+- **Application.** [`examples/primitive-coverage`](../../../../examples/primitive-coverage/README.md)
+  serves the `sql-binding` operations on all three paths, in managed or
+  unmanaged namespaces.
+- **Driver.** `native_cell_groups_primitives` runs the case through
+  `cell_group_primitive_driver.rs`, with the SQL family driver in
+  `cell_group_primitive_sql.rs` and the relay in `cell_group_primitive_relay.rs`.
+
+Development runs differ from the Docker design in these ways:
+
+- **Voters.** Native processes start one at a time, because a managed voter
+  roots its cold boot with a fleet compare-and-swap. Nothing constrains them:
+  each records `unconstrained:<pid>` as its cgroup, with the requested limits.
+- **Provisioning.** The voter's `provision` mode creates the namespaces. In
+  managed mode the first voter then admits capacity and creates both first
+  groups through `RaftFleetControl`. The plan binds the compiled CLI, but only
+  the Docker increment provisions through it. `RaftFleetConnection` cannot
+  name a namespace's durability minimum, so `RaftFleetControl::connect`, which
+  `cellar-admin` uses to serve the CLI, refuses an S3-minimum managed
+  namespace. The voter opens its declared namespaces with
+  `RaftFleetControl::new` instead.
+- **Proof.** An `sdk` commit records its receipt's durability. A stateless commit
+  records the database namespace's minimum, which the host enforces before it
+  acknowledges. Neither is an independent observation of archive coverage.
+- **State.** Every path's state digest comes from the native handler's `state`
+  operation on another voter: linearizable read-only queries of the path's rows
+  and operation keys, and its migration ledger.
+- **Budgets.** A probe command in an S3-minimum namespace waits for archive
+  coverage of the probe's checkpoint, of each dependent binding call and of its
+  own receipt. The driver therefore gives each `sdk` command a 30-second budget;
+  stateless handlers keep the daemon's 15-second operation deadline.
+- **Unresolved requests.** Under load, a deadline can still expire. The
+  application reports a failed binding call or dispatch as unresolved, never
+  as a typed SQL refusal. A command ID or keyed write that comes back
+  unresolved is resent with its original identity for up to a minute, and the
+  test's standard error records each resend. A stateless mutation without a
+  key is never resent, so its execution fails. The relay loses only a
+  successful reply; any other reply returns, and the faulted write is resent
+  with its identity.
+
+Development runs also found one behavior that the Docker increment must
+resolve before its runs can pass reliably:
+
+- **Unfinished invocations.** When a probe command fails during a dependent
+  binding call, the probe cell can retain the unfinished invocation. Public
+  receipt lookup then answers `Uncertain` to every same-identity resend, so the
+  driver cannot reconcile the command within its one-minute window. A
+  dependent call that loses its reply after committing also fails the probe
+  command this way. Other unresolved probe commands were refused `Unavailable`
+  on every resend for the same window.
+
+These runs are never evidence, and no cell has evidence. Their results are in
+[progress](progress.md#cg-17-primitive-runner-and-development-platform).
+
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);
@@ -494,8 +563,8 @@ scenarios, entries and feature modes stay open.
 
 1. **Contract**, implemented. Plans, `platform` and `check-run --journal`, in
    the evidence library and the verifier, with refusal tests.
-2. **Runner and development platform.** Planning, contexts, the development
-   platform, and the SQL `retry` driver against native processes.
+2. **Runner and development platform**, implemented. Planning, contexts, the
+   development platform, and the SQL `retry` driver against native processes.
 3. **Docker platform.** The image, lab, provisioning and journal. Then the first
    SQL `retry` executions on the Docker platform, and their `check-run` results.
 4. **SQL and KV.** The remaining SQL `retry` cells, then KV under `retry`, then

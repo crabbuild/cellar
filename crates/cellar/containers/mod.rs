@@ -38,7 +38,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
 mod capacity;
 pub use capacity::{available_instances_by_class, CapacityExceeded, CapacityLimits};
-mod exec_identity;
+pub mod exec_identity;
 mod exec_options;
 mod exec_stream;
 pub use exec_options::{ExecParams, TerminalSize};

@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! An owned job outlives its caller, retaining the original transport and fence.
-use super::{hex, Job, Reply, Request};
+use super::{hex, session::Reservation, Job, Reply, Request};
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::containers::{
     ExecutionClaim, ExecutionOperation, ExecutionOperationKind, ExecutionOutcome,
@@ -22,6 +22,7 @@ impl Job {
         operation: ExecutionOperation,
         request: Request,
         deadline: u64,
+        session: Option<Reservation>,
     ) -> Result<ExecutionOutcome> {
         let service = &self.backend;
         let id = hex(&operation.id);
@@ -38,7 +39,9 @@ impl Job {
                 .await?;
             return Ok(outcome);
         }
-        let result = self.execute(&claim, &operation, request, deadline).await;
+        let result = self
+            .execute(&claim, &operation, request, deadline, session)
+            .await;
         let settled = async {
             let bytes = serde_json::to_vec(&result?)?;
             ensure!(
@@ -71,10 +74,13 @@ impl Job {
         operation: &ExecutionOperation,
         request: Request,
         deadline: u64,
+        session: Option<Reservation>,
     ) -> Result<Reply> {
         let service = &self.backend;
         let remaining = deadline.saturating_sub(cellar::asyncrt::mono_ms());
-        let work = service.engine.execute(service, claim, operation, request);
+        let work = service
+            .engine
+            .execute(service, claim, operation, request, session);
         tokio::pin!(work);
         cellar::asyncrt::select! {
             result = &mut work => result,

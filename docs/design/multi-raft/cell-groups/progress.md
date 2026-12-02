@@ -88,6 +88,52 @@ overflow checks and no debuginfo, with Rust 1.98.1.
 Not run: Python, process kills, owner partitions, Axum ingress on real
 RustFS, Linux, CI and the CG17-08 lifecycle matrix.
 
+### CG-17 primitive runner and development platform
+
+The second [runner increment](primitive-runner.md#development-status) adds the
+planner, plans and contexts, the development platform,
+`examples/primitive-coverage` and the `sql-binding` `retry` driver for case
+`primitives_sql_sessions_kv_ttl_and_revision_conditions`. **Development runs
+are never evidence; no CG-17 cell has evidence.**
+
+Source: commit `1ae73e65d` of this branch, based on main `cc89421a0`, with a
+clean tree. Development runs on this Mac, one execution at a time under the
+shared lab lock:
+
+- The planner reproduces the design's counts: 1,736 executions for the 4,872
+  current cells. `sql-binding` under `retry` is 16 executions of 48 cells,
+  managed namespaces first.
+- All 16 planned executions ran: 13 passed at their first attempt and 3 at
+  a rerun. In every passing attempt the case exited 0, every voter exited 0
+  after a joined stop, and `check-run --development` passed its three cells,
+  each with 55 ledger records, two RF3 groups and six fault events. That
+  covers all 48 cells; without `--development`, `check-run` refuses each one
+  as evidence. Passing quorum executions took 71–116 s and S3 executions
+  235–434 s, while other sessions' builds shared the Mac (load average 6–18 on
+  12 cores).
+- The three failed first attempts are kept. In each, an `sdk` probe command
+  never resolved: every same-identity resend for the driver's one-minute
+  window answered `Uncertain` (`mmq1`, `session`) or was refused
+  `Unavailable` (`ueq1`, `errors`; `ums1`, `migrations`).
+- The full run before it, from the parent commit's code without the
+  classifier fix, passed 14 of 16 executions. Reruns of its two failures passed, and all their
+  directories are kept. In `mes1` (managed, extents, S3, occupancy 1) the
+  `sdk` `read_only` probe command failed `Unavailable`, and every
+  same-identity resend for the next minute returned `Uncertain`, because the
+  probe cell retained the unfinished invocation. In `ueq2` (unmanaged,
+  extents, quorum, occupancy 2) the `sdk` `session` command's update
+  committed, but the command reported a typed `SQL_ERROR`, so `check-run`
+  refused that cell's ledger. A state read in `mms1` showed the cause: the
+  example reported a failed binding call (`NotLeader`, ambiguous) as a typed
+  SQL refusal, because it did not match `CellBindingCallError`. The example
+  now reports every failed binding call as unresolved.
+- Earlier development attempts are kept beside these. They found managed cold
+  boots that conflicted on the fleet root when started together, five-second
+  budgets too short for S3 probe commands and a dispatch failure observed as
+  SQL error data, which the runner and application now handle. They also found
+  `RaftFleetControl::connect` refusing S3-minimum namespaces, which the voter
+  avoids by opening its declared namespaces directly.
+
 ### CG-17 shared-group WebSocket sessions, increment 4
 
 This follow-up implements increment 4 of the
@@ -27148,3 +27194,131 @@ Three more EventStream runs at load 9–17 also passed.
   internal compiler error (unstable fingerprints in `evaluate_obligation`, for
   a closure at `execution/domain.rs:281`). Builds here used
   `--config build.incremental=false`.
+
+## CG-17 container sessions increment 1: interactive exec — 2026-12-01
+
+Source: `ca4ac33df`, main `cc89421a0` plus the implementation. The final
+runs below used `1c09c5d75`, the same implementation on main `4135487d6`; the
+rebase onto `cc89421a0` brought only the `baseline.json` and
+`remaining-work.md` changes of #252. It implements
+[increment 1 of the container session design](container-sessions.md#increment-1-interactive-exec),
+interactive `Container::exec` on the `docker-exec` profile, toward
+[formal case 11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing).
+It accepts no formal case and no part of the Container family. Ports, `Port::*`,
+the `connect*` methods and the `intercept_*` methods still refuse exactly as
+before; they are increments 2 and 3.
+
+### Delivered
+
+- **Session calls.** `ExecutionControllerBackend::session` and
+  `ControllerEndpoint::session` refuse by default. `ExecutionController::session`
+  admits a call only for a completed `Execute` receipt of the exact active
+  claim, before that operation's original deadline, and records nothing. It
+  shares the observations' reserved capacity and releases the binding's
+  admission before backend entry. The TLS protocol carries it as `session`.
+- **Opening.** `ContainerAdapter::supports_sessions` gates `Container::exec`;
+  without it the old pre-effect refusal stands. The native adapter opts in for
+  `docker-exec` only. Opening is one `Execute` operation with the invocation's
+  next automatic ID, under lifecycle admission and the ordinary gate. Named
+  provider sessions still do not advertise exec.
+- **Docker custody.** `DockerOptions::max_sessions` bounds live sessions per
+  binding and is charged before the opening is journaled. One custody task per
+  session owns the Engine stream and alone writes stdin and applies resize and
+  signals. Each stream retains at most `max_body_bytes` of unread output.
+  Controls are sequenced, applied at most once and answered again on
+  duplicates. Custody ends at the opening deadline, on close, or when output
+  and exit are consumed. Revocation, history revocation and shutdown close
+  sessions, stop and join the namespace, join openings in flight, then join
+  custody. Signals use the native shell handshake's verified PID; that module
+  is now public in `cellar::container`.
+- **SDK handles.** The shared `Exec` checks the container handle and the opening
+  invocation on every call, proves the invocation's writes before effects,
+  retries a lost reply only with the same offset or sequence, and reports
+  `SessionFailure::{Released, Failed, Ambiguous}`. Without a verified PID,
+  `kill` refuses with `UnsupportedCapability` before any effect.
+- **Inventory.** The `container` entry lists the ten new public symbols and the
+  two new owning modules: 2,259 symbols in 18 entries.
+
+### Real Docker runs
+
+One host-native RF3 process on a shared 12-CPU Mac, with the default Colima
+profile (2 CPUs, 2 GiB, aarch64, Docker 29.5.2, cgroup v2). The scaffold image
+`sha256:00e6895beb0a73a343efcc2f6cca8af177d5dfbe221f7ac92a1e84d98b4edf21` is
+the Alpine 3.18.12 minirootfs layer, imported from a locally present image
+without a registry pull; it supplies `/bin/sh`. The object store is the
+fixtures' in-memory catalog store, not RustFS. Stopping the leader's node in
+process stands in for SIGKILL.
+
+`docker_exec_sessions_fence_custody_and_reconcile_openings` drives normal SDK
+calls in both image modes and both minima. Per configuration it checks:
+
+- stdin, separate output streams, a terminal resize seen by `stty size`, and
+  a signal to the verified PID;
+- that a same-ID controller retry and a backend duplicate return the original
+  opening receipt without reaching the Engine again;
+- that a later invocation of the same cached activation refuses the held
+  handle before the provider sees a call;
+- after a leader transfer and after a leader stop, that the successor's first
+  fenced call revokes the old claim, that `docker top` at each revocation, before
+  activation, shows only the scaffold, that the held process stopped, and that
+  old-claim session calls through the controller and the backend both return
+  `StaleClaim`;
+- that custody ends at the opening deadline while the process continues as an
+  ordinary detached container process, which the next revocation stops;
+- reconnection through a new session under the higher claim;
+- that a lost opening reply leaves the operation pending, that the next
+  invocation reconciles it from the backend's receipt, that its process ran
+  exactly once, and that its unreachable session refuses after its deadline.
+
+| Run | Result |
+| --- | --- |
+| 1 | Failed in all four configurations at `Hold`, after `Start` and `Interactive` passed. The test's heartbeat probe read the file with a 1 MiB budget, above the adapter's 4,096-byte body bound, and swallowed the refusal. The probe now uses `stat_file`. |
+| 2 | Three configurations passed. Extents off, Quorum failed: after the leader stop, the fixture's leader lookup mapped host index to member ID, which the removal shifted. The driver now keeps member IDs. |
+| 3 | All four passed, 123.3 s. |
+| 4 | All four passed, 95.6 s. |
+| 5, on `1c09c5d75` | All four passed, 96.9 s: 13 openings, 5 revocations and 43 session calls per configuration. |
+
+Runs 1–4 used the uncommitted tree; `1c09c5d75` differs from run 4's source only
+in formatting and one error message. On `1c09c5d75`,
+`docker_container_sessions_refuse_before_physical_execution` also passes all
+four configurations (26.8 s): an adapter that declares no sessions still
+refuses `exec` over the real provider, and ports and interception refuse. The
+three standalone `docker_backend_*` regressions pass (13.0 s). The runs' owned
+containers and volumes, and the imported scaffold image, were removed
+afterwards.
+
+### Other checks
+
+Where `1c09c5d75` is not named, a check ran on the uncommitted tree of runs 3
+and 4.
+
+- `cellar-container --lib` on `1c09c5d75`: 59 of 59, including seven custody
+  tests, a protocol-bound test, the revised provider-profile test and two TLS
+  session tests.
+- All `cellar-container` library and integration tests, one thread: 81 of 82
+  passed in the first run, at load 10–17.
+  `supervision_fleet::provider_outage_preserves_expired_cleanup_through_restarts_without_business_code`
+  timed out waiting for provider recovery to retire the original obligation.
+  It touches no session path. The whole `supervision_fleet` target, five
+  tests, then passed; that test took 60.0 s against its 65 s bound. The failure
+  is retained as unexplained.
+- `native_execution_controller`: 24 of 24, including three new session tests.
+- Fleet regressions: `native_containers` 9 of 9; the non-ignored
+  `native_cell_groups_docker` tests, including the metadata-only session
+  refusal RF3 run, 6 of 6.
+- Strict Clippy (`-D warnings --force-warn dead_code`, all features) for
+  `cellar-container --all-targets` and for the `cellar` library with these
+  three test targets. On `1c09c5d75`: `cargo format --check`,
+  `cargo check-layout`, `tools/check_native_dependencies.py`,
+  `tools/docs/check.py` and `primitive_coverage.py check-catalog` (18 entries,
+  2,259 symbols).
+
+### Not run or not closed
+
+- Independent voter processes, a real SIGKILL, real RustFS, the remote TLS
+  controller under RF3, Linux CI and the CG17-08 lifecycle matrix.
+- `primitive_coverage.py audit-exports`.
+- Increments 2 and 3. Ports need a fenced path out of `NetworkMode: none`:
+  a backend-owned relay in the container's namespace or a private network only
+  the backend routes. Then `Port::wait_ready`, a receipted `Port::fetch` and
+  TCP/WebSocket sessions can reuse this session call, custody and windows.

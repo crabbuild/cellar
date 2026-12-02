@@ -25,6 +25,7 @@ struct Provider {
     results: Mutex<BTreeMap<[u8; 16], Vec<u8>>>,
     calls: AtomicUsize,
     observations: AtomicUsize,
+    sessions: AtomicUsize,
     revocations: AtomicUsize,
     hold: AtomicBool,
     unavailable: AtomicBool,
@@ -40,6 +41,7 @@ impl Default for Provider {
             results: Mutex::new(BTreeMap::new()),
             calls: AtomicUsize::new(0),
             observations: AtomicUsize::new(0),
+            sessions: AtomicUsize::new(0),
             revocations: AtomicUsize::new(0),
             hold: AtomicBool::new(false),
             unavailable: AtomicBool::new(false),
@@ -138,6 +140,74 @@ impl ExecutionControllerBackend for Provider {
                 .cloned()
                 .map(ExecutionOutcome::Completed))
         })
+    }
+
+    fn session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> cellar::sdk::HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            ensure!(
+                self.active.lock().unwrap().as_ref() == Some(&claim),
+                ExecutionControllerFailure::StaleClaim
+            );
+            self.sessions.fetch_add(1, Ordering::AcqRel);
+            if self.hold.load(Ordering::Acquire) {
+                self.entered.notify_one();
+                self.released.notified().await;
+            }
+            ensure!(payload != b"untyped", "fixture session transport failed");
+            Ok([opening.as_slice(), &payload].concat())
+        })
+    }
+}
+
+/// Everything but sessions: the trait's default must refuse them.
+struct Sessionless(Arc<Provider>);
+
+impl ExecutionControllerBackend for Sessionless {
+    fn identity(&self) -> BackendIdentity {
+        self.0.identity()
+    }
+
+    fn revoke(
+        self: Arc<Self>,
+        previous: Option<ExecutionClaim>,
+        successor: Option<ExecutionClaim>,
+        unresolved: Vec<ExecutionPendingOperation>,
+    ) -> cellar::sdk::HandlerFuture<()> {
+        self.0.clone().revoke(previous, successor, unresolved)
+    }
+
+    fn revoke_history(
+        self: Arc<Self>,
+        old: CellHistory,
+        successor: CellHistory,
+        previous: Option<ExecutionClaim>,
+        unresolved: Vec<ExecutionPendingOperation>,
+    ) -> cellar::sdk::HandlerFuture<()> {
+        self.0
+            .clone()
+            .revoke_history(old, successor, previous, unresolved)
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        operation: ExecutionOperation,
+        payload: Vec<u8>,
+    ) -> cellar::sdk::HandlerFuture<ExecutionOutcome> {
+        self.0.clone().execute(claim, operation, payload)
+    }
+
+    fn reconcile(
+        self: Arc<Self>,
+        current: ExecutionClaim,
+        original: ExecutionPendingOperation,
+    ) -> cellar::sdk::HandlerFuture<Option<ExecutionOutcome>> {
+        self.0.clone().reconcile(current, original)
     }
 }
 
@@ -1325,5 +1395,164 @@ async fn sealing_absent_operations_refuses_late_submission_and_preserves_entered
     assert_eq!(backend.calls.load(Ordering::Acquire), 1);
     reopened.shutdown().await?;
     d2.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_calls_need_the_completed_opening_of_the_active_claim() -> Result<()> {
+    let d = domain();
+    let backend = Arc::new(Provider::default());
+    let controller =
+        ExecutionController::create(d.clone(), options(root()?), backend.clone(), [42; 32]).await?;
+    let current = claim(&controller.identity(), 3, 1, 1)?;
+    controller.clone().activate(current.clone()).await?;
+    let opening = operation(&d, 51, b"open").await?;
+    assert_eq!(
+        controller
+            .execute(current.clone(), opening.clone(), b"open".to_vec())
+            .await?,
+        ExecutionOutcome::Completed(b"open".to_vec())
+    );
+    let expected = [[51; 16].as_slice(), b"read"].concat();
+    for _ in 0..2 {
+        // Session calls are free to repeat and become no receipt.
+        assert_eq!(
+            controller
+                .session(current.clone(), opening.id, b"read".to_vec())
+                .await?,
+            expected
+        );
+    }
+    assert!(controller.pending(current.clone()).await?.is_empty());
+    let write = ExecutionOperation::new(
+        [52; 16],
+        ExecutionOperationKind::Write,
+        b"write",
+        opening.expires_unix_ms,
+    )?;
+    controller
+        .execute(current.clone(), write, b"write".to_vec())
+        .await?;
+    for unopened in [[53; 16], [52; 16]] {
+        // Only a completed Execute operation of this claim names a session.
+        failure(
+            &controller
+                .session(current.clone(), unopened, b"read".to_vec())
+                .await
+                .unwrap_err(),
+            ExecutionControllerFailure::StaleClaim,
+        );
+    }
+    failure(
+        &controller
+            .session(current.clone(), opening.id, vec![0; 64 * 1024 + 1])
+            .await
+            .unwrap_err(),
+        ExecutionControllerFailure::Capacity,
+    );
+    assert_eq!(backend.sessions.load(Ordering::Acquire), 2);
+    // An untyped provider failure leaves the call's outcome unknown.
+    failure(
+        &controller
+            .session(current.clone(), opening.id, b"untyped".to_vec())
+            .await
+            .unwrap_err(),
+        ExecutionControllerFailure::UnknownOperation,
+    );
+    let next = claim(&controller.identity(), 3, 2, 1)?;
+    controller.clone().activate(next.clone()).await?;
+    for stale in [current, next] {
+        // The fenced claim and its successor both refuse the old session.
+        failure(
+            &controller
+                .session(stale, opening.id, b"read".to_vec())
+                .await
+                .unwrap_err(),
+            ExecutionControllerFailure::StaleClaim,
+        );
+    }
+    assert_eq!(backend.sessions.load(Ordering::Acquire), 3);
+    assert_eq!(backend.calls.load(Ordering::Acquire), 2);
+    controller.shutdown().await?;
+    d.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_session_calls_leave_revocation_unblocked() -> Result<()> {
+    let d = domain();
+    let backend = Arc::new(Provider::default());
+    let controller =
+        ExecutionController::create(d.clone(), options(root()?), backend.clone(), [42; 32]).await?;
+    let current = claim(&controller.identity(), 3, 1, 1)?;
+    controller.clone().activate(current.clone()).await?;
+    let opening = operation(&d, 54, b"open").await?;
+    controller
+        .execute(current.clone(), opening.clone(), b"open".to_vec())
+        .await?;
+    // The opening's execution stored an entry notice; consume it so the cut
+    // below waits for the session call itself.
+    backend.entered.notified().await;
+    backend.hold.store(true, Ordering::Release);
+    let mut held = Box::pin(controller.session(current, opening.id, b"read".to_vec()));
+    match futures_util::future::select(held.as_mut(), Box::pin(backend.entered.notified())).await {
+        futures_util::future::Either::Left(_) => {
+            anyhow::bail!("held session call returned before entering the provider")
+        }
+        futures_util::future::Either::Right(_) => {}
+    }
+    // The held call keeps neither the binding's admission nor control capacity.
+    let next = claim(&controller.identity(), 3, 2, 1)?;
+    let activated = d
+        .run(async {
+            cellar::asyncrt::timeout(
+                std::time::Duration::from_secs(2),
+                controller.clone().activate(next),
+            )
+            .await
+        })
+        .await?;
+    backend.hold.store(false, Ordering::Release);
+    backend.released.notify_waiters();
+    let entered = held.await;
+    activated.expect("a held session call delayed revocation")?;
+    assert_eq!(backend.revocations.load(Ordering::Acquire), 2);
+    // The call entered under the old claim before revocation; it is one
+    // bounded call, like any other the provider admitted before the fence.
+    assert_eq!(entered?, [[54; 16].as_slice(), b"read"].concat());
+    controller.shutdown().await?;
+    d.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backends_without_session_custody_refuse_session_calls() -> Result<()> {
+    let d = domain();
+    let provider = Arc::new(Provider::default());
+    let controller = ExecutionController::create(
+        d.clone(),
+        options(root()?),
+        Arc::new(Sessionless(provider.clone())),
+        [42; 32],
+    )
+    .await?;
+    let current = claim(&controller.identity(), 3, 1, 1)?;
+    controller.clone().activate(current.clone()).await?;
+    let opening = operation(&d, 55, b"open").await?;
+    controller
+        .execute(current.clone(), opening.clone(), b"open".to_vec())
+        .await?;
+    let refused = controller
+        .session(current, opening.id, b"read".to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<CommandFailure>(),
+        Some(&CommandFailure::UnsupportedCapability),
+        "{refused:#}"
+    );
+    assert_eq!(provider.sessions.load(Ordering::Acquire), 0);
+    controller.shutdown().await?;
+    d.shutdown().await;
     Ok(())
 }

@@ -88,6 +88,7 @@ async fn run(domain: Arc<ExecutionDomain>) -> Result<()> {
         max_resources: 8,
         max_operations: 256,
         max_inflight: 8,
+        max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
     };

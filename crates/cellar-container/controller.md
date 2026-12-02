@@ -29,10 +29,11 @@ or borrow grants from a later invocation, even after controller restart.
 
 The adapter advertises Start, Destroy, Reconcile, Running, Monitor, Signal,
 inactivity configuration, buffered ExecOutput and file read/write/stat/list.
-It does not advertise interactive exec, ports or sockets. The host backend must
-implement the version-1 `controller::Request`/`Reply` protocol, validate requests
-before effects, enforce immutable resource IDs and independently fence every
-operation. A native execution driver remains required for actual compute.
+It does not advertise interactive exec, ports or sockets: named sessions have no
+session-call path. The host backend must implement the version-1
+`controller::Request`/`Reply` protocol, validate requests before effects,
+enforce immutable resource IDs and independently fence every operation. A native
+execution driver remains required for actual compute.
 
 ## Native SDK attachment
 
@@ -76,10 +77,12 @@ native/RustFS coverage. The complete gate remains failed by completion and
 autonomous S3 cleanup deadlines; see the source-pinned
 [qualification checkpoint](../../docs/design/multi-raft/cell-groups/progress.md#cg-17-native-replacement-deadline-custody-and-original-create-sealing).
 The typed mappings for stat/list, signal, monitor and inactivity configuration
-still need owning behavior qualification. Interactive exec, port/HTTP/WebSocket
-sessions and egress interception remain unfinished and refuse before any effect;
-the [container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md)
-defines their provider-owned contract. Shared Sandbox dispatch and autonomous cleanup use
+still need owning behavior qualification. Interactive `Container::exec` runs as
+a provider-owned session where the provider declares sessions, today only the
+Docker profile. Port/HTTP/WebSocket sessions and egress interception remain
+unfinished and refuse before any effect; the
+[container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md)
+defines their provider-owned contract and the session calls below. Shared Sandbox dispatch and autonomous cleanup use
 an explicit bounded execution class; their current-source results and limits
 remain in CG-17, without credit for full-family compatibility.
 Container file bytes retain the provider's storage contract; quorum metadata
@@ -316,6 +319,11 @@ file publication. Already started filesystem work retains admission until it
 settles, even when the caller times out. An already expired request can only read
 a receipt or persist a no-submission tombstone within the configured metadata
 budget; it cannot enter provider execution.
+
+`session` carries one receipt-free call on a provider session that a completed
+`Execute` receipt of the same active claim opened, before that operation's
+original deadline. It journals nothing and never replays the opening; backends
+without session custody refuse it.
 
 `pending` and `reconcile` observe the original operation under the current claim.
 A new generation or incarnation can reconcile older work explicitly, while the
