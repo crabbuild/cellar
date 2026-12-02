@@ -27366,3 +27366,131 @@ and 4.
   a backend-owned relay in the container's namespace or a private network only
   the backend routes. Then `Port::wait_ready`, a receipted `Port::fetch` and
   TCP/WebSocket sessions can reuse this session call, custody and windows.
+
+## CG-17 container sessions increment 2: ports — 2026-12-02
+
+Source: `9cec57512` of #264, stacked on #253 at `c7ef960db`, which merges main at
+`1e68dc242`. It implements part of
+[increment 2 of the container session design](container-sessions.md#increment-2-ports)
+on the `docker-exec` profile, toward
+[formal case 11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing):
+a fenced path to container ports, `Port::wait_ready` and a receipted
+`Port::fetch`. It accepts no formal case and no part of the Container family.
+`Port::connect`, `connect_websocket`, `upgrade_websocket` and the
+`intercept_*` methods still refuse before any effect.
+
+### Delivered
+
+- **Fenced path.** A relay inside the container's network namespace,
+  `/bin/busybox nc 127.0.0.1 <port>`, started through Engine exec. Its stdin and
+  stdout travel on the backend's own exec stream. The design's
+  [Ports](container-sessions.md#ports) section records why the private-network
+  option was not taken. Without `/bin/busybox`, port calls refuse with
+  `UnsupportedCapability` before any effect.
+- **`Port::wait_ready`.** One `Inspect` observation. It reads the namespace's
+  TCP socket tables until a listener appears, without connecting to the
+  application or starting a stopped container.
+- **`Port::fetch`.** One `Execute` mutation with a receipt: one HTTP/1.1
+  exchange through the relay.
+  - Redirects are returned without being followed.
+  - Response headers and body are bounded by `max_body_bytes` together.
+  - The exchange ends 500 ms before the operation's deadline, so every outcome
+    is recorded, and a lost reply reconciles without a resend.
+- **Admission.** Adapters without sessions still refuse `port` before any
+  effect, and named provider sessions advertise neither operation. The
+  provider-profile test covers `WaitPort` and `Fetch`. The inventory needs no
+  new owner or symbol: `check-catalog` reports 18 entries and 2,259 symbols.
+
+### Connections were not delivered
+
+The brief also asked for TCP and WebSocket port sessions. Run 1 below
+implemented `Port::connect` as a session of the relay: a `Connect` opening as
+one `Execute` mutation, with the socket's bytes on the session's stdout and
+stdin, through a host-TCP `attach_in` path shared with the dial.
+
+Every configuration failed at the first `Port::connect` with
+`UnsupportedCapability`. `Port::connect` returns the ordinary `Socket`, and
+`Context::check_turn` refuses every socket operation in a shared-group cell:
+TCP sockets have no shared-group owner until
+[auxiliary increment 4](auxiliary-apis.md#contract).
+
+That code was removed in `9cec57512` rather than shipped as an unreachable
+provider path. `connect_websocket` also needs the WebSocket host to accept a
+provider stream. `upgrade_websocket` needs a lifetime decision, since its
+socket outlives the invocation while provider custody does not.
+
+### Real Docker runs
+
+- **Host.** One host-native RF3 process on the shared 12-CPU Mac, which was
+  swapping. The default Colima profile: 2 CPUs, 2 GiB, aarch64, Docker 29.5.2.
+- **Image.** The same Alpine 3.18.12 minirootfs scaffold as increment 1,
+  re-imported from its retained layer after checking the layer digest. Its
+  busybox has `nc` with `-l -k -e` and no HTTP server.
+- **Store and leader stop.** The fixtures' in-memory catalog store, not RustFS.
+  Stopping the leader's node in process stands in for SIGKILL.
+- **Builds.** Test builds were non-incremental. The incremental `verify_ich`
+  crash in `cellar` that #256 records recurred twice on #253's merge of main.
+
+`docker_ports_relay_fence_and_reconcile_fetches` drives normal SDK calls in
+both image modes and both minima. Inside the container, `nc -lk -e` serves a
+script that records each request by target. Per configuration it checks:
+
+- `wait_ready` on the server, and a closed port reported not ready at its
+  timeout;
+- that `fetch` returns `200 hello`;
+- that a `302` comes back with its `Location`, not followed: its target saw no
+  request;
+- that a same-ID controller retry and a backend duplicate return the original
+  fetch receipt, and that the application saw each first request once;
+- after a leader transfer and after a leader stop:
+  - the successor's first fenced call revokes the old claim;
+  - `docker top` at each revocation, before activation, shows only the
+    scaffold;
+  - the server stopped;
+  - an old-claim fetch with a new operation ID is refused with `StaleClaim`
+    through both the controller and the backend;
+- serving and fetching again under the higher claim;
+- that a lost fetch reply leaves the fetch pending, that the next invocation
+  reconciles it from the backend's receipt, and that the application saw the
+  request exactly once.
+
+| Run | Result |
+| --- | --- |
+| 1, merged tree `e37cf43eb` with TCP sessions | The port suite failed in all four configurations at the TCP step, after `Start`, `Serve` and the fetches passed: `Port::connect` returned `UnsupportedCapability` from the socket layer. The same run passed the exec-session suite on the generalized observer (93.7 s), the refusal suite (28.7 s) and the three `docker_backend_*` regressions. |
+| 2, on `9cec57512` | All six passed in 211.2 s. The port suite passed all four configurations in 70.3 s. The exec-session suite, now sharing the observer and driver, passed in 95.3 s. The refusal suite passed in 32.4 s, and the `docker_backend_*` regressions passed. |
+
+Both runs held the lab lock. Each removed its owned containers and volumes and
+the imported scaffold image afterwards.
+
+### Other checks on `9cec57512`
+
+- `cellar-container --lib`: 63 of 63, including the four relay tests.
+  - Relay framing.
+  - Socket-table parsing.
+  - An exchange that returns a redirect and the request head it sent.
+  - Exchanges recorded as `oversized`, `transport` and `timeout`.
+  - Nextest marked the unrelated `journal::tests::failed_sync_refuses_snapshot_reads_and_queued_writers`
+    leaky.
+- `native_containers` 9 of 9, `native_execution_controller` 24 of 24, and the
+  non-ignored `native_cell_groups_docker` tests 6 of 6.
+- Strict Clippy (`-D warnings --force-warn dead_code`) for
+  `cellar-container --all-targets` and for the `cellar` library with
+  `native_cell_groups_docker`, `native_containers` and
+  `native_execution_controller`.
+- `cargo format --check`, `cargo check-layout`,
+  `tools/check_native_dependencies.py`, `tools/docs/check.py` and
+  `check-catalog`.
+
+### Not run or not closed
+
+- TCP and WebSocket port sessions: they wait on a shared-group socket owner
+  and a WebSocket transport seam, and `upgrade_websocket` on a lifetime
+  decision.
+- Custody at the opening deadline applies to sessions. `fetch` and
+  `wait_ready` are single bounded operations, so the port suite has no
+  deadline oracle.
+- The `relay` refusal for an image without busybox, and the `oversized`,
+  `timeout` and `transport` fetch outcomes, have unit coverage only.
+- Independent voters, a real SIGKILL, RustFS, the remote TLS controller under
+  RF3, Linux CI, the CG17-08 lifecycle matrix and
+  `primitive_coverage.py audit-exports`.
