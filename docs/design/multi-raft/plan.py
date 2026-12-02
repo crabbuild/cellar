@@ -135,8 +135,8 @@ def validate_manifest(manifest, baseline, root=ROOT, package=PACKAGE):
         target = t["test_target"]
         require(f"crates/cellar/tests/{target}.rs" in t["creates"], f"{tid}: missing test target output")
         expected_commands = [
-            ["cargo", "test", "-p", "cellar-main", "--test", target, "--locked", "--", "--list"],
-            ["cargo", "test", "-p", "cellar-main", "--test", target, "--locked", "--", "--test-threads=1"],
+            ["cargo", "test", "-p", "cellar", "--test", target, "--locked", "--", "--list"],
+            ["cargo", "test", "-p", "cellar", "--test", target, "--locked", "--", "--test-threads=1"],
         ]
         require(t["verification"] == expected_commands, f"{tid}: verification command contract changed")
         for case in t["test_cases"]:

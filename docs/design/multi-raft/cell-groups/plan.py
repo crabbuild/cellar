@@ -167,12 +167,12 @@ def cargo(toolchain, *args):
 
 
 def task_commands(task, toolchain):
-    test = cargo(toolchain, "test", "-p", "cellar-main", "--test", task["test_target"], "--locked", "--")
-    commands = [cargo(toolchain, "check", "-p", "cellar-main", "-p", "cellar-logic", "--all-targets", "--locked"),
+    test = cargo(toolchain, "test", "-p", "cellar", "--test", task["test_target"], "--locked", "--")
+    commands = [cargo(toolchain, "check", "-p", "cellar", "-p", "cellar-logic", "--all-targets", "--locked"),
                 test + ["--list"]]
     commands.extend(test + [case["name"], "--exact", "--test-threads=1"] for case in task["test_cases"])
     commands.extend([cargo(toolchain, "format", "--check"), cargo(toolchain, "check-layout"),
-                     cargo(toolchain, "clippy", "-p", "cellar-main", "-p", "cellar-logic", "--all-targets",
+                     cargo(toolchain, "clippy", "-p", "cellar", "-p", "cellar-logic", "--all-targets",
                            "--locked", "--", "-D", "warnings")])
     if task["id"] == "CG-01":
         commands.append(cargo(toolchain, "test", "-p", "cellar-logic", "--lib", "--locked"))
@@ -450,7 +450,7 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
     expected = commands_for(task, manifest)
     require(all(tuple(command) in outputs for command in expected), "Missing required command evidence")
     for item in cohort:
-        prefix = cargo(manifest["toolchain"], "test", "-p", "cellar-main", "--test", item["test_target"], "--locked", "--")
+        prefix = cargo(manifest["toolchain"], "test", "-p", "cellar", "--test", item["test_target"], "--locked", "--")
         inventory = outputs[tuple(prefix + ["--list"])].read_text()
         for case in item["test_cases"]:
             name = case["name"]
@@ -567,7 +567,7 @@ def brief(task, manifest, baseline, root):
     lines.extend(["", "## Steps and verification", ""])
     target = root / f'crates/cellar/tests/{task["test_target"]}.rs'
     lines.append("Test target: " + ("present; inspect its real assertions." if target.is_file() else "PLANNED OUTPUT, currently absent. Create it; absence is not a pass."))
-    prefix = cargo(manifest["toolchain"], "test", "-p", "cellar-main", "--test", task["test_target"], "--locked", "--")
+    prefix = cargo(manifest["toolchain"], "test", "-p", "cellar", "--test", task["test_target"], "--locked", "--")
     for n, step in enumerate(task["steps"], 1):
         lines.extend(["", f'### Step {n}', "", step["action"], "", "After implementation, verify these exact cases (each must select and pass one test):", "", "```sh"])
         lines.extend(shlex.join(prefix + [name, "--exact", "--test-threads=1"]) for name in step["tests"])

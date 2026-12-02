@@ -156,7 +156,7 @@ def validate(manifest, baseline, root=ROOT):
         target = task["test_target"]
         require(re.fullmatch(r"native_raft_fleet_[a-z_]+", target) is not None, "Invalid test target")
         require(f"crates/cellar/tests/{target}.rs" in task["creates"], "Missing test target deliverable")
-        listing = ["cargo", "test", "-p", "cellar-main", "--test", target, "--locked", "--", "--list"]
+        listing = ["cargo", "test", "-p", "cellar", "--test", target, "--locked", "--", "--list"]
         execution = listing[:-1] + ["--test-threads=1"]
         require(listing in task["verification"] and execution in task["verification"],
                 f"Missing list/execution commands: {tid}")
