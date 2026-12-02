@@ -197,17 +197,13 @@ decisions needed #268, and #269 received a stray commit after it merged.
 Record post-merge evidence in a follow-up PR from a fresh branch off main.
 
 1. **#271, runner increment 3.**
-   - The Docker image build stopped at step 9 of 10.
-   - The 16-execution Docker SQL `retry` campaign never ran.
-   - [Development status](primitive-runner.md#development-status) still
-     describes increment 2.
-   - Reuse Colima profile `cellar-multi-raft-p`, with `COLIMA_HOME` set to
-     `/Volumes/Workspace/crabbuild-target/crun/c`. It is stopped, and its build
-     cache is kept.
-   - To do: build the image, run the campaign and `check-run`, then record the
-     status and a progress checkpoint.
-   - The runner design names two blockers to reliable Docker passes:
-     unfinished invocations, and startup refusals under load.
+   - The original image build stopped at step 9 of 10. The follow-up image
+     built at `8c0b576d3`, passed preflight and ran the first managed SQL
+     `retry` profile. See the [runner checkpoint](#runner-verification-checkpoint).
+   - The remaining 15 configurations are running on `cellar-multi-raft-p`,
+     with `COLIMA_HOME` set to `/Volumes/Workspace/crabbuild-target/crun/c`.
+   - Record the full matrix and its `check-run` results, including any
+     original startup refusals. The `leader` scenario still needs its driver.
 2. **#270, TCP sockets.**
    - Before main was merged into its branch, `3a79010a5` passed native RF3 4/4
      and the RustFS campaign 4/4.
@@ -303,6 +299,15 @@ verification. The verifier checks the observed process and provider faults
 and rejects a missing or altered journal. The image manifest is compared with
 the committed Git archive of the named source revision, so generated local
 guest bundles cannot change the source hash.
+
+The first Docker execution at `8c0b576d3` used managed namespaces,
+materialized images, a Quorum minimum and occupancy 1. It passed in 67.7 s
+with independent voter containers and real RustFS. `check-run` passed the SDK,
+native and Axum cells, each with two groups and 55 ledger records. The report
+cites three cells and has diagnostic status. The full SQL retry matrix is
+running from the same pinned image and adds the remaining 15 executions to
+the same report. The pilot's original report, build output, journal and run
+records are retained under `cg17-sql-docker.3etAGTiP` on the workspace volume.
 
 ### Remaining work, in the user's order
 

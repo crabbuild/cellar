@@ -136,6 +136,40 @@ full `primitives_*` acceptance drivers, and no complete coverage report is
 accepted. Existing focused tests are useful implementation evidence; renaming or
 aliasing them cannot fill missing public operations or lifecycle coverage.
 
+### Next work from PR #275
+
+The [current handoff](handoff.md#current-cg-17-handoff-through-main-f10a22fbf940)
+records the scoped development passes. The formal count remains **0/32**.
+The inventory lists 4,872 required cells and 2,795 unclassified exports. It
+lists 36 compatibility cells per language. The 1,184 shared-group language
+cells still need entries. The current expander fixes shared-group cells to
+`native`. Extend it with language entries, feature provenance and the
+reviewed per-entry scenarios together so the inventory independently
+requires all 592 cells for each language.
+Prioritize the issues that could prevent a committed operation from settling
+and the infrastructure needed to prove it.
+
+| Order | Gap | Closing check |
+| --- | --- | --- |
+| 1 | Durable invocation recovery can run out of receipt or client capacity. Parent settlement and the owner commands for unfinished child bindings use ordinary admission. A child sequence seal may add both the sealed original and the maintenance receipt at its target. Expiry cannot guarantee room for either. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
+| 2 | The first Docker SQL `retry` execution passed. The rest of the 16-execution matrix is running. The `leader` scenario requires standby slots and a physical failure driver. | Verify the completed matrix, then exercise real leader loss and joined shutdown using the same process, disk and RustFS evidence contracts. Record each failed startup at its original deadline. |
+| 3 | A crash between Docker `Configure` admission and its recorded outcome can leave the backend unable to reopen. The provider must distinguish the original installed rule from a definitive pre-install refusal. The container lease and owner lifecycle still needs independent voters. | Kill the owner after durable admission and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
+| 4 | Language bindings need V8, Node and CPython coverage through forwarded calls and real RustFS. Lifecycle also needs a typed adapter overload at the shared-group boundary and an outcome that preserves ambiguity after a durable checkpoint. The 1,184 language cells still need inventory and driver entries. | Prove guest expiry, cancellation, overload, leader loss and joined shutdown with park/resume and effect observations. Run the full matrix for guest-owned paths and the three reviewed scenarios for forwarded bindings. |
+| 5 | Formal closure still depends on classifying the remaining compiled exports, the broader native family drivers, CG-13's disaster gate and restoration of prior evidence custody. | A single source passes the reviewed inventory, every required cell and the unchanged prerequisite gates. |
+
+The capacity fix must account for work on both groups. A reservation on the
+parent alone leaves the target's abandoned sequence unresolved. Evaluate a
+bounded durable reservation before accepting the work, or an idempotent
+in-place settlement path that proves the original receipt and sequence. Test
+each proposal against maximum occupancy, restart, movement and post-horizon
+receipt checks before changing a configured limit. The owner branches also
+need to reconcile retention with decision 5. Both pruning paths now protect
+`Unfinished` rows beyond their retry horizons. The design allows an expired
+parent to be pruned while separately journaled children still recover.
+Demonstrate that pruning a prefix preserves payload and confirmation holds,
+and that a late resend returns the original floor's `CommandExpired` without
+re-entering the handler.
+
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
 | 0. Close current combined failures | Close the three open native failures from current-main reruns: EventStream initial activation past its 3 s deadline, Axum SQL managed startup failing with `Raft storage: Closed`, and a loaded public SQL read without a response ([record](progress.md#p0-gate-reruns-and-leaderless-name-discovery-probes--2026-11-30)). Each of the seven original native gates passes alone on a lightly loaded host, and retained EventStream activation no longer loses 1.5 s to a stale vote hint. Then close managed stop ownership and rerun the original RustFS gates. Preserve fenced `Unavailable` classification and retain every failed cohort. | Fresh original native and RustFS gates on one corrected source; exact identities, all compound calls, original budgets and joined ownership. Run the real RPC, EventStream and Cache gates independently so one failure cannot conceal another. |
