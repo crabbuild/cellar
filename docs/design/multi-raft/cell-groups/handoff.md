@@ -66,28 +66,26 @@ These sources are canonical. This handoff does not repeat them.
     `cell_groups.py` suites, the RustFS lab in `local.py` and the runner;
   - `tools/docs/check.py`.
 
-### Refresh the audit first
+### Current audit
 
-The audit table in [remaining-work.md](remaining-work.md) is stale since #252.
-Refresh these rows in a small docs PR:
+The [remaining-work audit](remaining-work.md) reflects the adapter and runner
+updates through main `c8eaf3af2`. The local `codex/cg17-atomic-kv-expiry`
+worktree is superseded by main.
 
-- **WebSocket:** the JavaScript (#265) and Python (#269) paths are delivered.
-  They are no longer absent.
-- **Auxiliary and streamed HTTP:** increments 2 to 4 are delivered. SSE and
-  other long-lived streams remain, and so do facets.
-- **Assets, loaders and facets:** Worker Loader is delivered (#263) and no
-  longer refuses.
-- **Container:** ports are delivered (#264). Port sessions are designed (#266),
-  with D1 to D6 decided. Port `connect` and `connect_websocket` are unblocked
-  by #270.
-- **SQL and KV:** `codex/cg17-atomic-kv-expiry` is superseded. Of its 45 files,
-  32 are identical on main, and the rest are refactors that main replaced.
-  Retire it. It exists only in a local Codex worktree, so retiring it is the
-  user's call.
-- **Combined recovery:** runner increment 3 has merged, and `minimum_durability`
-  is delivered. No Docker run has happened yet.
-- **New row:** the unfinished-invocation owner. It is designed and decided, and
-  not implemented.
+### Local implementation checkpoint
+
+- Docker term fencing passed the native exec fixture in both image modes and
+  both durability minima. The standalone physical test passed after correcting
+  a reused fixture operation ID.
+- The port fixture covers a receipted upgrade, raw bytes across term changes,
+  and the public adapter's committed `Open` and first message. Its first rerun
+  passed three of four configurations. A repeat passed both S3 configurations.
+  The Quorum failures came from the fixture's `PublicState` command returning
+  ambiguous `Unavailable` while observing the new session. The fixture now
+  observes the same committed state through a linearizable query.
+- These are native development checks. The formal CG-17 acceptance count
+  remains 0/32. The original deadlines and P0 RustFS gate requirements remain
+  in force.
 
 ### Evidence still owed on merged work
 
@@ -136,19 +134,22 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
 
 1. Container port sessions, in the order of their
    [increments](container-port-sessions.md#increments):
-   1. The generation and term fencing split, per D1. It changes #253's
-      contract and its RF3 oracles.
-   2. Leased relay sessions.
-   3. A long-lived `Port::upgrade_websocket`.
+   1. Qualify the D1 generation and term fencing split. The Docker backend
+      and #253's RF3 oracles now distinguish term changes from deletion.
+   2. Qualify provider-side leased relay sessions, including bounded custody
+      after the original WebSocket upgrade deadline.
+   3. Qualify the shared `Port::upgrade_websocket` adapter and its existing
+      WebSocket owner path.
    4. Invocation-scoped `Port::connect` and `connect_websocket`.
 
    After them:
    - [container sessions](container-sessions.md#increments) increment 3,
      outbound interception;
-   - a provider-volume recovery design. None exists.
+   - review and implement the proposed [provider-volume recovery design](provider-volume-recovery.md).
 2. Unfinished invocations, in the order of their
    [increments](unfinished-invocations.md#increments):
-   1. Dependent calls retry their own identity. There is no format change.
+   1. Qualify dependent calls retrying their original identity. The retry
+      increment leaves the existing receipt format intact.
    2. The owner. This is a hard cutover of the receipt schema.
    3. The public `CommandFailure::Interrupted` outcome.
 
@@ -161,8 +162,9 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
 4. Auxiliary:
    - SSE and other long-lived streams, as a follow-up. Today, streamed
      responses drain before the receipt.
-   - The facets design. Facets keep refusing until a reviewed layout places
-     child databases inside the replicated image, archive and recovery closure.
+   - Review the proposed [facet image layout](facets.md). Facets keep refusing
+     until child databases are covered by the replicated image, archive and
+     recovery closure.
 
 **P0, close the current gate failures.**
 
@@ -241,9 +243,9 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 
 **Prerequisites that block every family:**
 
-1. Unfinished invocations, [increments](unfinished-invocations.md#increments)
-   1–3. Until they land, a resend with the same identity gets `Uncertain` or
-   `Unavailable`, so a family run cannot reconcile its commands.
+1. The [unfinished-invocation owner and outcome](unfinished-invocations.md#increments),
+   increments 2 and 3. Dependent retries can resolve a lost child reply while
+   the source invocation is live. An abandoned source still needs settlement.
 2. Startup refusals under load. A voter whose first-group publication or
    catalog write comes back unconfirmed refuses to start, and nothing retries
    it. See the runner's [development status](primitive-runner.md#development-status).
@@ -293,7 +295,8 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
     pending upload;
   - restore real bytes from an older cut, and fail closed when content is
     missing.
-- Provider-volume recovery has no shared-group design either.
+- The [provider-volume recovery proposal](provider-volume-recovery.md) covers
+  the external provider's separate checkpoint and restore contract.
 
 **Queue** (cases 4, 28 and 30; [remaining scope](queue-durable-work.md#qualification-and-remaining-scope)):
 

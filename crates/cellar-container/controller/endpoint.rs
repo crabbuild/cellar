@@ -52,6 +52,19 @@ pub trait ControllerEndpoint: ExecutionFenceAuthority {
             Err(cellar::sdk::consensus::CommandFailure::UnsupportedCapability.into())
         })
     }
+
+    /// Receipt-free call authorized by the provider relay's lease token.
+    fn leased_session(
+        self: Arc<Self>,
+        _claim: ExecutionClaim,
+        _opening: [u8; 16],
+        _token: [u8; 32],
+        _payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async {
+            Err(cellar::sdk::consensus::CommandFailure::UnsupportedCapability.into())
+        })
+    }
 }
 
 impl ControllerEndpoint for ExecutionController {
@@ -108,5 +121,17 @@ impl ControllerEndpoint for ExecutionController {
         payload: Vec<u8>,
     ) -> HandlerFuture<Vec<u8>> {
         Box::pin(async move { ExecutionController::session(&self, claim, opening, payload).await })
+    }
+
+    fn leased_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        token: [u8; 32],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            ExecutionController::leased_session(&self, claim, opening, token, payload).await
+        })
     }
 }

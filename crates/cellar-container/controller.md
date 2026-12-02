@@ -326,6 +326,12 @@ budget; it cannot enter provider execution.
 original deadline. It journals nothing and never replays the opening; backends
 without session custody refuse it.
 
+`leased_session` also requires a completed `Execute` receipt. The original
+claim identifies that receipt and its binding generation. Each call presents
+the provider-issued lease token. Term changes within that generation preserve
+the relay. Revocation of the binding or history closes it. Calls carry the
+original stream offset or sequence and do not create another operation receipt.
+
 `pending` and `reconcile` observe the original operation under the current claim.
 A new generation or incarnation can reconcile older work explicitly, while the
 result remains associated with its original history and generation. Old pending

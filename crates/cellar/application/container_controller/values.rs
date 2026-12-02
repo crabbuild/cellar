@@ -237,10 +237,12 @@ impl std::error::Error for ExecutionControllerFailure {}
 pub trait ExecutionControllerBackend: Send + Sync + 'static {
     fn identity(&self) -> BackendIdentity;
 
-    /// Revoke all previous execution and pending submissions, including open
-    /// streams, and prove they cannot resume. Repeating this exact transition
-    /// must be safe after controller cancellation/crash. An absent previous
-    /// claim still requires checking the owned provider namespace for old debt.
+    /// Revoke previous grants, pending submissions and invocation streams.
+    /// A change of owner within the same running resource generation may
+    /// preserve its processes. Stop and join the process namespace when the
+    /// previous generation ends. Repeating this exact transition must be safe
+    /// after controller cancellation or crash. An absent previous claim still
+    /// requires checking the owned provider namespace for old debt.
     /// A successor is metadata, not permission to execute a business operation.
     fn revoke(
         self: std::sync::Arc<Self>,
@@ -283,13 +285,28 @@ pub trait ExecutionControllerBackend: Send + Sync + 'static {
     /// active high-water claim and the session's opening claim on every call;
     /// any other claim fails with `StaleClaim`. Nothing is journaled: a lost
     /// reply is retried with the payload's own offset or sequence, and a lost
-    /// session is a transport loss. `revoke` closes older sessions, then stops
-    /// and joins their processes and custody, before a higher claim activates.
+    /// session is a transport loss. `revoke` closes and joins older invocation
+    /// custody before a higher claim activates.
     /// The default refuses: a provider without session custody has none.
     fn session(
         self: std::sync::Arc<Self>,
         _claim: ExecutionClaim,
         _opening: [u8; 16],
+        _payload: Vec<u8>,
+    ) -> crate::application::HandlerFuture<Vec<u8>> {
+        Box::pin(async {
+            Err(crate::application::consensus::CommandFailure::UnsupportedCapability.into())
+        })
+    }
+
+    /// Call a leased relay opened by a completed Execute. Verify the lease
+    /// token and original identity within the live binding generation on
+    /// every call. Renewals never authorize a new provider operation.
+    fn leased_session(
+        self: std::sync::Arc<Self>,
+        _claim: ExecutionClaim,
+        _opening: [u8; 16],
+        _token: [u8; 32],
         _payload: Vec<u8>,
     ) -> crate::application::HandlerFuture<Vec<u8>> {
         Box::pin(async {

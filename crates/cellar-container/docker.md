@@ -26,28 +26,34 @@ Opening is one receipted `Execute` operation; later stream calls are
 receipt-free and checked against the opening claim. A custody task per session
 owns its Engine stream until the opening deadline, retaining at most
 `max_body_bytes` of unread output per stream, and `max_sessions` bounds live
-sessions per binding. Every revocation and shutdown closes sessions, stops and
-joins the process namespace, then joins their custody. Signals need the PID that
-the native shell handshake verifies, so an image without `/bin/sh` refuses them.
+sessions per binding. A higher claim closes and joins the old invocation's
+custody. Deletion, replacement, history revocation and backend shutdown also
+stop and join the process namespace. Signals need the PID that the native
+shell handshake verifies, so an image without `/bin/sh` refuses them.
 
 Ports follow [increment 2](../../docs/design/multi-raft/cell-groups/container-sessions.md#increment-2-ports)
 through a relay inside the container's network namespace: `/bin/busybox nc` to
-`127.0.0.1` on the granted port, carried on the backend's own exec stream, so
-nothing listens on any network. `wait_ready` reads the socket tables without
-connecting. `fetch` is one receipted HTTP exchange that returns redirects and
-records every outcome, ending before the operation's deadline. An image without
-`/bin/busybox` refuses port calls. Port connections and WebSockets wait on a
-shared-group socket owner; egress interception still needs later work.
+`127.0.0.1` on the granted port, carried on the backend's own exec stream.
+`wait_ready` reads the socket tables and `fetch` returns a receipted HTTP
+response, including redirects. `upgrade_websocket` gives the released
+WebSocket owner a leased byte relay scoped to the binding generation. Its
+handshake has one receipt. The owner renews the lease and sequences writes
+through the controller. The Docker backend closes the exact relay exec when
+custody ends. It verifies the namespace PID and a private exec marker before
+ending a relay whose peer kept the connection open. The scaffold needs
+`/bin/busybox` for port calls and `/bin/sh` for relay custody. Invocation-scoped
+connections and outbound interception remain separate increments.
 
-Every higher execution claim first persists an inactive high-water mark, closes
-the binding's sessions, stops and joins the entire old process namespace, joins
-already-started Engine I/O and session custody, and scans again for a Create
-that completed during revocation. This includes
-detached application children. Only the fixed infrastructure scaffold can
-restart before the new claim becomes active; no application command or
-entrypoint is replayed. Each physical call checks the exact original deadline,
-claim, immutable Engine resource ID and generation/owner labels. Admission
-captures a monotonic deadline once, so a wall-clock rollback cannot extend it.
+Every higher execution claim first persists an inactive high-water mark and
+joins old invocation sessions and started Engine I/O. If the running binding
+record is unchanged, its container and application processes retain their PIDs.
+When the binding changes or the provider reopens, the provider also stops and
+joins the old namespace, including detached children, and rescans for a Create
+that completed during revocation. Only the fixed scaffold may restart before
+the new claim becomes active. Each physical call checks the exact original
+deadline, claim, immutable Engine resource ID and generation/owner labels.
+Admission captures a monotonic deadline once, so a wall-clock rollback cannot
+extend it.
 
 Physical operations and their original outcomes live in an independent,
 checksummed, synced journal with exclusive ownership. The job keeps its journal

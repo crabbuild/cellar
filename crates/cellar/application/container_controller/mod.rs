@@ -908,12 +908,35 @@ impl ExecutionController {
         opening: [u8; 16],
         payload: Vec<u8>,
     ) -> Result<Vec<u8>> {
+        self.session_request(claim, opening, None, payload).await
+    }
+
+    /// One receipt-free call authorized by a provider session's lease token.
+    /// Its original opening claim identifies the receipt and generation.
+    pub async fn leased_session(
+        self: &Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        token: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.session_request(claim, opening, Some(token), payload)
+            .await
+    }
+
+    async fn session_request(
+        self: &Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        token: Option<[u8; 32]>,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
         let service = self.clone();
         self.domain
             .run(async move {
                 crate::asyncrt::timeout(
                     Duration::from_millis(service.journal.options.limits.operation_timeout_ms),
-                    service.session_inner(claim, opening, payload),
+                    service.session_inner(claim, opening, token, payload),
                 )
                 .await
                 .map_err(|_| ExecutionControllerFailure::UnknownOperation)?
@@ -925,6 +948,7 @@ impl ExecutionController {
         self: &Arc<Self>,
         claim: ExecutionClaim,
         opening: [u8; 16],
+        token: Option<[u8; 32]>,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>> {
         ensure!(
@@ -943,11 +967,28 @@ impl ExecutionController {
             .load(&admission, &key)
             .await?
             .context(ExecutionControllerFailure::StaleClaim)?;
-        self.active(&mut slot, &claim)?;
-        let opened = slot
-            .histories
-            .get(&hex::encode(claim.history().incarnation.bytes()))
-            .and_then(|history| history.operations.get(&hex::encode(opening)))
+        let current = if token.is_some() {
+            let history = slot
+                .histories
+                .get(&slot.current)
+                .context(ExecutionControllerFailure::StaleClaim)?;
+            let current = history
+                .high_water
+                .clone()
+                .filter(|current| claim.same_running_generation(current))
+                .context(ExecutionControllerFailure::StaleClaim)?;
+            ensure!(
+                history.active == history.high_water,
+                ExecutionControllerFailure::RecoveryPending
+            );
+            current
+        } else {
+            claim.clone()
+        };
+        let history = self.active(&mut slot, &current)?;
+        let opened = history
+            .operations
+            .get(&hex::encode(opening))
             .filter(|opened| {
                 opened.claim == claim
                     && opened.request.kind == ExecutionOperationKind::Execute
@@ -955,29 +996,30 @@ impl ExecutionController {
             })
             .context(ExecutionControllerFailure::StaleClaim)?;
         ensure!(
-            u64::try_from(crate::asyncrt::wall_ms())? < opened.request.expires_unix_ms,
+            token.is_some()
+                || u64::try_from(crate::asyncrt::wall_ms())? < opened.request.expires_unix_ms,
             ExecutionControllerFailure::StaleClaim
         );
         // Release the binding's serialization before the backend can wait for
         // output: revocation takes it and closes the session underneath us.
         let permit = admission.permit.clone();
         drop(admission);
-        let result = self
-            .backend
-            .clone()
-            .session(claim, opening, payload)
-            .await
-            .map_err(|error| {
-                let typed = error.downcast_ref::<ExecutionControllerFailure>().is_some()
-                    || error
-                        .downcast_ref::<crate::application::consensus::CommandFailure>()
-                        .is_some();
-                if typed {
-                    error
-                } else {
-                    ExecutionControllerFailure::UnknownOperation.into()
-                }
-            });
+        let backend = self.backend.clone();
+        let call = match token {
+            Some(token) => backend.leased_session(claim, opening, token, payload),
+            None => backend.session(claim, opening, payload),
+        };
+        let result = call.await.map_err(|error| {
+            let typed = error.downcast_ref::<ExecutionControllerFailure>().is_some()
+                || error
+                    .downcast_ref::<crate::application::consensus::CommandFailure>()
+                    .is_some();
+            if typed {
+                error
+            } else {
+                ExecutionControllerFailure::UnknownOperation.into()
+            }
+        });
         drop(permit);
         let bytes = result?;
         ensure!(

@@ -146,9 +146,10 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
         | Operation::ReadFile
         | Operation::StatFile
         | Operation::ListFiles => ExecutionOperationKind::Inspect,
-        Operation::ExecOutput | Operation::Exec | Operation::Fetch => {
-            ExecutionOperationKind::Execute
-        }
+        Operation::ExecOutput
+        | Operation::Exec
+        | Operation::Fetch
+        | Operation::ConnectWebSocket => ExecutionOperationKind::Execute,
         Operation::WaitPort => ExecutionOperationKind::Inspect,
         Operation::Signal => ExecutionOperationKind::Signal,
         Operation::WriteFile => ExecutionOperationKind::Write,
@@ -163,7 +164,7 @@ pub(super) fn kind(operation: Operation) -> Result<ExecutionOperationKind> {
 pub(super) fn session(operation: Operation) -> bool {
     matches!(
         operation,
-        Operation::Exec | Operation::WaitPort | Operation::Fetch
+        Operation::Exec | Operation::WaitPort | Operation::Fetch | Operation::ConnectWebSocket
     )
 }
 
@@ -195,6 +196,8 @@ pub(super) enum SessionCall {
     Control { sequence: u64, control: Control },
     /// Observe the exit status, waiting at most `wait_ms`.
     Wait { wait_ms: u32 },
+    /// Keep an otherwise idle relay alive.
+    Renew,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +215,7 @@ pub(super) enum Control {
         data: String,
     },
     CloseStdin,
+    Close,
     Resize {
         cols: u16,
         rows: u16,
@@ -231,6 +235,7 @@ pub(super) struct SessionReply {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum SessionResult {
+    Renewed,
     /// Base64 bytes at the requested offset. Empty without `eof` means none
     /// arrived within the wait; empty with `eof` is the end of the stream.
     Output {
@@ -330,9 +335,10 @@ impl SessionRequest {
                     Control::Signal { signal } => {
                         ensure!((1..=64).contains(signal), "invalid exec signal")
                     }
-                    Control::CloseStdin => {}
+                    Control::CloseStdin | Control::Close => {}
                 }
             }
+            SessionCall::Renew => {}
         }
         Ok(request.call)
     }

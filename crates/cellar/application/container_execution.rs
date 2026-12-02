@@ -61,6 +61,17 @@ impl ExecutionClaim {
     pub fn checkpoint(&self) -> &BindingCheckpoint {
         &self.checkpoint
     }
+
+    /// Whether both claims describe the same confirmed running binding and
+    /// immutable provider resource within one cell incarnation.
+    pub fn same_running_generation(&self, other: &Self) -> bool {
+        let record = &self.checkpoint.record;
+        self.key == other.key
+            && record == &other.checkpoint.record
+            && record.resource_id.is_some()
+            && record.intent == super::containers::BindingIntent::Running
+            && record.observation == super::containers::BindingObservation::Confirmed
+    }
 }
 
 /// Host-selected controller which independently enforces execution ownership.
@@ -71,9 +82,11 @@ pub trait ExecutionFenceAuthority: Send + Sync + 'static {
 
     /// Authenticate the caller. Persist a high-water mark per resource_key;
     /// reject lower sequences and equal sequences with another owner/checkpoint.
-    /// For a higher sequence, stop/revoke *all* older execution and prove it
-    /// cannot resume before activating the new grant. Serialize this transition
-    /// with provider submission and reject old grants on every provider request.
+    /// For a higher sequence, revoke older grants and join their invocation
+    /// custody before activating the new grant. Processes may survive a change
+    /// of owner within the same running resource generation. A generation or
+    /// deletion fence must stop and join the old execution. Serialize each
+    /// transition with provider submission and refuse old grants on every call.
     /// Repeating the exact claim reconciles it without creating another grant.
     /// Lost controller state must refuse admission, never reset the high-water
     /// mark. Cancellation/lost replies leave the original claim unresolved.

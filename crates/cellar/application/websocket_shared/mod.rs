@@ -605,11 +605,55 @@ pub(crate) async fn connect(
     let dial = open
         .dialed
         .ok_or_else(|| anyhow::anyhow!("a shared dial returned no connection"))?;
-    let protocol = open.protocol.unwrap_or_default();
+    stage_dial(
+        context,
+        scope,
+        route,
+        dial.0,
+        open.protocol.unwrap_or_default(),
+        open.headers,
+        (!want_response).then_some(url),
+    )
+}
+
+pub(crate) fn check_dial(context: &Context) -> Result<()> {
+    let scope = scope(context)?;
+    ensure!(scope.route.is_some(), CommandFailure::UnsupportedCapability);
+    ensure!(
+        scope.leader.fence.term_current(),
+        CommandFailure::Unavailable
+    );
+    Ok(())
+}
+
+pub(crate) fn stage_port_dial(
+    context: &Context,
+    protocol: String,
+    headers: Vec<(String, String)>,
+    relay: Box<dyn crate::application::containers::ContainerPortRelay>,
+) -> Result<crate::application::websocket::UpgradeResponse> {
+    let scope = scope(context)?;
+    let route = scope
+        .route
+        .clone()
+        .ok_or(CommandFailure::UnsupportedCapability)?;
+    let dial = Box::new(crate::daemon::PortDial::new(relay, protocol.clone()));
+    stage_dial(context, scope, route, dial, protocol, Some(headers), None)
+}
+
+fn stage_dial(
+    context: &Context,
+    scope: Scope,
+    route: crate::ws_shared::Route,
+    dial: Box<dyn crate::ws_shared::Dial>,
+    protocol: String,
+    headers: Option<Vec<(String, String)>>,
+    url: Option<String>,
+) -> Result<crate::application::websocket::UpgradeResponse> {
     rows::validate_protocol(&protocol)?;
     let id = new_id(context)?;
     let expires = crate::asyncrt::mono_ms().saturating_add(EXCHANGE_MS.saturating_mul(12));
-    let reservation = shared().reserve_dialed(expires, dial.0, route)?;
+    let reservation = shared().reserve_dialed(expires, dial, route)?;
     rows::open(&SessionRow {
         id,
         owner: scope.local,
@@ -628,11 +672,7 @@ pub(crate) async fn connect(
     }
     Ok(crate::application::websocket::UpgradeResponse::Upgraded(
         crate::application::websocket::WebSocket::dialed_shared(
-            context,
-            id,
-            protocol,
-            open.headers,
-            (!want_response).then_some(url),
+            context, id, protocol, headers, url,
         ),
     ))
 }

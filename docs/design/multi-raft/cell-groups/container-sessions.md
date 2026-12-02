@@ -91,21 +91,11 @@ are bounded by the provider's declared limits and `max_body_bytes`.
 The provider checks every session call against its active high-water claim for
 the resource key, and against the session's opening claim. A call under any
 other claim fails with `StaleClaim`. Before a higher claim becomes active, the
-provider must:
-
-1. close every session of older claims;
-2. stop and join the processes those sessions started; the Docker backend
-   already stops the container's entire process namespace, including detached
-   children;
-3. join the session custody tasks.
-
-By the user's 2026-12-02
-[decision D1](container-port-sessions.md#decisions), step 2 applies to
-generation changes: a replacing `start`, `destroy`, history revocation and
-backend shutdown. A leader move is a term-only claim change. It closes and
-joins the sessions of older claims and refuses their calls, but keeps the
-container's processes and its leased port sessions. Until that change lands on
-the Docker profile, every claim change still stops the namespace.
+Docker provider publishes an inactive high-water mark and closes and joins
+older invocation custody. A leader move with the same running binding record
+keeps the process namespace. A replacing `start`, `destroy`, history revocation
+and backend shutdown also stop and join the entire namespace, including
+detached children. This is [decision D1](container-port-sessions.md#decisions).
 
 `ExecutionFenceAuthority::activate` already requires revoking open handles. The
 cell's local checks only decide whether a result may be published.
@@ -126,17 +116,18 @@ writes, so it can only continue an invocation it already holds.
 The provider bounds that continuation. Session custody ends at the opening
 operation's original deadline, when the provider closes the session's streams.
 A process that outlives its streams becomes an ordinary detached container
-process. The next revocation or `destroy` stops it. A binding change, such as a
-replacing `start` or `destroy`, reserves a new claim and revokes sessions in the
-same way. Backend shutdown closes and joins every session.
+process. It remains until it exits or its namespace ends. A binding change,
+such as a replacing `start` or `destroy`, reserves a new claim and revokes
+sessions. Backend shutdown closes and joins every session.
 
 ## Reconnect
 
 Nothing reconnects or resumes transparently. After revocation, expiry or the end
 of the opening invocation, handle calls refuse. The provider returns
-`StaleClaim`, or the cell returns a typed ownership error. Unread output, process
-memory and connections are lost. Files under the provider's workspace volume
-follow its separate volume contract.
+`StaleClaim`, or the cell returns a typed ownership error. Unread output and
+invocation-scoped connections are lost. A generation change also discards
+process memory. Files under the provider's workspace volume follow its separate
+volume contract.
 
 To continue, application code opens a new process or connection in a later
 invocation, which runs under the current claim. This is the same resume contract

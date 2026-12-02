@@ -33,8 +33,8 @@ pub use crate::container::{FileKind, FileMetadata, FilePath, TerminalSize, MAX_F
 use crate::{application::consensus::CommandFailure, host_gates};
 use anyhow::{anyhow, Result};
 pub use backend::{
-    ContainerAdapter, ContainerFuture, ContainerReply, ContainerRequest, ContainerSession,
-    ContainerSessionRequest, PreparedContainerCall,
+    ContainerAdapter, ContainerFuture, ContainerPortRelay, ContainerReply, ContainerRequest,
+    ContainerSession, ContainerSessionRequest, PreparedContainerCall,
 };
 pub(crate) use lifecycle::{
     BackgroundAdmission, ForegroundProbe, InspectionAdmission, LifecycleHold, LifecycleLocks,
@@ -368,9 +368,9 @@ impl Container {
 
     /// Obtain a capability for one container port. On shared groups the
     /// provider reaches the port through a fenced relay inside the container:
-    /// `wait_ready` is one observation and `fetch` one receipted mutation.
-    /// Connections and WebSockets still refuse there, as does every port call
-    /// through an adapter without sessions, with `UnsupportedCapability`.
+    /// `wait_ready` is one observation, `fetch` one receipted mutation and
+    /// `upgrade_websocket` opens a leased session with a supporting adapter.
+    /// Invocation-scoped connections require separate adapter support.
     pub fn port(&self, context: &Context, port: u16) -> Result<Port> {
         match &self.0 {
             Owner::Native(native) => Ok(Port(PortOwner::Native(native.port(context, port)?))),
@@ -531,7 +531,7 @@ impl Port {
     ) -> HandlerFuture<websocket::UpgradeResponse> {
         match &self.0 {
             PortOwner::Native(native) => native.upgrade_websocket(context, url, headers),
-            PortOwner::Shared(shared) => port::refused(shared.unsupported(context)),
+            PortOwner::Shared(shared) => shared.upgrade_websocket(context, url, headers),
         }
     }
 }

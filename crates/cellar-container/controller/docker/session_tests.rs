@@ -77,6 +77,7 @@ struct Open {
     pid: Option<u32>,
     terminal: bool,
     lifetime_ms: u64,
+    lease: Option<[u8; 32]>,
 }
 
 impl Default for Open {
@@ -86,6 +87,7 @@ impl Default for Open {
             pid: Some(42),
             terminal: false,
             lifetime_ms: 30_000,
+            lease: None,
         }
     }
 }
@@ -121,7 +123,14 @@ impl Fixture {
                             pid: open.pid,
                             terminal: open.terminal,
                             combined: open.terminal,
-                            deadline: cellar::asyncrt::mono_ms() + open.lifetime_ms,
+                            custody: open.lease.map_or_else(
+                                || {
+                                    Custody::Invocation(
+                                        cellar::asyncrt::mono_ms() + open.lifetime_ms,
+                                    )
+                                },
+                                |token| Custody::leased(token, open.lifetime_ms),
+                            ),
                             stdout: Vec::new(),
                             stderr: Vec::new(),
                         },
@@ -149,7 +158,7 @@ impl Fixture {
 
 impl Sessions {
     async fn joined(self: Arc<Self>) -> Result<()> {
-        self.join(None).await
+        self.join(Scope::All).await
     }
 }
 
@@ -255,6 +264,94 @@ async fn positional_reads_repeat_retained_bytes_and_refuse_released_offsets() ->
             ensure!(
                 output(read(&session, OutputStream::Stderr, 3, 64).await?)? == (Vec::new(), true)
             );
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn relay_lease_keeps_raw_bytes_through_invocation_revocation() -> Result<()> {
+    let fixture = Fixture::new(2, 4);
+    let token = [17; 32];
+    let (session, mut relay) = fixture
+        .open(Open {
+            lease: Some(token),
+            ..Open::default()
+        })
+        .await?;
+    let sessions = fixture.sessions.clone();
+    let engine = fixture.engine.clone();
+    fixture
+        .run(async move {
+            failure(
+                session.renew(&[18; 32]),
+                ExecutionControllerFailure::StaleClaim,
+            )?;
+            failure(
+                session.check_invocation(),
+                ExecutionControllerFailure::StaleClaim,
+            )?;
+            session.renew(&token)?;
+            sessions.close(Scope::Invocations("key"))?;
+            sessions.join(Scope::Invocations("key")).await?;
+            relay.write_all(b"abcdefgh").await?;
+            for (offset, expected) in [(0, b"abcd"), (0, b"abcd"), (4, b"efgh")] {
+                let (bytes, eof) = output(read(&session, OutputStream::Stdout, offset, 4).await?)?;
+                ensure!(bytes == expected && !eof);
+            }
+            ensure!(control(&session, 1, write(b"reply")).await? == Answer::Applied);
+            ensure!(control(&session, 1, write(b"reply")).await? == Answer::Applied);
+            let mut reply = [0; 5];
+            relay.read_exact(&mut reply).await?;
+            ensure!(&reply == b"reply");
+            *engine.exit.lock().unwrap() = Some(0);
+            ensure!(control(&session, 2, Control::Close).await? == Answer::Applied);
+            ensure!(control(&session, 2, Control::Close).await? == Answer::Applied);
+            ensure!(
+                relay.read(&mut reply).await? == 0,
+                "retried write reached the relay twice"
+            );
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn relay_renewal_cannot_revive_an_expired_lease() -> Result<()> {
+    let fixture = Fixture::new(1, 8);
+    *fixture.engine.exit.lock().unwrap() = Some(0);
+    let token = [19; 32];
+    let (session, mut relay) = fixture
+        .open(Open {
+            lease: Some(token),
+            lifetime_ms: 250,
+            ..Open::default()
+        })
+        .await?;
+    let sessions = fixture.sessions.clone();
+    fixture
+        .run(async move {
+            cellar::asyncrt::timeout(Duration::from_secs(2), async {
+                let mut byte = [0];
+                ensure!(relay.read(&mut byte).await? == 0);
+                failure(
+                    session.renew(&token),
+                    ExecutionControllerFailure::StaleClaim,
+                )?;
+                loop {
+                    match sessions.reserve("key") {
+                        Ok(_) => return Ok::<_, anyhow::Error>(()),
+                        Err(error)
+                            if error.downcast_ref::<ExecutionControllerFailure>()
+                                == Some(&ExecutionControllerFailure::Capacity) =>
+                        {
+                            cellar::asyncrt::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            })
+            .await??;
             Ok(())
         })
         .await
@@ -435,8 +532,8 @@ async fn revocation_joins_custody_and_answers_interrupted_controls_as_uncertain(
                     .is_err(),
                 "a blocked write was answered"
             );
-            sessions.close(Some("key"))?;
-            sessions.join(Some("key")).await?;
+            sessions.close(Scope::Binding("key"))?;
+            sessions.join(Scope::Binding("key")).await?;
             ensure!(
                 blocked
                     .await

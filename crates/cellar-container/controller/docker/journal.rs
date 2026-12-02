@@ -70,7 +70,7 @@ impl State {
         Ok(())
     }
 
-    pub fn check(&self, claim: &ExecutionClaim) -> Result<()> {
+    fn current_slot(&self, claim: &ExecutionClaim) -> Result<&Slot> {
         ensure!(
             !self.revoked.contains(&history(claim)?),
             ExecutionControllerFailure::RevokedHistory
@@ -84,12 +84,25 @@ impl State {
             !self.recoveries.contains_key(&logical),
             ExecutionControllerFailure::RecoveryPending
         );
-        let slot = self
-            .slots
+        self.slots
             .get(&key(claim))
-            .ok_or(ExecutionControllerFailure::StaleClaim)?;
+            .context(ExecutionControllerFailure::StaleClaim)
+    }
+
+    pub fn check(&self, claim: &ExecutionClaim) -> Result<()> {
+        let slot = self.current_slot(claim)?;
         ensure!(slot.high == *claim, ExecutionControllerFailure::StaleClaim);
         ensure!(slot.active, ExecutionControllerFailure::RecoveryPending);
+        Ok(())
+    }
+
+    pub fn check_generation(&self, claim: &ExecutionClaim) -> Result<()> {
+        let slot = self.current_slot(claim)?;
+        ensure!(
+            claim.same_running_generation(&slot.high),
+            ExecutionControllerFailure::StaleClaim
+        );
+        ensure!(slot.active, ExecutionControllerFailure::Busy);
         Ok(())
     }
 
