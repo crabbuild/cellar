@@ -503,6 +503,12 @@ async fn primitive_kv_public_binding_probe() -> Result<()> {
     primitive_kv::probe("primitive_kv_public_binding_probe").await
 }
 
+/// Check the node's lease-loss refusal separately from positive TTL recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_kv_lease_expiry_probe() -> Result<()> {
+    primitive_kv::probe_lease_expiry("primitive_kv_lease_expiry_probe").await
+}
+
 /// Development-only capacity probe using the runner's separate voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitive_binding_capacity_leader_probe() -> Result<()> {

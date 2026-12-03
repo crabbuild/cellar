@@ -442,6 +442,7 @@ fn application(
         "Unconfirmed",
         "Aggregate",
         "ProofGuard",
+        "PublicLarge",
     ]
     .into_iter()
     .enumerate()
@@ -969,7 +970,15 @@ async fn run(
                 // A publisher can stop after observing corrupt or missing
                 // bytes. Use a fresh fleet for the positive old-cut replay.
                 let original = payload_fault::locate(&cluster).await?;
-                public_ok(&cluster, 0, "PublicLarge").await?;
+                // Seed the independent allocation through the SDK's compound
+                // operation, so the replay starts with both payloads proven.
+                let mut options = bindings::options(sequence, Durability::Quorum)?;
+                options.timeout = Duration::from_secs(20);
+                let duplicate = source
+                    .command(&source.contract("PublicLarge")?, b"null".to_vec(), options)
+                    .await
+                    .context("seed the secondary namespace for older-cut replay")?;
+                ensure!(duplicate.result == b"true");
                 return Box::pin(payload_archive::qualify(&cluster, kv_group, &original)).await;
             }
             let original_payload = if coverage == Coverage::PayloadRecovery {

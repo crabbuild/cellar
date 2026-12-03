@@ -44,6 +44,7 @@ ROOT = coverage.ROOT
 
 TEST = "native_cell_groups_primitives"
 KV_PUBLIC_PROBE = "primitive_kv_public_binding_probe"
+KV_LEASE_EXPIRY_PROBE = "primitive_kv_lease_expiry_probe"
 NODE_STORAGE_PROBE = "primitive_node_storage_probe"
 V8_STORAGE_PROBE = "primitive_v8_storage_probe"
 PYTHON_STORAGE_PROBE = "primitive_python_storage_probe"
@@ -71,6 +72,7 @@ BINDING_CAPACITY_FORWARD_KILLS = {BINDING_CAPACITY_FORWARD_SOURCE: 2, BINDING_CA
 SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
     KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
+    KV_LEASE_EXPIRY_PROBE: "KV probe observed physical lease expiry and preserved the original state",
     **{case: f"{runtime} storage checked writes, independent cells and original results across voters"
        for runtime, case in STORAGE_PROBES.items()},
     GUEST_SQL_PROBE: "guest SQL binding probe checked lost reply, keyed replay, exact child receipt, and distinct RF3 groups",
@@ -216,6 +218,13 @@ def kv_probe(execution):
     require(execution["entry"] == "kv-binding" and execution["scenario"] == "retry",
             "The KV public probe needs a KV retry deployment")
     return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
+
+
+def kv_lease_expiry_probe(execution):
+    require(execution["entry"] == "kv-binding" and execution["scenario"] == "clock",
+            "The KV lease-expiry probe needs a KV clock deployment")
+    return {**execution, "case": KV_LEASE_EXPIRY_PROBE, "diagnostic": True,
+            "deployment": {**execution["deployment"], "lease_expiry_probe": True}}
 
 
 def is_storage_retry(execution, runtime):
@@ -591,6 +600,8 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
                 completion = output if binding_capacity else (directory / "stderr.log").read_text()
                 require(PROBE_COMPLETION[planned["case"]] in completion.splitlines(),
                         "The probe did not exercise its deployment")
+                if planned["case"] == KV_LEASE_EXPIRY_PROBE:
+                    attempt["lease_expiry"] = check_lease_expiry_journal(platform.lease_expiry, directory)
                 attempt["passed"] = True
             except (OSError, ValueError, RunnerError) as error:
                 attempt["error"] = str(error)
@@ -608,6 +619,20 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         write_json(directory / "attempt.json", attempt)
     record_attempt(report, attempt)
     return attempt
+
+
+def check_lease_expiry_journal(expiry, directory):
+    require(expiry is not None, "The runner did not observe a joined lease-expiry fence")
+    process = expiry["process"]
+    journal = coverage.read_journal((directory / "journal.jsonl").read_bytes())
+    steps = (("container", "pause", None, None), ("container", "unpause", None, None),
+             ("container", "die", "exitCode", {str(expiry["exit_code"])}))
+    require(coverage.journal_match(journal, 0, steps, process) is not None,
+            "Docker journal lacks the suspended voter's resume and exit")
+    require(sum(entry[:3] == ("runner-clock", "offset", process)
+                and entry[3].get("before") == "0" and entry[3].get("after") == "-30000"
+                for entry in journal) == 1, "The fenced voter lacks its suspended rewind")
+    return expiry
 
 
 def artifact(report, path):
@@ -716,7 +741,7 @@ def main():
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
-    parser.add_argument("--probe", choices=("kv-public-binding", *STORAGE_OPTIONS, *GUEST_SQL_OPTIONS,
+    parser.add_argument("--probe", choices=("kv-public-binding", "kv-lease-expiry", *STORAGE_OPTIONS, *GUEST_SQL_OPTIONS,
                                           *GUEST_RUNTIME_OPTIONS, "sql-minority", "sql-managed-replacement",
                                           *BINDING_CAPACITY_OPTIONS),
                         help="run: diagnose one selected execution without recording acceptance evidence")
@@ -803,6 +828,9 @@ def main():
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
                 executions = [kv_probe(executions[0])]
+            elif args.probe == "kv-lease-expiry":
+                require(args.platform == "docker", "The KV lease-expiry probe requires Docker")
+                executions = [kv_lease_expiry_probe(executions[0])]
             elif args.probe in BINDING_CAPACITY_OPTIONS:
                 require(args.platform == "development", "The dependent capacity probe requires the development platform")
                 executions = [binding_capacity_probe(executions[0], args.probe)]

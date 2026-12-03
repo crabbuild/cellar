@@ -180,6 +180,7 @@ pub(super) struct Manager {
 
 pub(super) struct Completed {
     pub(super) group: GroupHistory,
+    hint_position: LogIndex,
     cell: Option<CellId>,
     recovery_preference: RecoveryScanPreference,
     interval: u64,
@@ -364,6 +365,12 @@ impl Manager {
             }
             let work = admission.work.take();
             let group = *group;
+            let &(hint_position, _) =
+                self.hints
+                    .get(&group)
+                    .ok_or(CellGroupControllerError::Invalid(
+                        "due effect group has no hint",
+                    ))?;
             let after = self.cells.get(&group).cloned();
             let mut recovery_preference = self
                 .recovery_preference
@@ -391,6 +398,7 @@ impl Manager {
                 .unwrap_or(Err(turn::Error::Invalid("effect adapter panicked")));
                 Completed {
                     group,
+                    hint_position,
                     cell,
                     recovery_preference,
                     interval: registration.options.interval_ms,
@@ -448,9 +456,25 @@ impl Manager {
         self.paused_until = self.paused_until.max(now.saturating_add(interval));
     }
 
+    fn after_completed_turn(&self, completed: &Completed) -> turn::AfterTurn {
+        let next = turn::after_turn(&completed.result);
+        // A follower result describes the hint at admission. Re-registration
+        // can already have observed the new leader's synced apply boundary.
+        if next == turn::AfterTurn::Dequeue
+            && self
+                .hints
+                .get(&completed.group)
+                .is_some_and(|(position, _)| *position > completed.hint_position)
+        {
+            turn::AfterTurn::Continue
+        } else {
+            next
+        }
+    }
+
     pub fn complete(&mut self, completed: Completed, shared: &Shared) {
         let now = shared.domain.mono_ms().unwrap_or(u64::MAX);
-        let next = turn::after_turn(&completed.result);
+        let next = self.after_completed_turn(&completed);
         if completed.cell.is_some()
             && next != turn::AfterTurn::Defer
             && self.hints.contains_key(&completed.group)

@@ -924,6 +924,18 @@ class PlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "diagnostic must not emit evidence"):
             coverage.exact_test(f"{output}cellar_primitive_evidence {json.dumps(marker)}\n", probe["case"], None)
 
+    def test_kv_lease_expiry_probe_uses_a_separate_clock_deployment(self):
+        execution = runner.plan(self.inventory, ["kv-binding"], ["clock"])[0]
+        probe = runner.kv_lease_expiry_probe(execution)
+        self.assertEqual(probe["case"], runner.KV_LEASE_EXPIRY_PROBE)
+        self.assertTrue(probe["diagnostic"])
+        self.assertTrue(probe["deployment"]["lease_expiry_probe"])
+        self.assertTrue(runner.voter_deployment(probe)["clock_control"])
+        self.assertNotIn("lease_expiry_probe", execution["deployment"])
+        self.assertEqual(runner.execution_slots(probe), (3, 3))
+        with self.assertRaisesRegex(lab.RunnerError, "needs a KV clock deployment"):
+            runner.kv_lease_expiry_probe(runner.plan(self.inventory, ["kv-binding"], ["retry"])[0])
+
     def test_binding_capacity_is_opt_in_and_has_only_three_owned_voters(self):
         executions = runner.plan(self.inventory, ["sql-binding"], ["leader"], ["managed"])
         selected = next(plan for plan in executions if plan["name"].endswith("-mmq2"))
@@ -1644,6 +1656,50 @@ class DockerContractTests(unittest.TestCase):
             self.assertEqual(commands[-1], ("network", "connect", "--ip", "10.231.1.10", "isolated", container))
             self.assertEqual(platform.control_voter("kill", 0, container), {"process": container, "exit_code": 137})
             self.assertEqual(commands[-2:], [("kill", "--signal", "KILL", container), ("wait", container)])
+
+    def test_lease_expiry_requires_a_joined_typed_fence_and_the_process_journal(self):
+        container = self.CONTAINER
+        labels = {docker.LABEL: "owned", docker.ROLE: "voter", docker.SLOT: "0"}
+        expiry = {"event": "daemon_node_stopped", "outcome": "fenced", "fence_code": 3,
+                  "reason": "node_lease_expired"}
+        wrong = {**expiry, "reason": "node_lease_mismatch"}
+        started = "2026-04-01T00:00:00.000000000Z"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            guest = MagicMock()
+            platform = docker.Docker(guest, "image", "/guest", root / "private", "managed",
+                                     {"lease_expiry_probe": True}, "owned")
+            platform.voters = [{"slot": 0, "container": container, "plan": {"id": container}}]
+            inspect = f"{container} exited {json.dumps(labels)}"
+            guest.docker.side_effect = [inspect]
+            with self.assertRaisesRegex(lab.RunnerError, "No resumed lease-expiry probe"):
+                platform.control_voter("wait-lease-expired", 0, container)
+            platform.voters[0]["lease_probe_rewound"] = True
+            guest.docker.side_effect = [inspect, started, "1", json.dumps(wrong)]
+            with self.assertRaisesRegex(lab.RunnerError, "exact joined node lease-expiry report"):
+                platform.control_voter("wait-lease-expired", 0, container)
+            guest.docker.side_effect = [inspect, started, "1", "warning\n" + json.dumps(expiry)]
+            self.assertEqual(platform.control_voter("wait-lease-expired", 0, container),
+                             {"process": container, "exit_code": 1})
+            guest.docker.assert_called_with("logs", "--since", started, container, timeout=15)
+            self.assertEqual(platform.lease_expiry["report"], expiry)
+
+            def event(kind, action, **attributes):
+                return json.dumps({"Type": kind, "Action": action, "timeNano": 1,
+                                   "Actor": {"ID": container, "Attributes": attributes}})
+
+            steps = [event("container", "pause"), event("container", "unpause"),
+                     event("container", "die", exitCode="1"),
+                     event("runner-clock", "offset", before="0", after="-30000")]
+            journal = root / "journal.jsonl"
+            journal.write_text("\n".join(steps))
+            self.assertEqual(runner.check_lease_expiry_journal(platform.lease_expiry, root), platform.lease_expiry)
+            journal.write_text("\n".join(steps[1:]))
+            with self.assertRaisesRegex(lab.RunnerError, "resume and exit"):
+                runner.check_lease_expiry_journal(platform.lease_expiry, root)
+            journal.write_text("\n".join(steps[:-1]))
+            with self.assertRaisesRegex(lab.RunnerError, "lacks its suspended rewind"):
+                runner.check_lease_expiry_journal(platform.lease_expiry, root)
 
     def test_suspension_confirms_state_and_cleanup_thaws_a_lost_pause_reply(self):
         container = self.CONTAINER

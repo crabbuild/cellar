@@ -181,11 +181,20 @@ fn finish_receipt(
 fn operation_result(db: &Storage, id: &str, operation: &str) -> Result<Value> {
     let receipt = receipt(db, operation)?
         .ok_or_else(|| error(ErrorCode::NotInitialized, "catalog operation missing"))?;
+    read_operation_result(db, id, operation, &receipt)
+}
+
+fn read_operation_result(
+    db: &Storage,
+    id: &str,
+    operation: &str,
+    receipt: &SqlRow,
+) -> Result<Value> {
     if let Some(SqlValue::Text(result)) = receipt.get("result") {
         return Ok(serde_json::from_str(result)?);
     }
     let row = db
-        .system_sql(
+        .system_sql_read(
             "SELECT * FROM __sys_event_catalog WHERE id=? AND operation=?",
             &[id.into(), operation.into()],
         )?
@@ -231,6 +240,8 @@ async fn retire(context: &Context, body: &Value) -> Result<Value> {
         ));
     }
     if !request.force() {
+        // The broker checks this advisory observation against current state
+        // again when it commits retirement.
         let reply = super::call_authorized(
             context,
             caller.clone(),
@@ -271,16 +282,23 @@ async fn retire(context: &Context, body: &Value) -> Result<Value> {
 
 fn retirement_status(context: &Context, body: &Value) -> Result<Value> {
     let caller = store::authority(context, Action::Administer)?;
+    retirement_status_read(&context.storage()?, &caller, body)
+}
+
+pub(super) fn retirement_status_read(
+    db: &Storage,
+    caller: &Authority,
+    body: &Value,
+) -> Result<Value> {
     let operation = body["operation"]
         .as_str()
         .ok_or_else(|| error(ErrorCode::InvalidRequest, "operation missing"))?;
     store::validate_id(operation)?;
-    let db = context.storage()?;
-    authorize_resource(&db, &caller, Action::Administer)?;
-    let prior = receipt(&db, operation)?
+    authorize_resource(db, caller, Action::Administer)?;
+    let prior = receipt(db, operation)?
         .ok_or_else(|| error(ErrorCode::OperationUnknown, "retirement operation missing"))?;
-    validate_receipt(&prior, &caller, "retire", None)?;
-    operation_result(&db, &caller.resource.id, operation)
+    validate_receipt(&prior, caller, "retire", None)?;
+    read_operation_result(db, &caller.resource.id, operation, &prior)
 }
 
 fn configuration_status(context: &Context) -> Result<Value> {

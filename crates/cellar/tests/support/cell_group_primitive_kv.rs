@@ -20,6 +20,10 @@ use std::time::Duration;
 #[path = "cell_group_primitive_kv_clock.rs"]
 mod clock;
 
+pub(super) async fn probe_lease_expiry(case: &str) -> Result<()> {
+    clock::probe_lease_expiry(case).await
+}
+
 const ENTRY: &str = "kv-binding";
 const TTL: u64 = 600;
 const TEXT: &str = r#"{"title":"durable"}"#;

@@ -566,6 +566,8 @@ fn event_metadata_reader_excludes_clock_lease_and_configuration_mutations() {
     use super::super::native_event_query::is_metadata;
     for method in [
         "__catalogStatus",
+        "__catalogRetirementStatus",
+        "__streamRetirementCheck",
         super::super::native_event_query::CATALOG_READY,
         "__catalogConfigureReceipt",
         "__catalogResolveName",

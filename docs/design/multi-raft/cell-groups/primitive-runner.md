@@ -810,7 +810,9 @@ read and cursor results, including the external stream's length and digest.
 The expanded physical leader run is pending.
 
 The clock driver rewinds all voters after autonomous expiry and reads the
-original key before its captured deadline to prove the row was removed. It
+original key before its captured deadline to check that the value stays
+absent. The committed expiry cutoff can hide expired rows during bounded
+cleanup. The driver
 then writes a new value at the same key and advances all clocks beyond the
 old deadline while the newer value's TTL is still live. Each readback
 records the successor's wall and monotonic clocks immediately before and
@@ -858,8 +860,37 @@ targets 2,500 ms before the earliest recorded original deadline and caps the
 step at 5,500 ms. If the capped step would leave no time before that deadline,
 the test refuses before changing those clocks. The runner keeps the production
 node lease configuration and the original request and enrollment deadlines.
-The readback still has to finish before the captured expiry. A separate
-physical lease-expiry run must demonstrate refusal after authority is lost.
+The readback still has to finish before the captured expiry. The separate
+Docker diagnostic `--probe kv-lease-expiry` uses one KV clock deployment.
+It suspends the KV leader past the unmodified ten-second node lease and
+rewinds its wall clock by thirty seconds before resuming it. A public SDK
+mutation in flight at resume must receive no acknowledgement. The runner
+requires the joined `node_lease_expired` report and the original container's
+pause, resume and exit events. The surviving quorum must keep its logical
+history and serve the original value through SDK, Native HTTP and Axum.
+A second voter checks the original metadata and TTL. The diagnostic emits
+no acceptance marker. At `647a36fae` the probe stopped during setup with zero
+cells in the KV group. It had enrolled the probe group before asking both
+groups to report the target occupancy. At `58b430632` it uses the ordinary
+KV preparation to enroll both groups before selecting the owner. The corrected
+run reached suspension and resume at `58b430632`. The original container
+reported a joined `NodeLeaseExpired` shutdown. Its in-flight request returned
+HTTP 504 with an ambiguous `Runtime(Closed)`, and the probe stopped before
+the surviving-quorum readbacks. The probe now accepts that exact reply as
+unknown and still requires the independent shutdown and surviving-quorum
+checks before reporting a pass.
+
+Both extent/S3 clock attempts at `647a36fae` reached the coordinated rewind.
+The first failed when the Native HTTP read reached SQLite and exhausted its
+original deadline waiting for archive proof. The traced repeat returned the
+original value on the Axum path after rewind. These runs used the aggregate
+applied index, which can advance before the expiry cutoff covers all three
+original writes. Main now checks a committed image for the original keys
+before rewind. The constrained extent/S3 run still needs to verify the
+witness and public archive-backed readbacks within the original bounds.
+Both attempts verified zero cells. The attempt manifests have SHA-256 digests
+`2e3d334eaeeea0fce98cf405214b1512280ae69fb4487d02a9d4a9af72cfa2ca`
+and `d211b6165c0c06457a7a9936435354b0b1ae6b3bb542cfc44fac55315afd3cc1`.
 
 The managed materialized/Quorum `c06bd071b` pilot on a fresh guest root
 completed the three voter clock rewinds to -31,807 ms. The SDK readback
