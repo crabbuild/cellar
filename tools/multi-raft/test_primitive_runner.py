@@ -46,6 +46,16 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(shared, execution["deployment"])
                 self.assertEqual(cell["faults"], ["commit-reply-lost", "same-id-reconciled"])
 
+    def test_queue_retry_opens_physical_controls_and_operator_access(self):
+        executions = runner.plan(self.inventory, ["queue"], ["retry"])
+        self.assertEqual(len(executions), 16)
+        for execution in executions:
+            deployment = runner.voter_deployment(execution)
+            self.assertEqual(deployment["target"], "queue")
+            self.assertTrue(deployment["physical_controls"])
+            self.assertTrue(deployment["operator_credentials"])
+            self.assertNotIn("clock_control", deployment)
+
     def test_identified_kv_retry_has_two_stateless_paths(self):
         executions = runner.plan(self.inventory, ["kv-stateless-identity"], ["retry"])
         self.assertEqual(len(executions), 16)

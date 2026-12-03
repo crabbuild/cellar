@@ -9,6 +9,7 @@ use super::{
     primitive_relay::Relay,
 };
 use anyhow::{ensure, Context as _, Result};
+use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,6 +17,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 #[path = "cell_group_primitive_queue_clock.rs"]
 mod clock;
+#[path = "cell_group_primitive_queue_crash.rs"]
+mod crash;
 
 const SEND: &[&str] = &[
     "cellar::sdk::Context::queue",
@@ -145,6 +148,38 @@ async fn backlog(deployment: &Deployment, slot: usize, binding: &str) -> Result<
     request
         .send(deployment, request.base(deployment, slot))
         .await
+}
+
+async fn peek(
+    deployment: &Deployment,
+    slot: usize,
+    queue: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let reply = deployment
+        .operator()?
+        .call(
+            deployment,
+            slot,
+            &cellar::engine_api::queue_cell_scope(queue),
+            queue,
+            &json!({"op":"peek","limit":limit}),
+        )
+        .await?;
+    Ok(reply["messages"]
+        .as_array()
+        .context("Queue peek rows")?
+        .clone())
+}
+
+fn message_row<'a>(rows: &'a [Value], body: &str) -> Result<&'a Value> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(body);
+    let mut rows = rows.iter().filter(|row| row["bodyBase64"] == encoded);
+    let row = rows
+        .next()
+        .with_context(|| format!("missing Queue body {body}"))?;
+    ensure!(rows.next().is_none(), "duplicate Queue body {body}");
+    Ok(row)
 }
 
 fn count(metrics: &Value) -> Result<f64> {
@@ -502,6 +537,15 @@ impl FamilyDriver for Queue {
         self.records
             .remove(&path)
             .context("missing Queue proof records")
+    }
+
+    fn verify_retry_recovery<'a>(
+        &'a mut self,
+        plan: &'a crate::evidence::Plan,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(crash::exercise(self, plan, deployment, faults))
     }
 
     fn clock<'a>(

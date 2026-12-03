@@ -2,7 +2,7 @@
 
 //! Follow persisted Queue due times and lease generations across voter clocks.
 
-use super::{backlog, count, deliveries_on, DeliveredBatch, Operation, Queue};
+use super::{backlog, count, deliveries_on, message_row, peek, DeliveredBatch, Operation, Queue};
 use crate::{
     evidence::{OutcomeKind, Plan, Platform},
     primitive_driver::{Deployment, Faults, Path, Slot},
@@ -10,7 +10,6 @@ use crate::{
     primitive_leader::{select_leader, view},
 };
 use anyhow::{ensure, Context as _, Result};
-use base64::Engine as _;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -18,33 +17,6 @@ const GROUP: &str = "queue";
 const QUEUE: &str = "primitive-q0";
 const LEASE_BODY: &str = "clock-lease";
 const DELAY_SECONDS: u32 = 45;
-
-async fn peek(deployment: &Deployment, slot: &Slot) -> Result<Vec<Value>> {
-    let body = deployment
-        .operator()?
-        .call(
-            deployment,
-            slot.index,
-            &cellar::engine_api::queue_cell_scope(QUEUE),
-            QUEUE,
-            &json!({"op":"peek","limit":8}),
-        )
-        .await?;
-    Ok(body["messages"]
-        .as_array()
-        .context("Queue peek result")?
-        .clone())
-}
-
-fn row<'a>(rows: &'a [Value], body: &str) -> Result<&'a Value> {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(body);
-    let mut matches = rows.iter().filter(|row| row["bodyBase64"] == encoded);
-    let row = matches
-        .next()
-        .with_context(|| format!("missing Queue body {body}"))?;
-    ensure!(matches.next().is_none(), "duplicate Queue body {body}");
-    Ok(row)
-}
 
 struct Delayed {
     path: Path,
@@ -64,7 +36,7 @@ fn epoch(value: &Value, name: &str) -> Result<i64> {
 impl Delayed {
     fn from_row(path: Path, rows: &[Value]) -> Result<Self> {
         let body = format!("clock-delay/{}", path.name());
-        let row = row(rows, &body)?;
+        let row = message_row(rows, &body)?;
         let enqueued = epoch(&row["enqueuedAt"], "enqueue time")?;
         let due = epoch(&row["visibleAt"], "Queue due time")?;
         ensure!(
@@ -200,8 +172,8 @@ pub(super) async fn exercise(
     send(deployment, old.index, Path::Sdk, LEASE_BODY, None).await?;
     let original = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let rows = peek(deployment, follower).await?;
-            let lease = row(&rows, LEASE_BODY)?;
+            let rows = peek(deployment, follower.index, QUEUE, 8).await?;
+            let lease = message_row(&rows, LEASE_BODY)?;
             if lease["lease"]["active"] == true {
                 let identity = lease["id"].as_str().context("original message ID")?;
                 if held(&deliveries_on(deployment, old.index).await?, identity, 1)?.is_some() {
@@ -213,7 +185,7 @@ pub(super) async fn exercise(
     })
     .await
     .context("original Queue callback never held a committed lease")??;
-    let lease = row(&original, LEASE_BODY)?;
+    let lease = message_row(&original, LEASE_BODY)?;
     let identity = lease["id"].as_str().context("original lease identity")?;
     let expires = epoch(&lease["lease"]["expiresAt"], "absolute lease expiry")?;
     ensure!(lease["lease"]["generation"] == 1 && lease["deliveryAttempts"] == 1);
@@ -237,14 +209,14 @@ pub(super) async fn exercise(
     faults.physical("clock-leader-changed", &[old, successor]);
     lab.action(Action::Resume, follower.index as u64).await?;
     faults.physical("process-resumed", &[follower]);
-    let retained = peek(deployment, old).await?;
-    let current = row(&retained, LEASE_BODY)?;
+    let retained = peek(deployment, old.index, QUEUE, 8).await?;
+    let current = message_row(&retained, LEASE_BODY)?;
     ensure!(
         current["id"] == identity && current["lease"] == lease["lease"],
         "earlier successor clock changed the outstanding lease: {current}"
     );
     for expected in &delayed {
-        let current = row(&retained, &expected.body)?;
+        let current = message_row(&retained, &expected.body)?;
         ensure!(
             current["id"] == expected.id
                 && current["visibleAt"] == expected.due
@@ -289,8 +261,8 @@ pub(super) async fn exercise(
     .await
     .context("Queue lease and delayed work did not recover without traffic")??;
 
-    let active = peek(deployment, follower).await?;
-    let renewed = row(&active, LEASE_BODY)?;
+    let active = peek(deployment, follower.index, QUEUE, 8).await?;
+    let renewed = message_row(&active, LEASE_BODY)?;
     ensure!(
         renewed["id"] == identity
             && renewed["deliveryAttempts"] == 2

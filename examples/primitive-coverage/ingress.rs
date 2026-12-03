@@ -540,7 +540,7 @@ async fn observe_queue(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) 
     }
 }
 
-async fn queue_clock_action(
+async fn queue_observation_action(
     State(ingress): State<Arc<Ingress>>,
     headers: HeaderMap,
     Path(action): Path<String>,
@@ -551,7 +551,7 @@ async fn queue_clock_action(
     let Some(observed) = &ingress.queue else {
         return failure(StatusCode::NOT_FOUND, "Queue target required", false);
     };
-    match observed.clock_action(&action) {
+    match observed.action(&action) {
         Ok(result) => (StatusCode::OK, Json(result)),
         Err(error) => failure(StatusCode::BAD_REQUEST, &error.to_string(), false),
     }
@@ -564,7 +564,7 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
         .route("/observe", get(observe))
         .route("/observe-clock", get(observe_clock))
         .route("/observe-queue", get(observe_queue))
-        .route("/observe-queue/{action}", post(queue_clock_action))
+        .route("/observe-queue/{action}", post(queue_observation_action))
         .route("/observe/{namespace}", get(observe_namespace))
         .route("/membership/{namespace}", get(membership))
         .route("/transfer/{namespace}", post(transfer))

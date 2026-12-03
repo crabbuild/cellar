@@ -335,6 +335,18 @@ successor's acknowledgement. The verifier binds the delivered IDs to their
 ledger rows. Constrained Queue results and the Workflow and cron drivers
 remain open.
 
+The Queue `retry` driver also leases an SDK batch of two messages. The
+callback records an acknowledgement and a retry, then the runner kills
+the source group owner before the callback returns its decisions. The
+successor must autonomously acquire both original messages under the
+next lease generation after their stored expiry. The driver verifies
+that exactly the retried member reaches the broker-owned DLQ under its
+original ID, then restarts the original voter and reads the retained
+source and DLQ state. The verifier ties both SDK ledger records to the
+original members and checks the kill and retained start in the Docker
+journal. The destination's independently committed reply-loss cut still
+needs to be paired with this physical run.
+
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
 | `commit-reply-lost` | An in-process relay forwards the request, then closes the client connection at the first response byte. The commit is verified independently. | Operation identity | None |
