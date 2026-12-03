@@ -344,6 +344,18 @@ class PlanningTests(unittest.TestCase):
             self.assertEqual([cell["configuration"]["path"] for cell in execution["cells"]],
                              ["native", "axum"])
 
+    def test_identified_kv_managed_leader_has_two_stateless_paths_and_a_standby(self):
+        managed = runner.plan(self.inventory, ["kv-stateless-identity"], ["leader"], ["managed"])
+        self.assertEqual(len(managed), 8)
+        for execution in managed:
+            self.assertEqual(execution["case"], "primitives_leader_loss_quorum_refusal_and_restart")
+            self.assertEqual(runner.execution_slots(execution), (4, 3))
+            self.assertEqual([cell["configuration"]["path"] for cell in execution["cells"]],
+                             ["native", "axum"])
+        unmanaged = runner.plan(self.inventory, ["kv-stateless-identity"], ["leader"], ["unmanaged"])
+        with self.assertRaisesRegex(runner.RunnerError, "still needs a fault driver"):
+            runner.execution_slots(unmanaged[0])
+
     def test_ordinary_kv_bindings_and_revision_operator_keep_their_entry_points(self):
         for entry, paths in (("kv-binding", ["sdk", "native", "axum"]),
                              ("kv-operator-revisions", ["admin"])):
@@ -513,14 +525,16 @@ class PlanWriterTests(unittest.TestCase):
                         "events": [{"sequence": 1, "kind": "commit-reply-lost", "subjects": ["op"]},
                                    {"sequence": 2, "kind": "same-id-reconciled", "subjects": ["op"]}]}
         outcome = {"outcome": "observed", "result_sha256": "1" * 64, "state_sha256": "2" * 64, "error_code": None}
+        replay_symbol = "cellar::sdk::sql::Database::batch"
         records = []
         for number, symbol in enumerate(entry["symbols"]):
             row = dict(outcome)
             if symbol in entry["refusals"]:
                 row.update(outcome="refused", error_code=entry["refusals"][symbol])
-            elif number == 0:
+            elif symbol == replay_symbol:
                 row["outcome"] = "committed"
-            records.append({"symbol": symbol, "identity": f"op-{number}", "expected": row, "observed": row,
+            identity = f"op/{symbol}" if symbol == replay_symbol else f"op-{number}"
+            records.append({"symbol": symbol, "identity": identity, "expected": row, "observed": row,
                             "proof": "quorum" if row["outcome"] == "committed" else "none",
                             "duplicate_commits": 0})
         ledger = {**header, "records": records, "payloads": []}

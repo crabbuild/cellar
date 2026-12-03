@@ -22,8 +22,17 @@ MODELS = {
     "ReadAuthority": "ReadAuthority",
     "InvocationSettlement": "InvocationSettlement",
     "ReceiptOwner": "InvocationSettlement",
+    "BindingReservation": "BindingReservation",
 }
 MUTATIONS = {
+    "BindingReservation": {
+        "ArmWithoutReservation": "SequenceRequiresReservation",
+        "IgnoreAbortTurn": "AbortReleasesTentativeSequence",
+        "StalePrepareTurn": "ReservationUsesCurrentTurn",
+        "NewChildIdentity": "AtMostOneBusinessEffect",
+        "InterruptWithoutChild": "TerminalAccountsForOriginalChild",
+        "AllocateSeparateSeal": "SettlementStaysInBudget",
+    },
     "ReceiptOwner": {
         "LateFinal": "UniqueOutcome",
         "InterruptBeforeChild": "TerminalAccountsForChild",
@@ -73,6 +82,11 @@ MUTATIONS = {
     },
 }
 WITNESSES = {
+    "BindingReservation": (
+        "ReservationLossUnreachable", "BusinessLossUnreachable",
+        "ReceiptBudgetSealUnreachable", "ClientBudgetSealUnreachable",
+        "ByteBudgetSealUnreachable", "AbortRaceUnreachable",
+    ),
     "ReceiptOwner": ("FinalRaceUnreachable", "RetryCompletesUnreachable"),
     "FrozenRecovery": ("FrozenRaceUnreachable", "ChildrenRecoveryUnreachable"),
     "CursorCollection": ("HeldPrefixDrainedUnreachable",),
@@ -132,7 +146,8 @@ def run(output, jar, model, case=None, *, fault=None, invariant=None, temporal=N
         passed = result.returncode == 13 and "Temporal properties were violated." in result.stdout
         detail = f"counterexample to {temporal}"
     else:
-        stats = re.search(r"([0-9]+) distinct states found, 0 states left on queue", result.stdout)
+        stats = re.search(r"^[0-9,]+ states generated, ([0-9,]+) distinct states found, "
+                          r"0 states left on queue\.$", result.stdout, re.M)
         passed = (
             result.returncode == 0 and stats is not None
             and "Model checking completed. No error has been found." in result.stdout

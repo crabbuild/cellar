@@ -562,6 +562,15 @@ In each execution, the `retry` faults hit one write per path. The relay drops th
 write's reply after commit. The retry with the same identity returns the original
 result, and the state shows one effect.
 
+For SQL binding, KV binding and identified stateless KV, the runner matches
+each lost reply and replay to the same operation in that path's ledger.
+SQL and SDK KV record the recovered write with its required durability.
+The Native HTTP and Axum KV binding cells also read the original value,
+metadata and expiry through their public adapter on an independent voter.
+Their ledger links that readback to the signed put identity. For a
+`leader` execution, the loss precedes the kill and the replay follows the
+replacement's retained restart.
+
 This slice qualifies only those 48 cells, on the Docker platform. Other
 scenarios, entries and feature modes stay open.
 
@@ -861,6 +870,9 @@ node authority cannot serve.
    The original SQL writes and KV puts reconcile through that voter, and SQL
    resumes the original session bookmark. Constrained Docker runs, unmanaged
    replacement, and the remaining `leader` entries still need qualification.
+   The identified KV entry also selects the managed leader driver for
+   Native HTTP and Axum, sharing the same standby, membership proofs and
+   retained restart. Its first constrained run still needs evidence.
 5. **Remaining scenarios and families**, as their CG-17 packages land.
    The Queue voter provisions the SDK probe, source broker and dead-letter
    broker as separate RF3 namespaces. The broker schemas bind the consumer

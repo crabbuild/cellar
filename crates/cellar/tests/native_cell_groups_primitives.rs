@@ -441,6 +441,7 @@ async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
             Box::new(primitive_sql::SqlBinding::default()),
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_kv_operator::KvOperator::default()),
+            Box::new(primitive_kv_identity::KvIdentity::default()),
         ],
     )
     .await

@@ -54,6 +54,7 @@ PROBE_COMPLETION = {
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
+MANAGED_LEADER_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
 # The deployment axes every cell of an execution shares, plus the batched
 # entry, minimum and occupancy of the default batching.
 SHARED = ("backend", "feature", "image", "namespace", "minimum", "occupancy", "provider")
@@ -200,7 +201,7 @@ def execution_slots(planned):
         return initial, initial
     managed_leader = (planned["scenario"] == "leader"
                       and planned["deployment"]["namespace"] == "managed"
-                      and planned["entry"] in {"sql-binding", "kv-binding", "kv-operator-revisions"})
+                      and planned["entry"] in MANAGED_LEADER_ENTRIES)
     require(slots == initial or managed_leader or (planned.get("diagnostic") and planned["case"] == SQL_REPLACEMENT_PROBE),
             f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
     return slots, initial
@@ -346,7 +347,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     diagnostic = planned.get("diagnostic", False)
     entry, scenario = planned["entry"], planned["scenario"]
     retry = scenario == "retry" and entry in {"sql-binding", "kv-binding", "kv-stateless-identity", "queue"}
-    leader = scenario == "leader" and slots == 4 and entry in {"sql-binding", "kv-binding", "kv-operator-revisions"}
+    leader = scenario == "leader" and slots == 4 and entry in MANAGED_LEADER_ENTRIES
     clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
     require(diagnostic or retry or leader or clock, f"No deployed driver for {planned['name']}")
     ident = platform.ident
