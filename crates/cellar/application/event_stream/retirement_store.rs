@@ -222,7 +222,7 @@ pub(crate) fn cleanup(db: &Storage, now: i64) -> Result<()> {
             let mut remaining_bytes=i64::try_from(limits.sweep_bytes.min(4<<20))?;
             let mut deleted=0usize;
             'tables: for (table,key,size) in [
-                ("__sys_stream_producers","lane","length(CAST(lane AS BLOB))+length(CAST(source AS BLOB))+length(CAST(incarnation AS BLOB))+length(CAST(principal AS BLOB))+length(CAST(grant_id AS BLOB))+32"),
+                ("__sys_stream_producers","lane","length(CAST(lane AS BLOB))+length(CAST(source AS BLOB))+length(CAST(incarnation AS BLOB))+length(CAST(principal AS BLOB))+length(CAST(grant_id AS BLOB))+40"),
                 ("__sys_stream_leases","subscription","length(CAST(subscription AS BLOB))+length(CAST(token AS BLOB))+length(CAST(fetch_id AS BLOB))+48"),
                 ("__sys_stream_ack_receipts","subscription","length(CAST(subscription AS BLOB))+length(CAST(receipt AS BLOB))"),
                 ("__sys_stream_subscriptions","id","length(CAST(id AS BLOB))+length(CAST(name AS BLOB))+length(CAST(generation AS BLOB))+length(CAST(start AS BLOB))+length(CAST(state AS BLOB))+48"),

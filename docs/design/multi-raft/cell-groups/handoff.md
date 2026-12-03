@@ -922,7 +922,11 @@ and repeat both RustFS startup paths within their original deadlines.
    selected retained interval is missing a record, including an absent
    suffix before the advertised tail. Pruning also refuses a missing
    offset in its bounded eligible prefix and preserves the retention
-   floor and counters. The focused library run at
+   floor and counters. A per-producer pruning watermark now commits with
+   the deletion. Append replay requires byte-identical retained events
+   and refuses missing bytes unless that lane's sequence was pruned.
+   Older development broker images lack the watermark and refuse the
+   new broker contract. The focused library run at
    `f415cb563` passed all 20 selected EventStream and Queue tests.
    The same binary passed all 106 family unit tests on a rerun. The first
    broad run stopped when the broker admission test exceeded its deadline.

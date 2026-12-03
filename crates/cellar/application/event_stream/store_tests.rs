@@ -88,6 +88,7 @@ async fn run_case(
         db.tx(|tx| {
             tx.system_sql("INSERT INTO __sys_stream(singleton,definition,revision,lifecycle,next_offset,earliest_offset,bytes,rows,logical_ms,config_operation,config_digest,config_principal,config_grant,byte_position) VALUES(1,?,1,'active',3,1,2,2,0,'operation','digest','shop','owner',2)",&[serde_json::to_string(&definition)?.into()])?;
             tx.system_sql("INSERT INTO __sys_stream_subscriptions(id,name,generation,start,checkpoint,required) VALUES('00000000000000000000000000000002','projection','00000000000000000000000000000003','\"earliest\"',0,1)",&[])?;
+            tx.system_sql("INSERT INTO __sys_stream_producers(lane,source,incarnation,principal,grant_id,accepted_through) VALUES('lane','source','incarnation','shop','owner',2)", &[])?;
             for offset in 1..=2 {
                 tx.system_sql("INSERT INTO __sys_stream_events(offset,lane,sequence,envelope,size,append_ms,byte_position) VALUES(?,'lane',?,?,1,100,?)",
                     &[offset.into(),offset.into(),SqlValue::Blob(vec![b'a']),offset.into()])?;
@@ -895,6 +896,89 @@ async fn retention_refuses_missing_offsets_without_advancing_the_floor() -> Resu
 }
 
 #[tokio::test]
+async fn producer_replay_requires_bytes_until_pruning_commits() -> Result<()> {
+    run_case(|db, definition| {
+        db.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=2", &[])?;
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Append;
+        caller.source = Some("source".into());
+        let event = |sequence, bytes| {
+            (
+                Envelope {
+                    id: format!("v1:lane:{sequence}"),
+                    lane: "lane".into(),
+                    sequence,
+                    source: "source".into(),
+                    source_incarnation: "incarnation".into(),
+                    family: definition.resource.family.clone(),
+                    version: 1,
+                    key: "order".into(),
+                    created_at_ms: 100,
+                    payload: json!({"sequence":sequence}),
+                },
+                vec![bytes],
+            )
+        };
+        let attempt = |batch: &[_]| {
+            append_records(
+                &db,
+                &definition,
+                &caller,
+                "lane",
+                batch,
+                crate::application::limits::current().events,
+            )
+        };
+        let assert_refusal = |batch: &[_], code| {
+            let error = attempt(batch).unwrap_err();
+            assert_eq!(error.downcast_ref::<DeliveryError>().unwrap().code, code);
+        };
+        let producer = || -> Result<(i64, i64)> {
+            let row = db
+                .system_sql("SELECT * FROM __sys_stream_producers", &[])?
+                .remove(0);
+            Ok((
+                number(&row, "accepted_through")?,
+                number(&row, "pruned_through")?,
+            ))
+        };
+
+        assert_eq!(attempt(&[event(1, b'a')])?.1, 1);
+        assert_refusal(&[event(1, b'b')], ErrorCode::ConfigConflict);
+        let rolled_back: Result<()> = db.tx(|tx| {
+            assert!(sweep(tx, &definition, 1500, 0, 0)?);
+            anyhow::bail!("roll back the retention turn")
+        });
+        assert_eq!(
+            rolled_back.unwrap_err().to_string(),
+            "roll back the retention turn"
+        );
+        assert_eq!(producer()?, (2, 0));
+        assert_refusal(&[event(1, b'b')], ErrorCode::ConfigConflict);
+
+        assert!(db.tx(|tx| sweep(tx, &definition, 1500, 0, 0))?);
+        assert_eq!(producer()?, (2, 1));
+        assert_eq!(attempt(&[event(1, b'b'), event(2, b'a')])?.1, 2);
+        assert_refusal(&[event(2, b'b')], ErrorCode::ConfigConflict);
+
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=2", &[])?;
+        assert_refusal(&[event(2, b'a')], ErrorCode::UnsupportedProtocol);
+        assert_refusal(
+            &[event(2, b'a'), event(3, b'c')],
+            ErrorCode::UnsupportedProtocol,
+        );
+        assert_eq!(producer()?, (2, 1));
+        let (_, row) = load(&db)?;
+        assert_eq!(number(&row, "next_offset")?, 3);
+        assert!(db
+            .system_sql("SELECT offset FROM __sys_stream_events", &[])?
+            .is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn live_lease_schedules_only_expiry_then_expired_lease_cleanup_unblocks_age() -> Result<()> {
     run_case(|db,mut definition| {
         definition.retention=Retention::Bounded;
@@ -946,11 +1030,6 @@ async fn capacity_refusal_commits_only_a_bounded_eligible_prefix() -> Result<()>
                 "INSERT INTO __sys_stream_leases
                  VALUES('optional-id',1,'token','fetch',1,2,?,?)",
                 &[now.into(), (now + 60_000).into()],
-            )?;
-            tx.system_sql(
-                "INSERT INTO __sys_stream_producers(lane,source,incarnation,principal,grant_id,accepted_through)
-                 VALUES('lane','source','incarnation','shop','owner',2)",
-                &[],
             )?;
             Ok(())
         })?;

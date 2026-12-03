@@ -191,6 +191,7 @@ pub(in crate::application) fn event_service(
         identity.update(b"cellar-raft-event-catalog-enrollment-1");
     } else {
         identity.update(b"cellar-raft-event-broker-enrollment-1");
+        identity.update(events::BROKER_SCHEMA.as_bytes());
     }
     identity.update(
         serde_json::to_vec(definitions)

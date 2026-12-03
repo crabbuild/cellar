@@ -558,6 +558,7 @@ pub(crate) fn sweep(
     }
     if rows > 0 {
         let new_earliest = earliest + rows;
+        advance_pruned_producers(db, earliest, new_earliest)?;
         db.system_sql(
             "DELETE FROM __sys_stream_events WHERE offset>=? AND offset<?",
             &[earliest.into(), new_earliest.into()],
@@ -570,6 +571,36 @@ pub(crate) fn sweep(
             &[new_earliest.into()])?;
     }
     Ok(rows > 0)
+}
+
+// The caller's sweep transaction owns the producer watermarks, event deletion,
+// and stream counters. Each lane must give up exactly its next sequence prefix.
+fn advance_pruned_producers(db: &Storage, first: i64, end: i64) -> Result<()> {
+    let bounds = [first.into(), end.into()];
+    let lanes = db.system_sql(
+        "SELECT count(DISTINCT lane) AS lanes FROM __sys_stream_events WHERE offset>=? AND offset<?",
+        &bounds,
+    )?;
+    let advanced = db.system_sql(
+        "UPDATE __sys_stream_producers AS producer SET pruned_through=removed.last_sequence
+         FROM (
+             SELECT lane,min(sequence) AS first_sequence,max(sequence) AS last_sequence,
+                    count(*) AS records
+             FROM __sys_stream_events WHERE offset>=? AND offset<? GROUP BY lane
+         ) AS removed
+         WHERE producer.lane=removed.lane AND producer.pruned_through=removed.first_sequence-1
+           AND removed.last_sequence-producer.pruned_through=removed.records
+           AND removed.last_sequence<=producer.accepted_through
+         RETURNING lane",
+        &bounds,
+    )?;
+    if advanced.len() != usize::try_from(number(&lanes[0], "lanes")?)? {
+        return Err(error(
+            ErrorCode::UnsupportedProtocol,
+            "stream retention interval conflicts with an accepted producer prefix",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn schedule(db: &Storage, definition: &Definition) -> Result<()> {
@@ -757,10 +788,26 @@ fn append_records(
             let count=tx.system_sql("SELECT count(*) AS n FROM __sys_stream_producers",&[])?;
             if number(&count[0],"n")?>=i64::try_from(limits.max_producer_lanes)? { return Err(error(ErrorCode::ProducerLimit,"stream producer metadata is full")); }
         }
-        for (envelope,raw) in decoded.iter().take(plan.skip) {
-            let prior=tx.system_sql("SELECT envelope FROM __sys_stream_events WHERE lane=? AND sequence=?",&[lane.into(),envelope.sequence.into()])?;
-            if prior.first().is_some_and(|row|row.get("envelope")!=Some(&SqlValue::Blob(raw.clone()))) {
-                return Err(error(ErrorCode::ConfigConflict,"retained event identity has different bytes"));
+        let pruned = producers.first()
+            .map(|producer| number(producer, "pruned_through"))
+            .transpose()?
+            .unwrap_or(0);
+        for (envelope, raw) in decoded.iter().take(plan.skip) {
+            if envelope.sequence <= pruned {
+                continue;
+            }
+            let prior = tx.system_sql(
+                "SELECT envelope FROM __sys_stream_events WHERE lane=? AND sequence=?",
+                &[lane.into(), envelope.sequence.into()],
+            )?;
+            let Some(SqlValue::Blob(bytes)) = prior.first().and_then(|row| row.get("envelope")) else {
+                return Err(error(
+                    ErrorCode::UnsupportedProtocol,
+                    "accepted event bytes are missing from the retained producer prefix",
+                ));
+            };
+            if bytes != raw {
+                return Err(error(ErrorCode::ConfigConflict, "retained event identity has different bytes"));
             }
         }
         let count=i64::try_from(decoded.len()-plan.skip)?;
