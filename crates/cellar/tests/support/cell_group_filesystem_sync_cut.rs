@@ -54,11 +54,7 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
-    async fn settled(
-        &self,
-        source: &RaftCellHandle,
-        expected: &CommandFailure,
-    ) -> Result<CellReceiptResponse> {
+    async fn settled(&self, source: &RaftCellHandle, expected: &CommandFailure) -> Result<()> {
         let request = CellReceiptRequest {
             id: self.options.id,
             input: INPUT.to_vec(),
@@ -67,26 +63,28 @@ impl Receipt {
         };
         let deadline = cellar::asyncrt::mono_ms() + 60_000;
         loop {
-            match source.receipt(request.clone(), TIMEOUT).await {
-                Ok(receipt) if receipt.receipt().is_some() => {
-                    ensure!(
-                        receipt.interruption().as_ref() == Some(expected)
-                            && receipt.durability() == self.options.durability
-                            && receipt.command() == self.options.id
-                            && &receipt.observation().version.history == source.history(),
-                        "filesystem receipt changed the committed checkpoint"
-                    );
-                    return Ok(receipt);
-                }
-                Ok(_) => ensure!(
-                    cellar::asyncrt::mono_ms() < deadline,
-                    "filesystem checkpoint receipt remained absent"
-                ),
-                Err(error) => ensure!(
-                    cellar::asyncrt::mono_ms() < deadline,
-                    "filesystem checkpoint receipt did not settle: {error}"
-                ),
+            let error = source
+                .receipt(request.clone(), TIMEOUT)
+                .await
+                .err()
+                .context("interrupted filesystem command returned a successful receipt")?;
+            if error.refusal() == Some(expected) {
+                return Ok(());
             }
+            ensure!(
+                matches!(
+                    error.as_ref(),
+                    CellDispatchError::Execution(ExecutionError::Uncertain)
+                ) || matches!(
+                    error.refusal(),
+                    Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
+                ),
+                "unexpected filesystem receipt failure: {error}"
+            );
+            ensure!(
+                cellar::asyncrt::mono_ms() < deadline,
+                "filesystem checkpoint receipt did not settle: {error}"
+            );
             cellar::asyncrt::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -102,7 +100,7 @@ impl Receipt {
             command: self.options.id,
             checkpoints: 1,
         };
-        let receipt = self.settled(&source, &expected).await?;
+        self.settled(&source, &expected).await?;
         let repeated = source
             .command(
                 &source.contract(METHOD)?,
@@ -118,6 +116,18 @@ impl Receipt {
                 && repeated.cause.refusal() == Some(&expected),
             "filesystem invocation did not preserve its original interruption: {repeated}"
         );
+        let confirmed = source
+            .query(
+                ProposalId::new([206; 16])?,
+                &source.contract("SyncState")?,
+                vec![],
+                QueryOptions::default(),
+            )
+            .await?;
+        ensure!(
+            &confirmed.version.history == source.history() && confirmed.result == BYTES,
+            "quorum did not preserve the interrupted file or business checkpoint"
+        );
         let follower = &cluster.hosts[(leader + 1) % cluster.hosts.len()];
         let observer = follower.cell(history.clone())?;
         let result = observer
@@ -126,7 +136,7 @@ impl Receipt {
                 &observer.contract("SyncState")?,
                 vec![],
                 QueryOptions {
-                    consistency: QueryConsistency::AtLeast(receipt.token().clone()),
+                    consistency: QueryConsistency::AtLeast(confirmed.version_token),
                     routing: QueryRouting::Local,
                     ..Default::default()
                 },
