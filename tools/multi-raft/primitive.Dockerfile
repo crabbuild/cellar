@@ -70,6 +70,41 @@ RUN mkdir -p /opt/cellar/primitive-node/app
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/cellar-primitive-node-storage"]
 
+FROM node-runtime AS v8-bundle
+WORKDIR /src
+COPY --from=sources /src/tools/javascript ./tools/javascript
+COPY --from=sources /src/examples/primitive-guest-storage ./examples/primitive-guest-storage
+COPY --from=sources /src/packages/cellar-sdk ./packages/cellar-sdk
+RUN find tools/javascript examples/primitive-guest-storage packages/cellar-sdk \
+    \( -type f -o -type l \) -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > /v8-source.sha256 && \
+    npm ci --prefix tools/javascript --ignore-scripts --no-audit --no-fund && \
+    npm ci --prefix examples/primitive-guest-storage --ignore-scripts --no-audit --no-fund && \
+    npm run --prefix examples/primitive-guest-storage build
+
+FROM sources AS v8-build
+COPY --from=v8-bundle /src/examples/primitive-guest-storage/app.bundle.js \
+    /src/examples/primitive-guest-storage/app.bundle.js.json /v8-source.sha256 /out/v8-package/
+RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
+    bundle_sha256=$(sha256sum /out/v8-package/app.bundle.js | cut -d ' ' -f 1) && \
+    CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$bundle_sha256" cargo build -j "${BUILD_JOBS}" --locked \
+        -p cellar-javascript --features embed --example cellar-primitive-v8-storage && \
+    cp target/debug/cellar target/debug/examples/cellar-primitive-v8-storage /out/ && \
+    install -m 755 tools/multi-raft/primitive_node_storage_test.sh /out/primitive_node_storage_test && \
+    cp /primitive-source.sha256 /out/
+
+FROM debian:bookworm-slim AS primitive-v8
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+COPY --from=v8-build /out/ /usr/local/bin/
+COPY LICENSE NOTICE /usr/share/doc/cellar/
+RUN mkdir -p /opt/cellar/primitive-v8/app
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/cellar-primitive-v8-storage"]
+
 FROM debian:bookworm-slim
 ARG SOURCE_REVISION=unspecified
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}

@@ -96,6 +96,13 @@ NODE_STORAGE_FILES = {
     "node_modules/@cellar/sdk/index.js": "packages/cellar-sdk/index.js",
     "node_modules/@cellar/sdk/package.json": "packages/cellar-sdk/package.json",
 }
+V8_STORAGE_FILES = frozenset({"app.bundle.js", "app.bundle.js.json", "v8-source.sha256"})
+V8_STORAGE_SOURCE_PREFIXES = ("examples/primitive-guest-storage/", "packages/cellar-sdk/", "tools/javascript/")
+V8_STORAGE_INPUTS = {
+    "../../packages/cellar-sdk/index.js": "packages/cellar-sdk/index.js",
+    "app.mjs": "examples/primitive-guest-storage/app.mjs",
+}
+V8_STORAGE_LOCK = "examples/primitive-guest-storage/package-lock.json"
 MAX_PACKAGE_BYTES = 1024 * 1024
 
 # The compiled export audit. Rustdoc JSON is unstable; the pinned toolchain's
@@ -170,9 +177,13 @@ def sha(data):
 
 def pack_node_storage(files):
     """Encode the runtime files in a reproducible, regular-file-only tar."""
-    require(set(files) == set(NODE_STORAGE_FILES), "Unexpected Node storage package members")
+    return pack_storage(files, NODE_STORAGE_FILES, "Node")
+
+
+def pack_storage(files, expected, runtime):
+    require(set(files) == set(expected), f"Unexpected {runtime} storage package members")
     require(sum(len(data) for data in files.values()) <= MAX_PACKAGE_BYTES,
-            "Node storage package exceeds its size bound")
+            f"{runtime} storage package exceeds its size bound")
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as package:
         for name, data in sorted(files.items()):
@@ -180,31 +191,57 @@ def pack_node_storage(files):
             member.size, member.mode = len(data), 0o644
             package.addfile(member, io.BytesIO(data))
     archive = output.getvalue()
-    require(len(archive) <= MAX_PACKAGE_BYTES, "Node storage package exceeds its size bound")
+    require(len(archive) <= MAX_PACKAGE_BYTES, f"{runtime} storage package exceeds its size bound")
     return archive
+
+
+def unpack_storage(data, expected, runtime):
+    require(0 < len(data) <= MAX_PACKAGE_BYTES, f"{runtime} storage package exceeds its size bound")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            members = archive.getmembers()
+            require([member.name for member in members] == sorted(expected),
+                    f"Unexpected or duplicate {runtime} storage package member")
+            files = {}
+            for member in members:
+                require(member.isfile() and 0 < member.size <= MAX_PACKAGE_BYTES,
+                        f"Expected a bounded regular package member at {member.name}")
+                files[member.name] = archive.extractfile(member).read()
+    except tarfile.TarError as error:
+        raise CoverageError(f"Invalid {runtime} storage package archive") from error
+    require(data == pack_storage(files, expected, runtime), f"Noncanonical {runtime} storage package archive")
+    return files
 
 
 def verify_node_storage(data, source_inputs):
     """Check the archive and every member against verified source-input digests."""
-    require(0 < len(data) <= MAX_PACKAGE_BYTES, "Node storage package exceeds its size bound")
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
-            members = archive.getmembers()
-            require([member.name for member in members] == sorted(NODE_STORAGE_FILES),
-                    "Unexpected or duplicate Node storage package member")
-            files = {}
-            for member in members:
-                name = member.name
-                source = NODE_STORAGE_FILES[name]
-                require(member.isfile() and 0 < member.size <= MAX_PACKAGE_BYTES,
-                        f"Expected a bounded regular package member at {name}")
-                contents = archive.extractfile(member).read()
-                require(sha(contents) == source_inputs.get(source),
-                        f"Node storage package differs from committed source at {source}")
-                files[name] = contents
-    except tarfile.TarError as error:
-        raise CoverageError("Invalid Node storage package archive") from error
-    require(data == pack_node_storage(files), "Noncanonical Node storage package archive")
+    files = unpack_storage(data, NODE_STORAGE_FILES, "Node")
+    for name, source in NODE_STORAGE_FILES.items():
+        require(sha(files[name]) == source_inputs.get(source),
+                f"Node storage package differs from committed source at {source}")
+    return files
+
+
+def verify_v8_storage(data, source_inputs):
+    """Check the image-built bundle's bytes and locked inputs against its build inventory."""
+    files = unpack_storage(data, V8_STORAGE_FILES, "V8")
+    sources = sorted((path, digest) for path, digest in source_inputs.items()
+                     if path.startswith(V8_STORAGE_SOURCE_PREFIXES))
+    expected = "".join(f"{digest}  {path}\n" for path, digest in sources).encode()
+    require(files["v8-source.sha256"] == expected, "The V8 build inputs differ from committed source")
+    inventory = read_json(files["app.bundle.js.json"])
+    fields(inventory, "format engine profile bundle_sha256 package_lock_sha256 inputs", "V8 bundle inventory")
+    require(type(inventory["format"]) is int and inventory["format"] == 1
+            and inventory["engine"] == "v8@152.2.0" and inventory["profile"] == "cellar-buffered-v1",
+            "Unexpected V8 bundle engine or profile")
+    require(inventory["inputs"] == sorted(V8_STORAGE_INPUTS)
+            and all(matches(source_inputs.get(path), SHA) for path in V8_STORAGE_INPUTS.values()),
+            "The V8 bundle inputs differ from committed source")
+    require(matches(source_inputs.get(V8_STORAGE_LOCK), SHA)
+            and inventory["package_lock_sha256"] == source_inputs[V8_STORAGE_LOCK],
+            "The V8 bundle package lock differs from committed source")
+    require(inventory["bundle_sha256"] == sha(files["app.bundle.js"]),
+            "The V8 bundle SHA-256 differs from its build inventory")
     return files
 
 

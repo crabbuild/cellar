@@ -104,8 +104,8 @@ CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$(shasum -a 256 "$bundle" | cut -d ' ' -f 1)"
 Use the same unmanaged configuration, `provision` command and voter startup
 as the Node example. Point `CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE` at the bundle
 on each voter, including when provisioning. The executable verifies the bytes
-against its compiled-in digest before starting V8. The physical runner still
-needs a source-linked V8 package and a driver before it can run this voter.
+against its compiled-in digest before starting V8. The Docker diagnostic below
+builds and stages this bundle from the committed sources.
 
 ### Packaged CPython voter
 
@@ -159,9 +159,30 @@ python3 tools/multi-raft/primitive_runner.py run --platform docker \
   --report /absolute/report --private /absolute/private
 ```
 
-The probe checks one unmanaged group on three constrained voters. It exercises
+For V8, build the `primitive-v8` target and use `--probe v8-storage` with its
+immutable image ID and a fresh report. The image builds the bundle from the
+locked JavaScript tools and pins the resulting SHA-256 in its voter. The runner
+checks the image revision, the bundle's build inputs and bytes, and the running
+voter and mounted bundle digests. It keeps the bundle as a separate application
+artifact and mounts those same bytes read-only for provisioning and voting.
+
+```sh
+revision=$(git rev-parse HEAD)
+git archive "$revision" | docker --context colima-cellar-multi-raft-p build \
+  --target primitive-v8 --build-arg "SOURCE_REVISION=$revision" \
+  -f tools/multi-raft/primitive.Dockerfile -t cellar-primitive-v8-storage:run -
+image=$(docker --context colima-cellar-multi-raft-p image inspect --format '{{.Id}}' \
+  cellar-primitive-v8-storage:run)
+python3 tools/multi-raft/primitive_runner.py run --platform docker \
+  --entry javascript-cell-storage --scenario retry \
+  --only javascript-cell-storage-retry-umq1 --probe v8-storage --image "$image" \
+  --colima-profile cellar-multi-raft-p --colima-home /absolute/colima-home \
+  --report /absolute/v8-report --private /absolute/v8-private
+```
+
+Each probe checks one unmanaged group on three constrained voters. It exercises
 SDK storage and original operation-ID replay through each voter's public
 listener, then checks that the voters exit cleanly. The retry deployment
 provides the layout for this diagnostic. Formal evidence still requires a
-two-group driver with a committed response lost under a Docker fault. V8 and
-CPython staging remain pending.
+two-group driver with a committed response lost under a Docker fault. CPython
+staging remains pending.
