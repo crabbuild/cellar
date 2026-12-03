@@ -3,6 +3,7 @@
 //! Receipt admission and one atomic business/receipt transaction for both owners.
 
 use super::*;
+use crate::raft::source_receipt_bank;
 
 #[cfg(test)]
 #[path = "command_tests.rs"]
@@ -32,10 +33,23 @@ pub(super) fn prepare(
     // An owner transition exchanges a reservation for its receipt. The final
     // check sees both changes in the same transaction, including stale work.
     let operation = attempt.request.operation.as_str();
-    let reserved = invocation_owner == Some(attempt.request.id.client)
-        && (operation == receipts::SETTLE_INVOCATION
-            || crate::storage::raft_binding_recovery::uses_reserved_receipt(operation));
-    prepare_new(connection, limits, cursor, attempt, allow_new, reserved)
+    let scoped = invocation_owner == Some(attempt.request.id.client);
+    let source = scoped && crate::storage::raft_binding_recovery::uses_reserved_receipt(operation);
+    let funded = source && source_receipt_bank::funded(connection, attempt.request.id)?;
+    if source
+        && !funded
+        && crate::storage::raft_binding_recovery::reserved_slots(connection).map_err(storage)? != 0
+    {
+        return Err(receipts::corrupt());
+    }
+    let slots = if funded {
+        SlotUse::FundedRecovery
+    } else if scoped && operation == receipts::SETTLE_INVOCATION {
+        SlotUse::Reserved
+    } else {
+        SlotUse::New
+    };
+    prepare_new(connection, limits, cursor, attempt, allow_new, slots)
 }
 
 pub(super) fn prepare_reserved_binding(
@@ -49,7 +63,21 @@ pub(super) fn prepare_reserved_binding(
     if receipts::preflight_binding_rpc(connection, &attempt.request, source_claim, &limits)? {
         return Ok(Admission::Duplicate);
     }
-    prepare_new(connection, limits, cursor, attempt, allow_new, true)
+    prepare_new(
+        connection,
+        limits,
+        cursor,
+        attempt,
+        allow_new,
+        SlotUse::Reserved,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotUse {
+    New,
+    Reserved,
+    FundedRecovery,
 }
 
 fn prepare_new(
@@ -58,12 +86,12 @@ fn prepare_new(
     cursor: &mut Option<ClientId>,
     attempt: &CommandAttempt,
     allow_new: bool,
-    reserved: bool,
+    slots: SlotUse,
 ) -> Result<Admission, ExecutionError> {
     let count = receipts::occupied_slots(connection)?;
     let ceiling = limits.max_retained_receipts;
     let maintenance = match limits.receipt_maintenance {
-        Some(limits) if count >= ceiling - ceiling / 4 => {
+        Some(limits) if slots != SlotUse::FundedRecovery && count >= ceiling - ceiling / 4 => {
             let plan = crate::raft::receipt_maintenance::plan(
                 connection,
                 attempt.inputs.now_unix_millis,
@@ -80,7 +108,7 @@ fn prepare_new(
         .map_or(0, |plan| plan.reclaimed_slots());
     if count
         .checked_sub(removed)
-        .and_then(|count| count.checked_add(usize::from(!reserved)))
+        .and_then(|count| count.checked_add(usize::from(slots == SlotUse::New)))
         .is_none_or(|count| count > ceiling)
     {
         return Err(ExecutionError::Refused(CommandFailure::Overloaded));
@@ -108,13 +136,14 @@ pub(super) fn apply(
     limits: ExecutionLimits,
     attempt: &CommandAttempt,
     maintenance: Option<crate::raft::receipt_maintenance::Plan>,
+    invocation_owner: Option<ClientId>,
     command: impl FnOnce(&CommandTransaction<'_>) -> anyhow::Result<Vec<u8>>,
 ) -> Result<(), ExecutionError> {
     database
         .transaction(attempt.inputs, |transaction| {
             maintain(attempt, maintenance, transaction)?;
             let result = command(transaction)?;
-            record(limits, attempt, result, transaction)
+            record(limits, attempt, result, transaction, invocation_owner)
         })
         .map_err(private_failure)?;
     Ok(())
@@ -138,23 +167,43 @@ pub(super) fn record(
     attempt: &CommandAttempt,
     result: Vec<u8>,
     transaction: &CommandTransaction<'_>,
+    invocation_owner: Option<ClientId>,
 ) -> anyhow::Result<()> {
     if result.len() > limits.max_result_bytes {
         return Err(anyhow::Error::new(CommandFailure::Overloaded));
     }
     let connection = transaction.framework()?;
-    receipts::record(&connection, &attempt.request, result)?;
-    check_capacity(limits, &connection)
+    if let Some(id) = transaction.binding_receipt_pin() {
+        anyhow::ensure!(id == attempt.request.id, CommandFailure::CorruptState);
+        receipts::record_pinned_binding_recovery(&connection, &attempt.request, result)?;
+    } else {
+        receipts::record(&connection, &attempt.request, result)?;
+    }
+    finish(limits, &connection, invocation_owner)
 }
 
-pub(super) fn check_capacity(
+/// A command may have pruned the last unfinished receipt during admission.
+/// Keep its reserved floor until all writes in this transaction are complete.
+pub(super) fn finish(
     limits: ExecutionLimits,
     connection: &rusqlite::Connection,
+    invocation_owner: Option<ClientId>,
 ) -> anyhow::Result<()> {
+    let binding_slots = crate::storage::raft_binding_recovery::reserved_slots(connection)?;
+    // Only the shared cell executor can derive the exact source owner and
+    // preserve its funding at each committed checkpoint.
     anyhow::ensure!(
-        receipts::occupied_slots(connection)? <= limits.max_retained_receipts,
+        binding_slots == 0 || invocation_owner.is_some(),
+        CommandFailure::UnsupportedCapability
+    );
+    anyhow::ensure!(
+        receipts::occupied_with_bindings(connection, binding_slots)?
+            <= limits.max_retained_receipts,
         CommandFailure::Overloaded
     );
+    if let Some(owner) = invocation_owner {
+        receipts::reconcile_source_recovery(connection, owner, binding_slots)?;
+    }
     if limits.receipt_reserve_bytes != 0 {
         let usage = crate::storage::CommandDatabase::capacity(connection, limits.max_image_bytes)?;
         limits

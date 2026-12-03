@@ -57,11 +57,12 @@ Each session opens with one controller mutation of kind `Execute`. Opening calls
 are `exec`, `Port::connect`, `connect_websocket` and `upgrade_websocket`. The
 mutation uses the invocation's next automatic operation ID from
 `ExecutionGrant::next_operation`. That 16-byte ID hashes the resource key, the
-source client and sequence, and an invocation-wide ordinal. The operation keeps
-the invocation's original deadline. Its completed receipt names the session,
-which the provider derives from the resource key and the operation ID. A
-same-ID retry or receipt lookup returns that session. It never starts a second
-process or connection.
+source client and sequence, and an invocation-wide ordinal. A new operation
+expires at the earlier of the original invocation deadline and the controller's
+configured operation limit measured from allocation. Its completed receipt
+keeps the original operation and names the session, which the provider derives
+from the resource key and operation ID. A same-ID retry or receipt lookup
+returns that session. It never starts a second process or connection.
 
 Session calls are not controller receipts. Today the controller and the Docker
 backend keep every operation receipt without reclamation. The controller holds

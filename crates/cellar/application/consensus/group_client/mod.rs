@@ -123,6 +123,7 @@ mod event_activation;
 mod event_read;
 mod fleet;
 mod hibernation;
+pub(super) mod kv_expiry_observation;
 mod learner;
 mod member_reclamation;
 mod membership;

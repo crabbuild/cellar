@@ -185,8 +185,12 @@ has failed probes, and at once on a lease event from the
 One lost session per work command then receives its close callback with code
 1006 and `was_clean` false, and its row is deleted. The work re-arms at once
 while lost rows remain, after 10 seconds while an owner has failed probes and
-after 60 seconds while sessions remain. Otherwise it completes without
-re-arming.
+after 60 seconds while sessions remain. Measure those intervals from the
+start of the current probe, including time spent waiting for its result. A
+new leader without an index can wait up to 60 seconds to start the first
+probe. Two failed-probe intervals and the final five-second exchange then
+consume up to 85 seconds in total before the close callback and its proof.
+When no sessions remain, the work completes without re-arming.
 
 An owner that receives no release, probe or renewal for a cell within
 90 seconds closes that cell's sessions with 1012 and submits their close

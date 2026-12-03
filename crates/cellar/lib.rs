@@ -3,6 +3,8 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Modified for Cellar.
 
+// Controller and SQL worker handles share deeply nested Send/Sync ownership.
+#![recursion_limit = "256"]
 #![warn(clippy::disallowed_methods, clippy::disallowed_types)]
 
 //! Effect adapters for the clean-sheet core.
@@ -177,6 +179,11 @@ pub(crate) mod native_worker;
 mod object_multipart;
 #[path = "durability/raft/mod.rs"]
 mod raft;
+#[cfg(feature = "qualification-sql-reply-loss")]
+/// One-shot diagnostics for packaged SQL and named Fetch reply-loss qualification.
+#[doc(hidden)]
+#[path = "durability/raft/sql_reply_loss_probe.rs"]
+pub mod sql_reply_loss_probe;
 #[path = "cli/supervise/mod.rs"]
 #[cfg(unix)]
 mod supervise;

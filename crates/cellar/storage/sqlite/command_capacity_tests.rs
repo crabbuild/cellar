@@ -137,3 +137,24 @@ fn pointer_map_relocation_does_not_count_sqlites_lock_page_twice() {
     assert_eq!(at, before + page_size);
     assert_eq!(after, at + page_size);
 }
+
+#[test]
+fn funded_source_receipt_pages_are_charged_to_receipt_capacity() -> Result<()> {
+    let connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "page_size", 512)?;
+    initialize(&connection)?;
+    crate::raft::receipts::install(&connection)?;
+    connection.execute_batch("BEGIN")?;
+    let before = measure(&connection, 128 * 1024)?;
+    for sequence in 1_u64..=24 {
+        connection.execute(
+            "INSERT INTO __sys_raft_recovery_receipts VALUES(zeroblob(16),?1,zeroblob(73))",
+            [sequence.to_be_bytes().as_slice()],
+        )?;
+    }
+    let after = measure(&connection, 128 * 1024)?;
+    assert!(after.receipt_bytes > before.receipt_bytes);
+    assert_eq!(after.application_bytes, before.application_bytes);
+    connection.execute_batch("ROLLBACK")?;
+    Ok(())
+}

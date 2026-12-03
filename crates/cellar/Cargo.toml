@@ -109,6 +109,10 @@ path = "../../tools/python/install_smoke.rs"
 name = "python-fastapi-deployment"
 path = "../../examples/python-fastapi/deploy.rs"
 
+[features]
+# Enables the one-shot SQL child reply-loss witness only in qualification voters.
+qualification-sql-reply-loss = []
+
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true

@@ -320,10 +320,7 @@ impl CellGroupController {
                 |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
             )
         })?;
-        if response.result().len() != 1
-            || response.result()[0] > 2
-            || response.durability() < minimum
-        {
+        if !matches!(response.result(), [1 | 2]) || response.durability() < minimum {
             return Err(CellDispatchError::Invalid("binding retirement proof"));
         }
         Ok(BindingTargetProof::Command(response))
@@ -450,6 +447,20 @@ impl CellGroupController {
             super::commands::admit_with_binding_turn(shared, invocation, options, Some(turn))
                 .map_err(|error| *error.error.cause)?;
         let response = call.response().await.map_err(|error| {
+            let cause = match error.cause.as_ref() {
+                CellDispatchError::Archive(_) => "archive",
+                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => "deadline",
+                cause if cause.refusal().is_some() => "refusal",
+                _ => "execution",
+            };
+            tracing::debug!(
+                target: "cellar::raft::binding",
+                phase = "target-reservation-response",
+                command = ?id,
+                ?minimum,
+                cause,
+                ambiguous = error.ambiguous,
+            );
             error.cause.refusal().cloned().map_or(
                 CellDispatchError::Execution(ExecutionError::Uncertain),
                 |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),

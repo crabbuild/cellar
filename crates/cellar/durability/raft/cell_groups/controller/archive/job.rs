@@ -4,7 +4,7 @@
 //! that publication or fences its pending ticket before allocating again.
 use super::reuse::{Admission, Eligibility};
 use super::*;
-use crate::raft::cell_groups::archive::CellGroupArchiveReservationRenewal;
+use crate::raft::cell_groups::archive::CellGroupArchiveAllocationPlan;
 use crate::raft::cell_groups::archive::ObjectReuse;
 use journal::{Journal, Pending, Record};
 
@@ -575,38 +575,21 @@ pub(super) async fn drive(
                 .map_err(Error::Runtime)?
                 .role
                 == crate::application::consensus::RaftReplicaRole::Leader;
-        record.pending = match context.registry.prepare_acquire(execution).await {
-            Ok(intent) => {
-                let selected = intent.acquire_marker()?;
-                let newer_prefix = !publishing
-                    && selected.route() == current.route()
-                    && selected.position().index < current.position().index
-                    && record.head.as_ref().is_none_or(|head| {
-                        selected.position().index > head.marker().position().index
-                    });
-                if selected == &current || newer_prefix {
-                    Pending::Acquire(intent)
-                } else if publishing {
-                    Pending::Reserve(context.registry.prepare_upload(execution).await?)
-                } else {
-                    return Err(CellGroupArchiveError::Busy.into());
-                }
-            }
-            Err(CellGroupArchiveError::Unconfirmed) => {
-                // A late-bound archive may have no published prefix while its
-                // only attached replica is a follower. Bootstrap through the
-                // ordinary journaled reservation and verified publication; the
-                // registry CAS, not this role sample, grants archive authority.
-                let intent = context.registry.prepare_upload(execution).await?;
-                if !publishing {
-                    // Another publisher may have advanced between the two
-                    // observations. A follower's bootstrap intent must still
-                    // reserve against no predecessor, including at its CAS.
-                    intent.require_initial_upload()?;
-                }
-                Pending::Reserve(intent)
-            }
-            Err(error) => return Err(error.into()),
+        let allocation = context
+            .registry
+            .prepare_archive_allocation(execution, publishing, |selected| {
+                selected == &current
+                    || (!publishing
+                        && selected.route() == current.route()
+                        && selected.position().index < current.position().index
+                        && record.head.as_ref().is_none_or(|head| {
+                            selected.position().index > head.marker().position().index
+                        }))
+            })
+            .await?;
+        record.pending = match allocation {
+            CellGroupArchiveAllocationPlan::Acquire(intent) => Pending::Acquire(intent),
+            CellGroupArchiveAllocationPlan::Upload(intent) => Pending::Reserve(intent),
         };
         store(context, execution, &record).await?;
     }
@@ -649,8 +632,8 @@ pub(super) async fn drive(
                     return Err(error.into());
                 };
                 record.pending = match successor {
-                    CellGroupArchiveReservationRenewal::Acquire(intent) => Pending::Acquire(intent),
-                    CellGroupArchiveReservationRenewal::Upload(intent) => Pending::Reserve(intent),
+                    CellGroupArchiveAllocationPlan::Acquire(intent) => Pending::Acquire(intent),
+                    CellGroupArchiveAllocationPlan::Upload(intent) => Pending::Reserve(intent),
                 };
                 // Journal before the successor CAS. A crash can replay only
                 // this exact allocation; the superseded slot stays consumed.

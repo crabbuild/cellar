@@ -33,8 +33,16 @@ npm ci --prefix examples/primitive-guest-storage --ignore-scripts
 npm run --prefix examples/primitive-guest-storage build
 CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE="$PWD/examples/primitive-guest-storage/app.bundle.js" \
   cargo nextest run --locked --config build.incremental=true -p cellar-javascript \
-  --features embed --test primitive_guest_storage --run-ignored only
+  --features embed --test primitive_guest_storage --run-ignored only \
+  -E 'test(=v8_bundled_storage_survives_leader_transfer)'
 ```
+
+The hosted materialized Quorum fixture also runs one packaged guest past the
+native ingress deadline after a committed checkpoint. With the local RustFS
+variables set, select `rustfs_node_packaged_storage_retires_expired_context`
+with the `node` feature or `rustfs_v8_bundled_storage_retires_expired_context`
+with the `embed` feature and the bundle above. Each checks bridge cleanup,
+retirement of the original storage handle, and a fresh write in the same term.
 
 ## Python
 
@@ -48,6 +56,10 @@ PYO3_PYTHON="$(command -v python3.14)" \
   --features embed --test primitive_guest_storage -- \
   python_packaged_storage_survives_leader_transfer --exact
 ```
+
+With the local RustFS variables set, add `--ignored` and select
+`rustfs_python_packaged_storage_retires_expired_context` for the hosted
+ingress deadline, context retirement and same-term write checks.
 
 ## Physical runner
 
@@ -201,8 +213,97 @@ python3 tools/multi-raft/primitive_runner.py run --platform docker \
   --report /absolute/python-report --private /absolute/python-private
 ```
 
-Each probe checks one unmanaged group on three constrained voters. It exercises
-SDK storage and original operation-ID replay through each voter's public
-listener, then checks that the voters exit cleanly. The retry deployment
-provides the layout for this diagnostic. Formal evidence still requires a
-two-group driver with a committed response lost under a Docker fault.
+Every probe routes `/cells/one` and `/peer-cells/one` to distinct shared classes
+and groups on three constrained voters. The probes check SDK storage and
+original operation-ID replay through each voter's public listener, then check
+that the voters exit cleanly. The hosted tests additionally drop one successful
+response, observe the commit before replay and check one cell under fresh
+quorum membership in each group.
+
+The hosted CPython test also compares `initial_storage`, `read_json_many` and
+the `get_json` default through `/cells/one/storage`. The lost-reply write
+persists a marker with `put_json` and the next write removes it with `delete`.
+Readback on a different voter checks the marker before replay and verifies
+that replay leaves it absent. The peer group's marker stays intact.
+
+The Node, V8 and CPython packages have an independent owner-loss diagnostic.
+Build the corresponding image above from the diagnostic's committed revision.
+The probe parks a guest after `storage.sync()`, publishes a second write to
+the same cell and verifies the original request is still pending when its
+owning voter exits. The successor must serve both writes and the peer group's
+unchanged value. The report includes the Docker journal and the two terms.
+
+```sh
+python3 tools/multi-raft/primitive_guest_lifecycle_probe.py --runtime V8 --image "$image" \
+  --colima-profile cellar-multi-raft-p --colima-home /absolute/colima-home \
+  --report /absolute/v8-lifecycle-report --private /absolute/v8-lifecycle-private
+```
+
+Use `--runtime Node` or `--runtime CPython` with its image and fresh report
+paths for the other runtimes. Omitting `--runtime` selects CPython.
+The default is unmanaged materialized Quorum with one cell per group.
+Select `--namespace managed`, `--image-storage extents`, `--minimum s3`,
+and `--occupancy 2` independently. Every voter must prove both group
+histories and the selected occupancy before the kill. The survivors must
+prove the same deployment, including the second cell in each group when
+selected. The diagnostic verifies public readback. S3 archive-cut verification
+and formal lifecycle ledger entries require their own evidence.
+
+The packaged SQL diagnostic uses `Context.sql("DB").query` from a guest cell
+and places the shared SQL database in a separate RF3 group. For V8, use its
+immutable image with the existing Docker runner arguments and add
+`--entry javascript-sql-binding --scenario retry --only javascript-sql-binding-retry-umq1 --probe v8-sql-binding`.
+Use `--probe node-sql-binding` for Node. For CPython, use `python-sql-binding`
+as the entry and `--probe python-sql-binding` with `--only python-sql-binding-retry-umq1`.
+The test loses one successful response, reads the committed write through a
+different voter, commits a later write and checks that replay returns the
+original SQL result. A changed input under the same SQL key must refuse, and
+both group histories must agree across all voters. Setup and state reads run
+through the stateless SQL binding to leave the named guest's first child
+identity for the original write. The authenticated fixture observes the same
+Quorum child receipt before and after the later write and requires
+`CommandConflict` for changed input under that identity. Formal acceptance
+also requires recovery after losing the framework child's reply.
+
+For an exact unmanaged JavaScript retry cell, replace
+`--probe node-storage` with `--node-storage-retry` or replace
+`--probe v8-storage` with `--v8-storage-retry`. Keep each runtime in a fresh
+report and private directory. Both images include the native test driver
+alongside the shell diagnostic. The driver loses one successful public
+response, checks storage through another voter before replay, and records the
+same-ID result and all four storage symbols under both observed group histories.
+For the corresponding CPython cell, use `--python-storage-retry` in place of
+`--probe python-storage`. The compiled driver records all nine classified
+symbols and checks the independent marker before replay and after deletion.
+The compiled driver accepts `umq1`, `umq2`, `ueq1`, and `ueq2` at Quorum and
+`ums1`, `ums2`, `ues1`, and `ues2` at S3. The two-cell profiles write a distinct
+value to a second cell in each group and read both values through different
+voters before and after replay. The driver verifies the requested occupancy
+in both roots through each voter's authenticated quorum observer.
+
+Use `--only javascript-cell-storage-retry-ums1` for Node or V8 and
+`--only python-cell-storage-retry-ums1` for CPython to select unmanaged,
+materialized S3 with one cell per group. The compiled driver checks the
+original and later archive cuts through distinct voters and binds both
+observations to the exact SDK results in the report. Each S3 cut must match
+the selected image form and occupancy. The configured profiles still need
+independent Docker/RustFS evidence.
+
+The managed profiles use `mmq1`, `mmq2`, `meq1`, and `meq2` at Quorum and
+`mms1`, `mms2`, `mes1`, and `mes2` at S3. For example, use
+`--only javascript-cell-storage-retry-mes2` for Node or V8 and
+`--only python-cell-storage-retry-mes2` for CPython to select managed extent
+images at S3 with two cells per group. The packaged voter declares its own two
+storage classes. The compiled fleet CLI admits the three measured voters and
+creates both first groups before public requests. The same lost-reply,
+original-receipt and exact occupancy checks apply in every profile.
+
+A guest voter at S3 has a private authenticated archive observer at
+`POST /observe/archive/original` and `POST /observe/archive/later`. Call the
+first after losing the original write reply and the second after the next
+write, before sending another public request to that cell. The observer checks
+the archive publication against the local voter's fresh quorum cut, restores
+the complete held group and exact membership in separate storage, and checks
+the named guest cell's keyed SQL rows. Managed voters open the archive through
+their fleet-bound namespace. The reply includes the stage, cell, history, cut
+and aggregate values. The observer refuses a mismatched cut or stage.

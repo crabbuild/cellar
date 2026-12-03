@@ -893,10 +893,19 @@ async fn replay_after_pruning(
 }
 
 pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
+    qualify_profiles(real_rustfs, external, false).await
+}
+
+pub async fn trace_cold_s3_activation() -> Result<()> {
+    qualify_profiles(true, false, true).await
+}
+
+async fn qualify_profiles(real_rustfs: bool, external: bool, cold_only: bool) -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::execution_readiness=debug,cellar::raft::binding=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::sql_publish=trace,cellar::raft::cell_reconciliation=trace,cellar::raft::group_archive=debug")
         .try_init();
-    for rooted in [false, true] {
+    let image_profiles: &[bool] = if cold_only { &[false] } else { &[false, true] };
+    for &rooted in image_profiles {
         eprintln!("EventStream RustFS={real_rustfs} extents={rooted} Axum={external}: START");
         let store = Arc::new(if real_rustfs {
             catalog_fault::Store::around(rustfs::store(
@@ -933,6 +942,9 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
         fixture.configuration = Some(options);
         let http = external.then(|| Arc::new(managed_fixture::http::Owner::default()));
         fixture.external_http = http.clone();
+        // The producer, broker and catalog share a 16-MiB namespace bank.
+        // Reserve space for binding recovery alongside their directory caches.
+        fixture.directory_cache_bytes = Some(3 << 20);
         fixture.sql_workers = 1;
         fixture.max_input_bytes = 16 * 1024;
         fixture.directory_cache_bytes = Some(2 << 20);
@@ -954,13 +966,17 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
             .run(async {
                 named_service::activate_at(&cluster, "stream-archive", 0).await?;
                 named_service::activate_at(&cluster, "catalog-archive", 1).await?;
-                for (index, node) in cluster.nodes.iter().enumerate() {
+                let node_count = if cold_only { 1 } else { cluster.nodes.len() };
+                for (index, node) in cluster.nodes.iter().take(node_count).enumerate() {
                     let before = cluster.hosts.iter().map(|host| host.performance()).collect::<Vec<_>>();
                     eprintln!("EventStream activation node={index}: START at_ms={}", cellar::asyncrt::mono_ms());
                     let activated = node.activate_event_resources().await;
                     eprintln!("EventStream activation node={index}: ok={} at_ms={}", activated.is_ok(), cellar::asyncrt::mono_ms());
                     report_progress(&cluster, &before, "activation");
                     activated.with_context(|| format!("initial explicit event activation node={index}"))?;
+                }
+                if cold_only {
+                    return Ok(());
                 }
                 let source = CellHistory {
                     cluster: cluster.history.cluster,

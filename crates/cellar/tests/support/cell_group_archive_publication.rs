@@ -22,7 +22,16 @@ pub(super) async fn dependency_reads_once(
     let checkpoint = s.checkpoint(&s.upload).await?;
     let uploaded = s.tail(&s.upload, &checkpoint).await?;
     s.remote.object_gets.lock().unwrap().clear();
+    // This publication's only immutable create is its root. Lose the
+    // actual response so success requires the exact remote GET.
+    s.remote
+        .lose_immutable_put_response
+        .store(true, Ordering::Release);
     let coverage = s.publish(&s.upload, &uploaded).await?;
+    anyhow::ensure!(
+        !s.remote.lose_immutable_put_response.load(Ordering::Acquire),
+        "publication did not exercise the lost root create response"
+    );
     tail_fixture::check_images(&s.cluster, coverage.recovery().manifest(), &s.expected).await?;
     {
         let reads = s.remote.object_gets.lock().unwrap();
@@ -37,11 +46,14 @@ pub(super) async fn dependency_reads_once(
                 "publication reread verified {kind} dependencies: {selected:?}"
             );
         }
+        let root_reads = reads
+            .iter()
+            .filter(|(path, _)| path.as_ref().contains("/roots/"))
+            .map(|(_, count)| *count)
+            .sum::<usize>();
         anyhow::ensure!(
-            reads
-                .iter()
-                .any(|(path, count)| path.as_ref().contains("/roots/") && *count >= 2),
-            "publication did not independently read back its new root"
+            root_reads == 1,
+            "publication must read back its exact new root once, got {root_reads}"
         );
     }
     drop(coverage);

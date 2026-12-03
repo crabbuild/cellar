@@ -529,7 +529,32 @@ impl Port {
     ) -> HandlerFuture<websocket::UpgradeResponse> {
         match &self.0 {
             PortOwner::Native(native) => native.upgrade_websocket(context, url, headers),
-            PortOwner::Shared(shared) => shared.upgrade_websocket(context, url, headers),
+            PortOwner::Shared(shared) => {
+                shared.upgrade_websocket(context, url, headers, Vec::new())
+            }
+        }
+    }
+
+    /// Open a leased port WebSocket with durable session tags on a shared Raft
+    /// cell. The tags are available to the open callback and later invocations
+    /// through `WebSocket::tags` and `Context::websockets`.
+    ///
+    /// A native port refuses nonempty tags with `UnsupportedCapability`.
+    pub fn upgrade_websocket_with_tags(
+        &self,
+        context: &Context,
+        url: &str,
+        headers: http::Headers,
+        tags: Vec<String>,
+    ) -> HandlerFuture<websocket::UpgradeResponse> {
+        match &self.0 {
+            PortOwner::Native(native) if tags.is_empty() => {
+                native.upgrade_websocket(context, url, headers)
+            }
+            PortOwner::Native(_) => port::refused(
+                crate::application::consensus::CommandFailure::UnsupportedCapability.into(),
+            ),
+            PortOwner::Shared(shared) => shared.upgrade_websocket(context, url, headers, tags),
         }
     }
 }

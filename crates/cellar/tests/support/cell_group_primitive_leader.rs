@@ -146,7 +146,7 @@ fn identity() -> Result<String> {
     Ok(hex::encode(id))
 }
 
-async fn membership(
+pub(super) async fn membership(
     deployment: &Deployment,
     slot: usize,
     group: &Group,

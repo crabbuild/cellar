@@ -162,6 +162,10 @@ impl ExecutionFenceAuthority for RemoteController {
         self.identity.clone()
     }
 
+    fn operation_timeout_ms(&self) -> Option<u64> {
+        Some(self.limits.operation_timeout_ms)
+    }
+
     fn activate(self: Arc<Self>, claim: ExecutionClaim) -> HandlerFuture<()> {
         Box::pin(async move {
             ensure!(

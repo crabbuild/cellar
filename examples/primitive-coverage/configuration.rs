@@ -118,6 +118,12 @@ pub struct Config {
     pub target: Target,
     pub image: String,
     pub minimum: String,
+    /// Opt-in to the separate-process dependent-call capacity diagnostic.
+    #[serde(default)]
+    pub binding_capacity: bool,
+    /// Place the dependent capacity target in the fixture's second group.
+    #[serde(default)]
+    pub binding_capacity_forwarded: bool,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -126,6 +132,9 @@ pub struct Config {
     /// Private client manifest for the optional independent Docker controller.
     #[serde(default)]
     pub container_controller: Option<PathBuf>,
+    /// Enable autonomous provider cleanup in the port recovery probe.
+    #[serde(default)]
+    pub container_port_supervision: bool,
     pub store: Store,
     /// Application-owned listener for canonical commands and observation.
     pub ingress: SocketAddr,
@@ -134,6 +143,11 @@ pub struct Config {
     pub admin: Option<Admin>,
     pub voters: Vec<Voter>,
 }
+
+pub const BINDING_IMAGE_BYTES: u64 = 128 * 1024;
+pub const BINDING_RECEIPTS: usize = 12;
+pub const BINDING_CLIENTS: usize = 3;
+pub const FORWARDED_CAPACITY_CLASS: &str = "CapacityTarget";
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -146,8 +160,26 @@ impl Config {
             config.slot < slots && ((INITIAL_VOTERS..=INITIAL_VOTERS + 1).contains(&slots)),
             "expected three voters and at most one managed standby"
         );
+        ensure!(
+            !config.container_port_supervision || config.container_controller.is_some(),
+            "port supervision requires a controller manifest"
+        );
         config.image_storage()?;
         config.durability()?;
+        ensure!(
+            !config.binding_capacity_forwarded || config.binding_capacity,
+            "forwarded capacity requires the binding capacity diagnostic"
+        );
+        ensure!(
+            !config.binding_capacity
+                || (config.mode == Mode::Managed
+                    && config.target == Target::Sql
+                    && config.minimum == "quorum"
+                    && config.image == "materialized"
+                    && config.container_controller.is_none()
+                    && slots == INITIAL_VOTERS),
+            "binding capacity diagnostic requires three managed materialized Quorum voters"
+        );
         for voter in &config.voters {
             id(&voter.node)?;
             id(&voter.disk)?;
@@ -164,6 +196,10 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let path = std::env::var_os(ENV).with_context(|| format!("set {ENV}"))?;
         Self::load(Path::new(&path))
+    }
+
+    pub fn holds_port_maintenance(&self) -> bool {
+        self.container_port_supervision && self.slot == 0
     }
 
     pub fn is_standby(&self) -> bool {

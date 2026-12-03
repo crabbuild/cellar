@@ -4,18 +4,28 @@ use super::registry::Backend;
 use super::{DeleteSafety, MaintenanceAction, MaintenancePreparation};
 use crate::application::{
     containers::{
-        BackgroundAdmission, BindingIntent, BindingJournal, BindingObservation, InspectionAdmission,
+        BackgroundAdmission, BindingIntent, BindingJournal, BindingObservation,
+        ExecutionControllerFailure, InspectionAdmission,
     },
     Context, Output,
 };
 use crate::storage::{container_bindings as bindings, container_maintenance as tasks};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context as _, Result};
 use cellar_logic::work::{Installation, Reason};
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 enum MaintenanceResult {
     Completed,
     Deferred,
+}
+
+#[derive(Debug)]
+struct MaintenanceStage(&'static str);
+
+impl fmt::Display for MaintenanceStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
 }
 
 fn scope(context: &Context) -> Result<&str> {
@@ -158,8 +168,7 @@ pub(crate) async fn maintain(context: Context, installation: Installation) -> Re
         .and_then(|registry| registry.find(&task.binding, &expected.record))
         .cloned();
     let result = async {
-        let registration = registration
-            .ok_or_else(|| anyhow::anyhow!("original maintenance backend is not registered"))?;
+        let registration = registration.context(MaintenanceStage("backend-registration"))?;
         let deleting = expected.record.intent == BindingIntent::Deleted;
         let expired = claim.deadline()? <= claim.logical_ms;
         let submitted_delete =
@@ -205,7 +214,10 @@ pub(crate) async fn maintain(context: Context, installation: Installation) -> Re
                 })
             }
             Backend::Fenced { backend, authority } => {
-                let expected = match backend.prepare(&expected, action)? {
+                let preparation = backend
+                    .prepare(&expected, action)
+                    .context(MaintenanceStage("prepare"))?;
+                let expected = match preparation {
                     MaintenancePreparation::Unchanged => expected,
                     MaintenancePreparation::DeleteIntent => {
                         // Validate before mutating private state. A preparation
@@ -231,17 +243,20 @@ pub(crate) async fn maintain(context: Context, installation: Installation) -> Re
                         Some(
                             journal
                                 .fence_retirement(&context, lifecycle, authority)
-                                .await?,
+                                .await
+                                .context(MaintenanceStage("retirement-fence"))?,
                         )
                     } else if let Some(inspection) = inspection.as_ref() {
                         journal
                             .fence_inspection(&context, lifecycle, authority, inspection.clone())
-                            .await?
+                            .await
+                            .context(MaintenanceStage("inspection-fence"))?
                     } else {
                         Some(
                             journal
                                 .fence_execution(&context, lifecycle, authority)
-                                .await?,
+                                .await
+                                .context(MaintenanceStage("execution-fence"))?,
                         )
                     };
                     let Some(grant) = grant else {
@@ -251,7 +266,10 @@ pub(crate) async fn maintain(context: Context, installation: Installation) -> Re
                         grant.claim().checkpoint() == &expected,
                         "maintenance checkpoint changed during execution fencing"
                     );
-                    grant.before_effect(&context).await?;
+                    grant
+                        .before_effect(&context)
+                        .await
+                        .context(MaintenanceStage("effect-admission"))?;
                     // An entered fence is fully known before yielding. No
                     // unknown controller/provider future is dropped or retried.
                     InspectionAdmission::run(
@@ -260,6 +278,7 @@ pub(crate) async fn maintain(context: Context, installation: Installation) -> Re
                         move || backend.maintain(context, expected, action, grant),
                     )
                     .await
+                    .context(MaintenanceStage("provider-operation"))
                     .map(|result| match result {
                         Some(()) => MaintenanceResult::Completed,
                         None => MaintenanceResult::Deferred,
@@ -272,7 +291,7 @@ pub(crate) async fn maintain(context: Context, installation: Installation) -> Re
             future,
         )
         .await
-        .map_err(|_| anyhow::anyhow!("provider maintenance outcome is unknown"))?
+        .map_err(|_| anyhow::anyhow!(MaintenanceStage("attempt-timeout")))?
     }
     .await;
     context.container_provider_authority()?.check(&context)?;
@@ -298,13 +317,19 @@ pub(crate) async fn maintain(context: Context, installation: Installation) -> Re
     if context.raft_storage.is_none() {
         db.confirm_checkpoint().await?;
     }
-    if result.is_err() {
-        // Provider exception text can contain credentials; persist only bounded
-        // failure accounting. The exact obligation remains in protected state.
+    if let Err(error) = result {
+        // Provider exception text can contain credentials. Only report labels
+        // selected by the framework and the closed controller failure enum.
         tracing::warn!(
             event = "container_maintenance_pending",
             scope = context.identity().map(|identity| identity.scope.as_str()),
             binding = task.binding,
+            generation = task.generation,
+            failures = task.failures,
+            stage = error
+                .downcast_ref::<MaintenanceStage>()
+                .map_or("maintenance", |stage| stage.0),
+            controller_failure = ?error.downcast_ref::<ExecutionControllerFailure>(),
             "provider maintenance remains unresolved"
         );
     }

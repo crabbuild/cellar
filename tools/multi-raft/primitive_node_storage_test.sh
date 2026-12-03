@@ -38,11 +38,11 @@ write() {
 }
 
 write "$1/cells/one" 200 '{"count":2,"writes":1}' '{"id":"original","delta":2}'
-write "$2/cells/two" 200 '{"count":5,"writes":1}' '{"id":"original","delta":5}'
+write "$2/peer-cells/one" 200 '{"count":5,"writes":1}' '{"id":"original","delta":5}'
 write "$3/cells/one" 200 '{"count":6,"writes":2}' '{"id":"next","delta":4}'
 write "$2/cells/one" 200 '{"count":2,"writes":1}' '{"id":"original","delta":2}'
 write "$3/cells/one" 409 '{"error":"operation identity conflict"}' '{"id":"original","delta":3}'
 expect "$1/cells/one" 200 '{"count":6,"writes":2}'
-expect "$3/cells/two" 200 '{"count":5,"writes":1}'
+expect "$3/peer-cells/one" 200 '{"count":5,"writes":1}'
 echo "$runtime storage checked writes, independent cells and original results across voters" >&2
 printf '%s\n' "$case_name"

@@ -552,10 +552,14 @@ impl RaftCells {
                     super::super::CommandFailure::WrongIncarnation
                 );
             }
-            let inline_read = if method == "__kvGet"
+            let inline_read = if (method == "__kvGet"
+                || (method == "__kvList" && matches!(&payload, Input::Rpc(RpcData::Structured(_)))))
                 && matches!(&origin, Origin::Binding | Origin::Native { .. })
             {
-                self.handle.core.host.kv_inline_read_route(&route)?
+                self.handle
+                    .core
+                    .host
+                    .kv_inline_read_route(&route, &method)?
             } else {
                 None
             };

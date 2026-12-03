@@ -333,7 +333,7 @@ pub(in crate::raft) fn decode_reply(
     )?;
     let value = reply.result.map_err(TransportError::Command)?;
     let valid_state = match kind {
-        TargetRead::Retirement => matches!(value.value.result.as_slice(), [0..=2]),
+        TargetRead::Retirement => matches!(value.value.result.as_slice(), [1 | 2]),
         TargetRead::Reservation => matches!(value.value.result.as_slice(), [0 | 1]),
         TargetRead::Abort | TargetRead::RetireReservation => false,
     };

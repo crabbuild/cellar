@@ -354,9 +354,9 @@ A WebSocket class needs `cell_fetch`, `durable_callbacks` and
 | API | Guest operation | Shared-group behavior |
 | --- | --- | --- |
 | A buffered fetch handler | `cell_fetch` command | The response is part of the receipt. The result limit bounds its size, 64 KiB by default (`crates/cellar/durability/raft/execution/mod.rs:81`), rather than the bridge's 1 MiB `max_body_bytes`. A larger body fails with `Overloaded`. |
-| `sseResponse`, `streamResponse`; `StreamingResponse` | `response.start`, `response.write` | Refuses today: receipts carry buffered bodies only (`native_fetch.rs:182-189`; `crates/cellar/application/http/mod.rs:209-218`). By user decision on 2026-12-01, auxiliary increment 2 drains a streamed response before the receipt, within the result bound and original deadline; SSE stays a follow-up ([audit](remaining-work.md#audit-on-main-4135487d6--2026-12-01)). The bridges benefit only if a shared cell's producer stays inside the invocation. Today the guest transport publishes the head early and hands the producer to `wait_until_byte_stream` (`transport.rs:147-156`, `445-464`). |
+| `streamResponse`; `StreamingResponse` | `response.start`, `response.write`, `response.finish` | The producer stays inside the shared invocation. The host drains the finite body into the command receipt within the result bound and original deadline. Public response bytes wait for the selected durability proof. Continuous SSE stays a follow-up. |
 | `ctx.fetchStream(req)`; `fetch_stream` | `http.fetch_stream` | Outbound I/O after the invocation's source checkpoint ([shared execution facts](auxiliary-apis.md#shared-execution-facts)). Read the body inside the invocation; returning it is a streamed response. |
-| `ctx.cell(b, n).fetch(req)` | `cell.fetch` | A shared binding call (`crates/cellar/application/cells.rs:108-131`) |
+| `ctx.cell(b, n).fetch(req)`; `fetchStream(req)`; Python `get_by_name(n).fetch(req)` and `fetch_stream(req)` | `cell.fetch`, `cell.fetch_stream` | Both forms use the shared binding identity and receive the proof-backed child response. The streamed reader consumes the finite response inside the parent invocation. |
 | Generated typed RPC clients | `cell.call` | A binding call within the parent's deadline (`crates/cellar/application/rpc/budget.rs:22-37`) |
 | Typed RPC provider methods | `Invocation::CellRpc` | One generated command per method, checked against the mirrored catalog (`class.rs:1603-1632`; `crates/cellar-javascript/application.rs:460-481`) |
 
@@ -607,8 +607,13 @@ Implemented on branch `claude/cg17-js-websockets`:
 Every variant passed in all four configurations, on the local store and on
 real RustFS; the
 [progress record](progress.md#cg-17-javascript-websocket-sessions-language-adapters-increment-2)
-has the runs. Not covered yet: process kills, owner partitions, Axum ingress
-on real RustFS, Python, and the CG17-08 lifecycle matrix.
+has the earlier runs. The `javascript-axum-websockets` suite now exercises
+the same Room through the ordinary Axum `CellarService` for V8 and Node
+at hosted materialized Quorum. Both passed on owned RustFS with host
+`004aacbdc`. They retained the surviving sessions and metadata across the
+leader move and delivered a 1006 close for the stopped owner. The remaining
+Axum profiles, independent process loss, owner partitions and the CG17-08
+lifecycle matrix still need evidence.
 
 ### Increment 3 status
 
@@ -637,8 +642,14 @@ Implemented on branch `claude/cg17-python-shared-cells`:
   `tests/support/shared_counter.rs` and `tests/support/shared_sessions.rs` in
   `cellar-javascript`.
 
-Not covered yet: Python through the Axum `CellarService` ingress, process
-kills, owner partitions and the CG17-08 lifecycle matrix.
+The `python-axum-websockets` RustFS suite uses the same Python `Room` through
+the ordinary Axum `CellarService` at materialized Quorum. It passed on host
+`004aacbdc`. The surviving owner retained frames, tags, attachment and
+auto-response state across a leader move and the later leader stop. The
+stopped owner's session produced a 1006 close event. A new connection and
+the typed polled refusal remained available. The three voters share a host
+process. The remaining Axum profiles, independent process loss, owner
+partitions and the CG17-08 lifecycle matrix still need evidence.
 
 ### Increment 4 development fixtures
 
@@ -647,6 +658,166 @@ bindings, and forwarded Queue and cron handlers. The guest, SQL, KV, Queue and
 cron namespaces each have their own RF3 group. One voter reads the completed
 cron history entry and another serves the guest-written value for that exact
 occurrence through native ingress.
+
+The packaged named-cell probe uses the guest `StorageProbe` and `StoragePeer`
+classes in separate groups. It loses both successful public replies, reads the
+original child receipts at the namespace minimum and verifies their results
+again after a later peer write. Changed input under either child ID must
+return `CommandConflict`. The public replay also returns the original values
+and keeps the peer's write count unchanged. The diagnostic selects any of the
+16 named retry deployment shapes with `--probe guest-named-retry` and
+`--runtime Node`, `V8` or `CPython`. Independent RustFS runs remain due.
+
+Hosted Node reproduced the finite stream refusal at `response.start`. The
+shared guest bridge now admits the producer's start, write and finish calls.
+The finite two-chunk response passed on Node 24.13.1, bundled V8 and CPython
+3.14.6 with a dropped public HTTP reply, a higher-term target leader, and one
+committed write for each original input. The hosted Node receipt observer
+found lane zero sequences one and two. Both result hashes survived the
+leadership transfer and a later write, and both changed-input lookups returned
+`CommandConflict`. These runs used materialized Quorum and the development
+store with freshly built guest and runtime adapters and a host based on
+`21d729087`.
+
+The `python-cron-leader` RustFS suite stops the hosted cron group's leader
+before the due minute at materialized Quorum. The successor carries the
+same occurrence into a higher term. An ordinary CPython scheduled handler
+commits one occurrence-keyed SQL result, calls `Scheduled.no_retry`, and
+then fails. The suite observes one terminal attempt and the next minute's
+alarm. This passed on local RustFS with host `004aacbdc`. It uses three
+voters in one process.
+
+The `python-alarm-leader` suite arms two CPython cells for the same deadline
+through public storage calls, deletes one alarm, and stops the group leader
+before that deadline. An independent observer sees the surviving callback's
+first committed checkpoint before any new application ingress. The public
+read then verifies the callback's completion marker and the other cell's
+deleted alarm. The hosted materialized Quorum test passed with owned RustFS
+and the development store on host `004aacbdc`.
+
+#### Packaged storage retry batches
+
+With the [Docker runner](primitive-runner.md#components), select
+`--entry javascript-cell-storage --scenario retry` and use
+`--node-storage-retry` or `--v8-storage-retry`. For CPython use
+`--entry python-cell-storage --scenario retry --python-storage-retry`.
+Each selection covers all 16 supported profiles across namespace modes,
+image forms, durability minima and occupancies. Repeat `--only` for a
+subset. The runner stages the selected runtime package once and keeps a
+separate report and private state for each execution. It checks that the
+lab has no live runner containers between profiles. Use distinct report
+roots for Node and V8, which share the JavaScript inventory rows.
+
+#### Exact guest named Fetch retry
+
+Select `--guest-named-retry Node`, `V8` or `CPython` with
+`--platform docker`. For Node and V8 the execution names start with
+`javascript-named-cell-bindings-retry-`. For CPython use
+`python-named-cell-bindings-retry-`. Append `umq1`, `umq2`, `ueq1` or `ueq2`
+for the materialized and extent-backed unmanaged Quorum profiles with one
+or two cells per group. The managed equivalents are `mmq1`, `mmq2`,
+`meq1` and `meq2`. Replace the `q` with `s` to select S3. Repeat
+`--only` to run selected profiles serially with one staged package. Build the pinned runtime image with
+`QUALIFICATION_SQL_REPLY_LOSS=1`, the same compile gate as the SQL child
+probe. Both features exercise the public named Fetch SDK.
+
+The driver holds the source and target on distinct leaders. It drops one
+committed authenticated child reply for buffered Fetch and one for finite
+streamed Fetch. Each original public request must succeed with the result
+proved by the source's receipt recovery. The third voter compares the
+exact committed result for lane-zero sequences one and two, then checks
+both original receipts after a later write. Changed input under either
+identity must return `CommandConflict`. The independent verifier requires
+one loss and recovery per symbol, three distinct voter roles, the same
+source lane and terms across both calls, and the final peer state.
+The two-cell driver verifies distinct public writes in the additional source
+and peer cells after both cuts. It checks the original groups and occupancy on
+all three voters before and after the cuts. Managed runs use the live member
+and process generation observed for each group's leader. The arm binds those
+identities to the same command and result on both participating voters.
+Node passed both cuts at the
+one-cell materialized profile on Docker and RustFS at `a3f603f2b`.
+The 19.9-second attempt joined all three voters with exit zero. The
+source-pinned independent verifier checked two ledger records, two groups
+and four fault events for that JavaScript inventory cell. CPython and the
+additional namespace, image and occupancy combinations remain due.
+
+#### Exact guest SQL retry
+
+The case 26 runner now accepts `--guest-sql-retry Node`, `V8` or
+`CPython` with `--platform docker`. Execution names start with
+`javascript-sql-binding-retry-` for Node or V8 and
+`python-sql-binding-retry-` for CPython. Append `umq1`, `umq2`, `ueq1` or
+`ueq2` for the materialized and extent-backed unmanaged Quorum profiles
+with one or two cells per group. Use `mmq1`, `mmq2`, `meq1` or `meq2`
+for the managed equivalents. Replace the `q` with `s` to select S3.
+Repeat `--only` to run selected profiles serially with one staged runtime
+package. Build the pinned qualification
+image with `QUALIFICATION_SQL_REPLY_LOSS=1`.
+
+The original public SQL operation must recover the exact framework child
+after the target drops its committed reply. The verifier ties both witnesses
+to the original lane-zero identity, the participating voter processes and
+the exact durable result. Readback on the third voter checks the SQL rows
+after recovery and a later write. At occupancy two, public writes seed a
+second source cell and a second database in the SQL group. The independent
+voter reads those writes after recovery, and all three report the original
+histories and occupancy. Node and bundled V8 passed at `df736fd19`
+on three independent Docker voters and RustFS. The 26.0 and 18.6 second
+runs each proved the original child sequence across two separate groups and
+joined all three voters with exit zero. The independent verifier reported
+one ledger record per run. Both runs cover the same JavaScript inventory
+cell. The CPython build at the same revision stopped during inventory capture
+because `_tkinter` could not load `libtk8.6.so`. The shared Python build and
+runtime layer now installs the missing library. Inventory capture passed at
+`a3f603f2b`, but the SQL and named Fetch runs stopped at provisioning because
+the captured `StorageProbe` descriptor omitted its registered alarm handler.
+The descriptor now declares both Fetch and Alarm in voter registration order.
+The CPython reruns remain due.
+
+For SQL and named Fetch at S3, the qualification transport records the
+held archive cut at the dropped command reply and at the flushed receipt
+reply. The origin hashes its authenticated receipt token, and the driver
+matches it to the target's receipt. A third voter holds and restores a
+covering archive in fresh local storage. It uses the receipt reader to
+check the original child identity, S3 minimum, input and exact result from
+the restored SQLite image. The report verifier checks both witnesses and
+the restored cut against the original cell and RF3 deployment. Physical S3
+runs remain due.
+
+#### Packaged alarm owner loss
+
+The packaged Node, bundled V8 and CPython storage applications now arm two
+ordinary alarms and delete one through their public routes. The retained
+callback proves its fired occurrence before sending an authenticated observer
+notification, then records completion. The hosted RF3 fixture checks both
+original cell histories and verifies the exact callback before post-stop
+application ingress. All three hosted runs passed at materialized Quorum
+using the development store and a host based on `21d729087`.
+
+For independent voters, run
+`tools/multi-raft/primitive_guest_lifecycle_probe.py --alarm-leader`
+with `--runtime Node`, `V8` or `CPython` and the verified image and lab
+paths. This diagnostic uses unmanaged materialized Quorum and two cells per
+group. It kills the ready owner before the due time and verifies the process
+cut in Docker's timestamped journal. An authenticated observer identifies the
+successor by TCP peer address and records the exact expected callback before
+the driver resumes public ingress. The diagnostic also checks cancellation,
+both occupied groups and joined shutdown. Independent RustFS evidence remains
+due.
+
+`node_shared_queue_isolated_extents_s3`,
+`javascript_shared_queue_isolated_extents_s3` and
+`python_shared_queue_isolated_extents_s3` select the Queue round with
+extent images and an S3 minimum. They use the public guest Queue binding and
+verify forwarded delivery through two public SQL reads, terminal broker
+settlement and an empty dead-letter queue. All three probes passed on the
+`004aacbdc` host with the development object store. The `javascript-queue-s3`
+and `python-queue-s3` RustFS suites select the same hosted extent/S3 cases
+against owned RustFS. All three passed within the existing deadlines.
+Select each ignored CPython fixture by its exact test name because the
+interpreter initializes once per executable. Independent voter process
+faults and the compound bindings runs still need evidence.
 
 `shared_typed_rpc` uses the existing generated Counter clients and provider
 registrations. It checks exact i64 values, replays the business receipt after
@@ -657,7 +828,114 @@ using the [named RPC fixture instructions](../../../../tools/rpc/README.md).
 
 The `javascript-bindings`, `python-bindings`, `javascript-typed-rpc` and
 `python-typed-rpc` RustFS suites select the V8, Node and CPython fixtures in
-both image forms and at both namespace minima. Runtime evidence remains pending.
+both image forms and at both namespace minima. The full hosted Node binding
+test on local RustFS passed both Quorum configurations on host `004aacbdc`.
+Both S3 configurations stopped on the first combined write before leader
+transfer. The remaining binding and generated RPC configurations still need
+evidence.
+
+Select `node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3`
+from the `shared_typed_rpc` target for the hosted extent/S3 diagnostic.
+The `javascript-dependent-typed-rpc-s3` suite selects the corresponding
+check against isolated RustFS. Both opt-in tests exercise two independent
+Raft histories through Axum.
+They verify the wide integer result through a higher-term provider, reply
+replay after a later mutation, and conflict for changed input under the
+original operation ID. The hosted Node 24.13.1 test passed in 14.782 seconds
+with the development store. On isolated RustFS 1.0.0-rc.1, the first run
+returned `Ambiguous/unknown` from a dependent increment. The traced
+repeat returned `DeadlineExceeded/unknown` on the initial provider read
+before dependent dispatch. Both runs kept the original deadlines. The
+trace recorded archive cuts taking more than five seconds from capture
+to publication. The provider's foreground archive took 9.23 seconds
+from launch to publication. The instrumented repeat passed the full
+Node 24.13.1 case in 34.506 seconds on isolated RustFS with the same
+request limits. Its 14 provider foreground publications took
+440–1,091 ms each, with a 532 ms median. These runs show intermittent
+latency. Set
+`RUST_LOG=cellar::raft::archive_store=trace,cellar::raft::group_archive=debug`
+when rerunning the focused test to record immutable creates and reads
+and registry operations alongside each archive cut.
+
+### Increment 5 development fixtures
+
+The hosted V8 materialized Quorum fixture parks a shared-cell handler after
+`storage.sync()`. A second writer publishes to that cell while the first
+callback stays pending. A higher term retires the old callback and releases
+its bridge admission. A retained context refuses the next mutation, and the
+successor reads both committed writes. The hosted CPython fixture exercises
+the same writer handoff and revokes a cancelled handler's retained context.
+Packaged Node, V8 and CPython also passed independent local voter loss on
+RustFS at unmanaged materialized Quorum. The owner died with its reply
+pending. The higher-term successor preserved both writes in the original
+cell and read back the second group's unchanged value. Docker custody and
+the full lifecycle matrix remain due.
+
+The hosted `python-guest-deadline` suite exercised the five-second public
+ingress deadline at materialized Quorum on owned RustFS with host
+`004aacbdc`. A parked CPython callback returned the sanitized HTTP 500
+after 5.004 seconds while the same owner remained ready in the same term.
+The guest task joined and bridge admission drained. A retained context
+refused a write with `ContextExpired/not_committed`. Both committed markers
+survived and a fresh same-cell write and read succeeded. All three voters
+shared one host process.
+
+The opt-in case `python_counter_refuses_overload_and_reuses_shared_capacity`
+in `shared_cells` passed in 13.05 seconds on hosted materialized Quorum
+with the development store. With three admission permits it verified a
+typed refusal before a follower-routed target entered Python, HTTP 503
+when all permits were held, and fresh public admission after cancelling a
+parked invocation. Both committed markers remained readable, the retired
+context refused mutation, and the runtime and bridge joined. Invoke the
+standalone target with
+`--ignored --exact python_counter_refuses_overload_and_reuses_shared_capacity`.
+
+The hosted `javascript-guest-deadline` suite ran the same native ingress
+fault on owned RustFS at materialized Quorum. Bundled V8 and packaged
+Node returned the sanitized HTTP 500 after 5.006 and 5.007 seconds.
+Their captured Storage handles returned `ContextMismatch/not_committed`.
+Both committed writes survived. A fresh write and read succeeded with
+the original leader and term, and the runtime and bridge joined.
+
+The `python-filesystem-leader` and `javascript-filesystem-leader` suites
+exercise ordinary filesystem and Storage APIs through Axum for CPython,
+V8 and Node. Each commits a checked file and application state, renames
+the open inode, and then stops the leader. Both surviving ingresses return
+identical file bytes, inode, stat fields and application state. The retired
+descriptor refuses a write with zero bytes completed. All three hosted
+materialized Quorum cases passed with owned RustFS and the development
+store on host `004aacbdc`.
+
+The packaged `--named-shutdown` diagnostic first fills three guest
+invocation permits through stateless public HTTP requests. The next request
+must return HTTP 503 with the application overload header and typed
+failure. The driver closes one held connection, observes its permit release
+while the other two clients stay connected, then closes and joins the
+remaining clients. It verifies that all ingress permits and retained bytes
+are released within five seconds and admits a fresh request.
+
+The diagnostic then uses the normal named Fetch SDK to park a target after
+one explicit storage sync. The driver records the lane-zero child identity,
+stops the selected target cleanly, and restarts the same voter and disk.
+The restarted ingress must return the exact `Interrupted` receipt at the
+configured minimum and refuse changed input. A new writer and an independent
+read verify the checkpoint and unchanged original enrollment. The Docker
+journal must record the clean stop, retained restart and final joins. Use
+`tools/multi-raft/primitive_guest_lifecycle_probe.py --named-shutdown`
+with the runtime and an image built with `QUALIFICATION_SQL_REPLY_LOSS=1`.
+Physical runs remain due. Canonical shutdown still needs coverage of the
+remaining declared budgets.
+
+The packaged `--standby-admission` diagnostic measures a fourth managed
+voter with the same read-only guest package as the initial voters. It starts
+that exact container, verifies the running executable and empty boot, and
+qualifies and activates the host through the fleet CLI with measured disk
+and cgroup usage. It reads back the original guest state in both groups
+and checks that all four voter processes join shutdown. Use
+`tools/multi-raft/primitive_guest_lifecycle_probe.py --standby-admission`
+with a packaged storage voter image. This diagnostic covers host admission.
+The canonical leader scenario still needs the replacement and retained
+restart cuts in the five-fault schedule.
 
 ## Qualification
 

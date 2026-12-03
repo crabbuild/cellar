@@ -126,7 +126,8 @@ mod tests {
         let prepare = QueryAdmission::BindingPrepare(Durability::Quorum);
         let local = proofs.select(QueryLane::for_request(prepare, false), &ordinary);
         let forwarded = proofs.select(QueryLane::for_request(prepare, true), &ordinary);
-        let held = local.acquire(MAX_PROOF_BYTES).unwrap();
+        let waiter = Arc::new(local.acquire(MAX_PROOF_BYTES).unwrap());
+        let physical = waiter.clone();
         assert!(local.acquire(1).is_none());
         assert!(forwarded.acquire(MAX_PROOF_BYTES + 1).is_none());
         let incoming = forwarded.acquire(MAX_PROOF_BYTES).unwrap();
@@ -137,7 +138,9 @@ mod tests {
             proofs.add_usage(ordinary.usage()),
             (3 * MAX_PROOF_BYTES + TARGET_ROUTE_BYTES, 5)
         );
-        drop(held);
+        drop(waiter);
+        assert!(local.acquire(1).is_none());
+        drop(physical);
         assert!(local.acquire(MAX_PROOF_BYTES).is_some());
         assert!(forwarded.acquire(1).is_none());
         drop(incoming);

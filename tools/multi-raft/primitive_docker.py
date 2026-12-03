@@ -54,8 +54,11 @@ GUEST_BINARIES = {"Node": NODE_BINARIES, "V8": V8_BINARIES, "CPython": PYTHON_BI
 GUEST_FEATURES = {"Node": "javascript", "V8": "javascript", "CPython": "python"}
 GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES, "CPython": PYTHON_STORAGE_FILES}
 GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP, "CPython": PYTHON_APP}
+GUEST_BINDING_ENV = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
+                     "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
 GUEST_DRIVER = "tools/multi-raft/primitive_node_storage_test.sh"
 MANIFEST = "primitive-source.sha256"
+SQL_REPLY_LOSS_LABEL = "io.cellar.primitive.qualification-sql-reply-loss"
 CLOCK_DIRECTORY = "/run/cellar-primitive-clock"
 CLOCK_SHIM = "/usr/local/lib/cellar-primitive-clock.so"
 STANDBY_ENTRYPOINT = '''
@@ -68,7 +71,7 @@ if [ ! -f "$CELLAR_PRIMITIVE_STANDBY_FLAG" ]; then
     wait "$child"
     exit $?
 fi
-exec /usr/local/bin/cellar-primitive-coverage "$@"
+exec "$@"
 '''
 
 
@@ -206,7 +209,15 @@ class Docker:
         self.feature = deployment.get("feature", "native")
         self.runtime = runtime
         require(runtime in GUEST_FILES, "Unknown guest storage runtime")
-        require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime] and mode == "unmanaged"
+        self.guest_binding_probe = any(deployment.get(profile) for profile in GUEST_BINDING_ENV)
+        minimum = deployment.get("minimum")
+        managed_retry = (mode == "managed"
+                         and (deployment.get("guest_storage_retry") or self.guest_binding_probe)
+                         and deployment.get("target") == "sql" and minimum in {"quorum", "s3"}
+                         and deployment.get("image") in {"materialized", "extents"}
+                         and deployment.get("occupancy") in {1, 2})
+        require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime]
+                                             and (mode == "unmanaged" or managed_retry)
                                              and package_files is not None
                                              and set(package_files) == set(GUEST_FILES[runtime])),
                 "Invalid Docker voter feature or guest package")
@@ -334,15 +345,24 @@ class Docker:
                                                            self.secret_values()))
         require(code == 0, f"provisioning failed ({code}); see {self.private / 'provision.log'}")
 
+    def voter_executable(self):
+        binary_root, binaries = image_binaries(self.feature, self.runtime)
+        return f"{binary_root}/{binaries['voter']}"
+
     def guest_application(self, environment):
+        for profile, variable in GUEST_BINDING_ENV.items():
+            if self.deployment.get(profile):
+                environment[variable] = "1"
+        if self.deployment.get("guest_alarm_probe"):
+            environment["CELLAR_PRIMITIVE_GUEST_ALARM"] = "1"
+        if self.deployment.get("guest_admission_probe"):
+            environment["CELLAR_PRIMITIVE_GUEST_ADMISSION_PROBE"] = "1"
         if self.runtime == "V8":
             environment["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
         elif self.runtime == "CPython":
             environment["CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256"] = self.python_inventory_digest()
-        binary_root, binaries = image_binaries(self.feature, self.runtime)
         mount = f"type=bind,src={self.root}/application,dst={GUEST_MOUNTS[self.runtime]},readonly"
-        voter = f"{binary_root}/{binaries['voter']}"
-        return ["--mount", mount, "--entrypoint", voter]
+        return ["--mount", mount]
 
     def python_inventory_digest(self):
         return hashlib.sha256(self.package_files["python-inventory.json"]).hexdigest()
@@ -364,7 +384,7 @@ class Docker:
             "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728",
             "--mount", f"type=bind,src={slot},dst={slot},readonly",
             "--mount", f"type=bind,src={directory},dst=/provision",
-            *application, *env_options,
+            *application, "--entrypoint", self.voter_executable(), *env_options,
             self.image, "provision", "/provision", environment=environment)
         self.containers["provisioner"] = container
         self.lab.docker("start", "--attach", container, timeout=300)
@@ -394,13 +414,15 @@ class Docker:
         if role == "standby":
             environment["CELLAR_PRIMITIVE_STANDBY_FLAG"] = f"{disk}/start-voter"
             arguments += ["--entrypoint", "/bin/sh"]
+        elif self.feature != "native":
+            arguments += ["--entrypoint", self.voter_executable()]
         if self.feature != "native":
             arguments += self.guest_application(environment)
         for key in environment:
             arguments += ["--env", key]
         arguments.append(self.image)
         if role == "standby":
-            arguments += ["-c", STANDBY_ENTRYPOINT, "cellar-primitive-standby"]
+            arguments += ["-c", STANDBY_ENTRYPOINT, "cellar-primitive-standby", self.voter_executable()]
         arguments += ["--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
                       "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
                       "--endpoint", self.storage_endpoint(), "--region", "us-east-1"]
@@ -413,12 +435,16 @@ class Docker:
         A container that exits first gets a retained restart: `docker start`
         of the same container keeps its identity, disk and cgroup.
         """
-        if self.feature != "native":
+        # The binding diagnostics derive their exact first child from a fresh source.
+        # Reading the public counter here would enroll that same named cell.
+        standby = voter.get("role") == "standby"
+        if (self.feature != "native" and not standby and not self.guest_binding_probe
+                and (ready or self.mode == "unmanaged")):
             url = f"http://{self.address(voter['slot'], 'public')}/cells/one"
             curl_limit = "--noproxy '*' --max-time 2 "
         else:
             url = f"http://{self.address(voter['slot'], 'ingress')}/observe"
-            curl_limit = ""
+            curl_limit = "--noproxy '*' --max-time 2 " if standby else ""
         script = f'''deadline=$(( $(date +%s) + {int(timeout)} ))
 while :; do
   [ "$(docker inspect -f '{{{{.State.Running}}}}' {voter["container"]})" = true ] || {{ echo exited; exit 0; }}
@@ -440,15 +466,19 @@ done'''
             require(result != "timeout", f"voter slot {voter['slot']} did not open its ingress")
             return
 
-    def identity(self, voter, voter_sha256):
+    def identity(self, voter, voter_sha256, *, measuring=False):
         """The slot's process record, from the guest's view of its cgroup."""
         container = voter["container"]
         pid = self.lab.docker("inspect", "--format", "{{.State.Pid}}", container)
         require(pid.isdigit() and int(pid) > 0, f"slot {voter['slot']} has no live container process")
         if self.feature != "native":
-            actual = self.lab.docker("exec", container, "sha256sum", "/proc/1/exe")
-            require(actual == f"{voter_sha256}  /proc/1/exe",
-                    f"Running {self.runtime} voter executable differs from the staged digest")
+            # The unarmed standby only runs the measurement shell. Verify the
+            # packaged daemon there and its live PID after the controlled start.
+            executable = self.voter_executable() if measuring else "/proc/1/exe"
+            actual = self.lab.docker("exec", container, "sha256sum", executable)
+            stage = "Packaged" if measuring else "Running"
+            require(actual == f"{voter_sha256}  {executable}",
+                    f"{stage} {self.runtime} voter executable differs from the staged digest")
             if self.runtime == "V8":
                 digest = hashlib.sha256(self.package_files["app.bundle.js"]).hexdigest()
                 actual_bundle = self.lab.docker("exec", container, "sha256sum", V8_BUNDLE)
@@ -457,9 +487,24 @@ done'''
                 actual_inventory = self.lab.docker("exec", container, "sha256sum", PYTHON_INVENTORY)
                 require(actual_inventory == f"{self.python_inventory_digest()}  {PYTHON_INVENTORY}",
                         "Running CPython inventory differs from the staged digest")
-        lines = self.lab.run(f'''cgroup=$(sed -n 's/^0:://p' /proc/{int(pid)}/cgroup)
-echo "$cgroup"
-for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(cat /sys/fs/cgroup$cgroup/$name)"; done''').splitlines()
+        script = fr'''set -eu
+cgroup=$(sed -n 's/^0:://p' /proc/{int(pid)}/cgroup)
+printf '%s\n' "$cgroup"
+for name in cpu.max memory.max memory.swap.max memory.current; do
+    value=$(cat "/sys/fs/cgroup$cgroup/$name")
+    printf '%s %s\n' "$name" "$value"
+done'''
+        measure_disk = voter.get("role") == "standby" and not measuring
+        if measure_disk:
+            script += f"\ndu --summarize --one-file-system --block-size=1 -- {shlex.quote(voter['disk'])}"
+        lines = self.lab.run(script, timeout=30 if measure_disk else 900).splitlines()
+        require(len(lines) == (6 if measure_disk else 5), f"Invalid slot {voter['slot']} resource measurement")
+        if measure_disk:
+            used, _, disk = lines.pop().partition("\t")
+            require(used.isdigit() and disk == voter["disk"], "Invalid standby disk measurement")
+            require(self.lab.docker("inspect", "--format", "{{.State.Pid}}", container, timeout=15) == pid,
+                    "Standby process changed during capacity measurement")
+            voter["used_durable_bytes"] = int(used)
         cgroup, limits = lines[0], dict(line.split(" ", 1) for line in lines[1:])
         voter["limits"] = limits
         return docker_process(container, voter["disk"], cgroup, limits, voter_sha256)
@@ -479,12 +524,17 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
         """The limits this runner read from the voter's cgroup, and that record's digest."""
         voter = self.voters[index]
         record = {"container": voter["container"], "cgroup": voter["process"]["cgroup"], **voter["limits"]}
+        used_durable_bytes = 64 * 1024 * 1024
+        if voter.get("role") == "standby":
+            used_durable_bytes = voter.get("used_durable_bytes")
+            require(type(used_durable_bytes) is int, "Standby disk capacity was not measured")
+            record.update(disk=voter["disk"], used_durable_bytes=used_durable_bytes)
         quota, period = voter["limits"]["cpu.max"].split()
         body = json.dumps({
             "revision": revision, "cpu_millis": int(quota) * 1000 // int(period),
             "memory_bytes": int(voter["limits"]["memory.max"]),
             "memory_swap_disabled": voter["limits"]["memory.swap.max"] == "0",
-            "used_memory_bytes": int(voter["limits"]["memory.current"]), "used_durable_bytes": 64 * 1024 * 1024,
+            "used_memory_bytes": int(voter["limits"]["memory.current"]), "used_durable_bytes": used_durable_bytes,
             "evidence_sha256": evidence(record), "evidence_reference": f"docker:{voter['container']}"})
         path = f"{self.root}/cli/capacity-{index}.json"
         self.lab.run(f"TOKEN={self.secrets['token']}\n"
@@ -496,6 +546,8 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
 
     def observe_standby(self, voter, voter_sha256):
         """Measure the container before arming its daemon for a later Docker start."""
+        require(voter.get("role") == "standby" and voter["slot"] == INITIAL_VOTERS,
+                "Only the reserved fourth voter can enter standby measurement")
         container = voter["container"]
         flag = shlex.quote(f"{voter['disk']}/start-voter")
         ready = shlex.quote(f"{voter['disk']}/start-voter.measuring")
@@ -507,7 +559,7 @@ while [ ! -f {ready} ]; do
     [ "$(date +%s)" -lt "$deadline" ] || exit 1
     sleep 0.1
 done''', timeout=20)
-            process = self.identity(voter, voter_sha256)
+            process = self.identity(voter, voter_sha256, measuring=True)
         finally:
             self.lab.docker("stop", "--time", "5", container)
         require(self.lab.docker("inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}",
@@ -518,8 +570,10 @@ done''', timeout=20)
 
     def deploy(self, slots, voter_sha256, execution, timeout=600, *, initial_voters=3):
         require(initial_voters == 3 and slots in (3, 4), "Expected three initial voters and at most one standby")
-        require(self.feature == "native" or slots == initial_voters,
-                f"{self.runtime} storage has no standby driver")
+        require(slots == initial_voters or self.mode == "managed",
+                "A fourth voter requires a managed standby")
+        if slots > initial_voters and self.feature != "native":
+            require_lab_capacity(self.lab, slots)
         self.journal()
         self.network()
         store = self.start_rustfs()
@@ -536,11 +590,12 @@ done''', timeout=20)
         for voter in standby:
             voter["process"] = self.observe_standby(voter, voter_sha256)
         started = time.monotonic()
+        observe_boot = self.feature == "native" or self.mode == "managed"
         for voter in initial:
             self.lab.docker("start", voter["container"])
-            if self.feature == "native":
+            if observe_boot:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=False)
-        if self.feature == "native":
+        if observe_boot:
             for voter in initial:
                 voter["process"] = self.identity(voter, voter_sha256)
         if self.mode == "managed":
@@ -548,7 +603,8 @@ done''', timeout=20)
                                      self.secrets["token"])
             self.operator.provision([voter["identity"]["node"] for voter in initial], self.capacity,
                                     self.deployment.get("target", "sql"))
-        if self.feature == "native" or self.runtime != "Node":
+        compiled_guest = self.deployment.get("guest_storage_retry") or self.guest_binding_probe
+        if self.feature == "native" or self.runtime != "Node" or compiled_guest:
             for voter in initial:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
         # A retained restart keeps the container, disk and cgroup; read the
@@ -557,12 +613,16 @@ done''', timeout=20)
             voter["process"] = self.identity(voter, voter_sha256)
         processes = [voter["process"] for voter in self.voters]
         records = []
+        native_command = self.feature == "native" or bool(standby)
         for voter, process in zip(self.voters, processes):
             voter["plan"] = process
             slot = voter["slot"]
             public = f"http://{self.address(slot, 'public')}"
-            command = f"http://{self.address(slot, 'ingress')}" if self.feature == "native" else public
-            observation = command + ("/observe" if self.feature == "native" else "/cells/one")
+            command = f"http://{self.address(slot, 'ingress')}" if native_command else public
+            if self.feature == "native" or compiled_guest:
+                observation = f"http://{self.address(slot, 'ingress')}/observe"
+            else:
+                observation = f"{public}/cells/one"
             records.append({"slot": slot, "role": voter["role"], "process": process["id"], "endpoints": {
                 "public": public, "command": command, "observation": observation,
                 "peer": self.address(slot, "internal")}})
@@ -650,6 +710,9 @@ for clock do cat "$clock/offset-ms"; done
             "inspect", "--type", "container", "--format", "{{.Id}} {{.State.Status}} {{json .Config.Labels}}",
             process, timeout=15).split(" ", 2)
         owned = {LABEL: self.ident, ROLE: "voter", SLOT: str(slot)}
+        standby = voter.get("role") == "standby"
+        if standby:
+            owned[SLOT_ROLE] = "standby"
         labels = json.loads(raw_labels)
         require(container == process and isinstance(labels, dict)
                 and all(labels.get(key) == value for key, value in owned.items()),
@@ -690,16 +753,22 @@ cat offset-ms
             return self.wait_lease_expired(slot, process)
         if action == "start":
             require(state in ("created", "exited"), f"Slot {slot} is not stopped")
-            if voter.get("role") == "standby" and not voter.get("admitted"):
+            admitting = standby and not voter.get("admitted")
+            if admitting:
                 require(slot == INITIAL_VOTERS and self.operator is not None, "No managed standby was reserved")
             self.lab.docker("start", process, timeout=60)
+            if standby:
+                # The start entrypoint execs the measured binary. Wait for its
+                # native ingress before identifying the now-running daemon.
+                self.wait(voter, 120, ready=admitting, restart_exits=False)
             record = self.identity(voter, voter["plan"]["voter_sha256"])
             require(record == voter["plan"], f"Slot {slot} started with different effective limits or identity")
-            if voter.get("role") == "standby" and not voter.get("admitted"):
+            if admitting:
                 result = self.admit_standby(voter, record)
                 voter["admitted"] = True
                 return result
-            self.wait(voter, 120, ready=False, restart_exits=False)
+            if not standby:
+                self.wait(voter, 120, ready=False, restart_exits=False)
             return {"process": process}
         if action in ("pause", "resume"):
             pausing = action == "pause"
@@ -755,12 +824,13 @@ cat offset-ms
     def admit_standby(self, voter, record):
         slot = voter["slot"]
         require(slot == INITIAL_VOTERS and self.operator is not None, "No managed standby was reserved")
-        self.wait(voter, 120, ready=True, restart_exits=False)
         address = self.address(slot, "ingress")
         view = json.loads(self.lab.run(f"TOKEN={self.secrets['token']}\n"
-                                       f'curl -sf -m 10 -H "authorization: Bearer $TOKEN" http://{address}/observe',
+                                       f'curl --noproxy \'*\' -sf -m 10 -H "authorization: Bearer $TOKEN" '
+                                       f"http://{address}/observe",
                                        timeout=20))
-        require(view.get("standby") is True and view.get("node") == voter["identity"]["node"]
+        require(isinstance(view, dict) and view.get("standby") is True and view.get("slot") == slot
+                and view.get("node") == voter["identity"]["node"]
                 and view.get("groups") == [], "The standby did not root its own empty host")
         voter["process"] = record
         self.operator.admit(slot, voter["identity"]["node"], self.capacity)
@@ -896,28 +966,44 @@ def require_lab_capacity(lab, voter_slots):
             f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
 
 
-def image_binaries(feature, runtime):
+def image_binaries(feature, runtime, *, guest_storage_retry=False, voter_only=False):
+    if voter_only:
+        require(feature == "native" and not guest_storage_retry,
+                "The voter-only image is for native diagnostics")
+        return "/usr/local/bin", {"voter": BINARIES["voter"]}
     if feature == "native":
         return "/usr/local/bin", BINARIES
     require(GUEST_FEATURES.get(runtime) == feature, "The runtime does not match the voter feature")
-    return (PYTHON_BIN if runtime == "CPython" else "/usr/local/bin"), GUEST_BINARIES[runtime]
+    binaries = GUEST_BINARIES[runtime]
+    if guest_storage_retry:
+        binaries = {**binaries, "test": BINARIES["test"]}
+    return (PYTHON_BIN if runtime == "CPython" else "/usr/local/bin"), binaries
 
 
-def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node"):
+def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node",
+              guest_storage_retry=False, voter_only=False, sql_child_reply=False):
     """Check the lab and the image before any resource exists.
 
     The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
     and the CLI. No other execution's container is live. The image was built
-    from this committed source, and its embedded manifest matches it.
+    from this committed source, and its manifest and guest build mode match.
     Returns each role's executable digest inside the image.
     """
-    binary_root, binaries = image_binaries(feature, runtime)
+    binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
+                                           voter_only=voter_only)
+    require(not sql_child_reply or (feature != "native" and guest_storage_retry),
+            "The SQL child reply probe requires compiled guest binaries")
     require_lab_capacity(lab, voter_slots)
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
     require(lab.docker("image", "inspect", "--format",
                        '{{index .Config.Labels "org.opencontainers.image.revision"}}', image) == revision,
             "The image was built from another source revision")
+    if feature != "native":
+        qualification = lab.docker("image", "inspect", "--format",
+                                   '{{index .Config.Labels "' + SQL_REPLY_LOSS_LABEL + '"}}', image)
+        require(qualification == ("1" if sql_child_reply else "0"),
+                "The guest image's SQL reply-loss build mode differs from this run")
     isolated = ("run", "--rm", "--network", "none", "--entrypoint")
     embedded = {}
     for line in lab.docker(*isolated, "cat", image, f"{binary_root}/{MANIFEST}").splitlines():
@@ -929,8 +1015,9 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
     require(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests.values()),
             "Invalid executable digest inside the image")
     if feature != "native":
-        require(digests["test"] == manifest.get(GUEST_DRIVER),
-                f"The {runtime} diagnostic driver differs from committed source")
+        if not guest_storage_retry:
+            require(digests["test"] == manifest.get(GUEST_DRIVER),
+                    f"The {runtime} diagnostic driver differs from committed source")
         if runtime == "Node":
             check_node_image(lab, image, isolated, manifest)
     return digests
@@ -975,9 +1062,12 @@ def read_image_package(lab, image, package, members, limit):
             lab.docker("rm", helper)
 
 
-def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node"):
+def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node",
+                guest_storage_retry=False, voter_only=False):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
-    binary_root, binaries = image_binaries(feature, runtime)
+    binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
+                                           voter_only=voter_only)
+    require(set(digests) == set(binaries), "The staged executable roles differ from preflight")
     if feature != "native":
         require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)
                 and application not in digests.values(), f"{runtime} application must be a distinct verified artifact")
@@ -998,7 +1088,7 @@ def stage_image(lab, image, report, guest_report, digests, *, feature="native", 
             f"docker cp {helper}:{binary_root}/{name} {quoted}/{role}"
             for role, name in binaries.items()))
         listed = dict(reversed(line.split("  ", 1)) for line in lab.run(
-            f"cd {quoted} && sha256sum voter cli test").splitlines())
+            f"cd {quoted} && sha256sum {' '.join(binaries)}").splitlines())
         require(all(listed.get(role) == digests[role] for role in binaries), "The guest mirror's executables differ")
     finally:
         lab.docker("rm", helper)

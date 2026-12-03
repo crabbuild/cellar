@@ -1137,40 +1137,9 @@ impl NamespaceCell {
 
     fn list(&self, prefix: String, limit: i64, after: String, at: i64) -> Result<Value> {
         self.open()?;
-        ensure!(
-            (0..i64::MAX).contains(&limit)
-                && limit as usize <= crate::application::limits::current().kv.max_list_limit,
-            "KV_ERROR: invalid list limit"
-        );
-        let upper = prefix_upper(&prefix);
-        let mut query = String::from("SELECT name,metadata,expires_at FROM __sys_kv WHERE ");
-        query.push_str(if after.is_empty() {
-            "name>=?"
-        } else {
-            "name>?"
-        });
-        let mut params = vec![if after.is_empty() {
-            prefix.clone()
-        } else {
-            after
-        }
-        .into()];
-        if let Some(upper) = upper {
-            query.push_str(" AND name<?");
-            params.push(upper.into());
-        }
-        if !prefix.is_empty() {
-            query.push_str(" AND substr(name,1,?)=?");
-            params.push((prefix.chars().count() as i64).into());
-            params.push(prefix.into());
-        }
-        query.push_str(" AND (expires_at IS NULL OR expires_at>?) ORDER BY name LIMIT ?");
-        params.push(raft_expiry::observe(&self.storage, at)?.into());
-        params.push((limit + 1).into());
-        let rows = self.exec(&query, &params)?;
-        let complete = rows.len() <= limit as usize;
-        let keys = rows.into_iter().take(limit as usize).map(|row| Ok(json!({"name":text(&row,"name")?,"metadata":optional_text(&row,"metadata")?,"expiration":optional_integer(&row,"expires_at")?}))).collect::<Result<Vec<_>>>()?;
-        Ok(json!({"keys":keys,"complete":complete}))
+        let at = raft_expiry::observe(&self.storage, at)?;
+        let (query, params) = read::list_statement(prefix, limit, after, at)?;
+        read::list_page(self.exec(&query, &params)?, limit)
     }
 
     fn metrics(&self, at: i64) -> Result<Value> {
@@ -1197,6 +1166,14 @@ impl NamespaceCell {
             }
             if !rows.is_empty() {
                 raft_expiry::record(&self.storage, cutoff)?;
+            }
+            if self.storage.is_raft() {
+                tracing::trace!(
+                    target: "cellar::raft::kv_expiry",
+                    stage = "sweep-staged",
+                    cutoff_ms = cutoff,
+                    removed = rows.len(),
+                );
             }
             Ok(rows.len())
         })

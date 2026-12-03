@@ -11,13 +11,18 @@
 //! `POST /capacity` returns this voter's capacity attestation for the limits
 //! the runner verified. `POST /transfer/{namespace}` requests leadership
 //! transfer in the observed term. The caller confirms the election separately.
-use crate::configuration::{Config, Mode, Namespace, INITIAL_VOTERS, PROBE, TIMEOUT};
+use crate::binding_capacity;
+use crate::configuration::{
+    Config, Mode, Namespace, FORWARDED_CAPACITY_CLASS, INITIAL_VOTERS, PROBE, TIMEOUT,
+};
+use anyhow::Context as _;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
+use cellar::application::consensus::verification::cell_groups::CellImageCommitment;
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
 use serde_json::{json, Value};
@@ -39,6 +44,7 @@ pub struct Ingress {
     deployment: Value,
     started_at: Instant,
     queue: Option<Arc<crate::queue::Observations>>,
+    binding_capacity: Option<Arc<binding_capacity::Cut>>,
     standby_origin: Option<(NodeId, FleetCatalog)>,
 }
 
@@ -60,6 +66,7 @@ impl Ingress {
         domain: &ExecutionDomain,
         token: Arc<str>,
         queue: Option<Arc<crate::queue::Observations>>,
+        binding_capacity: Option<Arc<binding_capacity::Cut>>,
     ) -> anyhow::Result<Arc<Self>> {
         let standby_origin = if config.mode == Mode::Managed
             && !config.is_standby()
@@ -69,6 +76,19 @@ impl Ingress {
         } else {
             None
         };
+        let mut deployment = json!({
+            "mode": match config.mode {
+                crate::configuration::Mode::Managed => "managed",
+                crate::configuration::Mode::Unmanaged => "unmanaged",
+            },
+            "image": config.image,
+            "minimum": config.minimum,
+            "target": config.target.namespace().name(),
+        });
+        if config.container_port_supervision {
+            deployment["container_port_supervision"] = json!(true);
+            deployment["container_port_maintenance_held"] = json!(config.holds_port_maintenance());
+        }
         Ok(Arc::new(Self {
             cells: Mutex::new(None),
             startup: Mutex::new(None),
@@ -80,17 +100,21 @@ impl Ingress {
             namespaces: config.target.namespaces(),
             started_at: Instant::now(),
             queue,
+            binding_capacity,
             standby_origin,
-            deployment: json!({
-                "mode": match config.mode {
-                    crate::configuration::Mode::Managed => "managed",
-                    crate::configuration::Mode::Unmanaged => "unmanaged",
-                },
-                "image": config.image,
-                "minimum": config.minimum,
-                "target": config.target.namespace().name(),
-            }),
+            deployment,
         }))
+    }
+
+    fn probe(&self, name: &str) -> anyhow::Result<CellHistory> {
+        match self.binding_capacity.as_deref().map(|cut| cut.forwarded) {
+            Some(false) if name == "p1" => binding_capacity::target(false),
+            Some(true) if name == "t0" => binding_capacity::target(true),
+            Some(true) if name == "t1" => {
+                fixture_cell(Namespace::Sql, FORWARDED_CAPACITY_CLASS, name)
+            }
+            _ => probe(name),
+        }
     }
 
     fn authorized(&self, headers: &HeaderMap) -> Result<(), Reply> {
@@ -184,10 +208,14 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// The probe cell's logical history. Names are restricted to `p0` and `p1`.
 pub fn probe(name: &str) -> anyhow::Result<CellHistory> {
     anyhow::ensure!(matches!(name, "p0" | "p1"), "unknown probe cell");
+    fixture_cell(Namespace::Probe, PROBE, name)
+}
+
+fn fixture_cell(namespace: Namespace, class: &str, name: &str) -> anyhow::Result<CellHistory> {
     Ok(CellHistory {
         cluster: crate::configuration::cluster()?,
-        namespace: Namespace::Probe.id()?,
-        cell: CellId::new(format!("{PROBE}:{name}"))?,
+        namespace: namespace.id()?,
+        cell: CellId::new(format!("{class}:{name}"))?,
         incarnation: IncarnationId::new([9; 16])?,
     })
 }
@@ -243,7 +271,7 @@ async fn command(
         Err(reply) => return reply,
     };
     let prepared = (|| -> anyhow::Result<_> {
-        let cell = service.cell(probe(&name)?)?;
+        let cell = service.cell(ingress.probe(&name)?)?;
         let contract = cell.contract(&operation)?;
         let (id, retry) = command_id(&headers)?;
         let mut options = CommandOptions::new(id, retry);
@@ -257,7 +285,27 @@ async fn command(
         Ok(prepared) => prepared,
         Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
     };
-    match cell.command(&contract, body.to_vec(), options).await {
+    let trace = crate::application::binding_fingerprint(&operation, &body).map(|body_sha256| {
+        let command = format!(
+            "{}:{}",
+            hex::encode(options.id.client.bytes()),
+            options.id.sequence()
+        );
+        tracing::debug!(target: "cellar::primitive::sdk_binding",
+            phase = "dispatch", slot = ingress.slot, %operation, %command, %body_sha256,
+            timeout_ms = options.timeout.as_millis() as u64);
+        (command, body_sha256, Instant::now())
+    });
+    let result = cell.command(&contract, body.to_vec(), options).await;
+    if let Some((command, body_sha256, started)) = trace {
+        let failure = result.as_ref().err();
+        tracing::debug!(target: "cellar::primitive::sdk_binding",
+            phase = "dispatch_finished", slot = ingress.slot, %operation, %command, %body_sha256,
+            success = result.is_ok(), cause = ?failure.map(|error| &error.cause),
+            ambiguous = failure.is_some_and(|error| error.ambiguous),
+            elapsed_ms = started.elapsed().as_millis() as u64);
+    }
+    match result {
         Ok(receipt) => match serde_json::from_slice::<Value>(&receipt.result) {
             Ok(result) => {
                 // The probe records a typed refusal so the same command can
@@ -280,6 +328,9 @@ async fn command(
             Err(error) => failure(StatusCode::BAD_GATEWAY, &error.to_string(), false),
         },
         Err(error) => match error.cause.refusal() {
+            Some(CommandFailure::Overloaded) if !error.ambiguous => {
+                failure(StatusCode::SERVICE_UNAVAILABLE, "Overloaded", false)
+            }
             Some(CommandFailure::Interrupted {
                 command,
                 checkpoints,
@@ -305,6 +356,47 @@ async fn command(
     }
 }
 
+async fn container_socket_state(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let prepared = (|| -> anyhow::Result<_> {
+        let cell = service.cell(probe(&name)?)?;
+        let contract = cell.contract(crate::container_port::SOCKET_STATE)?;
+        let id = header(&headers, "x-query-id").context("x-query-id")?;
+        let invocation = ProposalId::new(crate::configuration::id(id)?)?;
+        Ok((cell, contract, invocation))
+    })();
+    let (cell, contract, invocation) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
+    };
+    match cell
+        .query(
+            invocation,
+            &contract,
+            Vec::new(),
+            QueryOptions {
+                consistency: QueryConsistency::Linearizable,
+                timeout: TIMEOUT,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(response) => match serde_json::from_slice(&response.result) {
+            Ok(value) => (StatusCode::OK, Json(value)),
+            Err(error) => failure(StatusCode::BAD_GATEWAY, &error.to_string(), false),
+        },
+        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
+    }
+}
+
 async fn enroll(
     State(ingress): State<Arc<Ingress>>,
     Path(name): Path<String>,
@@ -321,7 +413,7 @@ async fn enroll(
         hex::decode_to_slice(creation, &mut bytes)?;
         let timeout = budget(&headers)?.unwrap_or(TIMEOUT);
         Ok((
-            service.cell(probe(&name)?)?,
+            service.cell(ingress.probe(&name)?)?,
             ProposalId::new(bytes)?,
             timeout,
         ))
@@ -553,6 +645,39 @@ async fn observe_clock(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) 
     )
 }
 
+async fn observe_kv_expiry(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let observed = async {
+        let scope = cellar::engine_api::kv_cell_scope("primitive/k0", 0);
+        let keys = [
+            "case30/clock/sdk",
+            "case30/clock/native",
+            "case30/clock/axum",
+        ];
+        let witness = cellar::application::consensus::verification::cell_groups::kv_expiry_witness(
+            &service,
+            Namespace::Kv.group()?,
+            &scope,
+            keys.map(str::to_owned),
+            TIMEOUT,
+        )
+        .await?;
+        anyhow::Ok(serde_json::to_value(witness)?)
+    }
+    .await;
+    match observed {
+        Ok(witness) => (StatusCode::OK, Json(witness)),
+        Err(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{error:#}"),
+            false,
+        ),
+    }
+}
+
 async fn observe_queue(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
     if let Err(reply) = ingress.authorized(&headers) {
         return reply;
@@ -610,9 +735,125 @@ async fn grant_standby_origin(State(ingress): State<Arc<Ingress>>, headers: Head
     }
 }
 
+#[derive(serde::Deserialize)]
+struct CapacityObservation {
+    challenge: Option<String>,
+}
+
+async fn capacity_observation(
+    State(ingress): State<Arc<Ingress>>,
+    Path(operation): Path<String>,
+    Query(observation): Query<CapacityObservation>,
+    headers: HeaderMap,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let Some(cut) = &ingress.binding_capacity else {
+        return failure(StatusCode::NOT_FOUND, "capacity fixture disabled", false);
+    };
+    let observed = async {
+        if matches!(operation.as_str(), "cut" | "source-cut") {
+            let mut sample = json!({
+                "checkpoint": cut.observation()?,
+                "node": hex::encode(service.identity().node.bytes()),
+                "process": hex::encode(service.identity().process.bytes()),
+            });
+            if operation == "source-cut" {
+                let performance = service.performance();
+                anyhow::ensure!(
+                    performance.available && !performance.saturated,
+                    "capacity fixture performance sample unavailable"
+                );
+                let binding_history_hints = performance
+                    .counters
+                    .iter()
+                    .find(|counter| counter.name == "cell_binding_applied_history_hints")
+                    .context("capacity fixture binding history hints")?
+                    .value;
+                sample["performance_source"] = json!(performance.source);
+                sample["binding_history_hints"] = json!(binding_history_hints);
+            }
+            return Ok(sample);
+        }
+        let target = service.cell(binding_capacity::target(cut.forwarded)?)?;
+        match operation.as_str() {
+            "local-state" | "state" => {
+                let mut options = QueryOptions::default();
+                if operation == "local-state" {
+                    // The requested follower independently exposes its applied
+                    // image. Cut authority comes from the owner's synced latch.
+                    options.routing = QueryRouting::Local;
+                    options.consistency = QueryConsistency::Stale;
+                }
+                let read = target
+                    .query(
+                        ProposalId::new([136; 16])?,
+                        &target.contract(binding_capacity::STATE)?,
+                        vec![],
+                        options,
+                    )
+                    .await?;
+                Ok(json!({
+                    "state": serde_json::from_slice::<Value>(&read.result)?,
+                    "sequence": read.version.sequence.get(),
+                    "materialized": matches!(read.version.image.commitment, CellImageCommitment::Materialized(_)),
+                    "term": read.witness.position.term.get(),
+                    "node": hex::encode(read.served_by_node.node.bytes()),
+                    "process": hex::encode(read.served_by_node.process.bytes()),
+                }))
+            }
+            "receipt" => {
+                let challenge = observation.challenge.as_deref().context("original parent challenge")?;
+                let request = binding_capacity::receipt(&target, ingress.durability, challenge)?;
+                let expected = request.id;
+                let error = target
+                    .receipt(request, TIMEOUT)
+                    .await
+                    .err()
+                    .context("original child returned a successful receipt")?;
+                match error.refusal() {
+                    Some(CommandFailure::Interrupted { command, checkpoints }) if *command == expected => {
+                        Ok(json!({
+                            "command": format!("{}:{}", hex::encode(command.client.bytes()), command.sequence()),
+                            "checkpoints": checkpoints,
+                        }))
+                    }
+                    _ => Err(anyhow::Error::from(error)),
+                }
+            }
+            _ => anyhow::bail!("unknown capacity observation"),
+        }
+    }
+    .await;
+    match observed {
+        Ok(body) => (StatusCode::OK, Json(body)),
+        Err(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{error:#}"),
+            false,
+        ),
+    }
+}
+
 pub fn router(ingress: Arc<Ingress>) -> Router {
-    Router::new()
+    let mut router = Router::new();
+    if ingress.namespaces.contains(&Namespace::Kv) {
+        router = router.route("/observe-kv-expiry", get(observe_kv_expiry));
+    }
+    if ingress.binding_capacity.is_some() {
+        router = router.route(
+            "/fixture/binding-capacity/{operation}",
+            get(capacity_observation),
+        );
+    }
+    router
         .route("/sdk/{cell}/{operation}", post(command))
+        .route(
+            "/sdk/{cell}/container-port-socket-state",
+            get(container_socket_state),
+        )
         .route("/enroll/{cell}", post(enroll))
         .route("/observe", get(observe))
         .route("/observe-clock", get(observe_clock))

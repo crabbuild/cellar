@@ -15,10 +15,17 @@ after the originating invocation or leader term ends.
 
 Keep recovery limited to a retained provider volume by default. Add an explicit
 policy for checkpointed volumes at deployment registration, bound to the
-provider identity, class schema and mount set. For that policy, an operator
-requests a checkpoint at a specific cell history and binding generation. The
-operator receives the exact cell archive cut and volume manifest together once
-both are durable. Writes after the selected cut belong to a later checkpoint.
+exact provider identity, class schema, manifest version, payload catalog and
+mount set. Advertise this capability through the admitted class provider
+declaration only when the provider can prove exclusive physical custody and
+reopen a sealed operation after restart. The current
+[`ExecutionOperationKind`](../../../../crates/cellar/application/container_controller/values.rs)
+and ordinary named and native adapters have no checkpoint or restore operation.
+Use a typed operator boundary for those operations. For the checkpointed policy,
+an operator requests a checkpoint at a specific cell history and binding
+generation. The operator receives the exact cell archive cut and volume manifest
+together once both are durable. Writes after the selected cut belong to a later
+checkpoint.
 A deployment that needs per-write durable volume acknowledgements needs a
 provider with that contract.
 
@@ -50,8 +57,10 @@ parent or type changes before installation.
 ### Operator requests and outcomes
 
 The checkpoint request names the original operation ID, exact cell history,
-binding name, generation and volume identity. Its authority is a current
-operator grant for that binding and a verified claim at the namespace minimum.
+binding name, generation, original create identity and physical volume identity.
+Bind its canonical bytes to the admitted controller configuration, mount
+profile, original deadline and effective durability minimum. Require a current
+operator grant for that binding and an exact claim proved at that minimum.
 The controller checks the grant and the claim. The provider verifies the
 binding and physical identity against its journal. The caller can inspect
 the same operation through a successor claim. A completed receipt identifies
@@ -62,18 +71,23 @@ retained disk.
 
 The restore request names the original restore operation ID, the selected
 archive cut and manifest from the checkpoint receipt, the old binding and
-the destination history and binding. It carries independent authority to
-permanently fence the old deployment. The controller records that authority's
-verified outcome before creating its destination mount. A completed receipt
-identifies the installed volume and its destination binding proof. A response
-lost at either boundary is reconciled by the respective original operation ID.
+the destination history, provider configuration, class schema and binding.
+Bind its canonical bytes to the independently verified scope of old-host
+fencing. The controller records that evidence before creating its destination
+mount. A reused ID with different bytes refuses before acquiring pins or
+creating a volume. A completed receipt identifies the installed volume and its
+destination binding proof. A response lost at either boundary is reconciled
+by the respective original operation ID.
 
 ## Capturing a cut
 
 1. Admit one durable checkpoint operation for the exact active binding and
    unchanged original request identity. The cell records its intent before the
    provider acts. Acquire the provider's binding lifecycle admission and
-   suspend new provider effects for this generation.
+   suspend new provider effects for this generation. Fence ordinary callbacks
+   and maintenance mutations of this cell and join or settle already admitted
+   turns, including parked writers, before sealing the mount. The cell owner
+   keeps this barrier across term changes. Other cells in the group may commit.
 2. Close and join exec and relay custody. Stop and join the application
    namespace and verify that the engine has no other writer mounted on the
    volume. The backend takes physical custody of the volume for the duration
@@ -83,10 +97,13 @@ lost at either boundary is reconciled by the respective original operation ID.
    closed. A lost response reconciles that operation. An incomplete transfer
    retains its upload root and remains unselectable.
 4. Publish a cell checkpoint that references the manifest, proving the exact
-   binding and cut identity. The archive verifier must resolve and hash the
-   complete manifest and chunks before that cell archive cut can be selected
-   for volume recovery. A capture with no committed reference remains a
-   provider-owned pending upload until the owner can prove it is unreachable.
+   binding, committed cell version and image identity. The archive verifier
+   resolves and hashes the complete manifest and chunks. Retain the exact
+   verified group archive cut with a hold owned by the checkpoint operation.
+   A durable catalog CAS selects the cut and hold under the checkpoint operation
+   ID before releasing the cell barrier. A capture with no committed reference
+   remains a pending upload until both admission and publication under its
+   original ID are sealed.
 5. Release admission after the owned physical and cell transitions settle.
    Only the fixed provider scaffold may restart automatically. A term change
    cannot extend a deadline or implicitly replace a checkpoint identity.
@@ -102,23 +119,31 @@ controller's execution profile, including its file helpers. Verify the
 provider's full attachment inventory, including stopped containers that could
 restart. The ownership-filtered Docker inventory does not establish exclusivity.
 The provider must control admission of new attachments and host-side writers
-throughout the cut. On restart, closed admission stays in force while the
-controller verifies that the same physical volume is present and all writers
-have stopped. Bind the physical identity to the accepted engine and to a
-provider attestation kept outside the application-writable mount. A Docker
-name and labels do not prove physical identity after delete and recreate.
-A missing journal, an unmanaged mount, or an unverifiable identity or writer
-keeps the binding unavailable. A partial capture can restart from the same
-quiesced bytes and operation while its upload hold remains durable.
+throughout the cut, including when the controller is offline. A restarted
+controller must verify continuous exclusion before reusing partially uploaded
+bytes. A fresh inventory only establishes current attachments. Bind the
+physical identity to the accepted engine and an independently verifiable
+volume instance, with evidence retained outside the application-writable
+mount. The existing [Docker volume inspection](../../../../crates/cellar-container/controller/docker/engine.rs)
+checks the name, driver and labels. That evidence is reproducible after delete
+and recreate. A provider that exposes only those checks cannot advertise this
+profile. A missing journal, an unmanaged mount, or an unverifiable identity or
+writer keeps the binding unavailable. With continuous exclusion and a durable
+upload hold, a partial capture can restart from the same quiesced bytes and
+operation.
 
 The checkpoint operation first reconciles earlier unresolved provider
 mutations for the binding. A failed reconciliation keeps the cut unavailable.
-The cell checkpoint stores the exact immutable manifest digest and length
-alongside the provider's checkpoint identity. The selected archive cut must
-contain that reference. Reading a newer manifest for the same volume name or
-generation cannot authorize recovery. If the run is lost after the provider
-seals its manifest, the owner queries that same checkpoint operation before
-attempting publication again.
+The cell checkpoint stores the provider's checkpoint identity and complete
+immutable manifest reference, including its catalog, allocation identity,
+digest and length. The selected archive leaf must cover the exact cell version,
+commit witness and image that committed that reference. The winner record binds
+that leaf and archive cut to the original request digest and its retention root.
+Keep that record independently durable and readable after voter or provider disk
+loss. A competing publisher or a lost CAS response reads the selected winner.
+A later root carrying the same manifest can never replace it. If the provider's
+seal reply is lost, query that same checkpoint operation before attempting
+publication again.
 
 ### Operation states and retries
 
@@ -132,20 +157,23 @@ its current claim.
 
 | Durable state | Owner and recovery action |
 | --- | --- |
-| Intent | The cell owner queries the provider by the original ID. A terminal no-entry refusal permits the cell to close the intent. An absent or lost reply leaves it pending. |
+| Intent | The cell owner queries the provider by the original ID. A durable no-entry tombstone excludes delayed provider submission. An absent or lost reply leaves it pending. |
 | Write admission closed | The provider verifies the original mount and finishes joining its writers. New mutations and replacement remain fenced. |
 | Cut sealed | The provider can resume only the upload of the sealed bytes. It retains its upload hold and returns the same manifest once verified. |
-| Cell reference committed | The archive owner verifies the exact manifest and installs archive pins. The provider keeps its upload hold and closed admission. |
-| Cut published | The original archive cut proves the receipt. The provider can release its hold and reopen the fixed scaffold once the current binding claim is verified. |
-| Definitively abandoned | The cell has made publication impossible and the provider has finished entered work. Retire the upload with the catalog's guarded protocol. Reopening still requires the active binding claim. |
+| Cell reference committed | The archive owner verifies the exact manifest and installs archive pins. The provider keeps its upload hold and closed admission. Finish selecting the cut under the original operation. |
+| Cut published | The catalog winner and retained archive cut prove the receipt. The provider can release its hold and reopen the fixed scaffold once the current binding claim is verified. |
+| Definitively abandoned | A terminal cell decision excludes reference publication under the original ID. Join or fence entered provider work before retiring the upload with the catalog's guarded protocol. Reopening still requires the active binding claim. |
 
 The original deadline limits entry to a new physical capture. A caller can time
 out or cancel while the provider or archive owner is still completing entered
 work. Its retry reads the same operation, and a term change cannot reopen write
 admission or restart capture on a different volume. After expiry, only already
-entered work and reconciliation may advance the journal. The provider records a
-terminal refusal only when future entry and publication under that ID are both
-impossible.
+entered work and reconciliation may advance the journal. Seal the cell intent
+against future publication using the same conditional transition that commits the
+manifest reference. The caller reconciles an unknown outcome against that record.
+If the reference won, finish publishing its exact cut. If abandonment won,
+the provider must still prove that late entry is fenced and entered work has
+settled. A provider no-entry tombstone proves only provider entry refusal.
 
 ### Transferring the retention hold
 
@@ -164,6 +192,22 @@ upload holds in that catalog before accepting any bytes. The provider's local
 journal records checkpoint identity and progress. The archive and collector
 can discover the durable upload holds with the provider offline.
 
+Give the checkpoint operation an explicit remote
+[`CellGroupArchiveHold`](../../../../crates/cellar/durability/raft/cell_groups/archive/ownership/mod.rs)
+before the winner CAS. Acquire it while that cut is the selected archive
+head, or allocate the checkpoint's own hold in the CAS that publishes the
+cut. Persist the hold allocation intent under the checkpoint operation so
+a lost response reconciles the same hold. If the archive head advanced before
+the hold could commit, reconcile the original intent before selecting a
+candidate. A replacement candidate must prove the exact committed cell leaf
+under the existing barrier and obtain its own hold before the winner CAS.
+Collection reads the registry's root set after the ordinary archive publisher
+advances its head and releases its own hold. Keep the checkpoint hold while
+winner selection is unknown. Release a losing candidate only after a durable
+decision excludes its selection. The winning hold stays with the checkpoint
+receipt until retirement closes admission to new restores and every entered
+restore has settled.
+
 The [archive owner](../../../../crates/cellar/durability/raft/cell_groups/archive/payloads.rs)
 installs its scoped pins before making the cut selectable. Its pins cover the
 same manifest digest, length and complete chunk set held by the provider.
@@ -175,9 +219,8 @@ retired allocation's immutable object identity.
 The operator's checkpoint receipt names the cell archive cut, provider
 checkpoint operation and manifest digest. A retry returns the same receipt
 after both proofs exist. Provider operations that write to the volume stay
-fenced until publication settles. The cell can continue committing unrelated
-SQLite work because the selected archive cut identifies the transaction that
-contains the manifest reference.
+fenced until publication settles. The cell resumes ordinary work after the
+winning catalog record is durable and the current owner rechecks the binding.
 
 ## Restore and collection
 
@@ -191,6 +234,33 @@ binding, generation and manifest reference in its selected cell leaf. Pin every
 required manifest in the verified set before starting reconstruction.
 Independently fence the old execution lineages and old provider hosts before
 admitting a replacement.
+Reject a selected cut that loses S3-acknowledged effects in the recovery horizon
+unless the operator explicitly authorizes that older rollback. The selected cut
+determines which cell and provider receipts survive. Record unresolved original
+effects as recovery debt for reconciliation under their original identities.
+The new history cannot use missing old receipts to replay a provider operation.
+
+### Changing provider identity
+
+The existing [`recover_history`](../../../../crates/cellar/application/container_controller/mod.rs)
+revokes the old incarnation in its original controller journal. Its recovery
+credential authorizes that transition. The deployment's infrastructure fence
+must also prove that the original execution can never resume, even if an old
+controller, engine or voter is restarted. A new controller cannot supply that
+proof by inspecting its own empty inventory.
+
+The [`provider_binding` declaration](../../../../crates/cellar/application/consensus/class.rs)
+binds the controller configuration into the namespace schema. When the
+destination identity differs, recovery must durably admit the exact source and
+destination provider declarations and schemas under the selected replacement
+history. Bind that decision to the original restore request, archive cut and
+independent fence. The destination verifies it before staging the volume. It
+serves only after its fresh binding and schema are committed. The current
+controller API cannot replace a provider identity in place. A deployment that
+lacks the recovery admission or old-host evidence refuses the replacement.
+
+### Installing the selected cut
+
 Verify chunks and reconstruct each volume into an isolated, fresh mount. Bind
 the resulting resource identity to the fresh cell history, and keep it
 unavailable until both the provider attestation and the group's fresh-quorum
@@ -203,17 +273,19 @@ the original checkpoint identity. It leaves identifiers in historical receipts
 intact. Authorization for a new provider operation uses the replacement's
 fresh binding and claim.
 
-Before creating the replacement mount, durably bind a restore operation to the
-selected archive cut, manifest, old binding and destination history. Retries
-inspect or continue that same isolated mount. Snapshot pins remain in force
-until the destination install is durable or the controller fences and disposes
-of the isolated mount. Verify the reconstructed files and metadata and sync
-them and their containing directories to the destination volume. Record the
-mount identity and verified manifest in the provider journal before committing
-the replacement binding. On restart, reopen the same isolated mount and verify
-its identity and durable install record before admitting writes. A lost install
-reply leaves the mount isolated until reconciliation proves both the binding
-and the provider journal agree. The replacement must also reassert the old-host
+Before creating the replacement mount, reserve its instance under the original
+restore request in the destination journal. A lost create reply must reconcile
+that reservation by attested instance identity. An absent lookup or a matching
+name alone cannot authorize a second mount. Once identified, retries continue
+that same isolated mount and verify its complete file set and profile before
+install. Snapshot pins remain in force until the destination install is durable
+or the controller fences and disposes of the isolated mount. Verify the files
+and metadata and sync them and their containing directories to the destination
+volume. Record the mount identity and verified manifest in the provider journal
+before committing the replacement binding. On restart, reopen the same isolated
+mount and verify its identity and durable install record before admitting writes.
+A lost install reply leaves the mount isolated until reconciliation proves that
+the binding and provider journal agree. The replacement must reassert the old-host
 fence on restart. These steps reuse the controller's
 [history revocation contract](../../../../crates/cellar-container/controller.md#disaster-recovery-and-shutdown).
 
@@ -228,20 +300,31 @@ affected binding unavailable.
 
 - Capture actual provider bytes while a detached writer is active. Verify the
   capture fence halts writes and a stale grant cannot restart them.
+- Hold an already admitted same-cell callback after a storage checkpoint.
+  Verify the volume capture barrier settles the callback before taking the cut,
+  preserves the exact cell image while the archive publishes, and allows other
+  cells to commit.
 - Inject lost replies and crash after each of the physical seal, first object
   upload, manifest addition, cell reference and archive publication. Replay
   the original checkpoint identity, and verify exactly one selected manifest.
 - Crash immediately after fencing new writes. Verify that a retained
   controller resumes the quiesced operation with write admission still closed.
   Repeat with the journal removed and with an unmanaged writer and verify that
-  the binding stays unavailable.
+  the binding stays unavailable. Attempt an attachment while the controller is
+  offline and remove it before restart. Resume only if the provider can prove
+  that attachment was fenced throughout the outage.
 - Expire the caller and transfer the cell term after the physical cut seals.
   Verify the successor only reconciles the original operation and the provider
   cannot reopen writes until it verifies the published cut and current binding.
 - Interrupt the transfer of the retention hold after each owner records its
-  proof. Run collection before retrying and verify that the selected cut still
-  restores every chunk. Collect an abandoned upload after proving its reference
-  cannot commit.
+  proof. Advance the ordinary archive head and release its predecessor hold
+  while the checkpoint winner CAS response is lost. Run archive and payload
+  collection before retrying. Verify that lookup returns the original cut and
+  the cut restores every chunk. Collect an abandoned upload after proving its
+  reference cannot commit.
+- Race a delayed cell reference publication against abandonment under the
+  original operation ID. The winning cell decision controls publication and
+  provider hold release, including when its reply is lost.
 - Restore an older retained cut after replacing and deleting newer volumes.
   Verify original bytes, metadata and operation receipts. Inject missing and
   corrupt objects and an unconfirmed old-host fence. Verify that the
@@ -250,8 +333,17 @@ affected binding unavailable.
 - After a checkpoint, reopen writes and publish a later cell cut carrying the
   same manifest reference. Substitute that later cut for the one named in the
   checkpoint receipt. Restore must refuse before creating a replacement mount.
+  Lose the original catalog selection reply and verify checkpoint lookup
+  returns the original cut.
+- Nominate a different controller, altered class schema or mount profile under
+  the original restore ID. Verify that a valid checkpoint and an operator
+  credential alone cannot admit that destination. After a verified replacement,
+  restart the old controller and submit an old claim with a higher sequence.
+  The old claim must still refuse before provider work.
 - Lose the replacement install reply. Verify the isolated mount only opens
   after replay of the original install and corroborating fresh binding state.
+  Also lose the earlier volume create reply and verify that replay produces
+  exactly one attested mount instance.
 - Kill the replacement provider on each side of its durable install record.
   Reopen from the retained disk and verify that every reported file and its
   metadata survive. Recreate a mount under the same Docker name and labels

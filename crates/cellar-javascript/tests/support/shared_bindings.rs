@@ -41,8 +41,10 @@ pub fn enable_tracing() -> Result<()> {
         .map_err(anyhow::Error::msg)
 }
 
-fn configure(deployment: &mut cellar::fleet::LoadedDeployment) {
-    deployment.crons.push(CRON.into());
+fn configure(deployment: &mut cellar::fleet::LoadedDeployment, run_cron: bool) {
+    if run_cron {
+        deployment.crons.push(CRON.into());
+    }
     let options = &mut deployment.options;
     // The cron namespace is declared by the schedule, separately from cell classes.
     options.do_classes.extend(
@@ -147,19 +149,39 @@ async fn delivery_diagnostics(
     format!("Queue broker peek {queue:?}. DLQ peek {dead:?}")
 }
 
-async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &str) -> Result<()> {
+async fn check_children(client: &reqwest::Client, cluster: &Cluster, voter: usize) -> Result<()> {
     let child = send(client, cluster, voter, reqwest::Method::GET, "/children").await?;
     ensure!(
         child == json!({"buffered": 7, "streamed": "chunk"}),
         "child results: {child}"
     );
+    Ok(())
+}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QueueRound {
+    Bindings,
+    BindingsWarmed,
+    Isolated,
+}
+
+async fn round(
+    client: &reqwest::Client,
+    cluster: &Cluster,
+    voter: usize,
+    key: &str,
+    round: QueueRound,
+) -> Result<()> {
+    let (write_route, state_route) = match round {
+        QueueRound::Bindings | QueueRound::BindingsWarmed => ("write", "state"),
+        QueueRound::Isolated => ("only-queue", "delivery-count"),
+    };
     let written = send(
         client,
         cluster,
         voter,
         reqwest::Method::POST,
-        &format!("/write/{key}"),
+        &format!("/{write_route}/{key}"),
     )
     .await?;
     ensure!(
@@ -168,7 +190,10 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
     );
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     let observer = (voter + 1) % cluster.urls.len();
-    let state_path = format!("/state/{key}");
+    let state_path = format!("/{state_route}/{key}");
+    if round == QueueRound::Isolated {
+        eprintln!("public Queue send returned for {key}");
+    }
     loop {
         let state = match send(client, cluster, observer, reqwest::Method::GET, &state_path).await {
             Ok(state) => state,
@@ -177,10 +202,12 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
                 return Err(error.context(diagnostics));
             }
         };
-        ensure!(
-            state["writes"] == 1 && state["kv"] == json!({"value": key}),
-            "binding state: {state}"
-        );
+        if round != QueueRound::Isolated {
+            ensure!(
+                state["writes"] == 1 && state["kv"] == json!({"value": key}),
+                "binding state: {state}"
+            );
+        }
         if state["delivered"] == 1 {
             // The SQL insert commits before the guest asks the broker to ack.
             // Peek includes active leases, so a retained row still owns a retry.
@@ -206,6 +233,9 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
                     tokio::time::Instant::now() < deadline,
                     "Queue settlement exceeded the original observation deadline"
                 );
+                if round == QueueRound::Isolated {
+                    eprintln!("public Queue delivery and broker drain confirmed for {key}");
+                }
                 return Ok(());
             }
         }
@@ -284,17 +314,18 @@ pub async fn run(
     minimum: Durability,
     store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<()> {
-    run_scenario(application, image, minimum, store, false).await
+    run_scenario(application, image, minimum, store, None).await
 }
 
-/// Isolate the existing first delivery oracle from leader transfer and cron.
-#[allow(dead_code)] // The CPython full fixture also includes this module.
+/// Run the first delivery and settlement oracle on three hosted voters.
 pub async fn run_first_queue_round(
     application: Arc<dyn Application>,
     image: RaftImageStorage,
     minimum: Durability,
+    round: QueueRound,
+    store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<()> {
-    run_scenario(application, image, minimum, None, true).await
+    run_scenario(application, image, minimum, store, Some(round)).await
 }
 
 async fn run_scenario(
@@ -302,8 +333,15 @@ async fn run_scenario(
     image: RaftImageStorage,
     minimum: Durability,
     store: Option<Arc<dyn object_store::ObjectStore>>,
-    first_queue_round: bool,
+    first_queue_round: Option<QueueRound>,
 ) -> Result<()> {
+    let run_cron = first_queue_round.is_none();
+    // Cron is the final service in the full fixture, with its own namespace.
+    let services: &[&str] = if run_cron {
+        &SERVICES
+    } else {
+        &SERVICES[..SERVICES.len() - 1]
+    };
     let cluster = shared_cluster::start_with_bindings(
         application,
         Deployment {
@@ -315,8 +353,8 @@ async fn run_scenario(
             ingress: Ingress::Native,
             store,
         },
-        &SERVICES,
-        configure,
+        services,
+        |deployment| configure(deployment, run_cron),
     )
     .await?;
     let outcome = async {
@@ -325,20 +363,45 @@ async fn run_scenario(
             .no_proxy()
             .timeout(TIMEOUT)
             .build()?;
-        let ready = send(&client, &cluster, leader, reqwest::Method::POST, "/setup").await?;
-        ensure!(ready == json!({"ready": true}), "binding setup: {ready}");
-        round(
-            &client,
-            &cluster,
-            (leader + 1) % cluster.urls.len(),
-            "before",
-        )
-        .await?;
-        if first_queue_round {
-            return Ok(());
+        let setup_paths: &[&str] = match first_queue_round {
+            Some(QueueRound::Bindings | QueueRound::BindingsWarmed) => {
+                &["/setup/writes", "/setup/deliveries"]
+            }
+            Some(QueueRound::Isolated) => &["/setup/deliveries"],
+            None => &["/setup"],
+        };
+        for path in setup_paths {
+            let ready = send(&client, &cluster, leader, reqwest::Method::POST, path).await?;
+            ensure!(
+                ready == json!({"ready": true}),
+                "binding setup {path}: {ready}"
+            );
         }
+        let follower = (leader + 1) % cluster.urls.len();
+        if let Some(first) = first_queue_round {
+            if first == QueueRound::BindingsWarmed {
+                // Enroll the same KV and Queue through normal guest calls
+                // before timing the unchanged compound request. Use separate
+                // data keys and complete the warmup delivery before measuring.
+                let ready = send(
+                    &client,
+                    &cluster,
+                    follower,
+                    reqwest::Method::POST,
+                    "/setup/warm-kv",
+                )
+                .await?;
+                ensure!(ready == json!({"ready": true}), "KV warmup: {ready}");
+                round(&client, &cluster, follower, "warmup", QueueRound::Isolated).await?;
+                eprintln!("warm diagnostic finished KV and Queue pre-enrollment");
+            }
+            return round(&client, &cluster, follower, "before", first).await;
+        }
+        check_children(&client, &cluster, follower).await?;
+        round(&client, &cluster, follower, "before", QueueRound::Bindings).await?;
         let successor = cluster.move_leader().await?;
-        round(&client, &cluster, leader, "after").await?;
+        check_children(&client, &cluster, leader).await?;
+        round(&client, &cluster, leader, "after", QueueRound::Bindings).await?;
         let retained = send(
             &client,
             &cluster,

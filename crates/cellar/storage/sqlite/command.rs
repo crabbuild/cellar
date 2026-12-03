@@ -3,6 +3,7 @@
 //! Restricted SQLite turns for the private Raft command image.
 
 use anyhow::{ensure, Context as _, Result};
+use cellar_logic::consensus::{CommandFailure, CommandId};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{ffi, Connection, OpenFlags, Params, Row};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
@@ -32,9 +33,25 @@ pub struct CommandInputs {
 pub struct CommandTransaction<'a> {
     frame: &'a CommandFrame,
     inputs: CommandInputs,
+    binding_receipt_pin: Cell<Option<CommandId>>,
 }
 
 impl CommandTransaction<'_> {
+    /// The callback has staged a recovery reference. Its ordinary command
+    /// receipt will take custody of the pin when that receipt is inserted.
+    pub(crate) fn pin_binding_receipt(&self, id: CommandId) -> Result<()> {
+        ensure!(
+            self.binding_receipt_pin.get().is_none(),
+            CommandFailure::CorruptState
+        );
+        self.binding_receipt_pin.set(Some(id));
+        Ok(())
+    }
+
+    pub(crate) fn binding_receipt_pin(&self) -> Option<CommandId> {
+        self.binding_receipt_pin.get()
+    }
+
     pub(crate) fn begin_native_alarm(&self, generation: [u8; 16]) -> Result<()> {
         ensure!(
             self.frame.native_alarm.get().is_none(),
@@ -260,6 +277,7 @@ impl ActiveCommand {
             let result = callback(&CommandTransaction {
                 frame: &self.frame,
                 inputs: self.inputs,
+                binding_receipt_pin: Cell::new(None),
             })?;
             drop(self.frame.connection()?);
             Ok(result)

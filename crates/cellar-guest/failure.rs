@@ -512,7 +512,7 @@ mod tests {
         for name in [
             "workers.rpc",
             "container.start",
-            "response.start",
+            "response.closed",
             "sandbox.get",
         ] {
             let refused = Error::new(SharedRefusal).context("private input");

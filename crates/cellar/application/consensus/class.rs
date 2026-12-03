@@ -1394,10 +1394,26 @@ impl RaftClass {
             .flatten()
     }
 
-    pub(crate) fn kv_inline_read_contract(&self) -> Option<OperationContract> {
-        (self.name == crate::deploy::KV_CLASS)
-            .then(|| self.contract(crate::application::kv::read::OPERATION))
-            .flatten()
+    pub(crate) fn kv_inline_read_contract(&self, method: &str) -> Option<OperationContract> {
+        use crate::application::kv::read;
+        if self.name != crate::deploy::KV_CLASS {
+            return None;
+        }
+        self.contract(match method {
+            "__kvGet" => read::OPERATION,
+            "__kvList" => read::LIST_OPERATION,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn is_kv_inline_read_contract(&self, candidate: &OperationContract) -> bool {
+        use crate::application::kv::read;
+        self.name == crate::deploy::KV_CLASS
+            && matches!(
+                candidate.operation.as_str(),
+                read::OPERATION | read::LIST_OPERATION
+            )
+            && self.contract(&candidate.operation).as_ref() == Some(candidate)
     }
 
     pub(crate) fn workflow_operator_contract(&self) -> Option<OperationContract> {
@@ -2393,6 +2409,9 @@ impl RaftClass {
                     &serde_json::from_slice(input)?,
                     request,
                 )?;
+                if claimed != crate::storage::raft_binding_recovery::ClaimOutcome::Gone {
+                    transaction.pin_binding_receipt(request.id)?;
+                }
                 return Ok(vec![claimed as u8]);
             }
             if contract.operation == crate::storage::raft_binding_recovery::CONFIRM {
@@ -2406,14 +2425,16 @@ impl RaftClass {
                 return Ok(vec![1]);
             }
             let settlement = serde_json::from_slice(input)?;
-            crate::storage::raft_binding_recovery::settle(
+            if crate::storage::raft_binding_recovery::settle(
                 &connection,
                 scope,
                 origin,
                 request.durability,
                 &settlement,
                 request,
-            )?;
+            )? {
+                transaction.pin_binding_receipt(request.id)?;
+            }
             return Ok(vec![1]);
         }
         self.invoke_registered_command(
@@ -2596,10 +2617,19 @@ impl RaftClass {
         hash.update(b"cellar-cell-class-call-schedule-1");
         hash.update(self.base_schema_digest);
         hash.update(b"raft-receipt-owner-reserved-due-index-1");
+        hash.update(b"raft-binding-recovery-receipt-pin-1");
+        hash.update(b"raft-system-owner-floor-reservation-1");
+        hash.update(b"raft-fixed-invocation-expiry-checkpoint-1");
+        hash.update(b"raft-fixed-target-reservation-checkpoint-1");
+        hash.update(b"raft-source-recovery-receipt-bank-1");
         if self.uses_cell_factory() {
             hash.update(b"raft-invocation-receipt-free-expiry-1");
             hash.update(b"raft-invocation-owner-admission-1");
             hash.update(b"binding-recovery-receipts-1");
+            hash.update(b"binding-source-reserved-arm-storage-1");
+            hash.update(b"binding-source-compact-recovery-reference-1");
+            hash.update(b"binding-source-fixed-destination-key-1");
+            hash.update(b"binding-source-intent-rowid-1");
         }
         if self.sandbox_catalog {
             hash.update(b"shared-sandbox-catalog-1");

@@ -2,7 +2,7 @@
 
 //! Ordinary KV APIs, large immutable values and operator edits on managed RF3.
 use super::*;
-use cellar::sdk::kv::{PutOptions, ReadType, ReadValue};
+use cellar::sdk::kv::{ListOptions, PutOptions, ReadType, ReadValue};
 
 #[path = "cell_group_kv_cli.rs"]
 mod cli;
@@ -277,6 +277,59 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
             ensure!(
                 matches!(namespace.get(context, "warm", ReadType::Text).await?, Some(ReadValue::Text(value)) if value == "quorum")
             );
+        }
+        "List" => {
+            let page = namespace
+                .list(
+                    context,
+                    ListOptions {
+                        prefix: "warm".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            ensure!(
+                page.list_complete
+                    && page.cursor.is_none()
+                    && page.keys.len() == 1
+                    && page.keys[0].name == "warm",
+                "unexpected warm list: {page:?}"
+            );
+        }
+        "SeedListPages" => {
+            for key in ["page/α", "page/β", "page0"] {
+                namespace
+                    .put_text(
+                        context,
+                        key,
+                        "value",
+                        PutOptions {
+                            metadata: Some(json!({"key": key})),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+        }
+        "ListPages" => {
+            let mut options = ListOptions {
+                prefix: "page/".into(),
+                limit: Some(1),
+                cursor: None,
+            };
+            for (key, complete) in [("page/α", false), ("page/β", true)] {
+                let page = namespace.list(context, options.clone()).await?;
+                ensure!(
+                    page.list_complete == complete
+                        && page.cursor.is_none() == complete
+                        && page.keys.len() == 1
+                        && page.keys[0].name == key
+                        && page.keys[0].metadata == Some(json!({"key": key}))
+                        && page.keys[0].expiration.is_none(),
+                    "unexpected list page: {page:?}"
+                );
+                options.cursor = page.cursor;
+            }
         }
         "RevisionSeedPrimary" => revisions::seed(context, &namespace, b'A').await?,
         "RevisionSeedOther" => revisions::seed(context, &context.kv("SIDE")?, b'B').await?,

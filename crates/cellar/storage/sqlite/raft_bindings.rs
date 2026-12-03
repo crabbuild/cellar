@@ -2,6 +2,7 @@
 
 //! Framework-owned binding state in the private Raft transaction.
 
+use super::raft_binding_recovery::{RECOVERY_REFERENCE_BYTES, RECOVERY_REFERENCE_SLOT};
 use super::*;
 use crate::application::cell_bindings::{Intent, Route, Source};
 use crate::application::consensus::{CellHistory, ClientId, CommandFailure, CommandId};
@@ -18,31 +19,33 @@ mod tests;
 pub(crate) const MAX_INTENT_PHASE: u8 = 8;
 
 pub(crate) fn install(connection: &Connection) -> Result<()> {
+    // The intent stays in a rowid table. Its large body lives on the table's
+    // leaf pages, and the parent identity and due indexes carry only keys.
     as_framework_sql(|| {
         connection.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS __sys_raft_binding_intents(
-          parent_client BLOB NOT NULL,parent_sequence BLOB NOT NULL,ordinal BLOB NOT NULL,
-          format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,args BLOB NOT NULL,
+          parent_client BLOB NOT NULL CHECK(typeof(parent_client)='blob' AND length(parent_client)=16),
+          parent_sequence BLOB NOT NULL CHECK(typeof(parent_sequence)='blob' AND length(parent_sequence)=8),
+          ordinal BLOB NOT NULL CHECK(typeof(ordinal)='blob' AND length(ordinal)=8),
+          format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,
           phase INTEGER NOT NULL CHECK(typeof(phase)='integer' AND phase BETWEEN 0 AND {MAX_INTENT_PHASE}),selected BLOB,result_digest BLOB,
-          next_at INTEGER NOT NULL CHECK(next_at>=0),
-          recovery_receipt BLOB,recovery_client BLOB,recovery_sequence BLOB,reservation_arm BLOB,
-          CHECK((phase IN(4,5) AND typeof(recovery_receipt)='blob' AND length(recovery_receipt) BETWEEN 1 AND 1024
-            AND typeof(recovery_client)='blob' AND length(recovery_client)=16
-            AND typeof(recovery_sequence)='blob' AND length(recovery_sequence)=8)
-            OR (phase NOT IN(4,5) AND recovery_receipt IS NULL AND recovery_client IS NULL AND recovery_sequence IS NULL)),
-          CHECK((phase IN(4,5,8) AND typeof(reservation_arm)='blob' AND length(reservation_arm)=32)
-            OR (phase!=8 AND reservation_arm IS NULL)),
-          PRIMARY KEY(parent_client,parent_sequence,ordinal)) WITHOUT ROWID;
+          next_at INTEGER NOT NULL CHECK(typeof(next_at)='integer' AND next_at>=0),
+          recovery_receipt BLOB NOT NULL DEFAULT (zeroblob({RECOVERY_REFERENCE_SLOT})),reservation_arm BLOB,
+          CHECK(typeof(recovery_receipt)='blob' AND
+            ((phase IN(4,5) AND length(recovery_receipt) BETWEEN {RECOVERY_REFERENCE_BYTES} AND {RECOVERY_REFERENCE_SLOT})
+            OR (phase NOT IN(4,5) AND recovery_receipt=zeroblob({RECOVERY_REFERENCE_SLOT})))),
+          CHECK((phase=7 AND typeof(reservation_arm)='blob' AND reservation_arm=zeroblob(32))
+            OR (phase IN(4,5,8) AND typeof(reservation_arm)='blob' AND length(reservation_arm)=32)
+            OR (phase NOT IN(7,8) AND reservation_arm IS NULL)),
+          PRIMARY KEY(parent_client,parent_sequence,ordinal));
          CREATE INDEX IF NOT EXISTS __sys_raft_binding_due ON __sys_raft_binding_intents(next_at,parent_client,parent_sequence,ordinal);
-         CREATE INDEX IF NOT EXISTS __sys_raft_binding_receipt_pin ON __sys_raft_binding_intents(recovery_client,recovery_sequence) WHERE phase IN(4,5);
          CREATE TABLE IF NOT EXISTS __sys_raft_binding_lanes(
           epoch BLOB NOT NULL,lane INTEGER NOT NULL CHECK(lane BETWEEN 0 AND 63),
           sequence BLOB NOT NULL,busy INTEGER NOT NULL CHECK(busy IN(0,1)),
           PRIMARY KEY(epoch,lane)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS __sys_raft_binding_sequences(
-          epoch BLOB NOT NULL,lane INTEGER NOT NULL,cluster BLOB NOT NULL,namespace BLOB NOT NULL,
-          cell TEXT NOT NULL,incarnation BLOB NOT NULL,sequence BLOB NOT NULL,
-          PRIMARY KEY(epoch,lane,cluster,namespace,cell,incarnation)) WITHOUT ROWID;",
+          destination BLOB PRIMARY KEY CHECK(typeof(destination)='blob' AND length(destination)=56),
+          sequence BLOB NOT NULL CHECK(typeof(sequence)='blob' AND length(sequence)=8)) WITHOUT ROWID;",
     ))
     })?;
     Ok(())
@@ -78,13 +81,14 @@ pub(crate) struct IntentWire {
 }
 
 /// Prepare the durable intent and owned task admission in one synchronous
-/// savepoint. The callback may enqueue work, never poll or dispatch it.
+/// savepoint. A resolved target can open its reservation in this same source
+/// checkpoint. The callback may enqueue work, never poll or dispatch it.
 pub(crate) fn prepare<T>(
     source: &Source,
     route: Route,
     input: Vec<u8>,
     ordinal: u64,
-    schedule: impl FnOnce(Intent) -> Result<T>,
+    schedule: impl FnOnce(Intent, Option<PrepareRead>) -> Result<T>,
 ) -> Result<T> {
     command::with(|connection| as_framework_sql(|| {
         control(connection, "SAVEPOINT __sys_raft_binding_prepare")?;
@@ -117,13 +121,9 @@ pub(crate) fn prepare<T>(
             rusqlite::params![epoch.as_slice(), lane, sequence.to_be_bytes().as_slice()],
         )?;
         ensure!(claimed == 1, CommandFailure::CommandConflict);
-        let body = wire(&intent)?;
-            connection.execute(
-                "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,?6,0,NULL,NULL,?7)",
-                rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
-                    intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), body, intent.input.as_slice(), i64::try_from(intent.deadline_unix_ms)?],
-            )?;
-            schedule(intent)
+            let now = u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| CommandFailure::Unavailable)?;
+            let opened = stage_intent(connection, &intent, now)?;
+            schedule(intent, opened)
         })();
         if result.is_ok() {
             if let Err(error) = control(connection, "RELEASE __sys_raft_binding_prepare") {
@@ -136,6 +136,20 @@ pub(crate) fn prepare<T>(
         }
         result
     })).ok_or_else(|| anyhow::anyhow!("cell binding has no active command"))?
+}
+
+fn stage_intent(connection: &Connection, intent: &Intent, now: u64) -> Result<Option<PrepareRead>> {
+    let body = wire(intent)?;
+    connection.execute(
+        "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,0,NULL,NULL,?6)",
+        rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
+            intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), body, i64::try_from(intent.deadline_unix_ms)?],
+    )?;
+    if intent.enroll {
+        Ok(None)
+    } else {
+        open_reservation_in(connection, intent, &intent.candidate, now).map(Some)
+    }
 }
 
 pub(crate) fn select(intent: &mut Intent, history: &CellHistory) -> Result<()> {
@@ -245,7 +259,7 @@ fn open_reservation_in(
 ) -> Result<PrepareRead> {
     use super::raft_binding_recovery::{read, Key};
 
-    exact_reservation_destination(connection, intent, history, now)?;
+    let destination = exact_reservation_destination(connection, intent, history, now)?;
     let key = Key {
         client: intent.parent.client.bytes(),
         sequence: intent.parent.sequence(),
@@ -256,7 +270,7 @@ fn open_reservation_in(
     let body = wire(intent)?;
     reservation_savepoint(connection, || {
         let changed = connection.execute(
-            "UPDATE __sys_raft_binding_intents SET phase=7,selected=?5
+            "UPDATE __sys_raft_binding_intents SET phase=7,selected=?5,reservation_arm=zeroblob(32)
              WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND body=?6
              AND ((phase=0 AND selected IS NULL AND ?7) OR (phase=2 AND selected=?5))
              AND EXISTS (SELECT 1 FROM __sys_raft_binding_lanes WHERE epoch=?8 AND lane=?9 AND sequence=?10 AND busy=1)",
@@ -265,6 +279,7 @@ fn open_reservation_in(
                 body, history == &intent.candidate, intent.epoch.as_slice(), intent.lane, intent.serial.to_be_bytes().as_slice()],
         )?;
         ensure!(changed == 1, CommandFailure::CommandConflict);
+        destination.reserve(connection)?;
         let (pending, phase) = read(connection, &key)?.ok_or(CommandFailure::CorruptState)?;
         ensure!(
             phase == 7 && pending.selected == Some(selected),
@@ -309,7 +324,7 @@ fn arm_reservation_in(
         let changed = connection.execute(
             "UPDATE __sys_raft_binding_intents SET phase=8,reservation_arm=?7
              WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND body=?5
-             AND phase=7 AND selected=?6
+             AND phase=7 AND selected=?6 AND reservation_arm=zeroblob(32)
              AND EXISTS (SELECT 1 FROM __sys_raft_binding_lanes WHERE epoch=?8 AND lane=?9 AND sequence=?10 AND busy=1)",
             rusqlite::params![key.client.as_slice(), key.sequence.to_be_bytes().as_slice(),
                 key.ordinal.to_be_bytes().as_slice(), key.fingerprint.as_slice(), wire(intent)?,
@@ -323,12 +338,12 @@ fn arm_reservation_in(
     })
 }
 
-fn exact_reservation_destination<'a>(
+fn exact_reservation_destination(
     connection: &Connection,
     intent: &Intent,
-    history: &'a CellHistory,
+    history: &CellHistory,
     now: u64,
-) -> Result<DestinationSequence<'a>> {
+) -> Result<DestinationSequence> {
     ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
     ensure!(
         now < intent.deadline_unix_ms.min(intent.retry_until_ms),
@@ -340,8 +355,7 @@ fn exact_reservation_destination<'a>(
             && history.cell == intent.route.cell,
         CommandFailure::WrongIncarnation
     );
-    let destination =
-        DestinationSequence::tentative(connection, intent.epoch, intent.lane, history)?;
+    let destination = DestinationSequence::read(connection, intent.epoch, intent.lane, history)?;
     ensure!(
         destination.next == intent.child.sequence(),
         CommandFailure::CommandConflict
@@ -507,89 +521,163 @@ fn control(connection: &Connection, statement: &'static str) -> rusqlite::Result
 
 const MAX_DESTINATION_LANES: u64 = 65_536;
 
-struct DestinationSequence<'a> {
-    epoch: [u8; 16],
-    lane: u64,
-    history: &'a CellHistory,
+/// Store the source scope and exact target history in a fixed-width key so
+/// the destination row fits on the smallest SQLite page.
+pub(super) fn destination_key(epoch: [u8; 16], lane: u64, history: &CellHistory) -> [u8; 56] {
+    let mut key = [0; 56];
+    key[..16].copy_from_slice(&epoch);
+    key[16..24].copy_from_slice(&lane.to_be_bytes());
+    key[24..].copy_from_slice(&crate::raft::cell_groups::cell_image_history_digest(
+        history,
+    ));
+    key
+}
+
+pub(super) struct DestinationSequence {
+    key: [u8; 56],
     previous: Option<[u8; 8]>,
     next: u64,
 }
 
-impl<'a> DestinationSequence<'a> {
+impl DestinationSequence {
     /// Identify the next destination sequence without publishing it.
     fn tentative(
         connection: &Connection,
         epoch: [u8; 16],
         lane: u64,
-        history: &'a CellHistory,
+        history: &CellHistory,
     ) -> Result<Self> {
-        let previous: Option<Vec<u8>> = connection.query_row(
-            "SELECT sequence FROM __sys_raft_binding_sequences
-             WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6",
-            rusqlite::params![epoch.as_slice(), lane, history.cluster.bytes().as_slice(),
-                history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice()],
-            |row| row.get(0),
-        ).optional()?;
+        let destination = Self::read(connection, epoch, lane, history)?;
+        ensure!(
+            destination.previous != Some([0; 8]),
+            CommandFailure::CorruptState
+        );
+        Ok(destination)
+    }
+
+    fn read(
+        connection: &Connection,
+        epoch: [u8; 16],
+        lane: u64,
+        history: &CellHistory,
+    ) -> Result<Self> {
+        let key = destination_key(epoch, lane, history);
+        let previous: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT sequence FROM __sys_raft_binding_sequences WHERE destination=?1",
+                [key.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
         let previous: Option<[u8; 8]> = previous
             .map(|bytes| bytes.try_into().map_err(|_| CommandFailure::CorruptState))
             .transpose()?;
         let next = match previous {
             Some(bytes) => {
                 let prior = u64::from_be_bytes(bytes);
-                ensure!(prior != 0, CommandFailure::CorruptState);
                 prior.checked_add(1).ok_or(CommandFailure::Overloaded)?
             }
             None => 1,
         };
         Ok(Self {
-            epoch,
-            lane,
-            history,
+            key,
             previous,
             next,
         })
     }
 
-    /// Publish the exact successor in the same source write transaction as
-    /// its owning intent. A stale selection cannot consume or regress a floor.
-    fn advance(self, connection: &Connection) -> Result<()> {
+    /// Fund a vacant predecessor before a target can reserve its sequence.
+    /// Zero occupies the destination slot while the source lane remains busy.
+    fn reserve(self, connection: &Connection) -> Result<()> {
         ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
-        let history = self.history;
-        let epoch = self.epoch;
-        let lane = self.lane;
-        let next = self.next.to_be_bytes();
-        let changed = if let Some(previous) = self.previous {
-            connection.execute(
-                "UPDATE __sys_raft_binding_sequences SET sequence=?7
-                 WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6 AND sequence=?8",
-                rusqlite::params![epoch.as_slice(), lane, history.cluster.bytes().as_slice(),
-                    history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice(),
-                    next.as_slice(), previous.as_slice()],
-            )?
-        } else {
-            let count: u64 = connection.query_row(
-                "SELECT COUNT(*) FROM __sys_raft_binding_sequences",
-                [],
-                |row| row.get(0),
-            )?;
-            ensure!(count < MAX_DESTINATION_LANES, CommandFailure::Overloaded);
-            connection.execute(
-                "INSERT INTO __sys_raft_binding_sequences VALUES(?1,?2,?3,?4,?5,?6,?7)
-                 ON CONFLICT(epoch,lane,cluster,namespace,cell,incarnation) DO NOTHING",
-                rusqlite::params![
-                    epoch.as_slice(),
-                    lane,
-                    history.cluster.bytes().as_slice(),
-                    history.namespace.bytes().as_slice(),
-                    history.cell.as_str(),
-                    history.incarnation.bytes().as_slice(),
-                    next.as_slice()
-                ],
-            )?
-        };
+        ensure!(
+            self.previous != Some([0; 8]),
+            CommandFailure::CommandConflict
+        );
+        if self.previous.is_some() {
+            return Ok(());
+        }
+        let count: u64 = connection.query_row(
+            "SELECT COUNT(*) FROM __sys_raft_binding_sequences",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(count < MAX_DESTINATION_LANES, CommandFailure::Overloaded);
+        let changed = connection.execute(
+            "INSERT INTO __sys_raft_binding_sequences VALUES(?1,zeroblob(8))
+             ON CONFLICT(destination) DO NOTHING",
+            [self.key.as_slice()],
+        )?;
         ensure!(changed == 1, CommandFailure::CommandConflict);
         Ok(())
     }
+
+    /// Publish the successor without allocating a destination row.
+    fn advance(self, connection: &Connection) -> Result<()> {
+        ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+        let previous = self.previous.ok_or(CommandFailure::CommandConflict)?;
+        let changed = connection.execute(
+            "UPDATE __sys_raft_binding_sequences SET sequence=?2
+             WHERE destination=?1 AND sequence=?3",
+            rusqlite::params![
+                self.key.as_slice(),
+                self.next.to_be_bytes().as_slice(),
+                previous.as_slice()
+            ],
+        )?;
+        ensure!(changed == 1, CommandFailure::CommandConflict);
+        Ok(())
+    }
+
+    /// Pre-arm settlement releases a slot that never committed a sequence.
+    pub(super) fn release_unarmed(self, connection: &Connection) -> Result<()> {
+        ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+        if self.previous == Some([0; 8]) {
+            let changed = remove_destination(connection, self.key, 0)?;
+            ensure!(changed == 1, CommandFailure::CommandConflict);
+        }
+        Ok(())
+    }
+}
+
+fn remove_destination(
+    connection: &Connection,
+    key: [u8; 56],
+    sequence: u64,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM __sys_raft_binding_sequences WHERE destination=?1 AND sequence=?2",
+        rusqlite::params![key.as_slice(), sequence.to_be_bytes().as_slice()],
+    )
+}
+
+pub(super) fn release_lost_candidate(
+    connection: &Connection,
+    body: &IntentWire,
+    history: &CellHistory,
+) -> Result<()> {
+    ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+    let changed = remove_destination(
+        connection,
+        destination_key(body.epoch, body.lane, history),
+        1,
+    )?;
+    ensure!(changed == 1, CommandFailure::CorruptState);
+    Ok(())
+}
+
+/// A proved reservation-open image must contain the exact funded predecessor.
+pub(super) fn reserved_destination(
+    connection: &Connection,
+    body: &IntentWire,
+    history: &CellHistory,
+) -> Result<DestinationSequence> {
+    let destination = DestinationSequence::read(connection, body.epoch, body.lane, history)?;
+    ensure!(
+        destination.previous.is_some() && destination.next == body.child_sequence,
+        CommandFailure::CorruptState
+    );
+    Ok(destination)
 }
 
 fn wire(intent: &Intent) -> Result<Vec<u8>> {

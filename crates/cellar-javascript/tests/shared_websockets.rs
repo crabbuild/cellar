@@ -9,9 +9,10 @@
 //! `docs/design/multi-raft/cell-groups/language-adapters.md`, increment 2.
 #![cfg(any(feature = "embed", feature = "node"))]
 #![allow(clippy::disallowed_methods)]
+#![recursion_limit = "256"]
 
 use anyhow::Result;
-use cellar::sdk::consensus::RaftImageStorage;
+use cellar::sdk::consensus::{Durability, RaftImageStorage};
 use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
 use std::{sync::Arc, time::Duration};
 
@@ -272,8 +273,8 @@ fn run(backend: Backend, deployment: Deployment) -> Result<()> {
     }
 }
 
-/// All four image-form and durability-minimum configurations, against a
-/// local development store or an isolated real RustFS.
+/// Run the existing four profiles, or one materialized Quorum profile for the
+/// isolated RustFS Axum probe.
 fn qualify(backend: Backend, ingress: Ingress, real_rustfs: bool) -> Result<()> {
     let echo_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -281,10 +282,15 @@ fn qualify(backend: Backend, ingress: Ingress, real_rustfs: bool) -> Result<()> 
         .build()?;
     let echo = echo_runtime.block_on(shared_sessions::echo_server())?;
     let name = format!("shared JavaScript WebSocket {backend:?} {ingress:?}");
-    shared_cluster::qualify(&name, |image, minimum| {
+    let axum_rustfs = ingress == Ingress::Axum && real_rustfs;
+    let exercise = |image, minimum| {
         // Each configuration owns its store prefix: the catalog identities
         // repeat across configurations.
-        let case = format!("javascript-websockets-{backend:?}-{minimum:?}").to_lowercase();
+        let case = if axum_rustfs {
+            format!("javascript-websockets-axum-{backend:?}-quorum").to_lowercase()
+        } else {
+            format!("javascript-websockets-{backend:?}-{minimum:?}").to_lowercase()
+        };
         let store = real_rustfs
             .then(|| rustfs::store(&case, image == RaftImageStorage::Extents))
             .transpose()?;
@@ -292,7 +298,12 @@ fn qualify(backend: Backend, ingress: Ingress, real_rustfs: bool) -> Result<()> 
             backend,
             shared_sessions::deployment(image, minimum, ingress, &echo.url, store),
         )
-    })
+    };
+    if axum_rustfs {
+        exercise(RaftImageStorage::Materialized, Durability::Quorum)
+    } else {
+        shared_cluster::qualify(&name, exercise)
+    }
 }
 
 #[cfg(feature = "embed")]
@@ -325,4 +336,18 @@ fn rustfs_javascript_websocket_sessions_survive_leader_moves() -> Result<()> {
 #[ignore = "requires isolated real RustFS"]
 fn rustfs_node_websocket_sessions_survive_leader_moves() -> Result<()> {
     qualify(Backend::Node, Ingress::Native, true)
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_javascript_axum_websocket_sessions_survive_leader_moves() -> Result<()> {
+    qualify(Backend::V8, Ingress::Axum, true)
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_node_axum_websocket_sessions_survive_leader_moves() -> Result<()> {
+    qualify(Backend::Node, Ingress::Axum, true)
 }

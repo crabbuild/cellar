@@ -8,7 +8,7 @@ use super::{consensus::*, HandlerFuture};
 use super::{Context, Storage};
 use crate::engine_api::RpcData;
 use crate::raft::cell_groups::CellRoutingLimits;
-use crate::raft::execution::binding_seal::{PrepareSource, TargetOperation};
+use crate::raft::execution::binding_seal::{PrepareRead, PrepareSource, TargetOperation};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -980,7 +980,7 @@ fn admitted<T: Send + 'static>(
             route,
             input,
             ordinal,
-            move |intent| {
+            move |intent, opened| {
                 let identity = intent.child;
                 *observed_command.lock().unwrap() = Some(identity);
                 let call = dispatch.try_schedule_binding(move |io| async move {
@@ -988,6 +988,7 @@ fn admitted<T: Send + 'static>(
                         action_source,
                         storage,
                         intent,
+                        opened,
                         action,
                         io,
                         observed,
@@ -1073,6 +1074,7 @@ async fn run(
     source: Source,
     storage: Storage,
     mut intent: Intent,
+    opened: Option<PrepareRead>,
     dispatch: RaftDispatch,
     io: RaftDispatchIo,
     selected: Arc<Mutex<Option<CellHistory>>>,
@@ -1169,22 +1171,30 @@ async fn run(
         }
     };
     log_phase("target-resolved", &intent);
-    io.resume_writer().await?;
-    if history != intent.candidate {
-        // A different existing creator needs to be recorded in the same
-        // proved checkpoint as the reservation request.
-        crate::storage::raft_bindings::select(&mut intent, &history)?;
-        *command.lock().unwrap() = Some(intent.child);
-    }
     let source_schema = dispatch.source_schema()?;
     let source_minimum = match source.durability {
         Durability::Quorum => 1,
         Durability::S3 => 2,
     };
-    let prepared = crate::storage::raft_bindings::open_reservation(&dispatch, &intent, &history)?;
-    storage.sync().await?;
+    let prepared = if let Some(opened) = opened {
+        // Scheduling proved the checkpoint containing the open reservation
+        // before the task could issue I/O.
+        opened
+    } else {
+        io.resume_writer().await?;
+        if history != intent.candidate {
+            // A different existing creator needs to be recorded in the same
+            // proved checkpoint as the reservation request.
+            crate::storage::raft_bindings::select(&mut intent, &history)?;
+            *command.lock().unwrap() = Some(intent.child);
+        }
+        let prepared =
+            crate::storage::raft_bindings::open_reservation(&dispatch, &intent, &history)?;
+        storage.sync().await?;
+        io.begin_io()?;
+        prepared
+    };
     log_phase("reservation-open-proven", &intent);
-    io.begin_io()?;
     let reservation = admitted_wait(
         signal,
         &mut released,

@@ -1,10 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Fixture operator for exact, resource-backed managed voter replacement.
-use crate::{
-    configuration::{id, Config, Namespace, INITIAL_VOTERS, TIMEOUT},
-    ingress::{bearer_matches, failure},
-};
+use crate::configuration::{id, Config, Namespace, INITIAL_VOTERS, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
 use axum::{
     extract::State,
@@ -19,9 +16,10 @@ use cellar::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use subtle::ConstantTimeEq as _;
 
 struct Operator {
-    token: String,
+    authorization: String,
     principal: &'static str,
     fleet: FleetCatalog,
     observer: RaftCells,
@@ -54,6 +52,16 @@ struct Advance {
 }
 
 impl Operator {
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        let mut values = headers.get_all("authorization").iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => {
+                bool::from(value.as_bytes().ct_eq(self.authorization.as_bytes()))
+            }
+            _ => false,
+        }
+    }
+
     fn validate_standby(&self, attestation: &FleetResourceAttestation) -> Result<()> {
         ensure!(
             attestation.boot.node == self.nodes[INITIAL_VOTERS].bytes()
@@ -106,6 +114,13 @@ impl Operator {
 
 type Reply = (StatusCode, Json<Value>);
 
+fn failure(status: StatusCode, message: &str, ambiguous: bool) -> Reply {
+    (
+        status,
+        Json(json!({"failure": message, "ambiguous": ambiguous})),
+    )
+}
+
 fn bad_request(error: anyhow::Error) -> Reply {
     failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false)
 }
@@ -115,7 +130,7 @@ async fn reserve(
     headers: HeaderMap,
     Json(request): Json<Reserve>,
 ) -> Reply {
-    if !bearer_matches(&headers, &operator.token) {
+    if !operator.authorized(&headers) {
         return failure(StatusCode::UNAUTHORIZED, "unauthorized", false);
     }
     let request = match operator.movement(request) {
@@ -153,7 +168,7 @@ async fn advance(
     headers: HeaderMap,
     Json(request): Json<Advance>,
 ) -> Reply {
-    if !bearer_matches(&headers, &operator.token) {
+    if !operator.authorized(&headers) {
         return failure(StatusCode::UNAUTHORIZED, "unauthorized", false);
     }
     let execution = (|| -> Result<_> {
@@ -209,7 +224,7 @@ pub async fn router(
         directories.push(RangeDirectory::new(namespace, DirectoryLimits::default())?);
     }
     let operator = Operator {
-        token,
+        authorization: format!("Bearer {token}"),
         principal: config.principal(),
         fleet: config.fleet(domain)?,
         observer: service.clone(),

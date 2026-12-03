@@ -56,7 +56,7 @@ pub(crate) fn observe(
 ) -> Result<Vec<u8>> {
     let sequence = u64::from_be_bytes(input.try_into()?);
     let tables: u8 = connection.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('__sys_raft_clients','__sys_raft_receipts')",
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('__sys_raft_clients','__sys_raft_receipts','__sys_raft_recovery_receipts')",
         [], |row| row.get(0),
     )?;
     if tables == 0 && cell_sequence == 1 {
@@ -64,7 +64,7 @@ pub(crate) fn observe(
         output.push(0);
         return Ok(output);
     }
-    ensure!(tables == 2, super::CommandFailure::CorruptState);
+    ensure!(tables == 3, super::CommandFailure::CorruptState);
     let state: Option<(Vec<u8>, Vec<u8>)> = connection
         .query_row(
             "SELECT last_sequence,expired_through FROM __sys_raft_clients WHERE client_id=?1",

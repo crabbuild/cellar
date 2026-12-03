@@ -3,10 +3,15 @@
 use anyhow::{ensure, Context as _, Result};
 use std::{io::Write as _, time::Instant};
 
+#[allow(dead_code)] // The shared binding target selects its named case directly.
+pub fn run(cases: &[(&str, bool)], qualify: impl FnOnce(bool) -> Result<()>) -> Result<()> {
+    run_named(cases, |name| qualify(name.starts_with("rustfs_")))
+}
+
 /// libtest's command line and output, enough for `cargo test` filters and for
 /// `tools/multi-raft/cell_groups.py`: `--list`, `--ignored`, `--exact` and
 /// name filters. Other flags are accepted and ignored.
-pub fn run(cases: &[(&str, bool)], qualify: impl FnOnce(bool) -> Result<()>) -> Result<()> {
+pub fn run_named(cases: &[(&str, bool)], qualify: impl FnOnce(&str) -> Result<()>) -> Result<()> {
     let mut list = false;
     let mut ignored = false;
     let mut include_ignored = false;
@@ -70,7 +75,7 @@ pub fn run(cases: &[(&str, bool)], qualify: impl FnOnce(bool) -> Result<()>) -> 
     };
     drop(stdout);
     let started = Instant::now();
-    let result = qualify(name.starts_with("rustfs_"));
+    let result = qualify(name);
     let elapsed = started.elapsed().as_secs_f64();
     let mut stdout = std::io::stdout().lock();
     let (outcome, summary) = match &result {

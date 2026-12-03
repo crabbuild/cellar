@@ -4,7 +4,878 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current CG-17 handoff through main `ca24c2440`
+## Current CG-17 handoff through main `01bac7db2`
+
+Formal acceptance remains **0/32**. The runner inventory schedules 592
+JavaScript and 592 Python cells.
+
+### Implementation closeout
+
+The implementation goal uses focused evidence for the highest-risk public
+paths. The full matrix, formal case acceptance and the release default stay
+in their existing plans. Keep the closeout changes together in
+[PR #314](https://github.com/crabbuild/cellar/pull/314).
+
+1. **Invocation settlement.** Both independent RustFS split-leader cuts
+   passed at materialized Quorum on `5fe54ea8b`. The separate source and
+   target kills proved the original receipts, definite capacity refusals
+   and unchanged committed target data. Use the same-group physical result
+   and the existing S3 and WAL-focused controls for the other recovery paths.
+2. **Container ownership.** Supervised Destroy passed at both materialized
+   Quorum and extent-backed S3. The leased WebSocket committed its 1006
+   callback in both profiles. The extent S3 rerun at `a447425ee` proved the
+   callback at 56,939 ms and relay exit at 86,657 ms, inside the original
+   90-second window. The source-pinned verifier checked both SIGKILLs
+   and the intervening restore to RF3 in the Docker journal. The materialized
+   Quorum rerun stopped before any voter started. The guest manifest check
+   expired after 35 seconds, and the untimestamped controller log recorded
+   the post-publication listener message. A materialized retry is queued
+   with timestamped controller output and the original deadlines. The
+   recreated Colima guest lacked the cached voter and controller images.
+   The queued retry rebuilds those images at their original source revision.
+   Keep volume recovery at its design milestone.
+3. **Guest adapters.** Node and bundled V8 passed the exact SQL
+   child-reply-loss cut on independent Docker voters and RustFS at
+   `df736fd19`. Each run verified one ledger record across two groups at
+   one-cell materialized Quorum. At `a3f603f2b`, Node passed the buffered
+   and finite-stream named Fetch cuts at the same physical profile. Both
+   drivers now select 16 retry profiles per runtime across namespace modes,
+   image forms, durability minima and occupancies. S3 matches the target's
+   flushed receipt to the receipt the origin authenticated. A third voter
+   independently holds and restores a covering archive and checks the
+   original retained child. Physical S3 runs and the additional Quorum
+   runs remain due. A Node run of the two-cell extent Quorum profiles is
+   queued in both namespace modes. The hosted CPython admission test passed
+   typed overload, cancellation and fresh admission in the original term.
+   Track the remaining runtime scenarios in the 1,184-cell inventory.
+   The recreated Colima guest used 2 GiB and killed the Node and V8
+   compilers during alarm image builds. The dedicated profile now uses
+   8 CPUs and 16 GiB. The alarm rerun is queued at the original revision.
+   The packaged named shutdown diagnostic fills three guest ingress permits,
+   checks typed HTTP 503 overload, then closes and joins the exact held
+   connections. It verifies permit and byte release and fresh admission.
+   It also parks a named child after its first checkpoint, records its
+   identity, stops and restarts the retained target, then reads the original
+   interruption and proves fresh target admission. The Node/RustFS
+   materialized Quorum run is queued. The managed standby diagnostic now
+   measures, starts and admits a fourth packaged guest host, checks the
+   two original RF3 groups and joins all four processes. Physical standby
+   evidence remains due. Canonical guest leader still needs the five-fault
+   replacement and restart schedule. Canonical shutdown still needs
+   coverage of the remaining declared budgets.
+
+Main #312 adds separate local and forwarded binding-proof admission. Both
+lanes now contribute to the shutdown retained-call count and to the reported
+controller budgets. The recorded physical runs below keep their original
+source revisions.
+
+1. Finish exact invocation settlement. Main includes the private source read
+   limit, indexed target reservation and in-place expiry. The retained and
+   live native drills on the private-limit revision reached the source arm
+   and committed the target reservation, then expired before callback entry.
+   The controller fixture has two ordinary slots. The parent and child
+   retain both while the child asks for its exact source proof. Authenticated
+   source proofs have dedicated node and namespace admission. Private target
+   routing also has bounded namespace admission so a local reservation can
+   acquire its command slot while the route is retained. The retained-restart
+   fixture uses two ordinary slots at both levels. Main includes opt-in
+   RustFS checks at Quorum and S3 with full target receipt and client counts
+   (#313). The `binding-capacity` suite runs them with distinct prefixes.
+   The source reserves the destination row and arm bytes before admitting
+   the target. When the target history is already resolved, Prepare and
+   reservation-open share one source checkpoint. At a fixed SQLite page cap,
+   the arm updates the reserved fields in place. The live writer retains
+   the request bytes and the durable intent stores its identity and digest.
+   The preallocated compact reference preserves the packed row width through
+   claim and settlement, including overflowed rows at the 512-byte, 4 KiB
+   and 64 KiB page ceilings. The source pins the ordinary recovery receipt at
+   insertion and clears the prior pin in the same transaction that advances
+   the intent. This removes the separate pin index. The first durable RPC
+   checkpoint now reserves the exact system client row in the same transaction.
+   Its first private receipt consumes the floor. Settling the final obligation
+   releases an unused floor. This cuts over the shared client layout and
+   counts the floor against the existing client limit. Receipt-free expiry now
+   preserves the packed row width by storing the exact step and original due
+   time together in the terminal checkpoint. This reuses overflow pages and
+   removes the active due-index key. An admitted target now also preserves
+   row width when entering or sealing its tentative receipt. Entry erases
+   the claim, while sealing retains the exact claim and original due time
+   for private reconciliation. A fixed-width destination key also allows
+   pre-arm cleanup to remove a zero predecessor without relocating overflow
+   pages for a long cell name. The key retains the source epoch and lane and
+   uses the canonical target history digest. Source intent confirmation
+   keeps the variable-length body in a rowid table with bounded identity and
+   due indexes. Its exact deletion removes the row without promoting a
+   variable-width interior cell. All 58 focused SQLite tests pass. Bundled
+   SQLite controls passed 42,912 capped destination deletions and 32,184
+   capped intent confirmations across supported page sizes and auto-vacuum
+   modes. Capped expiry and target entry and seal controls also pass. At
+   a full 1 MiB image with 64 KiB pages, claim, settlement and confirmation
+   retained their ordinary receipts. Effect discovery now rotates its first
+   choice on each pass through a group so a repeated ordinary refusal cannot
+   keep due invocation or binding recovery behind the same last committed
+   operation. Five focused scan tests pass. Unresolved intents now reserve
+   fixed-width receipt rows on the exact source maintenance stream. Each
+   recovery transition exchanges its next placeholder for the committed
+   receipt in the same transaction. The physical pages count against the
+   existing receipt allowance. An unrelated maintenance write must preserve
+   the remaining placeholders or roll back. Capped controls exercised two
+   interleaved intents, an unrelated binary result and a refused stale
+   transition. All 74 focused receipt, capacity and effect tests passed.
+   Cellar and its downstream admin crate passed metadata checks on `3520d2ebb`.
+   Initial destination preparation and ordinary business results still
+   need space. At full receipt, client and byte limits, a proved pre-arm
+   abort observes vacancy without allocating a target row. Armed vacancy
+   refuses and preserves the original obligation. Legacy retirement can
+   still prove an existing receipt or an expired floor. A full-image result
+   write rolls back pending changes. A target without a committed checkpoint
+   can be sealed. A target with a committed checkpoint returns the exact
+   `Interrupted` outcome and retains its committed changes. WAL capture
+   ceilings and independent owner-loss evidence remain due. Cellar and the admin
+   crate passed a metadata check on the retirement change at `233b61cdb`.
+   The hosted RustFS receipt and client capacity tests passed at both minima
+   after the oracle checked reuse of the one released settlement slot. The
+   routed full-image tests also passed at both minima. Each child used all
+   128 KiB, committed one checkpoint and attempted a valid 32 KiB result.
+   After retained restart, public receipts proved the original parent and
+   exact one-checkpoint child interruption. The committed counter and image
+   size both survived. The local RustFS leader-stop fixture also exercised
+   orderly shutdown of the original leader host at both minima. It required
+   the same surviving voters to prove a higher term and settle the exact
+   original parent and one-checkpoint child. Quorum passed on repeat. One
+   S3 repeat reached the source arm and tentative target receipt but timed
+   out before the child's first committed checkpoint. The exact S3 case
+   passed in isolation on rerun with the original five-second deadline.
+   In those S3 runs the parent requested S3 and the child was admitted
+   at Quorum. The `binding-capacity` suite now includes a separate hosted
+   leader-stop case that proves S3 at both ends. Ordinary target commands
+   requesting Quorum received S3 receipts under the durable namespace
+   policy. The child's first checkpoint reached S3 in 256 ms after apply.
+   The exact parent and one-checkpoint child settled as `Interrupted`
+   after the old host stopped. This case and the mixed-minimum control
+   both passed against owned local RustFS. The fixture shares one host process.
+   The extent-backed S3/S3 case and its materialized control passed a
+   second local RustFS run. Both selected receipts carried extent image
+   commitments in the new term for the extent case. The target preserved the
+   full 128 KiB image and protected receipt bytes, refused a fresh client,
+   reused one released settlement slot and refused the next ordinary receipt.
+   A separate managed materialized Quorum development run on RustFS used
+   three independent voter processes. The driver seeded nine receipts,
+   observed the full 128 KiB target and one committed child checkpoint from
+   a follower, killed voter 2 in term 3 and confirmed voter 0 in term 4.
+   Public reconciliation timed out after 60 seconds. The two survivor disks
+   retained the exact terminal child with one checkpoint and the unfinished
+   parent with two checkpoints. Both survivor logs retained the source claim
+   at term 4 index 20 and the target terminal repack at index 21. The source
+   settlement and confirmation placeholders were unused, and neither log
+   recorded a source settlement proposal or a later term. The recovery path
+   could report a stale cut during receipt settlement as a lost SQL pool.
+   A stale cut now retains the admitted producer for fresh reconciliation.
+   A closed SQL pool or storage engine triggers node-wide failure. The
+   first run used native fixture `ac2928a0a` and verifier `3f84e4f3`.
+   The independent rerun at `aaf73768` reached a higher term after SIGKILL
+   and returned the exact two-checkpoint parent and one-checkpoint child
+   receipts through both surviving voters. It verified the unchanged
+   128 KiB target and replayed an original prefill receipt. The next
+   fresh-client probe received HTTP 504 with an ambiguous flag around
+   the typed overload. The worker now reports an overload as definite when
+   it can prove the RPC never entered. The dispatcher still retains any
+   ambiguity from earlier attempts, including after a committed checkpoint.
+   The next independent RustFS run at `4cb1e2966` passed with managed
+   materialized Quorum and two occupied cells. It verified the exact parent
+   and child receipts through both surviving endpoints, the unchanged 128 KiB
+   image, definite refusals at the client and receipt ceilings, and reuse of
+   exactly one released receipt slot. The killed voter exited with SIGKILL,
+   and both survivors joined with exit zero. This cut used the same-group
+   proof lane. The forwarded diagnostics enroll two cells per group and
+   place Probe and CapacityTarget on different leaders. The third voter must
+   locally expose the full target checkpoint before the selected source or
+   target leader is killed. The other group's original leader must retain
+   its term. The driver checks the original interruption receipts, capacity
+   refusals and reused receipt slot, followed by the full final image on a
+   target follower. These cuts prove forwarded child execution. The source
+   proof can still use a follower with fresh quorum authority.
+   Both split-leader runs at `3d2d92346` observed the full target on a third
+   voter, killed the selected leader and recovered the original parent as
+   `Interrupted` with three checkpoints. The source opened the reservation
+   after a separate Prepare checkpoint. The fixture expected the two
+   checkpoints of the combined Prepare and open path and stopped before the
+   capacity and slot-reuse checks. It now samples reuse of the applied target
+   history on the original source before the cut and requires the exact
+   checkpoint count for that path. The same-group control passed again.
+   The independent fixture is part of the runner as
+   `--probe binding-capacity --platform development --entry sql-binding
+   --scenario leader --namespace managed --only sql-binding-leader-mmq2`.
+   For separate source and target cuts, replace the probe selector with
+   `binding-capacity-forwarded-source` and `binding-capacity-forwarded-target`
+   in separate runs. Supply the same revision's CLI, primitive coverage voter
+   and `native_cell_groups_primitives` binaries and an isolated RustFS.
+   Both corrected cuts at `5fe54ea8b` passed on three independent local
+   voters with RustFS in 31.8 seconds (source kill) and 30.5 seconds (target
+   kill). In each run the killed voter exited with SIGKILL and the two survivors
+   joined cleanly. The original parent and child receipts, 128 KiB image,
+   client and receipt refusals, and reuse of one freed receipt slot all passed.
+   Independent S3, receipt-byte and WAL capture limits remain open.
+   A separate direct SDK test now exercises the WAL capture limit. It
+   rewrites already allocated SQLite pages against a 32-page fixture
+   limit, with a small command result and unchanged image size. A bundled
+   SQLite control measured 44 dirty pages for that rewrite. Capture
+   refused the final mutation before proposal. The original checkpoint
+   and stored bytes remained identical, and a same-ID retry observed
+   definitive `Interrupted` with one checkpoint. Hosted materialized and
+   extent Quorum cases passed with the development store. The routed
+   materialized Quorum case passed on the same type of store. It reached
+   the original child's capture attempt and resolved both original
+   identities as `Interrupted`. The target advanced exactly three versions
+   for reservation, the first child checkpoint and retirement. The oversized
+   final turn made no commit, and the target retained its original seeded
+   data and first checkpoint.
+   The managed SQL leader case passed at materialized Quorum and extent
+   S3 on independent local voters and owned RustFS. A read from a separate
+   voter observed the child's one committed update before the runner killed
+   the owner.
+   A higher-term successor returned definitive `Interrupted` for the
+   original parent, with two checkpoints and no duplicate child commit.
+   The fixture resolves the SQL history before the parent starts, so
+   prepare and reservation-open commit together before the arm. The
+   driver and verifier require that exact count. The full development
+   case also passed minority refusal, voter catch-up, standby replacement
+   and retained restart through SDK, native and Axum in both profiles.
+   Independent capacity limits and Docker qualification remain due.
+2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
+   Main can begin, seed and abort unmanaged replacement. The follow-up adds
+   SDK promotion and finish and a fixture that checks the stable roster and
+   bookmark readback after the promoted voter restarts on its original disk.
+   The native fixture reached public preflight and panicked while the route
+   check read the caller's ambient clock. The SDK now runs that directory
+   lookup under the receiving node's execution domain and original deadline.
+   The pinned native fixture then reached joint consensus with exactly the
+   expected members in a different order. The fixture compares exact
+   sorted rosters and passed promotion, finish, replay and retained restart
+   with the same disk, engine identity and bookmark. Independent Linux
+   voters and RustFS still need this replacement run.
+   The independent Docker/RustFS run at `18d379fe3` reached standby
+   replacement in the materialized Quorum and extent S3 cases. Retained KV
+   access then failed on a get and a delete, respectively. The next physical
+   retry can trace canonical SQL and KV SDK dispatch, callback entry and
+   return, and the final proof or typed refusal without logging request
+   bodies. The extent S3 clock case reached the rewind, then the voters
+   fenced on expired node leases. This revision predates the clock-step lease fix (#301). All 15
+   focused lease readback tests pass on the current revision. The older
+   physical evidence is in `cellar-cg17-kv-rearm-lab-V5Vann/report`.
+   In the independent Docker run at `a5c5ad62a`, extent S3 required a
+   5,564 ms rewind against the fixture's 5,500 ms bound. Materialized
+   Quorum reached rewind, then the native read missed the remaining
+   positive window. The extent S3 Queue clock case passed and the report
+   cited its three cells. The KV fixture now makes one coordinated voter
+   clock step within 5,500 ms. It keeps separate before/after samples and
+   checks each concurrent public read against its own original expiry. The
+   original receipt replay and request deadlines still apply. Retained
+   timing shows serial peer confirmations consumed 2,051 ms. The coordinated
+   rerun at `3fbadecee` passed managed materialized Quorum with one occupied
+   cell per group on Docker and RustFS. The pinned verifier independently
+   checked SDK, native and Axum, with 35 records and 16 events per
+   path. The extent S3 run completed the first coordinated rewind and
+   absent readbacks. A native readback of a rearmed key then returned an
+   ambiguous deadline refusal before the second clock step. The next
+   extent S3 run adds ingress and read phase traces under the same deadlines.
+   A separate Linux run on `33531a087` missed the native absent read on
+   extent S3 and completed a materialized Quorum read after the original
+   expiry. The corrected fixture's source is still queued.
+   Bookmarks, sessions, TTL and large values still need physical coverage.
+   A retained real RustFS EventStream activation trace reached native work
+   and captured the exact active catalog at index 5 before the caller
+   deadline. Upload, independent
+   verification and publication followed the deadline. The immutable catalog
+   images distinguish this S3 readiness wait from the earlier Quorum
+   preparation-only failure. The native integration target now provides
+   `trace_cold_event_stream_quorum_activation` and
+   `trace_cold_event_stream_s3_activation` for separate node-0 traces under
+   the original deadlines. The first uses the development store and the
+   second uses owned RustFS. Both select materialized images. The offline
+   replay verified the retained catalog images and rejected an early-upload
+   control. Run each named diagnostic separately to capture its phase logs.
+   On `004aacbdc`, the Quorum fixture first failed host assembly because
+   three 4 MiB directory caches left too little of the 16 MiB namespace
+   bank for binding recovery. Three 3 MiB directory caches fit that same
+   bank. The corrected fixture passed cold node-0 activation in 467 ms of
+   the original three seconds. The corrected S3 fixture with locally owned
+   RustFS and the same pinned host passed in 1,049 ms. Independent voter
+   recovery and the full EventStream workload remain due.
+3. Use the Docker bridge and independent voter kill driver from #306 to
+   exercise leased port owner loss and invocation relay revocation across a
+   term change. The driver now stages only the voter executable for these
+   probes. The voter and controller images share one Rust build and retain
+   their independent image identities, committed source manifests and
+   executable checksums. The first pinned Linux port build at `86fc7ebed`
+   failed at `cellar-container` with Rust `E0275` before any voter could
+   start. The unmanaged repair now holds a transport guard interface.
+   The original routing mutex still covers standby validation, the deadline
+   check and the append. On macOS, the failing downstream Axum mount and
+   `cellar-container` passed at their existing recursion limits. The Linux
+   rebuild for `3fbadecee` ran out of time waiting for the shared lab
+   before it could start Docker. The replacement built both Linux port
+   images at `cf0e63611`, including the previously failing
+   `cellar-container` build. An argument error in the shell launcher
+   stopped it before voter startup. The corrected launcher reused the
+   same immutable images for the 28 diagnostics.
+   Independent unmanaged materialized fetch passed at Quorum and S3.
+   Docker killed each term-2 leader with exit 137. The term-4 Quorum and
+   term-3 S3 successors fetched through their original generation and
+   listener. Both providers observed exactly two hits and public
+   Destroy removed their resources. Extent-backed Quorum also passed.
+   Extent-backed S3 reached the successor fetch with the original
+   generation and listener. Its subsequent Destroy expired under the
+   five-second deadline before either provider journal recorded a Delete.
+   The controller and Docker journals both retained a completed running
+   inspection for that invocation. Their ownership marks stayed on the
+   confirmed running binding at revision 2. Both surviving voter disks
+   retained the original Destroy receipt with two committed checkpoints
+   and the binding at revision 3 with deletion pending. The final receipt
+   was interrupted. This was verified by reconstructing the exact
+   `Probe:p0` images from their extent manifests, checking their Merkle
+   roots and extent digests, and reading SQLite in immutable mode.
+   The successor sealed the second checkpoint's verifier image about
+   1,041 ms before expiry. That file timestamp establishes when the
+   verifier had reconstructed the image. It leaves the time of the
+   selected S3 proof and provider activation unresolved. The retained
+   archive heads at indexes 14 and 15 reference the exact image with
+   the terminal interruption at cell mutation index 14. The extent-S3
+   rerun captures the archive controller and SQL publication phases
+   under the same deadline.
+   Both retained heads had zero provider maintenance tasks. The original
+   port fixture registers the container adapter alone. The opt-in
+   `primitive_port_probe.py --destroy-recovery` fixture registers fenced
+   supervision. It holds maintenance on the initial owner, proves the exact
+   pending intent at the selected minimum, and checks the original Engine
+   resource is still live before killing that owner. It requires a
+   higher-term quorum and matching Docker events that order the original
+   resource deletion after the voter death. After proving the pending intent,
+   the probe uses only peer and process controls and read-only observations.
+   The ordinary Destroy case keeps its original deadline and success
+   assertion. The supervised case still needs a physical run.
+   Eleven baseline leased WebSocket, generation, close and provider-restart
+   runs returned the public upgrade receipt after the provider handshake.
+   The separate framework Open callback then expired with an ambiguous
+   result. The materialized generation logs show the original Open ingress
+   identity repeatedly received `Execution(Uncertain)` at both minima.
+   On that error path, the relay attempts a 1012 close before returning
+   without starting the frame pump.
+   The selected archive heads on all three voters in 11 affected runs
+   retain the exact original Open as terminal `Interrupted` with one
+   checkpoint at its selected minimum. The original lease row remains,
+   and application state records no Open, frame or Close callback. The
+   immutable inspection checked each selected manifest page and file
+   digest or extent root before reading the framework receipt and
+   application state. Deriving the first provider operation from the
+   original command and binding identified its exact `container.running`
+   Inspect in each checksum-verified controller journal. Its deadline
+   matched the receipt's original due time. The controller marked every
+   Inspect submitted and unresolved. The last controller journal writes
+   were 14,448 to 14,933 ms before those deadlines. The Docker backend
+   recorded none of those operation identities. The initial invocation-scoped
+   TCP and WebSocket exchange passed at both minima. The held invocation
+   finished before the transfer witness. The driver now
+   retains the early HTTP status and typed failure. At both minima,
+   outbound Start returned HTTP 504 before the interception checks.
+   Checksum-verified retained journals matched each original operation.
+   The controller recorded the outbound Create and the held
+   invocation's provider Inspect as submitted. The Docker backend
+   recorded neither operation. More than 14.6 seconds remained on each
+   Create and more than 29.7 seconds on each held Inspect even after
+   the public response and at the controller's SIGTERM. Both exceeded
+   the fixture's 10-second Docker cap. Open uses the 15-second node
+   callback policy for the equivalent provider inspection.
+   The fixture now takes the Docker cap from the controller's existing
+   30-second limit. The public operation deadlines and wire transport
+   timeout still apply. The corrected controller linked against the
+   pinned dependencies. Its Linux campaign is queued on the same lab.
+   The driver supports both image forms and durability minima, verifies the profile
+   with every voter and requires matching SDK receipts.
+   The hosted port fixture now drops an actual completed WebSocket upgrade
+   reply. It compares the exact recovered receipt and requires one provider
+   handshake, no published application socket and no pending operation after
+   a higher-term claim. The fixture passed a Rust metadata check. The
+   independent generation probe now checks that replacing start and destroy
+   each remove the old Engine resource, listener and relay and commit exactly
+   one abnormal close. Its focused runner checks passed. Both new cases still
+   need real Engine runs from their source revision.
+   The provider-restart probe reopens the original controller journals and
+   listener with the same mTLS permissions. It requires the original
+   listener and relay processes to stop and an exact 1006 close callback
+   through the unchanged voter cohort. The probe verifies public Destroy
+   against the reopened provider and the exact two controller lifetimes in
+   the Docker journal. The Rust metadata and focused driver checks passed.
+   A compiled controller also reopened against a loopback Engine fixture.
+   It accepted the original voter certificate with the original server pin,
+   preserved its private manifests, and refused a changed Engine identity
+   before binding. The real Engine run remains due.
+   The shared `Port::upgrade_websocket_with_tags` SDK method validates tags
+   before provider submission and stores them with the leased session. The
+   independent leased driver checks the original tag and attachment across
+   leadership and has the container verify an automatic reply before it
+   echoes the next application frame. A separate clean-close driver checks
+   exact peer- and cell-initiated 1000 close callbacks and their Engine-side
+   frame witnesses. The pinned Cellar, downstream adapters, native voter and
+   hosted port target passed Rust metadata checks. Five bounded wire controls
+   passed against the fixture script. Both updated drivers need a real
+   Engine run.
+   A separate RustFS port case holds archive PUTs from an inbound WebSocket
+   callback in both S3 image modes. It checks a public committed read while
+   the gate is closed, observes no write for the original provider session,
+   and resumes the same socket to receive the peer's exact confirmation.
+   The hosted Docker target passed metadata checks and the peer script
+   accepted the requested frame and refused changed bytes. Runtime evidence
+   against Linux Docker and RustFS remains due.
+   The outbound probe has dedicated image targets for the Linux egress helper
+   and curl scaffold. The probe configures the remote controller and checks
+   HTTP and HTTPS through the public SDK before and
+   after killing the installing voter. It requires rejection of the old
+   rules, a fresh CA and the same running Engine application. The physical
+   run remains due. The volume design specifies how old-host fencing, physical
+   mount identity and archive-cut selection survive retries and controller
+   loss. Capture and restore implementation and fault evidence remain due.
+   The V8 and CPython storage probes are in the runner. A focused CPython
+   lifecycle fixture checks same-cell writes after the guest parks and context
+   revocation on cancellation. The portable CPython package now passed the
+   same fixture through normal guest fetch and storage, with the retired
+   context returning `ContextExpired/not_committed`. A separate Docker probe
+   checks the authenticated owner before the fault and requires the same
+   history at a higher term, both committed writes and the peer group's
+   original readback. Its physical run remains due. The hosted V8 fixture
+   passed the same-cell writer check and retired the parked context after a
+   higher-term election.
+   The packaged runtime driver stages and verifies Node, V8 and CPython.
+   All three passed the parked-callback owner-loss cut with independent
+   local processes and owned RustFS. Each run killed the exact owner while
+   its response was pending, then verified both writes and the untouched
+   peer group through a higher-term successor. Both survivors shut down
+   cleanly. In the CPython 3.14.6 run, the same storage history moved from
+   member 1 in term 2 at apply index 7 to member 3 in term 3 at index 11.
+   The local runs used unmanaged materialized Quorum. Docker journal and
+   cgroup evidence remain due.
+   The hosted V8 and Node shared-group overload tests passed at materialized
+   Quorum with host `004aacbdc` and the development store. Three voters
+   shared one process. Both runtimes preserved the typed nested refusal
+   through follower ingress, returned HTTP 503 with `x-cellar-overload` at
+   full application admission and shut down with no live invocations or
+   retained bridge bytes. The fixture uses the adapter library's Rust
+   recursion limit for the Axum service bound. A separate parked-callback
+   run on that host reached the stale-context refusal, then
+   returned HTTP 500 on its final public state read. The identical binary
+   passed that read on eight further runs, four with a focused bridge trace.
+   The same hosted RF3 lifecycle test now
+   runs on Node 24.13.1 and passed with the original deadlines, authority
+   checks and final committed state.
+   Report assembly verifies feature-specific
+   executable and package digests, with Node, V8 and CPython storage package
+   checks. The hosted Node test used two independent Raft groups and passed
+   after dropping a committed response, verifying the target state through
+   another voter, moving leadership and replaying the original receipt.
+   The Node, V8 and CPython storage probes now provision two groups. The
+   hosted CPython 3.14 run passed the lost-reply, cross-voter readback,
+   leader transfer and original-result checks. It exercised the declared
+   initial snapshots, batch reads, default reads, marker writes and deletion
+   through the packaged facade. The compiled retry driver supports four
+   unmanaged Quorum profiles each for Node, V8 and CPython. Node and V8
+   exercise the same scheduled JavaScript cells. The driver checks authenticated
+   membership and root occupancy on all three voters, and records all four
+   JavaScript or nine CPython storage symbols. Eight V8 and CPython verifier
+   runs passed against local fixture endpoints. Node's profile selection and
+   joined shutdown evidence checks pass in the runner tests. The hosted
+   CPython extent Quorum test passed with two occupied cells per group and
+   a real leadership transfer. The private guest archive observer now holds the
+   exact cut selected by the local quorum proof and restores it in separate
+   storage before reading the named cell. Hosted CPython with real RustFS
+   passed a materialized S3 lost-reply run. It recovered the original and
+   later cuts from different voters, refused mismatched stage requests,
+   and replayed the original result through public ingress. The extent S3
+   counterpart returned HTTP 500 in the peer-cell setup before the first
+   archive observation, then recovered both cuts on one repeat with the
+   identical binary. A traced recurrence returned the explicit S3 checkpoint
+   before the terminal receipt reached its separate S3 proof. The terminal
+   foreground archive job captured the cut with about 210 ms left of the
+   original five seconds. Public ingress returned the typed unknown outcome.
+   The compiled retry driver supports unmanaged Quorum and S3 with either
+   image form and one or two cells per group for CPython, Node and V8. It
+   binds the original and later S3 observations to distinct voters and the
+   matching public results. In JavaScript, each cut needs both `apply` and
+   `sync` results. The one-cell materialized S3 Node and V8 plans passed
+   the report verifier against local fixture voters, with the driver's relay
+   dropping the successful reply. The planner and verifier checks cover
+   all four unmanaged S3 profiles. The same runner now selects all sixteen
+   shared storage retry profiles for Node, V8 and CPython across managed
+   and unmanaged groups, both image forms, both minima and both occupancies.
+   The managed runner measures the three guest voters and provisions both
+   groups through the Fleet CLI. At S3 it opens the fleet-bound namespace
+   and checks the restored cuts against fresh quorum membership. The voter
+   targets passed metadata checks. The compiled driver and report verifier
+   passed loopback reply-loss checks for the twelve managed Quorum and
+   twenty-four managed and unmanaged S3 runtime and profile combinations.
+   Actual Docker/RustFS guest runs, the remaining language fault drivers and
+   forwarded Queue at extent/S3 remain due. The original hosted Node
+   extent/S3 diagnostic at `bf85192ce`
+   stopped in SQL setup. With the unrelated setup, cron and fetch checks
+   isolated, the diagnostic started the `queue.send` source checkpoint with
+   65 ms left in the same five-second ingress budget. The request expired
+   before proving Queue submission. The materialized Quorum
+   control reached the forwarded SQL callback and broker settlement, then
+   failed its public state readback. An archive timing run showed a
+   background publication racing the foreground proof for the same target
+   reservation cut. S3 reservation dispatch now takes the existing
+   foreground scheduling guard for the original attempt lifetime. A
+   separate Node extent/S3 isolation probe used the development object store
+   and a host artifact whose reservation path lacks that guard. Its public
+   Queue send returned in 4.071 seconds. The forwarded guest SQL callback
+   ran, and the broker's terminal receipt reached S3. The public delivery
+   count still timed out. The shared bindings test target now uses the
+   recursion limit required by the Axum service bound. The pinned `004aacbdc`
+   host took the reservation guard. The compound write still exhausted its
+   deadline after proving the KV reservation and before Queue submission.
+   The isolated Node extent/S3 run on that host returned the public send
+   in 3.699 seconds, acknowledged one delivery attempt, drained both queues
+   and observed the same single SQL delivery on two public reads. It used
+   the development store. Both named Node and V8 isolation tests passed on
+   that host and store. The V8 public enqueue returned in 1,574 ms, drained
+   the broker and DLQ, and confirmed one delivery on both public reads.
+   The named CPython test passed the same checks with a 1,321 ms enqueue.
+   The isolated extent/S3 checks now also pass with owned local RustFS on
+   host `004aacbdc`. The `javascript-queue-s3` suite selects the Node and
+   V8 cases, and `python-queue-s3` selects CPython. Each used ordinary guest
+   enqueue, a forwarded callback, a separate SQL group and two public SQL
+   reads around the broker drain observation. Each saw one delivered row
+   and an empty DLQ within the original deadlines. Node finished in
+   24.95 seconds, CPython in 18.03 seconds and V8 in 15.61 seconds.
+   The three voters in each case started in one process. Independent
+   voter process runs remain due. The full hosted Node binding fixture on
+   that host and RustFS passed both materialized and extent-backed Quorum
+   configurations. Both S3 configurations returned HTTP 500 on the first
+   combined SQL, KV and Queue write. Neither reached the leader transfer.
+   A materialized S3 trace reproduced the first round with the original
+   five-second ingress deadline. SQL returned its child result at 1,547 ms
+   and KV at 3,239 ms. The Queue child submitted at 4,763 ms after its
+   source arm was proved. The fetch deadline expired at 5,000 ms before
+   its receipt was returned. The Queue-group archive upload completed
+   after that cutoff. This trace reached target submission, later than
+   the earlier failure before Queue entry. A second baseline run also
+   failed the first combined write after Queue submission.
+   A local experiment on the same host source uploaded a full foreground
+   cut in its own generation without reading the predecessor graph.
+   Independent verification of each newly published cut remained enabled.
+   Queue returned its receipt in 4,407 ms and 4,809 ms on two runs. The
+   first public write finished at 4,942 ms. Its separate state read then
+   timed out after submitting the final KV get. The second run expired
+   before the parent fetch returned. Both runs used owned RustFS with the
+   original five-second deadline. The byte-bounded variant was tested on
+   host source `279f9eaae`. One run expired during the first combined
+   write. The repeat returned HTTP 500 during initial SQL setup after
+   the child returned. Both used owned RustFS. These runs used different host
+   source from the first experiment. The variant stays outside the
+   branch, and the full compound binding scenario remains open.
+   Archive allocation planning now chooses the intent from one registry
+   observation. It retains the acquire preflight and binds the intended
+   predecessor and revision before the existing conditional write.
+   The counted object-store check measured one read each of identity and
+   registry state. It also proved that a follower's bootstrap intent
+   expired after a competing publication and that the selected cut
+   remained acquirable. A parentless upload now validates its pending
+   ticket with one read of each control object. An upload that inherits a
+   parent still rechecks the ticket after reading the parent graph.
+   The Node materialized S3 repro on the allocation-planning change
+   still returned HTTP 500 at the original five-second deadline. The
+   trace proved the Queue source checkpoint at 4,463 ms and never
+   observed Queue submission before the cutoff.
+   New archive publications now decode the exact root bytes fetched
+   after the conditional create. The verified tail and recovered state
+   still bind the root before the publishing CAS. A focused in-memory
+   object-store control used the production readback code and measured
+   one GET after a normal create, a concurrent create, or a lost PUT
+   reply. Missing and altered bytes refused. Cellar metadata passed.
+   The full archive publication test and compound Node S3 rerun remain
+   due.
+   The Node fixture now has separate
+   `rustfs_node_first_compound_round_materialized_s3_trace` and
+   `rustfs_node_first_compound_round_materialized_s3_warmed_trace`
+   selectors. In the warmed control, the public guest paths enroll KV
+   and settle one separate Queue message before issuing the same compound
+   write under its five-second deadline. The two runs compare the effect
+   of warming these bindings. Both selectors linked and listed on the
+   pinned host `cf0e63611`. The paired runtime measurement waits for the
+   active Linux campaign.
+   A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
+   cell to a guest provider in a separate RF3 group. After the target advanced
+   to a higher term and accepted a later write, replay returned the original
+   64-bit result, changed input returned the typed conflict and a separate
+   read confirmed the current value. It passed on materialized Quorum with
+   the development store and separately with owned local RustFS. The
+   `python-dependent-typed-rpc` suite selects the RustFS case.
+   V8 through native ingress and Node through Axum passed the same
+   two-history, original-receipt and typed-conflict checks against owned
+   local RustFS at materialized Quorum. The
+   `javascript-dependent-typed-rpc` suite selects both cases. Node/Axum
+   also passed the hosted dependent RPC check at extent-backed S3 in
+   14.782 seconds with the development store. In isolated host-native
+   RustFS, a dependent increment returned `Ambiguous/unknown`. The
+   traced rerun returned `DeadlineExceeded/unknown` on the initial
+   provider read before dependent dispatch. Group archive cuts exceeded
+   the five-second public request deadline. The instrumented repeat
+   passed in 34.506 seconds with the same limits, including the higher-term
+   write, exact original receipt replay and changed-input conflict.
+   Repeatability under the public deadline remains open.
+   The `python-named-service-cancellation` suite exercises a native cell
+   calling an ordinary packaged CPython provider through named
+   `Context::service` and `Fetcher::fetch_with_signal` on Axum ingress.
+   An independent read observed the committed source checkpoint while the
+   provider waited. The caller received the original abort reason, the guest
+   observed one cancellation and joined its callback, and a fresh call
+   returned the expected bytes. The hosted materialized Quorum case passed
+   with the development store and independently with local RustFS.
+   The `javascript-named-service-cancellation` suite uses the same native
+   caller and checks exact V8 and Node guest cleanup while a real loopback
+   HTTP response is held. Each guest observed one typed
+   `ContextExpired/unknown` from the held SDK operation and ran its cleanup.
+   The origin connection closed before a fresh request succeeded. Native
+   V8, Node through Axum and the Python regression all passed against
+   local RustFS at materialized Quorum.
+   The hosted `python-guest-deadline` check passed on owned RustFS at
+   materialized Quorum with host `004aacbdc`. A packaged CPython callback
+   parked after its checkpoint and a neighbor published the second marker.
+   The original HTTP call returned at the five-second ingress deadline.
+   The callback joined, bridge admission drained, the retired context
+   refused a write with `ContextExpired/not_committed`, and a fresh
+   same-cell write and read succeeded under the same leader and term.
+   The `javascript-guest-deadline` suite passed the same hosted case
+   for bundled V8 and packaged Node on owned RustFS. Both returned the
+   sanitized HTTP 500 at the original ingress deadline, rejected the
+   retired Storage handle with `ContextMismatch/not_committed`, retained
+   both markers and accepted a fresh write in the same term. Both runtimes
+   joined with no live bridge permits or retained bytes.
+   The same fixtures now measure park and resume counters around one
+   successful packaged guest invocation. It checkpoints a marker, waits for
+   an explicit guest release and commits a final mutation after reacquiring
+   the writer. An independent same-cell read checks the first marker while
+   the callback is parked. That read and the stateless release take no
+   checkpoints of their own. Pinned metadata and the JavaScript package
+   build passed. Live counter measurements remain due.
+   The packaged guest owner-loss driver accepts both namespace modes,
+   image forms, minima and occupancies. It checks two exact occupied RF3
+   groups before the kill and again on the survivors. At occupancy two,
+   it writes both additional cells through ordinary ingress and verifies
+   their original results after the failure. Driver controls passed
+   across all 16 profile combinations, including refusal of a mismatched
+   minimum or moved group. The physical profiles and exact S3 archive-cut
+   evidence for lifecycle acceptance remain due.
+   The hosted `python-axum-websockets` suite passed on owned RustFS with
+   host `004aacbdc` at materialized Quorum. The ordinary Axum `CellarService`
+   preserved the surviving Python Room sessions, their ordered frames and
+   replicated metadata across leader movement. The stopped owner produced
+   1006 for its session, and reconnect and typed polled refusal passed.
+   The `javascript-axum-websockets` suite also passed the same hosted
+   materialized Quorum scenario on owned RustFS with V8 and Node on host
+   `004aacbdc`. Both retained the original sessions and attachments through
+   leader movement, verified the 1006 close from the stopped owner and
+   reconnected. The three voters in each run started in one host process.
+   The remaining Axum profiles and independent process faults still need
+   evidence.
+   The hosted `python-filesystem-leader` check passed both the development
+   store and owned RustFS at materialized Quorum on host `004aacbdc`.
+   Through Axum, a CPython cell committed a checked file and Storage
+   batch, renamed the open file, and preserved its inode. After the
+   group leader stopped, both surviving ingresses returned the original
+   8,195 bytes, file and directory stat fields, cell history and business
+   marker. Writing through the retired descriptor returned
+   `ContextExpired/not_committed` with zero completed bytes.
+   The `javascript-filesystem-leader` suite passed the same Axum
+   readback on owned RustFS for V8 and Node. Both retained the inode
+   and exact bytes after member 2 stopped in term 2 and member 1
+   became leader in term 3. JavaScript's retired descriptor returned
+   `ContextMismatch/not_committed` with zero completed bytes. All three
+   runtimes passed with the shared filesystem test oracle at hosted
+   materialized Quorum.
+   The hosted `python-cron-leader` suite passed on owned RustFS at
+   materialized Quorum with host `004aacbdc`. It stopped the voter owning
+   the armed cron occurrence. A successor held the same cron cell and
+   occurrence in a higher term before the scheduled minute. The forwarded
+   CPython callback committed one keyed effect in a separate SQL group.
+   The history recorded attempt 1 as `failed_no_retry` and armed the next
+   minute. No application request triggered recovery. The three voters
+   started in one host process.
+   The hosted `python-alarm-leader` suite passed on owned RustFS and
+   the development store at materialized Quorum on host `004aacbdc`.
+   Two distinct CPython cells set alarms for the same time and deleted one.
+   After the group leader stopped, a successor took over before the due
+   time and ran the original remaining alarm without application ingress.
+   The independent observer saw its first checkpoint, and a public read
+   verified the completion marker in the original cell history. No callback
+   fired for the deleted alarm. Both runs stayed within the 20-second
+   observation window and joined shutdown.
+   The packaged SQL diagnostic now selects Node, V8 or CPython for
+   unmanaged materialized Quorum. An ordinary guest cell calls
+   `Context.sql("DB").query` against a separate reserved SQL group.
+   A real dropped success response is followed by independent readback,
+   a later write, replay of the original application key and rejection of
+   changed input. Node, V8 and inventory-bound CPython 3.14.6 each passed
+   with three independent local voters and owned RustFS. All three CPython
+   voters joined shutdown. The CPython run used the standard runner startup
+   allowance after a shorter local diagnostic allowance expired on the third
+   voter. The SQL probe finished in 4.88 seconds on host `004aacbdc`.
+   The updated diagnostic keeps table setup and state reads in the
+   stateless worker so the named guest starts its first SQL binding lane
+   on the dropped-reply write. The authenticated observer verifies the
+   fresh source and enrolled target before that write. It then reads the
+   exact original child receipt at Quorum before and after a later write,
+   compares the returned row and receipt digest, and requires
+   `CommandConflict` for changed command bytes under that child identity.
+   The updated witness passed for packaged Node 24.13.1, bundled V8 and
+   CPython 3.14 on three hosted voters at materialized Quorum with the
+   development store and host `004aacbdc`. The relay dropped the completed
+   public HTTP response in each run. The selected receipt retained its
+   original result after a later write and refused the changed-input
+   read.
+   A separate hosted Node 24.13.1 probe built from `21d729087` with an
+   isolated test overlay exercised loss at the framework child boundary.
+   Three hosted voters used materialized Quorum and the development store.
+   The guest and SQL groups had different leaders. The target matched the
+   original `__sqlQuery` child by command, input digest, source node, target
+   replica and cell history. After proving its committed terminal receipt,
+   it closed the authenticated connection before sending reply bytes. The
+   original public request returned the committed result. The source's
+   positive receipt lookup matched the dropped reply's result hash before
+   the independent observer ran. That observer confirmed one row, an
+   unchanged receipt after a later write and `CommandConflict` for changed
+   input under the original child ID. The exact selector passed in 7.30
+   seconds. A mismatched digest produced no matching command reply or
+   receipt observation and the original SQL request succeeded in 8.59
+   seconds. The independent RustFS fixture still needs the child reply
+   fault for Node, V8 and CPython.
+   The Docker SQL diagnostic now waits on its authenticated group observer
+   so startup cannot enroll the named guest source before the driver proves
+   it absent. Runner controls cover all three guest runtimes.
+   The independent driver is available as `--probe guest-sql-child-reply`
+   with `--runtime Node`, `V8` or `CPython`. Build the corresponding
+   `primitive-node`, `primitive-v8` or `primitive-python` image from the
+   same committed revision with `QUALIFICATION_SQL_REPLY_LOSS=1` and pass
+   its immutable ID to the runner. Select `javascript-sql-binding-retry-umq1`
+   for Node or V8 and `python-sql-binding-retry-umq1` for CPython. The
+   authenticated fixture arms both processes on a matching plan, sends
+   one public request and compares the target's discarded result with the
+   source's recovered receipt before a third voter reads the exact child.
+   This driver records diagnostic results. Independent RustFS runs remain
+   due before adding this fault to the acceptance matrix.
+   The named-cell package now exercises buffered `fetch` and finite
+   `fetchStream` against a separate guest group. Hosted Node reproduced
+   `UnsupportedCapability` at the guest's `response.start` before the
+   native receipt path could drain its body. The guest bridge now admits
+   start, write and finish while the native result bound and original
+   deadline govern the producer. Hosted materialized Quorum runs on Node,
+   bundled V8 and CPython dropped the successful streamed public reply
+   and transferred target leadership. Both original results survived.
+   The receipt observer in the hosted Node cluster matched the first lane's
+   sequences one and two, verified unchanged hashes after the target
+   moved and a later write committed, and proved changed input conflicted
+   under both child IDs. The packaged Docker diagnostic plans all sixteen
+   named retry shapes for each runtime. The [exact guest named Fetch driver](language-adapters.md#exact-guest-named-fetch-retry)
+   instead drops the authenticated child replies on distinct group leaders.
+   It binds the recovered buffer and stream to their original identities,
+   observes their exact receipts from a third voter, and checks the final
+   peer write count. Its two unmanaged materialized Quorum cells require
+   independent RustFS runs.
+
+The [packaged guest alarm probe](language-adapters.md#packaged-alarm-owner-loss)
+now has hosted positives for Node, V8 and CPython. Run its independent
+materialized Quorum diagnostic after the already queued child-reply and
+binding-capacity cuts. Preserve the exact callback-before-ingress witness and
+check the original and deleted alarms at the same deadline.
+
+The separate hosted writer fixture at `07f5b814` passed on Node, V8
+and CPython with owned RustFS. Each sampled one parked writer before
+release and one resume after completion. The separate callback
+expired under the configured five-second deadline while the group
+kept its original leader term.
+
+The independent Engine port campaign at `3f5f8906b` sealed 28 reports.
+Fetch, leased generation and explicit close passed across both image
+forms and durability minima. Leased owner-loss cleanup and provider
+restart failed in all four configurations. Supervised Destroy retained
+the original pending intent through SIGKILL and successor election in
+both selected configurations without removing the original resource.
+The first three invocation-relay and outbound cases failed. The
+extent/S3 reports for those two cases were missing when the runner exited.
+The invocation-relay observer only counted the WebSocket relay's
+`nc` command line. The invocation TCP relay uses `nc -v` to report its
+connection acknowledgement. The observer now verifies the exact command
+line and start time for either process. A synthetic Engine process table
+reproduced the missing TCP relay and passed with the corrected observer.
+The outbound diagnostic now samples the confirmed Engine scaffold
+after installing and exercising the original rules in the original term.
+The former sample preceded the first confirmed provider claim. A
+synthetic confirmation restart reproduced the old identity mismatch.
+The live cut still requires the same PID and start time, old-rule
+refusal and a fresh CA in the successor term.
+In the Destroy run, the successor reached its first failed maintenance
+attempt about 60 seconds after the held voter's refusal. The fixture now uses a
+two-second inspection interval so the successor can retry during the original
+90-second observation window. Framework logs identify the fenced stage and
+typed controller failure. Failed port reports preserve whichever close or
+relay observation completed and sample the verified Engine resource before
+teardown. The provider restart path stopped and joined the original
+scaffold, then started it again while reasserting the saved running claim.
+Controller recovery now restores that fence with the scaffold stopped.
+The scoped fake Engine regression passed stopped readback, fresh
+activation, live term transfer and Delete after a second reopen.
+The WebSocket fallback now counts the exchange time
+inside each retry interval. With a 60-second initial delay and three
+five-second exchanges, the third result formerly arrived at 95 seconds.
+The corrected cadence gives an 85-second budget for those steps.
+The materialized Quorum Engine rerun at `df736fd19` passed provider
+restart and the invocation-scoped TCP and WebSocket relay diagnostic.
+The restart observed a new Engine process, then a stopped scaffold and a
+closed socket before Destroy. The invocation relay cut preserved the
+provider listener process and generation across leadership transfer,
+removed the old relays and completed fresh exchanges over both protocols.
+Outbound interception also passed after SIGKILL. The successor observed the
+same Engine PID, start time and generation, refused the old rules and
+installed a fresh CA in the higher term before Destroy.
+The leased WebSocket owner-loss cut still failed. It observed relay removal
+at 89,978 ms and frames zero through three with no close before the
+90-second deadline. The provider container remained running. The successor
+proved one intermediate checkpoint about 57 seconds after the kill. The
+callback outcome was absent from the captured log. The next run will log
+native callback outcomes and record when it last read the socket state.
+The supervised Destroy cut also missed its deadline. Its higher-term
+successor retained the original Pending Delete and repeatedly reached the
+provider operation with `ConflictingRequest`. The fence stopped the exact
+Engine resource, but the controller rejected Delete before reservation.
+Native callbacks admitted up to 300 seconds, while the controller allowed
+30 seconds per operation. Both local and remote controller grants now cap
+new operations at the earlier of the invocation deadline and the controller
+limit. Reconciliation reads the original operation and its stored deadline.
+A regression gives the public maintenance call 45 seconds while retaining
+the controller's 30-second limit. It requires one Delete receipt for the
+exact staged resource and bounds its deadline. The hosted local and
+mutual-TLS controller regressions both passed at `c1088715a`, with each
+running both image forms and minima on the development store.
+
+The independent Engine runs at `c1088715a` passed supervised Destroy at
+materialized Quorum and extent S3. The higher-term successor removed the
+original Engine resource 7.073 seconds and 6.904 seconds after Docker recorded
+the respective voter deaths. Both survivors joined cleanly in each run. The
+extent S3 leased WebSocket run committed one 1006 callback at 57,170 ms and
+observed the relay gone at 89,988 ms. Materialized Quorum committed the 1006
+callback at 57,873 ms, but its final relay sample was still positive at
+89,923 ms. The provider previously began its bounded join only when the lease
+expired. The join now has a three-second allowance inside the original
+90-second window. Physical reruns with the allowance remain due.
+
+Pinned Rust metadata checks passed for Cellar and its downstream admin crate
+after breaking the archive client type cycle and with both the resolved-target
+checkpoint and compact receipt layout at `8a191b48b`. The native binding and
+unmanaged replacement runtime evidence is recorded above.
+
+CG-15 owns combined fault and load qualification. CG-16 owns the public
+default switch after CG-17 qualification.
+
+## Prior CG-17 handoff through main `ca24c2440`
 
 Main includes the forwarded SQL refusal fix (#287), V8 and CPython storage
 voter candidates (#288), target receipt and client reservation (#290), and
@@ -1004,7 +1875,25 @@ and repeat both RustFS startup paths within their original deadlines.
    readback interval still apply. The test refuses an elapsed window before
    sending its absent reads. KV read tracing records routing, ReadIndex,
    SQL selection and archive authority under each original query deadline.
-   Repeat both profiles to measure the first stalled phase.
+   The rebuilt managed extent/S3 run at `647a36fae` observed the successor
+   advance its applied index after all TTLs and sampled its rewound clock
+   before the earliest original TTL. The concurrent absence batch stopped
+   when the native get through voter 1 returned HTTP 503 with
+   `Raft runtime: DeadlineExceeded`. Voter traces passed ReadIndex and
+   SQL within 5 ms in both the original and routed attempts, then
+   expired waiting for S3 archive authority. That failure left the clock
+   bracket and durable absence unverified. All three voters joined.
+   A trace rerun at the same revision obtained S3 coverage at index 88 and
+   returned the original Axum value after the rewind. The idle check only
+   observed an advance in the applied index. The trace left the Axum key's
+   committed expiry cutoff unverified. The runner now checks all three
+   exact keys in one committed image selected by a fresh quorum read on
+   the successor. It rewinds only when each row is absent or its original
+   expiry falls within the stored cutoff. The independent verifier requires
+   that witness before the clock change and still checks the three public
+   readbacks and the original time window. Run the same physical profile
+   with this stronger expiry check. Enable `cellar::raft::kv_expiry=trace`
+   for the sampled wall time, selected cutoff and staged sweep counts.
    The same campaign then refused the signed retry entry before provisioning.
    The Python runner admits the signed retry entry and case 26 selects its
    registered native operator driver. At `28848bdfc`, both constrained signed

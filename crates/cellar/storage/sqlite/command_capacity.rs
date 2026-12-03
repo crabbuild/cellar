@@ -71,7 +71,8 @@ pub(super) fn measure(connection: &Connection, quota: u64) -> Result<Usage> {
     // allowance and retain their own existing admission limits.
     let mut objects = connection.prepare_cached(
         "SELECT name FROM sqlite_schema WHERE rootpage>0 AND tbl_name COLLATE NOCASE IN (
-            '__sys_raft_clients','__sys_raft_receipts','__sys_ltx_seq','__sys_ltx_lock')",
+            '__sys_raft_clients','__sys_raft_receipts','__sys_raft_recovery_receipts',
+            '__sys_ltx_seq','__sys_ltx_lock')",
     )?;
     let mut rows = objects.query([])?;
     let mut receipt_bytes = 0_u64;

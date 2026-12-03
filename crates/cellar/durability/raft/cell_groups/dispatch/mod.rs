@@ -483,7 +483,7 @@ impl CellGroupDispatcher {
                 "Queue operator read consistency",
             ));
         }
-        if self.class.kv_inline_read_contract().as_ref() == Some(&request.contract)
+        if self.class.is_kv_inline_read_contract(&request.contract)
             && !matches!(request.consistency, CellQueryConsistency::Linearizable)
         {
             return Err(CellDispatchError::Invalid("KV inline read consistency"));

@@ -285,7 +285,7 @@ fn omitted_nullable_repair_fields_are_not_a_current_record() {
 }
 
 #[test]
-fn static_physical_repair_replays_start_and_abort_and_rejects_competitors() {
+fn static_physical_repair_replays_exact_phases_and_rejects_competitors() {
     use cellar_logic::{
         cell_group::GroupHistory,
         consensus::{ClusterId, GroupId, IncarnationId, NamespaceId},
@@ -322,7 +322,39 @@ fn static_physical_repair_replays_start_and_abort_and_rejects_competitors() {
             RepairStep::PromoteAndRemove,
         )
         .unwrap();
-    assert!(state.admit_group(&next, &learners, &history).is_err());
+    assert!(state.admit_group(&next, &learners, &history).unwrap());
+    let after = ConfState {
+        voters: vec![1, 2, 4],
+        ..Default::default()
+    };
+    let mut joint = after.clone();
+    joint.voters_outgoing = before.voters.clone();
+    let promoted = state
+        .applied(&next, &learners, &joint, LogIndex::new(3))
+        .unwrap();
+    assert_eq!(
+        promoted.repair_status().unwrap().unwrap().phase,
+        RepairPhase::Joint
+    );
+    assert!(promoted.admit_group(&next, &joint, &history).is_err());
+    promoted
+        .bind_repair_step(&mut next, &joint, original.id, RepairStep::FinishJoint)
+        .unwrap();
+    assert!(promoted.admit_group(&next, &joint, &history).unwrap());
+    let completed = promoted
+        .applied(&next, &joint, &after, LogIndex::new(4))
+        .unwrap();
+    assert!(completed.admit_group(&next, &after, &history).is_err());
+    let completed = completed.repair_status().unwrap().unwrap();
+    assert_eq!(
+        (&completed.plan, completed.phase),
+        (&original, RepairPhase::Complete)
+    );
+    assert_eq!(
+        (completed.started_at.get(), completed.changed_at.get()),
+        (2, 4)
+    );
+
     state
         .bind_repair_step(&mut next, &learners, original.id, RepairStep::AbortLearner)
         .unwrap();
