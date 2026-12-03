@@ -377,8 +377,13 @@ async fn catalog_configuration_join_refuses_changed_body_caller_grant_and_operat
 async fn retirement_status_reads_pending_and_terminal_receipts_with_admin_authority() -> Result<()>
 {
     run_case(|db, definition| {
-        let (mut caller, body) = catalog_configuration_fixture(&db, &definition)?;
-        caller.action = Action::Administer;
+        let (provisioning, body) = catalog_configuration_fixture(&db, &definition)?;
+        let caller: Authority = serde_json::from_value(json!({
+            "resource": provisioning.resource,
+            "principal": provisioning.principal,
+            "grant": provisioning.grant,
+            "action": Action::Administer,
+        }))?;
         let scope = super::super::catalog_scope(&definition.resource)?;
         db.system_sql("UPDATE __sys_event_catalog SET lifecycle='retiring',definition=pending_definition,accepted_revision=1", &[])?;
         db.system_sql("UPDATE __sys_event_catalog_receipts SET kind='retire'", &[])?;
