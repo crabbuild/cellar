@@ -20,6 +20,7 @@ use raft::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub(crate) const MAX_CHANGE_BYTES: usize = 40 * 1024;
 const MAX_CONTEXT_BYTES: usize = 36 * 1024;
@@ -52,6 +53,14 @@ pub struct CellGroupMembershipChange {
     pub(super) unmanaged: Option<Box<UnmanagedRepairAppend>>,
 }
 
+type RepairAppend<'a> = Box<dyn FnOnce() -> Result<raft::Result<()>, RuntimeError> + 'a>;
+type RepairAppendGate = dyn for<'a> Fn(
+        Option<&UnmanagedStandby>,
+        RepairAppend<'a>,
+    ) -> Result<raft::Result<()>, RuntimeError>
+    + Send
+    + Sync;
+
 /// Process-local admission data. Only the canonical membership change is
 /// replicated, so followers replay against the applied configuration alone.
 #[derive(Clone)]
@@ -59,7 +68,9 @@ pub(super) struct UnmanagedRepairAppend {
     term: Term,
     revision: LogIndex,
     deadline: u64,
-    transport: RaftTransport,
+    // Transport's controller routes lead back to the runtime that owns this
+    // queued proposal. Store only the synchronous, thread-safe append gate.
+    gate: Arc<RepairAppendGate>,
     standby: Option<UnmanagedStandby>,
 }
 
@@ -88,29 +99,33 @@ impl UnmanagedRepairAppend {
             term: observed.barrier().term,
             revision: observed.membership().revision(),
             deadline,
-            transport,
+            gate: Arc::new(move |standby, append| {
+                transport.with_unmanaged_repair_append(standby, append)
+            }),
             standby,
         })
     }
 
-    pub(super) fn append<T>(
+    pub(super) fn append(
         &self,
         term: Term,
         revision: LogIndex,
         domain: &crate::asyncrt::DomainToken,
-        append: impl FnOnce() -> T,
-    ) -> Result<T, RuntimeError> {
+        append: impl FnOnce() -> raft::Result<()>,
+    ) -> Result<raft::Result<()>, RuntimeError> {
         if term != self.term || revision != self.revision {
             return Err(RuntimeError::StaleCompletion);
         }
-        self.transport
-            .with_unmanaged_repair_append(self.standby.as_ref(), || {
+        (self.gate)(
+            self.standby.as_ref(),
+            Box::new(|| {
                 let now = domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
                 if now >= self.deadline {
                     return Err(RuntimeError::DeadlineExceeded);
                 }
                 Ok(append())
-            })
+            }),
+        )
     }
 }
 

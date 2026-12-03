@@ -734,8 +734,13 @@ reproduced a deadline before the business checkpoint in both minima on its
 diagnostic source. Quorum retained the source arm and target reservation.
 S3 retained the reservation and had yet to prove the arm. The follow-up's
 main-based build also hit Rust E0275 in the archive settlement client
-`Send` bound. The capacity fixture now traces the source decision at
-the target, including the source durability minimum, and keeps typed query
+`Send` bound. Raising the library's recursion limit passed that check but
+exposed the same cycle in the downstream admin crate. Unmanaged repair
+proposals now carry the transport's synchronous append gate. The runtime's
+request type no longer embeds the transport and its controller and worker
+routes through that proposal. The gate still holds the standby view through
+the append. The capacity fixture
+traces the source decision and minimum at the target and keeps typed query
 refusals, deadlines and archive failures visible to the controller. Compare
 reservation-open, target reservation, arm and callback checkpoint in a single
 run before choosing a settlement fix.
@@ -788,8 +793,11 @@ family fault drills.
    replay, slow-consumer retention and the subscription generation fence.
    The expanded retention drill also checks coordinated retirement refusal and
    force retirement of the whole resource across broker and catalog leader
-   changes. Same-name resource recreation still needs a compatible provisioning
-   transition over the retained catalog contract.
+   changes. The catalog admits a fresh ID after terminal retirement and
+   retains the old receipt. Compiled provisioning currently binds the full
+   definition list into the Raft namespace schema, and a registry refuses
+   two definitions for the same name. A replacement deployment needs a
+   compatible provisioning transition over the retained catalog contract.
    Append capacity refusals now retain bounded pruning progress for a batch
    that can fit the stream. The focused SQLite test shows a one-row sweep
    surviving `StreamFull`, the producer prefix staying at its original

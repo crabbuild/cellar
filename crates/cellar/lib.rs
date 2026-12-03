@@ -3,8 +3,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Modified for Cellar.
 
-// The Raft binding and archive futures exceed the default trait recursion limit.
-#![recursion_limit = "256"]
 #![warn(clippy::disallowed_methods, clippy::disallowed_types)]
 
 //! Effect adapters for the clean-sheet core.
