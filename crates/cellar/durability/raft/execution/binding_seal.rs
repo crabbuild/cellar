@@ -1,7 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Private sequence retirement. This is not a business-command retry or a proof
-//! that earlier independent transactions did not execute.
+//! Private sequence reservation and retirement for exact dependent commands.
 
 use super::*;
 use crate::raft::cell_groups::cell_image_history_digest;
@@ -10,6 +9,7 @@ use cellar_logic::cell_group::CellHistory;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const OPERATION: &str = "__sys_raft_binding_seal";
+pub(crate) const RESERVE: &str = "__sys_raft_binding_reserve";
 const MAX_INPUT: usize = 4096;
 
 pub(crate) fn contract() -> OperationContract {
@@ -20,14 +20,22 @@ pub(crate) fn contract() -> OperationContract {
     }
 }
 
-/// The owning recovery adapter supplies the immutable original target identity.
-/// Its own maintenance deadline/retry horizon is independent of business expiry.
+pub(crate) fn reservation_contract() -> OperationContract {
+    OperationContract {
+        operation: RESERVE.into(),
+        kind: OperationKind::Command,
+        digest: Sha256::digest(b"cellar-binding-sequence-reservation-1").into(),
+    }
+}
+
+/// The owning binding adapter supplies the immutable original target identity.
+/// Its maintenance deadline and retry horizon are independent of business expiry.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub format: u8,
     pub target_history: [u8; 32],
-    /// Digest of the exact input of the proven source claim. The target
+    /// Stable digest of the exact source intent and key. The target
     /// authenticates its retirement reply against this whole envelope.
     pub source_claim: [u8; 32],
     pub client: [u8; 16],
@@ -106,15 +114,13 @@ impl Request {
     }
 }
 
-pub(crate) fn execute(
+fn admitted_original(
     class: &RaftClass,
     target: &CellHistory,
     maintenance: CommandId,
     durability: Durability,
-    transaction: &CommandTransaction<'_>,
     input: &[u8],
-    limits: ExecutionLimits,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<(CommandRequest, [u8; 32])> {
     anyhow::ensure!(input.len() <= MAX_INPUT, CommandFailure::Overloaded);
     let request: Request = serde_json::from_slice(input)?;
     let original = request.original(class, target)?;
@@ -126,11 +132,55 @@ pub(crate) fn execute(
         original.id.client != maintenance.client,
         CommandFailure::CommandConflict
     );
+    Ok((original, request.source_claim))
+}
+
+/// Stage a reservation under the ordinary system-command transaction. The
+/// controller holds the target turn and proves the current source prepare
+/// before starting this command. Its outer receipt proves the same commit as
+/// the child's reserved slot and client floor.
+pub(crate) fn reserve(
+    class: &RaftClass,
+    target: &CellHistory,
+    maintenance: CommandId,
+    durability: Durability,
+    transaction: &CommandTransaction<'_>,
+    input: &[u8],
+    limits: ExecutionLimits,
+) -> anyhow::Result<Vec<u8>> {
+    let (original, source_claim) =
+        admitted_original(class, target, maintenance, durability, input)?;
+    anyhow::ensure!(
+        transaction.inputs().now_unix_millis < original.retry_until_ms,
+        CommandFailure::CommandExpired
+    );
+    let connection = transaction.framework()?;
+    let installed = receipts::reserve_binding_sequence(
+        &connection,
+        &original,
+        source_claim,
+        maintenance.client,
+        &limits,
+    )?;
+    Ok(vec![u8::from(installed)])
+}
+
+pub(crate) fn execute(
+    class: &RaftClass,
+    target: &CellHistory,
+    maintenance: CommandId,
+    durability: Durability,
+    transaction: &CommandTransaction<'_>,
+    input: &[u8],
+    limits: ExecutionLimits,
+) -> anyhow::Result<Vec<u8>> {
+    let (original, source_claim) =
+        admitted_original(class, target, maintenance, durability, input)?;
     let connection = transaction.framework()?;
     let state = receipts::seal_binding_sequence(
         &connection,
         &original,
-        request.source_claim,
+        source_claim,
         maintenance.client,
         &limits,
     )?;

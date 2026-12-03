@@ -629,6 +629,254 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
 }
 
 #[test]
+fn binding_reservation_accounts_for_the_outer_receipt_and_client_before_writing(
+) -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    connection.execute_batch("BEGIN")?;
+    let target = binding(1);
+    let maintenance = request(1, 2000).id.client;
+    for (max_retained_receipts, max_client_identities) in [(1, 2), (2, 1)] {
+        let limits = ExecutionLimits {
+            max_retained_receipts,
+            max_client_identities,
+            ..Default::default()
+        };
+        assert!(matches!(
+            reserve_binding_sequence(&connection, &target, [71; 32], maintenance, &limits),
+            Err(ExecutionError::Refused(CommandFailure::Overloaded))
+        ));
+        assert_eq!(client_count(&connection)?, 0);
+        assert_eq!(occupied_slots(&connection)?, 0);
+    }
+    let mut unrelated = request(1, 2000);
+    unrelated.id = CommandId::new(ClientId::new([12; 16])?, 1)?;
+    record(&connection, &target, vec![1])?;
+    record(&connection, &unrelated, vec![2])?;
+    let limits = ExecutionLimits {
+        max_retained_receipts: 4,
+        max_client_identities: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        reserve_binding_sequence(&connection, &binding(2), [71; 32], maintenance, &limits),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+    assert_eq!(occupied_slots(&connection)?, 2);
+    connection.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn armed_binding_seals_resident_rows_at_full_client_receipt_and_page_capacity() -> anyhow::Result<()>
+{
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    connection.execute_batch("CREATE TABLE pressure(payload BLOB)")?;
+    let limits = ExecutionLimits {
+        max_retained_receipts: 2,
+        max_client_identities: 2,
+        ..Default::default()
+    };
+    let target = binding(1);
+    let claim = [71; 32];
+    let maintenance = request(1, 2000).id.client;
+    connection.execute_batch("BEGIN")?;
+    assert!(reserve_binding_sequence(
+        &connection,
+        &target,
+        claim,
+        maintenance,
+        &limits
+    )?);
+    assert!(!reserve_binding_sequence(
+        &connection,
+        &target,
+        claim,
+        maintenance,
+        &limits
+    )?);
+    assert_eq!(client(&connection, target.id.client)?, Some((0, 0)));
+    assert_eq!(retained_count(&connection)?, 1);
+    assert!(lookup_identity(&connection, &target, &limits)?.is_none());
+    assert!(lookup_rpc_identity(&connection, &target, &limits)?.is_none());
+    assert!(observe_binding_retirement(&connection, &target, claim, &limits, 2, true)?.is_none());
+    assert!(matches!(
+        preflight_identity(&connection, &target, &limits, Some(maintenance)),
+        Err(ExecutionError::Uncertain)
+    ));
+    let outer = request(1, 2000);
+    assert!(preflight(&connection, &outer, &limits)?.is_none());
+    record(&connection, &outer, vec![7])?;
+    let changed_claim = [72; 32];
+    assert!(matches!(
+        reserve_binding_sequence(&connection, &target, changed_claim, maintenance, &limits),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
+    assert_eq!(client_count(&connection)?, limits.max_client_identities);
+    let plan = crate::raft::receipt_maintenance::plan(
+        &connection,
+        3000,
+        crate::raft::receipt_maintenance::ReceiptMaintenanceLimits::default(),
+        None,
+    )?;
+    assert_eq!(plan.reclaimed_slots(), 0);
+    connection.execute_batch("COMMIT")?;
+
+    let pages: u64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    connection.pragma_update(None, "max_page_count", pages)?;
+    let pressure = connection
+        .execute("INSERT INTO pressure VALUES(zeroblob(1 << 20))", [])
+        .unwrap_err();
+    assert_eq!(
+        pressure.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    let receipt_pages = |db: &Connection| {
+        db.query_row(
+            "SELECT sum(pgsize) FROM dbstat
+             WHERE name IN ('__sys_raft_receipts','__sys_raft_clients','__sys_raft_receipts_due')",
+            [],
+            |row| row.get::<_, u64>(0),
+        )
+    };
+    let before = receipt_pages(&connection)?;
+    connection.execute_batch("BEGIN")?;
+    assert!(matches!(
+        seal_binding_sequence(&connection, &target, claim, maintenance, &limits),
+        Err(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability
+        ))
+    ));
+    assert!(matches!(
+        settle_binding_reservation(
+            &connection,
+            &target,
+            changed_claim,
+            BindingReservationDecision::Armed,
+            &limits,
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert!(settle_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        BindingReservationDecision::Armed,
+        &limits,
+    )?);
+    assert!(!settle_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        BindingReservationDecision::Armed,
+        &limits,
+    )?);
+    assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+    assert_eq!(
+        observe_binding_retirement(&connection, &target, claim, &limits, 2, true)?,
+        Some(BindingSequenceState::Retained)
+    );
+    assert!(matches!(
+        lookup_identity(&connection, &target, &limits),
+        Err(ExecutionError::Uncertain)
+    ));
+    assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
+    assert_eq!(client_count(&connection)?, limits.max_client_identities);
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(receipt_pages(&connection)?, before);
+    assert_eq!(
+        connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))?,
+        pages
+    );
+    Ok(())
+}
+
+#[test]
+fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    connection.execute_batch("BEGIN")?;
+    let limits = ExecutionLimits::default();
+    let target = binding(1);
+    let claim = [81; 32];
+    let replacement = [82; 32];
+    let maintenance = request(1, 2000).id.client;
+    assert!(reserve_binding_sequence(
+        &connection,
+        &target,
+        claim,
+        maintenance,
+        &limits
+    )?);
+    record(&connection, &request(1, 2000), vec![1])?;
+    assert!(settle_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        BindingReservationDecision::AbortedBeforeArm,
+        &limits,
+    )?);
+    assert!(!settle_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        BindingReservationDecision::AbortedBeforeArm,
+        &limits,
+    )?);
+    assert_eq!(client(&connection, target.id.client)?, None);
+    assert_eq!(occupied_slots(&connection)?, 1);
+    assert!(reserve_binding_sequence(
+        &connection,
+        &target,
+        replacement,
+        maintenance,
+        &limits
+    )?);
+    record(&connection, &request(2, 2000), vec![1])?;
+    assert!(matches!(
+        settle_binding_reservation(
+            &connection,
+            &target,
+            claim,
+            BindingReservationDecision::AbortedBeforeArm,
+            &limits,
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert!(settle_binding_reservation(
+        &connection,
+        &target,
+        replacement,
+        BindingReservationDecision::Armed,
+        &limits,
+    )?);
+    let second = binding(2);
+    assert!(reserve_binding_sequence(
+        &connection,
+        &second,
+        claim,
+        maintenance,
+        &limits
+    )?);
+    record(&connection, &request(3, 2000), vec![1])?;
+    assert!(settle_binding_reservation(
+        &connection,
+        &second,
+        claim,
+        BindingReservationDecision::AbortedBeforeArm,
+        &limits,
+    )?);
+    assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+    assert_eq!(occupied_slots(&connection)?, 4);
+    assert!(preflight_identity(&connection, &second, &limits, Some(maintenance))?.is_none());
+    connection.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+#[test]
 fn binding_observation_proves_terminal_identity_at_full_capacity() -> anyhow::Result<()> {
     let connection = Connection::open_in_memory()?;
     let limits = ExecutionLimits {

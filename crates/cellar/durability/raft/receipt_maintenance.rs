@@ -141,7 +141,7 @@ fn read_clients(
         let id = ClientId::new(id.try_into().map_err(|_| corrupt())?).map_err(|_| corrupt())?;
         let last = number(row.get(1).map_err(storage)?)?;
         let floor = number(row.get(2).map_err(storage)?)?;
-        if last == 0 || floor > last {
+        if floor > last || (last == 0 && !receipts::has_tentative_binding(connection, id, 1)?) {
             return Err(corrupt());
         }
         selected.push(Client { id, last, floor });

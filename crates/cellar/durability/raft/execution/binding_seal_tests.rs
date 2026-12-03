@@ -55,6 +55,73 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
         now_unix_millis: 1000,
         random: [28; 32],
     };
+    assert!(class.validate_operation(&reservation_contract()).is_err());
+    let expired_reservation = database
+        .transaction(inputs, |tx| {
+            reserve(
+                &class,
+                &history,
+                maintenance,
+                Durability::S3,
+                tx,
+                &input,
+                limits,
+            )
+        })
+        .unwrap_err();
+    assert_eq!(
+        expired_reservation.downcast_ref::<CommandFailure>(),
+        Some(&CommandFailure::CommandExpired)
+    );
+    let before_expiry = CommandInputs {
+        now_unix_millis: 5,
+        ..inputs
+    };
+    let reservation: anyhow::Result<()> = database.transaction(before_expiry, |tx| {
+        assert_eq!(
+            reserve(
+                &class,
+                &history,
+                maintenance,
+                Durability::S3,
+                tx,
+                &input,
+                limits
+            )?,
+            [1]
+        );
+        assert_eq!(
+            reserve(
+                &class,
+                &history,
+                maintenance,
+                Durability::S3,
+                tx,
+                &input,
+                limits
+            )?,
+            [0]
+        );
+        let premature = execute(
+            &class,
+            &history,
+            maintenance,
+            Durability::S3,
+            tx,
+            &input,
+            limits,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            premature.downcast_ref::<ExecutionError>(),
+            Some(ExecutionError::Refused(
+                CommandFailure::UnsupportedCapability
+            ))
+        ));
+        anyhow::bail!("outer reservation proof failed")
+    });
+    assert!(reservation.is_err());
+    assert!(receipts::client(database.framework(), original.id.client)?.is_none());
     assert!(database
         .transaction(inputs, |tx| execute(
             &class,

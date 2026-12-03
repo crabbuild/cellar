@@ -382,6 +382,19 @@ The target writer then checks the corresponding reservation before business
 entry. The existing cell version token authenticates the image and witness.
 The source read must also authenticate the row and achieved durability.
 
+The target receipt layout can hold a tentative child at its final
+`(client, sequence)` key. A virgin lane holds a zero client watermark until
+the writer publishes a seal. This format-1 cutover changes the shared class
+digest. A tentative receipt consumes a real slot and its physical pages.
+Initial reservation admission also accounts for its outer receipt and
+maintenance client. The ordinary command writer blocks entry while that
+reservation is tentative. Storage tests exercise abort that removes the
+tentative row and releases a virgin client slot, plus an armed seal that
+changes the receipt owner and client watermark in place. Sealing keeps the
+same keys, encoded widths and index membership. Publishing either transition
+requires its dedicated owning mutation and proof path. The existing claim-only
+seal refuses a tentative row.
+
 Reservations, arms, abort evidence and their cleanup must survive leader
 changes, restarts and movement at the recorded minima. Define how the existing
 receipt horizon, source floor and target cleanup preserve these proofs before
