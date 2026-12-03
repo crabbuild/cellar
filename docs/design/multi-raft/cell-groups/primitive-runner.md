@@ -772,6 +772,13 @@ verifier matches the readback to the restarted process and to the original
 read and cursor results, including the external stream's length and digest.
 The expanded physical leader run is pending.
 
+The clock driver rewinds all voters after autonomous expiry and reads the
+original key before its captured deadline to prove the row was removed. It
+then writes a new value at the same key and advances all clocks beyond the
+old deadline while the newer value's TTL is still live. The verifier checks
+the original key, both sets of voter clock readings and the two readbacks.
+This expanded clock run still needs constrained Docker and RustFS results.
+
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);
