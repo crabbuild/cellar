@@ -86,7 +86,14 @@ JavaScript and 592 Python cells.
    S3 repeat reached the source arm and tentative target receipt but timed
    out before the child's first committed checkpoint. The exact S3 case
    passed in isolation on rerun with the original five-second deadline.
-   The fixture shares one host process.
+   In those S3 runs the parent requested S3 and the child was admitted
+   at Quorum. The `binding-capacity` suite now includes a separate hosted
+   leader-stop case that proves S3 at both ends. Ordinary target commands
+   requesting Quorum received S3 receipts under the durable namespace
+   policy. The child's first checkpoint reached S3 in 256 ms after apply.
+   The exact parent and one-checkpoint child settled as `Interrupted`
+   after the old host stopped. This case and the mixed-minimum control
+   both passed against owned local RustFS. The fixture shares one host process.
    Independent voter loss still needs coverage.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
@@ -162,6 +169,16 @@ JavaScript and 592 Python cells.
    each remove the old Engine resource, listener and relay and commit exactly
    one abnormal close. Its focused runner checks passed. Both new cases still
    need real Engine runs from their source revision.
+   The provider-restart probe reopens the original controller journals and
+   listener with the same mTLS permissions. It requires the original
+   listener and relay processes to stop and an exact 1006 close callback
+   through the unchanged voter cohort. The probe verifies public Destroy
+   against the reopened provider and the exact two controller lifetimes in
+   the Docker journal. The Rust metadata and focused driver checks passed.
+   A compiled controller also reopened against a loopback Engine fixture.
+   It accepted the original voter certificate with the original server pin,
+   preserved its private manifests, and refused a changed Engine identity
+   before binding. The real Engine run remains due.
    The outbound probe has dedicated image targets for the Linux egress helper
    and curl scaffold. The probe configures the remote controller and checks
    HTTP and HTTPS through the public SDK before and
@@ -227,14 +244,17 @@ JavaScript and 592 Python cells.
    `sync` results. The one-cell materialized S3 Node and V8 plans passed
    the report verifier against local fixture voters, with the driver's relay
    dropping the successful reply. The planner and verifier checks cover
-   all four S3 profiles. The same runner now selects managed materialized
-   Quorum with one cell per group for Node, V8 and CPython. It measures the
-   three live guest voters and provisions both groups through the normal
-   Fleet CLI before retrying public requests. The voter targets passed
-   metadata checks and the compiled driver passed loopback reply-loss
-   checks for all three runtimes. This profile still needs Docker/RustFS
-   evidence. Seven other managed profiles, the remaining language fault
-   drivers and forwarded Queue at extent/S3 remain due. The original hosted Node
+   all four unmanaged S3 profiles. The same runner now selects all sixteen
+   shared storage retry profiles for Node, V8 and CPython across managed
+   and unmanaged groups, both image forms, both minima and both occupancies.
+   The managed runner measures the three guest voters and provisions both
+   groups through the Fleet CLI. At S3 it opens the fleet-bound namespace
+   and checks the restored cuts against fresh quorum membership. The voter
+   targets passed metadata checks. The compiled driver and report verifier
+   passed loopback reply-loss checks for the twelve managed Quorum and
+   twenty-four managed and unmanaged S3 runtime and profile combinations.
+   Actual Docker/RustFS guest runs, the remaining language fault drivers and
+   forwarded Queue at extent/S3 remain due. The original hosted Node
    extent/S3 diagnostic at `bf85192ce`
    stopped in SQL setup. With the unrelated setup, cron and fetch checks
    isolated, the diagnostic started the `queue.send` source checkpoint with
@@ -268,6 +288,10 @@ JavaScript and 592 Python cells.
    read confirmed the current value. It passed on materialized Quorum with
    the development store and separately with owned local RustFS. The
    `python-dependent-typed-rpc` suite selects the RustFS case.
+   V8 through native ingress and Node through Axum passed the same
+   two-history, original-receipt and typed-conflict checks against owned
+   local RustFS at materialized Quorum. The
+   `javascript-dependent-typed-rpc` suite selects both cases.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
