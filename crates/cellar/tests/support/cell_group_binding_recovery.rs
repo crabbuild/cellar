@@ -5,6 +5,12 @@ use super::*;
 use cellar::application::consensus::verification::cell_groups::cell_image_history_digest;
 use sha2::{Digest, Sha256};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryCut {
+    Restart,
+    StopLeader,
+}
+
 pub(super) async fn interrupted(
     cell: &RaftCellHandle,
     contract: &OperationContract,
@@ -71,7 +77,7 @@ pub async fn run(
     durability: Durability,
     store: Arc<catalog_fault::Store>,
 ) -> Result<()> {
-    run_case(rooted, durability, store, None).await
+    run_case(rooted, durability, store, None, RecoveryCut::Restart).await
 }
 
 pub(super) async fn qualify_at_capacity() -> Result<()> {
@@ -84,30 +90,41 @@ pub(super) async fn qualify_at_capacity() -> Result<()> {
             clients: 3,
             image_bytes: None,
         }),
+        RecoveryCut::Restart,
     )
     .await
 }
 
 pub(super) async fn qualify_at_capacity_on_rustfs(durability: Durability) -> Result<()> {
-    qualify_limits_on_rustfs(durability, None).await
+    qualify_limits_on_rustfs(durability, None, RecoveryCut::Restart).await
 }
 
 pub(super) async fn qualify_at_full_image_on_rustfs(durability: Durability) -> Result<()> {
-    qualify_limits_on_rustfs(durability, Some(128 * 1024)).await
+    qualify_limits_on_rustfs(durability, Some(128 * 1024), RecoveryCut::Restart).await
 }
 
-async fn qualify_limits_on_rustfs(durability: Durability, image_bytes: Option<u64>) -> Result<()> {
+pub(super) async fn qualify_full_image_after_leader_stop(durability: Durability) -> Result<()> {
+    qualify_limits_on_rustfs(durability, Some(128 * 1024), RecoveryCut::StopLeader).await
+}
+
+async fn qualify_limits_on_rustfs(
+    durability: Durability,
+    image_bytes: Option<u64>,
+    cut: RecoveryCut,
+) -> Result<()> {
     if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_test_writer()
             .try_init();
     }
-    let case = match (durability, image_bytes.is_some()) {
-        (Durability::Quorum, false) => "binding-capacity-quorum",
-        (Durability::S3, false) => "binding-capacity-s3",
-        (Durability::Quorum, true) => "binding-image-capacity-quorum",
-        (Durability::S3, true) => "binding-image-capacity-s3",
+    let case = match (durability, cut, image_bytes.is_some()) {
+        (Durability::Quorum, RecoveryCut::StopLeader, _) => "binding-image-leader-stop-quorum",
+        (Durability::S3, RecoveryCut::StopLeader, _) => "binding-image-leader-stop-s3",
+        (Durability::Quorum, RecoveryCut::Restart, false) => "binding-capacity-quorum",
+        (Durability::S3, RecoveryCut::Restart, false) => "binding-capacity-s3",
+        (Durability::Quorum, RecoveryCut::Restart, true) => "binding-image-capacity-quorum",
+        (Durability::S3, RecoveryCut::Restart, true) => "binding-image-capacity-s3",
     };
     run_case(
         false,
@@ -118,6 +135,7 @@ async fn qualify_limits_on_rustfs(durability: Durability, image_bytes: Option<u6
             clients: 3,
             image_bytes,
         }),
+        cut,
     )
     .await
 }
@@ -127,6 +145,7 @@ async fn run_case(
     durability: Durability,
     store: Arc<catalog_fault::Store>,
     capacity: Option<bindings::RecoveryCapacity>,
+    cut: RecoveryCut,
 ) -> Result<()> {
     let checkpoint = Arc::new(Notify::new());
     let mut cluster = Box::pin(bindings::start_with_recovery_observer(
@@ -163,6 +182,25 @@ async fn run_case(
                 }
                 None => None,
             };
+            let before_stop = if cut == RecoveryCut::StopLeader {
+                let old = cluster.hosts[leader]
+                    .group(group)?
+                    .quorum_membership(TIMEOUT)
+                    .await?;
+                ensure!(old.status().leader == Some(old.replica().member.get()));
+                ensure!(old.replica().node_identity() == cluster.hosts[leader].identity());
+                ensure!(old.configuration().voters == [1, 2, 3]);
+                let survivors = cluster
+                    .hosts
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != leader)
+                    .map(|(index, host)| (index as u64 + 1, host.identity()))
+                    .collect::<Vec<_>>();
+                Some((old.barrier().term, old.membership().revision(), survivors))
+            } else {
+                None
+            };
             let original = bindings::options(1, durability)?;
             ensure!(original.timeout == TIMEOUT);
             let original_call = source
@@ -174,7 +212,7 @@ async fn run_case(
                 .boxed();
             let source_history = source.history().clone();
             let image_bytes = capacity.and_then(|limits| limits.image_bytes);
-            let original_result = if image_bytes.is_some() {
+            let original_result = if image_bytes.is_some() && cut == RecoveryCut::Restart {
                 let result = original_call.await;
                 ensure!(
                     checkpoint.notified().now_or_never().is_some(),
@@ -183,20 +221,20 @@ async fn run_case(
                 result
             } else {
                 let original_call = cellar::asyncrt::timeout(TIMEOUT, async {
-                    match futures_util::future::select(original_call, checkpoint.notified().boxed())
+                    match futures_util::future::select(checkpoint.notified().boxed(), original_call)
                         .await
                     {
-                        futures_util::future::Either::Left((result, _)) => {
+                        futures_util::future::Either::Left(((), call)) => Ok(call),
+                        futures_util::future::Either::Right((result, _)) => {
                             anyhow::bail!(
-                                "binding returned before its target checkpoint: {result:?}"
+                                "binding returned before its target recovery cut: {result:?}"
                             )
                         }
-                        futures_util::future::Either::Right(((), call)) => Ok(call),
                     }
                 })
                 .await
-                .context("original five-second checkpoint deadline")??;
-                if capacity.is_some() {
+                .context("target recovery cut within the original deadline")??;
+                if capacity.is_some() && image_bytes.is_none() {
                     let admission = cluster.hosts[leader].resource_usage().host.controller;
                     ensure!(
                         admission.ordinary.items == 2 && admission.ordinary.max_items == 2,
@@ -204,14 +242,27 @@ async fn run_case(
                         admission.ordinary,
                     );
                 }
-                // Restart while the checkpointed child is still pending.
+                if let Some((term, _, _)) = &before_stop {
+                    let current = cluster.hosts[leader].group(group)?.status().await?;
+                    ensure!(
+                        current.ready
+                            && current.term == *term
+                            && current.leader == Some(leader as u64 + 1),
+                        "the selected voter lost leadership before the shutdown cut"
+                    );
+                }
                 // Poll the public waiter while shutdown joins admitted work.
-                let (restarted, result) = futures_util::future::join(
-                    Box::pin(bindings::restart(&mut cluster)),
+                let (stopped, result) = futures_util::future::join(
+                    async {
+                        match cut {
+                            RecoveryCut::Restart => Box::pin(bindings::restart(&mut cluster)).await,
+                            RecoveryCut::StopLeader => stop_leader(&mut cluster, leader).await,
+                        }
+                    },
                     original_call,
                 )
                 .await;
-                restarted?;
+                stopped?;
                 result
             };
             let error = original_result
@@ -222,10 +273,42 @@ async fn run_case(
                 "source intent must have committed: {error}"
             );
             drop(source);
-            if image_bytes.is_some() {
+            if image_bytes.is_some() && cut == RecoveryCut::Restart {
                 bindings::restart(&mut cluster).await?;
             }
-            let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+            let (leader, former_term) = match before_stop {
+                Some((term, revision, survivors)) => {
+                    ensure!(cluster.nodes.len() == 2 && cluster.hosts.len() == 2);
+                    ensure!(cluster
+                        .hosts
+                        .iter()
+                        .map(RaftCells::identity)
+                        .eq(survivors.iter().map(|(_, identity)| *identity)));
+                    ensure!(cluster.hosts.iter().all(|host| !host.is_closed()));
+                    let members = survivors
+                        .iter()
+                        .map(|(member, _)| *member)
+                        .collect::<Vec<_>>();
+                    let leader =
+                        managed_fixture::movement::current_leader(&cluster.hosts, &members, group)
+                            .await?;
+                    let observed = cluster.hosts[leader]
+                        .group(group)?
+                        .quorum_membership(TIMEOUT)
+                        .await?;
+                    ensure!(
+                        observed.barrier().term > term
+                            && observed.status().leader == Some(members[leader])
+                            && observed.replica().member.get() == members[leader]
+                            && observed.replica().node_identity() == survivors[leader].1
+                            && observed.membership().revision() == revision
+                            && observed.configuration().voters == [1, 2, 3],
+                        "the original surviving voters did not prove a fresh term"
+                    );
+                    (leader, Some(term))
+                }
+                None => (managed_fixture::leader(&cluster.hosts, group).await?, None),
+            };
             let source = cluster.hosts[leader].cell(source_history.clone())?;
             let target_history = cluster.hosts[leader]
                 .resolve_cell_history(
@@ -257,6 +340,20 @@ async fn run_case(
                     original,
                 )
                 .await?;
+                if let Some(term) = former_term {
+                    let settled = source
+                        .query(
+                            ProposalId::new([137; 16])?,
+                            &source.contract("Get")?,
+                            vec![],
+                            QueryOptions::default(),
+                        )
+                        .await?;
+                    ensure!(
+                        settled.result == b"0" && settled.witness.position.term > term,
+                        "parent settlement must commit in the surviving quorum"
+                    );
+                }
                 let probe = source
                     .command(
                         &source.contract("RecoveryProbe")?,
@@ -273,8 +370,14 @@ async fn run_case(
                     "missing source durability proof"
                 );
                 if let Some(image_bytes) = image_bytes {
-                    return verify_full_image(&target, &source_history, durability, image_bytes)
-                        .await;
+                    return verify_full_image(
+                        &target,
+                        &source_history,
+                        durability,
+                        image_bytes,
+                        former_term,
+                    )
+                    .await;
                 }
                 return verify_target_at_capacity(&target, last, expected_result).await;
             }
@@ -364,6 +467,32 @@ async fn run_case(
     joined
 }
 
+async fn stop_leader(cluster: &mut ManagedCluster, leader: usize) -> Result<()> {
+    let host = cluster.hosts.remove(leader);
+    let node = cluster.nodes.remove(leader);
+    cluster.peers.remove(leader);
+    // Seal Raft admission immediately. An admitted application event can
+    // hold the node's graceful pre-drain past the original invocation deadline.
+    let (outcome, report) = futures_util::future::join(
+        node.shutdown(cellar::sdk::ShutdownMode::Preserve),
+        host.close(),
+    )
+    .await;
+    let outcome = outcome?;
+    ensure!(
+        matches!(outcome, cellar::sdk::NodeOutcome::Stopped(_)),
+        "leader shutdown: {outcome:?}"
+    );
+    let report = report?;
+    ensure!(
+        report.node == host.identity()
+            && report.groups_total == 1
+            && report.mutation_outcomes == MutationOutcomes::NoUnresolvedLocalProducers,
+        "leader shutdown must join the original Raft owner: {report:?}"
+    );
+    Ok(())
+}
+
 async fn preload_target(
     cluster: &ManagedCluster,
     leader: usize,
@@ -407,6 +536,7 @@ async fn verify_full_image(
     source: &CellHistory,
     durability: Durability,
     image_bytes: u64,
+    former_term: Option<Term>,
 ) -> Result<()> {
     // This source starts with no outgoing lanes. Its first binding owns
     // lane zero and the first sequence on the pre-enrolled target.
@@ -450,6 +580,12 @@ async fn verify_full_image(
         serde_json::from_slice::<u64>(&bytes.result)? == image_bytes,
         "recovery changed the committed target image allocation"
     );
+    if let Some(term) = former_term {
+        ensure!(
+            bytes.witness.position.term > term,
+            "target settlement must commit in the surviving quorum"
+        );
+    }
     Ok(())
 }
 

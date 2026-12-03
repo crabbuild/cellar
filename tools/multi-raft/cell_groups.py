@@ -292,13 +292,16 @@ SUITES = {
             "rustfs_s3_settles_binding_at_receipt_and_client_capacity",
             "rustfs_quorum_settles_binding_at_full_image",
             "rustfs_s3_settles_binding_at_full_image",
+            "rustfs_quorum_settles_full_image_binding_after_leader_stop",
+            "rustfs_s3_settles_full_image_binding_after_leader_stop",
         ),
         "exact interrupted binding settlement at target receipt, client and image capacity",
         "Materialized native RF3 with RustFS, one SQL worker per voter, and the original deadlines. "
         "At both minima the receipt and client case holds a checkpointed child and rejoins the original voter disks. "
         "The full-image case commits the first child checkpoint at the SQLite ceiling, rolls back its "
-        "final result transaction and proves the original parent and child receipts after retained restart. "
-        "Independent process loss remains separate evidence.",
+        "final result transaction and proves the original parent and child receipts after retained restart "
+        "or an orderly shutdown of the leader host in a shared process. Independent voter process loss "
+        "remains separate evidence.",
     ),
     "binding-ack-recovery": (
         "native_cell_groups_primitives",

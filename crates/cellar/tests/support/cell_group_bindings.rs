@@ -4,6 +4,7 @@
 
 use super::*;
 use cellar::sdk::clone::{Object, StructuredValue, Value};
+use std::sync::atomic::AtomicBool;
 
 const SCRIPT: &str = "named-binding-service";
 
@@ -24,8 +25,27 @@ struct BoundCounter(
     Storage,
     Arc<Notify>,
     Option<Arc<RecoveryObserver>>,
-    Option<u64>,
+    Option<FullImage>,
 );
+
+struct FullImage {
+    limit: u64,
+    returning_result: AtomicBool,
+}
+
+impl Drop for BoundCounter {
+    fn drop(&mut self) {
+        if self
+            .3
+            .as_ref()
+            .is_some_and(|image| image.returning_result.load(Ordering::Relaxed))
+        {
+            // The failed final stage rolls back before the SQL owner retires
+            // this activation. Notify after retirement can no longer race it.
+            self.1.notify_one();
+        }
+    }
+}
 
 fn graph() -> StructuredValue {
     StructuredValue {
@@ -63,17 +83,16 @@ impl Cell for BoundCounter {
                 }
                 "Hold" => {
                     update(&self.0, 1)?;
-                    if let Some(image_bytes) = self.3 {
-                        fill_recovery_image(&self.0, image_bytes)?;
+                    if let Some(image) = &self.3 {
+                        fill_recovery_image(&self.0, image.limit)?;
                         self.0.sync().await?;
                         update(&self.0, 1)?;
-                        ensure!(self.0.sql_database_size()? == image_bytes);
-                        self.1.notify_one();
-                        // A valid-size response needs new receipt pages. Its
-                        // final transaction also owns the second increment.
-                        return Ok(Output::Rpc(RpcData::Json(
-                            json!("r".repeat(32 << 10)).to_string(),
-                        )));
+                        ensure!(self.0.sql_database_size()? == image.limit);
+                        let result = json!("r".repeat(32 << 10)).to_string();
+                        // The result is within the command budget but needs
+                        // new pages in the same transaction as this increment.
+                        image.returning_result.store(true, Ordering::Relaxed);
+                        return Ok(Output::Rpc(RpcData::Json(result)));
                     }
                     self.0.sync().await?;
                     self.1.notify_one();
@@ -414,7 +433,10 @@ pub(super) async fn start_with_recovery_observer(
                     context.storage()?,
                     checkpoint.clone(),
                     observer.clone(),
-                    image_bytes,
+                    image_bytes.map(|limit| FullImage {
+                        limit,
+                        returning_result: AtomicBool::new(false),
+                    }),
                 )))
             },
         )?,
