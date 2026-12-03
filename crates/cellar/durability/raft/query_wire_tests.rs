@@ -1032,6 +1032,65 @@ fn queue_metrics_queries_keep_a_distinct_authenticated_purpose_and_minimum() {
 }
 
 #[test]
+fn binding_prepare_read_requires_its_authenticated_purpose_and_quorum_grant() {
+    use crate::application::consensus::QueryAdmission;
+    use crate::raft::cell_groups::CellQueryConsistency;
+    use crate::raft::execution::binding_seal::{
+        prepare_query_contract, MAX_PREPARE_READ, MAX_PREPARE_WAIT_MS,
+    };
+    let auth = PeerAuth::new([17; 32], "node-1").unwrap();
+    let options = TransportOptions::default();
+    for minimum in [Durability::Quorum, Durability::S3] {
+        let mut call = cell_call(CellQueryConsistency::Linearizable);
+        let public = call.encode(4096).unwrap();
+        assert!(cell::CellQueryCall::decode_binding_prepare(&public, 4096).is_err());
+        call.admission = QueryAdmission::BindingPrepare(minimum);
+        call.request.contract = prepare_query_contract();
+        let bytes = call.encode(4096).unwrap();
+        let decoded = cell::CellQueryCall::decode_binding_prepare(&bytes, 4096).unwrap();
+        assert_eq!(decoded.admission.minimum(), Some(minimum));
+        assert_eq!(decoded.encode(4096).unwrap(), bytes);
+        assert!(cell::CellQueryCall::decode(&bytes, 4096).is_err());
+        assert!(cell::CellQueryCall::decode_event(&bytes, 4096).is_err());
+        assert!(cell::CellQueryCall::decode_queue_metrics(&bytes, 4096).is_err());
+
+        let route = Route::new_shared(
+            identity(1).node_identity(),
+            "node-1",
+            &identity(2),
+            "node-2",
+            &cell_observation().version.history,
+            [9; 32],
+        )
+        .unwrap()
+        .for_binding_prepare()
+        .unwrap();
+        assert!(route.requires_command_grant() && route.is_binding_prepare());
+        let request = RequestHead::new(route, 4, &bytes);
+        let head = request_head(&auth, &[3; 32], &request, &bytes, &options).unwrap();
+        for purpose in ["Query", "BindingRetirement", "BindingCommand", "EventQuery"] {
+            let mut value = serde_json::to_value(&request).unwrap();
+            value["route"]["purpose"] = serde_json::json!(purpose);
+            let changed = FrameHead {
+                prefix: head.prefix,
+                header: serde_json::to_vec(&value).unwrap(),
+                tag: head.tag,
+                payload_len: head.payload_len,
+            };
+            assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
+        }
+        call.request.input = vec![0; MAX_PREPARE_READ + 1];
+        assert!(call.encode(4096).is_err());
+        call.request.input.clear();
+        call.timeout_ms = MAX_PREPARE_WAIT_MS + 1;
+        assert!(call.encode(4096).is_err());
+        call.timeout_ms = MAX_PREPARE_WAIT_MS;
+        call.request.consistency = CellQueryConsistency::Stale;
+        assert!(call.encode(4096).is_err());
+    }
+}
+
+#[test]
 fn authenticated_transport_refusal_binds_request_channel_and_purpose() {
     let auth = PeerAuth::new([17; 32], "node-1").unwrap();
     let options = TransportOptions::default();

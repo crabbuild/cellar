@@ -398,6 +398,13 @@ The source read must also authenticate the row and achieved durability.
 After waiting for archive coverage, recheck the exact source decision under a
 fresh quorum read. A later image can contain an abort or a changed selection.
 Its higher sequence alone cannot renew a prepare proof from the earlier image.
+The private prepare reader uses an authenticated peer purpose distinct from
+business commands and retirement. A match binds the selected source row to
+the exact target request, target schema and original deadline. A quorum read
+serves Quorum requests. An S3 match also requires coverage of the selected
+image and a second quorum read matching the same prepare after the archive
+wait. A refused or unmatched preparation grants no reservation authority.
+The target must still invoke this reader while holding its reservation turn.
 
 The target receipt layout can hold a tentative child at its final
 `(client, sequence)` key. A virgin lane holds a zero client watermark until

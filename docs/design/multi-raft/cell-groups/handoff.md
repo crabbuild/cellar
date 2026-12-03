@@ -310,9 +310,11 @@ checks a fresh source quorum image before target retirement. The exact intent
 must still hold its lane and reference the previously proven claim receipt.
 The same bounded reader distinguishes a prepared intent from a reselection,
 expired intent or completed settlement. A focused SQLite test exercised these
-transitions. Production binding traffic still needs the authenticated prepare
-read at target reservation, a durable source arm and a dedicated target
-proposal that can publish the terminal transition without another receipt.
+transitions. A private peer query now verifies the exact prepare and target
+request, with a live source recheck after S3 coverage. Production binding
+traffic still needs to invoke that query under the target reservation turn,
+publish a durable source arm and use a dedicated target proposal for the
+terminal transition without another receipt.
 
 ### Language adapter bindings and services checkpoint
 

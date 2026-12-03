@@ -241,6 +241,21 @@ impl CellQueryExecution {
         let may_wait =
             matches!(self.admission, QueryAdmission::Event(_)) && consistency.is_linearizable();
         let retention = Arc::new((retention, self._admission.clone()));
+        let read_selected = |authority| {
+            sql.query_registered_retained(
+                options.clone(),
+                authority,
+                crate::raft::host_sql::cell_groups::RegisteredQuery {
+                    class: self.dispatcher.class.clone(),
+                    contract: self.request.contract.clone(),
+                    input: self.request.input.clone(),
+                    admission: self.admission,
+                },
+                Some(crate::raft::host_sql::cell_groups::ReadRetention::new(
+                    retention.clone(),
+                )),
+            )
+        };
         let mut consistency = consistency;
         let mut selected = loop {
             let authority = runtime
@@ -256,22 +271,7 @@ impl CellQueryExecution {
                 return Err(CellDispatchError::Invalid("destination route binding"));
             }
             let observed = authority.cell().version.clone();
-            let selected = sql
-                .query_registered_retained(
-                    options.clone(),
-                    authority,
-                    crate::raft::host_sql::cell_groups::RegisteredQuery {
-                        class: self.dispatcher.class.clone(),
-                        contract: self.request.contract.clone(),
-                        input: self.request.input.clone(),
-                        admission: self.admission,
-                    },
-                    Some(crate::raft::host_sql::cell_groups::ReadRetention::new(
-                        retention.clone(),
-                    )),
-                )
-                .await;
-            match selected {
+            match read_selected(authority).await {
                 Err(error) => match classify_query_error(error, may_wait) {
                     QueryError::WaitForChange => {
                         // Only the private event reader can defer its selected
@@ -328,9 +328,12 @@ impl CellQueryExecution {
                 == Some(&self.request.contract))
             && self.dispatcher.host_binding()?.0.minimum_durability
                 == cellar_logic::consensus::Durability::S3;
-        if self.admission.minimum() == Some(cellar_logic::consensus::Durability::S3)
-            || archived_observation
-        {
+        let binding_prepare = matches!(self.admission, QueryAdmission::BindingPrepare(_));
+        // An absent or changed prepare confers no admission authority.
+        let needs_archive = self.admission.minimum()
+            == Some(cellar_logic::consensus::Durability::S3)
+            && (!binding_prepare || selected.result() == [1]);
+        if needs_archive || archived_observation {
             let client = self
                 .dispatcher
                 .s3
@@ -348,6 +351,36 @@ impl CellQueryExecution {
                 .proof
                 .require_current(&self.dispatcher.domain, attempt.deadline_ms())
                 .await?;
+            if binding_prepare {
+                let current_authority = runtime
+                    .read_authority(
+                        attempt.route().history,
+                        cell.clone(),
+                        CellReadConsistency::Linearizable,
+                        attempt.deadline_ms(),
+                    )
+                    .await
+                    .map_err(CellDispatchError::Runtime)?;
+                let archived = settled.selected.observation();
+                let current = current_authority.cell();
+                let covers = current
+                    .version
+                    .covers(&archived.version)
+                    .map_err(|_| CellDispatchError::Invalid("archived binding prepare lineage"))?;
+                if current_authority.route() != attempt.route()
+                    || !covers
+                    || (current.version.sequence == archived.version.sequence
+                        && current.witness != archived.witness)
+                {
+                    return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                }
+                let fresh = read_selected(current_authority)
+                    .await
+                    .map_err(CellDispatchError::Execution)?;
+                if fresh.result() != [1] {
+                    return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                }
+            }
             selected = *settled.selected;
             selected.retain_archive(settled.proof);
         }

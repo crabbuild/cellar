@@ -439,11 +439,29 @@ impl CellGroupDispatcher {
             }
             Err(error) => return Err(CellDispatchError::Registration(error)),
         };
+        let metadata_bytes = if matches!(admission, QueryAdmission::BindingPrepare(_)) {
+            if request.input.len() > crate::raft::execution::binding_seal::MAX_PREPARE_READ {
+                return Err(CellDispatchError::Runtime(RuntimeError::Overloaded));
+            }
+            if !matches!(request.consistency, CellQueryConsistency::Linearizable)
+                || limits.timeout
+                    > std::time::Duration::from_millis(
+                        crate::raft::execution::binding_seal::MAX_PREPARE_WAIT_MS,
+                    )
+            {
+                return Err(CellDispatchError::Invalid("binding prepare read limits"));
+            }
+            // Retain the encoded row and its decoded metadata while the
+            // physical reader owns the invocation. This uses dispatcher bytes.
+            2 * crate::storage::raft_binding_recovery::MAX_METADATA
+        } else {
+            0
+        };
         let bytes = request
             .input
             .len()
             .checked_mul(2)
-            .and_then(|n| n.checked_add(8192))
+            .and_then(|n| n.checked_add(8192 + metadata_bytes))
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
         let permit = self.budget.acquire(bytes).ok_or_else(|| {
             tracing::debug!(
@@ -735,6 +753,8 @@ fn fingerprint(
         QueryAdmission::QueueOperator(cellar_logic::consensus::Durability::S3) => 4,
         QueryAdmission::QueueMetrics(cellar_logic::consensus::Durability::Quorum) => 5,
         QueryAdmission::QueueMetrics(cellar_logic::consensus::Durability::S3) => 6,
+        QueryAdmission::BindingPrepare(cellar_logic::consensus::Durability::Quorum) => 7,
+        QueryAdmission::BindingPrepare(cellar_logic::consensus::Durability::S3) => 8,
     }]);
     hash.update(cell_image_history_digest(cell));
     hash.update(limits.timeout.as_nanos().to_be_bytes());

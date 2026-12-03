@@ -383,6 +383,9 @@ impl State {
                         crate::application::consensus::QueryAdmission::QueueMetrics(_) => {
                             route.for_queue_metrics_query()?
                         }
+                        crate::application::consensus::QueryAdmission::BindingPrepare(_) => {
+                            route.for_binding_prepare()?
+                        }
                     };
                     let body = self
                         .exchange_query(connection, &RaftPeerNode::from(&request.peer), route, body)
@@ -496,6 +499,11 @@ impl IncomingCall {
         }
         if route.is_queue_metrics_query() {
             return Ok(Self::Shared(CellQueryCall::decode_queue_metrics(
+                bytes, limit,
+            )?));
+        }
+        if route.is_binding_prepare() {
+            return Ok(Self::Shared(CellQueryCall::decode_binding_prepare(
                 bytes, limit,
             )?));
         }

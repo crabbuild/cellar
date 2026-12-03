@@ -6,7 +6,10 @@ use super::{as_framework_sql, raft_bindings::IntentWire};
 use crate::application::consensus::{CellHistory, CommandFailure, Durability, GroupHistory};
 use crate::raft::execution::CommandRequest;
 use anyhow::{ensure, Result};
-use cellar_logic::consensus::{GroupId, IncarnationId};
+use cellar_logic::{
+    cell_group::CellId,
+    consensus::{ClusterId, GroupId, IncarnationId, NamespaceId},
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,6 +93,15 @@ impl Pending {
             key: self.key.clone(),
             digest: self.digest,
         }
+    }
+
+    pub(crate) fn target_history(&self) -> Result<CellHistory> {
+        Ok(CellHistory {
+            cluster: ClusterId::new(self.body.cluster)?,
+            namespace: NamespaceId::new(self.body.namespace)?,
+            cell: CellId::new(&self.body.cell)?,
+            incarnation: IncarnationId::new(self.selected.unwrap_or(self.body.candidate))?,
+        })
     }
 }
 
@@ -318,6 +330,44 @@ pub(crate) fn observe_source_decision(
     policy: Durability,
     request: &Claim,
 ) -> Result<Option<SourceDecision>> {
+    Ok(
+        read_source_decision(connection, history, origin, now, policy, request)?
+            .map(|(_, decision)| decision),
+    )
+}
+
+/// Prove that the currently prepared source row authorizes the entire target
+/// request. A digest used with changed target fields gives no authority.
+pub(crate) fn observe_target_prepare(
+    connection: &Connection,
+    history: &CellHistory,
+    origin: Origin,
+    now: u64,
+    policy: Durability,
+    request: &crate::raft::execution::binding_seal::PrepareRead,
+) -> Result<bool> {
+    let Some((pending, SourceDecision::Prepared)) =
+        read_source_decision(connection, history, origin, now, policy, &request.intent)?
+    else {
+        return Ok(false);
+    };
+    let original = crate::raft::execution::binding_seal::Request::for_claim(
+        &pending,
+        &pending.target_history()?,
+    )?;
+    Ok(original == request.target
+        && pending.body.schema == request.target_schema
+        && pending.body.deadline_unix_ms == request.deadline_unix_ms)
+}
+
+fn read_source_decision(
+    connection: &Connection,
+    history: &CellHistory,
+    origin: Origin,
+    now: u64,
+    policy: Durability,
+    request: &Claim,
+) -> Result<Option<(Pending, SourceDecision)>> {
     as_framework_sql(|| {
         if !present(connection)? {
             return Ok(None);
@@ -329,7 +379,7 @@ pub(crate) fn observe_source_decision(
             return Ok(None);
         }
         validate_source(&pending, history, origin, policy)?;
-        let decision = match (phase, pending.recovery) {
+        let decision = match (phase, &pending.recovery) {
             (0 | 2, None)
                 if now < pending.body.deadline_unix_ms && now < pending.body.retry_until_ms =>
             {
@@ -339,10 +389,12 @@ pub(crate) fn observe_source_decision(
                 );
                 SourceDecision::Prepared
             }
-            (4, Some(RecoveryReceipt::Claim(reference))) => SourceDecision::Claimed(reference),
+            (4, Some(RecoveryReceipt::Claim(reference))) => {
+                SourceDecision::Claimed(reference.clone())
+            }
             _ => return Ok(None),
         };
-        let body = pending.body;
+        let body = &pending.body;
         let busy = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_lanes
              WHERE epoch=?1 AND lane=?2 AND sequence=?3 AND busy=1)",
@@ -354,7 +406,7 @@ pub(crate) fn observe_source_decision(
             |row| row.get::<_, bool>(0),
         )?;
         ensure!(busy, CommandFailure::CorruptState);
-        Ok(Some(decision))
+        Ok(Some((pending, decision)))
     })
 }
 

@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) const OPERATION: &str = "__sys_raft_binding_seal";
 pub(crate) const RESERVE: &str = "__sys_raft_binding_reserve";
 const MAX_INPUT: usize = 4096;
+pub(crate) const MAX_PREPARE_READ: usize = 2048;
+pub(crate) const MAX_PREPARE_WAIT_MS: u64 = 60_000;
 
 pub(crate) fn contract() -> OperationContract {
     OperationContract {
@@ -28,9 +30,28 @@ pub(crate) fn reservation_contract() -> OperationContract {
     }
 }
 
+pub(crate) fn prepare_query_contract() -> OperationContract {
+    OperationContract {
+        operation: "__sys_raft_binding_prepare_read".into(),
+        kind: OperationKind::Query,
+        digest: Sha256::digest(b"cellar-binding-prepare-read-exact-target-1").into(),
+    }
+}
+
+/// A prepare observation names both the original source intent and the exact
+/// target request for which that intent is being read.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrepareRead {
+    pub intent: crate::storage::raft_binding_recovery::Claim,
+    pub target: Request,
+    pub target_schema: [u8; 32],
+    pub deadline_unix_ms: u64,
+}
+
 /// The owning binding adapter supplies the immutable original target identity.
 /// Its maintenance deadline and retry horizon are independent of business expiry.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub format: u8,

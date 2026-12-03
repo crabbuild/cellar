@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::raft::cell_groups::{CellImagePin, CellReadAuthority};
+use crate::raft::execution::binding_seal;
 use crate::storage::raft_binding_recovery as binding;
 use cellar_logic::cell_group::CellVersion;
 use cellar_logic::consensus::{CommandFailure, Durability};
@@ -39,6 +40,11 @@ enum Callback {
     BindingSource {
         request: binding::Claim,
         expected: binding::SourceDecision,
+        minimum: Durability,
+    },
+    BindingPrepare {
+        request: Box<binding_seal::PrepareRead>,
+        encoded_bytes: usize,
         minimum: Durability,
     },
     Verification(VerificationCallback),
@@ -368,6 +374,36 @@ impl CellGroupSqlPool {
             input,
             admission,
         } = request;
+        if let crate::application::consensus::QueryAdmission::BindingPrepare(minimum) = admission {
+            class
+                .validate_query_admission(&contract, admission)
+                .map_err(ExecutionError::Registration)?;
+            if authority.barrier().is_none() || retention.is_none() {
+                return Err(ExecutionError::Invalid("binding prepare read authority"));
+            }
+            let encoded_bytes = input.len();
+            if encoded_bytes > binding_seal::MAX_PREPARE_READ {
+                return Err(overloaded());
+            }
+            let request = serde_json::from_slice(&input)
+                .map_err(|_| ExecutionError::Invalid("binding prepare read request"))?;
+            return match self
+                .query_callback_retained(
+                    options,
+                    authority,
+                    Callback::BindingPrepare {
+                        request: Box::new(request),
+                        encoded_bytes,
+                        minimum,
+                    },
+                    retention,
+                )
+                .await?
+            {
+                CellSqlOutcome::Queried(output) => Ok(output),
+                _ => Err(ExecutionError::Invalid("binding prepare read reply")),
+            };
+        }
         if contract.operation.len() > 128 {
             return Err(ExecutionError::Registration(
                 crate::application::consensus::RegistrationError::Invalid("class/operation name"),
@@ -506,6 +542,7 @@ impl CellGroupSqlPool {
                 std::mem::size_of::<(binding::Claim, binding::SourceDecision)>(),
                 1,
             ),
+            Callback::BindingPrepare { encoded_bytes, .. } => (*encoded_bytes, 1),
         };
         let bytes = self.inner.admission.reserve_read(
             authority.route().history,
@@ -698,33 +735,33 @@ pub(super) fn run(
             expected,
             minimum,
         } => {
-            let barrier = query
-                .authority
-                .barrier()
-                .ok_or(ExecutionError::Invalid("binding source barrier"))?;
             let state = binding::observe_source_decision(
                 database.connection(),
                 &observation.version.history,
-                binding::Origin {
-                    group: query.authority.route().history,
-                    term: barrier.term.get(),
-                },
+                binding_source_origin(&query.authority)?,
                 crate::asyncrt::wall_ms().max(0) as u64,
                 minimum,
                 &request,
             )
-            .map_err(|error| {
-                error.downcast_ref::<CommandFailure>().cloned().map_or_else(
-                    || crate::raft::execution::storage(error),
-                    ExecutionError::Refused,
-                )
-            })?;
+            .map_err(binding_source_error)?;
             Ok(Output::Query(if state == Some(expected) {
                 vec![1]
             } else {
                 Vec::new()
             }))
         }
+        Callback::BindingPrepare {
+            request, minimum, ..
+        } => binding::observe_target_prepare(
+            database.connection(),
+            &observation.version.history,
+            binding_source_origin(&query.authority)?,
+            crate::asyncrt::wall_ms().max(0) as u64,
+            minimum,
+            &request,
+        )
+        .map(|matched| Output::Query(vec![u8::from(matched)]))
+        .map_err(binding_source_error),
         Callback::Registered {
             class,
             contract,
@@ -806,6 +843,23 @@ pub(super) fn run(
             },
         }),
     })
+}
+
+fn binding_source_origin(authority: &CellReadAuthority) -> Result<binding::Origin, ExecutionError> {
+    let barrier = authority
+        .barrier()
+        .ok_or(ExecutionError::Invalid("binding source barrier"))?;
+    Ok(binding::Origin {
+        group: authority.route().history,
+        term: barrier.term.get(),
+    })
+}
+
+fn binding_source_error(error: anyhow::Error) -> ExecutionError {
+    match error.downcast_ref::<CommandFailure>() {
+        Some(failure) => ExecutionError::Refused(failure.clone()),
+        None => crate::raft::execution::storage(error),
+    }
 }
 
 #[cfg(all(test, not(cellar_internal_tests)))]
