@@ -670,12 +670,14 @@ and keeps the peer's write count unchanged. The diagnostic selects any of the
 
 Hosted Node reproduced the finite stream refusal at `response.start`. The
 shared guest bridge now admits the producer's start, write and finish calls.
-The finite two-chunk response passed with a dropped public HTTP reply, a
-higher-term target leader, and one committed write for each original input.
-On the same hosted setup, the exact receipt observer found lane zero
-sequences one and two. Both result hashes survived the leadership transfer
-and a later write, and both changed-input lookups returned `CommandConflict`.
-These runs used materialized Quorum and the development store.
+The finite two-chunk response passed on Node 24.13.1, bundled V8 and CPython
+3.14.6 with a dropped public HTTP reply, a higher-term target leader, and one
+committed write for each original input. The hosted Node receipt observer
+found lane zero sequences one and two. Both result hashes survived the
+leadership transfer and a later write, and both changed-input lookups returned
+`CommandConflict`. These runs used materialized Quorum and the development
+store with freshly built guest and runtime adapters and a host based on
+`21d729087`.
 
 The `python-cron-leader` RustFS suite stops the hosted cron group's leader
 before the due minute at materialized Quorum. The successor carries the
