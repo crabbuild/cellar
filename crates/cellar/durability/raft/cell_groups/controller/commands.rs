@@ -158,6 +158,7 @@ impl CellGroupController {
                     _permit: permit,
                     _work: registration.work.take(),
                     _callback: None,
+                    binding_turn: None,
                 }),
             })))
             .map_err(|e| {
@@ -185,7 +186,16 @@ impl CellGroupController {
 pub(super) fn admit(
     shared: &Arc<Shared>,
     invocation: CellCommandInvocation,
+    options: CellSqlOptions,
+) -> Result<CellCommandCall, CellCommandAdmissionError> {
+    admit_with_binding_turn(shared, invocation, options, None)
+}
+
+pub(super) fn admit_with_binding_turn(
+    shared: &Arc<Shared>,
+    invocation: CellCommandInvocation,
     mut options: CellSqlOptions,
+    binding_turn: Option<super::admission::CallbackCell>,
 ) -> Result<CellCommandCall, CellCommandAdmissionError> {
     let admitted = (|| {
         let (command, deadline, bytes) = invocation.controller_admission(&shared.domain)?;
@@ -245,6 +255,7 @@ pub(super) fn admit(
                 _permit: permit,
                 _work: registration.work.take(),
                 _callback: callback,
+                binding_turn,
             }),
         })))
         .map_err(|e| {
@@ -306,20 +317,31 @@ pub(super) async fn drive(
             }
         },
     };
-    let result = invocation
-        .run_owned(
-            &runtime,
-            &sql,
-            options,
-            &shared.groups,
-            &mut progress,
-            transport.as_ref().map(|transport| MutationRouting {
-                transport,
-                retry_interval_ms: shared.limits.retry_interval_ms,
-            }),
-        )
-        .await
-        .map_err(Arc::new);
+    let turn_matches = match invocation.binding_reservation_cell() {
+        Some(cell) => permit
+            .binding_turn
+            .as_ref()
+            .is_some_and(|turn| turn.holds(&shared.binding_turns, cell)),
+        None => permit.binding_turn.is_none(),
+    };
+    let result = if turn_matches {
+        invocation
+            .run_owned(
+                &runtime,
+                &sql,
+                options,
+                &shared.groups,
+                &mut progress,
+                transport.as_ref().map(|transport| MutationRouting {
+                    transport,
+                    retry_interval_ms: shared.limits.retry_interval_ms,
+                }),
+            )
+            .await
+    } else {
+        Err(invocation.binding_turn_refusal())
+    }
+    .map_err(Arc::new);
     // Discovery drops a native callback's response, so record how each settled:
     // a refusal before its claim leaves the installed work unchanged.
     if let Some(cell) = invocation.native_callback_cell() {

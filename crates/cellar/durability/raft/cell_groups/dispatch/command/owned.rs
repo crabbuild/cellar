@@ -5,6 +5,22 @@ use super::*;
 use tokio::sync::watch;
 
 impl CellCommandInvocation {
+    pub(crate) fn binding_reservation_cell(&self) -> Option<&CellHistory> {
+        (self.admission_kind.is_system()
+            && self.request.contract.operation == crate::raft::execution::binding_seal::RESERVE)
+            .then_some(&self.cell)
+    }
+
+    pub(crate) fn binding_turn_refusal(&self) -> CellCommandError {
+        self.error(CellDispatchError::Execution(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability,
+        )))
+    }
+
+    pub(crate) fn bind_binding_reservation_term(&mut self, term: cellar_logic::consensus::Term) {
+        self.binding_reservation_term = Some(term);
+    }
+
     pub(crate) fn is_native_callback(&self) -> bool {
         self.admission_kind.is_system()
             && self.request.contract.operation

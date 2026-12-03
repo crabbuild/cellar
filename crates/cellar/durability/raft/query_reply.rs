@@ -4,7 +4,7 @@
 use super::TransportError;
 use crate::application::consensus::CommandFailure;
 use crate::raft::cell_groups::{
-    BindingRetirement, CellCommandResponse, CellEnrollmentError, CellQueryResponse,
+    BindingTargetProof, CellCommandResponse, CellEnrollmentError, CellQueryResponse,
     CellReceiptResponse, CellSqlEnrollment,
 };
 use crate::raft::leader_advice::{LeaderAdvice, MutationDisposition};
@@ -69,15 +69,15 @@ impl Reply {
         })
     }
 
-    pub(super) fn binding_retirement(
-        result: Result<BindingRetirement, CommandFailure>,
-        request: &crate::raft::execution::binding_seal::Request,
+    pub(super) fn binding_target(
+        result: Result<BindingTargetProof, CommandFailure>,
+        operation: &crate::raft::execution::binding_seal::TargetOperation,
         limit: usize,
     ) -> Result<Self, TransportError> {
         let result = match result {
-            Ok(BindingRetirement::Command(response)) => Ok(response),
+            Ok(BindingTargetProof::Command(response)) => Ok(response),
             Err(error) => Err(error),
-            Ok(BindingRetirement::Observation {
+            Ok(BindingTargetProof::Observation {
                 response,
                 durability,
             }) => {
@@ -85,7 +85,7 @@ impl Reply {
                     response.token(),
                     durability,
                     response.result(),
-                    request,
+                    operation,
                     limit,
                 )?;
                 let owner = (durability == Durability::S3).then_some(Owner::Query {
@@ -97,7 +97,7 @@ impl Reply {
                 });
             }
         };
-        let bytes = wire::binding::encode_reply(&result, request, limit)?;
+        let bytes = wire::binding::encode_reply(&result, operation, limit)?;
         let owner = result
             .ok()
             .filter(|r| r.durability() == Durability::S3)

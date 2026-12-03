@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) const OPERATION: &str = "__sys_raft_binding_seal";
 pub(crate) const RESERVE: &str = "__sys_raft_binding_reserve";
 const MAX_INPUT: usize = 4096;
+pub(crate) const MAX_PREPARE_READ: usize = 2048;
+pub(crate) const MAX_PREPARE_WAIT_MS: u64 = 60_000;
 
 pub(crate) fn contract() -> OperationContract {
     OperationContract {
@@ -24,13 +26,127 @@ pub(crate) fn reservation_contract() -> OperationContract {
     OperationContract {
         operation: RESERVE.into(),
         kind: OperationKind::Command,
-        digest: Sha256::digest(b"cellar-binding-sequence-reservation-1").into(),
+        digest: Sha256::digest(b"cellar-binding-reservation-deadline-1").into(),
     }
+}
+
+pub(crate) fn prepare_query_contract() -> OperationContract {
+    OperationContract {
+        operation: "__sys_raft_binding_prepare_read".into(),
+        kind: OperationKind::Query,
+        digest: Sha256::digest(b"cellar-binding-prepare-read-exact-target-1").into(),
+    }
+}
+
+/// A prepare observation names both the original source intent and the exact
+/// target request for which that intent is being read.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrepareRead {
+    pub intent: crate::storage::raft_binding_recovery::Claim,
+    pub target: Request,
+    pub target_schema: [u8; 32],
+    pub deadline_unix_ms: u64,
+}
+
+impl PrepareRead {
+    pub(crate) fn from_pending(pending: &Pending) -> anyhow::Result<Self> {
+        Ok(Self {
+            intent: pending.claim_request(),
+            target: Request::for_claim(pending, &pending.target_history()?)?,
+            target_schema: pending.body.schema,
+            deadline_unix_ms: pending.body.deadline_unix_ms,
+        })
+    }
+}
+
+/// The source authority selected by the target while it owns the reservation
+/// turn. The query binds this history and schema to its authenticated route.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrepareSource {
+    pub cluster: [u8; 16],
+    pub namespace: [u8; 16],
+    pub cell: String,
+    pub incarnation: [u8; 16],
+    pub schema: [u8; 32],
+    pub minimum: u8,
+    pub request: PrepareRead,
+}
+
+impl PrepareSource {
+    pub(crate) fn history(&self) -> anyhow::Result<CellHistory> {
+        use cellar_logic::{
+            cell_group::CellId,
+            consensus::{ClusterId, IncarnationId, NamespaceId},
+        };
+        Ok(CellHistory {
+            cluster: ClusterId::new(self.cluster)?,
+            namespace: NamespaceId::new(self.namespace)?,
+            cell: CellId::new(&self.cell)?,
+            incarnation: IncarnationId::new(self.incarnation)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetRead {
+    Retirement,
+    Reservation,
+}
+
+/// One exact target operation retained across routing attempts.
+#[derive(Clone)]
+pub(crate) enum TargetOperation {
+    Retire(Request),
+    Reserve(Box<PrepareSource>),
+}
+
+impl TargetOperation {
+    pub(crate) fn request(&self) -> &Request {
+        match self {
+            Self::Retire(request) => request,
+            Self::Reserve(source) => &source.request.target,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> TargetRead {
+        match self {
+            Self::Retire(_) => TargetRead::Retirement,
+            Self::Reserve(_) => TargetRead::Reservation,
+        }
+    }
+
+    /// Bind a reservation reply to the authority that can arm it. A retry
+    /// changes only transport metadata, which is outside this digest.
+    pub(crate) fn proof_digest(&self) -> anyhow::Result<[u8; 32]> {
+        let encoded = match self {
+            Self::Retire(request) => serde_json::to_vec(request)?,
+            Self::Reserve(source) => serde_json::to_vec(source)?,
+        };
+        Ok(Sha256::digest(encoded).into())
+    }
+}
+
+/// The proof is returned only after validating the operation, exact target
+/// history, and achieved minimum on the local or authenticated peer path.
+pub(crate) struct TargetReceipt {
+    pub observation: crate::raft::version::CellVersionObservation,
+    pub durability: Durability,
+    pub kind: TargetRead,
+    pub operation_digest: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReservationRequest {
+    pub target: Request,
+    pub deadline_unix_ms: u64,
 }
 
 /// The owning binding adapter supplies the immutable original target identity.
 /// Its maintenance deadline and retry horizon are independent of business expiry.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub format: u8,
@@ -119,10 +235,8 @@ fn admitted_original(
     target: &CellHistory,
     maintenance: CommandId,
     durability: Durability,
-    input: &[u8],
+    request: &Request,
 ) -> anyhow::Result<(CommandRequest, [u8; 32])> {
-    anyhow::ensure!(input.len() <= MAX_INPUT, CommandFailure::Overloaded);
-    let request: Request = serde_json::from_slice(input)?;
     let original = request.original(class, target)?;
     anyhow::ensure!(
         durability >= original.durability,
@@ -148,10 +262,13 @@ pub(crate) fn reserve(
     input: &[u8],
     limits: ExecutionLimits,
 ) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(input.len() <= MAX_INPUT, CommandFailure::Overloaded);
+    let request: ReservationRequest = serde_json::from_slice(input)?;
     let (original, source_claim) =
-        admitted_original(class, target, maintenance, durability, input)?;
+        admitted_original(class, target, maintenance, durability, &request.target)?;
     anyhow::ensure!(
-        transaction.inputs().now_unix_millis < original.retry_until_ms,
+        transaction.inputs().now_unix_millis
+            < request.deadline_unix_ms.min(original.retry_until_ms),
         CommandFailure::CommandExpired
     );
     let connection = transaction.framework()?;
@@ -174,8 +291,10 @@ pub(crate) fn execute(
     input: &[u8],
     limits: ExecutionLimits,
 ) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(input.len() <= MAX_INPUT, CommandFailure::Overloaded);
+    let request: Request = serde_json::from_slice(input)?;
     let (original, source_claim) =
-        admitted_original(class, target, maintenance, durability, input)?;
+        admitted_original(class, target, maintenance, durability, &request)?;
     let connection = transaction.framework()?;
     let state = receipts::seal_binding_sequence(
         &connection,

@@ -865,6 +865,24 @@ pub(super) fn observe_binding_retirement(
     )
 }
 
+/// Recover the identity of an existing tentative reservation without allocating
+/// a new maintenance receipt, including when all remaining capacity is used.
+pub(super) fn observe_binding_reservation(
+    connection: &Connection,
+    request: &CommandRequest,
+    source_claim: [u8; 32],
+    limits: &ExecutionLimits,
+    cell_sequence: u64,
+) -> Result<bool, ExecutionError> {
+    if !has_receipt_schema(connection, cell_sequence)? {
+        return Ok(false);
+    }
+    Ok(matches!(
+        binding_identity(connection, request, source_claim, limits)?,
+        BindingIdentity::Tentative
+    ))
+}
+
 pub(super) fn seal_binding_sequence(
     connection: &Connection,
     request: &CommandRequest,

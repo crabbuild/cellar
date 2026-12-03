@@ -4,6 +4,7 @@
 use super::*;
 use crate::application::consensus::QueryAdmission;
 use crate::raft::cell_groups::{CellQueryConsistency, CellQueryRequest, CellQueryResponse};
+use crate::raft::execution::binding_seal::{MAX_PREPARE_READ, MAX_PREPARE_WAIT_MS};
 use crate::raft::leader_advice::LeaderAdvice;
 use crate::raft::version::{AuthenticatedCellVersion, CellVersionToken};
 use cellar_logic::{cell_group::CellHistory, consensus::ProposalId};
@@ -14,6 +15,7 @@ enum Family {
     Event,
     Queue,
     QueueMetrics,
+    BindingPrepare,
 }
 
 pub(in crate::raft) struct CellQueryCall {
@@ -45,11 +47,15 @@ impl CellQueryCall {
         {
             return Err(TransportError::Protocol);
         }
+        if matches!(self.admission, QueryAdmission::BindingPrepare(_)) {
+            validate_prepare_read(self.timeout_ms, &request.consistency, request.input.len())?;
+        }
         let mut body = match self.admission {
             QueryAdmission::Public => b"CLGCQQ01".to_vec(),
             QueryAdmission::Event(_) => b"CLGCEY01".to_vec(),
             QueryAdmission::QueueOperator(_) => b"CLGCQY01".to_vec(),
             QueryAdmission::QueueMetrics(_) => b"CLGQMY01".to_vec(),
+            QueryAdmission::BindingPrepare(_) => b"CLGBPQ01".to_vec(),
         };
         if let Some(minimum) = self.admission.minimum() {
             if !request.consistency.is_linearizable() {
@@ -115,6 +121,10 @@ impl CellQueryCall {
         Self::decode_inner(bytes, limit, Family::QueueMetrics)
     }
 
+    pub fn decode_binding_prepare(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
+        Self::decode_inner(bytes, limit, Family::BindingPrepare)
+    }
+
     fn decode_inner(bytes: &[u8], limit: usize, family: Family) -> Result<Self, TransportError> {
         if bytes.len() > limit {
             return Err(TransportError::Limit);
@@ -125,6 +135,7 @@ impl CellQueryCall {
             Family::Event => b"CLGCEY01",
             Family::Queue => b"CLGCQY01",
             Family::QueueMetrics => b"CLGQMY01",
+            Family::BindingPrepare => b"CLGBPQ01",
         };
         if body.take(8)? != expected {
             return Err(TransportError::Protocol);
@@ -141,6 +152,7 @@ impl CellQueryCall {
                 Family::Event => QueryAdmission::Event(minimum),
                 Family::Queue => QueryAdmission::QueueOperator(minimum),
                 Family::QueueMetrics => QueryAdmission::QueueMetrics(minimum),
+                Family::BindingPrepare => QueryAdmission::BindingPrepare(minimum),
                 Family::Public => return Err(TransportError::Protocol),
             }
         };
@@ -187,6 +199,9 @@ impl CellQueryCall {
             return Err(TransportError::Protocol);
         }
         let length = u32::from_be_bytes(body.array()?) as usize;
+        if matches!(family, Family::BindingPrepare) {
+            validate_prepare_read(timeout_ms, &consistency, length)?;
+        }
         let input = body.take(length)?.to_vec();
         if !body.0.is_empty() {
             return Err(TransportError::Protocol);
@@ -204,6 +219,22 @@ impl CellQueryCall {
             birth_digest,
         })
     }
+}
+
+fn validate_prepare_read(
+    timeout_ms: u64,
+    consistency: &CellQueryConsistency,
+    input_bytes: usize,
+) -> Result<(), TransportError> {
+    if input_bytes > MAX_PREPARE_READ {
+        return Err(TransportError::Limit);
+    }
+    if timeout_ms > MAX_PREPARE_WAIT_MS
+        || !matches!(consistency, CellQueryConsistency::Linearizable)
+    {
+        return Err(TransportError::Protocol);
+    }
+    Ok(())
 }
 
 pub(in crate::raft) fn encode_cell_result(

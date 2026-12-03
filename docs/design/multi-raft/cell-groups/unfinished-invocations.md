@@ -288,6 +288,15 @@ reference with the settlement receipt. The final confirmation releases that
 receipt and clears the intent. These transitions share the original parent and
 child identities, including after the normal receipt retry horizon.
 
+Before retirement, a separate bounded read checks the source intent under a
+fresh quorum grant. It requires the same intent digest, busy lane and exact
+claim reference as the proven receipt. The original command receipt supplies
+the durability proof at the recorded minimum. The reader shares the effect
+turn's metadata reservation until its SQL work joins, including after a
+deadline. Release the source read before dispatching retirement so a same-group
+target can acquire the same SQL credit. The read and retirement share the
+existing retirement deadline.
+
 The claim command binds the intent key and the digest of its immutable body
 and selected target. The source writer compares both with its current row
 before changing phase. The receipt's one-byte result proves whether the claim
@@ -389,6 +398,28 @@ The source read must also authenticate the row and achieved durability.
 After waiting for archive coverage, recheck the exact source decision under a
 fresh quorum read. A later image can contain an abort or a changed selection.
 Its higher sequence alone cannot renew a prepare proof from the earlier image.
+The private prepare reader uses an authenticated peer purpose distinct from
+business commands and retirement. A match binds the selected source row to
+the exact target request, target schema and original deadline. A quorum read
+serves Quorum requests. An S3 match also requires coverage of the selected
+image and a second quorum read matching the same prepare after the archive
+wait. A refused or unmatched preparation grants no reservation authority.
+The private reservation receiver acquires the target turn before calling
+this reader. It carries the captured target term into SQL admission, so a
+leader that regains ownership must read the source again. An admitted
+reservation retains the turn with its command owner through apply or joined
+rollback, including when the caller stops waiting. An exact retry can observe
+the tentative row at the requested durability without allocating another
+maintenance receipt.
+Reservation routing keeps the complete source and target request and the
+original deadline across a lost reply or a change of placement. The sender
+accepts only a reservation reply for that exact prepared request and target
+history at the required minimum. The reply digest includes the source history,
+schema and minimum, the prepared row identity, and the target request, schema
+and original deadline. Relative transport timeouts and placement are outside
+that digest. Retirement receipts and expired-through floors have a separate
+reply format. Silence or exhausted routing leaves the original reservation
+outcome unresolved.
 
 The target receipt layout can hold a tentative child at its final
 `(client, sequence)` key. A virgin lane holds a zero client watermark until

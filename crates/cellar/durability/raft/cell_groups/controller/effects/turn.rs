@@ -9,7 +9,7 @@ use crate::raft::cell_groups::{
 };
 use crate::raft::effects::{outbox, scan::DueEffect, RaftDeliveryRequest, RaftEffectSink};
 use cellar_logic::consensus::{CommandFailure, CommandId, Durability};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[cfg(all(test, not(cellar_internal_tests)))]
 #[path = "turn_tests.rs"]
@@ -253,10 +253,9 @@ pub(super) async fn run(
     let crate::raft::effects::scan::EffectScan {
         next,
         due,
-        _reservation,
+        _reservation: metadata,
         ..
     } = *scan.into_scan();
-    let _metadata = _reservation;
     let Some(mut due) = due else {
         return Ok(false);
     };
@@ -268,8 +267,8 @@ pub(super) async fn run(
                 &cell,
                 options,
                 execution,
-                pending,
-                reference,
+                (pending, reference),
+                Arc::new(metadata),
             )
             .await?;
             return Ok(true);
@@ -344,6 +343,7 @@ pub(super) async fn run(
             let authority = execution
                 .effect_authority(&local.version, local.position.term)
                 .map_err(Error::Runtime)?;
+            let reference = super::binding_receipts::receipt_reference(local, false);
             // Release the source proof's SQL/archive response slot before a
             // loopback target needs the same admission bank.
             drop(receipt);
@@ -358,7 +358,8 @@ pub(super) async fn run(
                 &cell,
                 options,
                 (route, authority),
-                *pending,
+                (*pending, reference),
+                Arc::new(metadata),
             )
             .await?;
             Ok(true)
