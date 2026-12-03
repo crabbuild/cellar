@@ -13,6 +13,7 @@ use base64::Engine as _;
 use cellar::sdk::kv::{EditExpiration, RevisionCondition};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 const PRIMARY: &str = "primitive/k0";
 const OTHER: &str = "primitive/k1";
@@ -36,17 +37,28 @@ struct Entry {
     revision: String,
     number: u64,
     history: String,
+    payload: String,
 }
 
 impl Entry {
-    fn new(state: Value, text: &str, expiration: Option<u64>) -> Result<Self> {
+    fn new(state: Value, phase: &str, expected: &[u8], expiration: Option<u64>) -> Result<Self> {
+        let bytes = if expected.len() > cellar_logic::kv::MAX_INLINE_VALUE_BYTES {
+            ensure!(
+                state["valueEncoding"] == "base64",
+                "expected external KV bytes"
+            );
+            base64::engine::general_purpose::STANDARD
+                .decode(state["value"].as_str().context("external KV bytes")?)?
+        } else {
+            serde_json::from_value::<Vec<u8>>(state["value"].clone())?
+        };
         ensure!(
             state["found"] == true
-                && state["value"] == json!(text.as_bytes())
+                && bytes == expected
                 && state["tag"] == "text"
-                && state["metadata"] == metadata(text)
+                && state["metadata"] == metadata(phase)
                 && state["expiration"] == json!(expiration),
-            "unexpected persisted operator value, metadata or expiry: {state}"
+            "unexpected persisted operator value, metadata or expiry for {phase}"
         );
         let revision = state["revision"]
             .as_str()
@@ -66,6 +78,7 @@ impl Entry {
             revision,
             number,
             history,
+            payload: format!("{}/{}", bytes.len(), hex::encode(Sha256::digest(&bytes))),
         })
     }
 
@@ -74,10 +87,18 @@ impl Entry {
             .as_u64()
             .context("initial absolute KV expiry")
     }
+
+    fn proof_identity(&self) -> String {
+        format!("{}/{}", self.revision, self.payload)
+    }
 }
 
 fn metadata(text: &str) -> String {
     json!({"phase":text}).to_string()
+}
+
+fn external_value() -> Vec<u8> {
+    vec![b'v'; cellar_logic::kv::MAX_INLINE_VALUE_BYTES + 1]
 }
 
 fn edit(revision: Option<&str>, text: &str, expiration: EditExpiration) -> Value {
@@ -173,6 +194,7 @@ impl KvOperator {
         let before = Entry::new(
             call(deployment, 1, PRIMARY, &inspect()).await?,
             ORIGINAL,
+            ORIGINAL.as_bytes(),
             Some(expiry),
         )?;
         refusal(deployment, 1, None).await?;
@@ -181,6 +203,7 @@ impl KvOperator {
             let other = Entry::new(
                 call(deployment, 1, OTHER, &inspect()).await?,
                 ORIGINAL,
+                ORIGINAL.as_bytes(),
                 Some(expiry),
             )?;
             ensure!(
@@ -261,7 +284,9 @@ impl KvOperator {
         faults: &mut Faults,
     ) -> Result<()> {
         let before = self.initial.as_ref().context("operator baseline")?;
-        let request = edit(Some(&before.revision), COMMITTED, EditExpiration::Preserve);
+        let expected = external_value();
+        let mut request = edit(Some(&before.revision), COMMITTED, EditExpiration::Preserve);
+        request["value"] = json!(base64::engine::general_purpose::STANDARD.encode(&expected));
         let operator = deployment.operator()?;
         let relay = Relay::start(operator.address(leader)?.parse()?).await?;
         relay.arm();
@@ -281,12 +306,12 @@ impl KvOperator {
         );
         relay.settled(1)?;
         let observed = call(deployment, (leader + 1) % 3, PRIMARY, &inspect()).await?;
-        let after = Entry::new(observed, COMMITTED, Some(before.expiry()?))?;
+        let after = Entry::new(observed, COMMITTED, &expected, Some(before.expiry()?))?;
         ensure!(
             after.history == before.history && after.number == before.number + 1,
             "lost operator reply did not leave exactly one conditional edit"
         );
-        faults.push(Path::Admin, "kv-edit-reply-lost", &after.revision);
+        faults.push(Path::Admin, "kv-edit-reply-lost", &after.proof_identity());
         self.committed_record(deployment, EXPIRATION, &after)?;
         self.committed = Some(after);
         self.edit = Some(request);
@@ -301,17 +326,26 @@ impl KvOperator {
     ) -> Result<()> {
         let committed = self.committed.as_ref().context("lost conditional edit")?;
         let request = self.edit.as_ref().context("original conditional request")?;
-        let retained = call(deployment, joined, PRIMARY, &inspect()).await?;
+        let retained = Entry::new(
+            call(deployment, joined, PRIMARY, &inspect()).await?,
+            COMMITTED,
+            &external_value(),
+            Some(committed.expiry()?),
+        )?;
         ensure!(
-            retained == committed.state,
-            "retained voter did not preserve the original revision"
+            retained.state == committed.state,
+            "retained voter did not preserve the original revision and value"
         );
         ensure!(
             call(deployment, joined, PRIMARY, request).await? == conflict(),
             "an old revision applied a second operator edit"
         );
         ensure!(call(deployment, 0, PRIMARY, &inspect()).await? == committed.state);
-        faults.push(Path::Admin, "kv-revision-recovered", &committed.revision);
+        faults.push(
+            Path::Admin,
+            "kv-revision-recovered",
+            &retained.proof_identity(),
+        );
         let clear = edit(
             Some(&committed.revision),
             "unexpiring",
@@ -321,6 +355,7 @@ impl KvOperator {
         let cleared = Entry::new(
             call(deployment, 1, PRIMARY, &inspect()).await?,
             "unexpiring",
+            b"unexpiring",
             None,
         )?;
         ensure!(cleared.history == committed.history && cleared.number == committed.number + 1);

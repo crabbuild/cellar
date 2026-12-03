@@ -921,9 +921,12 @@ durability minima.
     large values, each before and after movement and restart.
 - The managed admin driver now observes a lost-reply conditional edit before
   SIGKILL and compares the same history-qualified revision, bytes and expiry
-  after replacement and retained restart. It requires conflict on the
-  original condition and checks the current condition with expiry removal.
-  The constrained run and the admin receipt-retry driver remain open.
+  after replacement and retained restart. The edit uses a value one byte
+  beyond the inline limit. The verifier requires its original revision,
+  length and digest before the kill and after restart. The driver requires
+  conflict on the original condition and checks the current condition with
+  expiry removal. The constrained run and the admin receipt-retry driver
+  remain open.
 - Qualification: runner increment 4.
 - Retire `codex/cg17-atomic-kv-expiry`, which main supersedes.
 

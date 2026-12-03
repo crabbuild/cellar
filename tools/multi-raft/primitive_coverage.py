@@ -40,6 +40,7 @@ FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron"
 STATEFUL_FAMILIES = FAMILIES - {"http-rpc", "websocket", "other"}
 CLOCK_ENTRIES = {"kv-binding", "queue", "workflow", "alarms-cron"}
 CLOCK_DIRECTIONS = {"clock-forward", "clock-backward"}
+KV_OPERATOR_VALUE_BYTES = 1024 * 1024 + 1
 FEATURES = ("native", "native-no-default", "python", "javascript", "mixed")
 AXES = {"image": ["materialized", "extents"], "namespace": ["managed", "unmanaged"],
         "minimum": ["quorum", "s3"], "occupancy": [1, 2]}
@@ -680,11 +681,16 @@ def check_kv_operator_replacement(ledger, observations, entry, scenario, config)
     expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart", "kv-revision-recovered"]
     events = [event for event in observations["events"] if event["kind"] in expected]
     require([event["kind"] for event in events] == expected, "Missing or unordered KV operator replacement evidence")
-    revision = events[0]["subjects"]
-    require(len(revision) == 1 and re.fullmatch(r"cg1:[0-9a-f]{64}:[1-9][0-9]*", revision[0])
-            and revision == events[-1]["subjects"],
+    cuts = [event["subjects"] for event in (events[0], events[-1])]
+    require(all(len(subjects) == 1 for subjects in cuts), "KV edit cuts must each identify one value")
+    original, recovered = (subjects[0].split("/", 1) for subjects in cuts)
+    revision = original[0]
+    require(re.fullmatch(r"cg1:[0-9a-f]{64}:[1-9][0-9]*", revision) and recovered[0] == revision,
             "KV operator replacement must recover the original qualified revision")
-    records = [row for row in ledger["records"] if row["identity"] == revision[0]]
+    expected_value = f"{KV_OPERATOR_VALUE_BYTES}/{sha(b'v' * KV_OPERATOR_VALUE_BYTES)}"
+    require(original[1:] == recovered[1:] == [expected_value],
+            "KV operator replacement must recover the expected external value bytes")
+    records = [row for row in ledger["records"] if row["identity"] == revision]
     require(len(records) == 1 and records[0]["symbol"] == "cellar::sdk::kv::EditExpiration"
             and records[0]["expected"]["outcome"] == "committed",
             "Retained KV revision lacks a committed edit in its original ledger")
