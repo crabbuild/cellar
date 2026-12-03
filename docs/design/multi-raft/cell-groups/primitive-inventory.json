@@ -1682,6 +1682,7 @@
         "cellar::sdk::containers::ExecutionControllerBackend",
         "cellar::sdk::containers::ExecutionControllerBackend::identity",
         "cellar::sdk::containers::ExecutionControllerBackend::revoke",
+        "cellar::sdk::containers::ExecutionControllerBackend::restore_fence",
         "cellar::sdk::containers::ExecutionControllerBackend::revoke_history",
         "cellar::sdk::containers::ExecutionControllerBackend::execute",
         "cellar::sdk::containers::ExecutionControllerBackend::reconcile",
