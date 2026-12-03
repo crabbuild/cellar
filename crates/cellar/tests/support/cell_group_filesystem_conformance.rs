@@ -11,6 +11,8 @@ use std::{sync::atomic::AtomicI64, time::Instant};
 
 #[path = "filesystem_contracts.rs"]
 mod contracts;
+#[path = "cell_group_filesystem_sync_cut.rs"]
+mod sync_cut;
 
 const PHASES: &[&str] = &[
     "Transactions",
@@ -72,6 +74,7 @@ struct Retained {
 struct Observed {
     retained: Mutex<Option<Retained>>,
     calls: AtomicUsize,
+    sync: sync_cut::Signals,
 }
 
 struct Conformance {
@@ -98,6 +101,7 @@ impl Cell for Conformance {
                 }
                 "Permissions" => contracts::permissions_and_sync_affinity(&context, &fs).await?,
                 "Io" => contracts::io_and_partial_outcomes(&context, &fs).await?,
+                sync_cut::METHOD => return self.observed.sync.invoke(&context).await,
                 "Capture" => {
                     let retained = Retained {
                         directory: fs.opendir("/")?,
@@ -134,6 +138,9 @@ fn application(clock: Arc<Clock>, observed: Arc<Observed>) -> Result<Arc<Registr
     let mut class = RaftClass::new("Counter", 1, [181; 32])?
         .filesystem(Policy::default())?
         .initializer([182; 32], |_, _| Ok(()))?
+        .query("SyncState", [193; 32], |query, _| {
+            sync_cut::state(&query.storage())
+        })?
         .query("ProfileState", [183; 32], |query, _| {
             let storage = query.storage();
             let fs = storage.fs()?;
@@ -145,7 +152,12 @@ fn application(clock: Arc<Clock>, observed: Arc<Observed>) -> Result<Arc<Registr
                 "business": storage.get_json("receipt")?,
             }))?)
         })?;
-    for (index, method) in PHASES.iter().copied().chain(["Foreign"]).enumerate() {
+    for (index, method) in PHASES
+        .iter()
+        .copied()
+        .chain(["Foreign", sync_cut::METHOD])
+        .enumerate()
+    {
         class = class.json_cell_rpc(method, [184 + u8::try_from(index)?; 32])?;
     }
     Ok(Arc::new(
@@ -167,7 +179,8 @@ async fn check_state(
     completed: &CommandReceipt,
 ) -> Result<()> {
     let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
-    let reader = cluster.hosts[(leader + 1) % cluster.hosts.len()].cell(history.clone())?;
+    let follower = &cluster.hosts[(leader + 1) % cluster.hosts.len()];
+    let reader = follower.cell(history.clone())?;
     let result = reader
         .query(
             ProposalId::new([203; 16])?,
@@ -175,6 +188,7 @@ async fn check_state(
             vec![],
             QueryOptions {
                 consistency: QueryConsistency::AtLeast(completed.version_token.clone()),
+                routing: QueryRouting::Local,
                 ..Default::default()
             },
         )
@@ -187,7 +201,8 @@ async fn check_state(
         "business": {"saved":true},
     });
     ensure!(
-        serde_json::from_slice::<serde_json::Value>(&result.result)? == expected,
+        result.served_by_node.node == follower.identity().node
+            && serde_json::from_slice::<serde_json::Value>(&result.result)? == expected,
         "independent filesystem bytes or atomic business state changed"
     );
     Ok(())
@@ -210,7 +225,8 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
     app.validate_configuration(&declared)?;
     let class = app.resolve_raft_class("Counter")?;
     let mut fixture =
-        Fixture::with_definition_policies(rooted, vec![(class, minimum)], app, store).await?;
+        Fixture::with_definition_policies(rooted, vec![(class, minimum)], app, store.clone())
+            .await?;
     fixture.configuration = Some(declared);
     // Match the Fleet conformance fixture. The partial-write cases exercise
     // two bounded transfers and assert the exact eight-byte prefix.
@@ -280,7 +296,7 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
                     persisted = Some((options, response));
                 }
             }
-            let other = cluster.hosts[leader].cell(second)?;
+            let other = cluster.hosts[leader].cell(second.clone())?;
             let foreign = other
                 .command(
                     &other.contract("Foreign")?,
@@ -298,6 +314,15 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
             ensure!(serde_json::from_slice::<String>(&foreign.result)? == "Foreign");
             let (options, original) = persisted.context("missing I/O receipt")?;
             check_state(&cluster, &first, &original).await?;
+            let sync = if minimum == Durability::S3 {
+                Some(
+                    sync_cut::lose_response(&cluster, &second, &store, &observed.sync, horizon)
+                        .await
+                        .context("filesystem fsync archive proof and response loss")?,
+                )
+            } else {
+                None
+            };
             bindings::restart(&mut cluster).await?;
             let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
             let owner = cluster.hosts[leader].cell(first.clone())?;
@@ -305,8 +330,14 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
                 .command(&owner.contract("Io")?, b"null".to_vec(), options)
                 .await?;
             filesystem::retained_receipt(&original, &replay)?;
+            if let Some(sync) = &sync {
+                sync.verify(&cluster, &second)
+                    .await
+                    .context("filesystem fsync receipt after retained restart")?;
+            }
             ensure!(
-                observed.calls.load(Ordering::Acquire) == PHASES.len() + 1,
+                observed.calls.load(Ordering::Acquire)
+                    == PHASES.len() + 1 + usize::from(sync.is_some()),
                 "the filesystem conformance receipt re-executed application code"
             );
             check_state(&cluster, &first, &replay).await
