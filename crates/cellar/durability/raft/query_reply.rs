@@ -84,6 +84,7 @@ impl Reply {
                 let bytes = wire::binding::encode_observation(
                     response.token(),
                     durability,
+                    response.result(),
                     request,
                     limit,
                 )?;

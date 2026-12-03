@@ -30,6 +30,7 @@ enum Callback {
         input: Box<[u8]>,
         system: bool,
     },
+    BindingRetirement(crate::raft::execution::CommandRequest),
     Verification(VerificationCallback),
     Registered {
         class: Arc<crate::application::consensus::RaftClass>,
@@ -255,6 +256,28 @@ impl CellGroupSqlPool {
         }
     }
 
+    /// Prove a consumed binding without allocating the child's retained value.
+    /// Only a locally led read can rely on an idle physical SQL writer.
+    pub(crate) async fn observe_binding_retirement(
+        &self,
+        options: CellSqlOptions,
+        authority: CellReadAuthority,
+        request: crate::raft::execution::CommandRequest,
+    ) -> Result<CellSqlQueryResult, ExecutionError> {
+        if authority.barrier().is_none() {
+            return Err(ExecutionError::Invalid(
+                "binding retirement requires quorum read",
+            ));
+        }
+        match self
+            .query_callback(options, authority, Callback::BindingRetirement(request))
+            .await?
+        {
+            CellSqlOutcome::Queried(output) => Ok(output),
+            _ => Err(ExecutionError::Invalid("binding retirement reply")),
+        }
+    }
+
     /// Invoke the namespace's compiled query against the exact selected cell
     /// image and version witness. The existing query owner enforces the original
     /// deadline, cancellation, read-only SQL, output budget and joined cleanup.
@@ -417,15 +440,17 @@ impl CellGroupSqlPool {
             .check(domain.mono_ms().map_err(|_| unavailable())?)
             .map_err(read_authority_failure)?;
         options.limits().validate()?;
-        let input_bytes = match &callback {
-            Callback::Verification(_) | Callback::Effects { .. } => 0,
-            Callback::Registered { input, .. } | Callback::Receipt { input, .. } => input.len(),
+        let max_result = options.limits().max_result_bytes;
+        let (input_bytes, result_bytes) = match &callback {
+            Callback::Verification(_) | Callback::Effects { .. } => (0, max_result),
+            Callback::Registered { input, .. } | Callback::Receipt { input, .. } => {
+                (input.len(), max_result)
+            }
+            Callback::BindingRetirement(request) => (request.operation.len(), 1),
         };
         let bytes = self.inner.admission.reserve_read(
             authority.route().history,
-            options
-                .limits()
-                .max_result_bytes
+            result_bytes
                 .checked_add(4096)
                 .and_then(|n| n.checked_add(input_bytes))
                 .ok_or_else(overloaded)?,
@@ -499,6 +524,7 @@ pub(super) fn run(
     mut query: Query,
     domain: &crate::asyncrt::DomainToken,
     binding_ready: bool,
+    writer_idle: bool,
 ) -> Result<CellSqlOutcome, ExecutionError> {
     let check = |query: &Query| {
         if query.cancelled.load(Ordering::Acquire) || query.closing.load(Ordering::Acquire) {
@@ -592,6 +618,18 @@ pub(super) fn run(
         Callback::Verification(callback) => callback(&database, &observation.version)
             .map(Output::Query)
             .map_err(crate::raft::execution::storage),
+        Callback::BindingRetirement(request) => {
+            let state = crate::raft::receipts::observe_binding_retirement(
+                database.connection(),
+                &request,
+                &query.options.limits(),
+                observation.version.sequence.get(),
+                writer_idle && query.authority.is_local_leader_read(),
+            )?;
+            Ok(Output::Query(
+                state.map_or_else(Vec::new, |state| vec![state as u8]),
+            ))
+        }
         Callback::Registered {
             class,
             contract,

@@ -60,32 +60,16 @@ impl CellGroupDispatcher {
             }
             Ok(authority)
         };
-        let limits = options.limits();
         let mut selected = sql
-            .query(options, authority().await?, move |database, version| {
-                let terminal = crate::raft::receipts::has_terminal_binding_receipt(
-                    database.connection(),
-                    &original,
-                    &limits,
-                    version.sequence.get(),
-                )?;
-                Ok(if terminal { vec![1] } else { Vec::new() })
-            })
+            .observe_binding_retirement(options, authority().await?, original)
             .await
-            .map_err(|error| {
-                CellDispatchError::Execution(match error {
-                    ExecutionError::Storage(error) => error
-                        .downcast::<ExecutionError>()
-                        .unwrap_or_else(ExecutionError::Storage),
-                    error => error,
-                })
-            })?;
+            .map_err(CellDispatchError::Execution)?;
         if selected.result().is_empty() {
             return Ok(None);
         }
         let mut final_authority = None;
         if minimum == Durability::S3 {
-            // Terminal sequences stay consumed if a later archived cut has
+            // An observed sequence stays consumed if a later archived cut has
             // reclaimed the receipt. Its client floor preserves retirement.
             let owner =
                 self.s3

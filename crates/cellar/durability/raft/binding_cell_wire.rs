@@ -105,12 +105,17 @@ pub(in crate::raft) fn encode_reply(
 pub(in crate::raft) fn encode_observation(
     token: &CellVersionToken,
     durability: Durability,
+    outcome: &[u8],
     request: &binding_seal::Request,
     limit: usize,
 ) -> Result<Vec<u8>, TransportError> {
+    let [state @ (1 | 2)] = outcome else {
+        return Err(TransportError::Protocol);
+    };
     let mut bytes = b"CLGBRD01".to_vec();
     bytes.extend_from_slice(&digest(request)?);
     bytes.push(durability_code(durability));
+    bytes.push(*state);
     string(&mut bytes, token.as_str())?;
     if bytes.len() > limit {
         return Err(TransportError::Limit);
@@ -148,6 +153,9 @@ pub(in crate::raft) fn decode_reply(
         let achieved = read_durability(&mut reader)?;
         if achieved < minimum {
             return Err(TransportError::Authentication);
+        }
+        if !matches!(reader.take(1)?, [1 | 2]) {
+            return Err(TransportError::Protocol);
         }
         let token = CellVersionToken::from_encoded(&reader.string(4096)?)
             .map_err(|_| TransportError::Authentication)?;

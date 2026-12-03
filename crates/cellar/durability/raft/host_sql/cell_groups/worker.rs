@@ -274,7 +274,8 @@ impl Cells {
                                 .iter()
                                 .any(|preparation| preparation.cell == cell)
                             && !self.retiring.iter().any(|frame| frame.cell == cell);
-                        super::query::run(*query, domain, binding_ready)
+                        let writer_idle = binding_ready && !self.pending.contains_key(&cell);
+                        super::query::run(*query, domain, binding_ready, writer_idle)
                     }
                     action => self.run(cell, action),
                 }

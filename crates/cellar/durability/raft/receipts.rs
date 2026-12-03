@@ -443,20 +443,7 @@ fn inspect_identity_state(
             return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
         }
         let minimum_durability = durability(row.4)?;
-        let rpc = match (
-            row.7,
-            row.6.map(number).transpose()?,
-            row.8,
-            row.3.is_empty(),
-        ) {
-            (0, None, None, _) => RpcReceiptState::Completed,
-            (1, Some(step @ 1..), Some(due @ 1..), true) => {
-                RpcReceiptState::Unfinished { step, due }
-            }
-            (2, Some(step @ 1..), None, true) => RpcReceiptState::Interrupted { step },
-            (3, Some(1), None, true) => RpcReceiptState::Sealed,
-            _ => return Err(corrupt()),
-        };
+        let rpc = rpc_state(row.7, row.6, row.8, row.3.is_empty())?;
         if matches!(
             rpc,
             RpcReceiptState::Unfinished { .. } | RpcReceiptState::Sealed
@@ -484,6 +471,23 @@ fn inspect_identity_state(
     Ok(Identity::Vacant {
         new_client: state.is_none(),
     })
+}
+
+fn rpc_state(
+    owner: i64,
+    step: Option<Vec<u8>>,
+    due: Option<u64>,
+    empty_result: bool,
+) -> Result<RpcReceiptState, ExecutionError> {
+    match (owner, step.map(number).transpose()?, due, empty_result) {
+        (0, None, None, _) => Ok(RpcReceiptState::Completed),
+        (1, Some(step @ 1..), Some(due @ 1..), true) => {
+            Ok(RpcReceiptState::Unfinished { step, due })
+        }
+        (2, Some(step @ 1..), None, true) => Ok(RpcReceiptState::Interrupted { step }),
+        (3, Some(1), None, true) => Ok(RpcReceiptState::Sealed),
+        _ => Err(corrupt()),
+    }
 }
 
 /// Host-only inspection of an exact intermediate mutation. Public receipt
@@ -673,7 +677,8 @@ pub(super) fn dependents_prunable(
 /// code. The caller holds the current cell writer and has excluded live/parked
 /// continuations. Both this row and the maintenance receipt publish atomically.
 /// A pending receipt is deliberately never exposed as successful business output.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(super) enum BindingSequenceState {
     SealedUnused = 0,
     Retained = 1,
@@ -692,42 +697,73 @@ fn binding_identity(
     request: &CommandRequest,
     limits: &ExecutionLimits,
 ) -> Result<BindingIdentity, ExecutionError> {
-    match lookup_rpc_identity(connection, request, limits) {
-        Err(ExecutionError::Refused(CommandFailure::CommandExpired)) => {
-            Ok(BindingIdentity::Expired)
-        }
-        Err(error) => Err(error),
-        Ok(None) => Ok(BindingIdentity::Vacant),
-        Ok(Some(receipt)) => {
-            if receipt.minimum_durability != request.durability
-                || receipt.retry_until_ms != request.retry_until_ms
-            {
-                return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
-            }
-            if matches!(receipt.rpc, RpcReceiptState::Unfinished { .. }) {
-                Ok(BindingIdentity::Unfinished)
-            } else {
-                Ok(BindingIdentity::Terminal)
-            }
-        }
+    let (last, floor) = client(connection, request.id.client)?.unwrap_or((0, 0));
+    let sequence = request.id.sequence();
+    if sequence <= floor {
+        return Ok(BindingIdentity::Expired);
+    }
+    if sequence > last {
+        let next = last.checked_add(1).ok_or_else(corrupt)?;
+        return if sequence == next {
+            Ok(BindingIdentity::Vacant)
+        } else {
+            Err(ExecutionError::Refused(CommandFailure::SequenceGap {
+                next,
+            }))
+        };
+    }
+    // Retirement only proves consumption. In particular it never allocates a
+    // child result from the retained image to prove an already consumed ID.
+    let row = connection.query_row(
+        "SELECT operation,contract_digest,request_digest,minimum_durability,retry_until,rpc_step,rpc_owner,rpc_due,
+                CASE WHEN typeof(result)='blob' THEN length(result) ELSE -1 END
+         FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
+        params![request.id.client.bytes().as_slice(), sequence.to_be_bytes().as_slice()],
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,
+            r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,Option<Vec<u8>>>(5)?,
+            r.get::<_,i64>(6)?,r.get::<_,Option<u64>>(7)?,r.get::<_,i64>(8)?)),
+    ).optional().map_err(storage)?.ok_or_else(corrupt)?;
+    if row.8 < 0 || row.8 as u64 > limits.max_result_bytes as u64 {
+        return Err(corrupt());
+    }
+    if row.0 != request.operation
+        || digest(row.1)? != request.contract_digest
+        || digest(row.2)? != request.request_digest
+        || durability(row.3)? != request.durability
+        || number(row.4)? != request.retry_until_ms
+    {
+        return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
+    }
+    if matches!(
+        rpc_state(row.6, row.5, row.7, row.8 == 0)?,
+        RpcReceiptState::Unfinished { .. }
+    ) {
+        Ok(BindingIdentity::Unfinished)
+    } else {
+        Ok(BindingIdentity::Terminal)
     }
 }
 
-/// An exact terminal receipt excludes future entry of this sequence. A floor
-/// does not retain whether the expired row was terminal or unfinished.
-pub(super) fn has_terminal_binding_receipt(
+/// A committed terminal receipt excludes future entry without inspecting the
+/// writer. An unfinished receipt or an expired floor requires the leader's SQL
+/// worker to have joined any previously entered continuation before observing
+/// retirement. A floor proves consumption alone after the retained horizon.
+pub(super) fn observe_binding_retirement(
     connection: &Connection,
     request: &CommandRequest,
     limits: &ExecutionLimits,
     cell_sequence: u64,
-) -> Result<bool, ExecutionError> {
+    writer_idle: bool,
+) -> Result<Option<BindingSequenceState>, ExecutionError> {
     if !has_receipt_schema(connection, cell_sequence)? {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(matches!(
-        binding_identity(connection, request, limits)?,
-        BindingIdentity::Terminal
-    ))
+    Ok(match binding_identity(connection, request, limits)? {
+        BindingIdentity::Terminal => Some(BindingSequenceState::Retained),
+        BindingIdentity::Unfinished if writer_idle => Some(BindingSequenceState::Retained),
+        BindingIdentity::Expired if writer_idle => Some(BindingSequenceState::Expired),
+        _ => None,
+    })
 }
 
 pub(super) fn seal_binding_sequence(

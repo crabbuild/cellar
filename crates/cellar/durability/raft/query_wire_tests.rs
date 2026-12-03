@@ -1688,16 +1688,30 @@ fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
             ),
         )
     };
-    let proof = binding::encode_observation(&token, Durability::S3, &call.request, 8192).unwrap();
+    let proof =
+        binding::encode_observation(&token, Durability::S3, &[1], &call.request, 8192).unwrap();
     decode(&proof, &call.request).unwrap();
+    let floor =
+        binding::encode_observation(&token, Durability::S3, &[2], &call.request, 8192).unwrap();
+    decode(&floor, &call.request).unwrap();
+    let mut vacant = floor;
+    vacant[8 + 32 + 1] = 0;
+    assert!(decode(&vacant, &call.request).is_err());
+    assert!(
+        binding::encode_observation(&token, Durability::S3, &[0], &call.request, 8192).is_err()
+    );
     assert!(decode(&proof, &invalid.request).is_err());
     assert!(decode(&proof[..proof.len() - 1], &call.request).is_err());
-    assert!(
-        binding::encode_observation(&token, Durability::S3, &call.request, proof.len() - 1)
-            .is_err()
-    );
+    assert!(binding::encode_observation(
+        &token,
+        Durability::S3,
+        &[1],
+        &call.request,
+        proof.len() - 1
+    )
+    .is_err());
     let weak =
-        binding::encode_observation(&token, Durability::Quorum, &call.request, 8192).unwrap();
+        binding::encode_observation(&token, Durability::Quorum, &[2], &call.request, 8192).unwrap();
     assert!(decode(&weak, &call.request).is_err());
     let read = Route::new_shared(
         identity(1).node_identity(),

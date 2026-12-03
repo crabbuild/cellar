@@ -271,6 +271,16 @@ The owner recovers no child itself. A child is resolved by its own identity:
 by the binding task's retries within the deadline, then by binding recovery's
 seal or observation of the exact child sequence. The owner only waits for both.
 
+Retirement first queries the target's committed image under a fresh quorum
+grant. An exact terminal receipt proves the sequence was consumed. An
+unfinished receipt or expired-through floor also requires a current local
+leader and an idle SQL writer. The worker checks for opening, suspended,
+preparing, pending and retiring frames during that read. The floor proves
+consumption after the retained horizon. The query reads receipt metadata and
+returns a retirement status without loading the original business result or
+creating another receipt or client row. At an S3 minimum it also proves
+archive coverage of the observed image.
+
 The source's claim transition retains its own receipt reference in the binding
 intent. A later turn or leader proves the original receipt at its recorded
 minimum before trying target retirement again. Settlement replaces the claim
@@ -416,7 +426,10 @@ byte quota also applies to recovery.
 A pending child intent reserves three source slots for claim, settlement and
 confirmation. Each committed transition exchanges one reservation for its
 maintenance receipt. A retention hold protects the current proof across
-target outages. The target sequence seal still has its own admission check.
+target outages. A vacant target sequence still needs a write under the target
+writer's admission check. An absent row gives no evidence about delayed
+target admission and must keep the source lane reserved when the target
+cannot admit the seal.
 
 **Deadlines, clocks and cancellation.** The due time is the original wall
 deadline, pinned once. A wall-clock jump moves only this hint: a backward jump
