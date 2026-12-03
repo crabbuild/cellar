@@ -4,7 +4,7 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current CG-17 handoff through main `cea0e0d93`
+## Current CG-17 handoff through main `2deb5128d`
 
 Formal acceptance remains **0/32**. The runner inventory schedules 592
 JavaScript and 592 Python cells.
@@ -18,9 +18,10 @@ JavaScript and 592 Python cells.
    source proofs have dedicated node and namespace admission. Private target
    routing also has bounded namespace admission so a local reservation can
    acquire its command slot while the route is retained. The retained-restart
-   fixture uses two ordinary slots at both levels. Repeat the original deadline
-   checks and exercise independent owner loss with full receipt and client
-   counts and byte pressure on RustFS.
+   fixture uses two ordinary slots at both levels. Main includes opt-in
+   RustFS checks at Quorum and S3 with full target receipt and client counts
+   (#313). Repeat the original deadline checks and exercise independent owner
+   loss and physical byte pressure.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -28,12 +29,14 @@ JavaScript and 592 Python cells.
    Qualify leader loss, minority refusal, bookmarks, sessions, TTL and large
    values.
 3. Use the Docker bridge and independent voter kill driver from #306 to
-   exercise container port replacement and owner loss. Check the provider
-   volume contract against restore and retention evidence. The V8 and
-   CPython storage probes are in the runner. A focused CPython lifecycle
-   fixture checks same-cell writes after the guest parks and context revocation
-   on cancellation. Hosted execution, forwarded Queue at extent/S3 and the
-   full language schedule remain due.
+   exercise leased port owner loss and invocation relay revocation across a
+   term change. The volume design specifies how old-host fencing, physical
+   mount identity and archive-cut selection survive retries and controller
+   loss. Capture and restore implementation and fault evidence remain due.
+   The V8 and CPython storage probes are in the runner. A focused CPython
+   lifecycle fixture checks same-cell writes after the guest parks and context
+   revocation on cancellation. Hosted execution, forwarded Queue at extent/S3
+   and the full language schedule remain due.
 
 CG-15 owns combined fault and load qualification. CG-16 owns the public
 default switch after CG-17 qualification.
