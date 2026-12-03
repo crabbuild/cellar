@@ -57,6 +57,10 @@ pub(crate) fn read(
             store::validate_authority(scope, caller, caller.action)?;
             lifecycle_store::status_read(db, caller, body)
         }
+        ("__streamRetirementCheck", Authority::Event(caller)) => {
+            store::validate_authority(scope, caller, Action::Administer)?;
+            super::retirement_store::check_read(db, caller, body)
+        }
         ("__streamAckReceipt", Authority::Event(caller)) => {
             store::validate_authority(scope, caller, Action::Consume)?;
             super::subscription_store::ack_receipt_read(db, caller, body)

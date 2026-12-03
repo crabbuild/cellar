@@ -34,12 +34,12 @@ fn request(body: &Value) -> Result<(Retirement, String)> {
 }
 
 fn facts(db: &Storage, force: bool, now: i64, end: i64) -> Result<()> {
-    let unsealed = db.system_sql(
+    let unsealed = db.system_sql_read(
         "SELECT count(*) AS n FROM __sys_stream_producers WHERE sealed=0",
         &[],
     )?;
-    let lagging=db.system_sql("SELECT count(*) AS n FROM __sys_stream_subscriptions WHERE state!='deleted' AND checkpoint<?",&[(end-1).into()])?;
-    let leases = db.system_sql(
+    let lagging=db.system_sql_read("SELECT count(*) AS n FROM __sys_stream_subscriptions WHERE state!='deleted' AND checkpoint<?",&[(end-1).into()])?;
+    let leases = db.system_sql_read(
         "SELECT count(*) AS n FROM __sys_stream_leases WHERE expires_ms>?",
         &[now.into()],
     )?;
@@ -61,8 +61,14 @@ fn authorized(context: &Context) -> Result<(Storage, super::Definition, SqlRow, 
 }
 
 pub(crate) fn check(context: &Context, body: &Value) -> Result<Value> {
+    let caller = store::authority(context, Action::Administer)?;
+    check_read(&context.storage()?, &caller, body)
+}
+
+pub(super) fn check_read(db: &Storage, caller: &Authority, body: &Value) -> Result<Value> {
     let (request, digest) = request(body)?;
-    let (db, definition, row, _) = authorized(context)?;
+    let (definition, row) = store::load_state(db)?;
+    store::authorize(&definition, caller, Action::Administer, None)?;
     if store::text(&row, "lifecycle")? != "active" {
         return Err(error(ErrorCode::DestinationDeleted, "stream is closed"));
     }
@@ -74,7 +80,7 @@ pub(crate) fn check(context: &Context, body: &Value) -> Result<Value> {
     }
     let now = crate::asyncrt::wall_ms().max(store::number(&row, "logical_ms")?);
     facts(
-        &db,
+        db,
         request.force(),
         now,
         store::number(&row, "next_offset")?,

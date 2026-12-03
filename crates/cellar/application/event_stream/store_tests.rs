@@ -374,6 +374,62 @@ async fn catalog_configuration_join_refuses_changed_body_caller_grant_and_operat
 }
 
 #[tokio::test]
+async fn retirement_preflight_checks_delivery_without_mutating_the_stream() -> Result<()> {
+    use base64::Engine;
+
+    run_case(|db, definition| {
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Administer;
+        let request = super::super::Retirement {
+            operation: "7".repeat(32),
+            revision: definition.revision,
+            reason: "retire after delivery".into(),
+            mode: super::super::RetirementMode::Coordinated {
+                procedure: "drain the producer and required subscriber".into(),
+            },
+        };
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&request)?);
+        let scope = super::super::cell_scope(&definition.resource)?;
+        let authority = crate::application::consensus::native_event_rpc::Authority::Event(caller);
+        let read = || {
+            super::super::metadata::read(
+                &db,
+                &scope,
+                "__streamRetirementCheck",
+                &authority,
+                &json!({"request": encoded}),
+                usize::MAX,
+            )
+        };
+        let stream = || db.system_sql_read("SELECT * FROM __sys_stream", &[]);
+        let before = stream()?;
+        let pending = read().unwrap_err();
+        assert_eq!(
+            pending
+                .downcast_ref::<super::super::DeliveryError>()
+                .unwrap()
+                .code,
+            ErrorCode::PendingDelivery
+        );
+        assert_eq!(stream()?, before);
+
+        db.system_sql("UPDATE __sys_stream_producers SET sealed=1", &[])?;
+        db.system_sql("UPDATE __sys_stream_subscriptions SET checkpoint=2", &[])?;
+        let cleared = read()?;
+        assert_eq!(cleared["operation"], request.operation);
+        assert_eq!(cleared["resource"], definition.resource.id);
+        assert_eq!(cleared["revision"], request.revision.to_string());
+        assert_eq!(stream()?, before);
+        assert!(db
+            .system_sql_read("SELECT * FROM __sys_stream_retirement", &[])?
+            .is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn retirement_status_reads_pending_and_terminal_receipts_with_admin_authority() -> Result<()>
 {
     run_case(|db, definition| {

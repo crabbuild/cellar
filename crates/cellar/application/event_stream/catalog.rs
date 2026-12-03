@@ -240,6 +240,8 @@ async fn retire(context: &Context, body: &Value) -> Result<Value> {
         ));
     }
     if !request.force() {
+        // The broker checks this advisory observation against current state
+        // again when it commits retirement.
         let reply = super::call_authorized(
             context,
             caller.clone(),
