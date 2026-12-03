@@ -457,80 +457,13 @@ impl InstanceCell {
             "__wfRestart" => {
                 storage.transaction_sync(|transaction| {
                     let mut meta = required_retained(transaction)?;
-                    let old = prefix(&text(&meta, "generation")?);
-                    let history = list(transaction, &format!("{old}step."))?;
-                    let mut ordinal = None;
-                    if let Some(from) = property(&argument, "from")? {
-                        let name = property(&from, "name")?
-                            .ok_or_else(|| error("invalid restart name"))?;
-                        let CloneValue::String(name) = name.root else {
-                            return Err(error("invalid restart name"));
-                        };
-                        check_step_name(&name)?;
-                        let name = super::journal_key::JournalName::new(&name);
-                        let count = number(&from, "count")?;
-                        ensure!(
-                            count >= 1.0 && count.fract() == 0.0,
-                            "WORKFLOW_ERROR: restart count must be positive integer"
-                        );
-                        let kind = text(&from, "type")?;
-                        let kind = if kind == "waitForEvent" {
-                            "event"
-                        } else {
-                            kind.as_str()
-                        };
-                        ensure!(
-                            ["do", "event", "sleep"].contains(&kind),
-                            "WORKFLOW_ERROR: invalid restart type"
-                        );
-                        let mut ordered = history
-                            .iter()
-                            .filter_map(|(key, record)| {
-                                number(record, "ordinal")
-                                    .ok()
-                                    .filter(|number| number.fract() == 0.0)
-                                    .map(|ordinal| (key, record, ordinal))
-                            })
-                            .collect::<Vec<_>>();
-                        ordered.sort_by(|left, right| left.2.total_cmp(&right.2));
-                        let mut occurrence = 0.0;
-                        for (key, record, at) in ordered {
-                            let key_name = key
-                                .strip_prefix(&format!("{old}step."))
-                                .and_then(|suffix| suffix.split_once('.'))
-                                .map(|(_, name)| name)
-                                .unwrap_or("");
-                            if text(record, "kind")? == kind && name.matches(key_name)? {
-                                occurrence += 1.0;
-                                if occurrence == count {
-                                    ordinal = Some(at);
-                                    break;
-                                }
-                            }
-                        }
-                        ensure!(
-                            ordinal.is_some(),
-                            "WORKFLOW_ERROR: restart() could not find the selected step occurrence"
-                        );
-                    }
+                    let old = text(&meta, "generation")?;
+                    let ordinal = property(&argument, "from")?
+                        .as_ref()
+                        .map(|from| super::restart::target(transaction, &old, from))
+                        .transpose()?;
                     let generation = cellar_native::crypto::random_uuid()?;
-                    let new = prefix(&generation);
-                    if let Some(target) = ordinal {
-                        for (key, record) in &history {
-                            if number(record, "ordinal")
-                                .is_ok_and(|ordinal| ordinal.fract() == 0.0 && ordinal < target)
-                            {
-                                transaction.put_clone(
-                                    &format!("{new}{}", key.strip_prefix(&old).unwrap()),
-                                    record,
-                                )?;
-                                super::stream_gc::keep_step(transaction, &generation, record)?;
-                            }
-                        }
-                    }
-                    for (key, _) in list(transaction, &old)? {
-                        transaction.delete(&key)?;
-                    }
+                    super::restart::retire(transaction, &old, &generation, ordinal)?;
                     put_field(&mut meta, "generation", json!(generation))?;
                     put_field(&mut meta, "status", json!("queued"))?;
                     super::stream_gc::begin(&mut meta)?;

@@ -34,6 +34,7 @@ mod history;
 mod journal_key;
 mod operator;
 mod replay;
+mod restart;
 mod rollback;
 mod steps;
 mod stream;
