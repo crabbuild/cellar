@@ -87,6 +87,27 @@ fn call_obligations_schedule_recovery_and_unresolved_calls_prevent_idle() {
 }
 
 #[test]
+fn unfinished_parent_contributes_a_wake_deadline_without_a_pending_child() -> anyhow::Result<()> {
+    let db = rusqlite::Connection::open_in_memory()?;
+    crate::raft::receipts::install(&db)?;
+    db.execute_batch(
+        "INSERT INTO __sys_raft_receipts VALUES
+        (zeroblob(16),x'0000000000000001','call',zeroblob(32),zeroblob(32),x'',0,
+         x'0000000000001000',x'0000000000000001',1,4000,NULL);
+        CREATE TABLE __sys_raft_binding_intents(format,phase,next_at);
+        INSERT INTO __sys_raft_binding_intents VALUES(1,3,2000);",
+    )?;
+    let summary = read(&db, 2)?;
+    assert_eq!(summary.pending_calls, 0);
+    assert_eq!(summary.next_due_unix_millis(), Some(4000));
+    db.execute("UPDATE __sys_raft_binding_intents SET phase=2", [])?;
+    let summary = read(&db, 2)?;
+    assert_eq!(summary.pending_calls, 1);
+    assert_eq!(summary.next_due_unix_millis(), Some(2000));
+    Ok(())
+}
+
+#[test]
 fn native_callbacks_project_independent_deadlines_and_refuse_invalid_rows() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE __sys_raft_native_work(due); INSERT INTO __sys_raft_native_work VALUES(5),(10);").unwrap();

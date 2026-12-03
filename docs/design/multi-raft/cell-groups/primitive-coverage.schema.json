@@ -271,6 +271,7 @@
         "configuration",
         "binaries",
         "command",
+        "journal",
         "observations",
         "journal",
         "ledger"

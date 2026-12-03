@@ -378,6 +378,7 @@ async fn observe_group(service: &RaftCells, namespace: Namespace) -> anyhow::Res
         "incarnation": hex::encode(history.incarnation.bytes()),
         "member": observed.replica.member.get(),
         "term": observed.status.term.get(),
+        "membership_revision": observed.membership_revision.get(),
         "leader": observed.status.leader,
         "ready": observed.status.ready,
         "applied": observed.status.applied.index.get(),
@@ -422,6 +423,7 @@ async fn observe_namespace(
 struct Transfer {
     member: u64,
     term: u64,
+    revision: Option<u64>,
 }
 
 async fn transfer(
@@ -458,7 +460,11 @@ async fn transfer(
             return failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false);
         }
     };
-    if progress.term.get() != request.term {
+    if progress.term.get() != request.term
+        || request
+            .revision
+            .is_some_and(|revision| revision != progress.membership_revision.get())
+    {
         return failure(StatusCode::CONFLICT, "leadership term changed", false);
     }
     match group
@@ -472,7 +478,10 @@ async fn transfer(
         )
         .await
     {
-        Ok(()) => (StatusCode::ACCEPTED, Json(json!({"term": request.term}))),
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"term": request.term, "member": request.member})),
+        ),
         Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), true),
     }
 }

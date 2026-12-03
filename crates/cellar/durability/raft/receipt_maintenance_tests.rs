@@ -85,6 +85,52 @@ fn contiguous_prefix_preserves_later_expiry_and_latest_receipt() -> anyhow::Resu
 }
 
 #[test]
+fn confirmation_holds_preserve_their_prefix_without_blocking_other_clients() -> anyhow::Result<()> {
+    let mut connection = database(&[1, 2])?;
+    crate::storage::raft_bindings::install(&connection)?;
+    connection.execute(
+        "INSERT INTO __sys_raft_binding_intents
+         (parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,next_at,
+          recovery_receipt,recovery_client,recovery_sequence)
+         VALUES(?1,?2,?2,1,zeroblob(32),x'',x'',5,10,x'01',?3,?4)",
+        params![
+            id(9).bytes().as_slice(),
+            1_u64.to_be_bytes().as_slice(),
+            id(1).bytes().as_slice(),
+            2_u64.to_be_bytes().as_slice()
+        ],
+    )?;
+    let selected = plan(&connection, 20, ReceiptMaintenanceLimits::default(), None)?;
+    assert_eq!(selected.rows_removed, 3);
+    apply(&mut connection, &selected, 20)?;
+    assert_eq!(receipts::client(&connection, id(1))?, Some((3, 1)));
+    assert_eq!(receipts::client(&connection, id(2))?, Some((3, 2)));
+    assert_eq!(receipts::retained_count(&connection)?, 3);
+    let pinned =
+        receipts::lookup_identity(&connection, &request(1, 2, 10), &ExecutionLimits::default())?
+            .expect("confirmation receipt retained");
+    assert_eq!(pinned.result(), &[2]);
+    Ok(())
+}
+
+#[test]
+fn expiring_an_unfinished_parent_releases_its_reserved_slot() -> anyhow::Result<()> {
+    let mut connection = database(&[])?;
+    let limits = ExecutionLimits::default();
+    receipts::record_rpc_step(&connection, &request(1, 1, 10), &limits, 1, 5)?;
+    receipts::record(&connection, &request(1, 2, 10), vec![2])?;
+    assert_eq!(receipts::occupied_slots(&connection)?, 3);
+
+    let selected = plan(&connection, 20, ReceiptMaintenanceLimits::default(), None)?;
+    assert_eq!(selected.rows_removed, 1);
+    assert_eq!(selected.reclaimed_slots(), 2);
+    apply(&mut connection, &selected, 20)?;
+    assert_eq!(receipts::occupied_slots(&connection)?, 1);
+    assert_eq!(receipts::client(&connection, id(1))?, Some((2, 1)));
+    Ok(())
+}
+
+#[test]
 fn bounded_cursor_reaches_cold_clients_behind_unexpired_client() -> anyhow::Result<()> {
     let mut connection = database(&[1, 2, 3, 4])?;
     connection.execute(

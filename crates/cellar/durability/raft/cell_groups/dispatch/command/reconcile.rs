@@ -133,20 +133,22 @@ pub(super) fn retryable(error: &CellDispatchError) -> bool {
         )
     ) || matches!(
         error,
-        CellDispatchError::Runtime(
-            RuntimeError::NotLeader
-                | RuntimeError::NotReady
-                | RuntimeError::NotFound
-                | RuntimeError::DeadlineExceeded
-                | RuntimeError::Overloaded
-                | RuntimeError::StaleCompletion
-        ) | CellDispatchError::Transport(
-            TransportError::Io(_)
-                | TransportError::Timeout
-                | TransportError::UnknownGroup
-                | TransportError::StalePeer
-                | TransportError::Overloaded
-                | TransportError::Closed
-        )
+        CellDispatchError::Execution(ExecutionError::Uncertain)
+            | CellDispatchError::Runtime(
+                RuntimeError::NotLeader
+                    | RuntimeError::NotReady
+                    | RuntimeError::NotFound
+                    | RuntimeError::DeadlineExceeded
+                    | RuntimeError::Overloaded
+                    | RuntimeError::StaleCompletion
+            )
+            | CellDispatchError::Transport(
+                TransportError::Io(_)
+                    | TransportError::Timeout
+                    | TransportError::UnknownGroup
+                    | TransportError::StalePeer
+                    | TransportError::Overloaded
+                    | TransportError::Closed
+            )
     )
 }

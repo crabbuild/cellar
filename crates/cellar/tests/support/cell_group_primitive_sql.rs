@@ -28,7 +28,7 @@ const PROBE: &str = "p0";
 const DATABASE: &str = "d0";
 
 /// Each scripted operation and the public symbols it exercises.
-pub const OPERATIONS: [(&str, &[&str]); 16] = [
+pub const OPERATIONS: [(&str, &[&str]); 17] = [
     (
         "migrate",
         &[
@@ -83,6 +83,10 @@ pub const OPERATIONS: [(&str, &[&str]); 16] = [
             "cellar::sdk::sql::Database::batch",
             "cellar::sdk::sql::Session::batch",
         ],
+    ),
+    (
+        "database_isolation",
+        &["cellar::sdk::sql::ReadOnlyStatement::first"],
     ),
     (
         "reads",
@@ -234,6 +238,7 @@ impl Model {
                     json!({"before": null, "rows": self.rows(i64::MIN), "bookmark": "cellar:primary"}),
                 )
             }
+            "database_isolation" => observed(json!({"matching_tables": 0})),
             "session_resume" => observed(json!({
                 "before": "cellar:primary",
                 "rows": self.rows(i64::MIN),
@@ -677,7 +682,12 @@ impl SqlBinding {
     /// Every path records its operation identity with its effect: the
     /// command ID on `sdk`, the application operation key elsewhere.
     fn body(path: Path, operation: &str, identity: &str, input: &Value) -> Value {
-        json!({"path": path.name(), "database": DATABASE, "operation": operation,
+        let database = if operation == "database_isolation" {
+            "d1"
+        } else {
+            DATABASE
+        };
+        json!({"path": path.name(), "database": database, "operation": operation,
                "key": identity, "input": input})
     }
 
@@ -1001,6 +1011,79 @@ impl SqlBinding {
             }
             self.operation(deployment, index, (index + step) % 3, operation, input)
                 .await?;
+        }
+        if deployment.configuration.occupancy == 2 {
+            self.operation(deployment, index, index, "database_isolation", Value::Null)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn assert_minority_refuses(
+        &mut self,
+        deployment: &Deployment,
+        slot: usize,
+    ) -> Result<()> {
+        for index in 0..self.paths.len() {
+            let path = self.paths[index].path;
+            let base = match path {
+                Path::Sdk => &deployment.slots[slot].command,
+                Path::Native | Path::Axum => &deployment.slots[slot].public,
+                Path::Admin => anyhow::bail!("Admin is not an ordinary SQL probe"),
+            };
+            for (operation, input) in [
+                ("state", Value::Null),
+                ("write", json!({"id": 97, "v": "minority"})),
+            ] {
+                let identity = self.identity(index, deployment, operation)?;
+                let body = Self::body(path, operation, &identity, &input);
+                let call = Call {
+                    path,
+                    operation,
+                    identity: &identity,
+                    body: &body,
+                    retry_until: retry_until()?,
+                };
+                let (status, reply) = Self::send_wire(deployment, base, &call)
+                    .await
+                    .with_context(|| format!("minority {} {operation}", path.name()))?;
+                let refused = match path {
+                    Path::Sdk => matches!(status, 503 | 504) && reply["failure"].is_string(),
+                    Path::Native | Path::Axum => status == 503 && reply["unresolved"].is_string(),
+                    Path::Admin => false,
+                };
+                ensure!(
+                    refused,
+                    "minority {} {operation} returned {status}: {reply}",
+                    path.name()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn assert_recovered_state(
+        &mut self,
+        deployment: &Deployment,
+        slot: usize,
+    ) -> Result<()> {
+        for index in 0..self.paths.len() {
+            let bookmark = self.paths[index]
+                .bookmark
+                .clone()
+                .context("prior bookmark")?;
+            self.operation(
+                deployment,
+                index,
+                slot,
+                "session_resume",
+                json!({"bookmark":bookmark}),
+            )
+            .await?;
+            if deployment.configuration.occupancy == 2 {
+                self.operation(deployment, index, slot, "database_isolation", Value::Null)
+                    .await?;
+            }
         }
         Ok(())
     }

@@ -325,7 +325,13 @@ pub async fn operator(
         assets: admin.state.join("assets"),
         origins: vec![],
     })?;
-    Ok(admin.merge(replacements))
+    let router = admin.merge(replacements);
+    if config.voters.len() > INITIAL_VOTERS {
+        return Ok(router.merge(
+            crate::replacement_diagnostic::router(config, domain, service, declarations).await?,
+        ));
+    }
+    Ok(router)
 }
 
 /// Start the first groups on the initial voters. Every host grants its

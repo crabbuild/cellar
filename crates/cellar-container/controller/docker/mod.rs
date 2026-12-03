@@ -8,6 +8,7 @@
 mod admission;
 mod engine;
 mod journal;
+mod network;
 #[cfg(test)]
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
@@ -25,6 +26,7 @@ use cellar::{
 };
 use engine::Engine;
 use journal::{Journal, PhysicalOperation, Slot};
+pub use network::DockerOutboundOptions;
 use serde::{Deserialize, Serialize};
 use session::Scope;
 use sha2::{Digest, Sha256};
@@ -93,8 +95,17 @@ pub(super) fn validate_parameters(
         );
     }
     if operation == crate::Operation::ConnectWebSocket {
-        ensure!(input["custody"] == "leased", "leased port custody required");
+        ensure!(
+            matches!(input["custody"].as_str(), Some("leased" | "invocation")),
+            "invalid port custody"
+        );
         upgrade::request(input, "cellar-handshake-validation")?;
+    }
+    if operation == crate::Operation::Connect {
+        ensure!(
+            input["custody"] == "invocation",
+            "TCP relay requires invocation custody"
+        );
     }
     Ok(())
 }
@@ -121,10 +132,17 @@ pub struct DockerOptions {
     pub max_sessions: usize,
     pub max_body_bytes: usize,
     pub max_operation_ms: u64,
+    /// Install the offline helper namespace and permit explicitly configured
+    /// routes through the provider's fenced proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<DockerOutboundOptions>,
 }
 
 impl DockerOptions {
     fn validate(&self) -> Result<()> {
+        if let Some(outbound) = &self.outbound {
+            outbound.validate()?;
+        }
         ensure!(
             self.directory.is_absolute() && self.socket.is_absolute(),
             "Docker storage/socket paths must be absolute"
@@ -248,9 +266,9 @@ impl DockerBackend {
     }
 
     /// Open the original independently durable store. Missing/corrupt state or
-    /// another daemon/image refuses. Submitted mutations whose physical result
-    /// was not durably recorded refuse reopening; operator reconciliation is
-    /// required, never a fresh store or automatic mutation replay.
+    /// another daemon/image refuses. Opening fences the old application and
+    /// helper processes before admitting any effects. Submitted mutations whose
+    /// physical result was not durably recorded require operator reconciliation.
     pub async fn open(
         domain: Arc<ExecutionDomain>,
         options: DockerOptions,
@@ -271,7 +289,11 @@ impl DockerBackend {
         if create {
             ensure!(
                 domain.run(engine.resources(None)).await??.is_empty()
-                    && domain.run(engine.volumes()).await??.is_empty(),
+                    && domain.run(engine.volumes()).await??.is_empty()
+                    && domain
+                        .run(engine.network_inventory(None))
+                        .await??
+                        .is_empty(),
                 "Docker owner already has resources; restore its original backend store"
             );
         }
@@ -287,6 +309,10 @@ impl DockerBackend {
             })?
             .await??;
         if !create {
+            // Journal::open has made every slot durably inactive under the
+            // original store lock. Join the old processes even if an unresolved
+            // mutation prevents opening the backend for further operations.
+            domain.run(engine.stop_all(None)).await??;
             journal.view(|state| {
                 ensure!(
                     state
@@ -304,7 +330,7 @@ impl DockerBackend {
                 Ok(())
             })?;
         }
-        Ok(Arc::new(Self {
+        let backend = Arc::new(Self {
             capacity: Arc::new(Semaphore::new(options.max_inflight)),
             observations: Arc::new(Semaphore::new(options.max_inflight - 1)),
             sessions: session::Sessions::new(options.max_sessions, options.max_body_bytes),
@@ -318,7 +344,8 @@ impl DockerBackend {
             changed: Notify::new(),
             closed: AtomicBool::new(false),
             history_fence,
-        }))
+        });
+        Ok(backend)
     }
 
     async fn update<T: Send + 'static>(
@@ -384,14 +411,24 @@ impl DockerBackend {
         outcome: ExecutionOutcome,
     ) -> Result<()> {
         self.update(move |state| {
-            state
+            let operation = state
                 .slots
                 .get_mut(&key)
                 .context("Docker fence missing")?
                 .operations
                 .get_mut(&id)
-                .context("Docker operation missing")?
-                .outcome = Some(outcome);
+                .context("Docker operation missing")?;
+            ensure!(
+                operation.outcome.is_none()
+                    && (!operation.awaiting_outbound_entry
+                        || matches!(
+                            outcome,
+                            ExecutionOutcome::Refused | ExecutionOutcome::ExpiredBeforeSubmission
+                        )),
+                ExecutionControllerFailure::RecoveryPending
+            );
+            operation.awaiting_outbound_entry = false;
+            operation.outcome = Some(outcome);
             Ok(())
         })
         .await
@@ -570,6 +607,10 @@ impl DockerBackend {
         self.sessions.join(scope).await?;
         if stop_namespace {
             self.engine.stop_all(Some(&key)).await?;
+        } else if let Some(run) = self.engine.network(&key)? {
+            // A retained process namespace gets a new proxy activation. Old
+            // routes and requests are joined before the successor is admitted.
+            run.clear().await?;
         }
         self.journal.view(|state| {
             let slot = state.slots.get(&key).context("Docker fence missing")?;
@@ -638,6 +679,7 @@ impl DockerBackend {
                         claim: original.claim,
                         operation: original.operation,
                         outcome: Some(outcome.clone()),
+                        awaiting_outbound_entry: false,
                     },
                 );
             // A delayed execute must encounter this exact immutable receipt.
@@ -691,6 +733,13 @@ impl DockerBackend {
 }
 
 impl ExecutionControllerBackend for DockerBackend {
+    fn supports_outbound(&self, protocol: ContainerOutboundProtocol) -> bool {
+        self.options
+            .outbound
+            .as_ref()
+            .is_some_and(|options| options.supports(protocol))
+    }
+
     fn identity(&self) -> BackendIdentity {
         self.identity.clone()
     }
@@ -777,6 +826,39 @@ impl ExecutionControllerBackend for DockerBackend {
                     service
                         .session_call(claim, opening, Some(token), payload)
                         .await
+                })
+                .await?
+        })
+    }
+
+    fn configured_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            let service = self.clone();
+            self.domain
+                .run(async move {
+                    ensure!(
+                        !service.closed.load(Ordering::Acquire),
+                        ExecutionControllerFailure::Unavailable
+                    );
+                    let check = || {
+                        service
+                            .journal
+                            .view(|state| state.check_configured_session(&claim, opening))
+                    };
+                    check()?;
+                    let run = service
+                        .engine
+                        .network(&journal::key(&claim))?
+                        .context(ExecutionControllerFailure::StaleClaim)?;
+                    let mailbox = run.mailbox(opening)?;
+                    let response = mailbox.exchange(&payload).await?;
+                    check()?;
+                    Ok(response)
                 })
                 .await?
         })

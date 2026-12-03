@@ -4,6 +4,7 @@
 //! The complete target history remains authenticated in each request/reply.
 
 use super::transport::TransportError;
+use crate::application::consensus::CommandAdmission;
 use cellar_logic::cell_group::{CellHistory, CellId, GroupHistory};
 use cellar_logic::consensus::{
     ClusterId, DiskLineage, GroupId, IncarnationId, MemberId, NamespaceId, NodeId, NodeIdentity,
@@ -59,6 +60,8 @@ enum Purpose {
     Command,
     CommandProbe,
     BindingRetirement,
+    BindingCommand,
+    BindingEventCommand,
     EventCommand,
     EventQuery,
     QueueQuery,
@@ -187,6 +190,31 @@ impl QueryRoute {
         self.purpose == Purpose::EventCommand
     }
 
+    pub fn for_command_admission(
+        mut self,
+        admission: CommandAdmission,
+    ) -> Result<Self, TransportError> {
+        self.purpose = match admission {
+            CommandAdmission::Public => return self.for_command(),
+            CommandAdmission::Event => return self.for_event_command(),
+            CommandAdmission::Binding => Purpose::BindingCommand,
+            CommandAdmission::BindingEvent => Purpose::BindingEventCommand,
+            CommandAdmission::System => return Err(TransportError::Protocol),
+        };
+        self.decode_shared()?;
+        Ok(self)
+    }
+
+    pub fn command_admission(&self) -> Option<CommandAdmission> {
+        match self.purpose {
+            Purpose::Command => Some(CommandAdmission::Public),
+            Purpose::EventCommand => Some(CommandAdmission::Event),
+            Purpose::BindingCommand => Some(CommandAdmission::Binding),
+            Purpose::BindingEventCommand => Some(CommandAdmission::BindingEvent),
+            _ => None,
+        }
+    }
+
     pub fn for_event_query(mut self) -> Result<Self, TransportError> {
         self.decode_shared()?;
         self.purpose = Purpose::EventQuery;
@@ -270,6 +298,10 @@ impl QueryRoute {
     pub fn requires_command_grant(&self) -> bool {
         self.is_command()
             || self.is_event_command()
+            || matches!(
+                self.purpose,
+                Purpose::BindingCommand | Purpose::BindingEventCommand
+            )
             || self.is_event_query()
             || self.is_queue_query()
             || self.is_queue_metrics_query()

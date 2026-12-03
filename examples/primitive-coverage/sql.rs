@@ -322,6 +322,14 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
                 "bookmark": session.get_bookmark(),
             }))
         }
+        "database_isolation" => database
+            .prepare_read_only(
+                "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (?1, ?2)",
+            )
+            .bind([BindValue::from(items), BindValue::from(ops)])
+            .first(context, Some("n"))
+            .await
+            .map(|count| json!({"matching_tables": count})),
         "reads" => {
             let statement = database.prepare(format!("SELECT id, v, n FROM {items} ORDER BY id"));
             let all = statement.all(context).await?;
@@ -478,7 +486,7 @@ fn check_receipt(recorded: &Value, expected: &Value) -> Result<Value> {
 }
 
 /// Every operation the probe class registers for the `sdk` path.
-pub const OPERATIONS: [&str; 18] = [
+pub const OPERATIONS: [&str; 19] = [
     "migrate",
     "migrations",
     "write",
@@ -489,6 +497,7 @@ pub const OPERATIONS: [&str; 18] = [
     "session_resume",
     "session_rollback",
     "foreign_batch",
+    "database_isolation",
     "reads",
     "read_only",
     "dump",

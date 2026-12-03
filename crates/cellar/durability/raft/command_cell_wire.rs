@@ -2,6 +2,7 @@
 
 //! Command payloads are accepted only under an authenticated command-purpose route.
 use super::*;
+use crate::application::consensus::CommandAdmission;
 use crate::raft::cell_groups::{CellCommandRequest, CellCommandResponse};
 use crate::raft::leader_advice::{LeaderAdvice, MutationDisposition};
 use crate::storage::CommandInputs;
@@ -116,12 +117,8 @@ pub(in crate::raft) struct CellCommandValue {
     pub command: CommandId,
     pub durability: Durability,
     pub retry_until_ms: u64,
-    pub interrupted_checkpoints: Option<u64>,
     pub value: cell::CellQueryValue,
 }
-
-pub(super) const INTERRUPTED: u8 = 14;
-pub(super) const UNCERTAIN: u8 = 15;
 
 impl CellCommandCall {
     pub fn encode(&self, limit: usize) -> Result<Vec<u8>, TransportError> {
@@ -130,6 +127,20 @@ impl CellCommandCall {
 
     pub fn encode_event(&self, limit: usize) -> Result<Vec<u8>, TransportError> {
         self.encode_kind(limit, b"CLGCEQ01")
+    }
+
+    pub fn encode_admitted(
+        &self,
+        limit: usize,
+        admission: CommandAdmission,
+    ) -> Result<Vec<u8>, TransportError> {
+        match admission {
+            CommandAdmission::Public => self.encode(limit),
+            CommandAdmission::Event => self.encode_event(limit),
+            CommandAdmission::Binding => self.encode_kind(limit, b"CLGCBA01"),
+            CommandAdmission::BindingEvent => self.encode_kind(limit, b"CLGCBE01"),
+            CommandAdmission::System => Err(TransportError::Protocol),
+        }
     }
 
     fn encode_kind(&self, limit: usize, magic: &[u8; 8]) -> Result<Vec<u8>, TransportError> {
@@ -177,6 +188,20 @@ impl CellCommandCall {
 
     pub fn decode_event(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
         Self::decode_kind(bytes, limit, b"CLGCEQ01")
+    }
+
+    pub fn decode_admitted(
+        bytes: &[u8],
+        limit: usize,
+        admission: CommandAdmission,
+    ) -> Result<Self, TransportError> {
+        match admission {
+            CommandAdmission::Public => Self::decode(bytes, limit),
+            CommandAdmission::Event => Self::decode_event(bytes, limit),
+            CommandAdmission::Binding => Self::decode_kind(bytes, limit, b"CLGCBA01"),
+            CommandAdmission::BindingEvent => Self::decode_kind(bytes, limit, b"CLGCBE01"),
+            CommandAdmission::System => Err(TransportError::Protocol),
+        }
     }
 
     fn decode_kind(bytes: &[u8], limit: usize, magic: &[u8; 8]) -> Result<Self, TransportError> {
@@ -238,6 +263,34 @@ pub(super) fn command_id(body: &mut Reader<'_>) -> Result<CommandId, TransportEr
     CommandId::new(client, u64::from_be_bytes(body.array()?)).map_err(|_| TransportError::Identity)
 }
 
+pub(super) fn put_command_id(body: &mut Vec<u8>, id: CommandId) {
+    body.extend_from_slice(&id.client.bytes());
+    body.extend_from_slice(&id.sequence().to_be_bytes());
+}
+
+pub(super) fn read_invocation_failure(
+    body: &mut Reader<'_>,
+    interrupted: bool,
+    expected: CommandId,
+) -> Result<CommandFailure, TransportError> {
+    let command = command_id(body)?;
+    if command != expected {
+        return Err(TransportError::Authentication);
+    }
+    if interrupted {
+        let checkpoints = u64::from_be_bytes(body.array()?);
+        if checkpoints == 0 {
+            return Err(TransportError::Protocol);
+        }
+        Ok(CommandFailure::Interrupted {
+            command,
+            checkpoints,
+        })
+    } else {
+        Ok(CommandFailure::Ambiguous { command })
+    }
+}
+
 pub(in crate::raft) fn encode_reply(
     result: &Result<CellCommandResponse, CommandFailure>,
     disposition: MutationDisposition,
@@ -262,25 +315,24 @@ pub(in crate::raft) fn encode_reply(
                 .local_receipt()
                 .ok_or(TransportError::Protocol)?
                 .receipt;
-            let checkpoints = receipt.interrupted_checkpoints();
-            body.push(if checkpoints.is_some() {
-                INTERRUPTED
-            } else {
-                0
-            });
+            body.push(0);
             body.push(durability_code(response.durability()));
             body.extend_from_slice(&receipt.command().client.bytes());
             body.extend_from_slice(&receipt.command().sequence().to_be_bytes());
             body.extend_from_slice(&receipt.retry_until_ms().to_be_bytes());
             string(&mut body, response.token().as_str())?;
-            encode_retained_result(&mut body, checkpoints, receipt.result(), limit)?;
-        }
-        Err(CommandFailure::Interrupted { .. }) => return Err(TransportError::Protocol),
-        Err(CommandFailure::Uncertain) => {
-            if disposition != MutationDisposition::AdmittedOrUnknown {
-                return Err(TransportError::Protocol);
+            let length =
+                u32::try_from(receipt.result().len()).map_err(|_| TransportError::Limit)?;
+            if body
+                .len()
+                .checked_add(4)
+                .and_then(|n| n.checked_add(receipt.result().len()))
+                .is_none_or(|n| n > limit)
+            {
+                return Err(TransportError::Limit);
             }
-            body.push(UNCERTAIN);
+            body.extend_from_slice(&length.to_be_bytes());
+            body.extend_from_slice(receipt.result());
         }
         Err(CommandFailure::CommandConflict) => body.push(9),
         Err(CommandFailure::CommandExpired) => body.push(10),
@@ -291,6 +343,27 @@ pub(in crate::raft) fn encode_reply(
         Err(CommandFailure::NotLeader { leader }) => {
             body.push(12);
             body.extend_from_slice(&leader.map_or(0, MemberId::get).to_be_bytes());
+        }
+        Err(CommandFailure::Ambiguous { command }) => {
+            body.push(14);
+            put_command_id(&mut body, *command);
+        }
+        Err(CommandFailure::Interrupted {
+            command,
+            checkpoints,
+        }) => {
+            if *checkpoints == 0 || disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            body.push(15);
+            put_command_id(&mut body, *command);
+            body.extend_from_slice(&checkpoints.to_be_bytes());
+        }
+        Err(CommandFailure::ApplicationOverloaded) => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            body.push(16);
         }
         Err(error) => body.push(failure_code(error)),
     }
@@ -324,7 +397,7 @@ pub(in crate::raft) fn decode_reply(
     };
     let advice = super::advice::decode(&mut body)?;
     let result = match body.byte()? {
-        status @ (0 | INTERRUPTED) => {
+        0 => {
             let durability = read_durability(&mut body)?;
             if durability < expected.2 {
                 return Err(TransportError::Authentication);
@@ -339,22 +412,18 @@ pub(in crate::raft) fn decode_reply(
             let version = keys
                 .authenticate_cell(&token, expected.1, schema, now)
                 .map_err(|_| TransportError::Authentication)?;
-            let (interrupted_checkpoints, result) = decode_retained_result(&mut body, status)?;
+            let length = u32::from_be_bytes(body.array()?) as usize;
             Ok(CellCommandValue {
                 command,
                 durability,
                 retry_until_ms,
-                interrupted_checkpoints,
                 value: cell::CellQueryValue {
-                    result,
+                    result: body.take(length)?.to_vec(),
                     version,
                     token,
                     served_by,
                 },
             })
-        }
-        UNCERTAIN if disposition == MutationDisposition::AdmittedOrUnknown => {
-            Err(CommandFailure::Uncertain)
         }
         9 => Err(CommandFailure::CommandConflict),
         10 => Err(CommandFailure::CommandExpired),
@@ -371,6 +440,22 @@ pub(in crate::raft) fn decode_reply(
                 },
             })
         }
+        status @ (14 | 15) => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            Err(read_invocation_failure(
+                &mut body,
+                status == 15,
+                expected.0,
+            )?)
+        }
+        16 => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            Err(CommandFailure::ApplicationOverloaded)
+        }
         status => Err(decode_failure(status)?),
     };
     if !body.0.is_empty() {
@@ -384,49 +469,6 @@ pub(in crate::raft) fn decode_reply(
         disposition,
         advice,
     })
-}
-
-pub(super) fn encode_retained_result(
-    body: &mut Vec<u8>,
-    checkpoints: Option<u64>,
-    result: &[u8],
-    limit: usize,
-) -> Result<(), TransportError> {
-    if let Some(checkpoints) = checkpoints {
-        if checkpoints == 0 || !result.is_empty() {
-            return Err(TransportError::Protocol);
-        }
-        body.extend_from_slice(&checkpoints.to_be_bytes());
-    } else {
-        let length = u32::try_from(result.len()).map_err(|_| TransportError::Limit)?;
-        if body
-            .len()
-            .checked_add(4)
-            .and_then(|n| n.checked_add(result.len()))
-            .is_none_or(|n| n > limit)
-        {
-            return Err(TransportError::Limit);
-        }
-        body.extend_from_slice(&length.to_be_bytes());
-        body.extend_from_slice(result);
-    }
-    Ok(())
-}
-
-pub(super) fn decode_retained_result(
-    body: &mut Reader<'_>,
-    status: u8,
-) -> Result<(Option<u64>, Vec<u8>), TransportError> {
-    if status == INTERRUPTED {
-        let checkpoints = u64::from_be_bytes(body.array()?);
-        if checkpoints == 0 {
-            return Err(TransportError::Protocol);
-        }
-        Ok((Some(checkpoints), Vec::new()))
-    } else {
-        let length = u32::from_be_bytes(body.array()?) as usize;
-        Ok((None, body.take(length)?.to_vec()))
-    }
 }
 
 #[cfg(test)]

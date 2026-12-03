@@ -105,6 +105,10 @@ impl CellReadAuthority {
         self.deadline
     }
 
+    pub(crate) fn is_local_leader_read(&self) -> bool {
+        self.selection.leader.is_some()
+    }
+
     pub(crate) fn image(&self) -> &CellImagePin {
         &self.selection.image
     }

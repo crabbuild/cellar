@@ -37,7 +37,7 @@ impl DockerHistoryFence for NoDisasterAuthority {
     }
 }
 
-struct LostReply {
+pub(super) struct LostReply {
     backend: Arc<DockerBackend>,
     lose: AtomicBool,
     hide: AtomicBool,
@@ -45,6 +45,24 @@ struct LostReply {
     submissions: AtomicUsize,
     hidden_lookups: AtomicUsize,
     latest: Mutex<Option<ExecutionClaim>>,
+}
+
+impl LostReply {
+    pub(super) fn new(backend: Arc<DockerBackend>) -> Self {
+        Self {
+            backend,
+            lose: AtomicBool::new(false),
+            hide: AtomicBool::new(false),
+            original: Mutex::new(None),
+            submissions: AtomicUsize::new(0),
+            hidden_lookups: AtomicUsize::new(0),
+            latest: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn lose_next(&self) {
+        self.lose.store(true, Ordering::Release);
+    }
 }
 
 impl ExecutionControllerBackend for LostReply {
@@ -217,7 +235,7 @@ impl Cell for Root {
                     },4096).await?;
                     ensure!(output.exit_code == 0 && output.stdout == b"spawned");
                 }
-                "Fence" => {
+                "Continuity" => {
                     let path = FilePath::new("/workspace/heartbeat")?;
                     let before = self
                         .container
@@ -228,9 +246,10 @@ impl Cell for Root {
                         "detached process never entered execution"
                     );
                     cellar::asyncrt::sleep(std::time::Duration::from_millis(250)).await;
+                    let after = self.container.read_file(&context, path, 4096).await?;
                     ensure!(
-                        self.container.read_file(&context, path, 4096).await? == before,
-                        "old detached execution survived revocation"
+                        after.starts_with(&before) && after.len() > before.len(),
+                        "leader transfer stopped the detached process"
                     );
                 }
                 "Read" => {
@@ -460,6 +479,7 @@ pub async fn qualify(outage: bool) -> Result<()> {
                 max_sessions: 4,
                 max_body_bytes: 4096,
                 max_operation_ms: 5000,
+                outbound: None,
             };
             let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
             let backend = DockerBackend::create(
@@ -468,15 +488,7 @@ pub async fn qualify(outage: bool) -> Result<()> {
                 Arc::new(NoDisasterAuthority),
             )
             .await?;
-            let fault = Arc::new(LostReply {
-                backend: backend.clone(),
-                lose: AtomicBool::new(false),
-                hide: AtomicBool::new(false),
-                original: Mutex::new(None),
-                submissions: AtomicUsize::new(0),
-                hidden_lookups: AtomicUsize::new(0),
-                latest: Mutex::new(None),
-            });
+            let fault = Arc::new(LostReply::new(backend.clone()));
             let controller = ExecutionController::create(
                 domain.clone(),
                 ExecutionControllerOptions {
@@ -573,9 +585,10 @@ pub async fn qualify(outage: bool) -> Result<()> {
                     while managed_fixture::leader(&cluster.hosts,cluster.history).await?!=next {cellar::asyncrt::sleep(std::time::Duration::from_millis(10)).await;}
                     Ok::<_,anyhow::Error>(())
                 }).await??;
-                call(&cluster,&a,minimum,7,"Fence").await?;
+                call(&cluster,&a,minimum,7,"Continuity").await?;
                 let current=fault.latest.lock().unwrap().clone().context("successor Docker execution claim missing")?;
-                ensure!(current.history()==old.history() && current.sequence()>old.sequence());
+                ensure!(current.history()==old.history() && current.sequence()>old.sequence()
+                    && current.checkpoint().record==old.checkpoint().record);
                 let payload=serde_json::to_vec(&cellar_container::controller::Request{format:1,operation:cellar_container::Operation::ExecOutput.name().into(),
                     input:json!({"options":{"cmd":["/bin/sh","-c","printf stale >> /workspace/heartbeat"]},"max_bytes":4096})})?;
                 let operation=ExecutionOperation::new([209;16],ExecutionOperationKind::Execute,&payload,u64::try_from(cellar::asyncrt::wall_ms())?+5000)?;

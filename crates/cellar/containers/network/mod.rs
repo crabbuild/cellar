@@ -9,6 +9,7 @@ use cellar_egress::{control, docker_io::DockerIo, transport};
 use rand::RngCore;
 mod http;
 mod https;
+pub use https::Authority as EgressCertificateAuthority;
 
 pub(super) const MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 const RUN_LABEL: &str = "cellar.network.run";

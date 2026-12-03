@@ -104,7 +104,11 @@ impl Cluster {
     }
 
     async fn open(managed: bool) -> Result<Self> {
-        let count = VOTERS + usize::from(managed);
+        Self::open_with_standby(managed, managed).await
+    }
+
+    async fn open_with_standby(managed: bool, standby: bool) -> Result<Self> {
+        let count = VOTERS + usize::from(standby);
         let calls: Vec<_> = (0..count).map(|_| Arc::new(AtomicUsize::new(0))).collect();
         let definitions = calls
             .iter()
@@ -542,6 +546,113 @@ impl Cluster {
         }
         Ok(())
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn native_unmanaged_replacement_preflight_reads_the_existing_roster() -> Result<()> {
+    let cluster = Cluster::open_with_standby(false, true).await?;
+    let result = async {
+        let group = cluster.service(0)?.group(cluster.births[0].history)?;
+        let receipt = cluster.write(0, 1, 7).await?;
+        let before = group.quorum_membership(TIMEOUT).await?;
+        let route = before.root().route().clone();
+        let position = before.barrier();
+        let revision = before.membership().revision();
+        drop(before);
+        let standby = &cluster.peers[VOTERS];
+        let plan = RepairPlan {
+            id: ProposalId::new([94; 16])?,
+            policy_revision: 1,
+            expected_revision: revision,
+            obsolete: MemberId::new(3)?,
+            replacement: JoiningMember {
+                member: MemberId::new(4)?,
+                node: standby.node,
+                disk: standby.disk,
+            },
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        let observed = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "standby publication was not observed");
+            match group
+                .preflight_unmanaged_replacement(plan.clone(), remaining)
+                .await
+            {
+                Err(RuntimeError::NotReady) => tokio::time::sleep(Duration::from_millis(10)).await,
+                result => break result?,
+            }
+        };
+        let voters = cluster.peers[..VOTERS]
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| {
+                Ok((
+                    MemberId::new(index as u64 + 1)?,
+                    NodeIdentity {
+                        node: peer.node,
+                        disk: peer.disk,
+                        process: peer.process,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let actual_standby = cluster.service(VOTERS)?.observe_node(TIMEOUT).await?;
+        ensure!(observed.route == route && observed.plan == plan);
+        ensure!(observed.barrier.index >= position.index);
+        ensure!(observed.voters == voters && observed.learners.is_empty());
+        ensure!(observed.standby == actual_standby.node.identity);
+        ensure!(observed.standby_engine == actual_standby.node.storage_instance);
+        ensure!(observed.standby_revision > 0);
+        ensure!(actual_standby.registered_histories == 0 && actual_standby.node.groups == 0);
+
+        let stale = RepairPlan {
+            expected_revision: LogIndex::new(revision.get() + 1),
+            ..plan.clone()
+        };
+        ensure!(matches!(
+            group.preflight_unmanaged_replacement(stale, TIMEOUT).await,
+            Err(RuntimeError::StaleCompletion)
+        ));
+        let alias = RepairPlan {
+            replacement: JoiningMember {
+                node: cluster.peers[0].node,
+                disk: cluster.peers[0].disk,
+                ..plan.replacement.clone()
+            },
+            ..plan.clone()
+        };
+        ensure!(matches!(
+            group.preflight_unmanaged_replacement(alias, TIMEOUT).await,
+            Err(RuntimeError::Invalid(_))
+        ));
+        let wrong_disk = RepairPlan {
+            replacement: JoiningMember {
+                disk: DiskLineage::new([97; 16])?,
+                ..plan.replacement
+            },
+            ..plan
+        };
+        ensure!(matches!(
+            group
+                .preflight_unmanaged_replacement(wrong_disk, TIMEOUT)
+                .await,
+            Err(RuntimeError::Invalid(_))
+        ));
+        let after = group.quorum_membership(TIMEOUT).await?;
+        ensure!(
+            after.membership().revision() == revision
+                && after.membership().repair_status()?.is_none()
+        );
+        ensure!(
+            after.configuration().voters == vec![1, 2, 3]
+                && after.configuration().learners.is_empty()
+        );
+        ensure!(cluster.read(1, 0, &receipt).await?.result == 7i64.to_be_bytes());
+        Ok(())
+    }
+    .await;
+    result.and(cluster.close().await)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

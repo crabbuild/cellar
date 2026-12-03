@@ -97,9 +97,18 @@ pub async fn run<T>(io: T, config: Config) -> Result<()>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
+    run_with_inbound_fence(io, config, false).await
+}
+
+/// Start a helper whose application can be reached through loopback only.
+/// The provider uses this mode to keep its separately fenced port relay.
+pub async fn run_with_inbound_fence<T>(io: T, config: Config, isolate_inbound: bool) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
     config.validate()?;
     let listeners = Listener::bind(&config).await?;
-    let policy = Policy::new(config.clone());
+    let policy = Policy::new(config.clone(), isolate_inbound);
     // The control prelude is readiness: no application may start before these
     // listeners and the initial offline/online policy actually exist.
     policy.install(Vec::new()).await?;

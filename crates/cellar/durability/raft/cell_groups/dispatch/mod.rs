@@ -5,6 +5,7 @@
 
 mod accepted_apply;
 mod binding_recovery;
+pub(crate) use binding_recovery::BindingRetirement;
 pub(in crate::raft::cell_groups) mod mutation_route;
 pub(crate) use mutation_route::MutationRouting;
 pub(super) use mutation_route::MutationSelectionError;
@@ -93,10 +94,10 @@ pub enum CellDispatchError {
 }
 
 impl CellDispatchError {
-    /// A typed outcome from local execution or an authenticated remote reply.
-    /// Inspect `CellCommandError::ambiguous` and preserve the command ID after
-    /// an unknown outcome. `CommandFailure::Interrupted` reports an exact
-    /// partial commitment.
+    /// A typed application or readiness refusal from local execution or an
+    /// authenticated remote reply, including local non-submission. This does
+    /// not resolve a command error's ambiguity: callers
+    /// must inspect `CellCommandError::ambiguous` and preserve its command ID.
     pub fn refusal(&self) -> Option<&cellar_logic::consensus::CommandFailure> {
         match self {
             Self::Runtime(RuntimeError::NotReady)
@@ -132,6 +133,7 @@ pub struct CellGroupDispatcher {
     keys: VersionKeys,
     domain: DomainToken,
     limits: CellDispatchLimits,
+    max_unfinished_invocations: usize,
     budget: Arc<Budget>,
     routes: Arc<crate::raft::catalog::RouteCache>,
     s3: Option<super::controller::S3Client>,
@@ -239,6 +241,7 @@ impl CellGroupDispatcher {
             keys,
             domain,
             limits,
+            max_unfinished_invocations: 1_000_000,
             budget,
             s3: None,
             bindings: Arc::default(),
@@ -255,6 +258,11 @@ impl CellGroupDispatcher {
                 .map_err(CellDispatchError::Runtime)?,
         );
         Ok(self)
+    }
+
+    pub(in crate::raft) fn with_effect_row_limit(mut self, max: u32) -> Self {
+        self.max_unfinished_invocations = max as usize;
+        self
     }
 
     pub(crate) fn effect_binding(

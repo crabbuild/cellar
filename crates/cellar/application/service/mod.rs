@@ -12,6 +12,7 @@ mod persistent;
 pub(in crate::application) mod shared;
 pub(crate) use persistent::{HttpHandler, Persistent};
 
+pub(crate) const MAX_DEPLOYED_ROUTE_BYTES: usize = 64 * 1024;
 pub(crate) const ENV_SERVICE_MARKER: &str = "__cellar$loaderSvc";
 const DENIED: &str = "This worker is not permitted to access the internet via global functions like fetch(). It must use capabilities (such as bindings in 'env') to talk to the outside world.";
 
@@ -43,6 +44,24 @@ impl Fetcher {
     /// callback may become the authority of a later container request.
     pub(crate) fn persistent(&self, context: &Context) -> Result<Persistent> {
         Persistent::capture(self, context)
+    }
+
+    pub(in crate::application) fn deployed_route(
+        &self,
+        context: &Context,
+    ) -> Result<(crate::generation::GenerationId, LoaderEnvRoute)> {
+        self.check_context(context)?;
+        context.container_provider_authority()?.check(context)?;
+        anyhow::ensure!(
+            self.loaded.is_none(),
+            "persistent container routes require a deployed Worker"
+        );
+        anyhow::ensure!(
+            self.generation != 0 && self.generation == context.service_generation()?,
+            "persistent container routes require the current explicit deployment generation"
+        );
+        let mut remaining = MAX_DEPLOYED_ROUTE_BYTES;
+        Ok((self.generation, self.route(&mut remaining)?))
     }
 
     pub(crate) fn from_route(

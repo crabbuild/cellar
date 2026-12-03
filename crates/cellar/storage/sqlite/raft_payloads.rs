@@ -166,7 +166,7 @@ fn exists(connection: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
-pub(crate) fn retire(connection: &Connection, command: CommandId) -> Result<()> {
+pub(crate) fn retire(connection: &Connection, parent: CommandId) -> Result<()> {
     as_framework_sql(|| {
         ensure!(
             !connection.is_autocommit(),
@@ -176,13 +176,13 @@ pub(crate) fn retire(connection: &Connection, command: CommandId) -> Result<()> 
             return Ok(());
         }
         if exists(connection, "__sys_raft_binding_intents")? {
-            let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND phase!=3)", rusqlite::params![command.client.bytes().as_slice(), command.sequence().to_be_bytes().as_slice()], |row| row.get(0))?;
+            let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND phase!=3)", rusqlite::params![parent.client.bytes().as_slice(), parent.sequence().to_be_bytes().as_slice()], |row| row.get(0))?;
             ensure!(
                 !pending,
                 cellar_logic::consensus::CommandFailure::Unavailable
             );
         }
-        connection.execute("UPDATE __sys_raft_payload_dependencies SET retired=1 WHERE parent_client=?1 AND parent_sequence=?2", rusqlite::params![command.client.bytes().as_slice(), command.sequence().to_be_bytes().as_slice()])?;
+        connection.execute("UPDATE __sys_raft_payload_dependencies SET retired=1 WHERE parent_client=?1 AND parent_sequence=?2", rusqlite::params![parent.client.bytes().as_slice(), parent.sequence().to_be_bytes().as_slice()])?;
         Ok(())
     })
 }

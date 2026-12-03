@@ -35,17 +35,7 @@ pub(super) fn open(
     id: u64,
     operation: BoxFuture<'static, std::result::Result<host::SocketInfo, String>>,
 ) -> Result<Opening> {
-    let authority = context
-        .raft_storage
-        .as_ref()
-        .ok_or(CommandFailure::UnsupportedCapability)?;
-    crate::storage::own_raft_resource(
-        authority,
-        Box::new(Owned {
-            service: service.clone(),
-            id,
-        }),
-    )?;
+    own(context, service, id)?;
     let opening = dispatch(context, true, CancellationToken::new(), async move {
         operation.await.map_err(anyhow::Error::msg)
     })?;
@@ -57,6 +47,20 @@ pub(super) fn open(
     }
     .boxed()
     .shared())
+}
+
+pub(super) fn own(context: &Context, service: &Arc<host::TcpService>, id: u64) -> Result<()> {
+    let authority = context
+        .raft_storage
+        .as_ref()
+        .ok_or(CommandFailure::UnsupportedCapability)?;
+    crate::storage::own_raft_resource(
+        authority,
+        Box::new(Owned {
+            service: service.clone(),
+            id,
+        }),
+    )
 }
 
 /// One socket operation as owned I/O of the invocation. A send keeps its call
@@ -87,7 +91,7 @@ pub(super) fn schedule<T: Send + 'static>(
 /// Schedule `future` after the invocation's source proof, within its original
 /// deadline. Sends need a proven checkpoint of the preceding writes; reads may
 /// reuse an unchanged proof.
-fn dispatch<T: Send + 'static>(
+pub(in crate::application) fn dispatch<T: Send + 'static>(
     context: &Context,
     send: bool,
     abandoned: CancellationToken,
@@ -100,14 +104,14 @@ fn dispatch<T: Send + 'static>(
     dispatch.binding_source()?;
     let action = move |remaining: Duration| async move {
         crate::asyncrt::select_biased! { "an abandoned read ends before it takes bytes";
-            _ = abandoned.cancelled() => Err(anyhow!("TCP operation was cancelled")),
+            _ = abandoned.cancelled() => Err(anyhow!("invocation transport operation was cancelled")),
             result = crate::asyncrt::timeout(remaining, future) => {
                 result.map_err(|_| RuntimeError::DeadlineExceeded)?
             },
         }
     };
     let call = if send {
-        dispatch.schedule_effect(action)
+        dispatch.try_schedule_effect(action)?
     } else {
         dispatch.schedule_read(action)
     };

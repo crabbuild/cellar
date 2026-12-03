@@ -4,16 +4,15 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current CG-17 handoff at main `da9e084a6`
+## Current CG-17 handoff through main `f10a22fbf940`
 
 Written on 2026-12-02 for the next session. Next focus: finish CG-17, then
 CG-13, CG-15 and CG-16.
 
-- No CG pull request is open, and no worker is running.
-- The lab lock is free.
-- The runner's lab VM is stopped, with its disk and Docker build cache kept.
-- Main CI for `da9e084a6` was still queued at handoff. #271 merged while its
-  pull-request checks were pending, so check main CI first.
+- The invocation-port campaign stopped its lab VM and released its lock. The
+  VM's disk and Docker build cache were kept.
+- Main CI for `4ce2ba59d` was queued or pending at this checkpoint. #271 also
+  merged while its pull-request checks were pending.
 - CG-17 accepts **0/32** formal cases. The runs below are implementation
   evidence, not acceptance.
 
@@ -28,7 +27,11 @@ Merged since the [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2
 - Container:
   - interactive exec (#253);
   - ports (#264);
-  - the port-session design (#266).
+  - the port-session design (#266);
+  - the generation and term fence split, leased relay sessions, and the shared
+    `Port::upgrade_websocket` path (#273);
+  - the proposed [provider-volume recovery design](provider-volume-recovery.md)
+    (#273).
 - Language adapters:
   - the design (#254);
   - JavaScript WebSockets (#265);
@@ -37,7 +40,9 @@ Merged since the [2026-12-01 audit](remaining-work.md#audit-on-main-4135487d6--2
   - increment 2 (#259, #262);
   - increment 3, the Docker platform, with `minimum_durability` on
     `RaftFleetNamespace` (#271).
-- The unfinished-invocation design (#267) and its decisions (#268).
+- The unfinished-invocation design (#267), its decisions (#268), and retrying
+  dependent calls with their original identity (#273).
+- Joined managed-stop ownership and gate diagnostics (#274).
 - CI and test budget fixes (#260, #261).
 
 ### Read first
@@ -69,10 +74,22 @@ These sources are canonical. This handoff does not repeat them.
 ### Current audit
 
 The [remaining-work audit](remaining-work.md) reflects the adapter and runner
-updates through main `c8eaf3af2`. The local `codex/cg17-atomic-kv-expiry`
-worktree is superseded by main.
+updates through main `f10a22fbf940`, which joined managed-stop work and added
+gate diagnostics. A fast-forward-only pull confirmed this worktree already
+includes that revision. Main supersedes the local
+`codex/cg17-atomic-kv-expiry` worktree.
 
-### Local implementation checkpoint
+#273 delivered port-session increments 1–3, the first unfinished-invocation
+increment and the provider-volume design proposal. #274 joined managed-stop
+work in the host. The language lifecycle increment can exercise that path
+with guest invocations in flight. The [remaining sequence](#remaining-work-in-the-users-order)
+tracks the changes in this worktree and their open qualification.
+
+Main `6b3c200b3` adds the bounded TLA+ models in [qualification](qualification.md#bounded-tla-model-checking).
+The branch includes that revision. The Docker minority probe retains its
+earlier pinned source `35ce038d9`.
+
+### Evidence from the #273 branch
 
 - Docker term fencing passed the native exec fixture in both image modes and
   both durability minima. The standalone physical test passed after correcting
@@ -87,6 +104,114 @@ worktree is superseded by main.
   remains 0/32. The original deadlines and P0 RustFS gate requirements remain
   in force.
 
+### Docker reruns after #273 merged
+
+On `4ce2ba59d` with the RustFS fixture wiring in this follow-up, the standalone
+Docker backend test passed in 7.6 s. The exec-session test passed all four
+configurations in 92.8 s, and the port-session test passed all four in 77.3 s.
+Both RF3 tests used a host-native process with the in-memory object store and a
+real Docker Engine. The fixture stopped a voter node in process. This run
+keeps the formal CG-17 count at 0/32.
+
+The `native-docker-sessions` campaign at `b34cc72e2` passed both real RustFS
+tests and all eight configurations on `cellar-multi-raft-p`. The exec fixture
+took 115.8 s and the port fixture took 124.0 s. The run record and original
+logs are retained outside the repository under `cg17-sessions.7oMFab/evidence`.
+
+### Invocation-scoped port follow-up
+
+The current worktree adds `Port::connect` and `Port::connect_websocket` over
+the claim-bound provider relay. It checks TCP connect acknowledgement, orders
+provider writes under the invocation's source proof and closes the transport
+with that invocation. The pinned Docker scaffold returned a response after
+the client half-closed its TCP write side. All 66 `cellar-container` library
+tests passed and the native Docker exec fixture passed all four configurations.
+The first port-fixture run hit the invocation deadline in all four
+configurations, after both TCP opening receipts settled. The fixture now
+checks read EOF and explicitly closes the half-open socket. The native rerun
+passed all four configurations in 83.8 s, including the polled WebSocket
+exchange and refusal when a later invocation tried to reuse either handle.
+Both native fixtures used the in-memory object store and a real Docker
+Engine.
+
+The `native-docker-sessions` campaign on `eb69666a4` passed both real RustFS
+fixtures and all eight configurations. The exec case took 98.7 s and the port
+case took 90.4 s. The run record, native logs and original RustFS output are
+retained under `cg17-invocation-ports.kE4WzN` on the workspace volume. The
+campaign used one host-native process for three voters. The full lease and
+owner lifecycle, independent-voter failure and formal acceptance gates remain
+open.
+
+### Outbound interception checkpoint
+
+The SDK now stages a deployed service route and canonical target in the
+shared cell image under the binding's exact execution claim. The adapter can
+reserve the original `Configure` receipt before provider entry. The SDK proves
+the staged row and business writes together and rechecks the current term,
+group and binding around installation. The leader-side callback accepts an
+opaque capability issued to the trusted adapter. It checks the replicated rule
+and proves the source at the namespace minimum before service I/O. The
+controller bridge now admits a distinct receipt-free call after `Configure`,
+under the exact claim. Its mailbox carries bounded HTTP requests and replies.
+The helper can clear its targets after an acknowledged empty revision, keeping
+the namespace available for successor rules. All 37 `cellar-egress` library
+tests passed at the mailbox checkpoint and all 38 passed after adding provider
+network isolation. The Docker backend now has opt-in helper, proxy and CA
+custody, with native and RustFS RF3 fixtures for the HTTP and HTTPS paths. The
+native RF3 executable built after rebuilding Cellar's incremental state
+following a pinned compiler panic. All 68 `cellar-container` library tests
+passed.
+
+With pinned helper and curl images, the real Docker RF3 interception fixture
+passed all four configurations with the in-memory object store in 67.21 s and
+all four with real RustFS in 106.35 s. Each test covered both image modes and
+both namespace durability minima. It checked HTTP and trusted HTTPS before
+and after leader transfer, refusal of the old rule and successful successor
+installation. The voters ran in one host process. The lab stopped the backend
+and VM and released its lock. The original logs, executable and helper source
+hashes and run record are in `cg17-outbound-callback.mahwc1mf` on the workspace
+volume. This is scoped development evidence. Independent failure, broader
+public-path coverage and formal acceptance remain open.
+
+The Docker operation journal now records whether an outbound `Configure` can
+have reached the helper. Reopen durably refuses the original operation if its
+entry marker is still present. An operation whose entry was admitted retains
+its pending outcome until authority can reconcile it. The focused reopened
+journal and callback receipt gate tests passed. A live provider also seals the
+original operation when its policy or resource inspection fails before the
+helper entry barrier. The new component case checks a failed Engine inspection,
+exact replay and the independent pending receipt. It still needs its Rust run.
+The standalone Docker owner-kill case kills a
+separate process that holds the controller and backend journals. It withholds
+the provider response after the backend commits it and checks that the
+controller still lists the original operation as pending before the kill.
+The exact Engine process must survive the owner kill. Backend reopen joins
+it, controller reopen settles the original receipt, and replay returns its
+exact bytes without a second file mutation. The revised case still needs
+its Rust check and isolated Docker run.
+
+The [volume recovery design](provider-volume-recovery.md#transferring-the-retention-hold)
+now specifies when the provider can release an upload hold to the archive
+owner, how an original operation survives a term change or lost reply, and how
+the replacement provider proves installation before exposing the fresh mount.
+
+The seven focused library tests passed. They cover the route budget,
+replacement and stale-claim pruning, transaction rollback, guest SQL refusal,
+retained execution claims and the Fleet deployment route's existing epoch
+gate. The native RF3 refusal fixture also passed in both image modes and
+both namespace minima. Adapters without interception authority refused before
+provider preparation, and application writes still committed.
+
+The native RF3 callback smoke passed in 33.64 s on the Docker test executable
+above, across both image modes and both namespace minima. A fixture adapter
+installed the rule and delivered buffered requests to a deployed service.
+The test checks a wrong hostname, two identical
+requests that each reached the service, refusal of a superseded rule, refusal
+of the old term after leader transfer, and delivery after reinstalling on the
+successor. The run used one process for three voters and an in-memory object
+store. Its original log is under `cg17-outbound-callback.mahwc1mf` on the
+workspace volume.
+
 ### Evidence still owed on merged work
 
 Never push to a merged branch. This has happened twice already: #267's
@@ -94,17 +219,11 @@ decisions needed #268, and #269 received a stray commit after it merged.
 Record post-merge evidence in a follow-up PR from a fresh branch off main.
 
 1. **#271, runner increment 3.**
-   - The Docker image build stopped at step 9 of 10.
-   - The 16-execution Docker SQL `retry` campaign never ran.
-   - [Development status](primitive-runner.md#development-status) still
-     describes increment 2.
-   - Reuse Colima profile `cellar-multi-raft-p`, with `COLIMA_HOME` set to
-     `/Volumes/Workspace/crabbuild-target/crun/c`. It is stopped, and its build
-     cache is kept.
-   - To do: build the image, run the campaign and `check-run`, then record the
-     status and a progress checkpoint.
-   - The runner design names two blockers to reliable Docker passes:
-     unfinished invocations, and startup refusals under load.
+   - The original image build stopped at step 9 of 10. The follow-up at
+     `8c0b576d3` built the image and passed all 16 SQL `retry` configurations.
+     See the [runner checkpoint](#runner-verification-checkpoint).
+   - Repeat the slice on current source after integrating the receipt owner.
+     The `leader` scenario still needs standby slots and a physical driver.
 2. **#270, TCP sockets.**
    - Before main was merged into its branch, `3a79010a5` passed native RF3 4/4
      and the RustFS campaign 4/4.
@@ -125,8 +244,207 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
      Owner partitions and independent voter processes are unqualified.
    - Assets: ownership units, and direct native and Axum Assets ingress.
    - The RustFS variant of the critical-section and HTML test.
-   - Container session runs need independent voters, a real SIGKILL and
-     RustFS.
+   - The container session lifecycle still needs independent voters and a real
+     SIGKILL. The scoped in-process RustFS rerun is recorded above.
+
+### Unfinished invocation checkpoint
+
+The worktree adds a receipt owner state and a pinned invocation deadline. The
+committed effect summary tracks unfinished receipts, and the shared effect owner
+settles the original receipt once the deadline passes and its journaled children
+settle. The command and receipt paths expose a typed `Interrupted` result
+after proving the settled row at the required durability. Shared class digests
+bind the receipt schema cutover. The library and native RF3 test target
+type-checked. Owning tests and the retained and live binding recovery fixtures
+cover the new outcome, including the parent of a committed EventStream Ack.
+The native retained named-binding recovery fixture passed both image modes
+and both required durability minima in 151.09 s. The live materialized Quorum
+fixture passed in 15.79 s. Both used one process for the three RF3 voters.
+The retained fixture also passed all four real RustFS configurations in
+215.58 s, with three voters in one process. The original logs and RustFS run
+record are in `cg17-invocations.qg3t68` on the workspace volume. The Rust
+ledger producer passed the independent verifier. The focused nextest run had
+22 passes and two failed fixtures. The S3 EventStream Ack fixture failed its
+live materialized configuration at catalog archive activation, where all three
+voters reported no ready leader before the deadline. Its other three
+configurations passed. The SQL recovery fixture reached settlement but still
+expected an ambiguous retry in all eight profiles. It now checks the typed
+`Interrupted` result from both receipt lookup and resend and keeps its
+independent SQL row and callback counts. The corrected SQL fixture passed all
+eight configurations in 243.78 s. The separate S3 EventStream Ack rerun passed
+all four configurations in 86.15 s. Both reruns used three voters in one
+process and the in-memory object store. `corrected-sql-and-ack.json` binds the
+results and their logs. The original failures remain in `nextest-retry.log`.
+
+The published cell summary now separates unresolved child intents, which block
+parking, from unfinished parents, which contribute a wake deadline. Receipt
+lookup and re-execution can resolve an earlier ambiguous result using a
+definite `Interrupted` proof for the original command ID. Dependent retries
+also handle a forwarded `NotLeader` as retryable and preserve a definite
+pre-entry origin refusal. The same-identity fault cases, park and wake with
+RustFS, and the `leader` runner scenario still need evidence. The first
+checkpoint now reserves a receipt slot and the private owner's client slot.
+Dependent recovery also reserves room for the source claim, settlement and
+confirmation. A failed target attempt retains the original claim receipt and
+its durability proof requirement for the next turn. The host library and
+native RF3 test target type-checked with the source-side changes. The target
+can prove an existing terminal receipt with a private linearizable read and
+archive coverage at the S3 minimum. A seal for an untouched sequence may
+still need two ordinary receipts, and recovery must fit the byte quota. The
+four focused source claim and recovery tests passed, along with ten retention
+tests and three owner-capacity tests. The target read and wire rejection tests
+are queued.
+
+The sealed target receipt now retains the exact source claim digest. The
+target writer and its quorum read refuse a different claim while the seal
+is retained. The source only advances a destination sequence from its exact
+predecessor and verifies that the selected intent still owns the busy lane.
+The current source still publishes that sequence during preparation. Named
+binding commands use private host and peer purposes at target admission.
+Ordinary command and Event entry refuse a binding client identity, and the
+authorized immutable receipt path is still available. A private target command
+can now allocate a tentative child receipt and any new client row in the same
+transaction as its own proof receipt. The fixed-width terminal transition has
+an owning storage oracle at the receipt, client and page caps. Production
+binding traffic still needs a live source prepare proof, a durable source arm
+and a dedicated target proposal that can publish the terminal transition
+without another receipt.
+
+### Language adapter bindings and services checkpoint
+
+JavaScript and Python now accept a stateless Raft service declaration through
+`Source::raft_primitives()`. Their composed Registries use the existing
+SQL, KV, Queue and cron adapters with configured namespaces. The shared
+language binding fixture now provisions the guest, SQL, KV, Queue and cron in
+separate RF3 groups. The V8, Node and CPython cases exercise buffered and
+streamed child fetch, binding mutations and forwarded Queue delivery across a
+guest-group leader transfer. The cron oracle checks the completed occurrence
+and its guest-written KV value through different voters. The
+`javascript-bindings` and `python-bindings` suites select the real RustFS cases.
+The typed RPC fixtures use the existing generated Counter clients and provider
+registrations. They exercise exact i64 values, replay and conflict behavior at
+the new leader, and an independent read. `javascript-typed-rpc` and
+`python-typed-rpc` select those real RustFS cases. The V8, Node and CPython
+library feature checks and the typed RPC target check passed. The three typed
+RPC fixtures also passed all twelve native configurations, with three voters
+in one process and the in-memory object store. The first binding runs exposed
+insufficient KV wire, decode and retained metadata budgets in the fixture.
+In the corrected five-namespace run, V8 reached the Queue delivery oracle
+in all four native configurations and recorded zero deliveries. Node and
+CPython reached the same failure in three configurations each. Their extent/S3
+profiles returned a handler error on the write and state read, respectively.
+The fixture now captures a broker peek on delivery failure to distinguish
+visible, leased and missing messages, and supports callback tracing. The
+original runs and rebuilt native results are retained in
+`cg17-invocations.qg3t68` on the workspace volume. The JavaScript and Python
+binding targets type-checked with their failure diagnostics. Rebuilt V8 and
+Node tests each failed all four profiles. Six profiles traced three broker
+callbacks and later had no message in the broker and no matching SQL delivery.
+V8 extent/S3 instead returned HTTP 500 on the state read. Node materialized
+Quorum failed during node startup. This narrows the repeated delivery failure
+to the callback and settlement sequence. A subsequent V8 trace follows the
+original callback's SQL child through source proof and target resolution to
+an immediate submission error. The ordinary route rejects timeouts over one
+minute, while the default durable callback can have five minutes remaining.
+In the old executable, the debugger observed a 296-second KV binding window
+at the routing layer's 60-second rejection branch. The follow-up caps the
+child's original dispatch window before resolution or submission. The binding
+fixture passed on CPython in all four image and minimum profiles in one RF3
+process after the change. The first JavaScript rerun hit a compiler incremental
+fingerprint failure during the build. The inventory and verifier
+now plan 1,184 language cells, 592 per language, using guest-facing SDK symbols
+and hashed language SDK sources. The full listed matrix has 6,056 required
+cells across 2,920 executions. Deploying the language packages and producing
+their ledgers remain open.
+
+Follower-routed adapter admission now preserves a typed overload through
+the command wire. An overloaded command keeps its unknown mutation outcome,
+including after earlier checkpoints. The V8 fixture passed with the guest
+permits held across the follower route and verified joined close. The standalone
+[guest storage packages](../../../../examples/primitive-guest-storage/README.md)
+exercise two independently named cells, application operation-ID replay, and
+leader transfer through a shared RF3 fixture. JavaScript type checking and
+local behavior smokes passed for Node and bundled V8. The shared JavaScript
+fixture type-checked with both features. The CPython package passed a local SDK
+smoke using a stubbed host backed by SQLite. The runner can stage the Node
+archive from the committed application and runtime SDK. The verifier checks
+the archive contents against the verified source and requires a separate voter
+executable. The standalone Node voter and unmanaged provision mode type-checked.
+The Docker runner can build the verified Node package into its diagnostic image,
+start three native voters with the read-only package and drive the ordinary
+guest API over HTTP. The scripted checks cover independent cells, exact replay
+and conflicting reuse. The CPython RF3 storage target type-checked. The physical
+Node diagnostic, guest RF3 storage runs and V8 and CPython Docker staging remain
+open.
+
+### Runner verification checkpoint
+
+Assembled reports bind and replay the raw Docker journal as part of final
+verification. The verifier checks the observed process and provider faults
+and rejects a missing or altered journal. The image manifest is compared with
+the committed Git archive of the named source revision, so generated local
+guest bundles cannot change the source hash.
+
+The Docker SQL `retry` campaign at `8c0b576d3` passed 16/16 executions and
+48/48 `check-run` cells with independent voter containers and real RustFS.
+It covered managed and unmanaged namespaces, materialized and extent images,
+Quorum and S3 minima and both occupancies. Each execution exercised SDK,
+native and Axum ingress across two groups. The total execution time was about
+34 minutes. There were no retained startup restarts. The assembled report
+has diagnostic status, and the formal CG-17 count remains 0/32. The recorded
+image predates the receipt capacity follow-ups. The pilot, full report, build
+output and journals are under `cg17-sql-docker.3etAGTiP` on the workspace
+volume. Colima `cellar-multi-raft-p` stopped and released the lab lock.
+
+The Docker launcher now records a fourth, stopped standby. The lab smoke
+used the pinned `8c0b576d3` image and verified one CPU, 3 GiB with swap
+disabled, a clean measurement exit and a later daemon start on the same
+container. The daemon reached its configuration check with an empty disk.
+The smoke used no Raft group. The record and ordered Docker journal are under
+`cg17-standby.zncm9tkm` on the workspace volume. The verifier requires the
+replacement standby's labelled start after the follower has caught up. The
+SQL minority probe now drives the leadership handoff, process kill and network
+partition, then checks all three public paths for refusal and unchanged state
+after catch-up and retained restart. The managed replacement probe qualifies
+the measured standby and replaces the reconnected follower through the
+public fleet APIs. It restarts and requalifies the killed voter after the
+first stable roster changes, so settlement can observe that retained seed
+owner. Neither probe emits an acceptance marker. The managed movement still
+needs its physical run. The public unmanaged replacement preflight reads the
+current quorum roster, checks the requested membership revision and validates
+the standby against the selected route. Durable standby admission, seeding,
+catch-up, promotion and retained restart remain open.
+
+The SQL probe reopens the actual returned primary bookmark through a
+different voter and checks it again after catch-up and retained restart.
+With occupancy two it compares the original database with an independently
+enrolled neighbor. The runner can also provision a KV namespace and run the
+`kv-public-binding` diagnostic. It checks SDK, native and Axum operations,
+including pagination, metadata, a streamed value over 1 MiB and the declared
+TTL window. The diagnostic checks are excluded from acceptance assembly.
+The focused planning and verifier tests passed. The native probe target and
+coverage binary type-checked. The SQL and KV runtime results are still due.
+The KV revision fixture seeds both namespaces through public `Namespace`
+writes and independently checks their bytes after accepted and refused
+operator edits, leader transfer, and retained restart. It keeps the existing
+request deadline and still needs its runtime result.
+A separate native fixture pins the node wall clocks around a committed relative
+TTL. It reads point values, metadata, bulk values and listing one millisecond
+before expiry and at expiry, with a persistent control in each namespace.
+The new fixture still needs its runtime run.
+
+The held-child Docker pilot at `bfb95113b` observed a genuine leader SIGKILL.
+The original SDK request stayed unresolved, and a detached voter self-fenced
+when the RustFS-backed node lease expired. The pinned SQL minority probes at
+`35ce038d9` also failed. The managed probe exposed a native write deadline
+reported as a SQL refusal because shared ingress retains the typed dispatch
+error behind an `Arc`. The example now preserves the unresolved result for
+that type. The Docker runner uses an internal RustFS bridge alongside the
+execution bridge, and the fault verifier identifies the execution bridge
+before accepting network events. Physical reruns with the corrected topology
+and current example remain due. The runner exposes `sql-minority` with three
+voters and `sql-managed-replacement` with a measured fourth slot. These
+diagnostics preserve the journals outside the acceptance report.
 
 ### Remaining work, in the user's order
 
@@ -134,32 +452,55 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
 
 1. Container port sessions, in the order of their
    [increments](container-port-sessions.md#increments):
-   1. Qualify the D1 generation and term fencing split. The Docker backend
-      and #253's RF3 oracles now distinguish term changes from deletion.
-   2. Qualify provider-side leased relay sessions, including bounded custody
-      after the original WebSocket upgrade deadline.
-   3. Qualify the shared `Port::upgrade_websocket` adapter and its existing
-      WebSocket owner path.
-   4. Invocation-scoped `Port::connect` and `connect_websocket`.
+   - Use the generation and term split, leased relays and long-lived
+     `Port::upgrade_websocket` from #273. The in-process native and real
+     RustFS reruns passed. Qualify the full lease and owner lifecycle with
+     RustFS, independent voters and a real SIGKILL.
+   - The local increment 4 implements invocation-scoped `Port::connect` and
+     `connect_websocket` over a claim-bound relay. The native and real RustFS
+     RF3 fixtures passed both image modes and both durability minima at
+     `eb69666a4`. Integrate this follow-up and run the remaining acceptance
+     oracles.
 
    After them:
    - [container sessions](container-sessions.md#increments) increment 3,
-     outbound interception;
-   - review and implement the proposed [provider-volume recovery design](provider-volume-recovery.md).
+     outbound interception. The local opt-in Docker implementation passed
+     scoped native and RustFS RF3 development runs with the pinned helper and
+     curl images, including the per-run CA and term change. Integration and
+     the formal public-path gates remain open.
+     The RF3 fixtures take `CELLAR_DOCKER_BACKEND_SOCKET`,
+     `CELLAR_EGRESS_ENGINE_IMAGE` and `CELLAR_DOCKER_OUTBOUND_APP_IMAGE`.
+     The application image must provide `/bin/sleep`, `/bin/sh` and
+     `/usr/bin/curl`.
+   - The [provider-volume recovery design](provider-volume-recovery.md) now
+     specifies exclusive capture, archive retention and a durable install
+     bound to the actual replacement mount. Implementation and recovery
+     qualification remain in its delivery sequence.
 2. Unfinished invocations, in the order of their
    [increments](unfinished-invocations.md#increments):
-   1. Qualify dependent calls retrying their original identity. The retry
-      increment leaves the existing receipt format intact.
-   2. The owner. This is a hard cutover of the receipt schema.
-   3. The public `CommandFailure::Interrupted` outcome.
+   1. Qualify the original-identity retries merged in #273. Inject both a
+      lost reply after the child commits and a target leader move before
+      commit. Independently verify a single child mutation in each case.
+   2. Finish validating the local durable receipt owner and its receipt
+      schema cutover.
+   3. Validate the local public `CommandFailure::Interrupted` result through
+      retry and receipt lookup, including the namespace durability proof.
 
-   Increments 2 and 3 may land together. This work unblocks reliable runner
-   runs.
+   Integrate increments 2 and 3 together. Repeat the 16-execution Docker
+   SQL `retry` campaign from the integrated source, then verify the settlement
+   oracle under `leader` and run `check-run` on both ledgers.
 3. Language adapters, from their [increments](language-adapters.md#increments):
-   - 4, bindings, RPC and services;
-   - 5, lifecycle;
-   - 6, coverage and the runner, with the user's hybrid of 1,184 cells.
-4. Auxiliary:
+   - 4. Run and finish the binding, child fetch, forwarded cron and typed RPC
+     fixtures for V8, Node and CPython, in both image modes and both minima.
+   - 5. Return a typed overload result from JavaScript and exercise the
+     guest lifecycle over main's joined-stop path. Cover expiry, cancellation,
+     capacity, leader loss and shutdown, and measure guest parks and resumes.
+   - 6. Build the language application and driver packages and run the
+     1,184-cell hybrid now scheduled by the inventory. It requires the full
+     applicable matrix for WebSockets, cell storage, alarms and filesystem,
+     and `retry`, `leader` and `shutdown` for the forwarded bindings.
+
+**Auxiliary follow-ups** in the broader CG-17 backlog:
    - SSE and other long-lived streams, as a follow-up. Today, streamed
      responses drain before the receipt.
    - Review the proposed [facet image layout](facets.md). Facets keep refusing
@@ -178,6 +519,12 @@ Record post-merge evidence in a follow-up PR from a fresh branch off main.
   On `8f3913515`, the traced EventStream and original Axum SQL tests passed
   again under ambient load and bounded disk-sync contention. All three
   intermittent failures remain open.
+  For EventStream, run `fresh_catalog_activation_joins_enrollment_without_ingress_command`
+  with `RUST_LOG=cellar::raft::enrollment_timing=trace`. The diagnostic joins
+  ingress polling, metadata admission, SQL lane acquisition, controller entry,
+  group and member selection, and the return of history by creation ID.
+  The original catalog and broker enrollment use Quorum. Preserve the
+  three-second deadline while comparing those phases with the failing gate.
 - The managed stop reporter seals its queue and joins admitted work before
   the Node closes Raft. The cancelled join waiter, retained-boot, directory
   shutdown, pending SQL proposal and signed maintenance tests passed.
@@ -711,15 +1058,14 @@ durability minima.
     re-add the PR's suite to the keep-going, test-profile and show-output
     tuples and to the campaign loops.
 
-### Suggested first wave
+### Next P0 work
 
-1. Check main CI for `da9e084a6`, then refresh the audit rows.
-2. Start three workers:
-   - runner increment 3's Docker campaign, its evidence and the design status,
-     which holds the lab;
-   - unfinished invocations increment 1;
-   - container port sessions increment 1, the fencing split.
-3. Once the lab frees, run the evidence follow-ups for #270 and #269.
+Follow the [remaining public-adapter sequence](#remaining-work-in-the-users-order).
+The receipt owner and public interruption result are prerequisites for the
+Docker SQL campaign. Use its verified ledgers before expanding to the language
+runner campaign. Run deadline-bound RF3, Docker and RustFS qualification
+serially under the shared lab lock, and record formal acceptance when the
+corresponding case oracles pass.
 
 ### Suggested Claude Code skills
 

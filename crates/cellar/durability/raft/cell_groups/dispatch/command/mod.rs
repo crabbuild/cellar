@@ -38,21 +38,12 @@ pub struct CellCommandError {
     /// that stage before enqueue, an exact seal retires that preparation, or
     /// the destination's authenticated reply rejects that attempt. A cell RPC
     /// sealed after committing a root checkpoint stays ambiguous, because that
-    /// checkpoint and its child calls outlive the seal. Retry ambiguous
-    /// outcomes with the same identity. An interruption is definitive and
-    /// reports the number of committed checkpoints that remain in effect.
+    /// checkpoint and its child calls outlive the seal. A definite
+    /// `CommandFailure::Interrupted` reports committed checkpoints and a
+    /// final transaction that cannot commit. Other definite errors report
+    /// non-commit. Retry an ambiguous error with the same command identity.
     pub ambiguous: bool,
     pub cause: Box<CellDispatchError>,
-}
-
-impl CellCommandError {
-    pub(crate) fn was_interrupted(&self) -> bool {
-        !self.ambiguous
-            && matches!(
-                self.cause.refusal(),
-                Some(CommandFailure::Interrupted { command, .. }) if *command == self.command
-            )
-    }
 }
 
 impl fmt::Display for CellCommandError {
@@ -66,6 +57,14 @@ impl fmt::Display for CellCommandError {
 }
 
 impl std::error::Error for CellCommandError {}
+
+impl CellCommandError {
+    pub(crate) fn proves_interruption(&self, original: CommandId) -> bool {
+        !self.ambiguous
+            && self.command == original
+            && matches!(self.cause.refusal(), Some(CommandFailure::Interrupted { command, .. }) if *command == original)
+    }
+}
 
 pub enum CellCommandPreparation {
     Prepared,
@@ -114,21 +113,11 @@ impl CellCommandResponse {
         }
     }
 
-    /// The final business result, when `interruption()` returns none.
     pub fn result(&self) -> &[u8] {
         match &self.output {
             CommandOutput::Local { receipt, .. } => receipt.receipt().receipt.result(),
             CommandOutput::Remote(response) => response.result(),
             CommandOutput::Reconciled(response) => response.result(),
-        }
-    }
-
-    /// Terminal partial commitment, available only with the requested proof.
-    pub fn interruption(&self) -> Option<CommandFailure> {
-        match &self.output {
-            CommandOutput::Local { receipt, .. } => receipt.receipt().receipt.interruption(),
-            CommandOutput::Remote(response) => response.interruption(),
-            CommandOutput::Reconciled(response) => response.interruption(),
         }
     }
 
@@ -274,13 +263,20 @@ impl CellGroupDispatcher {
             ambiguous: false,
             cause: Box::new(cause),
         };
+        admission_kind
+            .validate_client(request.id.client)
+            .map_err(|failure| {
+                error(CellDispatchError::Execution(ExecutionError::Refused(
+                    failure,
+                )))
+            })?;
         let started = self.domain.mono_ms().map_err(|_| error(closed()))?;
         let maximum_ms = if admission_kind.is_system()
             && request.contract.operation == crate::application::consensus::native_work::OPERATION
         {
             300_000
         } else {
-            60_000
+            CellRoutingLimits::MAX_TIMEOUT_MS
         };
         let deadline = limits
             .deadline_at_bounded(started, maximum_ms)
@@ -313,7 +309,11 @@ impl CellGroupDispatcher {
             .map_err(|e| error(CellDispatchError::Registration(e)))?;
         if admission_kind.is_system()
             && request.id.client
-                != crate::raft::effects::system_client(&cell).map_err(|failure| {
+                != crate::application::consensus::native_container_outbound::system_client(
+                    &cell,
+                    &request.contract.operation,
+                )
+                .map_err(|failure| {
                     error(CellDispatchError::Execution(ExecutionError::Refused(
                         failure,
                     )))
@@ -437,7 +437,7 @@ impl PendingCellCommand {
                 CellRouteRequest {
                     cell: cell.clone(),
                     operation: CellRouteOperation::Command(request.id),
-                    fingerprint: fingerprint(&cell, &request, inputs, limits),
+                    fingerprint: fingerprint(&cell, &request, inputs, limits, admission_kind),
                 },
                 limits,
                 cached,
@@ -448,7 +448,7 @@ impl PendingCellCommand {
                 {
                     300_000
                 } else {
-                    60_000
+                    CellRoutingLimits::MAX_TIMEOUT_MS
                 },
             )
             .map_err(|e| error(CellDispatchError::Routing(e)))?
@@ -477,9 +477,13 @@ impl PendingCellCommand {
 
 impl CellCommandInvocation {
     fn error(&self, cause: CellDispatchError) -> CellCommandError {
+        let interrupted = matches!(cause.refusal(), Some(CommandFailure::Interrupted { command, .. })
+            if *command == self.request.id);
+        let application_overloaded =
+            matches!(cause.refusal(), Some(CommandFailure::ApplicationOverloaded));
         CellCommandError {
             command: self.request.id,
-            ambiguous: self.ambiguous,
+            ambiguous: application_overloaded || (self.ambiguous && !interrupted),
             cause: Box::new(cause),
         }
     }
@@ -664,13 +668,16 @@ impl CellCommandInvocation {
                         attempt.deadline_ms(),
                         authority.cell().witness.position.index,
                     )
-                    .map(|invocation| match self.admission_kind {
+                    .map(|invocation| {
                         // Only authenticated framework children need the idle
                         // gap before their parent submits another dependent
                         // call. Public/System callbacks keep their existing
                         // post-return background archival cadence.
-                        CommandAdmission::Event => invocation.coalesce_until_deadline(),
-                        CommandAdmission::Public | CommandAdmission::System => invocation,
+                        if self.admission_kind.is_event() {
+                            invocation.coalesce_until_deadline()
+                        } else {
+                            invocation
+                        }
                     })
                     .ok();
             }
@@ -740,6 +747,7 @@ impl CellCommandInvocation {
                 archive: self.dispatcher.s3.clone(),
                 route: attempt.route().clone(),
                 limits: options.limits(),
+                max_unfinished_invocations: self.dispatcher.max_unfinished_invocations,
                 deadline: attempt.deadline_ms(),
                 admission: self.admission_kind,
                 bindings: self.dispatcher.bindings.get().cloned(),
@@ -854,43 +862,18 @@ impl CellCommandInvocation {
         if authority.route() != &origin.route {
             return Err(CellDispatchError::Invalid("origin route binding"));
         }
-        let outcome = if self.admission_kind.is_system() {
-            origin
-                .sql
-                .stage_system_owned(
-                    origin.options.clone(),
-                    authority,
-                    self.command_attempt(origin),
-                    self.dispatcher.class.clone(),
-                    self.request.input.clone(),
-                    CellSqlStageMode::Lookup,
-                )
-                .await
-        } else if self.admission_kind == CommandAdmission::Event {
-            origin
-                .sql
-                .stage_event_lookup(
-                    origin.options.clone(),
-                    authority,
-                    self.command_attempt(origin),
-                    self.dispatcher.class.clone(),
-                    self.request.input.clone(),
-                )
-                .await
-        } else {
-            origin
-                .sql
-                .stage_registered_owned(
-                    origin.options.clone(),
-                    authority,
-                    self.command_attempt(origin),
-                    self.dispatcher.class.clone(),
-                    self.request.input.clone(),
-                    CellSqlStageMode::Lookup,
-                )
-                .await
-        }
-        .map_err(|failure| CellDispatchError::Execution(failure.error))?;
+        let outcome = origin
+            .sql
+            .stage_command_lookup(
+                origin.options.clone(),
+                authority,
+                self.command_attempt(origin),
+                self.dispatcher.class.clone(),
+                self.request.input.clone(),
+                self.admission_kind,
+            )
+            .await
+            .map_err(|failure| CellDispatchError::Execution(failure.error))?;
         self.preparation(outcome).await
     }
 
@@ -1070,9 +1053,15 @@ fn fingerprint(
     request: &CellCommandRequest,
     inputs: CommandInputs,
     limits: CellRoutingLimits,
+    admission_kind: CommandAdmission,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"cellar-cell-command-invocation-1\0");
+    match admission_kind {
+        CommandAdmission::Binding => hash.update(b"binding-command\0"),
+        CommandAdmission::BindingEvent => hash.update(b"binding-event-command\0"),
+        _ => (),
+    }
     hash.update(cell_image_history_digest(cell));
     hash.update(request.id.client.bytes());
     hash.update(request.id.sequence().to_be_bytes());

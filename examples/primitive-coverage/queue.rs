@@ -85,7 +85,7 @@ pub fn deployment(namespace: Namespace) -> LoadedDeployment {
         } else {
             vec![binding("D0", DEAD[0]), binding("D1", DEAD[1])]
         },
-        ..crate::application::worker_options(script)
+        ..crate::configuration::worker_options(script)
     };
     LoadedDeployment {
         native: None,

@@ -243,13 +243,13 @@ increment 4:
   leader moves.
 - Under D1, a term change closes these sessions because they are
   invocation-scoped.
-- `Port::connect` returns the ordinary `Socket` over that transport. #264's
-  first RF3 run showed that sockets refuse in shared-group cells until such an
-  owner exists.
-- `connect_websocket` also needs a polled WebSocket layered on that transport.
-  The [polled endpoints](websocket-sessions.md#polled-endpoints) refuse today;
-  an invocation-owned transport is the owner that section says such a client
-  needs.
+- `Port::connect` returns the ordinary `Socket` over that transport. The
+  opening waits for the relay's TCP connect acknowledgement, and every write
+  waits for the provider's control receipt.
+- `connect_websocket` returns a polled WebSocket owned by the opening
+  invocation. The read task carries bounded inbound frames. Application sends
+  and protocol replies use the invocation's effect gate. No session row or
+  callback is registered for this endpoint.
 
 So the provider offers one relay primitive with two custody modes, an opening
 deadline or a lease. The Cellar side offers two owners: the invocation, or a
@@ -280,8 +280,9 @@ in each side's message invocations.
 3. **Long-lived `Port::upgrade_websocket`** (adapter implemented). The Cellar owner (B) bridges the
    relay to cell-dialed session machinery: `Open`, messages, close, attachments,
    tags, auto-responses, leases and renewals.
-4. **Invocation-scoped `Port::connect` and `connect_websocket`,** after
-   auxiliary increment 4 provides the invocation-owned transport.
+4. **Invocation-scoped `Port::connect` and `connect_websocket`** use the
+   invocation-owned transport from auxiliary increment 4. RF3 qualification
+   covers opening, duplex I/O, close and refusal after invocation retirement.
 5. **Proxying to a client upgrade** (D4), only if relaying through invocations
    proves too costly.
 

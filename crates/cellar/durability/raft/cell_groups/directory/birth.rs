@@ -545,6 +545,18 @@ impl RangeDirectory {
         self.selected_route_in(&view, route).await
     }
 
+    pub(crate) async fn require_unmanaged_selected_route(
+        &self,
+        route: &GroupRoute,
+    ) -> Result<(), CatalogError> {
+        self.unmanaged_birth()?;
+        self.bounded(async {
+            self.namespace.require_cell_group_unmanaged().await?;
+            self.selected_birth_route(route).await
+        })
+        .await
+    }
+
     pub(super) async fn selected_route_in(
         &self,
         view: &DirectoryView,

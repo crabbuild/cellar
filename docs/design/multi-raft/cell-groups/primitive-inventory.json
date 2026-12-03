@@ -3,7 +3,12 @@
   "status": "partial",
   "sdk_roots": {
     "crates/cellar/sdk.rs": "7a70326e04635a581b51442c71f8dbbd3a9fd84b240ed1d3f62f39d4ab622c9b",
-    "crates/cellar/application/mod.rs": "c1a2303ae227203b96bfb6b57ce18de69ecef10566917b4973fed76e429b4fe2"
+    "crates/cellar/application/mod.rs": "9e08458f091d08ea64237a735724419c7b5ae3869244f4c383431d8ca8fd4928",
+    "packages/cellar-sdk/index.d.ts": "4fc5bfd9aed27a5e2eda34e7b20968e54afc5d9861a3d0332ded345b8f6c6912",
+    "packages/cellar-sdk/rpc/client.d.ts": "ee387d1f0d223cb3016eca8be5122a7b55086441f5d820f85398acb860bb28fe",
+    "packages/cellar-sdk/rpc/index.d.ts": "b6d65c410386d6e94207b9da3b9ede7e23ad03c788a26c54e88ae276459da1bc",
+    "crates/cellar-python/python/cellar.py": "34c2db7379eb357c3c14ca11054c5511a9a376cb3ba939a631ce95c9e955faa5",
+    "crates/cellar-python/python/cellar_rpc.pyi": "2c2e89367f4b1247bb0d36cc43a6f0a4bdaf778776d5db9820da269955f69675"
   },
   "entries": [
     {
@@ -1703,6 +1708,7 @@
         "cellar_container::controller::SessionFailure",
         "cellar_container::ProviderSession::lifecycle_admission",
         "cellar::sdk::containers::BindingJournal::prepare_execution_claim",
+        "cellar::sdk::containers::BindingJournal::dispatch_prepared_execution",
         "cellar::sdk::containers::MaintenancePreparation",
         "cellar::sdk::containers::FencedMaintenanceBackend::prepare",
         "cellar_container::PreparedProviderCall",
@@ -1746,8 +1752,20 @@
         "cellar::sdk::containers::ContainerAdapter::supports_bounded_sandbox",
         "cellar::sdk::containers::ContainerAdapter::supports_sessions",
         "cellar::sdk::containers::ContainerAdapter::supports_port_websocket",
+        "cellar::sdk::containers::ContainerAdapter::supports_port_connections",
+        "cellar::sdk::containers::ContainerAdapter::connect_port",
+        "cellar::sdk::containers::ContainerAdapter::outbound_authority",
+        "cellar::sdk::containers::ContainerAdapter::prepare_outbound",
+        "cellar::sdk::containers::ContainerOutboundProtocol",
+        "cellar::sdk::containers::ContainerOutboundRegistration",
+        "cellar::sdk::containers::ContainerOutboundRegistration::claim",
+        "cellar::sdk::containers::ContainerOutboundRegistration::id",
+        "cellar::sdk::containers::ContainerOutboundRegistration::operation",
+        "cellar::sdk::containers::ContainerOutboundRegistration::target",
         "cellar::sdk::containers::ContainerPortRelay",
         "cellar::sdk::containers::ContainerPortRelay::run",
+        "cellar::sdk::containers::ContainerPortStream",
+        "cellar::sdk::containers::AttachContainerPort",
         "cellar::sdk::RaftClass::sandbox_catalog",
         "cellar::sdk::RaftClass::sandbox_execution",
         "cellar::sdk::QueryContext::sandbox_parent",
@@ -3131,6 +3149,929 @@
       "recovery": "Preserve native and feature behavior",
       "case": "primitives_stateless_bindings_and_ephemeral_resources",
       "refusals": {}
+    },
+    {
+      "id": "javascript-cell-storage",
+      "language": "javascript",
+      "native_entry": "cell-storage",
+      "family": "storage-sql-kv",
+      "symbols": [
+        "@cellar/sdk::Context.storage.read",
+        "@cellar/sdk::Context.storage.apply",
+        "@cellar/sdk::Context.storage.sync",
+        "@cellar/sdk::Context.storage.sql"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "crates/cellar/application/storage/mod.rs",
+        "crates/cellar/application/storage/transaction.rs",
+        "crates/cellar/storage/sqlite/mod.rs",
+        "crates/cellar-native/sql/mod.rs",
+        "crates/cellar/application/mod.rs",
+        "crates/cellar/application/storage/cursor.rs"
+      ],
+      "schemas": [
+        "Cell SQLite KV and application SQL"
+      ],
+      "bindings": [],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Current shared-cell invocation and registered class",
+      "proof": "Checked atomic batch and sync at the namespace minimum",
+      "ordering": "A read snapshot, its checked mutation and its original identity stay tied to the cell",
+      "recovery": "Reopen the private image with its storage, receipts and floors",
+      "case": "primitives_storage_sql_kv_atomicity"
+    },
+    {
+      "id": "javascript-alarms-cron",
+      "language": "javascript",
+      "native_entry": "alarms-cron",
+      "family": "alarms-cron",
+      "symbols": [
+        "@cellar/sdk::Context.storage.getAlarm",
+        "@cellar/sdk::Cell.alarm",
+        "@cellar/sdk::Application.scheduled",
+        "@cellar/sdk::Context.noRetry"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "crates/cellar/application/storage/mod.rs",
+        "crates/cellar/application/cron/mod.rs",
+        "crates/cellar/application/cron/types.rs",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/native_work.rs",
+        "crates/cellar/durability/raft/effect_options.rs",
+        "crates/cellar/durability/raft/effect_alarm.rs"
+      ],
+      "schemas": [
+        "Schedule generations and occurrence history"
+      ],
+      "bindings": [
+        "Registered schedule and alarm callbacks"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Registered cell alarm or application schedule and current owner",
+      "proof": "Alarm mutation and occurrence settlement carry the required durability proof",
+      "ordering": "Distinguish rescheduling, deleting and exactly identified occurrence acknowledgement",
+      "recovery": "Discover due work after process restart or wake without a client request",
+      "case": "primitives_alarms_cron_occurrence_identity"
+    },
+    {
+      "id": "javascript-filesystem",
+      "language": "javascript",
+      "native_entry": "filesystem",
+      "family": "filesystem",
+      "symbols": [
+        "@cellar/sdk::Context.fs",
+        "@cellar/sdk::Filesystem.open",
+        "@cellar/sdk::Filesystem.openat",
+        "@cellar/sdk::Filesystem.creat",
+        "@cellar/sdk::Filesystem.stat",
+        "@cellar/sdk::Filesystem.lstat",
+        "@cellar/sdk::Filesystem.fstatat",
+        "@cellar/sdk::Filesystem.capabilities",
+        "@cellar/sdk::Filesystem.statvfs",
+        "@cellar/sdk::Filesystem.truncate",
+        "@cellar/sdk::Filesystem.mkdir",
+        "@cellar/sdk::Filesystem.mkdirat",
+        "@cellar/sdk::Filesystem.rmdir",
+        "@cellar/sdk::Filesystem.unlink",
+        "@cellar/sdk::Filesystem.unlinkat",
+        "@cellar/sdk::Filesystem.rename",
+        "@cellar/sdk::Filesystem.renameat",
+        "@cellar/sdk::Filesystem.chmod",
+        "@cellar/sdk::Filesystem.utimens",
+        "@cellar/sdk::Filesystem.opendir",
+        "@cellar/sdk::Filesystem.readFile",
+        "@cellar/sdk::Filesystem.writeFile",
+        "@cellar/sdk::Filesystem.sync",
+        "@cellar/sdk::Filesystem.collectGarbage",
+        "@cellar/sdk::Filesystem.replaceFile",
+        "@cellar/sdk::Filesystem.editFile",
+        "@cellar/sdk::Filesystem.readDir",
+        "@cellar/sdk::File.read",
+        "@cellar/sdk::File.pread",
+        "@cellar/sdk::File.write",
+        "@cellar/sdk::File.pwrite",
+        "@cellar/sdk::File.readExact",
+        "@cellar/sdk::File.writeAll",
+        "@cellar/sdk::File.lseek",
+        "@cellar/sdk::File.fstat",
+        "@cellar/sdk::File.ftruncate",
+        "@cellar/sdk::File.fchmod",
+        "@cellar/sdk::File.dup",
+        "@cellar/sdk::File.close",
+        "@cellar/sdk::File.fsync",
+        "@cellar/sdk::File.fdatasync",
+        "@cellar/sdk::Directory.readdir",
+        "@cellar/sdk::Directory.readPage",
+        "@cellar/sdk::Directory.telldir",
+        "@cellar/sdk::Directory.seekdir",
+        "@cellar/sdk::Directory.rewinddir",
+        "@cellar/sdk::Directory.closedir",
+        "@cellar/sdk::Directory.fstat",
+        "@cellar/sdk::Directory.fsync"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "crates/cellar/application/filesystem/mod.rs",
+        "crates/cellar/storage/sqlite/filesystem/schema.sql",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/native_cell.rs",
+        "crates/cellar/storage/sqlite/command.rs",
+        "crates/cellar/storage/sqlite/immutable.rs",
+        "crates/cellar/application/filesystem/error.rs",
+        "crates/cellar/application/filesystem/handles.rs",
+        "crates/cellar/application/filesystem/helpers.rs",
+        "crates/cellar/application/filesystem/limits.rs",
+        "crates/cellar/application/filesystem/types.rs",
+        "crates/cellar/application/mod.rs"
+      ],
+      "schemas": [
+        "SQLite inodes, directory entries and chunks"
+      ],
+      "bindings": [
+        "Activation filesystem policy"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Registered cell filesystem, current invocation and descriptor authority",
+      "proof": "State and file bytes move together under the checkpoint's required proof",
+      "ordering": "Preserve descriptor positions, checked edits, atomic rename and bounded reclamation",
+      "recovery": "Restore bytes and metadata and prove stale descriptors cannot resume",
+      "case": "primitives_filesystem_descriptors_transactions_and_gc"
+    },
+    {
+      "id": "javascript-websocket",
+      "language": "javascript",
+      "native_entry": "websocket",
+      "family": "websocket",
+      "symbols": [
+        "@cellar/sdk::Context.websocketPair",
+        "@cellar/sdk::Context.websocket",
+        "@cellar/sdk::Context.connectWebSocket",
+        "@cellar/sdk::Context.websockets",
+        "@cellar/sdk::Context.getWebSocketAutoResponse",
+        "@cellar/sdk::Context.setWebSocketAutoResponse",
+        "@cellar/sdk::Context.acceptWebSocket",
+        "@cellar/sdk::webSocketResponse",
+        "@cellar/sdk::WebSocket.accept",
+        "@cellar/sdk::WebSocket.send",
+        "@cellar/sdk::WebSocket.close",
+        "@cellar/sdk::WebSocket.next",
+        "@cellar/sdk::WebSocket.setAttachment",
+        "@cellar/sdk::WebSocket.getAttachment",
+        "@cellar/sdk::WebSocket.tags",
+        "@cellar/sdk::WebSocket.autoResponseTimestamp",
+        "@cellar/sdk::WebSocket.info",
+        "@cellar/sdk::Cell.websocket_open",
+        "@cellar/sdk::Cell.websocket_message",
+        "@cellar/sdk::Cell.websocket_close"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "crates/cellar/application/websocket.rs",
+        "crates/cellar/application/websocket_shared/mod.rs",
+        "crates/cellar/application/websocket_shared/prober.rs",
+        "crates/cellar/storage/sqlite/websocket_sessions.rs",
+        "crates/cellar/transport/websocket/shared.rs",
+        "crates/cellar/application/consensus/native_websocket.rs",
+        "crates/cellar/node/network/shared_websocket.rs",
+        "crates/cellar/durability/raft/session_transport.rs",
+        "crates/cellar/application/http/mod.rs",
+        "crates/cellar/transport/websocket/registry.rs"
+      ],
+      "schemas": [
+        "Replicated shared-group session rows naming the owner process and token hash, per-owner probe failures and the auto-response pair in the private Raft image; transports remain with the owner process"
+      ],
+      "bindings": [
+        "WebSocket ingress and current connection owner"
+      ],
+      "refusals": {
+        "@cellar/sdk::Context.acceptWebSocket": "UnsupportedCapability"
+      },
+      "state": "ephemeral",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Registered callbacks and current invocation and session owner",
+      "proof": "Checkpoint attachments and staged output before fenced release",
+      "ordering": "Preserve callback order, tags and auto-responses, and reject unsupported endpoint modes",
+      "recovery": "Reconnect after owner loss and observe a single lost-session close callback",
+      "case": "primitives_websocket_reconnect_and_stale_owner"
+    },
+    {
+      "id": "javascript-sql-binding",
+      "language": "javascript",
+      "native_entry": "sql-binding",
+      "family": "storage-sql-kv",
+      "symbols": [
+        "@cellar/sdk::Context.sql().query"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "crates/cellar/application/sql/mod.rs",
+        "crates/cellar/application/consensus/native_ingress.rs",
+        "crates/cellar/application/consensus/native_services.rs",
+        "crates/cellar/application/consensus/group_client/sql_ingress.rs",
+        "crates/cellar/durability/raft/cell_groups/host/bindings.rs",
+        "crates/cellar/application/consensus/sql_ingress_identity.rs",
+        "crates/cellar/application/consensus/native_rpc.rs",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/ingress_cursor.rs",
+        "crates/cellar-native/sql/binding.rs",
+        "crates/cellar/application/limits.rs",
+        "crates/cellar/application/mod.rs",
+        "crates/cellar/application/sql/read_only.rs"
+      ],
+      "schemas": [
+        "Target SQLite and migration history",
+        "Bounded ingress client floor and nonce-bearing request fingerprints"
+      ],
+      "bindings": [
+        "Named SQL database"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Declared SQL binding and current guest invocation",
+      "proof": "Independently verify the target namespace minimum",
+      "ordering": "Replay the original dependent identity and preserve the target result and state",
+      "recovery": "Reconcile a reply lost across target leadership change",
+      "case": "primitives_sql_sessions_kv_ttl_and_revision_conditions"
+    },
+    {
+      "id": "javascript-kv-binding",
+      "language": "javascript",
+      "native_entry": "kv-binding",
+      "family": "payload",
+      "symbols": [
+        "@cellar/sdk::Context.kv().get",
+        "@cellar/sdk::Context.kv().put",
+        "@cellar/sdk::Context.kv().delete",
+        "@cellar/sdk::Context.kv().list"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "crates/cellar/application/kv/mod.rs",
+        "crates/cellar/application/kv/blob_backend.rs",
+        "crates/cellar/application/kv/raft_blob.rs",
+        "crates/cellar/application/kv/raft_wire.rs",
+        "crates/cellar/application/kv/inspection.rs",
+        "crates/cellar/application/kv/options.rs",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/native_services.rs",
+        "crates/cellar/durability/raft/cell_groups/payload/mod.rs",
+        "crates/cellar/node/kv_operator.rs",
+        "crates/cellar/cli/kv_cli.rs",
+        "crates/cellar/application/kv/raft_value.rs",
+        "crates/cellar/application/limits.rs"
+      ],
+      "schemas": [
+        "KV revisions, expiries and external value references"
+      ],
+      "bindings": [
+        "Named KV namespace",
+        "external value store"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "rustfs",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Declared KV binding, current invocation and original deadline",
+      "proof": "Target receipt and immutable external value publication",
+      "ordering": "Preserve values, metadata, pagination, deletions and receiver-clock TTL behavior",
+      "recovery": "Resolve an interrupted binding without replaying a committed change",
+      "case": "primitives_sql_sessions_kv_ttl_and_revision_conditions"
+    },
+    {
+      "id": "javascript-queue",
+      "language": "javascript",
+      "native_entry": "queue",
+      "family": "queue",
+      "symbols": [
+        "@cellar/sdk::Context.queue().send",
+        "@cellar/sdk::Context.settle",
+        "@cellar/sdk::Application.queue"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "crates/cellar/application/queue/mod.rs",
+        "crates/cellar/application/queue/broker.rs",
+        "crates/cellar/application/queue/schema.sql",
+        "crates/cellar/application/queue/transfer.rs",
+        "crates/cellar/application/consensus/native_work.rs",
+        "crates/cellar/application/consensus/native_services.rs",
+        "crates/cellar/node/queue_operator.rs",
+        "crates/cellar/cli/queue_cli.rs",
+        "crates/cellar-logic/queue.rs",
+        "crates/cellar/application/queue/message.rs"
+      ],
+      "schemas": [
+        "Messages, due times, lease generations and dead-letter state",
+        "Shared native work reason, generation, due time and fenced claim attempt",
+        "Retained transfer receipts bind a complete 32-byte payload/metadata fingerprint; incompatible schemas refuse without migration"
+      ],
+      "bindings": [
+        "Named producer",
+        "consumer and dead-letter target"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Declared publisher and registered consumer",
+      "proof": "Broker command receipts and exact settlement of claimed messages",
+      "ordering": "Preserve message identities, attempts, original batch and per-message settlement",
+      "recovery": "Resume pending deliveries and reconcile a lost publish or settlement reply",
+      "case": "primitives_queue_leases_ack_retry_and_dead_letter"
+    },
+    {
+      "id": "javascript-http-rpc",
+      "language": "javascript",
+      "native_entry": "http-rpc",
+      "family": "http-rpc",
+      "symbols": [
+        "@cellar/sdk::Context.fetchStream",
+        "@cellar/sdk::Cell.fetch",
+        "@cellar/sdk/rpc::createRegistration",
+        "@cellar/sdk/rpc::RpcClient.call"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "packages/cellar-sdk/rpc/index.d.ts",
+        "packages/cellar-sdk/rpc/client.d.ts",
+        "crates/cellar/application/mod.rs",
+        "crates/cellar/application/service/mod.rs",
+        "crates/cellar/application/cells.rs",
+        "crates/cellar/application/rpc/mod.rs",
+        "crates/cellar/application/consensus/group_client/names.rs",
+        "crates/cellar/application/http/mod.rs",
+        "crates/cellar/application/cell_bindings.rs",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/native_cell.rs",
+        "crates/cellar/application/consensus/native_fetch.rs",
+        "crates/cellar/application/consensus/native_ingress.rs",
+        "crates/cellar/application/consensus/group_client/sql_ingress.rs",
+        "crates/cellar/execution/outbound_rpc.rs",
+        "crates/cellar/execution/services.rs",
+        "crates/cellar/application/consensus/ingress_cursor.rs",
+        "crates/cellar/application/service/shared.rs",
+        "crates/cellar/application/rpc/client.rs",
+        "crates/cellar/application/rpc/router.rs",
+        "crates/cellar/application/rpc/catalog.rs",
+        "crates/cellar/application/rpc/budget.rs",
+        "crates/cellar/application/consensus/native_configuration.rs",
+        "crates/cellar/runtime/mod.rs",
+        "crates/cellar-native/rpc.rs",
+        "crates/cellar/application/events.rs",
+        "crates/cellar/application/rpc/contract.rs",
+        "crates/cellar/application/rpc/envelope.rs",
+        "crates/cellar/application/rpc/failure.rs",
+        "crates/cellar/application/rpc/graph/mod.rs",
+        "crates/cellar/application/rpc/lease.rs",
+        "crates/cellar/application/rpc/native_decode.rs",
+        "crates/cellar/application/streams.rs",
+        "crates/cellar/transport/http/policy.rs"
+      ],
+      "schemas": [
+        "Immutable service destinations, generated provider exposure, descriptor digests and effective codec policy"
+      ],
+      "bindings": [
+        "Service, cell and RPC endpoints"
+      ],
+      "refusals": {},
+      "state": "ephemeral",
+      "provider": "external-service",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Configured route, origin, target and original deadline",
+      "proof": "Prove owned source writes before external fetch and target state before typed RPC success",
+      "ordering": "Keep outbound work in the invocation and preserve the generated contract and call budget",
+      "recovery": "Reconcile typed RPC by its original identity and retain external transport ambiguity",
+      "case": "primitives_http_rpc_and_cross_cell_effects"
+    },
+    {
+      "id": "javascript-named-cell-bindings",
+      "language": "javascript",
+      "native_entry": "named-cell-bindings",
+      "family": "http-rpc",
+      "symbols": [
+        "@cellar/sdk::Context.cell().fetch",
+        "@cellar/sdk::Context.cell().fetchStream"
+      ],
+      "owners": [
+        "packages/cellar-sdk/index.d.ts",
+        "crates/cellar/application/cell_bindings.rs",
+        "crates/cellar/application/consensus/native_rpc.rs",
+        "crates/cellar/storage/sqlite/raft_bindings.rs",
+        "crates/cellar/application/consensus/group_client/sql_ingress.rs",
+        "crates/cellar/durability/raft/cell_groups/dispatch/enrollment.rs",
+        "crates/cellar-native/cell_id.rs",
+        "crates/cellar/application/cells.rs",
+        "crates/cellar/application/consensus/group_client/scoped_dispatch.rs"
+      ],
+      "schemas": [
+        "Protected business names, source call intents, global lane serials and per-destination command sequences"
+      ],
+      "bindings": [
+        "Declared class namespace and named-cell bindings"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Declared namespace binding, exact target history and current invocation",
+      "proof": "Persist source intent before verifying the independent target outcome",
+      "ordering": "Keep the original binding identity across buffered and streamed child fetch",
+      "recovery": "Return the proven dependent reply or an interrupted outcome without replaying business effects",
+      "case": "primitives_http_rpc_and_cross_cell_effects"
+    },
+    {
+      "id": "python-cell-storage",
+      "language": "python",
+      "native_entry": "cell-storage",
+      "family": "storage-sql-kv",
+      "symbols": [
+        "cellar.Context.initial_storage",
+        "cellar.Storage.read_json",
+        "cellar.Storage.read_json_many",
+        "cellar.Storage.get_json",
+        "cellar.Storage.apply",
+        "cellar.Storage.put_json",
+        "cellar.Storage.delete",
+        "cellar.Storage.sync",
+        "cellar.Storage.sql"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar/application/storage/mod.rs",
+        "crates/cellar/application/storage/transaction.rs",
+        "crates/cellar/storage/sqlite/mod.rs",
+        "crates/cellar-native/sql/mod.rs",
+        "crates/cellar/application/mod.rs",
+        "crates/cellar/application/storage/cursor.rs"
+      ],
+      "schemas": [
+        "Cell SQLite KV and application SQL"
+      ],
+      "bindings": [],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Current shared-cell invocation and registered class",
+      "proof": "Checked atomic batch and sync at the namespace minimum",
+      "ordering": "A read snapshot, its checked mutation and its original identity stay tied to the cell",
+      "recovery": "Reopen the private image with its storage, receipts and floors",
+      "case": "primitives_storage_sql_kv_atomicity"
+    },
+    {
+      "id": "python-alarms-cron",
+      "language": "python",
+      "native_entry": "alarms-cron",
+      "family": "alarms-cron",
+      "symbols": [
+        "cellar.Storage.get_alarm",
+        "cellar.Storage.set_alarm",
+        "cellar.Storage.delete_alarm",
+        "cellar.Scheduled.no_retry"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar/application/storage/mod.rs",
+        "crates/cellar/application/cron/mod.rs",
+        "crates/cellar/application/cron/types.rs",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/native_work.rs",
+        "crates/cellar/durability/raft/effect_options.rs",
+        "crates/cellar/durability/raft/effect_alarm.rs"
+      ],
+      "schemas": [
+        "Schedule generations and occurrence history"
+      ],
+      "bindings": [
+        "Registered schedule and alarm callbacks"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Registered cell alarm or application schedule and current owner",
+      "proof": "Alarm mutation and occurrence settlement carry the required durability proof",
+      "ordering": "Distinguish rescheduling, deleting and exactly identified occurrence acknowledgement",
+      "recovery": "Discover due work after process restart or wake without a client request",
+      "case": "primitives_alarms_cron_occurrence_identity"
+    },
+    {
+      "id": "python-filesystem",
+      "language": "python",
+      "native_entry": "filesystem",
+      "family": "filesystem",
+      "symbols": [
+        "cellar.Context.fs",
+        "cellar.Filesystem.open",
+        "cellar.Filesystem.openat",
+        "cellar.Filesystem.creat",
+        "cellar.Filesystem.stat",
+        "cellar.Filesystem.lstat",
+        "cellar.Filesystem.fstatat",
+        "cellar.Filesystem.capabilities",
+        "cellar.Filesystem.statvfs",
+        "cellar.Filesystem.truncate",
+        "cellar.Filesystem.mkdir",
+        "cellar.Filesystem.mkdirat",
+        "cellar.Filesystem.rmdir",
+        "cellar.Filesystem.unlink",
+        "cellar.Filesystem.unlinkat",
+        "cellar.Filesystem.rename",
+        "cellar.Filesystem.renameat",
+        "cellar.Filesystem.chmod",
+        "cellar.Filesystem.utimens",
+        "cellar.Filesystem.opendir",
+        "cellar.Filesystem.read_file",
+        "cellar.Filesystem.write_file",
+        "cellar.Filesystem.sync",
+        "cellar.Filesystem.collect_garbage",
+        "cellar.Filesystem.replace_file",
+        "cellar.Filesystem.edit_file",
+        "cellar.Filesystem.read_dir",
+        "cellar.File.read",
+        "cellar.File.pread",
+        "cellar.File.write",
+        "cellar.File.pwrite",
+        "cellar.File.read_exact",
+        "cellar.File.write_all",
+        "cellar.File.lseek",
+        "cellar.File.fstat",
+        "cellar.File.ftruncate",
+        "cellar.File.fchmod",
+        "cellar.File.dup",
+        "cellar.File.close",
+        "cellar.File.fsync",
+        "cellar.File.fdatasync",
+        "cellar.Directory.readdir",
+        "cellar.Directory.read_page",
+        "cellar.Directory.telldir",
+        "cellar.Directory.seekdir",
+        "cellar.Directory.rewinddir",
+        "cellar.Directory.closedir",
+        "cellar.Directory.fstat",
+        "cellar.Directory.fsync"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar/application/filesystem/mod.rs",
+        "crates/cellar/storage/sqlite/filesystem/schema.sql",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/native_cell.rs",
+        "crates/cellar/storage/sqlite/command.rs",
+        "crates/cellar/storage/sqlite/immutable.rs",
+        "crates/cellar/application/filesystem/error.rs",
+        "crates/cellar/application/filesystem/handles.rs",
+        "crates/cellar/application/filesystem/helpers.rs",
+        "crates/cellar/application/filesystem/limits.rs",
+        "crates/cellar/application/filesystem/types.rs",
+        "crates/cellar/application/mod.rs"
+      ],
+      "schemas": [
+        "SQLite inodes, directory entries and chunks"
+      ],
+      "bindings": [
+        "Activation filesystem policy"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Registered cell filesystem, current invocation and descriptor authority",
+      "proof": "State and file bytes move together under the checkpoint's required proof",
+      "ordering": "Preserve descriptor positions, checked edits, atomic rename and bounded reclamation",
+      "recovery": "Restore bytes and metadata and prove stale descriptors cannot resume",
+      "case": "primitives_filesystem_descriptors_transactions_and_gc"
+    },
+    {
+      "id": "python-websocket",
+      "language": "python",
+      "native_entry": "websocket",
+      "family": "websocket",
+      "symbols": [
+        "cellar.Context.websocket_pair",
+        "cellar.Context.websocket",
+        "cellar.Context.connect_websocket",
+        "cellar.Context.websockets",
+        "cellar.Context.get_websocket_auto_response",
+        "cellar.Context.set_websocket_auto_response",
+        "cellar.Context.accept_websocket",
+        "cellar.WebSocketResponse",
+        "cellar.WebSocket.accept",
+        "cellar.WebSocket.send",
+        "cellar.WebSocket.close",
+        "cellar.WebSocket.next",
+        "cellar.WebSocket.set_attachment",
+        "cellar.WebSocket.get_attachment",
+        "cellar.WebSocket.tags",
+        "cellar.WebSocket.auto_response_timestamp",
+        "cellar.WebSocket.info"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar/application/websocket.rs",
+        "crates/cellar/application/websocket_shared/mod.rs",
+        "crates/cellar/application/websocket_shared/prober.rs",
+        "crates/cellar/storage/sqlite/websocket_sessions.rs",
+        "crates/cellar/transport/websocket/shared.rs",
+        "crates/cellar/application/consensus/native_websocket.rs",
+        "crates/cellar/node/network/shared_websocket.rs",
+        "crates/cellar/durability/raft/session_transport.rs",
+        "crates/cellar/application/http/mod.rs",
+        "crates/cellar/transport/websocket/registry.rs"
+      ],
+      "schemas": [
+        "Replicated shared-group session rows naming the owner process and token hash, per-owner probe failures and the auto-response pair in the private Raft image; transports remain with the owner process"
+      ],
+      "bindings": [
+        "WebSocket ingress and current connection owner"
+      ],
+      "refusals": {
+        "cellar.Context.accept_websocket": "UnsupportedCapability"
+      },
+      "state": "ephemeral",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Registered callbacks and current invocation and session owner",
+      "proof": "Checkpoint attachments and staged output before fenced release",
+      "ordering": "Preserve callback order, tags and auto-responses, and reject unsupported endpoint modes",
+      "recovery": "Reconnect after owner loss and observe a single lost-session close callback",
+      "case": "primitives_websocket_reconnect_and_stale_owner"
+    },
+    {
+      "id": "python-sql-binding",
+      "language": "python",
+      "native_entry": "sql-binding",
+      "family": "storage-sql-kv",
+      "symbols": [
+        "cellar.Context.sql().query"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar/application/sql/mod.rs",
+        "crates/cellar/application/consensus/native_ingress.rs",
+        "crates/cellar/application/consensus/native_services.rs",
+        "crates/cellar/application/consensus/group_client/sql_ingress.rs",
+        "crates/cellar/durability/raft/cell_groups/host/bindings.rs",
+        "crates/cellar/application/consensus/sql_ingress_identity.rs",
+        "crates/cellar/application/consensus/native_rpc.rs",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/ingress_cursor.rs",
+        "crates/cellar-native/sql/binding.rs",
+        "crates/cellar/application/limits.rs",
+        "crates/cellar/application/mod.rs",
+        "crates/cellar/application/sql/read_only.rs"
+      ],
+      "schemas": [
+        "Target SQLite and migration history",
+        "Bounded ingress client floor and nonce-bearing request fingerprints"
+      ],
+      "bindings": [
+        "Named SQL database"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Declared SQL binding and current guest invocation",
+      "proof": "Independently verify the target namespace minimum",
+      "ordering": "Replay the original dependent identity and preserve the target result and state",
+      "recovery": "Reconcile a reply lost across target leadership change",
+      "case": "primitives_sql_sessions_kv_ttl_and_revision_conditions"
+    },
+    {
+      "id": "python-kv-binding",
+      "language": "python",
+      "native_entry": "kv-binding",
+      "family": "payload",
+      "symbols": [
+        "cellar.Context.kv().get",
+        "cellar.Context.kv().put",
+        "cellar.Context.kv().delete",
+        "cellar.Context.kv().list"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar/application/kv/mod.rs",
+        "crates/cellar/application/kv/blob_backend.rs",
+        "crates/cellar/application/kv/raft_blob.rs",
+        "crates/cellar/application/kv/raft_wire.rs",
+        "crates/cellar/application/kv/inspection.rs",
+        "crates/cellar/application/kv/options.rs",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/native_services.rs",
+        "crates/cellar/durability/raft/cell_groups/payload/mod.rs",
+        "crates/cellar/node/kv_operator.rs",
+        "crates/cellar/cli/kv_cli.rs",
+        "crates/cellar/application/kv/raft_value.rs",
+        "crates/cellar/application/limits.rs"
+      ],
+      "schemas": [
+        "KV revisions, expiries and external value references"
+      ],
+      "bindings": [
+        "Named KV namespace",
+        "external value store"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "rustfs",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Declared KV binding, current invocation and original deadline",
+      "proof": "Target receipt and immutable external value publication",
+      "ordering": "Preserve values, metadata, pagination, deletions and receiver-clock TTL behavior",
+      "recovery": "Resolve an interrupted binding without replaying a committed change",
+      "case": "primitives_sql_sessions_kv_ttl_and_revision_conditions"
+    },
+    {
+      "id": "python-queue",
+      "language": "python",
+      "native_entry": "queue",
+      "family": "queue",
+      "symbols": [
+        "cellar.Context.queue().send",
+        "cellar.Batch.ack_all",
+        "cellar.Batch.retry_all",
+        "cellar.Message.ack",
+        "cellar.Message.retry"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar/application/queue/mod.rs",
+        "crates/cellar/application/queue/broker.rs",
+        "crates/cellar/application/queue/schema.sql",
+        "crates/cellar/application/queue/transfer.rs",
+        "crates/cellar/application/consensus/native_work.rs",
+        "crates/cellar/application/consensus/native_services.rs",
+        "crates/cellar/node/queue_operator.rs",
+        "crates/cellar/cli/queue_cli.rs",
+        "crates/cellar-logic/queue.rs",
+        "crates/cellar/application/queue/message.rs"
+      ],
+      "schemas": [
+        "Messages, due times, lease generations and dead-letter state",
+        "Shared native work reason, generation, due time and fenced claim attempt",
+        "Retained transfer receipts bind a complete 32-byte payload/metadata fingerprint; incompatible schemas refuse without migration"
+      ],
+      "bindings": [
+        "Named producer",
+        "consumer and dead-letter target"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Declared publisher and registered consumer",
+      "proof": "Broker command receipts and exact settlement of claimed messages",
+      "ordering": "Preserve message identities, attempts, original batch and per-message settlement",
+      "recovery": "Resume pending deliveries and reconcile a lost publish or settlement reply",
+      "case": "primitives_queue_leases_ack_retry_and_dead_letter"
+    },
+    {
+      "id": "python-http-rpc",
+      "language": "python",
+      "native_entry": "http-rpc",
+      "family": "http-rpc",
+      "symbols": [
+        "cellar.Context.fetch_stream",
+        "cellar_rpc.RpcRegistration"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar-python/python/cellar_rpc.pyi",
+        "crates/cellar/application/mod.rs",
+        "crates/cellar/application/service/mod.rs",
+        "crates/cellar/application/cells.rs",
+        "crates/cellar/application/rpc/mod.rs",
+        "crates/cellar/application/consensus/group_client/names.rs",
+        "crates/cellar/application/http/mod.rs",
+        "crates/cellar/application/cell_bindings.rs",
+        "crates/cellar/application/consensus/class.rs",
+        "crates/cellar/application/consensus/native_cell.rs",
+        "crates/cellar/application/consensus/native_fetch.rs",
+        "crates/cellar/application/consensus/native_ingress.rs",
+        "crates/cellar/application/consensus/group_client/sql_ingress.rs",
+        "crates/cellar/execution/outbound_rpc.rs",
+        "crates/cellar/execution/services.rs",
+        "crates/cellar/application/consensus/ingress_cursor.rs",
+        "crates/cellar/application/service/shared.rs",
+        "crates/cellar/application/rpc/client.rs",
+        "crates/cellar/application/rpc/router.rs",
+        "crates/cellar/application/rpc/catalog.rs",
+        "crates/cellar/application/rpc/budget.rs",
+        "crates/cellar/application/consensus/native_configuration.rs",
+        "crates/cellar/runtime/mod.rs",
+        "crates/cellar-native/rpc.rs",
+        "crates/cellar/application/events.rs",
+        "crates/cellar/application/rpc/contract.rs",
+        "crates/cellar/application/rpc/envelope.rs",
+        "crates/cellar/application/rpc/failure.rs",
+        "crates/cellar/application/rpc/graph/mod.rs",
+        "crates/cellar/application/rpc/lease.rs",
+        "crates/cellar/application/rpc/native_decode.rs",
+        "crates/cellar/application/streams.rs",
+        "crates/cellar/transport/http/policy.rs"
+      ],
+      "schemas": [
+        "Immutable service destinations, generated provider exposure, descriptor digests and effective codec policy"
+      ],
+      "bindings": [
+        "Service, cell and RPC endpoints"
+      ],
+      "refusals": {},
+      "state": "ephemeral",
+      "provider": "external-service",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Configured route, origin, target and original deadline",
+      "proof": "Prove owned source writes before external fetch and target state before typed RPC success",
+      "ordering": "Keep outbound work in the invocation and preserve the generated contract and call budget",
+      "recovery": "Reconcile typed RPC by its original identity and retain external transport ambiguity",
+      "case": "primitives_http_rpc_and_cross_cell_effects"
+    },
+    {
+      "id": "python-named-cell-bindings",
+      "language": "python",
+      "native_entry": "named-cell-bindings",
+      "family": "http-rpc",
+      "symbols": [
+        "cellar.Context.namespace().get_by_name().fetch",
+        "cellar.Context.namespace().get_by_name().fetch_stream"
+      ],
+      "owners": [
+        "crates/cellar-python/python/cellar.py",
+        "crates/cellar/application/cell_bindings.rs",
+        "crates/cellar/application/consensus/native_rpc.rs",
+        "crates/cellar/storage/sqlite/raft_bindings.rs",
+        "crates/cellar/application/consensus/group_client/sql_ingress.rs",
+        "crates/cellar/durability/raft/cell_groups/dispatch/enrollment.rs",
+        "crates/cellar-native/cell_id.rs",
+        "crates/cellar/application/cells.rs",
+        "crates/cellar/application/consensus/group_client/scoped_dispatch.rs"
+      ],
+      "schemas": [
+        "Protected business names, source call intents, global lane serials and per-destination command sequences"
+      ],
+      "bindings": [
+        "Declared class namespace and named-cell bindings"
+      ],
+      "refusals": {},
+      "state": "replicated",
+      "provider": "none",
+      "paths": [
+        "sdk"
+      ],
+      "permission": "Declared namespace binding, exact target history and current invocation",
+      "proof": "Persist source intent before verifying the independent target outcome",
+      "ordering": "Keep the original binding identity across buffered and streamed child fetch",
+      "recovery": "Return the proven dependent reply or an interrupted outcome without replaying business effects",
+      "case": "primitives_http_rpc_and_cross_cell_effects"
     }
   ],
   "unclassified": [
@@ -3954,6 +4895,7 @@
     "cellar::sdk::consensus::RaftGroupHandle::observe",
     "cellar::sdk::consensus::RaftGroupHandle::observe_fleet_membership",
     "cellar::sdk::consensus::RaftGroupHandle::observe_partition",
+    "cellar::sdk::consensus::RaftGroupHandle::preflight_unmanaged_replacement",
     "cellar::sdk::consensus::RaftGroupHandle::quorum_membership",
     "cellar::sdk::consensus::RaftGroupHandle::quorum_membership_after",
     "cellar::sdk::consensus::RaftGroupHandle::replication_status",
@@ -4056,6 +4998,7 @@
     "cellar::sdk::consensus::TransferChildQuorum",
     "cellar::sdk::consensus::TransferInstallQuorum",
     "cellar::sdk::consensus::TransportOptions",
+    "cellar::sdk::consensus::UnmanagedReplacementPreflight",
     "cellar::sdk::consensus::VerifiedCellGroupTransitionSources",
     "cellar::sdk::consensus::VerifiedCellGroupTransitionSources::children",
     "cellar::sdk::consensus::VerifiedCellGroupTransitionSources::journal",

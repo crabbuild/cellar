@@ -35,14 +35,24 @@ function path(url) {
 }
 
 var CellarApp = {
-  // Every node's ingress forwards to the one named cell.
+  // Every node's ingress can forward to the named cells.
   fetch: async function (request, ctx) {
-    const response = await ctx.cell("COUNTERS", "alice").fetch({
-      url: "http://counter" + path(request.url),
-      method: request.method,
-      headers: [],
-      body: "",
-    });
+    const route = path(request.url);
+    if (route === "/admission-ready") return reply(ctx, {ready: true});
+    if (route === "/hold-application") await new Promise(() => {});
+    const probe = route === "/admission-target";
+    let response;
+    try {
+      response = await ctx.cell("COUNTERS", probe ? "bob" : "alice").fetch({
+        url: "http://counter" + (probe ? "/" : route),
+        method: request.method,
+        headers: [],
+        body: "",
+      });
+    } catch (error) {
+      if (!probe) throw error;
+      return reply(ctx, {code: error.code, outcome: error.outcome});
+    }
     return {
       status: response.status,
       headers: response.headers,
@@ -53,6 +63,9 @@ var CellarApp = {
     Counter: class {
       async fetch(request, ctx) {
         const route = request.method + " " + path(request.url);
+        if (route === "GET /hold") {
+          await new Promise(() => {});
+        }
         if (route === "POST /increment") {
           const snapshot = await ctx.storage.read("count");
           const count = (snapshot.present ? snapshot.value : 0) + 1;
@@ -133,6 +146,130 @@ fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
                 exercised.and(closed)
             })
     })
+}
+
+#[test]
+fn javascript_counter_refuses_overload_and_joins_active_invocations() -> Result<()> {
+    let options = Options {
+        // Two permits hold the caller and cell. The third admits another caller
+        // but leaves no permit for its target.
+        max_invocations: 3,
+        turn_timeout: Duration::from_secs(2),
+        ..Options::default()
+    };
+    JavaScriptRuntime::run(options, source()?, |app| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()?
+            .block_on(async move {
+                let deployment =
+                    shared_counter::deployment(RaftImageStorage::Materialized, Durability::Quorum);
+                let cluster = shared_cluster::start(app.clone(), deployment).await?;
+                admission_and_joined_shutdown(&app, cluster).await
+            })
+    })
+}
+
+async fn admission_and_joined_shutdown(
+    app: &JavaScriptApplication,
+    cluster: shared_cluster::Cluster,
+) -> Result<()> {
+    use anyhow::ensure;
+    use serde_json::{json, Value};
+
+    let mut held = Vec::new();
+    let exercised = async {
+        let leader = cluster.leader().await?;
+        let follower = (leader + 1) % cluster.urls.len();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(shared_cluster::TIMEOUT)
+            .build()?;
+        let ingress = &cluster.urls[leader];
+        let follower_ingress = &cluster.urls[follower];
+        let target = format!("{follower_ingress}/admission-target");
+        // Enroll both cells before holding Alice's active turn. Bob can enter
+        // on the leader without waiting for Alice's cell writer.
+        for url in [ingress.as_str(), target.as_str()] {
+            let state: Value = client.get(url).send().await?.error_for_status()?.json().await?;
+            ensure!(state["count"] == 0, "unexpected initial state: {state}");
+        }
+        let held_url = format!("{follower_ingress}/hold");
+        held.push(tokio::spawn({
+            let client = client.clone();
+            async move { client.get(held_url).send().await }
+        }));
+        await_active_invocations(app, 2).await?;
+        let refusal: Value = client.get(target).send().await?.error_for_status()?.json().await?;
+        ensure!(
+            refusal == json!({"code": "Overloaded", "outcome": "unknown"}),
+            "incorrect follower-routed target overload outcome: {refusal}"
+        );
+        ensure!(cluster.leader().await? == leader, "target probe crossed a leader move");
+        await_active_invocations(app, 2).await?;
+        held.push(tokio::spawn({
+            let client = client.clone();
+            let held_url = format!("{ingress}/hold-application");
+            async move { client.get(held_url).send().await }
+        }));
+        await_active_invocations(app, 3).await?;
+        ensure!(
+            held.iter().all(|request| !request.is_finished()),
+            "held request ended before capacity probe"
+        );
+        let response = client
+            .get(format!("{ingress}/admission-ready"))
+            .send()
+            .await?;
+        ensure!(
+            response.status() == 503,
+            "capacity status: {}",
+            response.status()
+        );
+        ensure!(
+            response
+                .headers()
+                .get("x-cellar-overload")
+                .and_then(|value| value.to_str().ok())
+                == Some("application"),
+            "refusal did not identify application capacity"
+        );
+        let refusal: Value = response.json().await?;
+        ensure!(
+            refusal == json!({"error": "application admission refused", "code": "Overloaded", "outcome": "unknown"}),
+            "incorrect overload outcome: {refusal}"
+        );
+        ensure!(
+            held.iter().all(|request| !request.is_finished()),
+            "capacity probe disturbed the admitted request"
+        );
+        Ok(())
+    }
+    .await;
+    // Keep both transports alive while the host retires their invocations.
+    let closed = cluster.close().await;
+    for held in held {
+        held.abort();
+        let _ = held.await;
+    }
+    closed.and(exercised)?;
+    let usage = app.bridge_usage();
+    ensure!(
+        usage.active_invocations == 0,
+        "shared shutdown retained guest invocations: {usage:?}"
+    );
+    Ok(())
+}
+
+async fn await_active_invocations(app: &JavaScriptApplication, active: usize) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.bridge_usage().active_invocations != active {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 #[test]

@@ -12,17 +12,16 @@
 // The runner's configuration and private files live on the host filesystem.
 #![allow(clippy::disallowed_methods)]
 mod application;
-mod configuration;
 mod ingress;
 mod kv;
 mod managed;
-mod queue;
 mod replacement;
+mod replacement_diagnostic;
 mod sql;
-mod unmanaged;
 
 use anyhow::{Context as _, Result};
 use cellar::sdk::{ExecutionDomain, Host};
+use cellar_primitive_coverage::{configuration, queue, unmanaged};
 use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,

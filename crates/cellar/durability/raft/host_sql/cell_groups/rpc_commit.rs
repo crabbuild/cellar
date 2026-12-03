@@ -14,6 +14,7 @@ pub(crate) struct RpcCommitContext {
     pub archive: Option<crate::raft::cell_groups::S3Client>,
     pub route: cellar_logic::cell_group::GroupRoute,
     pub limits: ExecutionLimits,
+    pub max_unfinished_invocations: usize,
     pub deadline: u64,
     /// Captured by command admission and retained with every continuation.
     pub admission: CommandAdmission,

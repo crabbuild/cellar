@@ -22,6 +22,27 @@ pub(crate) struct RaftDispatchContext {
     pub binding_source: Option<crate::application::cell_bindings::Source>,
 }
 
+impl RaftDispatchContext {
+    /// Capture the original wall deadline once for all captures and checkpoints
+    /// of this invocation. Re-converting a remaining monotonic duration later
+    /// can renew expiry through clock changes or millisecond sample skew.
+    pub(crate) fn wall_deadline(domain: &DomainToken, deadline: u64) -> Result<u64> {
+        // Sample wall time first so time between the two samples cannot
+        // extend the original monotonic budget.
+        let wall = u64::try_from(crate::asyncrt::wall_ms())?;
+        let now = domain
+            .mono_ms()
+            .map_err(|_| consensus::RuntimeError::Closed)?;
+        let remaining = deadline
+            .checked_sub(now)
+            .filter(|n| *n != 0)
+            .ok_or(consensus::RuntimeError::DeadlineExceeded)?;
+        wall.checked_add(remaining)
+            .filter(|deadline| i64::try_from(*deadline).is_ok())
+            .ok_or_else(|| consensus::CommandFailure::Overloaded.into())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RaftDispatch {
     authority: RaftStorageAuthority,
@@ -364,6 +385,15 @@ impl RaftDispatch {
         Fut: Future<Output = T> + Send + 'static,
     {
         self.schedule_owned_io(action, SourceProof::Effect)
+    }
+
+    pub(crate) fn try_schedule_effect<T, F, Fut>(self, action: F) -> Result<DispatchCall<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(Duration) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        self.try_schedule_inner(action, Arc::new(AtomicBool::new(true)), SourceProof::Effect)
     }
 
     fn schedule_owned_io<T, F, Fut>(self, action: F, proof: SourceProof) -> DispatchCall<T>

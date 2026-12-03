@@ -7,7 +7,7 @@
 //! its stdin and stdout carried by the backend's own Engine exec stream.
 //! Nothing is exposed on any network. A leased relay survives owner-term
 //! changes and closes when custody ends or the binding is revoked.
-use anyhow::{Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -18,7 +18,7 @@ use std::{
     pin::Pin,
     task::{ready, Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 /// The relay binary. The scaffold guarantees only `/bin/sleep`; an image
 /// without busybox has no relay, and port calls refuse.
@@ -27,6 +27,49 @@ pub(super) const RELAY: &str = "/bin/busybox";
 /// Exec options for a relay to the granted loopback port only.
 pub(super) fn relay(port: u16) -> Value {
     json!({"cmd": [RELAY, "nc", "127.0.0.1", port.to_string()]})
+}
+
+/// A single TCP connect, with BusyBox's connection confirmation on stderr.
+pub(super) fn connect(port: u16) -> Value {
+    json!({"cmd": [RELAY, "nc", "-v", "127.0.0.1", port.to_string()]})
+}
+
+/// Consume only through the relay's connect confirmation. Docker may deliver
+/// stdout first. Preserve those bytes within the same session window.
+pub(super) async fn confirm_connect(
+    stream: &mut (impl AsyncRead + Unpin),
+    port: u16,
+    limit: usize,
+    stdout: &mut Vec<u8>,
+    mut stderr: Vec<u8>,
+) -> Result<()> {
+    let ready = format!("127.0.0.1 (127.0.0.1:{port}) open\n");
+    ensure!(stdout.len() <= limit, "TCP relay opening window exceeded");
+    loop {
+        ensure!(
+            ready.as_bytes().starts_with(&stderr),
+            "TCP relay refused the connection"
+        );
+        if stderr == ready.as_bytes() {
+            return Ok(());
+        }
+        let mut header = [0; 8];
+        stream.read_exact(&mut header).await?;
+        ensure!(header[1..4] == [0, 0, 0], "invalid TCP relay frame");
+        let length = u32::from_be_bytes(header[4..].try_into()?) as usize;
+        let (destination, bound) = match header[0] {
+            1 => (&mut *stdout, limit),
+            2 => (&mut stderr, ready.len()),
+            _ => anyhow::bail!("unexpected TCP relay stream"),
+        };
+        ensure!(
+            length <= bound.saturating_sub(destination.len()),
+            "TCP relay opening window exceeded"
+        );
+        let start = destination.len();
+        destination.resize(start + length, 0);
+        stream.read_exact(&mut destination[start..]).await?;
+    }
 }
 
 /// Exec options that list the container's TCP sockets. Reading the tables

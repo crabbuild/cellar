@@ -110,22 +110,86 @@ fn command_advice_and_disposition_are_mandatory_bounded_and_canonical() {
 }
 
 #[test]
-fn pending_command_replies_cannot_claim_rejection_or_apply() {
-    let result = Err(CommandFailure::Uncertain);
-    let bytes = encode_reply(&result, MutationDisposition::AdmittedOrUnknown, None, 4096).unwrap();
-    assert_eq!(
-        decode(&bytes, 4096).unwrap().result.err(),
-        Some(CommandFailure::Uncertain)
-    );
-    for (code, disposition) in [
-        (0, MutationDisposition::Applied),
-        (1, MutationDisposition::RejectedBeforeAdmission),
+fn invocation_failures_bind_identity_and_cannot_claim_rejection() {
+    let command = CommandId::new(ClientId::new([8; 16]).unwrap(), 1).unwrap();
+    for failure in [
+        CommandFailure::Ambiguous { command },
+        CommandFailure::Interrupted {
+            command,
+            checkpoints: 7,
+        },
     ] {
-        assert!(encode_reply(&result, disposition, None, 4096).is_err());
-        let mut invalid = bytes.clone();
-        invalid[8] = code;
-        assert!(decode(&invalid, 4096).is_err());
+        let mut bytes = encode_reply(
+            &Err(failure.clone()),
+            MutationDisposition::AdmittedOrUnknown,
+            None,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(decode(&bytes, 4096).unwrap().result.err(), Some(failure));
+        bytes[8] = 1;
+        assert!(matches!(
+            decode(&bytes, 4096),
+            Err(TransportError::Protocol)
+        ));
     }
+    let other = CommandId::new(command.client, 2).unwrap();
+    let bytes = encode_reply(
+        &Err(CommandFailure::Interrupted {
+            command: other,
+            checkpoints: 1,
+        }),
+        MutationDisposition::AdmittedOrUnknown,
+        None,
+        4096,
+    )
+    .unwrap();
+    assert!(matches!(
+        decode(&bytes, 4096),
+        Err(TransportError::Authentication)
+    ));
+    let mut bytes = encode_reply(
+        &Err(CommandFailure::Interrupted {
+            command,
+            checkpoints: 1,
+        }),
+        MutationDisposition::AdmittedOrUnknown,
+        None,
+        4096,
+    )
+    .unwrap();
+    *bytes.last_mut().unwrap() = 0;
+    assert!(matches!(
+        decode(&bytes, 4096),
+        Err(TransportError::Protocol)
+    ));
+}
+
+#[test]
+fn application_overload_preserves_unknown_disposition() {
+    let result = Err(CommandFailure::ApplicationOverloaded);
+    let mut encoded =
+        encode_reply(&result, MutationDisposition::AdmittedOrUnknown, None, 4096).unwrap();
+    let reply = decode(&encoded, 4096).unwrap();
+    assert_eq!(
+        reply.result.err(),
+        Some(CommandFailure::ApplicationOverloaded)
+    );
+    assert_eq!(reply.disposition, MutationDisposition::AdmittedOrUnknown);
+    encoded[8] = 1;
+    assert!(matches!(
+        decode(&encoded, 4096),
+        Err(TransportError::Protocol)
+    ));
+    assert!(matches!(
+        encode_reply(
+            &result,
+            MutationDisposition::RejectedBeforeAdmission,
+            None,
+            4096
+        ),
+        Err(TransportError::Protocol)
+    ));
 }
 
 #[test]

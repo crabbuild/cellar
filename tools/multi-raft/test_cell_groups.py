@@ -155,6 +155,7 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertEqual(summary["rustfs_cases"], 7)
                     self.assertEqual(record["planned_configurations"], {
                         "docker_backend_joins_processes_and_retains_original_receipts": 1,
+                        "docker_backend_reopens_exact_receipt_after_owner_kill": 1,
                         "docker_backend_shutdown_fences_processes_when_journal_fails": 1,
                         "docker_backend_seals_expired_unsubmitted_deletes_without_replay": 1,
                         "rustfs_native_docker_executes_and_recovers_shared_quorum": 4,
@@ -380,6 +381,7 @@ class ProviderJournalCampaignTests(unittest.TestCase):
         self.assertEqual(target, "native_cell_groups_docker")
         self.assertEqual(cases, (
             "docker_backend_joins_processes_and_retains_original_receipts",
+            "docker_backend_reopens_exact_receipt_after_owner_kill",
             "docker_backend_shutdown_fences_processes_when_journal_fails",
             "docker_backend_seals_expired_unsubmitted_deletes_without_replay",
             "rustfs_native_docker_executes_and_recovers_shared_quorum",
@@ -504,6 +506,23 @@ class PythonWebSocketCampaignTests(unittest.TestCase):
 
     def test_refuses_zero_selection(self):
         self.campaign("zero", "python-websockets")
+
+
+class LanguageBindingCampaignTests(unittest.TestCase):
+    campaign = SqlCampaignTests.campaign
+
+    def test_binding_suites_select_their_adapter_and_exact_case(self):
+        for language in ("javascript", "python"):
+            with self.subTest(language=language):
+                suite = f"{language}-bindings"
+                target, cases, _, _ = cell_groups.SUITES[suite]
+                self.assertEqual(target, "shared_bindings")
+                engines = ("javascript", "node") if language == "javascript" else ("python",)
+                self.assertEqual(cases, tuple(
+                    f"rustfs_{engine}_shared_service_bindings_survive_leader_transfer" for engine in engines))
+                features = "embed,node" if language == "javascript" else "embed"
+                self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellar-{language}", features))
+                self.campaign(suite=suite)
 
 
 class SharedTcpSocketsCampaignTests(unittest.TestCase):

@@ -371,15 +371,9 @@ async fn run(
                 "SQL recovery obligation settled after {} probes",
                 sequence - 2
             );
-            let retry = source
-                .command(&source.contract("Interrupt")?, input, original)
-                .await;
-            ensure!(
-                retry
-                    .err()
-                    .context("SQL parent retry fabricated completion")?
-                    .ambiguous
-            );
+            binding_recovery::interrupted(&source, &source.contract("Interrupt")?, input, original)
+                .await
+                .context("original SQL parent interruption")?;
             ensure!(
                 stage.attempts.load(Ordering::Acquire) == 1,
                 "recovery replayed the interrupted SQL parent"

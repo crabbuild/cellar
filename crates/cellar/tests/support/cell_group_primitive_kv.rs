@@ -616,3 +616,28 @@ impl FamilyDriver for KvBinding {
             .context("missing ordinary KV records")
     }
 }
+
+pub(super) async fn probe(case: &str) -> Result<()> {
+    let Some(execution) = super::evidence::Execution::from_env(case)? else {
+        return check_public_coverage();
+    };
+    let deployment = Deployment::open(&execution, false, false).await?;
+    let mut driver = KvBinding::default();
+    driver.prepare(&deployment).await?;
+    deployment
+        .groups(
+            &["probe", "kv"],
+            deployment.configuration.occupancy,
+            Duration::from_secs(60),
+        )
+        .await?;
+    driver
+        .phase(Phase::Baseline, &deployment, &mut Faults::default())
+        .await?;
+    eprintln!("KV public binding probe checked SDK, native and Axum");
+    Ok(())
+}
+
+fn check_public_coverage() -> Result<()> {
+    super::primitive_driver::check_coverage(&KvBinding::default())
+}

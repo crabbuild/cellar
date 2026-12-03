@@ -645,6 +645,11 @@ impl RaftCells {
                 memory,
                 admission_bytes,
             ) = prepared?;
+            let tracing_enrollment = history_hint.is_none();
+            if tracing_enrollment {
+                tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "ingress_polled",
+                    %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
+            }
             let memory = match memory {
                 Some(memory) => memory,
                 None => {
@@ -653,6 +658,10 @@ impl RaftCells {
                         .await?
                 }
             };
+            if tracing_enrollment {
+                tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "metadata_admitted",
+                    %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
+            }
             // Local contenders must not repeatedly overtake a caller after
             // consuming its observed sequence. The retained metadata admission
             // bounds this waiter; the original deadline includes its FIFO wait.
@@ -716,6 +725,10 @@ impl RaftCells {
                 let mut turn = lane.lock().await;
                 owner.check_open()?;
                 remaining()?;
+                if tracing_enrollment {
+                    tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "lane_acquired",
+                        %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
+                }
                 tracing::debug!(target: "cellar::raft::sql_ingress", %method, phase = "lane_entered");
                 // A local applied history is only a locator. Neither it nor a
                 // handed-off sequence grants execution or durability authority.
@@ -787,6 +800,10 @@ impl RaftCells {
                     }
                 };
                 let newly_enrolled = enrollment.is_some();
+                if tracing_enrollment {
+                    tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "history_returned",
+                        %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
+                }
                 // Reuse ordinary discovery/enrollment. This history is only a
                 // locator; the read still needs current quorum authority. A
                 // freshly enrolled cell needs the original schema command.
@@ -1156,15 +1173,16 @@ impl RaftCells {
                     }
                     return cause;
                 };
-                let dispatch = cause.downcast_ref::<Arc<CellCommandError>>();
-                let unresolved = dispatch.map_or_else(
-                    || submitted.load(Ordering::Acquire),
-                    |error| error.ambiguous,
-                ) || uncertain.load(Ordering::Acquire);
+                let error = cause.downcast_ref::<Arc<CellCommandError>>();
+                let ambiguous = !error.is_some_and(|error| error.proves_interruption(command))
+                    && (error.map_or_else(
+                        || submitted.load(Ordering::Acquire),
+                        |error| error.ambiguous,
+                    ) || uncertain.load(Ordering::Acquire));
                 CallError {
                     command,
                     target: selected.into_inner().unwrap(),
-                    ambiguous: unresolved && !dispatch.is_some_and(|error| error.was_interrupted()),
+                    ambiguous,
                     cause,
                 }
                 .into()
@@ -1281,16 +1299,30 @@ fn dispatch_failure(error: Arc<CellCommandError>, attempt: u64, budget_ms: u128)
 
 /// Whether a failed command may be retried under its identity: its
 /// outcome is unknown, or a leadership or readiness refusal proves that this
-/// attempt did not commit. Overload still fails, so a session is shed.
+/// attempt did not commit. Adapter saturation returns immediately, including
+/// when earlier checkpoints leave the command's outcome unknown.
 pub(crate) fn retry_command(error: &CellCommandError) -> bool {
+    let refusal = error.cause.refusal();
+    if matches!(
+        error.cause.as_ref(),
+        CellDispatchError::Transport(crate::raft::transport::TransportError::CommandOriginRefused)
+    ) || matches!(
+        refusal,
+        Some(super::super::CommandFailure::ApplicationOverloaded)
+    ) {
+        return false;
+    }
     error.ambiguous
         || matches!(
             error.cause.as_ref(),
             CellDispatchError::Runtime(RuntimeError::NotLeader)
         )
         || matches!(
-            error.cause.refusal(),
-            Some(super::super::CommandFailure::Unavailable)
+            refusal,
+            Some(
+                super::super::CommandFailure::Unavailable
+                    | super::super::CommandFailure::NotLeader { .. }
+            )
         )
 }
 
@@ -1368,8 +1400,16 @@ mod tests {
             (CellDispatchError::Runtime(RuntimeError::NotLeader), true),
             (CellDispatchError::Runtime(RuntimeError::NotReady), true),
             (refused(CommandFailure::Unavailable), true),
+            (refused(CommandFailure::NotLeader { leader: None }), true),
+            (
+                CellDispatchError::Transport(
+                    crate::raft::transport::TransportError::CommandOriginRefused,
+                ),
+                false,
+            ),
             (CellDispatchError::Runtime(RuntimeError::Overloaded), false),
             (refused(CommandFailure::Overloaded), false),
+            (refused(CommandFailure::ApplicationOverloaded), false),
             (refused(CommandFailure::UnsupportedCapability), false),
             (
                 CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
@@ -1385,6 +1425,32 @@ mod tests {
             )?),
             "an unknown outcome is resolved by its own identity"
         );
+        assert!(!retry_command(&error(
+            true,
+            refused(CommandFailure::ApplicationOverloaded)
+        )?));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_original_definite_interruption_resolves_ambiguity() -> anyhow::Result<()> {
+        use super::super::super::CommandFailure;
+        let original = CommandId::new(sql_ingress_identity::client(), 7)?;
+        let foreign = CommandId::new(sql_ingress_identity::client(), 8)?;
+        let error = |command, interrupted, ambiguous| CellCommandError {
+            command,
+            ambiguous,
+            cause: Box::new(CellDispatchError::Execution(
+                crate::raft::execution::ExecutionError::Refused(CommandFailure::Interrupted {
+                    command: interrupted,
+                    checkpoints: 1,
+                }),
+            )),
+        };
+        assert!(error(original, original, false).proves_interruption(original));
+        assert!(!error(original, original, true).proves_interruption(original));
+        assert!(!error(foreign, original, false).proves_interruption(original));
+        assert!(!error(original, foreign, false).proves_interruption(original));
         Ok(())
     }
 

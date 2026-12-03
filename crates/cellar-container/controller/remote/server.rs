@@ -213,5 +213,8 @@ async fn dispatch(controller: Arc<ExecutionController>, request: Request) -> Res
             ExecutionController::leased_session(&controller, claim, opening, token, payload)
                 .await?,
         ),
+        Action::ConfiguredSession { opening, payload } => Value::Session(
+            ExecutionController::configured_session(&controller, claim, opening, payload).await?,
+        ),
     })
 }

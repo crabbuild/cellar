@@ -101,10 +101,6 @@ impl ResolvedCommandReceipt {
         self.receipt.result()
     }
 
-    pub(super) fn interruption(&self) -> Option<CommandFailure> {
-        self.receipt.interruption()
-    }
-
     pub(super) fn observation(&self) -> &CellVersionObservation {
         self.proof.observation()
     }
@@ -165,11 +161,6 @@ impl CellReceiptResponse {
             ReceiptOutput::Local { selected, .. } => selected.receipt(),
             ReceiptOutput::Remote(response) => response.stored_receipt(),
         }
-    }
-
-    /// Terminal partial commitment, available only with the requested proof.
-    pub fn interruption(&self) -> Option<CommandFailure> {
-        self.receipt()?.interruption()
     }
 
     pub fn observation(&self) -> &CellVersionObservation {
@@ -675,6 +666,11 @@ impl<'a> ReceiptExecution<'a> {
                 .check(self.dispatcher.domain.mono_ms().map_err(|_| closed())?)
                 .map_err(CellDispatchError::Runtime)?;
         }
+        if let Some(failure) = selected.receipt().and_then(StoredReceipt::interruption) {
+            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                failure,
+            )));
+        }
         Ok(CellReceiptResponse {
             output: ReceiptOutput::Local {
                 command: self.request.id,
@@ -727,9 +723,9 @@ impl<'a> ReceiptExecution<'a> {
             .await
             .map_err(|_| closed())?
             .map_err(|error| match error {
-                crate::raft::transport::TransportError::Command(CommandFailure::Uncertain) => {
-                    CellDispatchError::Execution(ExecutionError::Uncertain)
-                }
+                crate::raft::transport::TransportError::Command(CommandFailure::Ambiguous {
+                    ..
+                }) => CellDispatchError::Execution(ExecutionError::Uncertain),
                 crate::raft::transport::TransportError::Command(failure) => {
                     CellDispatchError::Execution(ExecutionError::Refused(failure))
                 }

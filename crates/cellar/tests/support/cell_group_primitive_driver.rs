@@ -10,10 +10,13 @@
 // Runner-owned host paths and the test process's own clock, outside every
 // node's execution domain.
 #![allow(clippy::disallowed_methods)]
-use super::{evidence, primitive_leader, primitive_operator::Operator};
+use super::{
+    evidence, primitive_docker_lab, primitive_leader, primitive_operator::Operator,
+    primitive_replacement, primitive_sql,
+};
 use anyhow::{ensure, Context as _, Result};
 use futures_util::future::BoxFuture;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -229,6 +232,18 @@ pub struct Slot {
     pub observation: String,
 }
 
+impl From<&evidence::Slot> for Slot {
+    fn from(slot: &evidence::Slot) -> Self {
+        Self {
+            index: slot.slot as usize,
+            process: slot.process.clone(),
+            public: slot.endpoints.public.clone(),
+            command: slot.endpoints.command.clone(),
+            observation: slot.endpoints.observation.clone(),
+        }
+    }
+}
+
 /// The deployment an execution runs against, and its shared configuration.
 pub struct Deployment {
     pub slots: Vec<Slot>,
@@ -237,6 +252,8 @@ pub struct Deployment {
     pub configuration: evidence::Configuration,
     pub execution: String,
     operator: Option<Operator>,
+    pub(super) standby: Option<Slot>,
+    pub(super) admin: Option<String>,
 }
 
 /// One replicated group as every voter observes it.
@@ -245,6 +262,12 @@ pub struct ObservedGroup {
     pub history: String,
     pub voters: Vec<String>,
     pub cells: u64,
+    pub(super) namespace: String,
+    pub(super) leader_slot: usize,
+    term: u64,
+    pub(super) membership_revision: u64,
+    pub(super) members: BTreeMap<usize, u64>,
+    caught_up: bool,
 }
 
 impl Deployment {
@@ -274,7 +297,7 @@ impl Deployment {
         Ok(())
     }
 
-    async fn open(
+    pub(super) async fn open(
         execution: &evidence::Execution,
         leader: bool,
         use_operator: bool,
@@ -285,17 +308,7 @@ impl Deployment {
         let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?
             .trim()
             .to_owned();
-        let mut slots: Vec<_> = plan
-            .slots
-            .iter()
-            .map(|slot| Slot {
-                index: slot.slot as usize,
-                process: slot.process.clone(),
-                public: slot.endpoints.public.clone(),
-                command: slot.endpoints.command.clone(),
-                observation: slot.endpoints.observation.clone(),
-            })
-            .collect();
+        let mut slots: Vec<_> = plan.slots.iter().map(Slot::from).collect();
         slots.sort_by_key(|slot| slot.index);
         ensure!(
             slots.len() == (if leader { 4 } else { 3 })
@@ -335,6 +348,16 @@ impl Deployment {
             configuration: shared,
             execution: plan.execution.clone(),
             operator,
+            standby: plan
+                .slots
+                .iter()
+                .find(|slot| slot.role == "standby")
+                .map(Slot::from),
+            admin: plan
+                .slots
+                .iter()
+                .find(|slot| slot.slot == 0)
+                .and_then(|slot| slot.endpoints.admin.clone()),
         })
     }
 
@@ -370,6 +393,7 @@ impl Deployment {
         timeout: Duration,
     ) -> Result<Vec<ObservedGroup>> {
         let deadline = Instant::now() + timeout;
+        let slots: Vec<_> = self.slots[..3].iter().collect();
         loop {
             let mut observed = Vec::new();
             for slot in &self.slots[..3] {
@@ -389,7 +413,7 @@ impl Deployment {
                 );
                 observed.push(body);
             }
-            if let Some(groups) = settled(&observed, &self.slots[..3], namespaces, cells)? {
+            if let Some(groups) = settled(&observed, &slots, namespaces, cells)? {
                 return Ok(groups);
             }
             ensure!(
@@ -399,12 +423,196 @@ impl Deployment {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+
+    /// Co-locate both groups' leaders away from the fleet operator at slot 0.
+    /// Accepting a handoff does not establish that the target won the election.
+    async fn align_leaders(
+        &self,
+        initial: &[ObservedGroup],
+    ) -> Result<(usize, Vec<ObservedGroup>)> {
+        let target = if initial.iter().all(|group| group.leader_slot == 1) {
+            2
+        } else {
+            1
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "both groups must elect slot {target} before the cut"
+            );
+            let groups = self
+                .groups(&["probe", "sql"], self.configuration.occupancy, remaining)
+                .await?;
+            require_same_groups(initial, &groups)?;
+            let Some(group) = groups.iter().find(|group| group.leader_slot != target) else {
+                return Ok((target, groups));
+            };
+            let target_member = *group
+                .members
+                .get(&target)
+                .context("target member is missing")?;
+            let base = &self.slots[group.leader_slot].command;
+            let response = self
+                .client
+                .post(format!("{base}/transfer/{}", group.namespace))
+                .bearer_auth(&self.token)
+                .timeout(remaining.min(Duration::from_secs(6)))
+                .json(&json!({
+                    "member": target_member,
+                    "term": group.term,
+                    "revision": group.membership_revision,
+                }))
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            let reply: Value = response.json().await?;
+            match status {
+                202 => ensure!(
+                    reply["member"] == target_member,
+                    "handoff accepted another voter"
+                ),
+                409 | 503 => ensure!(
+                    reply["failure"].is_string(),
+                    "unexpected handoff reply: {reply}"
+                ),
+                _ => anyhow::bail!(
+                    "leadership handoff on {} returned {status}: {reply}",
+                    group.history
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Both survivors must agree, then catch the follower up to their leader's
+    /// observed commit index. An HTTP response alone proves no replicated state.
+    async fn caught_up(&self, stopped: Option<usize>) -> Result<Vec<ObservedGroup>> {
+        let slots: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|slot| slot.index < 3 && Some(slot.index) != stopped)
+            .collect();
+        self.caught_up_on(&slots).await
+    }
+
+    pub(super) async fn caught_up_on(&self, slots: &[&Slot]) -> Result<Vec<ObservedGroup>> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut observed = Vec::new();
+            for slot in slots {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Ok(Ok((200, body))) =
+                    tokio::time::timeout(remaining, self.get(&slot.observation)).await
+                {
+                    ensure!(
+                        body["slot"] == slot.index,
+                        "unexpected voter at slot {}",
+                        slot.index
+                    );
+                    observed.push(body);
+                }
+            }
+            if observed.len() == slots.len() {
+                if let Some(groups) = settled(
+                    &observed,
+                    slots,
+                    &["probe", "sql"],
+                    self.configuration.occupancy,
+                )? {
+                    if groups.iter().all(|group| group.caught_up) {
+                        return Ok(groups);
+                    }
+                }
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "voters have not caught up: {observed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Exercise the pre-replacement steps on a runner-owned deployment without
+/// minting evidence for the full leader scenario.
+pub(super) async fn probe_leader(case: &str, replace: bool) -> Result<()> {
+    let mut sql = primitive_sql::SqlBinding::default();
+    check_coverage(&sql)?;
+    let Some(execution) = evidence::Execution::from_env(case)? else {
+        return Ok(());
+    };
+    ensure!(
+        execution.cells().iter().all(|cell| {
+            cell.context().scenario == "leader" && cell.context().entry == "sql-binding"
+        }),
+        "the minority probe requires SQL leader cells"
+    );
+    let deployment = Deployment::open(&execution, replace, false).await?;
+    ensure!(
+        !replace || deployment.configuration.namespace == "managed",
+        "the replacement probe requires a managed namespace"
+    );
+    let lab = primitive_docker_lab::Lab::new(execution.plan())?;
+    sql.prepare(&deployment).await?;
+    sql.phase(Phase::Baseline, &deployment, &mut Faults::default())
+        .await?;
+    let initial = deployment
+        .groups(
+            &["probe", "sql"],
+            deployment.configuration.occupancy,
+            Duration::from_secs(60),
+        )
+        .await?;
+    let (leader, aligned) = deployment.align_leaders(&initial).await?;
+    let follower = if leader == 1 { 2 } else { 1 };
+    lab.act(leader, primitive_docker_lab::Action::Kill).await?;
+    lab.act(follower, primitive_docker_lab::Action::Disconnect)
+        .await?;
+    sql.assert_minority_refuses(&deployment, 0).await?;
+    lab.act(follower, primitive_docker_lab::Action::Connect)
+        .await?;
+    let caught_up = deployment.caught_up(Some(leader)).await?;
+    require_same_groups(&aligned, &caught_up)?;
+    ensure!(
+        aligned
+            .iter()
+            .zip(&caught_up)
+            .all(|(before, after)| after.term > before.term),
+        "every group needs a successor term after physical leader loss"
+    );
+    sql.assert_recovered_state(&deployment, follower).await?;
+    if replace {
+        primitive_replacement::replace(&deployment, &lab, leader, follower, &caught_up).await?;
+        sql.assert_recovered_state(&deployment, leader).await?;
+        eprintln!("managed SQL replacement preserved both groups and their original state");
+        return Ok(());
+    }
+    lab.act(leader, primitive_docker_lab::Action::Start).await?;
+    require_same_groups(&aligned, &deployment.caught_up(None).await?)?;
+    sql.assert_recovered_state(&deployment, leader).await?;
+    eprintln!("SQL probe observed minority refusal on all paths and recovered the original state after catch-up");
+    Ok(())
+}
+
+fn require_same_groups(before: &[ObservedGroup], after: &[ObservedGroup]) -> Result<()> {
+    ensure!(
+        before
+            .iter()
+            .map(|group| (&group.history, group.membership_revision))
+            .eq(after
+                .iter()
+                .map(|group| (&group.history, group.membership_revision))),
+        "the fault probe changed the original group histories or membership"
+    );
+    Ok(())
 }
 
 /// Every group with one agreed ready leader and `cells` cells on each replica.
 fn settled(
     observed: &[Value],
-    slots: &[Slot],
+    slots: &[&Slot],
     namespaces: &[&str],
     cells: u64,
 ) -> Result<Option<Vec<ObservedGroup>>> {
@@ -441,16 +649,50 @@ fn settled(
             && replicas.iter().all(|replica| {
                 replica["leader"] == *leader
                     && replica["term"] == replicas[0]["term"]
+                    && replica["membership_revision"] == replicas[0]["membership_revision"]
                     && replica["cells"] == cells
                     && (replica["member"] != *leader || replica["ready"] == true)
             });
         if !agreed {
             return Ok(None);
         }
+        let leader_index = replicas
+            .iter()
+            .position(|replica| replica["member"] == *leader)
+            .context("no local observation of the agreed leader")?;
+        let leader = replicas[leader_index];
+        let committed = leader["committed"]
+            .as_u64()
+            .context("leader commit index")?;
+        let members = slots
+            .iter()
+            .zip(&replicas)
+            .map(|(slot, replica)| {
+                Ok((
+                    slot.index,
+                    replica["member"].as_u64().context("voter member ID")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
         groups.push(ObservedGroup {
             history,
             voters: slots.iter().map(|slot| slot.process.clone()).collect(),
             cells,
+            namespace: leader["namespace"]
+                .as_str()
+                .context("leader namespace")?
+                .to_owned(),
+            leader_slot: slots[leader_index].index,
+            term: leader["term"].as_u64().context("leader term")?,
+            membership_revision: leader["membership_revision"]
+                .as_u64()
+                .context("membership revision")?,
+            members,
+            caught_up: replicas.iter().all(|replica| {
+                replica["applied"]
+                    .as_u64()
+                    .is_some_and(|applied| applied >= committed)
+            }),
         });
     }
     Ok(Some(groups))

@@ -42,7 +42,18 @@ def clock_cut(before, after):
 
 
 def fault_kinds(faults):
-    return sorted(faults, key=lambda kind: (kind in {"retained-restart", "process-resumed"}, kind))
+    physical = [kind for kind in coverage.LEADER_FAULT_ORDER if kind in faults]
+    return sorted(set(faults) - set(physical) - {"process-resumed"}) + physical + (
+        ["process-resumed"] if "process-resumed" in faults else [])
+
+
+def leader_events(processes):
+    leader, follower, _, standby = processes
+    schedule = [("leader-killed", [leader]), ("quorum-refused", [leader, follower]),
+                ("follower-caught-up", [follower]), ("voter-replaced", [leader, standby]),
+                ("retained-restart", [leader])]
+    return [{"sequence": sequence, "kind": kind, "subjects": subjects}
+            for sequence, (kind, subjects) in enumerate(schedule, 1)]
 
 
 class CoverageTests(unittest.TestCase):
@@ -63,29 +74,35 @@ class CoverageTests(unittest.TestCase):
         cls.inventory["unclassified"] = []
         cls.contracts["primitive-inventory.json"] = cls.encode(cls.inventory)
         cls.inputs = [{"path": path, "sha256": digest} for path, digest in cls.inventory["sdk_roots"].items()]
+        cls.guest_files = {name: source.encode() for name, source in coverage.NODE_STORAGE_FILES.items()}
+        cls.inputs.extend({"path": source, "sha256": coverage.sha(cls.guest_files[name])}
+                          for name, source in coverage.NODE_STORAGE_FILES.items())
         cls.expected = dict(coverage.cells(cls.inventory))
         cls.binaries = {}
         for feature in coverage.FEATURES:
             cls.binaries[feature] = {}
             for role in ("application", "voter", "cli", "test"):
                 ident = f"{feature}-{role}"
+                data = (coverage.pack_node_storage(cls.guest_files) if ident == "javascript-application"
+                        else f"synthetic {feature} {role}".encode())
                 cls.binaries[feature][role] = {
                     "id": ident, "role": role, "source_revision": cls.revision, "feature": feature,
-                    "artifact": cls.put(f"bin/{ident}", f"synthetic {feature} {role}".encode()),
+                    "artifact": cls.put(f"bin/{ident}", data),
                 }
         cls.test_sha = cls.binaries["native"]["test"]["artifact"]["sha256"]
         cls.runs = []
         cls.payload = cls.put("payload.bin", b"known restored bytes")
         for index, (cell, (entry, scenario, case, config, faults)) in enumerate(cls.expected.items()):
             binaries = cls.binaries[config["feature"]]
-            process_ids = [f"{n:064x}" for n in range(1, 6)]
+            process_ids = [f"{n:064x}" for n in range(1, 5 if scenario == "leader" else 6)]
+            range_b_voters = process_ids[:3] if scenario == "leader" else process_ids[2:]
             raft = config["backend"] == "cell-group-raft"
             header = {"format": 1, "source_revision": cls.revision, "case": case, "configuration": config}
             observations = {
                 **header, "platform": "docker",
                 "binaries": {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
                 "groups": [{"history": "range-a/initial", "voters": process_ids[:3], "cells": config["occupancy"]},
-                           {"history": "range-b/initial", "voters": process_ids[2:], "cells": config["occupancy"]}]
+                           {"history": "range-b/initial", "voters": range_b_voters, "cells": config["occupancy"]}]
                 if raft else [],
                 "processes": [{"id": ident, "disk": f"disk-{ident}", "cgroup": f"cgroup-{ident}",
                                "cpu_millis": 1000, "memory_bytes": 3 * 1024**3,
@@ -195,7 +212,8 @@ class CoverageTests(unittest.TestCase):
                       if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster")
                       else []}
             test = binaries["test"]["artifact"]["path"]
-            events = [docker_event("container", "create", process_ids[0])]
+            events = [docker_event("container", "create", process_ids[0],
+                                   **{coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
             for event in observations["events"]:
                 kind = event["kind"]
                 if kind in coverage.CLOCK_DIRECTIONS:
@@ -205,9 +223,11 @@ class CoverageTests(unittest.TestCase):
                 elif kind in coverage.RUSTFS_RULES:
                     events.append(docker_event("container", coverage.RUSTFS_RULES[kind], "9" * 64,
                                                **{coverage.ROLE_LABEL: "rustfs"}))
+                elif kind == "voter-replaced":
+                    events.append(docker_event("container", "start", event["subjects"][1],
+                                               **{coverage.SLOT_ROLE_LABEL: "standby"}))
                 elif kind in coverage.JOURNAL_RULES:
-                    subjects = event["subjects"][1:] if kind == "voter-replaced" else event["subjects"]
-                    for subject in subjects:
+                    for subject in event["subjects"]:
                         for event_type, action, attribute, values in coverage.JOURNAL_RULES[kind][0]:
                             extras = {attribute: sorted(values)[0]} if values else {}
                             events.append(docker_event(event_type, action, subject, **extras))
@@ -283,6 +303,33 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "inventory is incomplete"):
             self.verify(self.report(), contracts)
 
+    def test_final_report_requires_a_hashed_journal_for_every_run(self):
+        report = self.report()
+        del report["runs"][0]["journal"]
+        with self.assertRaisesRegex(coverage.CoverageError, "primitive run"):
+            self.verify(report)
+        report = self.report()
+        report["runs"][0]["journal"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(coverage.CoverageError, "different hash"):
+            self.verify(report)
+
+    def test_final_report_replays_physical_faults_in_order(self):
+        for scenario, action in (("leader", "kill"), ("shutdown", "die")):
+            with self.subTest(scenario=scenario):
+                report = self.report()
+                run = self.edit_run(report, lambda run: f"/{scenario}/" in run["cell"])
+                entries = (self.root / run["journal"]["path"]).read_bytes().splitlines()
+                without_fault = [entry for entry in entries if json.loads(entry)["Action"] != action]
+                run["journal"] = self.put("missing-fault.jsonl", b"\n".join(without_fault))
+                with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks"):
+                    self.verify(report)
+        report = self.report()
+        run = self.edit_run(report, lambda run: "/leader/" in run["cell"])
+        entries = (self.root / run["journal"]["path"]).read_bytes().splitlines()
+        run["journal"] = self.put("reordered-faults.jsonl", b"\n".join(reversed(entries)))
+        with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks"):
+            self.verify(report)
+
     def test_removing_a_required_cell_never_redefines_applicability(self):
         for fragment in ("queue/leader", "/extents/", "/unmanaged/", "/s3/", "/python/", "/javascript/",
                          "/native-no-default/", "/mixed/", "/2/axum/", "/cli/", "/admin/", "/rustfs", "/container"):
@@ -324,6 +371,24 @@ class CoverageTests(unittest.TestCase):
         report = self.report()
         report["binaries"][0]["artifact"]["sha256"] = "0" * 64
         with self.assertRaisesRegex(coverage.CoverageError, "artifact hash mismatch"):
+            self.verify(report)
+
+    def test_node_storage_report_checks_package_bytes_against_source(self):
+        report = self.report()
+        self.edit_run(report, lambda run: run["cell"].startswith(coverage.NODE_STORAGE_ENTRY + "/"))
+        application = next(binary for binary in report["binaries"] if binary["id"] == "javascript-application")
+        altered = coverage.pack_node_storage({**self.guest_files, "app.mjs": b"different program"})
+        application["artifact"] = self.put("bin/altered-application.tar", altered)
+        with self.assertRaisesRegex(coverage.CoverageError, "package differs from committed source"):
+            self.verify(report)
+
+        application["artifact"] = self.binaries["javascript"]["voter"]["artifact"]
+        with self.assertRaisesRegex(coverage.CoverageError, "must be a separate voter package"):
+            self.verify(report)
+
+        canonical = coverage.pack_node_storage(self.guest_files)
+        application["artifact"] = self.put("bin/noncanonical-application.tar", canonical + b"extra")
+        with self.assertRaisesRegex(coverage.CoverageError, "Noncanonical Node storage package archive"):
             self.verify(report)
 
     def test_skipped_failed_and_zero_selected_tests_refuse(self):
@@ -425,6 +490,24 @@ class CoverageTests(unittest.TestCase):
             contracts["primitive-inventory.json"] = self.encode(value)
             with self.assertRaisesRegex(coverage.CoverageError, expected):
                 coverage.load_contracts(contracts, self.cases)
+
+    def test_language_entries_cannot_shrink_scope_or_substitute_native_symbols(self):
+        for name, change, expected in (
+                ("primitive-inventory.json", lambda obj: obj["entries"].pop(), "hybrid language inventory"),
+                ("primitive-coverage-requirements.json",
+                 lambda obj: obj["language_scenarios"]["filesystem"].remove("archive"), "hybrid language fault schedule"),
+                ("primitive-inventory.json",
+                 lambda obj: obj["entries"][-1]["symbols"].append("cellar::sdk::Storage::sql_cursor"),
+                 "qualified public API"),
+                ("primitive-inventory.json",
+                 lambda obj: obj["entries"][-1]["paths"].append("axum"), "language primitive applicability")):
+            with self.subTest(expected=expected):
+                contracts = dict(self.contracts)
+                value = json.loads(contracts[name])
+                change(value)
+                contracts[name] = self.encode(value)
+                with self.assertRaisesRegex(coverage.CoverageError, expected):
+                    coverage.load_contracts(contracts, self.cases)
 
     def test_unclassified_exports_keep_the_inventory_partial(self):
         source = json.loads((coverage.ROOT / coverage.PACKAGE / "primitive-inventory.json").read_bytes())
@@ -833,7 +916,9 @@ class RunCheckTests(unittest.TestCase):
         for group in self.observations["groups"]:
             group["replacement"] = replacement_cuts(group, ids[0], ids[3])
         # Docker's own record of each physical fault, in the observed order.
-        self.journal = [line for event in self.observations["events"]
+        self.journal = [self.event("container", "create", ids[0], **{
+            coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
+        self.journal += [line for event in self.observations["events"]
                         for subject in (event["subjects"][1:] if event["kind"] == "voter-replaced" else event["subjects"])
                         for line in self.actions(event["kind"], subject)]
         records = []
@@ -850,19 +935,22 @@ class RunCheckTests(unittest.TestCase):
     def event(kind, action, subject, **attributes):
         """One `docker events --format '{{json .}}'` line."""
         if kind == "network":
-            actor = {"ID": "f" * 64, "Attributes": {"container": subject, "name": "execution", **attributes}}
+            actor = {"ID": "f" * 64, "Attributes": {"container": subject, "name": "cprim-synthetic", **attributes}}
         else:
             actor = {"ID": subject, "Attributes": {"image": "sha256:" + "9" * 64, **attributes}}
         return json.dumps({"Type": kind, "Action": action, "Actor": actor, "scope": "local",
                            "time": 1, "timeNano": 1})
 
     def actions(self, fault, subject):
+        if fault == "voter-replaced":
+            standby = self.observations["processes"][3]["id"]
+            return [self.event("container", "start", subject, **{coverage.SLOT_ROLE_LABEL: "standby"})] if subject == standby else []
         canonical = {
             "follower-caught-up": [("container", "start", {})],
             "leader-killed": [("container", "kill", {"signal": "9"}), ("container", "die", {"exitCode": "137"})],
             "quorum-refused": [("network", "disconnect", {})],
             "retained-restart": [("container", "die", {"exitCode": "0"}), ("container", "start", {})],
-            "voter-replaced": [("container", "start", {})],
+            "voter-replaced": [("container", "start", {coverage.SLOT_ROLE_LABEL: "standby"})],
         }
         return [self.event(kind, action, subject, **attributes)
                 for kind, action, attributes in canonical.get(fault, [])]
@@ -914,7 +1002,7 @@ class RunCheckTests(unittest.TestCase):
         for side in ("expected", "observed"):
             interrupted[side].update(outcome="unresolved", error_code=None)
             del interrupted[side]["checkpoints"]
-        with self.assertRaisesRegex(coverage.CoverageError, "requires the original definitive outcome"):
+        with self.assertRaisesRegex(coverage.CoverageError, "must settle the operation under its original identity"):
             coverage.check_ledger(self.ledger, self.entry, "retry", self.config, self.revision,
                                   self.context["case"], coverage.Artifacts(self.root))
 
@@ -1061,7 +1149,7 @@ class RunCheckTests(unittest.TestCase):
         replacement = next(event for event in self.observations["events"] if event["kind"] == "voter-replaced")
         removed, joining = replacement["subjects"]
         self.journal = [line.replace(joining, removed) for line in self.journal]
-        with self.assertRaisesRegex(coverage.CoverageError, "lacks voter-replaced for voter"):
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks voter-replaced standby start"):
             self.check()
         replacement["subjects"] = [removed, self.observations["groups"][0]["voters"][1]]
         with self.assertRaisesRegex(coverage.CoverageError, "add a new member"):
@@ -1130,6 +1218,12 @@ class RunCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(coverage.CoverageError, "lacks clock-forward offset readback"):
                 self.check()
 
+    def test_storage_bridge_detach_cannot_prove_a_raft_partition(self):
+        self.journal = [line.replace('"cprim-synthetic"', '"cprim-synthetic-objects"')
+                        if json.loads(line)["Type"] == "network" else line for line in self.journal]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks quorum-refused"):
+            self.check()
+
     def test_journal_must_keep_the_observed_fault_order(self):
         # Docker started the voter before it was killed, so the observed
         # restart after the kill never happened.
@@ -1137,6 +1231,23 @@ class RunCheckTests(unittest.TestCase):
                                         and json.loads(line)["Action"] == "start"))
         self.journal.insert(1, restart)
         with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks"):
+            self.check()
+
+    def test_a_retained_voter_restart_cannot_substitute_for_standby_start(self):
+        standby = self.observations["processes"][3]["id"]
+        leader = self.observations["processes"][0]["id"]
+        index = next(i for i, line in enumerate(self.journal) if json.loads(line)["Actor"]["ID"] == standby)
+        self.journal[index] = self.event("container", "start", leader, **{coverage.SLOT_ROLE_LABEL: "standby"})
+        with self.assertRaisesRegex(coverage.CoverageError, "voter-replaced standby start"):
+            self.check()
+        self.journal[index] = self.event("container", "start", standby, **{coverage.SLOT_ROLE_LABEL: "voter"})
+        with self.assertRaisesRegex(coverage.CoverageError, "voter-replaced standby start"):
+            self.check()
+
+    def test_replacement_cannot_claim_two_initial_voters(self):
+        replacement = next(event for event in self.observations["events"] if event["kind"] == "voter-replaced")
+        replacement["subjects"] = [process["id"] for process in self.observations["processes"][:2]]
+        with self.assertRaisesRegex(coverage.CoverageError, "remove an initial voter and add a new member"):
             self.check()
 
     def test_development_run_is_never_evidence(self):

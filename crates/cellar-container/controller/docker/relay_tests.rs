@@ -13,6 +13,35 @@ fn frame(stream: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+#[tokio::test]
+async fn tcp_open_waits_for_confirmation_and_retains_early_bytes() -> Result<()> {
+    let mut wire = frame(1, b"llo");
+    wire.extend(frame(2, b" (127.0.0.1:8080) open\n"));
+    wire.extend(frame(1, b" world"));
+    let mut stream = wire.as_slice();
+    let mut early = b"he".to_vec();
+    confirm_connect(&mut stream, 8080, 8, &mut early, b"127.0.0.1".to_vec()).await?;
+    assert_eq!(early, b"hello");
+    Demux::new(stream).read_to_end(&mut early).await?;
+    assert_eq!(early, b"hello world");
+
+    for (wire, bound) in [
+        (frame(2, b"connection refused\n"), 8),
+        (frame(1, b"oversized"), 8),
+    ] {
+        assert!(confirm_connect(
+            &mut wire.as_slice(),
+            8080,
+            bound,
+            &mut Vec::new(),
+            Vec::new()
+        )
+        .await
+        .is_err());
+    }
+    Ok(())
+}
+
 #[test]
 fn listeners_match_only_listening_sockets_on_the_port() {
     let table = "  sl  local_address rem_address   st tx_queue rx_queue

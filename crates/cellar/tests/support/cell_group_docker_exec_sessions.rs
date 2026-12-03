@@ -6,7 +6,7 @@
 //! minima. RF3 shares one native process, so stopping the leader's node stands
 //! in for SIGKILL. This is component evidence toward formal case 11 only. The
 //! port suite in `ports` reuses this profile, observer and driver.
-use super::{catalog_fault, configuration, docker_execution, managed_fixture};
+use super::{catalog_fault, configuration, docker_execution, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
     engine_api::RpcData,
@@ -300,6 +300,7 @@ impl Profile {
             max_sessions: 4,
             max_body_bytes: 4096,
             max_operation_ms: CALLBACK_MS + 2000,
+            outbound: None,
         };
         let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
         let backend = DockerBackend::create(
@@ -611,6 +612,7 @@ async fn start(
     minimum: Durability,
     adapter: Arc<NativeContainerAdapter>,
     suite: &Suite,
+    real_rustfs: bool,
 ) -> Result<ManagedCluster> {
     let class = RaftClass::new("Counter", 1, [221; 32])?
         .initializer([222; 32], |_, _| Ok(()))?
@@ -640,11 +642,24 @@ async fn start(
     options.do_classes = vec!["Counter".into()];
     application.validate_deployment(&configuration::deployment(options.clone()))?;
     let definition = application.resolve_raft_class("Counter")?;
+    let store = if real_rustfs {
+        let suffix = if minimum == Durability::S3 {
+            "s3"
+        } else {
+            "quorum"
+        };
+        catalog_fault::Store::around(rustfs::store(
+            &format!("{}-{suffix}", suite.script),
+            rooted,
+        )?)
+    } else {
+        catalog_fault::Store::default()
+    };
     let mut fixture = Fixture::with_definition_policies(
         rooted,
         vec![(definition, minimum)],
         application,
-        Arc::new(catalog_fault::Store::default()),
+        Arc::new(store),
     )
     .await?;
     fixture.configuration = Some(options);
@@ -962,7 +977,7 @@ async fn exercise(
     Ok(())
 }
 
-async fn run(rooted: bool, minimum: Durability, suite: &Suite) -> Result<()> {
+async fn run(rooted: bool, minimum: Durability, suite: &Suite, real_rustfs: bool) -> Result<()> {
     let profile = Profile::create().await?;
     let adapter = match ControllerProvider::new(profile.controller.clone()).and_then(|provider| {
         NativeContainerAdapter::new(
@@ -978,7 +993,7 @@ async fn run(rooted: bool, minimum: Durability, suite: &Suite) -> Result<()> {
             return Err(error);
         }
     };
-    let mut cluster = match start(rooted, minimum, adapter, suite).await {
+    let mut cluster = match start(rooted, minimum, adapter, suite, real_rustfs).await {
         Ok(cluster) => cluster,
         Err(error) => {
             profile.shutdown().await?;
@@ -1000,15 +1015,15 @@ async fn run(rooted: bool, minimum: Durability, suite: &Suite) -> Result<()> {
 }
 
 /// Both image modes and both durability minima, through normal SDK calls.
-pub(super) async fn qualify() -> Result<()> {
-    qualify_suite(&EXEC, "CG17_CONTAINER_EXEC_SESSION_PASS").await
+pub(super) async fn qualify(real_rustfs: bool) -> Result<()> {
+    qualify_suite(&EXEC, "CG17_CONTAINER_EXEC_SESSION_PASS", real_rustfs).await
 }
 
-async fn qualify_suite(suite: &Suite, marker: &str) -> Result<()> {
+async fn qualify_suite(suite: &Suite, marker: &str, real_rustfs: bool) -> Result<()> {
     let mut failures = Vec::new();
     for rooted in [false, true] {
         for minimum in [Durability::Quorum, Durability::S3] {
-            match Box::pin(run(rooted, minimum, suite)).await {
+            match Box::pin(run(rooted, minimum, suite, real_rustfs)).await {
                 Ok(()) => eprintln!("{marker} extents={rooted} minimum={minimum:?}"),
                 Err(error) => {
                     failures.push(format!("extents={rooted} minimum={minimum:?}: {error:#}"))
