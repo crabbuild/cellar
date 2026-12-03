@@ -30,8 +30,16 @@ async fn fixture() -> Result<Fixture> {
 }
 
 pub(super) async fn fixture_in_domain(domain: Arc<ExecutionDomain>) -> Result<Fixture> {
+    fixture_with_outbound(domain, None).await
+}
+
+async fn fixture_with_outbound(
+    domain: Arc<ExecutionDomain>,
+    outbound: Option<DockerOutboundOptions>,
+) -> Result<Fixture> {
     let root = tempfile::tempdir()?.keep();
     eprintln!("retained Docker receipt concurrency: {}", root.display());
+    let resource = outbound.as_ref().map(|_| "a".repeat(64));
     let options = DockerOptions {
         directory: root.join("backend"),
         socket: root.join("unopened-engine.sock"),
@@ -47,7 +55,7 @@ pub(super) async fn fixture_in_domain(domain: Arc<ExecutionDomain>) -> Result<Fi
         max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
-        outbound: None,
+        outbound,
     };
     let identity = options.identity()?;
     let history = CellHistory {
@@ -69,7 +77,7 @@ pub(super) async fn fixture_in_domain(domain: Arc<ExecutionDomain>) -> Result<Fi
     let current: ExecutionClaim = serde_json::from_value(json!({
         "format":1,"cluster":history.cluster.bytes(),"namespace":history.namespace.bytes(),"cell":history.cell.as_str(),"incarnation":history.incarnation.bytes(),
         "binding":identity.binding,"key":key,"sequence":1,"owner":"d".repeat(64),
-        "checkpoint":{"revision":1,"activation_epoch":1,"record":{"provider":identity.provider,"configuration_digest":identity.configuration_digest,"parameters_digest":"e".repeat(64),"generation":1,"request_id":"f".repeat(32),"resource_id":null,"intent":"running","observation":"pending"}}
+        "checkpoint":{"revision":1,"activation_epoch":1,"record":{"provider":identity.provider,"configuration_digest":identity.configuration_digest,"parameters_digest":"e".repeat(64),"generation":1,"request_id":"f".repeat(32),"resource_id":resource,"intent":"running","observation":if resource.is_some(){"confirmed"}else{"pending"}}}
     }))?;
     let fs = domain.run(async { cellar::asyncrt::fs() }).await?;
     let policy = options.clone();
@@ -154,6 +162,72 @@ pub(super) async fn fixture_in_domain(domain: Arc<ExecutionDomain>) -> Result<Fi
         known,
         unknown,
     })
+}
+
+#[tokio::test]
+async fn live_outbound_inspection_failure_settles_only_the_original_rule() -> Result<()> {
+    let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
+    let result = async {
+        let f = fixture_with_outbound(
+            domain.clone(),
+            Some(DockerOutboundOptions {
+                helper_image: format!("sha256:{}", "c".repeat(64)),
+                executable: "/bin/egress".into(),
+                nft_path: "/bin/nft".into(),
+                dns: "127.0.0.1:53".parse()?,
+                https: false,
+            }),
+        )
+        .await?;
+        let body = serde_json::to_vec(&super::super::outbound::Configuration {
+            format: 1,
+            id: [4; 16],
+            target: "service.test".into(),
+        })?;
+        let expires = domain
+            .run(async { u64::try_from(cellar::asyncrt::wall_ms()) })
+            .await??
+            + 4000;
+        let command =
+            ExecutionOperation::new([3; 16], ExecutionOperationKind::Configure, &body, expires)?;
+        // The configured Engine socket is absent. Resource inspection fails
+        // after reservation and before any request can reach the helper.
+        let outcome = f
+            .backend
+            .clone()
+            .execute(f.current.clone(), command.clone(), body.clone())
+            .await?;
+        ensure!(outcome == ExecutionOutcome::Refused);
+        let attempts = f.backend.journal.attempts.load(Ordering::Acquire);
+        let replay = f
+            .backend
+            .clone()
+            .execute(f.current.clone(), command.clone(), body)
+            .await?;
+        ensure!(replay == outcome);
+        ensure!(f.backend.journal.attempts.load(Ordering::Acquire) == attempts);
+        let original = ExecutionPendingOperation {
+            claim: f.current.clone(),
+            operation: command,
+        };
+        ensure!(
+            f.backend
+                .clone()
+                .reconcile(f.current.clone(), original)
+                .await?
+                == Some(ExecutionOutcome::Refused)
+        );
+        ensure!(f
+            .backend
+            .clone()
+            .reconcile(f.current, f.unknown)
+            .await?
+            .is_none());
+        Ok(())
+    }
+    .await;
+    domain.shutdown().await;
+    result
 }
 
 #[tokio::test]

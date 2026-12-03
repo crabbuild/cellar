@@ -419,11 +419,12 @@ impl DockerBackend {
                 .get_mut(&id)
                 .context("Docker operation missing")?;
             ensure!(
-                !operation.awaiting_outbound_entry
-                    || matches!(
-                        outcome,
-                        ExecutionOutcome::Refused | ExecutionOutcome::ExpiredBeforeSubmission
-                    ),
+                operation.outcome.is_none()
+                    && (!operation.awaiting_outbound_entry
+                        || matches!(
+                            outcome,
+                            ExecutionOutcome::Refused | ExecutionOutcome::ExpiredBeforeSubmission
+                        )),
                 ExecutionControllerFailure::RecoveryPending
             );
             operation.awaiting_outbound_entry = false;

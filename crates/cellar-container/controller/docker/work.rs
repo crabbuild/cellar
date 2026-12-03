@@ -15,6 +15,16 @@ fn observation(operation: &ExecutionOperation) -> bool {
     )
 }
 
+fn no_entry_outcome(operation: &ExecutionOperation, deadline: u64) -> Result<ExecutionOutcome> {
+    let expired = cellar::asyncrt::mono_ms() >= deadline
+        || u64::try_from(cellar::asyncrt::wall_ms())? >= operation.expires_unix_ms;
+    Ok(if expired {
+        ExecutionOutcome::ExpiredBeforeSubmission
+    } else {
+        ExecutionOutcome::Refused
+    })
+}
+
 impl Job {
     pub(super) async fn run(
         &self,
@@ -27,13 +37,7 @@ impl Job {
         let service = &self.backend;
         let id = hex(&operation.id);
         if service.check_operation(&claim, &operation).is_err() {
-            let expired = cellar::asyncrt::mono_ms() >= deadline
-                || u64::try_from(cellar::asyncrt::wall_ms())? >= operation.expires_unix_ms;
-            let outcome = if expired {
-                ExecutionOutcome::ExpiredBeforeSubmission
-            } else {
-                ExecutionOutcome::Refused
-            };
+            let outcome = no_entry_outcome(&operation, deadline)?;
             service
                 .record_outcome(self.key.clone(), id, outcome.clone())
                 .await?;
@@ -43,12 +47,13 @@ impl Job {
             .execute(&claim, &operation, request, deadline, session)
             .await;
         let settled = async {
-            let bytes = result?;
-            ensure!(
-                bytes.len() <= service.options.max_body_bytes * 2 + 4096,
-                "Docker result exceeds bound"
-            );
-            let outcome = ExecutionOutcome::Completed(bytes);
+            let outcome = result?;
+            if let ExecutionOutcome::Completed(bytes) = &outcome {
+                ensure!(
+                    bytes.len() <= service.options.max_body_bytes * 2 + 4096,
+                    "Docker result exceeds bound"
+                );
+            }
             service
                 .record_outcome(self.key.clone(), id, outcome.clone())
                 .await?;
@@ -75,7 +80,7 @@ impl Job {
         request: Work,
         deadline: u64,
         session: Option<Reservation>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<ExecutionOutcome> {
         let service = &self.backend;
         let remaining = deadline.saturating_sub(cellar::asyncrt::mono_ms());
         let work = async {
@@ -85,18 +90,28 @@ impl Job {
                         .engine
                         .execute(service, claim, operation, request, session)
                         .await?;
-                    Ok(serde_json::to_vec(&reply)?)
+                    Ok(ExecutionOutcome::Completed(serde_json::to_vec(&reply)?))
                 }
                 Work::Outbound(configuration) => {
-                    service.check_operation(claim, operation)?;
-                    let policy = service
-                        .options
-                        .outbound
-                        .as_ref()
-                        .context("Docker egress profile is disabled")?;
-                    let target = policy.target(&configuration)?;
-                    let (_, state) = service.engine.resource(claim).await?;
-                    let run = service.engine.require_network(claim, &state).await?;
+                    // Policy and Engine inspection cannot install a rule. A
+                    // failure while the pre-entry marker still holds can
+                    // settle the exact original operation in this live owner.
+                    let prepared = async {
+                        service.check_operation(claim, operation)?;
+                        let policy = service
+                            .options
+                            .outbound
+                            .as_ref()
+                            .context("Docker egress profile is disabled")?;
+                        let target = policy.target(&configuration)?;
+                        let (_, state) = service.engine.resource(claim).await?;
+                        let run = service.engine.require_network(claim, &state).await?;
+                        Ok::<_, anyhow::Error>((target, run))
+                    }
+                    .await;
+                    let Ok((target, run)) = prepared else {
+                        return no_entry_outcome(operation, deadline);
+                    };
                     let original_claim = claim.clone();
                     let original_operation = operation.clone();
                     service
@@ -113,7 +128,7 @@ impl Job {
                     )
                     .await?;
                     service.check_operation(claim, operation)?;
-                    Ok(Vec::new())
+                    Ok(ExecutionOutcome::Completed(Vec::new()))
                 }
             }
         };
@@ -142,7 +157,7 @@ impl Job {
                 let transition = inactive?;
                 stopped?;
                 rescanned?;
-                if let Some(transition) = transition.filter(|_| result.is_ok()) {
+                if let Some(transition) = transition.filter(|_| matches!(&result, Ok(ExecutionOutcome::Completed(_)))) {
                     let key = self.key.clone();
                     let original = claim.clone();
                     service.update(move |state| {
