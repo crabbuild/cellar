@@ -373,6 +373,11 @@ through reservation apply or joined rollback. Cleanup waits for the same turn
 and obtains a current target barrier before certifying absence. A successor
 revalidates the source prepare under its own target turn. This closes the gap
 where a queued positive prepare read could outlive the abort proof.
+The turn must allow a source read when both cells share a group and the SQL
+pool has one slot. Acquire the reservation turn before taking a target SQL
+lease. Park the originating writer at its proved checkpoint while the target
+reads the prepare. Resume that writer to commit the arm, then park it again
+before target business dispatch.
 
 Private binding commands now use binding-specific authenticated peer purposes
 and target admission. The arm adds a second proof to that admission. A
@@ -381,6 +386,9 @@ source version and independently establish archive coverage at an S3 minimum.
 The target writer then checks the corresponding reservation before business
 entry. The existing cell version token authenticates the image and witness.
 The source read must also authenticate the row and achieved durability.
+After waiting for archive coverage, recheck the exact source decision under a
+fresh quorum read. A later image can contain an abort or a changed selection.
+Its higher sequence alone cannot renew a prepare proof from the earlier image.
 
 The target receipt layout can hold a tentative child at its final
 `(client, sequence)` key. A virgin lane holds a zero client watermark until

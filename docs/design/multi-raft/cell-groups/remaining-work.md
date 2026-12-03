@@ -146,7 +146,7 @@ and guest SDK declarations pinned to the verified source. The storage
 examples exercise the guest SDK. A diagnostic Docker target stages the
 verified Node package and drives three public voters. Its physical run and
 the full language voter and driver set remain due. The native export audit
-still has thousands of unclassified compiled exports.
+still has 2,797 unclassified compiled exports.
 Prioritize the issues that could prevent a committed operation from settling
 and the infrastructure needed to prove it.
 
@@ -161,9 +161,9 @@ and the infrastructure needed to prove it.
 The source prepare, target reservation and source arm must establish one
 durable ordering before the child runs. Wire the live checks and the target's
 in-place settlement through the exact receipt and sequence. Verify maximum
-occupancy, restart, movement and post-horizon receipt checks. The retention follow-up
-applies decision 5 to `Unfinished` receipts and skips prefixes pinned by
-payloads or an unconfirmed child settlement. Its regression fixtures check
+occupancy, restart, movement and post-horizon receipt checks. The retention
+follow-up applies decision 5 to `Unfinished` receipts and skips prefixes
+pinned by payloads or an unconfirmed child settlement. Its regression fixtures check
 that a pruned invocation returns `CommandExpired`, drops completed child rows,
 and leaves pending children for recovery. The saturated child-recovery and
 byte-quota cases still need a recovery path and physical evidence.
