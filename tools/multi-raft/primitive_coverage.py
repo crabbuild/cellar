@@ -197,6 +197,7 @@ def verify_node_storage(data, source_inputs):
     except tarfile.TarError as error:
         raise CoverageError("Invalid Node storage package archive") from error
     require(data == pack_node_storage(files), "Noncanonical Node storage package archive")
+    return files
 
 
 def source_digest(source_inputs):

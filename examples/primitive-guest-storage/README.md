@@ -88,8 +88,30 @@ used by the [primitive lab](../primitive-coverage/README.md). Run the voter's
 with its persistent data directory and public and internal listeners. All three
 voters use the same compiled inventory and a fresh, isolated catalog.
 
-The [primitive runner](../../tools/multi-raft/README.md) still needs to build and
-mount that runtime closure from the staged archive, verify the running voter
-and package, and drive the two-group Docker fault scenario. V8 and CPython
-staging also remain pending. The development fixtures exercise application
-operation-ID replay after a leadership transfer in one process.
+### Docker diagnostic
+
+Build the `primitive-node` image on the dedicated Colima lab from a clean
+commit. The build embeds the Node inventory and leaves the application mount
+empty. The runner verifies the staged tar against the image's source manifest,
+then mounts those exact files read-only for provisioning and voting.
+
+```sh
+revision=$(git rev-parse HEAD)
+git archive "$revision" | docker --context colima-cellar-multi-raft-p build \
+  --target primitive-node --build-arg "SOURCE_REVISION=$revision" \
+  -f tools/multi-raft/primitive.Dockerfile -t cellar-primitive-node-storage:run -
+image=$(docker --context colima-cellar-multi-raft-p image inspect --format '{{.Id}}' \
+  cellar-primitive-node-storage:run)
+python3 tools/multi-raft/primitive_runner.py run --platform docker \
+  --entry javascript-cell-storage --scenario retry \
+  --only javascript-cell-storage-retry-umq1 --probe node-storage --image "$image" \
+  --colima-profile cellar-multi-raft-p --colima-home /absolute/colima-home \
+  --report /absolute/report --private /absolute/private
+```
+
+The probe checks one unmanaged group on three constrained voters. It exercises
+SDK storage and original operation-ID replay through each voter's public
+listener, then checks that the voters exit cleanly. The retry deployment
+provides the layout for this diagnostic. Formal evidence still requires a
+two-group driver with a committed response lost under a Docker fault. V8 and
+CPython staging remain pending.

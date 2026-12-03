@@ -5,15 +5,18 @@
 No process or container starts here."""
 
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
 import primitive_coverage as coverage
 import primitive_docker as docker
 import primitive_lab as lab
+import primitive_node_inventory as node_inventory
 import primitive_runner as runner
 
 
@@ -85,6 +88,183 @@ class GuestStagingTests(unittest.TestCase):
                 runner.stage_guest(report, repository)
 
 
+class NodeStorageTests(unittest.TestCase):
+    def test_source_image_selects_and_checks_its_node_runtime(self):
+        sources = {path: coverage.sha(path.encode()) for path in coverage.NODE_STORAGE_FILES.values()}
+        sources["tools/multi-raft/primitive_node_storage_test.sh"] = "d" * 64
+        digests = {"voter": "a" * 64, "cli": "b" * 64, "test": "d" * 64}
+        revision = "f" * 40
+        executable = f"{docker.NODE_PREFIX}/bin/node"
+        files = {f"{docker.NODE_APP}/{name}": {"sha256": sources[path], "executable": False}
+                 for name, path in coverage.NODE_STORAGE_FILES.items()}
+        files[executable] = {"sha256": "c" * 64, "executable": True}
+        inventory = {"prefix": docker.NODE_PREFIX, "executable": executable,
+                     "entry": f"{docker.NODE_APP}/app.mjs", "working_directory": docker.NODE_APP, "files": files}
+
+        def image(*args):
+            if args[0] == "info":
+                return f"linux 2 8 {16 * 1024 ** 3}"
+            if args[0] == "ps":
+                return ""
+            if args[0] == "image":
+                return revision
+            path = args[-1]
+            if path.endswith(docker.MANIFEST):
+                return "\n".join(f"{digest}  {name}" for name, digest in sources.items())
+            if path.endswith("/node-inventory.json"):
+                return json.dumps(inventory)
+            if path == executable:
+                return f"{'c' * 64}  {executable}"
+            role = next(role for role, name in docker.NODE_BINARIES.items() if path.endswith("/" + name))
+            return f"{digests[role]}  {path}"
+
+        lab_image = mock.Mock()
+        lab_image.docker.side_effect = image
+        options = (lab_image, "sha256:" + "1" * 64, revision, sources)
+        self.assertEqual(docker.preflight(*options, feature="javascript"), digests)
+        files[f"{docker.NODE_APP}/app.mjs"]["sha256"] = "e" * 64
+        with self.assertRaisesRegex(lab.RunnerError, "inventory differs from committed source"):
+            docker.preflight(*options, feature="javascript")
+
+    def test_capture_binds_source_files_and_the_node_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            node = root / "bin/node"
+            node.parent.mkdir()
+            node.write_bytes(b"fake Node for inventory capture only")
+            metadata = {"platform": "linux", "version": "24.13.1", "arch": "arm64"}
+            with mock.patch.object(node_inventory.subprocess, "check_output", return_value=json.dumps(metadata)):
+                inventory = node_inventory.capture(root)
+            self.assertEqual(inventory["target"], "aarch64-unknown-linux-gnu")
+            self.assertEqual(inventory["entry"], str(root / "app/app.mjs"))
+            self.assertEqual(inventory["files"][str(node)]["sha256"], coverage.sha(node.read_bytes()))
+            for name, source in coverage.NODE_STORAGE_FILES.items():
+                path = root / "app" / name
+                self.assertEqual(path.read_bytes(), (coverage.ROOT / source).read_bytes())
+                self.assertEqual(inventory["files"][str(path)]["sha256"], coverage.sha(path.read_bytes()))
+
+    def test_provisioner_and_voter_mount_the_same_readonly_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            instance = mock.Mock()
+            instance.docker.side_effect = lambda action, *_args, **_kwargs: "exited 0" if action == "inspect" else "a" * 64
+            package = {name: b"verified" for name in coverage.NODE_STORAGE_FILES}
+            docker_platform = docker.Docker(instance, "sha256:" + "1" * 64, "/guest", Path(directory) / "private",
+                                            "unmanaged", {"feature": "javascript"}, "node-1", package_files=package)
+            docker_platform.prefix, docker_platform.storage_prefix = "10.231.7", "10.231.8"
+            docker_platform.network_name, docker_platform.storage_network = "peer", "objects"
+            docker_platform.user, docker_platform.bucket = "1000:1000", "isolated"
+            slot = {"slot": 0, "disk": "/guest/node-1/slot-0", "identity": {"label": "primitive-0"}}
+            docker_platform.voters = [slot]
+            docker_platform.provision()
+            docker_platform.create(slot)
+            instance.push.assert_called_once_with("/guest/node-1/application",
+                                                 {name: (b"verified", 0o644) for name in package})
+            provision, voter = [call.args for call in instance.docker.call_args_list if call.args[0] == "create"]
+            for command in (provision, voter):
+                self.assertIn("type=bind,src=/guest/node-1/application,dst=" + docker.NODE_APP + ",readonly", command)
+                self.assertEqual(command[command.index("--entrypoint") + 1], docker.NODE_VOTER)
+                self.assertEqual(command.count("--network"), 2)
+            self.assertEqual(provision[-2:], ("provision", "/provision"))
+
+            instance.docker.side_effect = ["123", f"{'9' * 64}  /proc/1/exe"]
+            with self.assertRaisesRegex(lab.RunnerError, "Running Node voter executable differs"):
+                docker_platform.identity(slot, "f" * 64)
+
+    def test_guest_roles_stage_separately_from_the_native_roles(self):
+        digests = {role: coverage.sha(role.encode()) for role in docker.NODE_BINARIES}
+        app_digest = coverage.sha(b"verified archive")
+        instance = mock.Mock()
+
+        def image(*args):
+            if args[0] == "cp":
+                role = next(role for role, name in docker.NODE_BINARIES.items() if args[1].endswith("/" + name))
+                Path(args[2]).write_bytes(role.encode())
+            return "container"
+
+        instance.docker.side_effect = image
+        instance.run.side_effect = ["", "\n".join(f"{digest}  {role}" for role, digest in digests.items())]
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            result = docker.stage_image(instance, "image", report, "/guest/report", digests,
+                                        feature="javascript", application=app_digest)
+            self.assertEqual(result, {**digests, "application": app_digest})
+            self.assertEqual(sorted(path.name for path in (report / "binaries/javascript").iterdir()),
+                             ["cli", "test", "voter"])
+            self.assertIn("/guest/report/binaries/javascript", instance.run.call_args.args[0])
+            with self.assertRaisesRegex(lab.RunnerError, "Node application must be a distinct verified artifact"):
+                docker.stage_image(instance, "image", report, "/guest/report", digests,
+                                   feature="javascript", application=digests["voter"])
+
+    def test_node_execution_can_pass_only_as_a_diagnostic(self):
+        platform = mock.Mock(name="docker")
+        platform.name, platform.ident, platform.restarts, platform.journal_path = "docker", "node-test-1", {}, None
+        platform.secret_values.return_value = []
+        platform.stop.return_value = {slot: 0 for slot in range(3)}
+        digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+        processes = [{"voter_sha256": digests["voter"]} for _ in range(3)]
+        urls = [f"http://10.231.7.{10 + slot}:8080" for slot in range(3)]
+        platform.deploy.return_value = (processes, [{"endpoints": {"public": url}} for url in urls], {})
+        case = runner.NODE_STORAGE_PROBE
+        output = f"{case}\n".encode()
+        platform.run_test.return_value = (output, runner.PROBE_COMPLETION[case].encode(), 0)
+        plan = next(execution for execution in runner.plan(runner.load_inventory(), [coverage.NODE_STORAGE_ENTRY], ["retry"])
+                    if execution["name"].endswith("-umq1"))
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            attempt = runner.run_execution(platform, report, runner.node_storage_probe(plan), digests, "a" * 40, False, 30)
+            self.assertTrue(attempt["passed"])
+            self.assertFalse(attempt["evidence"])
+            self.assertEqual(attempt["argv"], ["binaries/javascript/test", case, *urls])
+            with mock.patch.object(runner, "source_manifest", return_value={}):
+                summary = runner.assemble(report)
+            self.assertEqual((summary["status"], summary["cited_cells"]), ("diagnostic", 0))
+
+    def test_the_driver_checks_exact_http_results_on_three_public_listeners(self):
+        expected = [
+            (0, "/cells/one", {"id": "original", "delta": 2}, 200, {"count": 2, "writes": 1}),
+            (1, "/cells/two", {"id": "original", "delta": 5}, 200, {"count": 5, "writes": 1}),
+            (2, "/cells/one", {"id": "next", "delta": 4}, 200, {"count": 6, "writes": 2}),
+            (1, "/cells/one", {"id": "original", "delta": 2}, 200, {"count": 2, "writes": 1}),
+            (2, "/cells/one", {"id": "original", "delta": 3}, 409, {"error": "operation identity conflict"}),
+            (0, "/cells/one", None, 200, {"count": 6, "writes": 2}),
+            (2, "/cells/two", None, 200, {"count": 5, "writes": 1}),
+        ]
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.check(None)
+
+            def do_POST(self):
+                self.check(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+
+            def check(self, payload):
+                observed = (self.server.slot, self.path, payload)
+                row = expected[len(seen)]
+                seen.append(observed)
+                self.send_response(row[3] if observed == row[:3] else 500)
+                self.end_headers()
+                self.wfile.write(json.dumps(row[4], separators=(",", ":")).encode())
+
+            def log_message(self, _format, *_args):
+                pass
+
+        urls = []
+        for slot in range(3):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.slot = slot
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            urls.append(f"http://127.0.0.1:{server.server_port}")
+        script = coverage.ROOT / "tools/multi-raft/primitive_node_storage_test.sh"
+        result = subprocess.run(["sh", script, runner.NODE_STORAGE_PROBE, *urls],
+                                check=True, capture_output=True, text=True, timeout=10)
+        self.assertEqual(seen, [row[:3] for row in expected])
+        self.assertEqual(result.stdout.splitlines(), [runner.NODE_STORAGE_PROBE])
+        self.assertIn(runner.PROBE_COMPLETION[runner.NODE_STORAGE_PROBE], result.stderr.splitlines())
+
+
 class PlanningTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -96,6 +276,16 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
         self.assertEqual((len(executions), cells), (2920, 6056))
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
+
+    def test_node_storage_probe_selects_one_diagnostic_configuration(self):
+        executions = runner.plan(self.inventory, [coverage.NODE_STORAGE_ENTRY], ["retry"])
+        selected = next(execution for execution in executions if execution["name"].endswith("-umq1"))
+        probe = runner.node_storage_probe(selected)
+        self.assertEqual(probe["case"], runner.NODE_STORAGE_PROBE)
+        self.assertTrue(probe["diagnostic"])
+        self.assertEqual(runner.execution_slots(probe), (3, 3))
+        with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
+            runner.node_storage_probe(next(execution for execution in executions if execution != selected))
 
     def test_hybrid_language_executions_use_their_own_feature_and_driver_path(self):
         expected_by_entry = {"cell-storage": 96, "alarms-cron": 96, "filesystem": 96, "websocket": 64,

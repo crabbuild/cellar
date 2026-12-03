@@ -41,10 +41,12 @@ ROOT = coverage.ROOT
 
 TEST = "native_cell_groups_primitives"
 KV_PUBLIC_PROBE = "primitive_kv_public_binding_probe"
+NODE_STORAGE_PROBE = "primitive_node_storage_probe"
 SQL_MINORITY_PROBE = "primitive_sql_leader_minority_probe"
 SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
     KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
+    NODE_STORAGE_PROBE: "Node storage checked writes, independent cells and original results across voters",
     SQL_MINORITY_PROBE: "SQL probe observed minority refusal on all paths and recovered the original state after catch-up",
     SQL_REPLACEMENT_PROBE: "managed SQL replacement preserved both groups and their original state",
 }
@@ -161,6 +163,16 @@ def kv_probe(execution):
     require(execution["entry"] == "kv-binding" and execution["scenario"] == "retry",
             "The KV public probe needs a KV retry deployment")
     return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
+
+
+def node_storage_probe(execution):
+    deployment = execution["deployment"]
+    require(execution["entry"] == coverage.NODE_STORAGE_ENTRY and execution["scenario"] == "retry"
+            and deployment["feature"] == "javascript" and deployment["namespace"] == "unmanaged"
+            and deployment["image"] == "materialized" and deployment["minimum"] == "quorum"
+            and deployment["occupancy"] == 1,
+            "The Node storage probe needs the unmanaged materialized Quorum storage retry deployment")
+    return {**execution, "case": NODE_STORAGE_PROBE, "diagnostic": True}
 
 
 def sql_probe(execution, replace):
@@ -327,7 +339,12 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         processes, slot_records, rustfs = platform.deploy(slots, binaries["voter"], ident)
         _, contexts = write_plan(report, ident, planned, platform.name, revision, binaries, processes,
                                  slot_records, rustfs)
-        argv = ["binaries/native/test", planned["case"], "--exact", "--test-threads=1", "--nocapture"]
+        feature = planned["deployment"]["feature"]
+        argv = [f"binaries/{feature}/test", planned["case"]]
+        if planned["case"] == NODE_STORAGE_PROBE:
+            argv.extend(slot["endpoints"]["public"] for slot in slot_records)
+        else:
+            argv.extend(("--exact", "--test-threads=1", "--nocapture"))
         # libtest's status lines and the evidence markers are the command's
         # standard output, which the verifier reads intact. Diagnostics and
         # failures go to standard error, kept beside it.
@@ -346,7 +363,13 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     if contexts and attempt.get("exit_code") == 0:
         if diagnostic:
             try:
-                coverage.exact_test((directory / "output.log").read_text(), planned["case"], None)
+                output = (directory / "output.log").read_text()
+                if planned["case"] == NODE_STORAGE_PROBE:
+                    require(output.splitlines() == [NODE_STORAGE_PROBE], "The Node driver did not complete its exact probe")
+                    require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
+                            "The Node probe's voters did not exit cleanly")
+                else:
+                    coverage.exact_test(output, planned["case"], None)
                 require(PROBE_COMPLETION[planned["case"]] in (directory / "stderr.log").read_text().splitlines(),
                         "The probe did not exercise its deployment")
                 attempt["passed"] = True
@@ -381,10 +404,12 @@ def assemble(report, repository=ROOT):
     require(len(revisions) <= 1, "Passing runs come from more than one source revision")
     inventory = load_inventory(repository)
     expected = dict(coverage.cells(inventory))
-    binaries = [{"id": f"native-{role}", "role": role, "source_revision": next(iter(revisions), None),
-                 "feature": "native", "artifact": artifact(report, report / "binaries/native" / role)}
-                for role in ("voter", "cli", "test")]
-    binaries.append({**binaries[0], "id": "native-application", "role": "application"})
+    binaries = []
+    if passing or (report / "binaries/native").is_dir():
+        binaries = [{"id": f"native-{role}", "role": role, "source_revision": next(iter(revisions), None),
+                     "feature": "native", "artifact": artifact(report, report / "binaries/native" / role)}
+                    for role in ("voter", "cli", "test")]
+        binaries.append({**binaries[0], "id": "native-application", "role": "application"})
     runs, cited = [], set()
     for attempt in passing:
         directory = report / "executions" / attempt["execution"]
@@ -440,7 +465,7 @@ def main():
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
-    parser.add_argument("--probe", choices=("kv-public-binding", "sql-minority", "sql-managed-replacement"),
+    parser.add_argument("--probe", choices=("kv-public-binding", "node-storage", "sql-minority", "sql-managed-replacement"),
                         help="run: diagnose one selected execution without recording acceptance evidence")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
@@ -487,10 +512,14 @@ def main():
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
                 executions = [kv_probe(executions[0])]
+            elif args.probe == "node-storage":
+                require(args.platform == "docker", "The Node storage probe requires Docker")
+                executions = [node_storage_probe(executions[0])]
             else:
                 require(args.platform == "docker", "The SQL leader probes require the Docker platform")
                 executions = [sql_probe(executions[0], replace=args.probe == "sql-managed-replacement")]
-        unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {"native"})
+        feature = "javascript" if args.probe == "node-storage" else "native"
+        unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {feature})
         require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
         report.mkdir(parents=True, exist_ok=True)
         revision, dirty = source_revision()
@@ -501,14 +530,22 @@ def main():
             lab = Colima(args.colima_profile, args.colima_home)
             guest = lab.run('printf %s "$HOME"') + f"/cellar-primitive/{report.name}"
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
-            binaries = stage_image(lab, args.image, report, f"{guest}/report",
-                                   preflight(lab, args.image, revision, source_manifest(revision=revision),
-                                             voter_slots=voter_slots))
+            manifest = source_manifest(revision=revision)
+            digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature)
+            package_files, application = None, None
+            if feature == "javascript":
+                guest_manifest = stage_guest(report)
+                require(guest_manifest["source_revision"] == revision, "The staged package comes from another revision")
+                application = guest_manifest["artifact"]["sha256"]
+                data = coverage.Artifacts(report).bytes(guest_manifest["artifact"])
+                package_files = coverage.verify_node_storage(data, manifest)
+            binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
+                                   feature=feature, application=application)
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
-                              voter_deployment(planned), ident, args.voter_log)
+                              voter_deployment(planned), ident, args.voter_log, package_files=package_files)
         else:
             require(None not in (args.voter, args.cli, args.test),
                     "the development platform needs --voter, --cli and --test")
