@@ -148,8 +148,14 @@ JavaScript and 592 Python cells.
    failed its public state readback. An archive timing run showed a
    background publication racing the foreground proof for the same target
    reservation cut. S3 reservation dispatch now takes the existing
-   foreground scheduling guard for the original attempt lifetime. The
-   patched deadline and latency still need a runtime check.
+   foreground scheduling guard for the original attempt lifetime. A
+   separate Node extent/S3 isolation probe used the development object store
+   and a host artifact whose reservation path lacks that guard. Its public
+   Queue send returned in 4.071 seconds. The forwarded guest SQL callback
+   ran, and the broker's terminal receipt reached S3. The public delivery
+   count still timed out. The shared bindings test target now uses the
+   recursion limit required by the Axum service bound. The guard and public
+   readback still need a runtime check on a pinned host.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
