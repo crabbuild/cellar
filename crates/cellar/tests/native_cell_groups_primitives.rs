@@ -3694,7 +3694,12 @@ async fn fragmented_kv_payloads_progress_without_reopening_sqlite_per_chunk() ->
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kv_payload_reads_resume_after_outage_and_retained_restart() -> Result<()> {
-    Box::pin(kv_bindings::qualify_payload_recovery(false, false)).await
+    Box::pin(kv_bindings::qualify_payload_recovery(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kv_payload_survives_collection_and_replay_from_an_older_cut() -> Result<()> {
+    Box::pin(kv_bindings::qualify_payload_archive(false)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3722,7 +3727,13 @@ async fn rustfs_kv_stream_intake_obeys_its_original_operation_deadline() -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated real RustFS"]
 async fn rustfs_kv_payload_reads_resume_after_outage_and_retained_restart() -> Result<()> {
-    Box::pin(kv_bindings::qualify_payload_recovery(true, false)).await
+    Box::pin(kv_bindings::qualify_payload_recovery(true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_kv_payload_survives_collection_and_replay_from_an_older_cut() -> Result<()> {
+    Box::pin(kv_bindings::qualify_payload_archive(true)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

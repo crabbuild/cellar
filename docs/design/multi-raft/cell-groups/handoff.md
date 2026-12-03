@@ -752,12 +752,17 @@ failed baseline so each family drill can establish that it reached its fault.
    either fault. The older-cut run at `5792841ab` passed the public refusal
    and restored live reads in memory. It then timed out awaiting coverage of
    applied indices 45 and 46. The retained registry selected indices 37 and
-   38 respectively. The leader journals held reservation intents while the
-   follower journals were still acquiring those published cuts. Capture
-   per-voter publisher status and archive stage traces at that boundary. Once
-   replay reaches the value, hide only the original object from the restored
-   row's reader and require a missing-payload refusal before the successful
-   readback. The final gate needs fresh voters to serve the old cut and bounded
+   38 respectively. The pending generations had uploaded checkpoint chunks,
+   an index and a tail for cuts 39 and 40. Neither had written a root. The
+   archive publisher treats missing and corrupt payloads as terminal for that
+   registration. The combined run also injected both faults, so restoring
+   foreground reads alone could leave its archive owner stopped. Continue to
+   capture per-voter publisher status and stages to determine the exact cause.
+   Run the public refusal and positive older-cut tests in independent fleets.
+   The older-cut test covers both image modes and both durability minima,
+   replaces the live value and verifies the original allocation after
+   collection. It hides only that allocation from the restored row's reader
+   and requires a missing-payload refusal before successful readback. The final gate needs fresh voters to serve the old cut and bounded
    collection around live readers, pending uploads and other retained cuts.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,

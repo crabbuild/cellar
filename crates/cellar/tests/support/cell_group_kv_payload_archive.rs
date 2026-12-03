@@ -16,7 +16,11 @@ use object_store::{path::Path, ObjectStore};
 
 pub(super) const REPLACEMENT: &str = "value in the newer archive";
 
-async fn wait_for_archive(cluster: &ManagedCluster, group: GroupHistory) -> Result<LogIndex> {
+async fn wait_for_archive(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    stage: &str,
+) -> Result<LogIndex> {
     let voter = managed_fixture::leader(&cluster.hosts, group).await?;
     let observed = cluster.hosts[voter]
         .group(group)?
@@ -45,18 +49,20 @@ async fn wait_for_archive(cluster: &ManagedCluster, group: GroupHistory) -> Resu
         for (voter, host) in cluster.hosts.iter().enumerate() {
             match host.group(group).and_then(|handle| handle.archive_status()) {
                 Ok(Some(status)) => eprintln!(
-                    "KV archive voter={voter} published={:?} attempts={} stopped={} error={:?}",
+                    "KV archive stage={stage} voter={voter} published={:?} attempts={} stopped={} error={:?}",
                     status.published.map(|marker| marker.position()),
                     status.attempts,
                     status.stopped,
                     status.error,
                 ),
-                Ok(None) => eprintln!("KV archive voter={voter} has no registered publisher"),
-                Err(error) => eprintln!("KV archive voter={voter} status refused: {error:?}"),
+                Ok(None) => eprintln!("KV archive stage={stage} voter={voter} has no registered publisher"),
+                Err(error) => eprintln!("KV archive stage={stage} voter={voter} status refused: {error:?}"),
             }
         }
     }
-    result.with_context(|| format!("KV archive did not cover applied index {observed:?}"))?
+    result.with_context(|| {
+        format!("KV archive stage={stage} did not cover applied index {observed:?}")
+    })?
 }
 
 fn read_reference(
@@ -125,13 +131,13 @@ pub(super) async fn qualify(
         .await??;
     let pool = CellGroupArchivePool::new(Default::default())?.with_payloads(payload_pool);
     let registry = directory.open_group_archive(domain, &pool, &birth).await?;
-    let minimum = wait_for_archive(cluster, group).await?;
+    let minimum = wait_for_archive(cluster, group, "original").await?;
     let old = managed_fixture::archives::acquire_hold(domain, &registry).await?;
     let checked = async {
         ensure!(old.marker().position().index >= minimum);
         public_ok(cluster, 0, "ReplaceLarge").await?;
         public_ok(cluster, 1, "ReadReplacement").await?;
-        let current = wait_for_archive(cluster, group).await?;
+        let current = wait_for_archive(cluster, group, "replacement").await?;
         ensure!(
             current > old.marker().position().index,
             "archive did not advance after the public replacement"
