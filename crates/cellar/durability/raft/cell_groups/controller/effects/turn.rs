@@ -335,13 +335,11 @@ pub(super) async fn run(
         .local_receipt()
         .ok_or(Error::Invalid("local effect receipt"))?;
     match due {
-        DueEffect::Binding(_) => {
-            let pending: Option<crate::storage::raft_binding_recovery::Pending> =
-                serde_json::from_slice(receipt.result())
-                    .map_err(|_| Error::Invalid("binding claim result"))?;
-            let Some(pending) = pending else {
+        DueEffect::Binding(pending) => {
+            check_result(receipt.result())?;
+            if receipt.result() == [0] {
                 return Ok(false);
-            };
+            }
             let route = execution.route().clone();
             let authority = execution
                 .effect_authority(&local.version, local.position.term)
@@ -360,7 +358,7 @@ pub(super) async fn run(
                 &cell,
                 options,
                 (route, authority),
-                pending,
+                *pending,
             )
             .await?;
             Ok(true)

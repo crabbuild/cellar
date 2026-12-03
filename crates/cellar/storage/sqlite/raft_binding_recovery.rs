@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) const CLAIM: &str = "__sys_raft_binding_claim";
+pub(crate) const CLAIM_CONTRACT_DOMAIN: &[u8] = b"cellar-binding-claim-exact-intent-1";
 pub(crate) const SETTLE: &str = "__sys_raft_binding_settle";
 pub(crate) const CONFIRM: &str = "__sys_raft_binding_confirm";
 pub(crate) const MAX_METADATA: usize = 16 * 1024;
@@ -83,6 +84,20 @@ impl Pending {
     pub fn minimum(&self) -> Result<Durability> {
         durability(self.body.source_durability)
     }
+
+    pub(crate) fn claim_request(&self) -> Claim {
+        Claim {
+            key: self.key.clone(),
+            digest: self.digest,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Claim {
+    key: Key,
+    digest: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -294,26 +309,27 @@ pub(crate) fn claim(
     history: &CellHistory,
     origin: Origin,
     now: u64,
-    key: &Key,
+    claim: &Claim,
     request: &CommandRequest,
-) -> Result<Option<Pending>> {
+) -> Result<bool> {
     as_framework_sql(|| {
         ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+        let key = &claim.key;
         let Some((pending, phase)) = read(connection, key)? else {
-            return Ok(None);
+            return Ok(false);
         };
         validate_source(&pending, history, origin, request.durability)?;
         if matches!(phase, 3 | 5) {
             // Only receipt confirmation may retire this row. A stale claim
             // must not erase the durable rediscovery obligation.
-            return Ok(None);
+            return Ok(false);
         }
         ensure!(
             now >= pending.body.deadline_unix_ms,
             CommandFailure::Unavailable
         );
         ensure!(
-            phase < 3 && request.operation == CLAIM,
+            phase < 3 && request.operation == CLAIM && pending.digest == claim.digest,
             CommandFailure::CommandConflict
         );
         let reference = ReceiptReference::new(request, false);
@@ -321,7 +337,7 @@ pub(crate) fn claim(
         ensure!(encoded.len() <= 1024, CommandFailure::CorruptState);
         let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4,recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase IN(0,1,2)",params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),key.fingerprint.as_slice(),encoded,reference.client.as_slice(),reference.sequence.to_be_bytes().as_slice()])?;
         ensure!(changed == 1, CommandFailure::CorruptState);
-        Ok(Some(pending))
+        Ok(true)
     })
 }
 

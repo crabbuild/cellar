@@ -59,7 +59,7 @@ impl DueEffect {
                 );
                 (
                     crate::storage::raft_binding_recovery::CLAIM.into(),
-                    serde_json::to_vec(&pending.key)?,
+                    serde_json::to_vec(&pending.claim_request())?,
                 )
             }
             Self::Invocation { selection, .. } => (

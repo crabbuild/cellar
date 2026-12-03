@@ -2083,10 +2083,15 @@ impl RaftClass {
                     | crate::storage::raft_binding_recovery::SETTLE
                     | crate::storage::raft_binding_recovery::CONFIRM
             ) {
+                let domain = if operation == crate::storage::raft_binding_recovery::CLAIM {
+                    crate::storage::raft_binding_recovery::CLAIM_CONTRACT_DOMAIN
+                } else {
+                    operation.as_bytes()
+                };
                 return Some(OperationContract {
                     operation: operation.into(),
                     kind: OperationKind::Command,
-                    digest: Sha256::digest(operation.as_bytes()).into(),
+                    digest: Sha256::digest(domain).into(),
                 });
             }
         }
@@ -2299,17 +2304,15 @@ impl RaftClass {
             );
             let connection = transaction.framework()?;
             if contract.operation == crate::storage::raft_binding_recovery::CLAIM {
-                let key = serde_json::from_slice(input)?;
-                return Ok(serde_json::to_vec(
-                    &crate::storage::raft_binding_recovery::claim(
-                        &connection,
-                        scope,
-                        origin,
-                        transaction.inputs().now_unix_millis,
-                        &key,
-                        request,
-                    )?,
-                )?);
+                let claimed = crate::storage::raft_binding_recovery::claim(
+                    &connection,
+                    scope,
+                    origin,
+                    transaction.inputs().now_unix_millis,
+                    &serde_json::from_slice(input)?,
+                    request,
+                )?;
+                return Ok(vec![u8::from(claimed)]);
             }
             if contract.operation == crate::storage::raft_binding_recovery::CONFIRM {
                 crate::storage::raft_binding_recovery::confirm(
@@ -2630,7 +2633,7 @@ impl RaftClass {
         if self.has_binding_maintenance() {
             hash.update(b"binding-sequence-seal-1");
             hash.update(crate::raft::execution::binding_seal::contract().digest);
-            hash.update(crate::storage::raft_binding_recovery::CLAIM.as_bytes());
+            hash.update(crate::storage::raft_binding_recovery::CLAIM_CONTRACT_DOMAIN);
             hash.update(crate::storage::raft_binding_recovery::SETTLE.as_bytes());
             hash.update(crate::storage::raft_binding_recovery::CONFIRM.as_bytes());
             hash.update(b"binding-settlement-confirmation-1");

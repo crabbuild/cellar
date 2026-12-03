@@ -76,9 +76,11 @@ pub(super) async fn resume(
         .effect_authority(&version, term)
         .map_err(turn::Error::Runtime)?;
     let (receipt, operation, input) = match receipt {
-        RecoveryReceipt::Claim(reference) => {
-            (reference, recovery::CLAIM, serde_json::to_vec(&pending.key))
-        }
+        RecoveryReceipt::Claim(reference) => (
+            reference,
+            recovery::CLAIM,
+            serde_json::to_vec(&pending.claim_request()),
+        ),
         RecoveryReceipt::Settlement(reference) => (
             reference,
             recovery::SETTLE,
@@ -147,17 +149,14 @@ pub(super) async fn resume(
         ));
     }
     if operation == recovery::CLAIM {
-        let claimed: Pending = serde_json::from_slice::<Option<Pending>>(stored.result())
-            .map_err(|_| turn::Error::Invalid("binding claim receipt output"))?
-            .ok_or(turn::Error::Invalid("empty binding claim receipt"))?;
-        if claimed.key != pending.key
-            || claimed.digest != pending.digest
-            || claimed.recovery.is_some()
-        {
-            return Err(turn::Error::Invalid(
-                "binding claim receipt names another intent",
-            ));
+        if stored.result() != [1] {
+            return Err(turn::Error::Invalid("binding claim receipt output"));
         }
+        // Receipt lookup verified the original key and digest in the command
+        // input. Retire the same committed intent without duplicating its body
+        // in the claim receipt.
+        let mut claimed = pending.clone();
+        claimed.recovery = None;
         drop(response);
         return retire_claim(
             shared,

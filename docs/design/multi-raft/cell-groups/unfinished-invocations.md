@@ -288,11 +288,105 @@ reference with the settlement receipt. The final confirmation releases that
 receipt and clears the intent. These transitions share the original parent and
 child identities, including after the normal receipt retry horizon.
 
+The claim command binds the intent key and the digest of its immutable body
+and selected target. The source writer compares both with its current row
+before changing phase. The receipt's one-byte result proves whether the claim
+entered. On restart, receipt lookup independently verifies the exact claim
+input and minimum before it authorizes recovery of that same intent. The claim
+no longer duplicates the metadata in the receipt or needs a callback result
+budget larger than one byte. The private claim contract and shared class digest
+change together under the format-1 cutover.
+
 Other work that a checkpoint committed keeps its own owner: outbox and
 EventStream deliveries, provider operations and Workflow steps. Canonical SDK
 calls from an RPC are not journaled by the framework; the caller persists their
 identity and input ([qualification](qualification.md#shared-execution-and-proof-contract)).
 *Interrupted* makes no claim about them; see [decision 4](#decisions).
+
+#### Vacant target sequence admission
+
+The current protocol keeps the source lane busy when the target has no
+receipt or floor for the sequence and cannot admit a seal. Source expiry
+allows recovery to claim its local intent. It does not fence the target
+writer. An older request may already hold target admission or be waiting in
+transport or the target SQL queue. A quorum absence read proves what was in
+one committed image. It leaves that delayed request eligible under the current
+protocol, and neither fills the sequence gap nor authorizes different input
+at the same identity.
+
+**Proposed cutover.** Introduce a target reservation and an explicit source
+arming step for ordinary dependent commands. This is new admission authority
+on both groups.
+
+1. The source proves a prepared intent identifying the tentative next lane
+   sequence, exact target history, contract, input digest, minimum and original
+   deadline. Preparation grants enrollment and reservation authority. It
+   leaves the source's committed destination counter unchanged and grants no
+   business entry. If the candidate changes, select the replacement through
+   the existing proved source transition before reserving its sequence.
+2. The current target writer may reserve that next sequence for the exact
+   prepared intent. A private reservation binds the source history, intent
+   key and digest, selected target incarnation, client and sequence, target
+   policy and original deadline. Admission charges target client, receipt
+   and physical-byte headroom for eventual retirement. The target returns a
+   Quorum or S3 proof of that same reservation. An exact retry can recover it
+   after response loss. Conflicting and stale reservations refuse separately.
+3. The source installs an arm only after verifying the target reservation
+   proof and checking the original intent and expiry. Arming and the pre-arm
+   abort serialize on the source writer. An arm advances the source's
+   destination counter and authenticates the exact target reservation to
+   the business request. Every local and forwarded target business entry
+   must verify that arm and the matching live reservation. A historical
+   prepare proof, ordinary command grant or delayed request lacking this
+   proof cannot enter. The target writer orders business entry, retries and
+   sealing against the same reservation. A successor either returns the
+   original receipt or proves that the reserved sequence was sealed. It
+   cannot redirect an armed request or substitute another identity.
+4. A proven pre-arm abort closes the source intent without advancing either
+   counter or claiming a target business outcome. Even if reservation
+   admission was delayed or its response lost, the aborted prepare can
+   never acquire an arm. A tentative target reservation can be removed only
+   after authenticating that exact source abort. A delayed reservation must
+   check the source's current prepare state. An admission racing the abort
+   may leave a temporary reservation for cleanup, and still cannot authorize
+   business entry. Keep the abort proof until that cleanup is established
+   with the original reservation authority. Only preparations that never
+   armed can be replaced at the same tentative sequence. The target serializes
+   replacement against any remaining tentative reservation.
+
+Reservations, arms, abort evidence and their cleanup must survive leader
+changes, restarts and movement at the recorded minima. Define how the existing
+receipt horizon, source floor and target cleanup preserve these proofs before
+admitting this format. A compacted floor may preserve sequence exclusion.
+It cannot establish that an earlier source intent never armed. Bind reserved
+space to each live obligation and prove that its in-transaction release makes
+room for the terminal state under the existing image and receipt caps. Receipt
+counts and a one-byte result alone do not establish SQLite page-level capacity.
+
+**Fault oracle.** Fill the target's receipt, client and physical byte budgets
+independently and together, including protected latest receipts. Use the
+normal named-binding path and hold the exact original frames at these cuts:
+
+- Delay the reservation before target admission and kill the source leader.
+  A successor may prove a pre-arm abort. The delayed reservation and an old
+  unarmed business request must produce no target business effect or sequence
+  advance.
+- Lose the reservation reply after target commitment. Exercise both sides
+  of the source arm/abort race. A successor either reuses the original
+  reservation and child identity or proves pre-arm closure and removes the
+  tentative reservation. A different input must not take a live reservation.
+- Lose the business reply after target commitment. Move or kill the target
+  leader, replenish ordinary work up to the remaining caps and reconcile the
+  exact armed identity. The target returns the original result if it
+  committed, or publishes the exact seal if it did not enter. The source
+  returns a proven *Interrupted* after its abandoned parent and children
+  settle. Independently read committed business state and both counters to
+  verify the outcome and the next call's contiguous sequence.
+- Replay the old prepare, arm and business frames after cleanup, retained
+  restart and placement movement. Repeat at Quorum and S3, including a
+  lost S3 acknowledgement and an archive outage. Exact proof stays pending
+  at an S3 minimum until independently verified coverage reaches the
+  selected reservation, seal or original receipt.
 
 ## Resend outcomes by stage
 
