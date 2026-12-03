@@ -155,12 +155,37 @@ RUN mkdir -p /opt/cellar/primitive-python/app
 WORKDIR /data
 ENTRYPOINT ["/opt/cellar/primitive-python/bin/cellar-primitive-python-storage"]
 
-FROM debian:bookworm-slim
-ARG SOURCE_REVISION=unspecified
-LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+FROM sources AS port-build
+RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-primitive-coverage --features port-controller \
+        --bin cellar-primitive-coverage --bin cellar-primitive-port-controller && \
+    mkdir /out && cp target/debug/cellar-primitive-coverage target/debug/cellar-primitive-port-controller \
+        /primitive-source.sha256 /out/
+
+FROM debian:bookworm-slim AS native-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=build /out/ /usr/local/bin/
-COPY --from=build /cellar-primitive-clock.so /usr/local/lib/
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 WORKDIR /data
+
+FROM native-runtime AS primitive-port-voter
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+COPY --from=port-build /out/cellar-primitive-coverage /out/primitive-source.sha256 /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/cellar-primitive-coverage"]
+
+FROM native-runtime AS primitive-port-controller
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+COPY --from=port-build /out/cellar-primitive-port-controller /usr/local/bin/
+COPY --from=port-build /out/primitive-source.sha256 /usr/local/bin/port-controller-source.sha256
+ENTRYPOINT ["/usr/local/bin/cellar-primitive-port-controller"]
+
+FROM native-runtime
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+COPY --from=build /out/ /usr/local/bin/
+COPY --from=build /cellar-primitive-clock.so /usr/local/lib/
 ENTRYPOINT ["/usr/local/bin/cellar-primitive-coverage"]

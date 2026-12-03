@@ -2,12 +2,15 @@
 
 """Port fault proof and SDK choreography without Docker or RustFS."""
 
+import hashlib
 import json
+from pathlib import Path
 import subprocess
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import primitive_port_probe as probe
 from primitive_lab import RunnerError
@@ -24,6 +27,41 @@ def observation(slot, term, leader, committed):
 def event(action, process, **attributes):
     return json.dumps({"Type": "container", "Action": action,
                        "Actor": {"ID": process, "Attributes": attributes}})
+
+
+class PortImageTests(unittest.TestCase):
+    def test_stages_only_the_preflighted_voter_and_checks_the_guest_copy(self):
+        artifact = b"voter executable"
+        digest = hashlib.sha256(artifact).hexdigest()
+        revision = "a" * 40
+        image = "sha256:" + "b" * 64
+        source = "tools/multi-raft/primitive_port_probe.py"
+        manifest = {source: "c" * 64}
+        lab = Mock()
+        lab.docker.side_effect = [
+            f"linux 2 6 {16 << 30}", "", revision, f"{manifest[source]}  {source}",
+            f"{digest}  /usr/local/bin/cellar-primitive-coverage",
+        ]
+        digests = probe.preflight(lab, image, revision, manifest, voter_only=True)
+        self.assertEqual(digests, {"voter": digest})
+        self.assertEqual(lab.docker.call_args.args[-1], "/usr/local/bin/cellar-primitive-coverage")
+
+        def copy_voter(*args):
+            if args[0] == "cp":
+                self.assertEqual(args[1], "staged:/usr/local/bin/cellar-primitive-coverage")
+                Path(args[2]).write_bytes(artifact)
+            return "staged"
+
+        lab.docker.side_effect = copy_voter
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            lab.run.side_effect = ["", f"{digest}  voter"]
+            probe.stage_image(lab, image, report, "/guest/report", digests, voter_only=True)
+            self.assertEqual([path.name for path in (report / "binaries/native").iterdir()], ["voter"])
+            self.assertEqual(lab.run.call_args.args[0], "cd /guest/report/binaries/native && sha256sum voter")
+            lab.run.side_effect = ["", f"{'d' * 64}  voter"]
+            with self.assertRaisesRegex(RunnerError, "guest mirror's executables differ"):
+                probe.stage_image(lab, image, report, "/guest/report", digests, voter_only=True)
 
 
 class PortOracleTests(unittest.TestCase):

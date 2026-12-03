@@ -800,7 +800,11 @@ def require_lab_capacity(lab, voter_slots):
             f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
 
 
-def image_binaries(feature, runtime, *, guest_storage_retry=False):
+def image_binaries(feature, runtime, *, guest_storage_retry=False, voter_only=False):
+    if voter_only:
+        require(feature == "native" and not guest_storage_retry,
+                "The voter-only image is for native diagnostics")
+        return "/usr/local/bin", {"voter": BINARIES["voter"]}
     if feature == "native":
         return "/usr/local/bin", BINARIES
     require(GUEST_FEATURES.get(runtime) == feature, "The runtime does not match the voter feature")
@@ -812,7 +816,7 @@ def image_binaries(feature, runtime, *, guest_storage_retry=False):
 
 
 def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node",
-              guest_storage_retry=False):
+              guest_storage_retry=False, voter_only=False):
     """Check the lab and the image before any resource exists.
 
     The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
@@ -820,7 +824,8 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
     from this committed source, and its embedded manifest matches it.
     Returns each role's executable digest inside the image.
     """
-    binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry)
+    binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
+                                           voter_only=voter_only)
     require_lab_capacity(lab, voter_slots)
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
@@ -886,9 +891,11 @@ def read_image_package(lab, image, package, members, limit):
 
 
 def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node",
-                guest_storage_retry=False):
+                guest_storage_retry=False, voter_only=False):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
-    binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry)
+    binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
+                                           voter_only=voter_only)
+    require(set(digests) == set(binaries), "The staged executable roles differ from preflight")
     if feature != "native":
         require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)
                 and application not in digests.values(), f"{runtime} application must be a distinct verified artifact")
@@ -909,7 +916,7 @@ def stage_image(lab, image, report, guest_report, digests, *, feature="native", 
             f"docker cp {helper}:{binary_root}/{name} {quoted}/{role}"
             for role, name in binaries.items()))
         listed = dict(reversed(line.split("  ", 1)) for line in lab.run(
-            f"cd {quoted} && sha256sum voter cli test").splitlines())
+            f"cd {quoted} && sha256sum {' '.join(binaries)}").splitlines())
         require(all(listed.get(role) == digests[role] for role in binaries), "The guest mirror's executables differ")
     finally:
         lab.docker("rm", helper)

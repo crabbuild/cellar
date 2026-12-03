@@ -10,8 +10,14 @@ embedded `/usr/local/bin/port-controller-source.sha256` with the run evidence.
 ```sh
 revision=$(git rev-parse HEAD)
 git archive "$revision" | docker --context "$lab_context" build \
-  --build-arg "SOURCE_REVISION=$revision" \
-  -f tools/multi-raft/primitive-port-controller.Dockerfile \
+  --target primitive-port-voter --build-arg "SOURCE_REVISION=$revision" \
+  -f tools/multi-raft/primitive.Dockerfile -t "cellar-port-voter:$revision" -
+voter_image=$(docker --context "$lab_context" image inspect \
+  --format '{{.Id}}' "cellar-port-voter:$revision")
+
+git archive "$revision" | docker --context "$lab_context" build \
+  --target primitive-port-controller --build-arg "SOURCE_REVISION=$revision" \
+  -f tools/multi-raft/primitive.Dockerfile \
   -t "cellar-port-controller:$revision" -
 controller_image=$(docker --context "$lab_context" image inspect \
   --format '{{.Id}}' "cellar-port-controller:$revision")
@@ -69,7 +75,9 @@ outside the voter disks. Exclude client manifests from exported evidence.
 On a dedicated available lab, the standalone driver stages both images and
 starts the owned RustFS instance, controller and three unmanaged voters. The
 voter and controller images must come from the committed revision containing
-the driver.
+the driver. Both targets share a build for the two port executables. Each image
+contains its own executable and the source manifest. The driver verifies
+both revisions, source manifests and executable digests before launch.
 
 ```sh
 python3 tools/multi-raft/primitive_port_probe.py \

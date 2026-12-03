@@ -736,7 +736,7 @@ def main():
         require(manifest.get("tools/multi-raft/primitive_port_probe.py") == driver_digest,
                 "Build both images from committed source containing this diagnostic driver")
         lab = Colima(args.colima_profile, args.colima_home)
-        digests = preflight(lab, args.voter_image, revision, manifest)
+        digests = preflight(lab, args.voter_image, revision, manifest, voter_only=True)
         digest = controller_digest(lab, args.controller_image, revision, manifest)
         immutable_image(lab, args.scaffold_image)
         if args.egress_helper_image is not None:
@@ -754,7 +754,7 @@ def main():
             record["images"]["egress_helper"] = args.egress_helper_image
         guest = allocate_guest_run(lab)
         ident = "port-owner-" + secrets.token_hex(6)
-        stage_image(lab, args.voter_image, report, f"{guest}/report", digests)
+        stage_image(lab, args.voter_image, report, f"{guest}/report", digests, voter_only=True)
         platform = PortLab(lab, args.voter_image, args.controller_image, args.scaffold_image,
                            guest, private, ident, helper_image=args.egress_helper_image)
         record["run"] = ident
