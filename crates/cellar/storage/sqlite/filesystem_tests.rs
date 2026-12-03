@@ -851,6 +851,94 @@ async fn pinned_orphans_do_not_starve_reclamation_at_the_allocation_quota() -> R
 }
 
 #[tokio::test]
+async fn discarded_ranges_and_orphans_both_make_progress_at_a_one_chunk_budget() -> Result<()> {
+    in_domain(|| {
+        let (cells, directory) = setup()?;
+        let _installed = cells.install();
+        open(&directory)?;
+        let limits = FilesystemLimits {
+            gc_batch_chunks: 1,
+            ..Default::default()
+        };
+        let data = vec![7; CHUNK_BYTES];
+        let (pinned, victim, truncated, rolling, newer) = mutate("Fs:test", limits, |db| {
+            let create = |name| {
+                db.open(
+                    1,
+                    &path(name),
+                    OpenOptions::read_write().create_new(true),
+                    0o022,
+                )
+            };
+            let pinned = create("/pinned")?;
+            db.pwrite(pinned, 0, &data, false)?;
+            db.unlink(1, &path("/pinned"), false)?;
+            let victim = create("/victim")?;
+            db.pwrite(victim, 0, &data, false)?;
+            db.unlink(1, &path("/victim"), false)?;
+            let truncated = create("/truncated")?;
+            db.pwrite(truncated, 0, &data, false)?;
+            db.truncate(truncated, 0)?;
+            let rolling = create("/rolling")?;
+            let newer = create("/newer")?;
+            db.pwrite(newer, 0, &data, false)?;
+            db.unlink(1, &path("/newer"), false)?;
+            Ok((pinned, victim, truncated, rolling, newer))
+        })?;
+        let pins = std::collections::HashSet::from([pinned]);
+        let collect_under_truncate_load = || {
+            mutate("Fs:test", limits, |db| {
+                db.pwrite(rolling, 0, &data, false)?;
+                db.truncate(rolling, 0)?;
+                db.collect(&pins)
+            })
+        };
+
+        // Each turn has a discard range ready. The older orphan still loses
+        // its chunk and then its inode, without spending more than one unit.
+        assert_eq!(collect_under_truncate_load()?, 1);
+        assert_eq!(
+            read("Fs:test", limits, |db| db.stat(victim))?.allocated_bytes,
+            0
+        );
+        assert_eq!(collect_under_truncate_load()?, 1);
+        let error = Error::from(read("Fs:test", limits, |db| db.stat(victim)).unwrap_err());
+        assert_eq!(error.errno, Errno::ENOENT);
+
+        // The newer orphan yields to the older range. It makes progress on
+        // the next turn even though fresh truncations are still arriving.
+        assert_eq!(
+            read("Fs:test", limits, |db| db.stat(truncated))?.allocated_bytes,
+            CHUNK_BYTES as u64
+        );
+        assert_eq!(collect_under_truncate_load()?, 1);
+        assert_eq!(
+            read("Fs:test", limits, |db| db.stat(truncated))?.allocated_bytes,
+            0
+        );
+        assert_eq!(
+            read("Fs:test", limits, |db| db.stat(newer))?.allocated_bytes,
+            CHUNK_BYTES as u64
+        );
+        assert_eq!(collect_under_truncate_load()?, 1);
+        assert_eq!(
+            read("Fs:test", limits, |db| db.stat(newer))?.allocated_bytes,
+            0
+        );
+
+        let mut bytes = vec![0; CHUNK_BYTES];
+        assert_eq!(
+            read("Fs:test", limits, |db| db.pread(pinned, 0, &mut bytes))?,
+            CHUNK_BYTES
+        );
+        assert_eq!(bytes, data);
+        super::super::close("Fs:test");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn sqlite_full_during_chunk_growth_rolls_back_and_allows_later_writes() -> Result<()> {
     in_domain(|| {
         let (cells, directory) = setup()?;

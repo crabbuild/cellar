@@ -993,6 +993,13 @@ and repeat both RustFS startup paths within their original deadlines.
    its indexed payload namespaces. Its regression puts a missing allocation
    first and requires the second namespace's body to remain until the next
    pass. The public native and RustFS protocol runs remain due.
+   Filesystem collection now uses the persisted inode version and oldest
+   truncate cutoff to give both orphan cleanup and discarded ranges a turn.
+   The direct SQLite regression reproduced a stalled 64 KiB orphan on the
+   previous collector. It passed with the new ordering after reopening the
+   database, with a one-chunk budget, a pinned directory chain, fresh
+   truncates and a rewrite newer than every retained cutoff. Run the owning
+   storage regression and the shared-group maintenance tests.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,
 cases 3 and 22 interrupted callbacks, nested transactions and output gates,
