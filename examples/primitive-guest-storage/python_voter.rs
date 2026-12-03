@@ -25,7 +25,7 @@ fn source() -> Result<Source> {
 }
 
 fn main() -> Result<()> {
-    let voter = voter::Voter::from_env("CPython")?;
+    let voter = voter::Voter::from_env("CPython", false)?;
     let inventory = cellar_python::verified_inventory_sha256()
         .context("CPython storage voter requires a build-bound CELLAR_PYTHON_INVENTORY")?;
     if let Some(expected) = std::env::var_os("CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256") {

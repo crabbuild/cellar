@@ -17,17 +17,18 @@ mod storage_fixture;
 
 fn registration(source: Source) -> Result<Source> {
     use storage_fixture::INITIALIZER;
-    source
-        .events([EventKind::Fetch])
-        .cell_events("StorageProbe", [EventKind::Fetch])
-        .shared_cell(
-            "StorageProbe",
+    let mut source = source.events([EventKind::Fetch]);
+    for class in ["StorageProbe", "StoragePeer"] {
+        source = source.cell_events(class, [EventKind::Fetch]).shared_cell(
+            class,
             SharedCell {
                 schema_version: 1,
                 schema_digest: Sha256::digest(INITIALIZER.as_bytes()).into(),
                 initializer: INITIALIZER.into(),
             },
-        )
+        )?;
+    }
+    Ok(source)
 }
 
 fn options() -> Options {
@@ -68,7 +69,7 @@ fn node_packaged_storage_survives_leader_transfer() -> Result<()> {
         node.executable = executable.into();
     }
     cellar_javascript::NodeRuntime::run(options(), node, registration(Source::module())?, |app| {
-        storage_fixture::run(app)
+        storage_fixture::run(app, true)
     })
 }
 
@@ -84,6 +85,6 @@ fn v8_bundled_storage_survives_leader_transfer() -> Result<()> {
     cellar_javascript::JavaScriptRuntime::run(
         options(),
         registration(Source::new(code, "primitive-guest-storage.bundle.js"))?,
-        |app| storage_fixture::run(app),
+        |app| storage_fixture::run(app, true),
     )
 }

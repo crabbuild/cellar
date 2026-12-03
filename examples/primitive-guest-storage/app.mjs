@@ -77,16 +77,17 @@ class StorageProbe {
   }
 }
 
-export const cells = { StorageProbe };
+export const cells = { StorageProbe, StoragePeer: StorageProbe };
 
 /**
  * @param {import("@cellar/sdk").Request} req
  * @param {import("@cellar/sdk").Context} ctx
  */
 export async function fetch(req, ctx) {
-  const name = /^https?:\/\/[^/]+\/cells\/([a-z0-9-]{1,32})$/.exec(req.url)?.[1];
-  if (!name) return jsonResponse({ error: "unknown cell route" }, { status: 404 });
-  const result = await ctx.cell("PROBES", name).fetch(
+  const route = /^https?:\/\/[^/]+\/(cells|peer-cells)\/([a-z0-9-]{1,32})$/.exec(req.url);
+  if (!route) return jsonResponse({ error: "unknown cell route" }, { status: 404 });
+  const [, group, name] = route;
+  const result = await ctx.cell(group === "cells" ? "PROBES" : "PEERS", name).fetch(
     request("http://storage-probe/", { method: req.method, headers: req.headers, body: req.body }),
   );
   return response(result.body, { status: result.status, headers: result.headers });

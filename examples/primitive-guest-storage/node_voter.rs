@@ -11,7 +11,7 @@ use cellar::protocol::FEATURE_NODE_V1;
 use cellar_javascript::{NodeOptions, NodeRuntime, Source};
 
 fn main() -> Result<()> {
-    let voter = voter::Voter::from_env("Node")?;
+    let voter = voter::Voter::from_env("Node", true)?;
     let (node, inventory) = NodeOptions::packaged()?
         .context("Node storage voter requires a build-bound CELLAR_NODE_INVENTORY")?;
     NodeRuntime::run(

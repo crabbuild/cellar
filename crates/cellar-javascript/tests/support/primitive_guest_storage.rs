@@ -12,6 +12,9 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[path = "../../../cellar/tests/support/cell_group_primitive_relay.rs"]
+mod primitive_relay;
+
 pub const INITIALIZER: &str =
     include_str!("../../../../examples/primitive-guest-storage/schema.sql");
 
@@ -29,35 +32,55 @@ async fn expect(request: RequestBuilder, status: StatusCode, expected: Value) ->
     Ok(())
 }
 
-async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
+async fn exercise_cluster(cluster: &shared_cluster::Cluster, with_peer: bool) -> Result<()> {
     let initial = cluster.leader().await?;
     let follower = (initial + 1) % cluster.urls.len();
-    let url = |voter: usize, cell| format!("{}/cells/{cell}", cluster.urls[voter]);
+    let observer = (initial + 2) % cluster.urls.len();
+    let url = |voter: usize, route| format!("{}/{route}", cluster.urls[voter]);
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(shared_cluster::TIMEOUT)
         .build()?;
-    let read = |voter, cell| client.get(url(voter, cell));
-    let write = |voter, cell, id, delta| {
+    let read = |voter, route| client.get(url(voter, route));
+    let write = |address: String, id, delta| {
         client
-            .post(url(voter, cell))
+            .post(address)
             .json(&json!({"id": id, "delta": delta}))
+    };
+    let primary = "cells/one";
+    let peer = if with_peer {
+        "peer-cells/one"
+    } else {
+        "cells/two"
     };
 
     let first = json!({"count": 2, "writes": 1});
     let other = json!({"count": 5, "writes": 1});
     expect(
-        write(follower, "one", "original", 2),
-        StatusCode::OK,
-        first.clone(),
-    )
-    .await?;
-    expect(
-        write(follower, "two", "original", 5),
+        write(url(follower, peer), "original", 5),
         StatusCode::OK,
         other.clone(),
     )
     .await?;
+
+    // Drop just the first bytes of a successful upstream reply and confirm
+    // the committed guest state through a different voter before replay.
+    let upstream = cluster.urls[follower]
+        .strip_prefix("http://")
+        .context("expected the fixture's loopback HTTP listener")?
+        .parse()?;
+    let relay = primitive_relay::Relay::start(upstream).await?;
+    relay.arm();
+    let lost = write(
+        format!("http://{}/{primary}", relay.address()),
+        "original",
+        2,
+    )
+    .send()
+    .await;
+    ensure!(lost.is_err(), "the caller received the lost guest reply");
+    relay.settled(1)?;
+    expect(read(observer, primary), StatusCode::OK, first.clone()).await?;
 
     let successor = cluster.move_leader().await?;
     ensure!(
@@ -66,23 +89,45 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
     );
     let final_state = json!({"count": 6, "writes": 2});
     expect(
-        write(initial, "one", "next", 4),
+        write(url(initial, primary), "next", 4),
         StatusCode::OK,
         final_state.clone(),
     )
     .await?;
-    expect(write(initial, "one", "original", 2), StatusCode::OK, first).await?;
     expect(
-        write(initial, "one", "original", 3),
+        write(url(initial, primary), "original", 2),
+        StatusCode::OK,
+        first,
+    )
+    .await?;
+    expect(
+        write(url(initial, primary), "original", 3),
         StatusCode::CONFLICT,
         json!({"error": "operation identity conflict"}),
     )
     .await?;
-    expect(read(successor, "one"), StatusCode::OK, final_state).await?;
-    expect(read(initial, "two"), StatusCode::OK, other).await
+    expect(read(successor, primary), StatusCode::OK, final_state).await?;
+    expect(read(initial, peer), StatusCode::OK, other).await?;
+    if with_peer {
+        for slot in 0..2 {
+            let history = shared_cluster::history_at(slot)?;
+            let proof = cluster.cells[observer]
+                .group(history)?
+                .quorum_membership(shared_cluster::TIMEOUT)
+                .await?;
+            ensure!(
+                proof.replica().scope == history
+                    && proof.root().route().history == history
+                    && proof.root().root().cells() == 1
+                    && proof.configuration().get_voters() == [1, 2, 3],
+                "guest storage did not exercise one cell on each RF3 history"
+            );
+        }
+    }
+    Ok(())
 }
 
-pub fn run(application: Arc<dyn Application>) -> Result<()> {
+pub fn run(application: Arc<dyn Application>, with_peer: bool) -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -97,8 +142,24 @@ pub fn run(application: Arc<dyn Application>) -> Result<()> {
                 ingress: shared_cluster::Ingress::Native,
                 store: None,
             };
-            let cluster = shared_cluster::start(application, deployment).await?;
-            let checked = exercise_cluster(&cluster).await;
+            let cluster = if with_peer {
+                shared_cluster::start_with_bindings(
+                    application,
+                    deployment,
+                    &["StoragePeer"],
+                    |graph| {
+                        graph.options.do_classes.push("StoragePeer".into());
+                        graph
+                            .options
+                            .bindings
+                            .push(("PEERS".into(), "StoragePeer".into()));
+                    },
+                )
+                .await?
+            } else {
+                shared_cluster::start(application, deployment).await?
+            };
+            let checked = exercise_cluster(&cluster, with_peer).await;
             let closed = cluster.close().await;
             checked.and(closed)
         })

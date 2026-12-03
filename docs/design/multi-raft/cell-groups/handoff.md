@@ -44,8 +44,12 @@ JavaScript and 592 Python cells.
    lifecycle fixture checks same-cell writes after the guest parks and context
    revocation on cancellation. Report assembly verifies feature-specific
    executable and package digests, with Node, V8 and CPython storage package
-   checks. The single-group probes remain diagnostic. Hosted execution,
-   forwarded Queue at extent/S3 and the two-group language fault drivers and
+   checks. The hosted Node test used two independent Raft groups and passed
+   after dropping a committed response, verifying the target state through
+   another voter, moving leadership and replaying the original receipt.
+   The Node and V8 storage probes now provision two groups. The CPython
+   storage probe still uses one. These probes remain diagnostic. The
+   independent language fault drivers, forwarded Queue at extent/S3 and
    per-symbol evidence remain due.
 
 CG-15 owns combined fault and load qualification. CG-16 owns the public

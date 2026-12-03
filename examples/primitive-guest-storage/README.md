@@ -201,8 +201,12 @@ python3 tools/multi-raft/primitive_runner.py run --platform docker \
   --report /absolute/python-report --private /absolute/python-private
 ```
 
-Each probe checks one unmanaged group on three constrained voters. It exercises
-SDK storage and original operation-ID replay through each voter's public
-listener, then checks that the voters exit cleanly. The retry deployment
-provides the layout for this diagnostic. Formal evidence still requires a
-two-group driver with a committed response lost under a Docker fault.
+The JavaScript probes route `/cells/one` and `/peer-cells/one` to distinct
+shared classes and groups on three constrained voters. The CPython probe uses
+two cells in its single group. Every probe checks SDK storage and original
+operation-ID replay through each voter's public listener, then checks that the
+voters exit cleanly. The hosted JavaScript test additionally drops one
+successful response, observes the commit before replay and checks one cell
+under fresh quorum membership in each group. Formal evidence still needs to
+record that lost-response exchange and its ledger on the constrained Docker
+deployment.

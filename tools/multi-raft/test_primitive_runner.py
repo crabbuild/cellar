@@ -270,6 +270,9 @@ class NodeStorageTests(unittest.TestCase):
         for runtime, case in runner.STORAGE_PROBES.items():
             with self.subTest(runtime=runtime):
                 seen.clear()
+                peer = "/cells/two" if runtime == "CPython" else "/peer-cells/one"
+                expected[1] = (1, peer, {"id": "original", "delta": 5}, 200, {"count": 5, "writes": 1})
+                expected[6] = (2, peer, None, 200, {"count": 5, "writes": 1})
                 result = subprocess.run(["sh", script, case, *urls], check=True, capture_output=True,
                                         text=True, timeout=10)
                 self.assertEqual(seen, [row[:3] for row in expected])

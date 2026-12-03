@@ -28,7 +28,7 @@ fn source() -> Result<Source> {
 }
 
 fn main() -> Result<()> {
-    let voter = voter::Voter::from_env("V8")?;
+    let voter = voter::Voter::from_env("V8", true)?;
     JavaScriptRuntime::run(javascript_voter::options(), source()?, move |application| {
         let stop = application.clone();
         voter.run(application, |host| {

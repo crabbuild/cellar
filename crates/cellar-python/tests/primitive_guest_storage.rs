@@ -33,7 +33,7 @@ fn qualify() -> Result<()> {
     // SAFETY: This executable starts CPython once on its main thread.
     let report = unsafe {
         PythonRuntime::run(Options::default(), source, |application, _| {
-            storage_fixture::run(application)
+            storage_fixture::run(application, false)
         })
     }?;
     ensure!(report.complete(), "Python guest storage did not join");

@@ -15,19 +15,28 @@ use std::{path::PathBuf, sync::Arc};
 const SCRIPT: &str = "primitive-guest-storage";
 const VERSION: &str = "1";
 pub const CLASS: &str = "StorageProbe";
+pub const PEER_CLASS: &str = "StoragePeer";
 const BINDING: &str = "PROBES";
 pub const INITIALIZER: &str = include_str!("schema.sql");
-const NAMESPACES: [(Namespace, &str); 1] = [(Namespace::Probe, CLASS)];
+// The shared fixture's second namespace uses the guest class defined here.
+const NAMESPACES: [(Namespace, &str); 2] =
+    [(Namespace::Probe, CLASS), (Namespace::Sql, PEER_CLASS)];
 
-fn deployment() -> DeploymentGraph {
+fn deployment(with_peer: bool) -> DeploymentGraph {
+    let mut classes = vec![CLASS.into()];
+    let mut bindings = vec![(BINDING.into(), CLASS.into())];
+    if with_peer {
+        classes.push(PEER_CLASS.into());
+        bindings.push(("PEERS".into(), PEER_CLASS.into()));
+    }
     DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
         native: None,
         options: WorkerConfigOptions {
             src: String::new(),
             script_name: SCRIPT.into(),
-            do_classes: vec![CLASS.into()],
-            bindings: vec![(BINDING.into(), CLASS.into())],
+            do_classes: classes,
+            bindings,
             blob_bindings: vec![],
             sql_bindings: vec![],
             kv_bindings: vec![],
@@ -73,10 +82,11 @@ fn provision_directory() -> Result<Option<PathBuf>> {
 pub struct Voter {
     config: Arc<Config>,
     provision_directory: Option<PathBuf>,
+    with_peer: bool,
 }
 
 impl Voter {
-    pub fn from_env(backend: &str) -> Result<Self> {
+    pub fn from_env(backend: &str, with_peer: bool) -> Result<Self> {
         let provision_directory = provision_directory()?;
         let config = Arc::new(Config::from_env()?);
         ensure!(
@@ -86,6 +96,7 @@ impl Voter {
         Ok(Self {
             config,
             provision_directory,
+            with_peer,
         })
     }
 
@@ -94,7 +105,12 @@ impl Voter {
         application: Arc<dyn Application>,
         start_host: impl FnOnce(Host) -> Result<()>,
     ) -> Result<()> {
-        let graph = deployment();
+        let graph = deployment(self.with_peer);
+        let namespaces = if self.with_peer {
+            &NAMESPACES[..]
+        } else {
+            &NAMESPACES[..1]
+        };
         let config = self.config;
         if let Some(directory) = self.provision_directory {
             application.validate_deployment(&graph.primary)?;
@@ -106,7 +122,7 @@ impl Voter {
                     &config,
                     application,
                     &directory,
-                    &NAMESPACES,
+                    namespaces,
                 ));
         }
         let host = Host::local(graph)
@@ -114,7 +130,7 @@ impl Voter {
             .raft_cells(
                 SCRIPT,
                 move |native| async move {
-                    unmanaged::prepare_namespaces(config, native, &NAMESPACES).await
+                    unmanaged::prepare_namespaces(config, native, namespaces).await
                 },
                 |_| Ok(()),
             )?;
