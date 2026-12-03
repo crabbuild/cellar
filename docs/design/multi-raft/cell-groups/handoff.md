@@ -176,8 +176,12 @@ public-path coverage and formal acceptance remain open.
 The Docker operation journal now records whether an outbound `Configure` can
 have reached the helper. Reopen durably refuses the original operation if its
 entry marker is still present. An operation whose entry was admitted retains
-its pending outcome until authority can reconcile it. The focused journal
-test covers both durable cuts. The standalone Docker owner-kill case kills a
+its pending outcome until authority can reconcile it. The focused reopened
+journal and callback receipt gate tests passed. A live provider also seals the
+original operation when its policy or resource inspection fails before the
+helper entry barrier. The new component case checks a failed Engine inspection,
+exact replay and the independent pending receipt. It still needs its Rust run.
+The standalone Docker owner-kill case kills a
 separate process that holds the controller and backend journals. It withholds
 the provider response after the backend commits it and checks that the
 controller still lists the original operation as pending before the kill.
@@ -298,8 +302,13 @@ predecessor and verifies that the selected intent still owns the busy lane.
 The current source still publishes that sequence during preparation. Named
 binding commands use private host and peer purposes at target admission.
 Ordinary command and Event entry refuse a binding client identity, and the
-authorized immutable receipt path is still available. A tentative target
-reservation, a durable source arm and a physical byte bound remain open.
+authorized immutable receipt path is still available. A private target command
+can now allocate a tentative child receipt and any new client row in the same
+transaction as its own proof receipt. The fixed-width terminal transition has
+an owning storage oracle at the receipt, client and page caps. Production
+binding traffic still needs a live source prepare proof, a durable source arm
+and a dedicated target proposal that can publish the terminal transition
+without another receipt.
 
 ### Language adapter bindings and services checkpoint
 
@@ -361,9 +370,12 @@ smoke using a stubbed host backed by SQLite. The runner can stage the Node
 archive from the committed application and runtime SDK. The verifier checks
 the archive contents against the verified source and requires a separate voter
 executable. The standalone Node voter and unmanaged provision mode type-checked.
-It requires a build-bound runtime inventory before starting the ordinary native
-Raft host. The guest RF3 storage runs, V8 and CPython staging, and physical voter
-and driver integration are still due.
+The Docker runner can build the verified Node package into its diagnostic image,
+start three native voters with the read-only package and drive the ordinary
+guest API over HTTP. The scripted checks cover independent cells, exact replay
+and conflicting reuse. The CPython RF3 storage target type-checked. The physical
+Node diagnostic, guest RF3 storage runs and V8 and CPython Docker staging remain
+open.
 
 ### Runner verification checkpoint
 
@@ -398,7 +410,10 @@ the measured standby and replaces the reconnected follower through the
 public fleet APIs. It restarts and requalifies the killed voter after the
 first stable roster changes, so settlement can observe that retained seed
 owner. Neither probe emits an acceptance marker. The managed movement still
-needs its physical run, and unmanaged replacement remains open.
+needs its physical run. The public unmanaged replacement preflight reads the
+current quorum roster, checks the requested membership revision and validates
+the standby against the selected route. Durable standby admission, seeding,
+catch-up, promotion and retained restart remain open.
 
 The SQL probe reopens the actual returned primary bookmark through a
 different voter and checks it again after catch-up and retained restart.

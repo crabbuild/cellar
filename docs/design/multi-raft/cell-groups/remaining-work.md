@@ -143,27 +143,25 @@ records the scoped development passes. The formal count remains **0/32**.
 The inventory lists 6,056 required cells across 2,920 default executions. It
 includes 592 shared-group cells for each language, using reviewed scenarios
 and guest SDK declarations pinned to the verified source. The storage
-examples now exercise the guest SDK, and the Node archive can be staged
-from the pinned source. Physical language voter and driver packages are
-still needed. The native export audit
-still has 2,795 unclassified compiled exports.
+examples exercise the guest SDK. A diagnostic Docker target stages the
+verified Node package and drives three public voters. Its physical run and
+the full language voter and driver set remain due. The native export audit
+still has thousands of unclassified compiled exports.
 Prioritize the issues that could prevent a committed operation from settling
 and the infrastructure needed to prove it.
 
 | Order | Gap | Closing check |
 | --- | --- | --- |
-| 1 | The first checkpoint reserves a receipt slot and the private owner identity for parent settlement. The source reserves the remaining claim, settlement and confirmation slots for each pending child. A target-side sequence seal may add both the sealed original and the maintenance receipt. Recovery also needs room under the byte quota. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
-| 2 | The Docker SQL `retry` campaign passed all 16 configurations on `8c0b576d3`. The launcher stages a constrained standby, and the verifier binds replacement to its start. The scoped leader probes need their physical runs. Unmanaged replacement also needs a durable public operator path to seed and promote a standby on the existing group history. | Repeat the retry slice with the integrated owner. Drive leader loss, quorum refusal, catch-up, replacement and a separate retained restart in both namespace modes. Reuse the independent Docker journal and SQL ledgers for KV and language fixtures. |
-| 3 | Reopen can settle a Docker `Configure` reserved before helper entry. Once the helper can have entered, the original outcome still needs provider proof. The standalone owner-kill case holds an original command pending across controller and backend restart. The container lease and owner lifecycle still needs independent voters. | Kill the owner before helper entry and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
+| 1 | The source reserves the receipt slots for a pending parent and its children. The private target command reserves the original child row, client row and proof in one transaction. A fixed-size terminal write passed the storage cap oracle. The live prepare and arm proofs and the dedicated terminal proposal remain open. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
+| 2 | The Docker SQL `retry` campaign passed all 16 configurations on `8c0b576d3`. The launcher stages a constrained standby, and the verifier binds replacement to its start. The scoped leader probes need their physical runs. The public unmanaged preflight checks the existing route and roster. Durable standby admission, seeding, catch-up and promotion remain open. | Repeat the retry slice with the integrated owner. Drive leader loss, quorum refusal, catch-up, replacement and a separate retained restart in both namespace modes. Reuse the independent Docker journal and SQL ledgers for KV and language fixtures. |
+| 3 | Reopen can settle a Docker `Configure` reserved before helper entry. Live provider inspection failure can also settle that exact operation. Once the helper can have entered, the original outcome still needs provider proof. The container lease and owner lifecycle still needs independent voters. | Kill the owner before helper entry and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
 | 4 | The rebuilt five-namespace fixture exposed a forwarded Queue delivery failure and intermittent extent/S3 handler errors. Callback routing now caps the window at the target's one-minute limit. JavaScript's focused follower-routed overload and joined-shutdown test passed. The binding reruns, other guest lifecycle conditions and physical guest packaging are still due. | Trace guest entry, the consumer's original SQL binding receipt and broker settlement for the same message. Repeat V8, Node and CPython against RustFS after the native control passes. Prove guest expiry, cancellation, overload, leader loss and joined shutdown. Run the 1,184 planned language cells after the representative cases pass. |
 | 5 | Formal closure still depends on classifying the remaining compiled exports, the broader native family drivers, CG-13's disaster gate and restoration of prior evidence custody. | A single source passes the reviewed inventory, every required cell and the unchanged prerequisite gates. |
 
-The capacity fix must account for work on both groups. A reservation on the
-parent alone leaves the target's abandoned sequence unresolved. Evaluate a
-bounded durable reservation before accepting the work, or an idempotent
-in-place settlement path that proves the original receipt and sequence. Test
-each proposal against maximum occupancy, restart, movement and post-horizon
-receipt checks before changing a configured limit. The retention follow-up
+The source prepare, target reservation and source arm must establish one
+durable ordering before the child runs. Wire the live checks and the target's
+in-place settlement through the exact receipt and sequence. Verify maximum
+occupancy, restart, movement and post-horizon receipt checks. The retention follow-up
 applies decision 5 to `Unfinished` receipts and skips prefixes pinned by
 payloads or an unconfirmed child settlement. Its regression fixtures check
 that a pruned invocation returns `CommandExpired`, drops completed child rows,
