@@ -9,6 +9,29 @@ Purpose: Current implementation checkpoint, evidence transfer and next executor 
 Formal acceptance remains **0/32**. The runner inventory schedules 592
 JavaScript and 592 Python cells.
 
+### Implementation closeout
+
+The implementation goal uses focused evidence for the highest-risk public
+paths. The full matrix, formal case acceptance and the release default stay
+in their existing plans. Keep the closeout changes together in
+[PR #314](https://github.com/crabbuild/cellar/pull/314).
+
+1. **Invocation settlement.** Exercise the existing split-leader probes on
+   independent RustFS voters. Kill the source and target leaders separately
+   while the exact child holds the full target checkpoint. Require the
+   original receipts, bounded admission and unchanged committed target data.
+   Use the same-group physical result and the existing S3 and WAL-focused
+   controls for the other recovery paths.
+2. **Container ownership.** Recheck supervised Destroy and the leased
+   WebSocket 1006 callback after a real owner kill. Check both materialized
+   Quorum and extent-backed S3, with the original deadlines. Retain the
+   existing generation, term transfer, invocation relay, provider restart
+   and outbound observations. Keep volume recovery at its design milestone.
+3. **Guest adapters.** Check exact SQL child reply loss on Node, V8 and
+   CPython through their packaged SDKs. Reuse the existing runtime lifecycle
+   evidence and prioritize exact buffered and finite-stream named Fetch
+   recovery next. Track the remaining scenarios in the 1,184-cell inventory.
+
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported
 controller budgets. The recorded physical runs below keep their original
@@ -749,8 +772,22 @@ same Engine PID, start time and generation, refused the old rules and
 installed a fresh CA in the higher term before Destroy.
 The leased WebSocket owner-loss cut still failed. It observed relay removal
 at 89,978 ms and frames zero through three with no close before the
-90-second deadline. The provider container remained running. The two
-observations leave socket closure under owner loss open.
+90-second deadline. The provider container remained running. The successor
+proved one intermediate checkpoint about 57 seconds after the kill. The
+callback outcome was absent from the captured log. The next run will log
+native callback outcomes and record when it last read the socket state.
+The supervised Destroy cut also missed its deadline. Its higher-term
+successor retained the original Pending Delete and repeatedly reached the
+provider operation with `ConflictingRequest`. The fence stopped the exact
+Engine resource, but the controller rejected Delete before reservation.
+Native callbacks admitted up to 300 seconds, while the controller allowed
+30 seconds per operation. Both local and remote controller grants now cap
+new operations at the earlier of the invocation deadline and the controller
+limit. Reconciliation reads the original operation and its stored deadline.
+A regression gives the public maintenance call 45 seconds while retaining
+the controller's 30-second limit. It requires one Delete receipt for the
+exact staged resource and bounds its deadline. The physical Destroy and
+leased WebSocket reruns remain due.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

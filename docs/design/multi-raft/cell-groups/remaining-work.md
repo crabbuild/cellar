@@ -130,11 +130,13 @@ ambiguous event outcomes remain required for case 10 under priority 1 below.
 
 ## CG-17 closure priorities
 
-The [32 unchanged acceptance oracles](primitive-acceptance-cases.md) remain the
-completion contract. The inventory is partial, several scenarios lack runnable
-drivers, and no complete coverage report is accepted. Scoped runs establish the
-behaviors they exercise. Full acceptance requires the declared symbols, faults
-and deployment cells through their normal public APIs.
+The [implementation closeout](handoff.md#implementation-closeout) prioritizes
+invocation settlement, container ownership and guest adapter recovery in
+[PR #314](https://github.com/crabbuild/cellar/pull/314). Scoped runs establish the
+behaviors they exercise. The [32 formal acceptance oracles](primitive-acceptance-cases.md)
+still require the declared symbols, faults and deployment cells through their
+normal public APIs. The inventory is partial, several scenarios lack runnable
+drivers, and no complete coverage report is accepted.
 
 ### Priorities after #276
 

@@ -1330,6 +1330,10 @@ impl ExecutionFenceAuthority for ExecutionController {
         self.journal.options.fenced_backend()
     }
 
+    fn operation_timeout_ms(&self) -> Option<u64> {
+        Some(self.journal.options.limits.operation_timeout_ms)
+    }
+
     fn activate(self: Arc<Self>, claim: ExecutionClaim) -> HandlerFuture<()> {
         Box::pin(async move {
             let service = self.clone();

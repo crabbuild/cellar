@@ -361,12 +361,74 @@ class DestroyRecoveryTests(unittest.TestCase):
 
         self.assertEqual(record["failure_observation"], {
             "resource": lab.resource, "original_last_listed": True,
+            "original_last_listed_at_ms": 90_000, "last_engine_read": "observed",
             "engine_after_failure": {
                 "resource": lab.resource, "image": "sha256:" + "c" * 64, "running": False, "pid": 0,
             },
         })
         self.assertNotIn("autonomous_cleanup", record)
         self.assertEqual(lab.calls[-1], ("resource-state", lab.resource, 5))
+
+    def test_engine_listing_timeout_can_recover_before_the_destroy_deadline(self):
+        lab, record, clock = FakeDestroyRecoveryLab(), {}, [0]
+        owned_resources = lab.owned_resources
+        timeouts = []
+
+        def list_resources(timeout):
+            if lab.killed and not timeouts:
+                timeouts.append(timeout)
+                clock[0] = timeout
+                raise subprocess.TimeoutExpired("docker ps", timeout)
+            return owned_resources(timeout)
+
+        with patch.object(probe.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(probe.time, "sleep"), patch.object(lab, "owned_resources", side_effect=list_resources):
+            probe.exercise_destroy_recovery(lab, lab.processes, record)
+
+        self.assertEqual(timeouts, [5])
+        self.assertEqual(record["autonomous_cleanup"]["resource_destroy_ns"], 200)
+        self.assertNotIn("failure_observation", record)
+
+    def test_engine_listing_timeout_at_deadline_preserves_last_known_state(self):
+        lab, record, clock = FakeDestroyRecoveryLab(), {}, [0]
+        lab.resources.insert(-1, [lab.resource])
+        owned_resources = lab.owned_resources
+
+        def list_resources(timeout):
+            if lab.killed:
+                if clock[0] > 0:
+                    clock[0] = probe.OBSERVE_SECONDS
+                    raise subprocess.TimeoutExpired("docker ps", timeout)
+                clock[0] = 1
+            return owned_resources(timeout)
+
+        with patch.object(probe.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(probe.time, "sleep"), patch.object(lab, "owned_resources", side_effect=list_resources), \
+                self.assertRaisesRegex(RunnerError, "Autonomous provider recovery did not remove"):
+            probe.exercise_destroy_recovery(lab, lab.processes, record)
+
+        evidence = record["failure_observation"]
+        self.assertEqual(evidence["last_engine_read"], "timeout")
+        self.assertIs(evidence["original_last_listed"], True)
+        self.assertEqual(evidence["original_last_listed_at_ms"], 1_000)
+        self.assertNotIn("autonomous_cleanup", record)
+
+    def test_later_process_timeout_preserves_observed_engine_removal(self):
+        lab, record = FakeDestroyRecoveryLab(), {}
+        read_process_state = lab.process_state
+
+        def process_state(process):
+            if lab.killed and not lab.resources:
+                raise subprocess.TimeoutExpired("docker inspect", 15)
+            return read_process_state(process)
+
+        with patch.object(lab, "process_state", side_effect=process_state), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            probe.exercise_destroy_recovery(lab, lab.processes, record)
+
+        self.assertIs(record["failure_observation"]["original_last_listed"], False)
+        self.assertEqual(record["failure_observation"]["last_engine_read"], "observed")
+        self.assertNotIn("autonomous_cleanup", record)
 
     def test_unavailable_failure_observation_does_not_persist_engine_error(self):
         lab, record = FakeDestroyRecoveryLab(), {}
@@ -668,20 +730,81 @@ class LeasedWebSocketTests(unittest.TestCase):
                     "closes": [{"code": 1006, "reason": "", "was_clean": False}] if closed else [],
                 })
                 self.assertEqual(evidence["last_socket_read"], "observed")
+                self.assertEqual(evidence["last_socket_state_at_ms"], 0)
                 self.assertEqual(evidence["last_relay"], relay if closed else None)
+                if not closed:
+                    self.assertEqual(evidence["socket_after_deadline"], {
+                        "read": "observed", "at_ms": 90_000, "state": evidence["last_socket_state"],
+                    })
                 self.assertIn("close_ms" if closed else "relay_gone_ms", evidence)
                 self.assertNotIn("relay_gone_ms" if closed else "close_ms", evidence)
                 self.assertNotIn("owner_loss", record)
                 self.assertNotIn("destroyed", record)
 
     def test_owner_loss_refuses_relay_removal_observed_after_deadline(self):
-        lab = FakeLeasedLab()
+        lab, clock, evidence = FakeLeasedLab(), [89], {}
         lab.owner_dead = True
         lab.frames = ["0", "1", "2", "3"]
         endpoint = {"resource": "a" * 64}
         relay = {"pid": 60, "start_ticks": 300}
-        with patch.object(probe.time, "monotonic", side_effect=[89, 89, 91, 91, 91]),                 self.assertRaises(RunnerError):
-            probe.await_owner_close(lab, 2, 77, lab.frames, endpoint, relay, 90, observation={})
+
+        def observe_relay(resource, timeout):
+            clock[0] = 91
+            return None
+
+        with patch.object(probe.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(probe.time, "sleep"), patch.object(lab, "relay", side_effect=observe_relay), \
+                self.assertRaisesRegex(RunnerError, "90-second owner lease"):
+            probe.await_owner_close(lab, 2, 77, lab.frames, endpoint, relay, 90, observation=evidence)
+
+        self.assertIsNone(evidence["last_relay"])
+        self.assertEqual(evidence["last_relay_at_ms"], 91_000)
+        self.assertEqual(evidence["socket_after_deadline"]["at_ms"], 91_000)
+        self.assertNotIn("relay_gone_ms", evidence)
+        self.assertNotIn("close_ms", evidence)
+
+    def test_owner_loss_retains_in_budget_socket_state_after_late_close(self):
+        for finish_in_flight in (False, True):
+            with self.subTest(finish_in_flight=finish_in_flight):
+                lab, clock, evidence = FakeLeasedLab(), [88], {}
+                lab.owner_dead = True
+                lab.frames = ["0", "1", "2", "3"]
+                endpoint = {"resource": "a" * 64}
+                relay = {"pid": 60, "start_ticks": 300}
+                issued = []
+                request = lab.request
+
+                def read_socket(slot, path, timeout, **options):
+                    issued.append(timeout)
+                    status, state = request(slot, path, timeout, **options)
+                    if len(issued) == 1:
+                        clock[0] = 89
+                        state["closes"] = []
+                    else:
+                        clock[0] = 91
+                    return status, state
+
+                def sleep(seconds):
+                    clock[0] = 89.5 if finish_in_flight else 90
+
+                with patch.object(probe.time, "monotonic", side_effect=lambda: clock[0]), \
+                        patch.object(probe.time, "sleep", side_effect=sleep), \
+                        patch.object(lab, "request", side_effect=read_socket), \
+                        self.assertRaisesRegex(RunnerError, "90-second owner lease"):
+                    probe.await_owner_close(lab, 2, 77, lab.frames, endpoint, relay, 90, observation=evidence)
+
+                self.assertEqual(issued, [2, 0.5 if finish_in_flight else 2])
+                self.assertEqual(evidence["last_socket_read_at_ms"], 89_000)
+                self.assertEqual(evidence["last_socket_state_at_ms"], 89_000)
+                self.assertEqual(evidence["last_socket_state"]["closes"], [])
+                self.assertEqual(evidence["socket_after_deadline"], {
+                    "read": "observed", "at_ms": 91_000, "state": {
+                        "id": 77, "frames": lab.frames,
+                        "closes": [{"code": 1006, "reason": "", "was_clean": False}],
+                    },
+                })
+                self.assertEqual(evidence["relay_gone_ms"], 88_000)
+                self.assertNotIn("close_ms", evidence)
 
     def test_frame_observation_refuses_reordered_or_repeated_callbacks(self):
         lab = FakeLeasedLab()

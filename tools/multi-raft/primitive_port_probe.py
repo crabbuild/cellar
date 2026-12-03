@@ -530,38 +530,47 @@ def exercise_destroy_recovery(lab, processes, record):
     record["kill"] = kill_voter(lab, processes, voters, owner, previous["term"])
 
     survivors = [slot for slot in slots if slot != owner]
-    deadline = time.monotonic() + OBSERVE_SECONDS
+    started = time.monotonic()
+    deadline = started + OBSERVE_SECONDS
     observation = {}
     try:
         successor, after_kill = settled(lab, survivors, previous=previous, deadline=deadline)
         record["after_kill"] = {"leader": successor, "voters": after_kill}
         while (remaining := deadline - time.monotonic()) > 0:
-            owned = lab.owned_resources(min(5, remaining))
-            observation["original_last_listed"] = resource in owned
-            if not owned:
-                require(time.monotonic() <= deadline, "Provider cleanup was first observed after its deadline")
-                break
-            require(owned == [resource], "Provider recovery changed the original Engine resource")
+            try:
+                owned = lab.owned_resources(min(5, remaining))
+            except subprocess.TimeoutExpired:
+                # A Docker CLI timeout does not establish the Engine's state.
+                observation["last_engine_read"] = "timeout"
+            else:
+                observed = time.monotonic()
+                observation["last_engine_read"] = "observed"
+                observation["original_last_listed"] = resource in owned
+                observation["original_last_listed_at_ms"] = int((observed - started) * 1000)
+                if not owned:
+                    require(observed <= deadline, "Provider cleanup was first observed after its deadline")
+                    break
+                require(owned == [resource], "Provider recovery changed the original Engine resource")
             time.sleep(0.1)
         else:
             raise RunnerError("Autonomous provider recovery did not remove the original Engine resource")
+        serving, after_cleanup = settled(lab, survivors, previous=previous, deadline=deadline)
+        require(serving == successor
+                and after_cleanup[successor]["term"] == after_kill[successor]["term"]
+                and group_identity(after_cleanup[successor]) == group_identity(after_kill[successor]),
+                "The observed successor term or survivor roster changed during provider recovery")
+        require(lab.process_state(lab.containers["port-controller"]) == controller
+                and all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in survivors)
+                and lab.process_state(processes[owner]["id"]) == {"pid": 0, "running": False, "exit_code": 137},
+                "A fixture process changed before autonomous cleanup completed")
+        until = lab.engine_time()
+        death = lab.engine_event(record["kill"]["process"], "die", since, until)
+        deletion = lab.engine_event(resource, "destroy", since, until)
+        require(death["Actor"]["Attributes"]["exitCode"] == "137" and death["timeNano"] < deletion["timeNano"],
+                "Docker did not remove the original resource after the observed voter died")
     except OBSERVATION_ERRORS:
         record_failure_observation(lab, record, resource, observation)
         raise
-    serving, after_cleanup = settled(lab, survivors, previous=previous, deadline=deadline)
-    require(serving == successor
-            and after_cleanup[successor]["term"] == after_kill[successor]["term"]
-            and group_identity(after_cleanup[successor]) == group_identity(after_kill[successor]),
-            "The observed successor term or survivor roster changed during provider recovery")
-    require(lab.process_state(lab.containers["port-controller"]) == controller
-            and all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in survivors)
-            and lab.process_state(processes[owner]["id"]) == {"pid": 0, "running": False, "exit_code": 137},
-            "A fixture process changed before autonomous cleanup completed")
-    until = lab.engine_time()
-    death = lab.engine_event(record["kill"]["process"], "die", since, until)
-    deletion = lab.engine_event(resource, "destroy", since, until)
-    require(death["Actor"]["Attributes"]["exitCode"] == "137" and death["timeNano"] < deletion["timeNano"],
-            "Docker did not remove the original resource after the observed voter died")
     record["autonomous_cleanup"] = {
         "resource": resource, "generation": pending["generation"], "voters": after_cleanup,
         "voter_die_ns": death["timeNano"], "resource_destroy_ns": deletion["timeNano"],
@@ -619,38 +628,68 @@ def wait_frames(lab, leader, socket, frames):
     raise RunnerError(f"The public leased socket did not commit frames {frames}, last opened state {opened}")
 
 
+def checked_owner_socket(state, socket, expected_frames):
+    require(isinstance(state, dict) and state.get("id") == socket and state.get("frames") == expected_frames,
+            "The leased socket changed while awaiting owner loss")
+    require(state["closes"] in ([], [{"code": 1006, "reason": "", "was_clean": False}]),
+            "Socket-owner loss must commit exactly one abnormal close")
+    return {"id": socket, "frames": state["frames"], "closes": state["closes"]}
+
+
+def late_socket_sample(state, socket, expected_frames, elapsed_ms):
+    sample = {"read": "unavailable", "at_ms": elapsed_ms}
+    if state is not None:
+        try:
+            sample["state"] = checked_owner_socket(state, socket, expected_frames)
+        except (RunnerError, KeyError):
+            sample["read"] = "unexpected"
+        else:
+            sample["read"] = "observed"
+    return sample
+
+
 def await_owner_close(lab, leader, socket, expected_frames, endpoint, expected_relay, deadline, *, observation):
+    started = deadline - PROVIDER_LEASE_SECONDS
     closed = gone = None
     while time.monotonic() < deadline:
         left = deadline - time.monotonic()
-        if gone is None:
+        if gone is None and left > 0:
             relay = lab.relay(endpoint["resource"], min(5, left))
+            observed = time.monotonic()
             require(relay is None or relay == expected_relay, "Socket-owner loss replaced the provider relay")
             observation["last_relay"] = relay
-            if relay is None:
-                gone = time.monotonic()
-                observation["relay_gone_ms"] = int((gone - deadline + PROVIDER_LEASE_SECONDS) * 1000)
+            observation["last_relay_at_ms"] = int((observed - started) * 1000)
+            if relay is None and observed <= deadline:
+                gone = observed
+                observation["relay_gone_ms"] = observation["last_relay_at_ms"]
         left = deadline - time.monotonic()
         if closed is None and left > 0:
             state = socket_state(lab, leader, min(5, left), allow_unavailable=True)
+            observed = time.monotonic()
+            elapsed_ms = int((observed - started) * 1000)
+            if observed > deadline:
+                observation["socket_after_deadline"] = late_socket_sample(state, socket, expected_frames, elapsed_ms)
+                break
             observation["last_socket_read"] = "unavailable" if state is None else "observed"
+            observation["last_socket_read_at_ms"] = elapsed_ms
             if state is not None:
-                require(state["id"] == socket and state["frames"] == expected_frames,
-                        "The leased socket changed while awaiting owner loss")
+                observation["last_socket_state"] = checked_owner_socket(state, socket, expected_frames)
+                observation["last_socket_state_at_ms"] = observation["last_socket_read_at_ms"]
                 if state["closes"]:
-                    require(state["closes"] == [{"code": 1006, "reason": "", "was_clean": False}],
-                            "Socket-owner loss must commit exactly one abnormal close")
-                    closed = time.monotonic()
-                    observation["close_ms"] = int((closed - deadline + PROVIDER_LEASE_SECONDS) * 1000)
-                if state["closes"] == [] or closed is not None:
-                    observation["last_socket_state"] = {
-                        "id": socket, "frames": state["frames"], "closes": state["closes"],
-                    }
+                    closed = observed
+                    observation["close_ms"] = observation["last_socket_state_at_ms"]
         if closed is not None and gone is not None:
-            require(max(closed, gone) <= deadline, "Socket or relay loss was observed past the lease")
-            return {"state": state, "close_ms": int((closed - deadline + PROVIDER_LEASE_SECONDS) * 1000),
-                    "relay_gone_ms": int((gone - deadline + PROVIDER_LEASE_SECONDS) * 1000)}
+            return {"state": state, "close_ms": observation["close_ms"],
+                    "relay_gone_ms": observation["relay_gone_ms"]}
         time.sleep(0.1)
+    if closed is None and "socket_after_deadline" not in observation:
+        # Diagnose the missing witness without extending the acceptance window.
+        try:
+            late_state = socket_state(lab, leader, 2, allow_unavailable=True)
+        except OBSERVATION_ERRORS:
+            late_state = None
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        observation["socket_after_deadline"] = late_socket_sample(late_state, socket, expected_frames, elapsed_ms)
     raise RunnerError("The socket did not close and remove its relay within the 90-second owner lease")
 
 
