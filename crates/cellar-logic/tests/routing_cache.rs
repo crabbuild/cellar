@@ -61,6 +61,7 @@ fn capacity_fixture_slots(cache_limit: usize, max_resident: usize) -> State {
         &mut state,
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms: 0,
             now_mono_ms: 0,
             result: Ok(LeaseCasOutcome::Applied {
                 etag: "lease".into(),

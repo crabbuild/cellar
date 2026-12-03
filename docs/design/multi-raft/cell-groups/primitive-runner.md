@@ -801,12 +801,17 @@ which the node lease and primitive timers both sample. In a focused decision
 core reproduction, a renewal kept the original authority during the write,
 then fenced on CAS completion because the candidate expiry computed from the
 rewound wall clock was below the previously observed wall time. The physical
-logs did not record which renewal path each voter took. Capture the exact
-renewal attempts and wall/monotonic observations alongside the runner clock
-actions. New clock journal entries record the host time of the confirmed
-offset readback for correlation with voter logs. The case still needs the
-ordinary readbacks within their original deadlines and proof that expired
-node authority cannot serve.
+logs did not record which renewal path each voter took. A renewal sampled
+before the remembered wall time now keeps the current lease when the proposed
+record would already be expired. A retry can publish only while the original
+lease is still live. Lease nudges and storage replies carry both clock samples,
+so an applied reply after either original deadline also loses authority.
+The storage adapter checks the original wall deadline before sending the CAS
+and records its wall and monotonic completion samples for fault correlation.
+The original forward and backward clock checks still need a constrained run
+with the renewal trace and the journal's confirmed host offset timestamps.
+The case still needs the ordinary TTL readbacks within their original
+deadlines and a physical refusal after ownership expires.
 
 ## Decisions for review
 
