@@ -1,12 +1,73 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+import asyncio
 import re
 
-from cellar import Request, Response
+from cellar import Request, Response, SDKError
 
 
 MAX_SAFE_INTEGER = 2**53 - 1
 MARKER = "storage-marker"
+CHECKPOINT = "lifecycle-checkpoint"
+NEIGHBOR = "lifecycle-neighbor"
+FORBIDDEN = "lifecycle-forbidden"
+
+# The fixture arms one held callback on the process serving this cell.
+_held = None
+
+
+async def lifecycle_cell(request, ctx):
+    global _held
+    route = request.method, request.path
+    storage = ctx.storage
+    if route == ("POST", "/lifecycle/hold"):
+        previous = await storage.read_json(CHECKPOINT)
+        if previous.present or _held is not None:
+            return Response.json({"error": "lifecycle checkpoint already used"}, status=409)
+        await storage.apply(checks={CHECKPOINT: previous}, puts={CHECKPOINT: "held"})
+        await storage.sync()
+        _held = (asyncio.current_task(), ctx)
+        await asyncio.Event().wait()
+        raise AssertionError("held callback completed without cancellation")
+    if route == ("POST", "/lifecycle/neighbor"):
+        values = await storage.read_json_many([CHECKPOINT, NEIGHBOR])
+        marker, neighbor = values[CHECKPOINT], values[NEIGHBOR]
+        if marker.value != "held" or neighbor.present:
+            return Response.json({"error": "expected a parked writer and no neighbor"}, status=409)
+        await storage.apply(checks={CHECKPOINT: marker, NEIGHBOR: neighbor},
+                            puts={NEIGHBOR: "published"})
+        await storage.sync()
+        return Response.json(marker.value)
+    if route == ("GET", "/lifecycle/state"):
+        values = await storage.read_json_many([CHECKPOINT, NEIGHBOR, FORBIDDEN])
+        return Response.json({
+            "checkpoint": values[CHECKPOINT].value,
+            "neighbor": values[NEIGHBOR].value,
+            "forbidden_present": values[FORBIDDEN].present,
+        })
+    return Response.json({"error": "unknown lifecycle operation"}, status=404)
+
+
+async def lifecycle(request, ctx):
+    global _held
+    route = request.method, request.path
+    if route == ("GET", "/lifecycle/ready"):
+        return Response.json(_held is not None and not _held[0].done())
+    if route == ("POST", "/lifecycle/cancel"):
+        return Response.json(_held is not None and _held[0].cancel())
+    if route == ("POST", "/lifecycle/try-retired-write"):
+        if _held is None or not _held[0].cancelled():
+            return Response.json({"error": "no cancelled callback"}, status=409)
+        _, retired = _held
+        _held = None
+        try:
+            await retired.storage.put_json(FORBIDDEN, True)
+        except SDKError as error:
+            return Response.json({"code": error.code, "outcome": error.outcome})
+        raise AssertionError("retired callback accepted a storage mutation")
+    return await ctx.namespace("PROBES").get_by_name("one").fetch(
+        Request("http://storage-probe" + request.path, method=request.method)
+    )
 
 
 def counter_value(snapshot):
@@ -38,6 +99,8 @@ async def readback(ctx):
 
 class StorageProbe:
     async def fetch(self, request, ctx):
+        if request.path.startswith("/lifecycle/"):
+            return await lifecycle_cell(request, ctx)
         if request.path == "/storage":
             if request.method == "GET":
                 return await readback(ctx)
@@ -107,6 +170,8 @@ StoragePeer = StorageProbe
 
 
 async def fetch(request, ctx):
+    if request.path.startswith("/lifecycle/"):
+        return await lifecycle(request, ctx)
     route = re.fullmatch(r"https?://[^/]+/(cells|peer-cells)/([a-z0-9-]{1,32})(/storage)?", request.url)
     if route is None:
         return Response.json({"error": "unknown cell route"}, status=404)

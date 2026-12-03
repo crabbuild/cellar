@@ -214,6 +214,19 @@ persists a marker with `put_json` and the next write removes it with `delete`.
 Readback on a different voter checks the marker before replay and verifies
 that replay leaves it absent. The peer group's marker stays intact.
 
+The same CPython package has an independent owner-loss diagnostic. Build the
+`primitive-python` image above from the diagnostic's committed revision.
+The probe parks a guest after `storage.sync()`, publishes a second write to
+the same cell and verifies the original request is still pending when its
+owning voter exits. The successor must serve both writes and the peer group's
+unchanged value. The report includes the Docker journal and the two terms.
+
+```sh
+python3 tools/multi-raft/primitive_guest_lifecycle_probe.py --image "$image" \
+  --colima-profile cellar-multi-raft-p --colima-home /absolute/colima-home \
+  --report /absolute/python-lifecycle-report --private /absolute/python-lifecycle-private
+```
+
 For an exact unmanaged JavaScript retry cell, replace
 `--probe node-storage` with `--node-storage-retry` or replace
 `--probe v8-storage` with `--v8-storage-retry`. Keep each runtime in a fresh

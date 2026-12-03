@@ -113,6 +113,61 @@ async fn observe(
     }))
 }
 
+#[derive(Serialize)]
+struct LifecycleOwner {
+    slot: usize,
+    history: String,
+    member: u64,
+    leader: u64,
+    term: u64,
+    applied: u64,
+    cells: u32,
+    ready: bool,
+}
+
+async fn observe_lifecycle_owner(
+    State(observer): State<Arc<Observer>>,
+    headers: HeaderMap,
+) -> Result<Json<LifecycleOwner>, StatusCode> {
+    observer.authorize(&headers)?;
+    let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
+    let history = Namespace::Probe.group().map_err(unavailable)?;
+    let local = observer
+        .config
+        .peer(observer.config.slot)
+        .map_err(unavailable)?;
+    let observation = observer
+        .service
+        .group(history)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .observe(TIMEOUT)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let Some(leader) = observation.status.leader else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let replica = observation.replica;
+    if (replica.node, replica.disk, replica.process) != (local.node, local.disk, local.process)
+        || replica.scope != history
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Json(LifecycleOwner {
+        slot: observer.config.slot,
+        history: format!(
+            "probe/{}/{}",
+            hex::encode(history.group.bytes()),
+            hex::encode(history.incarnation.bytes())
+        ),
+        member: replica.member.get(),
+        leader,
+        term: observation.status.term.get(),
+        applied: observation.status.applied.index.get(),
+        cells: observation.cells,
+        ready: observation.status.ready,
+    }))
+}
+
 async fn observe_archive(
     State(observer): State<Arc<Observer>>,
     Path(stage): Path<archive::Stage>,
@@ -194,6 +249,7 @@ impl Server {
             });
             let router = Router::new()
                 .route("/observe", get(observe))
+                .route("/observe/lifecycle-owner", get(observe_lifecycle_owner))
                 .route("/observe/archive/{stage}", post(observe_archive))
                 .with_state(state);
             let result = axum::serve(listener, router)

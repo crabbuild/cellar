@@ -144,8 +144,14 @@ JavaScript and 592 Python cells.
    loss. Capture and restore implementation and fault evidence remain due.
    The V8 and CPython storage probes are in the runner. A focused CPython
    lifecycle fixture checks same-cell writes after the guest parks and context
-   revocation on cancellation. The hosted V8 fixture passed the same-cell
-   writer check and retired the parked context after a higher-term election.
+   revocation on cancellation. The portable CPython package now passed the
+   same fixture through normal guest fetch and storage, with the retired
+   context returning `ContextExpired/not_committed`. A separate Docker probe
+   checks the authenticated owner before the fault and requires the same
+   history at a higher term, both committed writes and the peer group's
+   original readback. Its physical run remains due. The hosted V8 fixture
+   passed the same-cell writer check and retired the parked context after a
+   higher-term election.
    The hosted V8 shared-group overload test passed with the original
    follower-ingress deadline and joined shutdown. It observed the typed
    nested refusal and HTTP 503 with `x-cellar-overload`, then verified no

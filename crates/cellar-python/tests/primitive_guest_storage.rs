@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 #![allow(clippy::disallowed_methods)]
+#![recursion_limit = "256"]
 
 use anyhow::{ensure, Result};
 use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
@@ -12,10 +13,15 @@ mod native;
 mod shared_cases;
 #[path = "../../cellar-javascript/tests/support/shared_cluster.rs"]
 mod shared_cluster;
+#[path = "support/shared_lifecycle.rs"]
+mod shared_lifecycle;
 #[path = "../../cellar-javascript/tests/support/primitive_guest_storage.rs"]
 mod storage_fixture;
 
-fn qualify() -> Result<()> {
+const STORAGE: &str = "python_packaged_storage_survives_leader_transfer";
+const LIFECYCLE: &str = "python_packaged_storage_retires_cancelled_context";
+
+fn qualify(lifecycle: bool) -> Result<()> {
     let mut source = Source::new(
         include_str!("../../../examples/primitive-guest-storage/app.py"),
         "primitive_guest_storage.py",
@@ -36,17 +42,56 @@ fn qualify() -> Result<()> {
     }
     // SAFETY: This executable starts CPython once on its main thread.
     let report = unsafe {
-        PythonRuntime::run(Options::default(), source, |application, _| {
-            storage_fixture::run(application, true)
+        PythonRuntime::run(Options::default(), source, move |application, _| {
+            if lifecycle {
+                run_lifecycle(application)
+            } else {
+                storage_fixture::run(application, true)
+            }
         })
     }?;
     ensure!(report.complete(), "Python guest storage did not join");
     Ok(())
 }
 
+fn run_lifecycle(application: std::sync::Arc<dyn cellar::sdk::Application>) -> Result<()> {
+    use cellar::sdk::consensus::{Durability, RaftImageStorage};
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let deployment = shared_cluster::Deployment {
+                class: "StorageProbe",
+                binding: "PROBES",
+                vars: vec![],
+                image: RaftImageStorage::Materialized,
+                minimum: Durability::Quorum,
+                ingress: shared_cluster::Ingress::Native,
+                store: None,
+            };
+            let cluster = shared_cluster::start_with_bindings(
+                application,
+                deployment,
+                &["StoragePeer"],
+                |graph| {
+                    graph.options.do_classes.push("StoragePeer".into());
+                    graph
+                        .options
+                        .bindings
+                        .push(("PEERS".into(), "StoragePeer".into()));
+                },
+            )
+            .await?;
+            let checked = shared_lifecycle::exercise(&cluster).await;
+            let closed = cluster.close().await;
+            checked.and(closed)
+        })
+}
+
 fn main() -> Result<()> {
-    shared_cases::run(
-        &[("python_packaged_storage_survives_leader_transfer", false)],
-        |_| qualify(),
-    )
+    // The lifecycle case shares the package but requires a fresh interpreter.
+    shared_cases::run_named(&[(STORAGE, false), (LIFECYCLE, true)], |name| {
+        qualify(name == LIFECYCLE)
+    })
 }
