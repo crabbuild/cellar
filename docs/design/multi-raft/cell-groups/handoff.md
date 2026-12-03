@@ -204,6 +204,22 @@ JavaScript and 592 Python cells.
    Extent-backed S3 reached the successor fetch with the original
    generation and listener. Its subsequent Destroy expired under the
    five-second deadline before either provider journal recorded a Delete.
+   The controller and Docker journals both retained a completed running
+   inspection for that invocation. Their ownership marks stayed on the
+   confirmed running binding at revision 2. Both surviving voter disks
+   retained the original Destroy receipt with two committed checkpoints
+   and the binding at revision 3 with deletion pending. The final receipt
+   was interrupted. This was verified by reconstructing the exact
+   `Probe:p0` images from their extent manifests, checking their Merkle
+   roots and extent digests, and reading SQLite in immutable mode.
+   The successor sealed the second checkpoint's verifier image about
+   1,041 ms before expiry. That file timestamp establishes when the
+   verifier had reconstructed the image. It leaves the time of the
+   selected S3 proof and provider activation unresolved. The retained
+   archive heads at indexes 14 and 15 reference the exact image with
+   the terminal interruption at cell mutation index 14. The extent-S3
+   rerun captures the archive controller and SQL publication phases
+   under the same deadline.
    At both materialized minima, the leased WebSocket, generation, close and
    provider-restart cases stopped before the first callback committed.
    The SDK returned an upgraded socket. The owner then logged an
