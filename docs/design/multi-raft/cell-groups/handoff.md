@@ -21,12 +21,14 @@ JavaScript and 592 Python cells.
    fixture uses two ordinary slots at both levels. Main includes opt-in
    RustFS checks at Quorum and S3 with full target receipt and client counts
    (#313). The `binding-capacity` suite runs them with distinct prefixes.
-   The source now reserves the destination row and arm bytes before admitting
-   the target. At a fixed SQLite page cap, the arm updates both in place for
-   fresh and existing destinations. A successor now releases stored input
-   in the transaction that claims an invocation and preserves the exact
-   target proof. The fixed-cap SQLite check passed with one spare page for
-   a 256 KiB input. The source now pins the ordinary recovery receipt at
+   The source reserves the destination row and arm bytes before admitting
+   the target. When the target history is already resolved, Prepare and
+   reservation-open share one source checkpoint. At a fixed SQLite page cap,
+   the arm updates the reserved fields in place. The live writer retains
+   the request bytes and the durable intent stores its identity and digest.
+   The preallocated compact reference preserves the packed row width through
+   claim and settlement, including overflowed rows at the 512-byte, 4 KiB
+   and 64 KiB page ceilings. The source pins the ordinary recovery receipt at
    insertion and clears the prior pin in the same transaction that advances
    the intent. This removes the separate pin index and cuts over the shared
    receipt layout. At a full 1 MiB image with 64 KiB pages, claim, settlement

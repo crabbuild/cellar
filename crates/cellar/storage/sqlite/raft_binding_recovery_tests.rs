@@ -69,7 +69,7 @@ fn fixture_on(
         request_digest: crate::application::consensus::command_request_digest(&args),
         retry_until_ms: 60_000,
     };
-    db.execute("INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,?6,?7,NULL,NULL,1000)",params![key.client.as_slice(),1_u64.to_be_bytes().as_slice(),1_u64.to_be_bytes().as_slice(),key.fingerprint.as_slice(),serde_json::to_vec(&body)?,args,phase])?;
+    db.execute("INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,?6,NULL,NULL,1000)",params![key.client.as_slice(),1_u64.to_be_bytes().as_slice(),1_u64.to_be_bytes().as_slice(),key.fingerprint.as_slice(),serde_json::to_vec(&body)?,phase])?;
     db.execute(
         "INSERT INTO __sys_raft_binding_lanes VALUES(?1,0,?2,?3)",
         params![
@@ -365,10 +365,14 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
     db.execute_batch("COMMIT; BEGIN")?;
     assert!(!observe(&opened, 999, Durability::S3)?);
     assert!(observe(&aborted, 1000, Durability::S3)?);
-    assert!(db
-        .query_row("SELECT args FROM __sys_raft_binding_intents", [], |row| row
-            .get::<_, Vec<u8>>(0))?
-        .is_empty());
+    assert!(read(&db, &key)?.unwrap().0.reservation_arm.is_none());
+    db.execute_batch("SAVEPOINT malformed_abort_arm")?;
+    db.execute(
+        "UPDATE __sys_raft_binding_intents SET reservation_arm=?1",
+        [[1_u8; 32].as_slice()],
+    )?;
+    assert!(observe(&aborted, 1000, Durability::S3).is_err());
+    db.execute_batch("ROLLBACK TO malformed_abort_arm; RELEASE malformed_abort_arm")?;
     let mut other_receipt = reference.clone();
     other_receipt.sequence += 1;
     aborted.expected = ExpectedSourceDecision::Aborted(other_receipt);
@@ -431,21 +435,7 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
 #[test]
 fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity() -> Result<()> {
     let (db, scope, origin, key) = fixture(0)?;
-    let input = || {
-        db.query_row("SELECT args FROM __sys_raft_binding_intents", [], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })
-    };
-    let original_input = input()?;
-    assert!(!original_input.is_empty());
-    let pages: u64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
-    assert_eq!(
-        db.pragma_query_value(None, "freelist_count", |row| row.get::<_, u64>(0))?,
-        0,
-    );
-    // Give the bounded claim metadata one new page in this fixture. A
-    // replacement copy of the original argument blob cannot fit.
-    db.pragma_update(None, "max_page_count", pages + 1)?;
+    let original_input = vec![0x91; 256 * 1024];
     assert!(due(&db, 999)?.is_none());
     let discovered = due(&db, 1000)?.unwrap();
     assert!(serde_json::to_vec(&discovered)?.len() < MAX_METADATA);
@@ -479,15 +469,11 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
     changed.digest[0] ^= 1;
     assert!(claim(&db, &scope, origin, 1000, &changed, &request).is_err());
     assert!(due(&db, 1000)?.unwrap().recovery.is_none());
-    assert_eq!(input()?, original_input);
     assert_eq!(
         claim(&db, &scope, origin, 1000, &claim_input, &request)?,
         ClaimOutcome::BeforeDispatch
     );
-    assert!(input()?.is_empty());
-    assert!(db.pragma_query_value(None, "freelist_count", |row| row.get::<_, u64>(0))? > 0);
     db.execute_batch("ROLLBACK; BEGIN")?;
-    assert_eq!(input()?, original_input);
     assert!(due(&db, 1000)?.unwrap().recovery.is_none());
     assert_eq!(
         claim(&db, &scope, origin, 1000, &claim_input, &request)?,
@@ -500,7 +486,6 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
     );
     db.execute_batch("COMMIT; BEGIN")?;
     let rediscovered = due(&db, 3000)?.unwrap();
-    assert!(input()?.is_empty());
     assert_eq!(rediscovered.digest, discovered.digest);
     assert_eq!(
         serde_json::to_vec(&rediscovered.claim_request())?,
@@ -606,14 +591,6 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
         due(&db, 1000)?.unwrap().recovery,
         Some(RecoveryReceipt::Settlement(_))
     ));
-    assert_eq!(
-        db.query_row(
-            "SELECT length(args) FROM __sys_raft_binding_intents",
-            [],
-            |r| r.get::<_, usize>(0)
-        )?,
-        0
-    );
     assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 0);
     assert_eq!(
         db.query_row("SELECT value FROM business", [], |r| r.get::<_, u64>(0))?,
@@ -650,6 +627,170 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
     assert_eq!(reserved_slots(&db)?, 0);
     confirm(&db, &scope, origin, Durability::S3, &confirmation)?;
     db.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+#[test]
+fn source_claim_reuses_the_exact_intent_record_at_the_page_ceiling() -> Result<()> {
+    for page_size in [512, 4096, 65_536] {
+        for phase in [0, 1, 2, 7, 8] {
+            let db = Connection::open_in_memory()?;
+            db.pragma_update(None, "page_size", page_size)?;
+            let initial = if phase == 1 { 1 } else { 0 };
+            let (db, scope, origin, key) = fixture_on(db, initial, 64)?;
+            let mut padded_body = serde_json::to_vec(&read(&db, &key)?.unwrap().0.body)?;
+            // Exercise a physically overflowed record at each geometry.
+            let overflow_size = (page_size / 4 + 128).min(MAX_METADATA);
+            padded_body.resize(padded_body.len().max(overflow_size), b' ');
+            db.execute(
+                "UPDATE __sys_raft_binding_intents SET body=?1",
+                [padded_body],
+            )?;
+            let pending = read(&db, &key)?.unwrap().0;
+            if phase == 2 {
+                db.execute(
+                    "UPDATE __sys_raft_binding_intents SET phase=2,selected=?1",
+                    [pending.body.candidate.as_slice()],
+                )?;
+            }
+            if phase >= 7 {
+                open_fixture_reservation(&db, &pending)?;
+            }
+            if phase == 8 {
+                db.execute(
+                    "UPDATE __sys_raft_binding_intents SET phase=8,reservation_arm=?1",
+                    [[7_u8; 32].as_slice()],
+                )?;
+                db.execute(
+                    "UPDATE __sys_raft_binding_sequences SET sequence=?1",
+                    [1_u64.to_be_bytes().as_slice()],
+                )?;
+            }
+            let before = read(&db, &key)?.unwrap().0;
+            let claim = before.claim_request();
+            let request = claim_request(Durability::S3);
+            let pages = || db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0));
+            let free = || db.pragma_query_value(None, "freelist_count", |row| row.get::<_, u32>(0));
+            let limit: u32 = db.pragma_query_value(None, "max_page_count", |row| row.get(0))?;
+            db.execute_batch("VACUUM")?;
+            assert_eq!(free()?, 0);
+            assert!(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dbstat WHERE name='__sys_raft_binding_intents' AND pagetype='overflow')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?);
+            let capped_pages = pages()?;
+            db.pragma_update(None, "max_page_count", capped_pages)?;
+            db.execute_batch("BEGIN")?;
+            let outcome = super::claim(&db, &scope, origin, 1000, &claim, &request)?;
+            let (claimed, claimed_phase) = read(&db, &key)?.unwrap();
+            assert_eq!(claimed_phase, 4);
+            assert_eq!(claimed.digest, before.digest);
+            assert_eq!(claimed.reservation_arm, before.reservation_arm);
+            assert!(
+                claimed.recovery
+                    == Some(RecoveryReceipt::Claim(ReceiptReference::new(
+                        &request, false, outcome,
+                    )))
+            );
+            let width: usize = db.query_row(
+                "SELECT length(recovery_receipt) FROM __sys_raft_binding_intents",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                width,
+                if phase <= 1 {
+                    RECOVERY_REFERENCE_BYTES
+                } else {
+                    RECOVERY_REFERENCE_SLOT
+                }
+            );
+            assert_eq!(pages()?, capped_pages);
+            db.execute_batch("ROLLBACK")?;
+            let (restored, original_phase) = read(&db, &key)?.unwrap();
+            assert_eq!(original_phase, phase);
+            assert_eq!(restored.digest, before.digest);
+            assert!(restored.recovery.is_none());
+
+            // Fund the ordinary claim receipt before testing the settlement
+            // reference exchange under its own full-page writer.
+            db.pragma_update(None, "max_page_count", limit)?;
+            db.execute_batch("BEGIN")?;
+            let recorded = self::claim(&db, &scope, origin, 1000, &claim, &request)?;
+            assert_eq!(recorded, outcome);
+            db.execute_batch("COMMIT; VACUUM")?;
+            assert_eq!(free()?, 0);
+            let capped_pages = pages()?;
+            db.pragma_update(None, "max_page_count", capped_pages)?;
+            let settlement = Settlement {
+                key: key.clone(),
+                digest: before.digest,
+                candidate_lost: false,
+            };
+            let mut settler = maintenance();
+            settler.operation = outcome.settlement_operation().into();
+            db.execute_batch("BEGIN")?;
+            assert!(super::settle(
+                &db,
+                &scope,
+                origin,
+                Durability::S3,
+                &settlement,
+                &settler
+            )?);
+            let (settled, settled_phase) = read(&db, &key)?.unwrap();
+            assert_eq!(settled_phase, 5);
+            assert_eq!(settled.digest, before.digest);
+            assert!(!pinned(&db, request.id)?);
+            assert_eq!(pages()?, capped_pages);
+            db.execute_batch("ROLLBACK")?;
+            assert!(pinned(&db, request.id)?);
+            assert_eq!(read(&db, &key)?.unwrap().1, 4);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_reference_preserves_wire_identity_and_checks_retained_shape() -> Result<()> {
+    let (db, scope, origin, key) = fixture(0)?;
+    assert!(db
+        .execute(
+            "UPDATE __sys_raft_binding_intents SET recovery_receipt=zeroblob(35)",
+            [],
+        )
+        .is_err());
+    let prepared = read(&db, &key)?.unwrap().0;
+    let request = claim_request(Durability::S3);
+    db.execute_batch("BEGIN")?;
+    let outcome = super::claim(
+        &db,
+        &scope,
+        origin,
+        1000,
+        &prepared.claim_request(),
+        &request,
+    )?;
+    let reference = ReceiptReference::new(&request, false, outcome);
+    let encoded = reference.encode_storage();
+    let decoded = ReceiptReference::decode_storage(&encoded)?;
+    assert_eq!(decoded, reference);
+    assert_eq!(
+        serde_json::to_vec(&decoded)?,
+        serde_json::to_vec(&reference)?
+    );
+    for (offset, value) in [(32, 0), (33, 2), (34, 0), (35, 1)] {
+        let mut candidate = encoded;
+        candidate[offset] = value;
+        db.execute(
+            "UPDATE __sys_raft_binding_intents SET recovery_receipt=?1",
+            [candidate.as_slice()],
+        )?;
+        assert!(read(&db, &key).is_err(), "invalid storage byte {offset}");
+    }
+    db.execute_batch("ROLLBACK")?;
+    assert!(read(&db, &key)?.unwrap().0.recovery.is_none());
     Ok(())
 }
 

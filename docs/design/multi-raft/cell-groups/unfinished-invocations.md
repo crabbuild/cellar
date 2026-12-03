@@ -452,10 +452,11 @@ slot forward, and completion, seal or abort releases it. A rollback preserves
 the row, slot and previous watermark.
 
 Recovery claims an open reservation as a pre-arm abort and an armed
-reservation as retirement. The claim discards the stored input in the same
-transaction that fences dispatch. The original identity and request digest
-remain available for recovery proof. The target requests prove the exact source
-claim while holding the target turn. Each claim or settlement retains its normal
+reservation as retirement. The live invocation holds the request bytes and the
+durable intent records the original identity and digest. The source reserves
+the compact recovery reference slot at preparation. A claim replaces those
+bytes in place, preserving the packed SQLite row width. The target requests
+prove the exact source claim while holding the target turn. Each claim or settlement retains its normal
 command receipt when the source phase and that receipt commit together. The
 source intent carries the exact reference used to rediscover the receipt and
 prove its durability. A flag on the linked receipt prevents pruning until
@@ -490,10 +491,10 @@ The source has a separate byte-cap gap. Earlier fixed-page SQLite controls
 isolated the claim reference, pin insertion and rekey, the first system
 client watermark, and the ordinary receipt that commits the transition.
 Storing the pin on the ordinary receipt removed the separate index operations.
+The compact reference removes claim and settlement growth in the intent row.
 Inserting the ordinary receipt can fail after the settlement update succeeds
-and roll back the entire transition. Releasing the stored input at claim
-helps when pages are available, but a completely full image can still
-refuse the claim.
+and roll back the entire transition. First-time system client insertion,
+ordinary receipt insertion and cleanup rebalancing still need room to grow.
 
 A control with 64 KiB pages used all sixteen pages of a 1 MiB image and
 retained all three ordinary recovery receipts without extending the file.

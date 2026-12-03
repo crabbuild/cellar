@@ -2,6 +2,7 @@
 
 //! Framework-owned binding state in the private Raft transaction.
 
+use super::raft_binding_recovery::{RECOVERY_REFERENCE_BYTES, RECOVERY_REFERENCE_SLOT};
 use super::*;
 use crate::application::cell_bindings::{Intent, Route, Source};
 use crate::application::consensus::{CellHistory, ClientId, CommandFailure, CommandId};
@@ -22,14 +23,13 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
         connection.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS __sys_raft_binding_intents(
           parent_client BLOB NOT NULL,parent_sequence BLOB NOT NULL,ordinal BLOB NOT NULL,
-          format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,args BLOB NOT NULL,
+          format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,
           phase INTEGER NOT NULL CHECK(typeof(phase)='integer' AND phase BETWEEN 0 AND {MAX_INTENT_PHASE}),selected BLOB,result_digest BLOB,
           next_at INTEGER NOT NULL CHECK(next_at>=0),
-          recovery_receipt BLOB,recovery_client BLOB,recovery_sequence BLOB,reservation_arm BLOB,
-          CHECK((phase IN(4,5) AND typeof(recovery_receipt)='blob' AND length(recovery_receipt) BETWEEN 1 AND 1024
-            AND typeof(recovery_client)='blob' AND length(recovery_client)=16
-            AND typeof(recovery_sequence)='blob' AND length(recovery_sequence)=8)
-            OR (phase NOT IN(4,5) AND recovery_receipt IS NULL AND recovery_client IS NULL AND recovery_sequence IS NULL)),
+          recovery_receipt BLOB NOT NULL DEFAULT (zeroblob({RECOVERY_REFERENCE_SLOT})),reservation_arm BLOB,
+          CHECK(typeof(recovery_receipt)='blob' AND
+            ((phase IN(4,5) AND length(recovery_receipt) BETWEEN {RECOVERY_REFERENCE_BYTES} AND {RECOVERY_REFERENCE_SLOT})
+            OR (phase NOT IN(4,5) AND recovery_receipt=zeroblob({RECOVERY_REFERENCE_SLOT})))),
           CHECK((phase=7 AND typeof(reservation_arm)='blob' AND reservation_arm=zeroblob(32))
             OR (phase IN(4,5,8) AND typeof(reservation_arm)='blob' AND length(reservation_arm)=32)
             OR (phase NOT IN(7,8) AND reservation_arm IS NULL)),
@@ -119,8 +119,8 @@ pub(crate) fn prepare<T>(
             rusqlite::params![epoch.as_slice(), lane, sequence.to_be_bytes().as_slice()],
         )?;
         ensure!(claimed == 1, CommandFailure::CommandConflict);
-        let now = u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| CommandFailure::Unavailable)?;
-        let opened = stage_intent(connection, &intent, now)?;
+            let now = u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| CommandFailure::Unavailable)?;
+            let opened = stage_intent(connection, &intent, now)?;
             schedule(intent, opened)
         })();
         if result.is_ok() {
@@ -139,9 +139,9 @@ pub(crate) fn prepare<T>(
 fn stage_intent(connection: &Connection, intent: &Intent, now: u64) -> Result<Option<PrepareRead>> {
     let body = wire(intent)?;
     connection.execute(
-        "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,?6,0,NULL,NULL,?7)",
+        "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,0,NULL,NULL,?6)",
         rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
-            intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), body, intent.input.as_slice(), i64::try_from(intent.deadline_unix_ms)?],
+            intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), body, i64::try_from(intent.deadline_unix_ms)?],
     )?;
     if intent.enroll {
         Ok(None)

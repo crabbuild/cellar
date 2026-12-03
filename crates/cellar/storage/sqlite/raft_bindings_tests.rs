@@ -503,8 +503,8 @@ fn source_intent(db: &Connection) -> Result<(Intent, CellHistory, Origin, Comman
         rusqlite::params![intent.epoch.as_slice(), 1_u64.to_be_bytes().as_slice()],
     )?;
     db.execute(
-        "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,next_at)
-         VALUES(?1,?2,?2,1,?3,?4,X'',0,1000)",
+        "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,phase,next_at)
+         VALUES(?1,?2,?2,1,?3,?4,0,1000)",
         rusqlite::params![intent.parent.client.bytes().as_slice(), 1_u64.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), wire(&intent)?],
     )?;
     let maintenance = CommandRequest {
