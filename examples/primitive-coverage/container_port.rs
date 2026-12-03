@@ -2,12 +2,13 @@
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
+    clone::StructuredValue,
     containers::{
         BindingJournal, BindingObservation, Container, ExecOptions, FilePath, StartOptions,
     },
     http::{Headers, OutboundRequest},
     sockets::SocketOptions,
-    websocket::{Message, SocketEvent, UpgradeResponse},
+    websocket::{Message, SocketEvent, UpgradeResponse, WebSocket},
     Context, ExecutionDomain, Invocation, Output,
 };
 use cellar_container::{
@@ -33,6 +34,7 @@ const PORT: u16 = 8080;
 const HITS: &str = "/workspace/container-port-hits";
 const UPGRADE_HITS: &str = "/workspace/container-port-upgrades";
 const PROTOCOL: &str = "cellar.test";
+const SOCKET_TAG: &str = "container-port";
 pub(crate) const SOCKET_STATE: &str = "container-port-socket-state";
 
 pub(crate) fn adapter(
@@ -92,6 +94,9 @@ enum Action {
     Fetch,
     Decline,
     Upgrade,
+    UpgradePeerClose,
+    UpgradeCellClose,
+    Close,
     Send(String),
     SocketEndpoint,
     InvocationRelays,
@@ -117,15 +122,40 @@ case "$target" in
 /invocation-tcp)
   printf 0
   cat >/dev/null ;;
-/socket)
+/socket|/leased-socket|/peer-close|/cell-close)
   [ -n "$key" ]
   accept=$(printf '%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11' "$key" | sha1sum | cut -d ' ' -f 1 | xxd -r -p | base64)
   printf x >> /workspace/container-port-upgrades
   printf 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: cellar.test\r\n\r\n' "$accept"
   printf '\201\0010'
+  if [ "$target" = /peer-close ] || [ "$target" = /cell-close ]; then
+    if [ "$target" = /peer-close ]; then
+      printf '\210\006\003\350peer'
+    fi
+    set -- $(dd bs=1 count=12 2>/dev/null | od -An -tu1 -v)
+    [ "$#" = 12 ] && [ "$1" = 136 ] && [ "$2" = 134 ] || exit 1
+    [ "$(($3 ^ $7))" = 3 ] && [ "$(($4 ^ $8))" = 232 ] || exit 1
+    if [ "$target" = /peer-close ]; then
+      [ "$(($5 ^ $9))" = 112 ] && [ "$(($6 ^ ${10}))" = 101 ] || exit 1
+      [ "$(($3 ^ ${11}))" = 101 ] && [ "$(($4 ^ ${12}))" = 114 ] || exit 1
+      printf 'peer\n' >> /workspace/container-port-close-witness
+    else
+      [ "$(($5 ^ $9))" = 99 ] && [ "$(($6 ^ ${10}))" = 101 ] || exit 1
+      [ "$(($3 ^ ${11}))" = 108 ] && [ "$(($4 ^ ${12}))" = 108 ] || exit 1
+      printf 'cell\n' >> /workspace/container-port-close-witness
+    fi
+    exit 0
+  fi
   for value in 1 2 3; do
     set -- $(dd bs=1 count=7 2>/dev/null | od -An -tu1 -v)
     [ "$#" = 7 ] && [ "$1" = 129 ] && [ "$2" = 129 ] && [ "$(($3 ^ $7))" = "$((48 + value))" ] || exit 1
+    if [ "$target" = /leased-socket ] && [ "$value" = 2 ]; then
+      printf '\201\004ping'
+      set -- $(dd bs=1 count=10 2>/dev/null | od -An -tu1 -v)
+      [ "$#" = 10 ] && [ "$1" = 129 ] && [ "$2" = 132 ] || exit 1
+      [ "$(($3 ^ $7))" = 112 ] && [ "$(($4 ^ $8))" = 111 ] || exit 1
+      [ "$(($5 ^ $9))" = 110 ] && [ "$(($6 ^ ${10}))" = 103 ] || exit 1
+    fi
     printf '\201\001%s' "$value"
   done
   cat >/dev/null ;;
@@ -137,6 +167,7 @@ esac
 EOF_SERVER
 : > /workspace/container-port-hits
 : > /workspace/container-port-upgrades
+: > /workspace/container-port-close-witness
 setsid nc -lk -p 8080 -e /bin/sh /workspace/container-port-http </dev/null >/dev/null 2>&1 &
 "#;
 
@@ -163,12 +194,35 @@ fn socket_state(context: &Context) -> Result<SocketState> {
     Ok(serde_json::from_value(state)?)
 }
 
+fn leased_socket(context: &Context, state: &SocketState) -> Result<WebSocket> {
+    let socket = context.websocket(state.id)?;
+    ensure!(socket.protocol() == PROTOCOL);
+    ensure!(socket.tags(context)? == [SOCKET_TAG]);
+    ensure!(
+        context
+            .websockets(Some(SOCKET_TAG))?
+            .iter()
+            .map(WebSocket::id)
+            .eq([state.id]),
+        "the durable port tag did not select exactly the original socket"
+    );
+    let attachment = socket
+        .deserialize_attachment(context)?
+        .context("leased port attachment")?
+        .to_json()?;
+    ensure!(
+        attachment == json!(state.frames.len()),
+        "the restored port attachment differs from the committed frame count"
+    );
+    Ok(socket)
+}
+
 pub(crate) fn websocket_event(context: &Context, invocation: Invocation) -> Result<Output> {
     let mut state = socket_state(context)?;
     match invocation {
         Invocation::WebSocketOpen { id, protocol } => {
             ensure!(id == state.id && !state.opened && protocol == PROTOCOL);
-            ensure!(context.websocket(id)?.protocol() == PROTOCOL);
+            leased_socket(context, &state)?;
             state.opened = true;
         }
         Invocation::WebSocketMessage {
@@ -177,7 +231,18 @@ pub(crate) fn websocket_event(context: &Context, invocation: Invocation) -> Resu
         } => {
             ensure!(id == state.id && state.opened && state.closes.is_empty());
             ensure!(text.len() == 1 && state.frames.len() < 8);
+            let socket = leased_socket(context, &state)?;
+            if text == "2" {
+                ensure!(
+                    socket.auto_response_timestamp(context)?.is_some(),
+                    "the port owner did not report its automatic reply time"
+                );
+            }
             state.frames.push(text);
+            socket.serialize_attachment(
+                context,
+                &StructuredValue::from_json(json!(state.frames.len()))?,
+            )?;
         }
         Invocation::WebSocketClose {
             id,
@@ -311,21 +376,28 @@ pub(crate) async fn execute(context: &Context, input: &str) -> Result<Value> {
             ensure!(response.status == 302);
             Ok(json!({"status":response.status}))
         }
-        Action::Upgrade => {
+        action @ (Action::Upgrade | Action::UpgradePeerClose | Action::UpgradeCellClose) => {
             if let Some(previous) = context.storage()?.get_json(SOCKET_STATE)? {
                 let previous: SocketState = serde_json::from_value(previous)?;
                 ensure!(!previous.closes.is_empty(), "port socket is still open");
             }
             let headers = Headers::new();
             headers.set("sec-websocket-protocol", PROTOCOL)?;
+            let url = match action {
+                Action::UpgradePeerClose => "ws://container/peer-close",
+                Action::UpgradeCellClose => "ws://container/cell-close",
+                _ => "ws://container/leased-socket",
+            };
             let response = container
                 .port(context, PORT)?
-                .upgrade_websocket(context, "ws://container/socket", headers)
+                .upgrade_websocket_with_tags(context, url, headers, vec![SOCKET_TAG.into()])
                 .await?;
             let UpgradeResponse::Upgraded(socket) = response else {
                 anyhow::bail!("the port socket upgrade declined");
             };
             ensure!(socket.protocol() == PROTOCOL);
+            socket.serialize_attachment(context, &StructuredValue::from_json(json!(0))?)?;
+            context.set_websocket_auto_response(Some(("ping".into(), "pong".into())))?;
             let id = socket.id();
             let state = SocketState {
                 id,
@@ -338,11 +410,17 @@ pub(crate) async fn execute(context: &Context, input: &str) -> Result<Value> {
                 .put_json(SOCKET_STATE, &serde_json::to_value(state)?)?;
             Ok(json!({"id":id}))
         }
+        Action::Close => {
+            let state = socket_state(context)?;
+            ensure!(state.opened && state.closes.is_empty());
+            leased_socket(context, &state)?.close(context, 1000, "cell")?;
+            Ok(json!({"id":state.id}))
+        }
         Action::Send(frame) => {
             ensure!(matches!(frame.as_str(), "1" | "2" | "3"));
             let state = socket_state(context)?;
             ensure!(state.opened && state.closes.is_empty());
-            context.websocket(state.id)?.send_text(context, frame)?;
+            leased_socket(context, &state)?.send_text(context, frame)?;
             Ok(json!({"id":state.id}))
         }
         Action::SocketEndpoint => endpoint(context, &container, UPGRADE_HITS).await,

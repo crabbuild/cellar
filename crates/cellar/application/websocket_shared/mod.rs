@@ -556,10 +556,7 @@ pub(crate) async fn connect(
     want_response: bool,
 ) -> Result<crate::application::websocket::UpgradeResponse> {
     let scope = scope(context)?;
-    let route = scope
-        .route
-        .clone()
-        .ok_or(CommandFailure::UnsupportedCapability)?;
+    ensure!(scope.route.is_some(), CommandFailure::UnsupportedCapability);
     // The dial is an effect: prove the invocation's writes before it leaves.
     if let Err(error) = context.storage()?.confirm_checkpoint().await {
         tracing::warn!(target: "cellar::websocket::shared", %error, "dial durability proof failed");
@@ -608,15 +605,16 @@ pub(crate) async fn connect(
     stage_dial(
         context,
         scope,
-        route,
         dial.0,
         open.protocol.unwrap_or_default(),
         open.headers,
         (!want_response).then_some(url),
+        Vec::new(),
     )
 }
 
-pub(crate) fn check_dial(context: &Context) -> Result<()> {
+pub(crate) fn check_port_dial(context: &Context, tags: &[String]) -> Result<()> {
+    rows::validate_tags(tags)?;
     let scope = scope(context)?;
     ensure!(scope.route.is_some(), CommandFailure::UnsupportedCapability);
     ensure!(
@@ -631,26 +629,24 @@ pub(crate) fn stage_port_dial(
     protocol: String,
     headers: Vec<(String, String)>,
     relay: Box<dyn crate::application::containers::ContainerPortRelay>,
+    tags: Vec<String>,
 ) -> Result<crate::application::websocket::UpgradeResponse> {
     let scope = scope(context)?;
-    let route = scope
-        .route
-        .clone()
-        .ok_or(CommandFailure::UnsupportedCapability)?;
     let dial = Box::new(crate::daemon::PortDial::new(relay, protocol.clone()));
-    stage_dial(context, scope, route, dial, protocol, Some(headers), None)
+    stage_dial(context, scope, dial, protocol, Some(headers), None, tags)
 }
 
 fn stage_dial(
     context: &Context,
     scope: Scope,
-    route: crate::ws_shared::Route,
     dial: Box<dyn crate::ws_shared::Dial>,
     protocol: String,
     headers: Option<Vec<(String, String)>>,
     url: Option<String>,
+    tags: Vec<String>,
 ) -> Result<crate::application::websocket::UpgradeResponse> {
     rows::validate_protocol(&protocol)?;
+    let route = scope.route.ok_or(CommandFailure::UnsupportedCapability)?;
     let id = new_id(context)?;
     let expires = crate::asyncrt::mono_ms().saturating_add(EXCHANGE_MS.saturating_mul(12));
     let reservation = shared().reserve_dialed(expires, dial, route)?;
@@ -659,7 +655,7 @@ fn stage_dial(
         owner: scope.local,
         token: reservation.token_hash(),
         protocol: protocol.clone(),
-        tags: Vec::new(),
+        tags,
         attachment: None,
         opened_ms: crate::asyncrt::wall_ms(),
         lost: false,

@@ -303,6 +303,23 @@ impl Cell for Ports {
                     ensure!(hits == 1, "expected one lost WebSocket upgrade, saw {hits}");
                     ensure!(self.storage.get_json("port-dial")?.is_none());
                 }
+                "InvalidTags" => {
+                    let result = self
+                        .container
+                        .port(&context, HTTP)?
+                        .upgrade_websocket_with_tags(
+                            &context,
+                            "ws://container/ws",
+                            Headers::new(),
+                            vec![String::new()],
+                        )
+                        .await;
+                    let error = result.err().context("an empty port tag was accepted")?;
+                    ensure!(
+                        error.to_string().contains("WebSocket tag must contain"),
+                        "{error:#}"
+                    );
+                }
                 "InvocationPorts" => self.invocation_ports(&context).await?,
                 "RetiredPorts" => {
                     let (socket, websocket) = self
@@ -658,6 +675,12 @@ async fn exercise(
     );
 
     reconcile_lost_upgrade(cluster, profile, &mut calls).await?;
+    let upgrades = observed.count("container.port.connect_websocket");
+    calls.call(cluster, "InvalidTags").await?;
+    ensure!(
+        observed.count("container.port.connect_websocket") == upgrades,
+        "invalid session tags reached the provider"
+    );
     calls.call(cluster, "PublicUpgrade").await?;
     cellar::asyncrt::timeout(TIMEOUT, async {
         let mut sequence = 0u64;

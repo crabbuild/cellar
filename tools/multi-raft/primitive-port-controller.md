@@ -105,6 +105,9 @@ and kills the new leader so the socket owner survives. The next leader must
 deliver a frame through the same Engine listener and relay. The driver
 restarts the first killed voter and establishes RF3 before killing the
 socket owner. Both remaining voters must still agree on a ready leader.
+Each turn verifies the session's durable tag and attachment through the SDK.
+After leadership transfer the container sends an automatic-response request
+and checks the exact reply before echoing the next application message.
 The public state read must show one abnormal close with code 1006 and the
 original ordered frames. The original relay must disappear within 90 seconds
 while the listener and the single upgrade count remain stable.
@@ -116,6 +119,11 @@ must report one abnormal close with code 1006. The replacement must expose a
 new generation, Engine identity and socket. The voters and controller retain
 their original processes and the group keeps its term. Run both image forms
 at each durability minimum.
+
+Add `--leased-close` for clean peer- and cell-initiated closes on the same
+provider generation. The driver checks the committed 1000 callbacks and
+their distinct reasons. The container verifies the masked close frames it
+received from Cellar before it records each witness.
 
 Add `--provider-restart` to stop and reopen the exact controller container
 while a leased WebSocket is open. The fixture reuses the original journals,

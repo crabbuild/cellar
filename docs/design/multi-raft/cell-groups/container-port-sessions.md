@@ -97,6 +97,11 @@ worth revisiting once that path exists; see D2.
 
 `Port::upgrade_websocket(url, headers)` runs inside an invocation:
 
+Use `Port::upgrade_websocket_with_tags(url, headers, tags)` on a shared Raft
+cell to assign tags when opening. Cellar validates the tags before submitting
+the provider upgrade and stores them in the same row as the session. The open
+callback and later leaders can look up the live session by tag.
+
 1. **One `Execute` mutation, `container.port.connect_websocket`.** This is the
    bridge vocabulary's existing opening, and its result already records either
    the upgrade, with protocol and headers, or the declined response. It takes

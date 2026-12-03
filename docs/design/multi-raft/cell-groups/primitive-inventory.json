@@ -1826,6 +1826,7 @@
         "cellar::sdk::containers::Port::fetch",
         "cellar::sdk::containers::Port::connect_websocket",
         "cellar::sdk::containers::Port::upgrade_websocket",
+        "cellar::sdk::containers::Port::upgrade_websocket_with_tags",
         "cellar::sdk::containers::Exec",
         "cellar::sdk::containers::Exec::info",
         "cellar::sdk::containers::Exec::resize",

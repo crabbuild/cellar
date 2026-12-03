@@ -522,7 +522,7 @@ class LeasedGenerationTests(unittest.TestCase):
     def test_refuses_clean_close_on_replacement(self):
         lab, record = FakeGenerationLab(), {}
         lab.close_code = 1000
-        with self.assertRaisesRegex(RunnerError, "one abnormal close"):
+        with self.assertRaisesRegex(RunnerError, "exactly one close"):
             probe.exercise_leased_generation(lab, lab.processes, record)
         self.assertNotIn("destroyed", record)
 
@@ -597,6 +597,60 @@ class ProviderRestartTests(unittest.TestCase):
                         (started, died, started, died, started, died)):
             with self.subTest(entries=entries), self.assertRaisesRegex(RunnerError, "exactly one retained"):
                 probe.verify_provider_restart("\n".join(entries).encode(), controller)
+
+
+class FakeCleanCloseLab(FakeLeasedLab):
+    def __init__(self):
+        super().__init__()
+        self.socket, self.upgrades = 76, 0
+        self.reason = None
+        self.witnesses = []
+
+    def action(self, slot, operation):
+        if operation in ("upgrade-peer-close", "upgrade-cell-close"):
+            self.socket += 1
+            self.upgrades += 1
+            self.frames = ["0"]
+            self.reason = "peer" if operation == "upgrade-peer-close" else None
+            if self.reason is not None:
+                self.witnesses.append(self.reason)
+            return {"id": self.socket}
+        if operation == "socket-endpoint":
+            return {"generation": 1, "hits": self.upgrades, "resource": "a" * 64}
+        if operation == "close":
+            self.reason = "cell"
+            self.witnesses.append(self.reason)
+            return {"id": self.socket}
+        return super().action(slot, operation)
+
+    def request(self, slot, path, timeout, **kwargs):
+        if path == probe.SOCKET_STATE:
+            closes = [] if self.reason is None else [{"code": 1000, "reason": self.reason, "was_clean": True}]
+            return 200, {"id": self.socket, "opened": True, "frames": self.frames, "closes": closes}
+        return super().request(slot, path, timeout, **kwargs)
+
+    def websocket_close_witnesses(self, resource, timeout):
+        assert resource == "a" * 64 and timeout > 0
+        return list(self.witnesses)
+
+
+class CleanCloseTests(unittest.TestCase):
+    def test_requires_distinct_callbacks_and_server_witnesses(self):
+        lab, record = FakeCleanCloseLab(), {}
+        probe.exercise_leased_close(lab, lab.processes, record)
+        self.assertEqual(record["close"]["peer"]["id"], 77)
+        self.assertEqual(record["close"]["cell"]["id"], 78)
+        self.assertEqual(record["close"]["peer"]["closes"][0]["reason"], "peer")
+        self.assertEqual(record["close"]["cell"]["closes"][0]["reason"], "cell")
+        self.assertEqual(record["close"]["server"], ["peer", "cell"])
+        self.assertTrue(record["destroyed"])
+
+    def test_duplicate_physical_close_is_refused(self):
+        lab, record = FakeCleanCloseLab(), {}
+        with patch.object(lab, "websocket_close_witnesses", side_effect=[["peer"], ["peer", "peer"]]):
+            with self.assertRaisesRegex(RunnerError, "Unexpected server close"):
+                probe.exercise_leased_close(lab, lab.processes, record)
+        self.assertNotIn("destroyed", record)
 
 
 class FakeInvocationRelayLab(FakeLeasedLab):

@@ -262,6 +262,11 @@ class PortLab(Docker):
                 "The Engine did not report the WebSocket handshake count")
         return int(output[0])
 
+    def websocket_close_witnesses(self, resource, timeout):
+        require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
+        return self.lab.docker("exec", resource, "/bin/busybox", "cat",
+                               "/workspace/container-port-close-witness", timeout=timeout).splitlines()
+
     def clean_provider(self):
         owned = self.lab.docker("ps", "--all", "--quiet", "--filter",
                                 f"label={OWNER_LABEL}={self.provider_owner}", timeout=15)
@@ -632,19 +637,25 @@ def check_retired_processes(lab, generation):
                 f"The original {label} still ran after provider retirement")
 
 
-def wait_generation_close(lab, leader, generation, deadline):
+def wait_socket_close(lab, leader, socket, expected_close, deadline, *, allow_initial_empty=False):
     while (left := deadline - time.monotonic()) > 0:
         state = socket_state(lab, leader, min(5, left), allow_unavailable=True)
         if state is not None:
-            require(state["id"] == generation["socket"] and state["frames"] == ["0"],
-                    "The retired generation changed the open socket's identity or frames")
+            frames = state["frames"]
+            require(state["id"] == socket and (frames == ["0"] or (allow_initial_empty and frames == [])),
+                    "Closing changed the open socket's identity or frames")
             if state["closes"]:
-                require(state["closes"] == [{"code": 1006, "reason": "", "was_clean": False}],
-                        "Provider retirement must commit one abnormal close")
-                require(time.monotonic() <= deadline, "The close was observed past the provider lease")
+                require(frames == ["0"] and state["closes"] == [expected_close],
+                        f"The socket must commit its first frame and exactly one close: {expected_close}")
+                require(time.monotonic() <= deadline, "The close was observed after its deadline")
                 return state
+            allow_initial_empty = frames == [] and allow_initial_empty
         time.sleep(0.1)
-    raise RunnerError("Provider retirement did not commit the leased socket's close")
+    raise RunnerError("The leased socket did not commit its close")
+
+def wait_generation_close(lab, leader, generation, deadline):
+    return wait_socket_close(lab, leader, generation["socket"],
+                             {"code": 1006, "reason": "", "was_clean": False}, deadline)
 
 
 def check_retired_generation(lab, leader, generation):
@@ -718,6 +729,57 @@ def exercise_provider_restart(lab, processes, record):
             "The provider restart changed a voter process")
     lab.clean_provider()
     record.update(destroy=destroyed, destroyed=True, voters=after)
+
+
+def wait_close_witnesses(lab, resource, expected):
+    deadline = time.monotonic() + 15
+    while (remaining := deadline - time.monotonic()) > 0:
+        witnesses = lab.websocket_close_witnesses(resource, min(5, remaining))
+        require(witnesses == expected[:len(witnesses)], "Unexpected server close witnesses")
+        if witnesses == expected:
+            require(time.monotonic() <= deadline, "The server close arrived after its deadline")
+            return witnesses
+        time.sleep(0.1)
+    raise RunnerError("The server did not read the expected close")
+
+
+def exercise_leased_close(lab, processes, record):
+    slots = list(range(INITIAL_VOTERS))
+    controller, voters = start_fixture(lab, processes, record)
+    leader, before = settled(lab, slots)
+    peer = lab.action(leader, "upgrade-peer-close")["id"]
+    require(type(peer) is int and peer > 0, "The public peer-close upgrade did not return a socket")
+    peer_close = wait_socket_close(lab, leader, peer, {"code": 1000, "reason": "peer", "was_clean": True},
+                                   time.monotonic() + 15, allow_initial_empty=True)
+    first = lab.action(leader, "socket-endpoint")
+    require(first["generation"] > 0 and first["hits"] == 1, "Expected one public peer-close upgrade")
+    resource = first["resource"]
+    listener = lab.listener(resource)
+    wait_close_witnesses(lab, resource, ["peer"])
+    cell = lab.action(leader, "upgrade-cell-close")["id"]
+    require(type(cell) is int and cell > 0 and peer != cell,
+            "The public close checks did not open two distinct sockets")
+    wait_frames(lab, leader, cell, ["0"])
+    endpoint = lab.action(leader, "socket-endpoint")
+    require(endpoint["generation"] == first["generation"] and endpoint["resource"] == resource
+            and endpoint["hits"] == 2, "Expected two public upgrades on the original generation")
+    require(lab.action(leader, "close")["id"] == cell, "The public close addressed another socket")
+    cell_close = wait_socket_close(lab, leader, cell, {"code": 1000, "reason": "cell", "was_clean": True},
+                                   time.monotonic() + 15)
+    witnesses = wait_close_witnesses(lab, resource, ["peer", "cell"])
+    record["close"] = {"peer": peer_close, "cell": cell_close, "server": witnesses, "listener": listener}
+
+    stable, after = settled(lab, slots)
+    require(stable == leader and after[leader]["term"] == before[leader]["term"]
+            and group_identity(after[leader]) == group_identity(before[leader])
+            and lab.listener(resource) == listener,
+            "The close diagnostic changed its group or Engine listener")
+    require(lab.process_state(lab.containers["port-controller"]) == controller
+            and all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in slots),
+            "The close diagnostic changed a voter or controller process")
+    require(lab.action(leader, "destroy").get("destroyed") is True, "The public container did not destroy")
+    lab.clean_provider()
+    record.update(destroyed=True, voters=after)
 
 
 def wait_relays(lab, resource, count, deadline, *, pending=None, upgrades=None):
@@ -886,6 +948,8 @@ def main():
                        help="exercise public leased WebSocket leadership and socket-owner loss")
     cases.add_argument("--leased-generation", action="store_const", dest="case", const="leased-generation",
                        help="exercise live leased WebSocket retirement on replacing start and destroy")
+    cases.add_argument("--leased-close", action="store_const", dest="case", const="leased-close",
+                       help="exercise exact peer and cell-initiated leased WebSocket closes")
     cases.add_argument("--provider-restart", action="store_const", dest="case", const="provider-restart",
                        help="exercise leased WebSocket loss when the original Docker backend reopens")
     cases.add_argument("--invocation-relays", action="store_const", dest="case", const="invocation-relays",
@@ -943,6 +1007,7 @@ def main():
         record["voter_profiles"] = platform.observe_profile()
         probes = {"fetch": exercise, "leased-websocket": exercise_leased,
                   "leased-generation": exercise_leased_generation,
+                  "leased-close": exercise_leased_close,
                   "provider-restart": exercise_provider_restart,
                   "invocation-relays": exercise_invocation_relays, "outbound": exercise_outbound}
         probes[args.case](platform, processes, record)
