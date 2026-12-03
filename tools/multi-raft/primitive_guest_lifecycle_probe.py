@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""A packaged CPython checkpoint across independent voter loss."""
+"""A packaged guest checkpoint across independent voter loss."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -15,15 +15,14 @@ import subprocess
 import time
 
 import primitive_coverage as coverage
-from primitive_docker import Colima, Docker, allocate_guest_run, preflight
+from primitive_docker import GUEST_FEATURES, Colima, Docker, allocate_guest_run, preflight
 from primitive_lab import INITIAL_VOTERS, RunnerError, redact, require
 from primitive_port_probe import verify_journal
-from primitive_runner import source_manifest, source_revision, stage_python_guest
+from primitive_runner import source_manifest, source_revision, stage_verified_guest
 
 
-DEPLOYMENT = {"feature": "python", "target": "sql", "image": "materialized",
-              "minimum": "quorum", "namespace": "unmanaged", "occupancy": 1,
-              "guest_storage_retry": True}
+DEPLOYMENT = {"target": "sql", "image": "materialized", "minimum": "quorum",
+              "namespace": "unmanaged", "occupancy": 1, "guest_storage_retry": True}
 EMPTY = {"checkpoint": None, "neighbor": None, "forbidden_present": False}
 PARKED = {"checkpoint": "held", "neighbor": "published", "forbidden_present": False}
 GROUP_HISTORY = re.compile(r"probe/[0-9a-f]{32}/[0-9a-f]{32}")
@@ -33,11 +32,14 @@ OWNER_SAMPLE_SECONDS = 5
 OBSERVATION_SECONDS = 90
 
 
-def request(platform, slot, path, *, method="GET", observer=False, payload=None):
+def request(platform, slot, path, *, method="GET", observer=False, payload=None, deadline=None):
     port = "ingress" if observer else "public"
     url = f"http://{platform.address(slot, port)}{path}"
     timeout = OWNER_SAMPLE_SECONDS if observer else PUBLIC_REQUEST_SECONDS
-    command = (f"curl --silent --show-error --max-time {timeout} --request {method} "
+    if deadline is not None:
+        timeout = min(timeout, int((deadline - time.monotonic()) * 1000) / 1000)
+        require(timeout > 0, "The lifecycle request budget expired")
+    command = (f"curl --silent --show-error --max-time {timeout:.3f} --request {method} "
                f"--write-out '\n%{{http_code}}' {shlex.quote(url)}")
     if payload is not None:
         command += f" --header 'content-type: application/json' --data-binary {shlex.quote(json.dumps(payload))}"
@@ -56,7 +58,7 @@ def owner(platform, slots, *, previous=None):
     while time.monotonic() < deadline:
         views = []
         for slot in slots:
-            code, status, view = request(platform, slot, "/observe/lifecycle-owner", observer=True)
+            code, status, view = request(platform, slot, "/observe/lifecycle-owner", observer=True, deadline=deadline)
             if code or status != 200:
                 break
             require(view["slot"] == slot and view["member"] == slot + 1 and view["cells"] in (0, 1)
@@ -88,22 +90,25 @@ def exercise(platform, processes, record):
     old = before["slot"]
     others = tuple(slot for slot in slots if slot != old)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        held = pool.submit(request, platform, old, "/lifecycle/hold", method="POST")
+        deadline = time.monotonic() + PUBLIC_REQUEST_SECONDS
+        held = pool.submit(request, platform, old, "/lifecycle/hold", method="POST", deadline=deadline)
         while True:
             require(not held.done(), "The original callback returned before its checkpoint was observed")
-            result = request(platform, old, "/lifecycle/ready")
+            result = request(platform, old, "/lifecycle/ready", deadline=deadline)
             if result == (0, 200, True):
                 break
             require(result == (0, 200, False), "Could not observe the original held guest")
             time.sleep(0.02)
-        require(request(platform, others[0], "/lifecycle/neighbor", method="POST") == (0, 200, "held"),
+        require(request(platform, others[0], "/lifecycle/neighbor", method="POST", deadline=deadline)
+                == (0, 200, "held"),
                 "A new writer did not commit to the same cell while the guest was parked")
         require(not held.done(), "The original callback returned before the owning process was killed")
-        code, status, observed = request(platform, old, "/observe/lifecycle-owner", observer=True)
+        code, status, observed = request(platform, old, "/observe/lifecycle-owner", observer=True, deadline=deadline)
         require(code == 0 and status == 200 and observed["ready"] and observed["leader"] == before["member"]
                 and observed["term"] == before["term"] and observed["history"] == before["history"],
                 "The held callback's group changed owner before SIGKILL")
-        require(not held.done(), "The original callback returned before SIGKILL")
+        require(not held.done() and time.monotonic() < deadline,
+                "The original callback returned or expired before SIGKILL")
         killed = platform.control_voter("kill", old, processes[old]["id"])
         require(killed == {"process": processes[old]["id"], "exit_code": 137},
                 "The observed owner did not die by SIGKILL")
@@ -125,31 +130,34 @@ def exercise(platform, processes, record):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", choices=GUEST_FEATURES, default="CPython")
     for flag in ("image", "colima-profile"):
         parser.add_argument(f"--{flag}", required=True)
     for flag in ("colima-home", "report", "private"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     args = parser.parse_args()
+    runtime = args.runtime
+    feature = GUEST_FEATURES[runtime]
     report, private = args.report.resolve(), args.private.resolve()
     require(not private.is_relative_to(report) and not report.is_relative_to(private),
             "Keep the private root and report separate")
     revision, dirty = source_revision()
-    require(not dirty, "The packaged CPython diagnostic requires committed source")
+    require(not dirty, "The packaged guest diagnostic requires committed source")
     manifest = source_manifest(revision=revision)
     driver = "tools/multi-raft/primitive_guest_lifecycle_probe.py"
     require(manifest.get(driver) == hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "The diagnostic is outside the image's committed source inventory")
     lab = Colima(args.colima_profile, args.colima_home)
-    binaries = preflight(lab, args.image, revision, manifest, feature="python",
-                         runtime="CPython", guest_storage_retry=True)
+    binaries = preflight(lab, args.image, revision, manifest, feature=feature,
+                         runtime=runtime, guest_storage_retry=True)
     report.mkdir(mode=0o700, parents=True, exist_ok=False)
-    package = stage_python_guest(lab, args.image, report, revision, manifest)["artifact"]
-    package_files = coverage.verify_python_storage(coverage.Artifacts(report).bytes(package), manifest)
+    package, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
     guest = allocate_guest_run(lab)
-    ident = "cpython-owner-" + secrets.token_hex(6)
-    platform = Docker(lab, args.image, guest, private / ident, "unmanaged", DEPLOYMENT, ident,
-                      package_files=package_files, runtime="CPython")
-    record = {"scope": "diagnostic", "source_revision": revision, "image": args.image,
+    ident = runtime.lower() + "-owner-" + secrets.token_hex(6)
+    deployment = {**DEPLOYMENT, "feature": feature}
+    platform = Docker(lab, args.image, guest, private / ident, "unmanaged", deployment, ident,
+                      package_files=package_files, runtime=runtime)
+    record = {"scope": "diagnostic", "source_revision": revision, "image": args.image, "runtime": runtime,
               "binaries": binaries, "application": package, "run": ident, "status": "failed"}
     try:
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, binaries["voter"], ident)

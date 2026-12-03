@@ -2,6 +2,56 @@
 
 import { jsonResponse, request, response } from "@cellar/sdk";
 
+const CHECKPOINT = "lifecycle-checkpoint";
+const NEIGHBOR = "lifecycle-neighbor";
+const FORBIDDEN = "lifecycle-forbidden";
+// The fixture marks a checkpoint on the process that owns the parked callback.
+let parked = false;
+
+/** @param {string} url */
+function pathOf(url) {
+  return url.replace(/^https?:\/\/[^/]+/, "");
+}
+
+/**
+ * @param {string} operation
+ * @param {import("@cellar/sdk").Context} ctx
+ */
+async function lifecycleCell(operation, { storage }) {
+  switch (operation) {
+    case "POST /lifecycle/hold": {
+      const checkpoint = await storage.read(CHECKPOINT);
+      if (checkpoint.present || parked)
+        return jsonResponse({ error: "lifecycle checkpoint already used" }, { status: 409 });
+      await storage.apply({ checks: { [CHECKPOINT]: checkpoint }, puts: { [CHECKPOINT]: "held" } });
+      await storage.sync();
+      parked = true;
+      await new Promise(() => {});
+      throw new Error("parked callback completed without cancellation");
+    }
+    case "POST /lifecycle/neighbor": {
+      const checkpoint = await storage.read(CHECKPOINT);
+      const neighbor = await storage.read(NEIGHBOR);
+      if (checkpoint.value !== "held" || neighbor.present)
+        return jsonResponse({ error: "expected a parked writer and no neighbor" }, { status: 409 });
+      await storage.apply({
+        checks: { [CHECKPOINT]: checkpoint, [NEIGHBOR]: neighbor },
+        puts: { [NEIGHBOR]: "published" },
+      });
+      await storage.sync();
+      return jsonResponse(checkpoint.value);
+    }
+    case "GET /lifecycle/state":
+      return jsonResponse({
+        checkpoint: (await storage.read(CHECKPOINT)).value,
+        neighbor: (await storage.read(NEIGHBOR)).value,
+        forbidden_present: (await storage.read(FORBIDDEN)).present,
+      });
+    default:
+      return jsonResponse({ error: "unknown lifecycle operation" }, { status: 404 });
+  }
+}
+
 /** @param {import("@cellar/sdk").Snapshot} snapshot */
 function counterValue(snapshot) {
   if (!snapshot.present) return 0;
@@ -25,6 +75,8 @@ class StorageProbe {
    * @param {import("@cellar/sdk").Context} ctx
    */
   async fetch(req, ctx) {
+    const path = pathOf(req.url);
+    if (path.startsWith("/lifecycle/")) return lifecycleCell(`${req.method} ${path}`, ctx);
     if (req.method === "GET") {
       const snapshot = await ctx.storage.read("count");
       return jsonResponse({ count: counterValue(snapshot), writes: await writeCount(ctx) });
@@ -84,11 +136,25 @@ export const cells = { StorageProbe, StoragePeer: StorageProbe };
  * @param {import("@cellar/sdk").Context} ctx
  */
 export async function fetch(req, ctx) {
+  const path = pathOf(req.url);
+  if (path === "/lifecycle/ready" && req.method === "GET") return jsonResponse(parked);
+  if (path.startsWith("/lifecycle/")) return fetchCell(req, ctx, "PROBES", "one", path);
   const route = /^https?:\/\/[^/]+\/(cells|peer-cells)\/([a-z0-9-]{1,32})$/.exec(req.url);
   if (!route) return jsonResponse({ error: "unknown cell route" }, { status: 404 });
   const [, group, name] = route;
-  const result = await ctx.cell(group === "cells" ? "PROBES" : "PEERS", name).fetch(
-    request("http://storage-probe/", { method: req.method, headers: req.headers, body: req.body }),
+  return fetchCell(req, ctx, group === "cells" ? "PROBES" : "PEERS", name, "/");
+}
+
+/**
+ * @param {import("@cellar/sdk").Request} req
+ * @param {import("@cellar/sdk").Context} ctx
+ * @param {string} binding
+ * @param {string} name
+ * @param {string} path
+ */
+async function fetchCell(req, ctx, binding, name, path) {
+  const result = await ctx.cell(binding, name).fetch(
+    request("http://storage-probe" + path, { method: req.method, headers: req.headers, body: req.body }),
   );
   return response(result.body, { status: result.status, headers: result.headers });
 }

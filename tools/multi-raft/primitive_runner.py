@@ -378,6 +378,23 @@ def stage_python_guest(lab, image, report, revision, manifest):
     return stage_guest_package(report, revision, package, feature="python", runtime="cpython", provenance=provenance)
 
 
+def stage_verified_guest(lab, image, report, revision, manifest, runtime):
+    """Stage the source-bound application and return its verified mount files."""
+    if runtime == "V8":
+        guest = stage_v8_guest(lab, image, report, revision, manifest)
+        verify = coverage.verify_v8_storage
+    elif runtime == "CPython":
+        guest = stage_python_guest(lab, image, report, revision, manifest)
+        verify = coverage.verify_python_storage
+    else:
+        require(runtime == "Node", "Unknown guest storage runtime")
+        guest = stage_guest(report)
+        verify = coverage.verify_node_storage
+    require(guest["source_revision"] == revision, "The staged package comes from another revision")
+    artifact = guest["artifact"]
+    return artifact, verify(coverage.Artifacts(report).bytes(artifact), manifest)
+
+
 def record_attempt(report, attempt):
     path = report / "attempts.json"
     attempts = json.loads(path.read_text()) if path.exists() else []
@@ -663,19 +680,8 @@ def main():
                                 runtime=runtime, guest_storage_retry=args.guest_retry_runtime is not None)
             package_files, application = None, None
             if feature != "native":
-                if runtime == "V8":
-                    guest_manifest = stage_v8_guest(lab, args.image, report, revision, manifest)
-                    verify = coverage.verify_v8_storage
-                elif runtime == "CPython":
-                    guest_manifest = stage_python_guest(lab, args.image, report, revision, manifest)
-                    verify = coverage.verify_python_storage
-                else:
-                    guest_manifest = stage_guest(report)
-                    verify = coverage.verify_node_storage
-                require(guest_manifest["source_revision"] == revision, "The staged package comes from another revision")
-                application = guest_manifest["artifact"]["sha256"]
-                data = coverage.Artifacts(report).bytes(guest_manifest["artifact"])
-                package_files = verify(data, manifest)
+                artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
+                application = artifact["sha256"]
             binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
                                    feature=feature, application=application, runtime=runtime,
                                    guest_storage_retry=args.guest_retry_runtime is not None)

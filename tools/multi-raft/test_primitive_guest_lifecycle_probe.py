@@ -2,7 +2,9 @@
 
 import threading
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, patch
 
 import primitive_guest_lifecycle_probe as probe
 
@@ -11,6 +13,7 @@ class GuestLifecycleProbeTests(unittest.TestCase):
     def exercise(self, final, held_exit=52):
         started = threading.Event()
         killed = threading.Event()
+        held_deadline = []
         history = "probe/" + "a" * 32 + "/" + "b" * 32
         processes = [{"id": f"{slot}" * 64} for slot in range(3)]
 
@@ -21,7 +24,7 @@ class GuestLifecycleProbeTests(unittest.TestCase):
                 killed.set()
                 return {"process": process, "exit_code": 137}
 
-        def request(_, slot, path, *, method="GET", observer=False, payload=None):
+        def request(_, slot, path, *, method="GET", observer=False, payload=None, deadline=None):
             after = killed.is_set()
             if observer:
                 assert path == "/observe/lifecycle-owner"
@@ -31,6 +34,8 @@ class GuestLifecycleProbeTests(unittest.TestCase):
                                 "applied": 8 if after else 7, "cells": 1, "ready": True}
             if path == "/lifecycle/hold":
                 assert slot == 1 and method == "POST"
+                assert deadline is not None
+                held_deadline.append(deadline)
                 started.set()
                 assert killed.wait(2)
                 return held_exit, None, None
@@ -39,6 +44,7 @@ class GuestLifecycleProbeTests(unittest.TestCase):
                 return 0, 200, not after and started.wait(1)
             if path == "/lifecycle/neighbor":
                 assert slot == 0 and method == "POST" and started.is_set() and not after
+                assert deadline == held_deadline[0]
                 return 0, 200, "held"
             if path == "/lifecycle/state":
                 return 0, 200, final if after else probe.EMPTY
@@ -68,3 +74,57 @@ class GuestLifecycleProbeTests(unittest.TestCase):
     def test_refuses_a_timeout_as_evidence_of_transport_loss(self):
         with self.assertRaisesRegex(probe.RunnerError, "did not lose its response"):
             self.exercise(probe.PARKED, held_exit=28)
+
+    def test_public_request_uses_the_remaining_budget_and_refuses_expiry(self):
+        platform = MagicMock()
+        platform.address.return_value = "127.0.0.1:8080"
+        platform.lab.guest.return_value = (0, b"true\n200", b"")
+        with patch.object(probe.time, "monotonic", return_value=10):
+            self.assertEqual(probe.request(platform, 0, "/lifecycle/ready", deadline=10.125),
+                             (0, 200, True))
+            command, = platform.lab.guest.call_args.args
+            self.assertIn("--max-time 0.125", command)
+            with self.assertRaisesRegex(probe.RunnerError, "lifecycle request budget expired"):
+                probe.request(platform, 0, "/lifecycle/ready", deadline=10)
+            self.assertEqual(platform.lab.guest.call_count, 1)
+
+    def test_dispatch_keeps_runtime_selection_through_verified_mount(self):
+        digest = "a" * 64
+        revision = "b" * 40
+        for runtime, feature in probe.GUEST_FEATURES.items():
+            with self.subTest(runtime=runtime), TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                report = root / "report"
+                private = root / "private"
+                artifact = {"path": "application.tar", "sha256": digest}
+                package = {"verified application member": b"loaded"}
+                image = f"sha256:{digest}"
+                argv = ["probe", "--runtime", runtime, "--image", image, "--colima-profile", "lab",
+                        "--colima-home", str(root), "--report", str(report), "--private", str(private)]
+                with (
+                    patch("sys.argv", argv),
+                    patch.object(probe, "source_revision", return_value=(revision, False)),
+                    patch.object(probe, "source_manifest", return_value={
+                        "tools/multi-raft/primitive_guest_lifecycle_probe.py":
+                            probe.hashlib.sha256(Path(probe.__file__).read_bytes()).hexdigest(),
+                    }) as manifest,
+                    patch.object(probe, "Colima") as lab,
+                    patch.object(probe, "preflight", return_value={"voter": digest}) as preflight,
+                    patch.object(probe, "stage_verified_guest", return_value=(artifact, package)) as stage,
+                    patch.object(probe, "allocate_guest_run", return_value="/guest"),
+                    patch.object(probe, "Docker") as docker,
+                ):
+                    platform = docker.return_value
+                    platform.deploy.side_effect = probe.RunnerError("stop before running containers")
+                    platform.stop.return_value = {}
+                    platform.journal_path = private / "journal.jsonl"
+                    platform.secret_values.return_value = []
+                    self.assertEqual(probe.main(), 1)
+                self.assertEqual(preflight.call_args.kwargs, {"runtime": runtime, "feature": feature,
+                                                             "guest_storage_retry": True})
+                manifest.assert_called_once_with(revision=revision)
+                self.assertEqual(stage.call_args.args, (*preflight.call_args.args[:2], report, revision,
+                                                       preflight.call_args.args[3], runtime))
+                self.assertIs(docker.call_args.args[0], lab.return_value)
+                self.assertEqual(docker.call_args.args[5]["feature"], feature)
+                self.assertEqual(docker.call_args.kwargs, {"package_files": package, "runtime": runtime})
