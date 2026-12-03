@@ -501,6 +501,18 @@ SUITES = {
         "provider waits, check the caller's original abort reason and the provider's joined "
         "callback, and verify a fresh service result. All three voters share one host process.",
     ),
+    "javascript-named-service-cancellation": (
+        "shared_named_service",
+        (
+            "rustfs_javascript_shared_named_service_cancels_after_checkpoint",
+            "rustfs_node_axum_shared_named_service_cancels_after_checkpoint",
+        ),
+        "a native Raft cell calls ordinary V8 and Node providers through a named service",
+        "Materialized Quorum, native V8 ingress and Node through Axum. Check the committed "
+        "source checkpoint, original abort reason, expiry of the pending guest SDK operation "
+        "and closure of its live HTTP connection, then call the provider again. All three "
+        "voters share one host process.",
+    ),
     "javascript-typed-rpc": (
         "shared_typed_rpc",
         (
@@ -1216,6 +1228,7 @@ ADAPTER_PACKAGES = {
     "javascript-bindings": ("cellar-javascript", "embed,node"),
     "python-bindings": ("cellar-python", "embed"),
     "python-named-service-cancellation": ("cellar-python", "embed"),
+    "javascript-named-service-cancellation": ("cellar-javascript", "embed,node"),
     "javascript-typed-rpc": ("cellar-javascript", "embed,node"),
     "python-typed-rpc": ("cellar-python", "embed"),
     "python-dependent-typed-rpc": ("cellar-python", "embed"),
@@ -1803,6 +1816,7 @@ def main():
                                                    "managed-shutdown-retirement", "python-dependent-typed-rpc",
                                                    "javascript-dependent-typed-rpc",
                                                    "python-named-service-cancellation",
+                                                   "javascript-named-service-cancellation",
                                                ) else 2)}), flush=True)
 
 

@@ -155,6 +155,7 @@ class SqlCampaignTests(unittest.TestCase):
                                      "managed-shutdown-retirement", "python-dependent-typed-rpc",
                                      "javascript-dependent-typed-rpc",
                                      "python-named-service-cancellation",
+                                     "javascript-named-service-cancellation",
                                  ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
@@ -555,6 +556,17 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         self.assertEqual(target, "shared_named_service")
         self.assertEqual(cases, ("rustfs_python_shared_named_service_cancels_after_checkpoint",))
         self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_named_service_cancellation_selects_native_v8_and_axum_node(self):
+        suite = "javascript-named-service-cancellation"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_named_service")
+        self.assertEqual(cases, (
+            "rustfs_javascript_shared_named_service_cancels_after_checkpoint",
+            "rustfs_node_axum_shared_named_service_cancels_after_checkpoint",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
         self.campaign(suite=suite)
 
     def test_dependent_rpc_profiles_select_native_v8_and_axum_node(self):
