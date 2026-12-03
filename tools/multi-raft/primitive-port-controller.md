@@ -63,3 +63,24 @@ Engine resource, listener PID and fetch count. Destroy the fixture through the
 SDK, then send SIGTERM to the owned controller and wait for it to close the
 listener and join its provider. Retain the controller and backend journals
 outside the voter disks. Exclude client manifests from exported evidence.
+
+## One physical port diagnostic
+
+On a dedicated available lab, the standalone driver stages both images and
+starts the owned RustFS instance, controller and three unmanaged voters. The
+voter and controller images must come from the committed revision containing
+the driver.
+
+```sh
+python3 tools/multi-raft/primitive_port_probe.py \
+  --colima-profile "$lab_profile" --colima-home "$lab_home" \
+  --voter-image "$voter_image" --controller-image "$controller_image" \
+  --scaffold-image "$scaffold_image" --report "$new_report" --private "$new_private"
+```
+
+The report records the public receipts and Raft observations around exactly
+one SIGKILL. The listener PID and Linux process start time come from the
+Engine and guest process table. The Docker event journal must contain one
+SIGKILL and exit status 137 for the observed leader. The other voters and
+controller keep their original processes. A passing report is scoped to this
+materialized, Quorum diagnostic. Keep it in the diagnostic evidence directory.
