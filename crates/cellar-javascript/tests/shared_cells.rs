@@ -37,6 +37,7 @@ function path(url) {
 var CellarApp = {
   // Every node's ingress forwards to the one named cell.
   fetch: async function (request, ctx) {
+    if (path(request.url) === "/admission-ready") return reply(ctx, {ready: true});
     const response = await ctx.cell("COUNTERS", "alice").fetch({
       url: "http://counter" + path(request.url),
       method: request.method,
@@ -53,6 +54,9 @@ var CellarApp = {
     Counter: class {
       async fetch(request, ctx) {
         const route = request.method + " " + path(request.url);
+        if (route === "GET /hold") {
+          await new Promise(() => {});
+        }
         if (route === "POST /increment") {
           const snapshot = await ctx.storage.read("count");
           const count = (snapshot.present ? snapshot.value : 0) + 1;
@@ -133,6 +137,106 @@ fn qualify(image: RaftImageStorage, minimum: Durability) -> Result<()> {
                 exercised.and(closed)
             })
     })
+}
+
+#[test]
+fn javascript_counter_refuses_overload_and_joins_active_invocations() -> Result<()> {
+    let options = Options {
+        // The application handler and its forwarded cell borrow one permit each.
+        max_invocations: 2,
+        turn_timeout: Duration::from_secs(2),
+        ..Options::default()
+    };
+    JavaScriptRuntime::run(options, source()?, |app| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()?
+            .block_on(async move {
+                let deployment =
+                    shared_counter::deployment(RaftImageStorage::Materialized, Durability::Quorum);
+                let cluster = shared_cluster::start(app.clone(), deployment).await?;
+                admission_and_joined_shutdown(&app, cluster).await
+            })
+    })
+}
+
+async fn admission_and_joined_shutdown(
+    app: &JavaScriptApplication,
+    cluster: shared_cluster::Cluster,
+) -> Result<()> {
+    use anyhow::ensure;
+    use serde_json::{json, Value};
+
+    let mut held = None;
+    let exercised = async {
+        let leader = cluster.leader().await?;
+        let follower = (leader + 1) % cluster.urls.len();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(shared_cluster::TIMEOUT)
+            .build()?;
+        let ingress = &cluster.urls[leader];
+        // Enroll the cell before putting its only active turn under a hold.
+        let state: Value = client.get(ingress).send().await?.error_for_status()?.json().await?;
+        ensure!(state["count"] == 0, "unexpected initial state: {state}");
+        let held_url = format!("{}/hold", cluster.urls[follower]);
+        let held = held.insert(tokio::spawn({
+            let client = client.clone();
+            async move { client.get(held_url).send().await }
+        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.bridge_usage().active_invocations != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        ensure!(
+            !held.is_finished(),
+            "held request ended before capacity probe"
+        );
+        let response = client
+            .get(format!("{ingress}/admission-ready"))
+            .send()
+            .await?;
+        ensure!(
+            response.status() == 503,
+            "capacity status: {}",
+            response.status()
+        );
+        ensure!(
+            response
+                .headers()
+                .get("x-cellar-overload")
+                .and_then(|value| value.to_str().ok())
+                == Some("application"),
+            "refusal did not identify application capacity"
+        );
+        let refusal: Value = response.json().await?;
+        ensure!(
+            refusal == json!({"error": "application admission refused", "code": "Overloaded", "outcome": "unknown"}),
+            "incorrect overload outcome: {refusal}"
+        );
+        ensure!(
+            !held.is_finished(),
+            "capacity probe disturbed the admitted request"
+        );
+        Ok(())
+    }
+    .await;
+    // Keep the transport alive while the host retires the two invocations.
+    let closed = cluster.close().await;
+    if let Some(held) = held {
+        held.abort();
+        let _ = held.await;
+    }
+    closed.and(exercised)?;
+    let usage = app.bridge_usage();
+    ensure!(
+        usage.active_invocations == 0,
+        "shared shutdown retained guest invocations: {usage:?}"
+    );
+    Ok(())
 }
 
 #[test]
