@@ -143,6 +143,27 @@ class CoverageTests(unittest.TestCase):
                     records.append({"symbol": symbol, "identity": f"{prefix}/{identity}/{symbol}",
                                     "expected": outcome, "observed": outcome,
                                     "proof": "none", "duplicate_commits": 0})
+            if (entry["id"], scenario, config["backend"]) == ("queue", "retry", "cell-group-raft"):
+                ordered = observations["events"]
+                members = ("ack-member", "retry-member")
+                if config["path"] == "sdk":
+                    for message in members:
+                        ordered.append({"kind": "queue-crash-lease", "subjects": [message]})
+                ordered.append({"kind": "leader-killed", "subjects": process_ids[:1]})
+                if config["path"] == "sdk":
+                    for member, action, result in zip(members, ("ack", "retry"), ("acknowledged", "dead-lettered")):
+                        ordered.append({"kind": "queue-crash-recovered", "subjects": [member]})
+                        symbol = f"cellar::sdk::queue::Message::{action}"
+                        state = f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}'.encode()
+                        outcome = {"outcome": "observed", "result_sha256": coverage.sha(state),
+                                   "state_sha256": coverage.sha(state), "error_code": None}
+                        records.append({"symbol": symbol, "identity": f"crash-batch/{member}/{symbol}",
+                                        "expected": outcome, "observed": outcome,
+                                        "proof": "none", "duplicate_commits": 0})
+                ordered.extend(({"kind": "queue-crash-successor", "subjects": process_ids[1:2]},
+                                {"kind": "retained-restart", "subjects": process_ids[:1]}))
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
             if (entry["id"], scenario, config["path"]) == ("sql-binding", "leader", "sdk"):
                 parent = f"held-sql-parent-{index}"
                 interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 1,
@@ -913,6 +934,39 @@ class RunCheckTests(unittest.TestCase):
         observations["groups"].pop()
         with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
             coverage.check_queue_groups(observations, entry, "retry", config)
+
+    def test_queue_owner_loss_requires_both_original_members_and_the_original_restart(self):
+        events = [{"kind": kind, "subjects": [subject]} for kind, subject in (
+            ("queue-crash-lease", "m1"), ("queue-crash-lease", "m2"),
+            ("leader-killed", "old"),
+            ("queue-crash-recovered", "m1"), ("queue-crash-recovered", "m2"),
+            ("queue-crash-successor", "successor"), ("retained-restart", "old"),
+        )]
+        records = []
+        for member, action, result in (("m1", "ack", "acknowledged"), ("m2", "retry", "dead-lettered")):
+            symbol = f"cellar::sdk::queue::Message::{action}"
+            state = f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}'.encode()
+            records.append({"identity": f"crash-batch/{member}/{symbol}", "symbol": symbol,
+                            "observed": {"outcome": "observed", "state_sha256": coverage.sha(state)}})
+        observation = {"groups": [{"history": "queue/b/1", "voters": ["old", "successor", "third"]}],
+                       "events": events}
+        config = {"backend": "cell-group-raft", "path": "sdk"}
+
+        def check():
+            coverage.check_queue_owner_loss({"records": records}, observation, {"id": "queue"}, "retry", config)
+
+        check()
+        events[4]["subjects"] = ["m1"]
+        with self.assertRaisesRegex(coverage.CoverageError, "lost, duplicated or substituted"):
+            check()
+        events[4]["subjects"] = ["m2"]
+        events[-1]["subjects"] = ["third"]
+        with self.assertRaisesRegex(coverage.CoverageError, "restart the original owner"):
+            check()
+        events[-1]["subjects"] = ["old"]
+        records.pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks its successor settlement"):
+            check()
 
     def test_queue_clock_binds_original_lease_and_delayed_delivery(self):
         def event(kind, *subjects):

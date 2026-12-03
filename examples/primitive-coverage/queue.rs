@@ -24,6 +24,8 @@ pub const DESTINATION_SCRIPT: &str = "primitive-queue-dlq";
 const SOURCE: [&str; 2] = ["primitive-q0", "primitive-q1"];
 const DEAD: [&str; 2] = ["primitive-dlq0", "primitive-dlq1"];
 const CLOCK_LEASE: &str = "clock-lease";
+const CRASH_ACK: &str = "crash-batch/ack";
+const CRASH_RETRY: &str = "crash-batch/retry";
 pub const OPERATIONS: &[&str] = &[
     "queue-send",
     "queue-send-value",
@@ -109,6 +111,7 @@ pub struct Observations {
     batches: Mutex<Vec<DeliveredBatch>>,
     first_clock_event: Mutex<Option<Event>>,
     release_clock: tokio::sync::Notify,
+    release_crash_batch: tokio::sync::Notify,
 }
 
 #[derive(Serialize)]
@@ -152,7 +155,7 @@ impl Observations {
         Ok(())
     }
 
-    pub fn clock_action(&self, action: &str) -> Result<Value> {
+    pub fn action(&self, action: &str) -> Result<Value> {
         match action {
             "check-retired" => {
                 let event = self.first_clock_event.lock().unwrap();
@@ -165,7 +168,11 @@ impl Observations {
                 self.release_clock.notify_one();
                 Ok(json!({"released":true}))
             }
-            _ => anyhow::bail!("unknown Queue clock action"),
+            "finish-crash-batch" => {
+                self.release_crash_batch.notify_one();
+                Ok(json!({"released":true}))
+            }
+            _ => anyhow::bail!("unknown Queue observation action"),
         }
     }
 }
@@ -217,6 +224,40 @@ async fn dispatch(invocation: Invocation, observed: Arc<Observations>) -> Result
     let callback = observed.clone();
     let callback_types = types.clone();
     let output = queue::dispatch(batch, move |event| async move {
+        if event
+            .messages()
+            .iter()
+            .any(|message| text(&message.body) == Some(CRASH_ACK))
+        {
+            let [ack, retry] = event.messages() else {
+                anyhow::bail!("expected the original two-member crash batch");
+            };
+            ensure!(
+                text(&ack.body) == Some(CRASH_ACK)
+                    && text(&retry.body) == Some(CRASH_RETRY)
+                    && ack.attempts == retry.attempts
+            );
+            ack.ack()?;
+            retry.retry(Some(1))?;
+            record_batch(
+                &callback,
+                &event,
+                callback_types,
+                wall_ms,
+                "crash-held",
+                false,
+            )?;
+            match ack.attempts {
+                1 => return std::future::pending().await,
+                2 => callback.release_crash_batch.notified().await,
+                other => anyhow::bail!("crash batch reached unexpected attempt {other}"),
+            }
+            ensure!(
+                report.send((event, "per-message")).is_ok(),
+                "Queue observation receiver closed"
+            );
+            return Ok(());
+        }
         if let Some(message) = event
             .messages()
             .iter()

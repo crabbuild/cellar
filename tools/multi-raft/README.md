@@ -313,6 +313,7 @@ needs the image built from the committed, clean source it runs:
 ```sh
 revision=$(git rev-parse HEAD)
 git archive "$revision" | docker --context colima-cellar-multi-raft-p build \
+  --builder colima-cellar-multi-raft-p \
   --build-arg "SOURCE_REVISION=$revision" --build-arg BUILD_JOBS=4 \
   -f tools/multi-raft/primitive.Dockerfile -t cellar-primitive-coverage:run -
 image=$(docker --context colima-cellar-multi-raft-p image inspect --format '{{.Id}}' \

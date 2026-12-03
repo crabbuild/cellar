@@ -166,6 +166,15 @@ pub trait FamilyDriver: Send {
         Box::pin(async { anyhow::bail!("this family has no durable clock driver") })
     }
 
+    fn verify_retry_recovery<'a>(
+        &'a mut self,
+        _plan: &'a evidence::Plan,
+        _deployment: &'a Deployment,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// The records for one cell's public path.
     fn records(&mut self, path: Path) -> Result<Vec<Record>>;
 }
@@ -490,7 +499,7 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     }
     let leader = scenario == "leader";
     let use_operator = entries.contains("kv-operator-revisions")
-        || (scenario == "clock" && entries.contains("queue"));
+        || (matches!(scenario.as_str(), "clock" | "retry") && entries.contains("queue"));
     let deployment = Deployment::open(&execution, leader, use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
@@ -536,6 +545,11 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
             &mut faults,
         )
         .await?;
+        for driver in &mut drivers {
+            driver
+                .verify_retry_recovery(execution.plan(), &deployment, &mut faults)
+                .await?;
+        }
         Vec::new()
     };
     for cell in execution.cells_mut() {

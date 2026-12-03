@@ -432,7 +432,7 @@ class Development:
                        "CELLAR_PRIMITIVE_PLAN": str(report / "executions" / ident / "plan.json"),
                        "CELLAR_PRIMITIVE_REPORT": str(report), "CELLAR_PRIMITIVE_SECRETS": str(secret)}
         control = nullcontext()
-        if len(self.voters) > INITIAL_VOTERS:
+        if len(self.voters) > INITIAL_VOTERS or self.deployment.get("physical_controls"):
             mailbox = LocalMailbox(secret / "control")
             environment[CONTROL_ENV] = str(mailbox.directory)
             control = serve_controls(self, mailbox)

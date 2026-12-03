@@ -586,6 +586,41 @@ def check_queue_groups(observations, entry, scenario, config):
             "Queue coverage needs separate probe, source and dead-letter histories")
 
 
+def check_queue_owner_loss(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["backend"]) != ("queue", "retry", "cell-group-raft"):
+        return
+    kinds = {"queue-crash-lease", "leader-killed", "queue-crash-recovered",
+             "queue-crash-successor", "retained-restart"}
+    sdk = config["path"] == "sdk"
+    events = [event for event in observations["events"] if event["kind"] in kinds]
+    expected = ["leader-killed", "queue-crash-successor", "retained-restart"]
+    if sdk:
+        expected = ["queue-crash-lease"] * 2 + expected[:1] + ["queue-crash-recovered"] * 2 + expected[1:]
+    require([event["kind"] for event in events] == expected and all(len(event["subjects"]) == 1 for event in events),
+            "Missing or unordered Queue owner loss evidence")
+    subjects = {}
+    for event in events:
+        subjects.setdefault(event["kind"], []).extend(event["subjects"])
+    queue = next(group for group in observations["groups"] if group["history"].startswith("queue/"))
+    owner, = subjects["leader-killed"]
+    successor, = subjects["queue-crash-successor"]
+    require(owner != successor and {owner, successor} <= set(queue["voters"])
+            and subjects["retained-restart"] == [owner],
+            "Queue recovery must name a distinct successor and restart the original owner")
+    if not sdk:
+        return
+    original = subjects["queue-crash-lease"]
+    require(len(set(original)) == 2 and subjects["queue-crash-recovered"] == original,
+            "Queue recovery lost, duplicated or substituted an original batch member")
+    for message, action, result in zip(original, ("ack", "retry"), ("acknowledged", "dead-lettered")):
+        symbol = f"cellar::sdk::queue::Message::{action}"
+        state = (f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}').encode()
+        records = [row for row in ledger["records"] if row["identity"] == f"crash-batch/{message}/{symbol}"]
+        require(len(records) == 1 and records[0]["symbol"] == symbol
+                and records[0]["observed"]["outcome"] == "observed"
+                and records[0]["observed"]["state_sha256"] == sha(state),
+                "Queue batch member lacks its successor settlement")
+
 def check_queue_clock(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["backend"]) != ("queue", "clock", "cell-group-raft"):
         return
@@ -683,6 +718,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_held_sql_child(ledger, observations, entry, scenario, config)
         check_kv_operator_replacement(ledger, observations, entry, scenario, config)
         check_queue_groups(observations, entry, scenario, config)
+        check_queue_owner_loss(ledger, observations, entry, scenario, config)
         check_queue_clock(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
@@ -831,6 +867,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_held_sql_child(ledger, observations, entry, scenario, config)
     check_kv_operator_replacement(ledger, observations, entry, scenario, config)
     check_queue_groups(observations, entry, scenario, config)
+    check_queue_owner_loss(ledger, observations, entry, scenario, config)
     check_queue_clock(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
