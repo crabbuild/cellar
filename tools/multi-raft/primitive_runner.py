@@ -183,7 +183,7 @@ def voter_deployment(planned):
         deployment["clock_control"] = True
     if planned.get("guest_storage_retry"):
         deployment["guest_storage_retry"] = True
-    if planned.get("case") in GUEST_SQL_PROBES:
+    if planned.get("case") in GUEST_SQL_PROBES or planned.get("guest_sql_retry"):
         deployment["guest_sql_binding"] = True
     if planned.get("case") == GUEST_NAMED_PROBE:
         deployment["guest_named_binding"] = True
@@ -236,7 +236,8 @@ def guest_storage_retry(execution, runtime="V8"):
     return {**execution, "guest_storage_retry": runtime}
 
 
-def guest_sql_probe(execution, runtime, *, child_reply=False):
+def require_guest_sql_retry_profile(execution, runtime):
+    require(runtime in GUEST_FEATURES, "Unknown guest SQL retry runtime")
     feature = GUEST_FEATURES[runtime]
     profile = {"backend": "cell-group-raft", "feature": feature, "image": "materialized",
                "namespace": "unmanaged", "minimum": "quorum", "occupancy": 1, "provider": "none"}
@@ -245,8 +246,17 @@ def guest_sql_probe(execution, runtime, *, child_reply=False):
             and execution["deployment"] == profile and len(execution["cells"]) == 1
             and coverage.same_config(execution["cells"][0]["configuration"], {**profile, "path": "sdk"}),
             f"The {runtime} SQL probe needs the exact unmanaged materialized Quorum SQL retry cell")
+
+
+def guest_sql_probe(execution, runtime, *, child_reply=False):
+    require_guest_sql_retry_profile(execution, runtime)
     case = GUEST_SQL_CHILD_REPLY_PROBE if child_reply else GUEST_SQL_PROBE
     return {**execution, "case": case, "diagnostic": True}
+
+
+def guest_sql_retry(execution, runtime):
+    require_guest_sql_retry_profile(execution, runtime)
+    return {**execution, "guest_sql_retry": runtime}
 
 
 def guest_named_probe(execution, runtime):
@@ -471,10 +481,14 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     leader = scenario == "leader" and slots == 4 and entry in MANAGED_LEADER_ENTRIES
     clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
     guest_retry = planned.get("guest_storage_retry")
+    sql_retry = planned.get("guest_sql_retry")
     if guest_retry:
         require(platform.name == "docker", f"The {guest_retry} storage retry driver requires Docker")
         guest_storage_retry(planned, guest_retry)
-    require(diagnostic or retry or leader or clock or guest_retry, f"No deployed driver for {planned['name']}")
+    if sql_retry:
+        require(platform.name == "docker", f"The {sql_retry} SQL retry driver requires Docker")
+        require_guest_sql_retry_profile(planned, sql_retry)
+    require(diagnostic or retry or leader or clock or guest_retry or sql_retry, f"No deployed driver for {planned['name']}")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,
@@ -528,6 +542,8 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
             attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
             if guest_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
                 attempt.update(passed=False, error=f"The {guest_retry} storage retry voters did not exit cleanly")
+            if sql_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
+                attempt.update(passed=False, error=f"The {sql_retry} SQL retry voters did not exit cleanly")
     attempt["evidence"] = attempt["passed"] and not diagnostic and platform.name == "docker" and not dirty
     if directory.exists():
         write_json(directory / "attempt.json", attempt)
@@ -653,6 +669,8 @@ def main():
                        help="run: use the compiled driver for one supported V8 storage retry cell")
     retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",
                        help="run: use the compiled driver for one supported CPython storage retry cell")
+    retry.add_argument("--guest-sql-retry", choices=GUEST_FEATURES,
+                       help="run: exercise one exact packaged SQL retry cell with child reply loss")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
@@ -678,6 +696,8 @@ def main():
                 f"--runtime requires --probe {GUEST_SQL_CHILD_REPLY_OPTION} or {GUEST_NAMED_OPTION}")
         require(args.guest_retry_runtime is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
                 "The compiled storage retry driver requires a Docker run without --probe")
+        require(args.guest_sql_retry is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
+                "The compiled guest SQL retry driver requires a Docker run without --probe")
         if args.command == "stage-guest":
             require(args.report is not None and args.entry == [coverage.NODE_STORAGE_ENTRY],
                     f"stage-guest needs --report and --entry {coverage.NODE_STORAGE_ENTRY}")
@@ -704,11 +724,15 @@ def main():
         require(executions, "No planned execution selected")
         runtime = args.runtime or STORAGE_OPTIONS.get(args.probe) or GUEST_SQL_OPTIONS.get(args.probe)
         guest_sql = sql_child_reply or args.probe in GUEST_SQL_OPTIONS
-        compiled_guest = args.guest_retry_runtime is not None or guest_sql or guest_named
+        compiled_guest = args.guest_retry_runtime is not None or args.guest_sql_retry is not None or guest_sql or guest_named
         if args.guest_retry_runtime is not None:
             require(len(executions) == 1, "The compiled storage retry driver requires one execution selected by --only")
             runtime = args.guest_retry_runtime
             executions = [guest_storage_retry(executions[0], runtime)]
+        if args.guest_sql_retry is not None:
+            require(len(executions) == 1, "The compiled guest SQL retry driver requires one execution selected by --only")
+            runtime = args.guest_sql_retry
+            executions = [guest_sql_retry(executions[0], runtime)]
         if args.probe is not None:
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
@@ -741,7 +765,7 @@ def main():
             manifest = source_manifest(revision=revision)
             digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature,
                                 runtime=runtime, guest_storage_retry=compiled_guest,
-                                sql_child_reply=sql_child_reply)
+                                sql_child_reply=sql_child_reply or args.guest_sql_retry is not None)
             package_files, application = None, None
             if feature != "native":
                 artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)

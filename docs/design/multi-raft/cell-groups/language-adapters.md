@@ -695,6 +695,23 @@ read then verifies the callback's completion marker and the other cell's
 deleted alarm. The hosted materialized Quorum test passed with owned RustFS
 and the development store on host `004aacbdc`.
 
+#### Exact guest SQL retry
+
+The case 26 runner now accepts `--guest-sql-retry Node`, `V8` or
+`CPython` with `--platform docker`. Select
+`javascript-sql-binding-retry-umq1` for Node or V8 and
+`python-sql-binding-retry-umq1` for CPython. Build the runtime's pinned
+qualification image with `QUALIFICATION_SQL_REPLY_LOSS=1`. These two
+inventory rows use unmanaged materialized Quorum with one cell per group.
+The JavaScript row can use either supported runtime.
+
+The original public SQL operation must recover the exact framework child
+after the target drops its committed reply. The verifier ties both witnesses
+to the original lane-zero identity, the participating voter processes and
+the exact Quorum result. Readback on the third voter checks the SQL rows
+after recovery and a later write. Local driver and verifier checks passed.
+The case-26 report still needs the independent Docker and RustFS runs.
+
 #### Packaged alarm owner loss
 
 The packaged Node, bundled V8 and CPython storage applications now arm two

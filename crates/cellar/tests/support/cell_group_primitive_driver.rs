@@ -714,8 +714,16 @@ fn settled(
 }
 
 /// Run one case over its family drivers.
-pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Result<()> {
-    let Some(mut execution) = evidence::Execution::from_env(case)? else {
+pub async fn run_case(case: &str, drivers: Vec<Box<dyn FamilyDriver>>) -> Result<()> {
+    run_execution(case, drivers, evidence::Execution::from_env(case)?).await
+}
+
+pub(super) async fn run_execution(
+    case: &str,
+    mut drivers: Vec<Box<dyn FamilyDriver>>,
+    execution: Option<evidence::Execution>,
+) -> Result<()> {
+    let Some(mut execution) = execution else {
         // Not evidence: no marker is printed.
         for driver in &drivers {
             check_coverage(driver.as_ref())?;

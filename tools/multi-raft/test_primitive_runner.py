@@ -569,6 +569,69 @@ class PlanningTests(unittest.TestCase):
                             with self.assertRaisesRegex(lab.RunnerError, "exact unmanaged materialized Quorum"):
                                 runner.guest_sql_probe(plan, runtime, child_reply=child_reply)
 
+    def test_guest_sql_retry_selects_the_inventory_case_with_a_qualification_image(self):
+        for runtime, feature in docker.GUEST_FEATURES.items():
+            entry = f"{feature}-sql-binding"
+            plans = runner.plan(self.inventory, [entry], ["retry"])
+            allowed = next(plan for plan in plans if plan["name"] == f"{entry}-retry-umq1")
+            for plan in plans:
+                with self.subTest(runtime=runtime, plan=plan["name"]):
+                    if plan == allowed:
+                        compiled = runner.guest_sql_retry(plan, runtime)
+                        self.assertEqual(compiled, {**allowed, "guest_sql_retry": runtime})
+                        self.assertTrue(runner.voter_deployment(compiled)["guest_sql_binding"])
+                        self.assertNotIn("diagnostic", compiled)
+                    else:
+                        with self.assertRaisesRegex(lab.RunnerError, "exact unmanaged materialized Quorum"):
+                            runner.guest_sql_retry(plan, runtime)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                report = root / "report"
+                argv = ["primitive_runner.py", "run", "--platform", "docker", "--entry", entry,
+                        "--scenario", "retry", "--only", allowed["name"], "--guest-sql-retry", runtime,
+                        "--image", "sha256:" + "1" * 64, "--colima-profile", "lab", "--colima-home", str(root),
+                        "--report", str(report), "--private", str(root / "private")]
+                digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+                with (patch("sys.argv", argv), patch("sys.stdout"),
+                      patch.object(runner, "source_revision", return_value=("a" * 40, False)),
+                      patch.object(runner, "source_manifest", return_value={}), patch.object(runner, "Colima") as colima,
+                      patch.object(runner, "allocate_guest_run", return_value="/guest"),
+                      patch.object(runner, "preflight", return_value=digests) as preflight,
+                      patch.object(runner, "stage_verified_guest", return_value=({"sha256": digests["application"]}, {})),
+                      patch.object(runner, "stage_image", return_value=digests) as stage,
+                      patch.object(runner, "Docker"), patch.object(runner, "run_execution", return_value={"passed": True}) as run):
+                    self.assertEqual(runner.main(), 0)
+                preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
+                                                  voter_slots=3, feature=feature, runtime=runtime,
+                                                  guest_storage_retry=True, sql_child_reply=True)
+                self.assertTrue(stage.call_args.kwargs["guest_storage_retry"])
+                self.assertEqual(run.call_args.args[2], {**allowed, "guest_sql_retry": runtime})
+
+    def test_guest_sql_retry_evidence_requires_independent_verification_and_joined_voters(self):
+        plans = runner.plan(self.inventory, ["javascript-sql-binding"], ["retry"])
+        plan = next(plan for plan in plans if plan["name"].endswith("-umq1"))
+        compiled = runner.guest_sql_retry(plan, "Node")
+        digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+        processes = [{"id": str(slot) * 64, "voter_sha256": digests["voter"]} for slot in range(3)]
+        slots = [{"slot": slot, "process": process["id"]} for slot, process in enumerate(processes)]
+        joined = {slot: 0 for slot in range(3)}
+        for checks, exits, passed in ((True, joined, True), (False, joined, False), (True, {**joined, 1: 137}, False)):
+            with self.subTest(checks=checks, exits=exits), tempfile.TemporaryDirectory() as directory:
+                platform = mock.Mock(name="docker")
+                platform.name, platform.ident, platform.restarts = "docker", "guest-sql-1", {}
+                platform.journal_path = None
+                platform.secret_values.return_value = []
+                platform.stop.return_value = exits
+                platform.deploy.return_value = (processes, slots, {})
+                platform.run_test.return_value = (b"evidence marker\n", b"", 0)
+                with mock.patch.object(runner, "check_cells", return_value={"context": {"passed": checks}}):
+                    attempt = runner.run_execution(platform, Path(directory), compiled, digests, "a" * 40, False, 30)
+                self.assertEqual(attempt["argv"], ["binaries/javascript/test", plan["case"], "--exact",
+                                                   "--test-threads=1", "--nocapture"])
+                self.assertEqual(attempt["passed"], passed)
+                self.assertEqual(attempt["evidence"], passed)
+                self.assertFalse(attempt["diagnostic"])
+
     def test_guest_named_probe_selects_all_exact_retry_profiles_without_acceptance(self):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-named-cell-bindings"

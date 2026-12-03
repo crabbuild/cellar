@@ -29,11 +29,13 @@ struct Owner {
     term: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Arm {
     slot: usize,
     attempt: [u8; 16],
     plan_sha256: String,
+    client: String,
+    sequence: u64,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +50,7 @@ struct Witness {
 
 pub(super) struct ReplyCut {
     pub observer: usize,
-    pub result_sha256: String,
+    pub proof: evidence::GuestSqlChildEvidence,
 }
 
 struct Probe<'a> {
@@ -199,7 +201,10 @@ pub(super) async fn recover(
             && source_arm.attempt == attempt
             && target_arm.attempt == attempt
             && evidence::is_sha256(&source_arm.plan_sha256)
-            && source_arm.plan_sha256 == target_arm.plan_sha256,
+            && source_arm.plan_sha256 == target_arm.plan_sha256
+            && source_arm.client == target_arm.client
+            && source_arm.sequence == 1
+            && source_arm.sequence == target_arm.sequence,
         "SQL fault voters did not arm the same child request"
     );
 
@@ -223,12 +228,8 @@ pub(super) async fn recover(
         .as_ref()
         .context("target never discarded the committed SQL reply")?;
     ensure!(
-        origin.arm.slot == source_arm.slot
-            && destination.arm.slot == target_arm.slot
-            && origin.arm.attempt == attempt
-            && destination.arm.attempt == attempt
-            && origin.arm.plan_sha256 == source_arm.plan_sha256
-            && destination.arm.plan_sha256 == target_arm.plan_sha256
+        origin.arm == source_arm
+            && destination.arm == target_arm
             && destination.matching_committed_replies == 1
             && destination.matching_positive_receipts == 0
             && origin.matching_positive_receipts >= 1
@@ -243,6 +244,13 @@ pub(super) async fn recover(
               source.slot, source.term, target.slot, target.term, source_arm.plan_sha256, result_sha256);
     Ok(ReplyCut {
         observer: 3 - source.slot - target.slot,
-        result_sha256: result_sha256.clone(),
+        proof: evidence::GuestSqlChildEvidence {
+            client: source_arm.client,
+            sequence: source_arm.sequence,
+            source: slots[source.slot].process.clone(),
+            target: slots[target.slot].process.clone(),
+            plan_sha256: source_arm.plan_sha256,
+            result_sha256: result_sha256.clone(),
+        },
     })
 }

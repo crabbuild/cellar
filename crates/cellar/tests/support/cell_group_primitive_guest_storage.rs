@@ -45,7 +45,7 @@ mod readback;
 pub(super) struct Group {
     pub(super) history: String,
     voters: Vec<u64>,
-    cells: u32,
+    pub(super) cells: u32,
 }
 
 #[derive(Deserialize)]

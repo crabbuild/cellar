@@ -406,14 +406,22 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
 /// Without a plan it checks every delivered driver's inventory coverage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> {
-    primitive_driver::run_case(
-        "primitives_sql_sessions_kv_ttl_and_revision_conditions",
+    let case = "primitives_sql_sessions_kv_ttl_and_revision_conditions";
+    let execution = match evidence::Execution::from_env(case)? {
+        Some(execution) if primitive_guest_sql::targets(&execution) => {
+            return primitive_guest_sql::run_acceptance(execution).await;
+        }
+        execution => execution,
+    };
+    primitive_driver::run_execution(
+        case,
         vec![
             Box::new(primitive_sql::SqlBinding::default()),
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_kv_operator::KvOperator::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
         ],
+        execution,
     )
     .await
 }

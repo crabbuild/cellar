@@ -397,11 +397,30 @@ pub(super) struct GuestArchiveEvidence {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestSqlChildEvidence {
+    pub client: String,
+    pub sequence: u64,
+    pub source: String,
+    pub target: String,
+    pub plan_sha256: String,
+    pub result_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub(super) enum EventEvidence {
-    Clock { clock: ClockCut },
-    KvTtl { kv_ttl: KvTtlReadback },
-    GuestArchive { guest_archive: GuestArchiveEvidence },
+    Clock {
+        clock: ClockCut,
+    },
+    KvTtl {
+        kv_ttl: KvTtlReadback,
+    },
+    GuestArchive {
+        guest_archive: GuestArchiveEvidence,
+    },
+    GuestSqlChild {
+        guest_sql_child: GuestSqlChildEvidence,
+    },
 }
 
 #[derive(Debug, Serialize)]

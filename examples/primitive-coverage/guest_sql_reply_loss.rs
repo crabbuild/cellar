@@ -68,6 +68,8 @@ pub(super) struct Armed {
     attempt: [u8; 16],
     plan_sha256: String,
     slot: usize,
+    client: String,
+    sequence: u64,
 }
 
 #[derive(Serialize)]
@@ -213,6 +215,8 @@ impl Fault {
             attempt: selection.attempt,
             plan_sha256: hex::encode(plan.fingerprint()),
             slot: config.slot,
+            client: hex::encode(plan.command.client.bytes()),
+            sequence: plan.command.sequence(),
         };
         let mut state = self.armed.lock().unwrap();
         ensure!(

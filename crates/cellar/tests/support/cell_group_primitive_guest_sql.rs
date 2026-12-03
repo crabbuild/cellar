@@ -7,35 +7,64 @@ use super::{
     primitive_relay::Relay,
 };
 use anyhow::{ensure, Context as _, Result};
+use evidence::{EventEvidence, Outcome, OutcomeKind};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use std::time::Duration;
 
 pub const CASE: &str = "primitive_guest_sql_binding_probe";
 const CHILD_REPLY_CASE: &str = "primitive_guest_sql_child_reply_probe";
+const JAVASCRIPT: &str = "javascript-sql-binding";
+const PYTHON: &str = "python-sql-binding";
+const JAVASCRIPT_QUERY: &str = "@cellar/sdk::Context.sql().query";
+const PYTHON_QUERY: &str = "cellar.Context.sql().query";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    ApplicationReplyProbe,
+    ChildReplyProbe,
+    Acceptance,
+}
 
 pub async fn run() -> Result<()> {
-    exercise(CASE, false).await
+    run_probe(CASE, Run::ApplicationReplyProbe).await
 }
 
 pub async fn run_child_reply() -> Result<()> {
-    exercise(CHILD_REPLY_CASE, true).await
+    run_probe(CHILD_REPLY_CASE, Run::ChildReplyProbe).await
 }
 
-async fn exercise(case: &str, lose_child_reply: bool) -> Result<()> {
+async fn run_probe(case: &str, run: Run) -> Result<()> {
     let Some(execution) = evidence::Execution::from_env(case)? else {
         return Ok(());
     };
+    exercise(execution, run).await
+}
+
+pub(super) fn targets(execution: &evidence::Execution) -> bool {
+    execution
+        .cells()
+        .iter()
+        .any(|cell| matches!(cell.context().entry.as_str(), JAVASCRIPT | PYTHON))
+}
+
+pub(super) async fn run_acceptance(execution: evidence::Execution) -> Result<()> {
+    exercise(execution, Run::Acceptance).await
+}
+
+async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
     let [cell] = execution.cells() else {
         anyhow::bail!("guest SQL probe requires one exact cell");
     };
     let context = cell.context();
     let config = cell.configuration();
+    let symbol = match (context.entry.as_str(), config.feature.as_str()) {
+        (JAVASCRIPT, "javascript") => JAVASCRIPT_QUERY,
+        (PYTHON, "python") => PYTHON_QUERY,
+        _ => anyhow::bail!("unsupported guest SQL runtime"),
+    };
     ensure!(
-        matches!(
-            (context.entry.as_str(), config.feature.as_str()),
-            ("javascript-sql-binding", "javascript") | ("python-sql-binding", "python")
-        ) && context.scenario == "retry"
+        context.scenario == "retry"
             && config.backend == "cell-group-raft"
             && config.path == "sdk"
             && config.provider == "none"
@@ -99,9 +128,8 @@ async fn exercise(case: &str, lose_child_reply: bool) -> Result<()> {
         before["source_absent"] == true && hex_bytes(&before["target_incarnation"], 16),
         "the original guest write needs a fresh source and an enrolled SQL target"
     );
-    let (observer, verifier, dropped_hash) = if lose_child_reply {
-        let cut = child_reply::recover(&client, &slots, token.trim(), &first).await?;
-        (cut.observer, cut.observer, Some(cut.result_sha256))
+    let cut = if run != Run::ApplicationReplyProbe {
+        Some(child_reply::recover(&client, &slots, token.trim(), &first).await?)
     } else {
         let upstream = endpoint(0)
             .strip_prefix("http://")
@@ -119,8 +147,10 @@ async fn exercise(case: &str, lose_child_reply: bool) -> Result<()> {
             "the caller timed out instead of observing the dropped reply"
         );
         relay.settled(1)?;
-        (1, 2, None)
+        None
     };
+    let observer = cut.as_ref().map_or(1, |cut| cut.observer);
+    let verifier = cut.as_ref().map_or(2, |cut| cut.observer);
     let original: Value = receipt(observer, "original")
         .send()
         .await?
@@ -137,9 +167,11 @@ async fn exercise(case: &str, lose_child_reply: bool) -> Result<()> {
             && hex_bytes(&original["source_incarnation"], 16)
             && original["target_incarnation"] == before["target_incarnation"]
             && hex_bytes(&original["result_sha256"], 32)
-            && dropped_hash
-                .as_deref()
-                .is_none_or(|hash| original["result_sha256"].as_str() == Some(hash))
+            && cut.as_ref().is_none_or(|cut| {
+                original["client"].as_str() == Some(cut.proof.client.as_str())
+                    && original["sequence"].as_u64() == Some(cut.proof.sequence)
+                    && original["result_sha256"].as_str() == Some(cut.proof.result_sha256.as_str())
+            })
             && original["row"] == first,
         "the original named guest write lacks its exact SQL child result"
     );
@@ -179,10 +211,13 @@ async fn exercise(case: &str, lose_child_reply: bool) -> Result<()> {
         &json!({"error":"operation identity conflict"}),
     )
     .await?;
-    read_reply(
-        state(0).send().await?,
+    let expected_state = json!([later, first]);
+    let observed_state = read_reply(
+        state(cut.as_ref().map_or(0, |cut| cut.observer))
+            .send()
+            .await?,
         StatusCode::OK,
-        &json!([later, first]),
+        &expected_state,
     )
     .await?;
     let groups = observe_rf3(&client, &slots, token.trim(), config).await?;
@@ -190,10 +225,53 @@ async fn exercise(case: &str, lose_child_reply: bool) -> Result<()> {
         "guest SQL checked keyed replay and exact state in {} and {}",
         groups[0].history, groups[1].history
     );
-    if lose_child_reply {
-        eprintln!("guest SQL child reply probe recovered the exact committed result");
-    } else {
-        eprintln!("guest SQL binding probe checked lost reply, keyed replay, exact child receipt, and distinct RF3 groups");
+    match run {
+        Run::ApplicationReplyProbe => {
+            eprintln!("guest SQL binding probe checked lost reply, keyed replay, exact child receipt, and distinct RF3 groups");
+        }
+        Run::ChildReplyProbe => {
+            eprintln!("guest SQL child reply probe recovered the exact committed result");
+        }
+        Run::Acceptance => {
+            let proof = cut.context("missing exact SQL child reply evidence")?.proof;
+            let identity = format!("named-child/{}/{}", proof.client, proof.sequence);
+            let outcome = |result_sha256, state: &Value| -> Result<Outcome> {
+                Ok(Outcome {
+                    outcome: OutcomeKind::Committed,
+                    result_sha256,
+                    state_sha256: evidence::sha256(&serde_json::to_vec(state)?),
+                    error_code: None,
+                    checkpoints: None,
+                })
+            };
+            let expected = outcome(proof.result_sha256.clone(), &expected_state)?;
+            let observed = outcome(
+                original["result_sha256"]
+                    .as_str()
+                    .context("missing SQL receipt result digest")?
+                    .to_owned(),
+                &observed_state,
+            )?;
+            let ledger = &mut execution.cells_mut()[0];
+            let voters: Vec<_> = slots.iter().map(|slot| slot.process.as_str()).collect();
+            for group in groups {
+                ledger.group(&group.history, &voters, u64::from(group.cells))?;
+            }
+            let child = EventEvidence::GuestSqlChild {
+                guest_sql_child: proof,
+            };
+            ledger.event_with_evidence("commit-reply-lost", &[&identity], Some(child.clone()))?;
+            ledger.event_with_evidence("same-id-reconciled", &[&identity], Some(child))?;
+            ledger.record(
+                symbol,
+                &format!("{identity}/{symbol}"),
+                expected,
+                observed,
+                "quorum",
+                0,
+            )?;
+            execution.finish()?;
+        }
     }
     Ok(())
 }
