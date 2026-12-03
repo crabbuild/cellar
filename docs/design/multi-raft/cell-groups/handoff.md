@@ -656,8 +656,9 @@ failed baseline so each family drill can establish that it reached its fault.
    clock case under the same lease and delay policy.
    Paused queues now keep the cleanup wake for a purged delivery whose callback
    loses ownership before settlement. The focused successor test checks that
-   the row is reclaimed at the original lease expiry with the queue still
-   paused and no delivery or DLQ effect. Native and RustFS results are pending.
+   the row is reclaimed after the original lease expiry with the queue still
+   paused and no delivery or DLQ effect. The target type-checked at `3e2c9dac4`.
+   Native and RustFS results are pending.
 2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
    At `d6d1b1664`, the standalone Ack drill passed three of four in-memory
    Quorum profiles. Materialized live transfer failed during initial catalog
@@ -686,15 +687,19 @@ failed baseline so each family drill can establish that it reached its fault.
    sequence and retry horizon. It reconstructs the original input and checks
    for a durable receipt before publishing external bytes. Qualify the
    same-identity response and conflicting-input refusal after a lost reply
-   and voter replacement.
+   and voter replacement. The focused envelope reconstruction test passed
+   at `d3d52fea6`.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a
    changed definition over pending work. The follow-up separates handler,
    definition and binding-removal refusals and reloads the original contract
-   from a fresh registry over the retained journal. Its runtime result is
-   pending. Kill an independent process during the exact pending step, verify
-   the provider receipt or generation fence,
+   from a fresh registry over the retained journal. It also leaves a provider
+   effect committed while the Workflow result is still pending. The successor
+   uses the same compensation key to read the provider receipt before
+   reporting completion. The key test passed in isolation. Run the two owner
+   cuts on both image modes, then kill an independent process during the exact
+   pending step and verify the provider receipt or generation fence,
    and exercise a supported deployment transition with the same durable work
    and stale-executor checks. Include undeploy/redeploy with pending queue,
    stream and cleanup obligations when qualifying the deployment contract.

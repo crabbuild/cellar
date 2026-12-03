@@ -26,6 +26,7 @@ fn application_with_sink(
     binding: Option<cellar::application::workflow::BindingSettings>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let worker_signals = signals.clone();
+    let compensation_provider = signals.compensation_provider;
     let workflow_signals = signals.clone();
     let sink = RaftClass::new("Sink", 1, [90; 32])?
         .initializer([91; 32], |_, _| Ok(()))?
@@ -54,6 +55,12 @@ fn application_with_sink(
         options.do_classes.push("Sink".into());
     }
     options.vars = vec![("SETTING".into(), "native".into())];
+    if compensation_provider {
+        options.blob_bindings.push((
+            contract::COMPENSATION_BINDING.into(),
+            contract::COMPENSATION_BUCKET.into(),
+        ));
+    }
     if let Some(settings) = binding {
         app = app.raft_workflow("Orders", code_digest, move |ctx, event, step| {
             Box::pin(workflow(ctx, event, step, workflow_signals.clone()))
@@ -611,7 +618,16 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
         Some(backend) => catalog_fault::Store::around(backend.open(None)?),
         None => catalog_fault::Store::default(),
     });
-    let signals = Arc::new(contract::Signals::default());
+    let compensation_provider = matches!(scenario, Scenario::Compensation(_));
+    let signals = Arc::new(contract::Signals {
+        compensation_provider,
+        ..Default::default()
+    });
+    let provider_root = compensation_provider.then(tempfile::tempdir).transpose()?;
+    let provider = provider_root
+        .as_ref()
+        .map(|root| cellar::bucket::Bucket::open_dev(&root.path().join("provider.sqlite")))
+        .transpose()?;
     let definition =
         matches!(scenario, Scenario::Compensation(_)).then(compensation::original_definition);
     let mut settings = cellar::application::workflow::BindingSettings {
@@ -642,6 +658,7 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     )
     .await?;
     fixture.configuration = Some(config);
+    fixture.blob_bucket = provider.clone();
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
     fixture.cell_limits.workflow.max_stream_bytes = 3 * 1024 * 1024;
@@ -691,7 +708,10 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 return Ok(());
             }
             if let Scenario::Compensation(cut) = scenario {
-                compensation::exercise(&mut cluster, &signals, group, cut).await?;
+                let provider = provider
+                    .as_ref()
+                    .context("Workflow compensation provider")?;
+                compensation::exercise(&mut cluster, &signals, group, cut, provider).await?;
                 return Ok(());
             }
             if matches!(scenario, Scenario::Status) {
@@ -973,6 +993,12 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     if work.is_err() || closed.is_err() {
         for root in std::mem::take(&mut cluster.roots) {
             eprintln!("retained Workflow disk: {}", root.keep().display());
+        }
+        if let Some(root) = provider_root {
+            eprintln!(
+                "retained Workflow compensation provider: {}",
+                root.keep().display()
+            );
         }
     }
     if let Some(http) = http {

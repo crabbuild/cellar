@@ -2,6 +2,8 @@
 
 //! The committed compensation prefix survives restart and leader transfer.
 use super::*;
+use cellar::bucket::{BlobConditions, BlobRange, BlobRead, Bucket};
+use futures_util::TryStreamExt as _;
 
 const INSTANCE: &str = "cancel-restart";
 const DEFINITION_VERSION: &str = "cancel-restart-v1";
@@ -55,7 +57,10 @@ async fn qualify_redeployment(
     ensure!(cluster.fixtures.len() == proposals.len());
     let class = cellar::deploy::workflow_class(contract::SCRIPT);
     for (slot, (change, digest, definition)) in proposals.into_iter().enumerate() {
-        let probes = Arc::new(contract::Signals::default());
+        let probes = Arc::new(contract::Signals {
+            compensation_provider: signals.compensation_provider,
+            ..Default::default()
+        });
         let mut candidate = cluster.fixtures[slot].clone();
         let assigned = &candidate.additional_namespaces[0].namespace;
         let binding = definition.map(
@@ -230,11 +235,36 @@ async fn transfer_owner(
     Ok(())
 }
 
+async fn provider_receipt(
+    provider: &Bucket,
+    identity: &str,
+) -> Result<(String, Option<String>, i64)> {
+    let key = format!("blob/{}/{identity}", contract::COMPENSATION_BUCKET);
+    let BlobRead::Hit(receipt) = provider
+        .get_blob(&key, BlobRange::Whole, &BlobConditions::default())
+        .await?
+    else {
+        anyhow::bail!("provider has no receipt for the held compensation");
+    };
+    let bytes = receipt
+        .body
+        .try_concat()
+        .await
+        .map_err(anyhow::Error::msg)?;
+    ensure!(bytes == b"undo-reserve");
+    Ok((
+        receipt.meta.etag.context("compensation receipt ETag")?,
+        receipt.meta.version,
+        receipt.meta.uploaded_ms,
+    ))
+}
+
 pub(super) async fn exercise(
     cluster: &mut ManagedCluster,
     signals: &Arc<contract::Signals>,
     group: GroupHistory,
     cut: Cut,
+    provider: &Bucket,
 ) -> Result<()> {
     call(cluster, "create", INSTANCE).await?;
     state(cluster, INSTANCE, "waiting").await?;
@@ -257,6 +287,17 @@ pub(super) async fn exercise(
     ];
     ensure!(signals.v2_rollback.lock().unwrap().as_slice() == first);
     ensure!(sink_effects(cluster, 149).await? == json!(["undo-charge"]));
+    let receipts = signals.provider_receipts.lock().unwrap().clone();
+    ensure!(receipts.len() == 1 && receipts[0].1);
+    let effect_id = &receipts[0].0;
+    let activity_key = signals
+        .reserve_activity_key
+        .lock()
+        .unwrap()
+        .clone()
+        .context("reserve activity key")?;
+    ensure!(&activity_key != effect_id);
+    let original_receipt = provider_receipt(provider, effect_id).await?;
     let pending = history_snapshot(cluster).await?;
     let prefix = pending["events"].as_array().context("pending history")?;
     let definition = original_definition();
@@ -364,6 +405,12 @@ pub(super) async fn exercise(
     let mut expected = first.to_vec();
     expected.push(("reserve".into(), 1));
     ensure!(signals.v2_rollback.lock().unwrap().as_slice() == expected);
+    ensure!(
+        signals.provider_receipts.lock().unwrap().as_slice()
+            == [(effect_id.clone(), true), (effect_id.clone(), false)],
+        "the successor did not reconcile the first owner's exact provider operation"
+    );
+    ensure!(provider_receipt(provider, effect_id).await? == original_receipt);
     ensure!(sink_effects(cluster, 150).await? == json!(["undo-charge"]));
     ensure!(
         history_snapshot(cluster).await? == pending,
@@ -377,6 +424,7 @@ pub(super) async fn exercise(
         "{final_status}"
     );
     ensure!(sink_effects(cluster, 151).await? == json!(["undo-charge", "undo-reserve"]));
+    ensure!(provider_receipt(provider, effect_id).await? == original_receipt);
     let terminal = history_snapshot(cluster).await?;
     let events = terminal["events"].as_array().context("terminal history")?;
     ensure!(

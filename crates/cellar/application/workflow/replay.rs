@@ -234,6 +234,20 @@ pub struct Step(pub(super) Arc<Shared>);
 pub use self::Step as Steps;
 
 impl Step {
+    /// Derive a provider idempotency key from an activity's callback attempt.
+    ///
+    /// The key stays stable through retries and owner changes in the same
+    /// Workflow generation. Another occurrence or generation gets its own
+    /// key. Provider-side reconciliation, retention and fencing remain
+    /// separate requirements.
+    pub fn idempotency_key(&self, attempt: &Attempt) -> String {
+        super::steps::idempotency_key(
+            &self.0.generation,
+            attempt,
+            super::steps::EffectPhase::Forward,
+        )
+    }
+
     fn frame(
         &self,
         name: Vec<u16>,
