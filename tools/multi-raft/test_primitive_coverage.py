@@ -156,6 +156,19 @@ class CoverageTests(unittest.TestCase):
                 ordered.insert(kill + 2, {"kind": "parent-interrupted", "subjects": [parent]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
+            if (entry["id"], scenario, config["path"]) == ("kv-operator-revisions", "leader", "admin"):
+                revision = f"cg1:{'a' * 64}:2"
+                outcome = {"outcome": "committed", "result_sha256": "a" * 64,
+                           "state_sha256": "b" * 64, "error_code": None}
+                records.append({"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+                                "expected": outcome, "observed": outcome,
+                                "proof": config["minimum"], "duplicate_commits": 0})
+                ordered = observations["events"]
+                kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
+                ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [revision]})
+                ordered.append({"kind": "kv-revision-recovered", "subjects": [revision]})
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
             ledger = {**header, "records": records,
                       "payloads": [{"expected_sha256": cls.payload["sha256"], "restored": cls.payload}]
                       if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster")
@@ -935,6 +948,27 @@ class RunCheckTests(unittest.TestCase):
             check([lease], [seen, elected, delayed, recovered, complete])
         with self.assertRaisesRegex(coverage.CoverageError, "successor of the original source group"):
             check([submit, lease], [seen, elected, delayed, recovered, event("timer-recovered", "old")])
+
+    def test_kv_operator_replacement_requires_its_original_revision(self):
+        revision = f"cg1:{'a' * 64}:2"
+        record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+                  "expected": {"outcome": "committed"}}
+        events = [{"kind": kind, "subjects": subjects} for kind, subjects in (
+            ("kv-edit-reply-lost", [revision]), ("leader-killed", ["old"]),
+            ("retained-restart", ["joined"]), ("kv-revision-recovered", [revision]))]
+
+        def check():
+            coverage.check_kv_operator_replacement({"records": [record]}, {"events": events},
+                                                   {"id": "kv-operator-revisions"}, "leader", {"path": "admin"})
+
+        check()
+        events[-1]["subjects"] = [f"cg1:{'a' * 64}:3"]
+        with self.assertRaisesRegex(coverage.CoverageError, "original qualified revision"):
+            check()
+        events[-1]["subjects"] = [revision]
+        record["symbol"] = "cellar::sdk::kv::RevisionCondition"
+        with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
+            check()
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
         outcome = {"outcome": "interrupted", "checkpoints": 1, "state_sha256": coverage.sha(b"1")}

@@ -61,7 +61,9 @@ class PlanningTests(unittest.TestCase):
                 executions = runner.plan(self.inventory, [entry], ["retry"])
                 self.assertEqual(len(executions), 16)
                 for execution in executions:
-                    self.assertEqual(runner.voter_deployment(execution)["target"], "kv")
+                    deployment = runner.voter_deployment(execution)
+                    self.assertEqual(deployment["target"], "kv")
+                    self.assertEqual(deployment.get("operator_credentials", False), entry == "kv-operator-revisions")
                     self.assertEqual([cell["configuration"]["path"] for cell in execution["cells"]], paths)
 
     def test_execution_names_are_unique_and_fit_the_identity_pattern(self):
@@ -88,6 +90,8 @@ class PlanningTests(unittest.TestCase):
             self.assertEqual(execution["case"], "primitives_clock_discontinuities_and_timer_generations")
             self.assertEqual({c["configuration"]["path"] for c in execution["cells"]}, {"sdk", "native", "axum"})
             self.assertTrue(runner.voter_deployment(execution)["clock_control"])
+            self.assertEqual(runner.voter_deployment(execution).get("operator_credentials", False),
+                             execution["entry"] == "queue")
         retry, = runner.plan(runner.load_inventory(), entries=["sql-binding"], scenarios=["retry"])[:1]
         self.assertNotIn("clock_control", runner.voter_deployment(retry))
 

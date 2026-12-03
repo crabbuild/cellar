@@ -506,6 +506,7 @@ impl SqlBinding {
             Path::Native | Path::Axum => deployment
                 .client
                 .post(format!("{base}/{}/sql/{operation}", path.name())),
+            Path::Admin => anyhow::bail!("operator path cannot send a SQL binding request"),
         };
         Ok(request
             .bearer_auth(&deployment.token)
@@ -732,6 +733,7 @@ impl SqlBinding {
         let base = match path {
             Path::Sdk => &deployment.slots[slot].command,
             Path::Native | Path::Axum => &deployment.slots[slot].public,
+            Path::Admin => anyhow::bail!("operator path cannot run a SQL binding operation"),
         };
         let call = Call {
             path,
@@ -782,6 +784,7 @@ impl SqlBinding {
         let upstream = match path {
             Path::Sdk => &deployment.slots[slot].command,
             Path::Native | Path::Axum => &deployment.slots[slot].public,
+            Path::Admin => anyhow::bail!("operator path cannot run a SQL binding operation"),
         };
         let relay = Relay::start(address(upstream)?).await?;
         let identity = self.identity(index, deployment, "write")?;
@@ -880,6 +883,7 @@ impl SqlBinding {
         let base = match path {
             Path::Sdk => &deployment.slots[slot].command,
             Path::Native | Path::Axum => &deployment.slots[slot].public,
+            Path::Admin => anyhow::bail!("operator path cannot run a SQL binding operation"),
         };
         let observed = self
             .reconcile(deployment, base, &call)
@@ -1030,7 +1034,11 @@ impl FamilyDriver for SqlBinding {
     fn coverage(&self) -> Vec<(&'static str, Vec<Path>)> {
         OPERATIONS
             .iter()
-            .flat_map(|(_, symbols)| symbols.iter().map(|symbol| (*symbol, Path::ALL.to_vec())))
+            .flat_map(|(_, symbols)| {
+                symbols
+                    .iter()
+                    .map(|symbol| (*symbol, Path::APPLICATION.to_vec()))
+            })
             .collect()
     }
 
@@ -1042,7 +1050,7 @@ impl FamilyDriver for SqlBinding {
                 "unknown durability minimum {}",
                 self.minimum
             );
-            self.paths = Path::ALL
+            self.paths = Path::APPLICATION
                 .into_iter()
                 .map(|path| PathState {
                     path,

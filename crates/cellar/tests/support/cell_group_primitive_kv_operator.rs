@@ -1,0 +1,402 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Exercise authenticated KV conditional edits through managed replacement.
+
+use super::{
+    evidence::{Outcome, OutcomeKind},
+    primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record},
+    primitive_kv_identity,
+    primitive_relay::Relay,
+};
+use anyhow::{ensure, Context as _, Result};
+use base64::Engine as _;
+use cellar::sdk::kv::{EditExpiration, RevisionCondition};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+
+const PRIMARY: &str = "primitive/k0";
+const OTHER: &str = "primitive/k1";
+const KEY: &str = "case26/operator-revision";
+const CONDITION: &str = "cellar::sdk::kv::RevisionCondition";
+const VALIDATE: &str = "cellar::sdk::kv::RevisionCondition::validate";
+const EXPIRATION: &str = "cellar::sdk::kv::EditExpiration";
+const ORIGINAL: &str = "original";
+const COMMITTED: &str = "committed";
+
+#[derive(Default)]
+pub(super) struct KvOperator {
+    records: Vec<Record>,
+    initial: Option<Entry>,
+    committed: Option<Entry>,
+    edit: Option<Value>,
+}
+
+struct Entry {
+    state: Value,
+    revision: String,
+    number: u64,
+    history: String,
+}
+
+impl Entry {
+    fn new(state: Value, text: &str, expiration: Option<u64>) -> Result<Self> {
+        ensure!(
+            state["found"] == true
+                && state["value"] == json!(text.as_bytes())
+                && state["tag"] == "text"
+                && state["metadata"] == metadata(text)
+                && state["expiration"] == json!(expiration),
+            "unexpected persisted operator value, metadata or expiry: {state}"
+        );
+        let revision = state["revision"]
+            .as_str()
+            .context("KV revision")?
+            .to_owned();
+        RevisionCondition {
+            revision: Some(revision.clone()),
+        }
+        .validate()?;
+        let (history, number) = revision
+            .strip_prefix("cg1:")
+            .and_then(|rest| rest.split_once(':'))
+            .context("operator revision has no shared-group history")?;
+        let (number, history) = (number.parse()?, history.to_owned());
+        Ok(Self {
+            state,
+            revision,
+            number,
+            history,
+        })
+    }
+
+    fn expiry(&self) -> Result<u64> {
+        self.state["expiration"]
+            .as_u64()
+            .context("initial absolute KV expiry")
+    }
+}
+
+fn metadata(text: &str) -> String {
+    json!({"phase":text}).to_string()
+}
+
+fn edit(revision: Option<&str>, text: &str, expiration: EditExpiration) -> Value {
+    json!({
+        "op":"edit", "key": KEY,
+        "condition": RevisionCondition { revision: revision.map(str::to_owned) },
+        "expiration_mode": expiration,
+        "value": base64::engine::general_purpose::STANDARD.encode(text),
+        "metadata":metadata(text), "tag":"text",
+    })
+}
+
+async fn call(
+    deployment: &Deployment,
+    slot: usize,
+    namespace: &str,
+    body: &Value,
+) -> Result<Value> {
+    deployment
+        .operator()?
+        .call(
+            deployment,
+            slot,
+            &cellar::engine_api::kv_cell_scope(namespace, 0),
+            &format!("{namespace}/0"),
+            body,
+        )
+        .await
+}
+
+fn inspect() -> Value {
+    json!({"op":"get","key":KEY})
+}
+
+fn applied() -> Value {
+    json!({"ok":true,"conflict":false})
+}
+
+fn conflict() -> Value {
+    json!({"ok":false,"conflict":true})
+}
+
+async fn refusal(deployment: &Deployment, slot: usize, condition: Option<&str>) -> Result<()> {
+    let result = call(
+        deployment,
+        slot,
+        PRIMARY,
+        &edit(condition, "refused", EditExpiration::Never),
+    )
+    .await?;
+    ensure!(
+        result == conflict(),
+        "KV condition changed retained data: {result}"
+    );
+    Ok(())
+}
+
+impl KvOperator {
+    fn committed_record(
+        &mut self,
+        deployment: &Deployment,
+        symbol: &'static str,
+        entry: &Entry,
+    ) -> Result<()> {
+        let state = serde_json::to_vec(&entry.state)?;
+        let result = serde_json::to_vec(&applied())?;
+        let outcome = Outcome::new(OutcomeKind::Committed, &result, &state, None);
+        self.records.push(Record {
+            symbol,
+            identity: entry.revision.clone(),
+            expected: outcome.clone(),
+            observed: outcome,
+            proof: deployment.configuration.minimum.clone(),
+            duplicate_commits: 0,
+        });
+        Ok(())
+    }
+
+    async fn baseline(&mut self, deployment: &Deployment) -> Result<()> {
+        let expiry = u64::try_from(cellar::asyncrt::wall_ms())? + 1_200_000;
+        let create = edit(
+            None,
+            ORIGINAL,
+            EditExpiration::At {
+                timestamp_ms: expiry,
+            },
+        );
+        ensure!(
+            call(deployment, 0, PRIMARY, &inspect()).await?
+                == json!({"found":false,"revision":null})
+        );
+        ensure!(call(deployment, 0, PRIMARY, &create).await? == applied());
+        let before = Entry::new(
+            call(deployment, 1, PRIMARY, &inspect()).await?,
+            ORIGINAL,
+            Some(expiry),
+        )?;
+        refusal(deployment, 1, None).await?;
+        let foreign = if deployment.configuration.occupancy == 2 {
+            ensure!(call(deployment, 0, OTHER, &create).await? == applied());
+            let other = Entry::new(
+                call(deployment, 1, OTHER, &inspect()).await?,
+                ORIGINAL,
+                Some(expiry),
+            )?;
+            ensure!(
+                other.history != before.history && other.number == before.number,
+                "foreign cell control must expose the same sequence in a different history"
+            );
+            other.revision
+        } else {
+            let digest = if before.history == "01".repeat(32) {
+                "02"
+            } else {
+                "01"
+            };
+            format!("cg1:{}:{}", digest.repeat(32), before.number)
+        };
+        refusal(deployment, 1, Some(&foreign)).await?;
+        let decimal = before.number.to_string();
+        refusal(deployment, 1, Some(&decimal)).await?;
+        let malformed = RevisionCondition {
+            revision: Some(format!("0{decimal}")),
+        };
+        ensure!(malformed.validate().is_err());
+        let request = edit(
+            malformed.revision.as_deref(),
+            "refused",
+            EditExpiration::Never,
+        );
+        let operator = deployment.operator()?;
+        let (status, reply) = operator
+            .wire(
+                deployment,
+                1,
+                operator.address(1)?,
+                &cellar::engine_api::kv_cell_scope(PRIMARY, 0),
+                "primitive/k0/0",
+                &request,
+            )
+            .await?;
+        ensure!(
+            status == 400
+                && reply["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("KV_ERROR")),
+            "malformed revision lost its public validation error: {status} {reply}"
+        );
+        let unchanged = call(deployment, 2, PRIMARY, &inspect()).await?;
+        ensure!(
+            unchanged == before.state,
+            "a refused edit changed KV state: {unchanged}"
+        );
+        self.committed_record(deployment, CONDITION, &before)?;
+        self.records.push(Record {
+            symbol: VALIDATE,
+            identity: format!("invalid/{decimal}"),
+            expected: Outcome::new(
+                OutcomeKind::Refused,
+                b"",
+                &serde_json::to_vec(&before.state)?,
+                Some("KV_ERROR"),
+            ),
+            observed: Outcome::new(
+                OutcomeKind::Refused,
+                b"",
+                &serde_json::to_vec(&unchanged)?,
+                Some("KV_ERROR"),
+            ),
+            proof: "none".into(),
+            duplicate_commits: 0,
+        });
+        self.initial = Some(before);
+        Ok(())
+    }
+
+    async fn cut(
+        &mut self,
+        deployment: &Deployment,
+        leader: usize,
+        faults: &mut Faults,
+    ) -> Result<()> {
+        let before = self.initial.as_ref().context("operator baseline")?;
+        let request = edit(Some(&before.revision), COMMITTED, EditExpiration::Preserve);
+        let operator = deployment.operator()?;
+        let relay = Relay::start(operator.address(leader)?.parse()?).await?;
+        relay.arm();
+        let lost = operator
+            .wire(
+                deployment,
+                leader,
+                &relay.address().to_string(),
+                &cellar::engine_api::kv_cell_scope(PRIMARY, 0),
+                "primitive/k0/0",
+                &request,
+            )
+            .await;
+        ensure!(
+            lost.is_err(),
+            "operator caller received the successful reply"
+        );
+        relay.settled(1)?;
+        let observed = call(deployment, (leader + 1) % 3, PRIMARY, &inspect()).await?;
+        let after = Entry::new(observed, COMMITTED, Some(before.expiry()?))?;
+        ensure!(
+            after.history == before.history && after.number == before.number + 1,
+            "lost operator reply did not leave exactly one conditional edit"
+        );
+        faults.push(Path::Admin, "kv-edit-reply-lost", &after.revision);
+        self.committed_record(deployment, EXPIRATION, &after)?;
+        self.committed = Some(after);
+        self.edit = Some(request);
+        Ok(())
+    }
+
+    async fn after_restart(
+        &mut self,
+        deployment: &Deployment,
+        joined: usize,
+        faults: &mut Faults,
+    ) -> Result<()> {
+        let committed = self.committed.as_ref().context("lost conditional edit")?;
+        let request = self.edit.as_ref().context("original conditional request")?;
+        let retained = call(deployment, joined, PRIMARY, &inspect()).await?;
+        ensure!(
+            retained == committed.state,
+            "retained voter did not preserve the original revision"
+        );
+        ensure!(
+            call(deployment, joined, PRIMARY, request).await? == conflict(),
+            "an old revision applied a second operator edit"
+        );
+        ensure!(call(deployment, 0, PRIMARY, &inspect()).await? == committed.state);
+        faults.push(Path::Admin, "kv-revision-recovered", &committed.revision);
+        let clear = edit(
+            Some(&committed.revision),
+            "unexpiring",
+            EditExpiration::Never,
+        );
+        ensure!(call(deployment, joined, PRIMARY, &clear).await? == applied());
+        let cleared = Entry::new(
+            call(deployment, 1, PRIMARY, &inspect()).await?,
+            "unexpiring",
+            None,
+        )?;
+        ensure!(cleared.history == committed.history && cleared.number == committed.number + 1);
+        self.committed_record(deployment, EXPIRATION, &cleared)
+    }
+}
+
+impl FamilyDriver for KvOperator {
+    fn entries(&self) -> &'static [&'static str] {
+        &["kv-operator-revisions"]
+    }
+
+    fn coverage(&self) -> Vec<(&'static str, Vec<Path>)> {
+        [CONDITION, VALIDATE, EXPIRATION]
+            .into_iter()
+            .map(|symbol| (symbol, vec![Path::Admin]))
+            .collect()
+    }
+
+    fn prepare<'a>(&'a mut self, deployment: &'a Deployment) -> BoxFuture<'a, Result<()>> {
+        Box::pin(primitive_kv_identity::prepare(deployment))
+    }
+
+    fn phase<'a>(
+        &'a mut self,
+        phase: Phase,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match phase {
+                Phase::Baseline => self.baseline(deployment).await,
+                Phase::LoseReplies {
+                    leader: Some(leader),
+                } => self.cut(deployment, leader, faults).await,
+                Phase::Minority { survivor } => {
+                    let operator = deployment.operator()?;
+                    let committed = self
+                        .committed
+                        .as_ref()
+                        .context("lost edit before minority")?;
+                    let proposed =
+                        edit(Some(&committed.revision), "minority", EditExpiration::Never);
+                    let scope = cellar::engine_api::kv_cell_scope(PRIMARY, 0);
+                    for request in [inspect(), proposed] {
+                        let (status, result) = operator
+                            .wire(
+                                deployment,
+                                survivor,
+                                operator.address(survivor)?,
+                                &scope,
+                                "primitive/k0/0",
+                                &request,
+                            )
+                            .await?;
+                        ensure!(
+                            status == 503 && result["outcome"] == "unknown",
+                            "operator {} did not refuse without a quorum: {status} {result}",
+                            request["op"]
+                        );
+                    }
+                    Ok(())
+                }
+                Phase::Reconcile {
+                    joined: Some(joined),
+                } => self.after_restart(deployment, joined, faults).await,
+                _ => anyhow::bail!("operator revision driver requires the managed leader scenario"),
+            }
+        })
+    }
+
+    fn records(&mut self, path: Path) -> Result<Vec<Record>> {
+        ensure!(
+            path == Path::Admin,
+            "KV revisions require the operator path"
+        );
+        Ok(std::mem::take(&mut self.records))
+    }
+}

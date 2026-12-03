@@ -4,17 +4,13 @@
 
 use super::{backlog, count, deliveries_on, DeliveredBatch, Operation, Queue};
 use crate::{
-    evidence::{OutcomeKind, Plan, Platform, SECRETS_ENV},
+    evidence::{OutcomeKind, Plan, Platform},
     primitive_driver::{Deployment, Faults, Path, Slot},
     primitive_lab::{observe_clock, shift_clock, Action, Lab},
     primitive_leader::{select_leader, view},
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::Engine as _;
-use cellar::{
-    bucket::{Bucket, StaticCredentials},
-    peer_auth::{self, PeerAuth},
-};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -23,71 +19,21 @@ const QUEUE: &str = "primitive-q0";
 const LEASE_BODY: &str = "clock-lease";
 const DELAY_SECONDS: u32 = 45;
 
-struct Inspector {
-    auth: PeerAuth,
-}
-
-impl Inspector {
-    #[allow(clippy::disallowed_methods)] // Only the runner can open its private credential files.
-    async fn open(plan: &Plan) -> Result<Self> {
-        let secrets = std::env::var_os(SECRETS_ENV).context("primitive secrets directory")?;
-        let secret = |name| -> Result<String> {
-            let path = std::path::Path::new(&secrets).join(name);
-            Ok(std::fs::read_to_string(path)?.trim().into())
-        };
-        let bucket = Bucket::open(
-            &format!("s3://{}/{}/node", plan.rustfs.bucket, plan.rustfs.prefix),
-            Some(&plan.rustfs.endpoint),
-            "us-east-1",
-            Some(StaticCredentials {
-                access_key_id: secret("rustfs-access")?,
-                secret_access_key: secret("rustfs-secret")?,
-                session_token: None,
-            }),
-            None,
-        )?;
-        Ok(Self {
-            auth: PeerAuth::new(
-                peer_auth::load_existing(&bucket).await?,
-                "primitive-queue-clock",
-            )?,
-        })
-    }
-
-    async fn peek(&self, deployment: &Deployment, plan: &Plan, slot: &Slot) -> Result<Vec<Value>> {
-        let target = plan
-            .slots
-            .iter()
-            .find(|voter| voter.slot as usize == slot.index)
-            .context("missing Queue operator voter")?;
-        let path = format!(
-            "/runtime/{}?name={QUEUE}",
-            cellar::engine_api::queue_cell_scope(QUEUE)
-        );
-        let payload = br#"{"op":"peek","limit":8}"#;
-        let request = deployment
-            .client
-            .post(format!("http://{}{path}", target.endpoints.peer))
-            .body(payload.to_vec());
-        let node = format!("primitive-{}", slot.index);
-        let reply = self
-            .auth
-            .sign(request, "POST", &path, payload, &node)?
-            .send()
-            .await?;
-        let status = reply.status();
-        ensure!(
-            status == 200,
-            "Queue peek through slot {}: {status}",
-            slot.index
-        );
-        peer_auth::validate_response(reply.headers())?;
-        let body: Value = reply.json().await?;
-        Ok(body["result"]["messages"]
-            .as_array()
-            .context("Queue peek result")?
-            .clone())
-    }
+async fn peek(deployment: &Deployment, slot: &Slot) -> Result<Vec<Value>> {
+    let body = deployment
+        .operator()?
+        .call(
+            deployment,
+            slot.index,
+            &cellar::engine_api::queue_cell_scope(QUEUE),
+            QUEUE,
+            &json!({"op":"peek","limit":8}),
+        )
+        .await?;
+    Ok(body["messages"]
+        .as_array()
+        .context("Queue peek result")?
+        .clone())
 }
 
 fn row<'a>(rows: &'a [Value], body: &str) -> Result<&'a Value> {
@@ -238,11 +184,10 @@ pub(super) async fn exercise(
         anyhow::bail!("Queue clocks need exactly three voters");
     };
     let mut lab = Lab::open(plan)?;
-    let inspector = Inspector::open(plan).await?;
     let initial = select_leader(deployment, &[0, 1, 2], GROUP, old.index).await?;
     shift_clock(deployment, &mut lab, faults, old, 0, 120).await?;
     shift_clock(deployment, &mut lab, faults, successor, 0, -120).await?;
-    for path in Path::ALL {
+    for path in Path::APPLICATION {
         send(
             deployment,
             old.index,
@@ -255,7 +200,7 @@ pub(super) async fn exercise(
     send(deployment, old.index, Path::Sdk, LEASE_BODY, None).await?;
     let original = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let rows = inspector.peek(deployment, plan, follower).await?;
+            let rows = peek(deployment, follower).await?;
             let lease = row(&rows, LEASE_BODY)?;
             if lease["lease"]["active"] == true {
                 let identity = lease["id"].as_str().context("original message ID")?;
@@ -272,7 +217,7 @@ pub(super) async fn exercise(
     let identity = lease["id"].as_str().context("original lease identity")?;
     let expires = epoch(&lease["lease"]["expiresAt"], "absolute lease expiry")?;
     ensure!(lease["lease"]["generation"] == 1 && lease["deliveryAttempts"] == 1);
-    let delayed = Path::ALL
+    let delayed = Path::APPLICATION
         .map(|path| Delayed::from_row(path, &original))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
@@ -292,7 +237,7 @@ pub(super) async fn exercise(
     faults.physical("clock-leader-changed", &[old, successor]);
     lab.action(Action::Resume, follower.index as u64).await?;
     faults.physical("process-resumed", &[follower]);
-    let retained = inspector.peek(deployment, plan, old).await?;
+    let retained = peek(deployment, old).await?;
     let current = row(&retained, LEASE_BODY)?;
     ensure!(
         current["id"] == identity && current["lease"] == lease["lease"],
@@ -344,7 +289,7 @@ pub(super) async fn exercise(
     .await
     .context("Queue lease and delayed work did not recover without traffic")??;
 
-    let active = inspector.peek(deployment, plan, follower).await?;
+    let active = peek(deployment, follower).await?;
     let renewed = row(&active, LEASE_BODY)?;
     ensure!(
         renewed["id"] == identity

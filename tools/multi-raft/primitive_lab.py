@@ -423,6 +423,11 @@ class Development:
         secret.mkdir()
         (secret / "token").write_text(self.secrets["token"] + "\n")
         (secret / "token").chmod(0o600)
+        if self.deployment.get("operator_credentials"):
+            for key in ("access", "secret"):
+                fd = os.open(secret / f"rustfs-{key}", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(self.secrets[key] + "\n")
         environment = {"PATH": os.environ.get("PATH", ""), "RUST_BACKTRACE": "1",
                        "CELLAR_PRIMITIVE_PLAN": str(report / "executions" / ident / "plan.json"),
                        "CELLAR_PRIMITIVE_REPORT": str(report), "CELLAR_PRIMITIVE_SECRETS": str(secret)}

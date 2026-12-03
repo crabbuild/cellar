@@ -169,11 +169,12 @@ impl Baseline<'_> {
                 )
                 .await?,
             ),
+            Path::Admin => anyhow::bail!("operator path cannot run a KV binding request"),
         };
         reply.with_context(|| {
             let command = match self.path {
                 Path::Sdk => Command::id(self.client, self.next),
-                Path::Native | Path::Axum => format!("slot {}", slot.index),
+                Path::Native | Path::Axum | Path::Admin => format!("slot {}", slot.index),
             };
             format!(
                 "{} KV {} (operation {}, read type {}, {command})",
@@ -237,6 +238,7 @@ impl Baseline<'_> {
         let identity = match self.path {
             Path::Sdk => Command::id(self.client, self.next),
             Path::Native | Path::Axum => format!("{}/{name}/{}", self.path.name(), self.next),
+            Path::Admin => anyhow::bail!("operator path cannot record a KV binding request"),
         };
         let expected = outcome(kind, expected_reply, expected_state)?;
         let observed = outcome(kind, reply, state)?;
@@ -533,7 +535,7 @@ impl FamilyDriver for KvBinding {
         OPERATIONS
             .iter()
             .flat_map(|(_, symbols)| symbols.iter())
-            .map(|&symbol| (symbol, Path::ALL.to_vec()))
+            .map(|&symbol| (symbol, Path::APPLICATION.to_vec()))
             .collect()
     }
 
@@ -550,7 +552,7 @@ impl FamilyDriver for KvBinding {
         Box::pin(async move {
             match phase {
                 Phase::Baseline => {
-                    for (slot, path) in Path::ALL.into_iter().enumerate() {
+                    for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
                         let mut baseline = Baseline {
                             deployment,
                             path,

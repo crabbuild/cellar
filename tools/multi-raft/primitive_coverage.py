@@ -560,6 +560,22 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
             "SQL owner loss must fall between the child's commit and the same parent interruption")
 
 
+def check_kv_operator_replacement(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["path"]) != ("kv-operator-revisions", "leader", "admin"):
+        return
+    expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart", "kv-revision-recovered"]
+    events = [event for event in observations["events"] if event["kind"] in expected]
+    require([event["kind"] for event in events] == expected, "Missing or unordered KV operator replacement evidence")
+    revision = events[0]["subjects"]
+    require(len(revision) == 1 and re.fullmatch(r"cg1:[0-9a-f]{64}:[1-9][0-9]*", revision[0])
+            and revision == events[-1]["subjects"],
+            "KV operator replacement must recover the original qualified revision")
+    records = [row for row in ledger["records"] if row["identity"] == revision[0]]
+    require(len(records) == 1 and records[0]["symbol"] == "cellar::sdk::kv::EditExpiration"
+            and records[0]["expected"]["outcome"] == "committed",
+            "Retained KV revision lacks a committed edit in its original ledger")
+
+
 def check_queue_groups(observations, entry, scenario, config):
     if entry["id"] != "queue" or scenario not in {"retry", "clock"} or config["backend"] != "cell-group-raft":
         return
@@ -665,6 +681,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_held_sql_child(ledger, observations, entry, scenario, config)
+        check_kv_operator_replacement(ledger, observations, entry, scenario, config)
         check_queue_groups(observations, entry, scenario, config)
         check_queue_clock(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
@@ -812,6 +829,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_held_sql_child(ledger, observations, entry, scenario, config)
+    check_kv_operator_replacement(ledger, observations, entry, scenario, config)
     check_queue_groups(observations, entry, scenario, config)
     check_queue_clock(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
