@@ -37,7 +37,7 @@ impl DockerHistoryFence for NoDisasterAuthority {
     }
 }
 
-struct LostReply {
+pub(super) struct LostReply {
     backend: Arc<DockerBackend>,
     lose: AtomicBool,
     hide: AtomicBool,
@@ -45,6 +45,24 @@ struct LostReply {
     submissions: AtomicUsize,
     hidden_lookups: AtomicUsize,
     latest: Mutex<Option<ExecutionClaim>>,
+}
+
+impl LostReply {
+    pub(super) fn new(backend: Arc<DockerBackend>) -> Self {
+        Self {
+            backend,
+            lose: AtomicBool::new(false),
+            hide: AtomicBool::new(false),
+            original: Mutex::new(None),
+            submissions: AtomicUsize::new(0),
+            hidden_lookups: AtomicUsize::new(0),
+            latest: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn lose_next(&self) {
+        self.lose.store(true, Ordering::Release);
+    }
 }
 
 impl ExecutionControllerBackend for LostReply {
@@ -470,15 +488,7 @@ pub async fn qualify(outage: bool) -> Result<()> {
                 Arc::new(NoDisasterAuthority),
             )
             .await?;
-            let fault = Arc::new(LostReply {
-                backend: backend.clone(),
-                lose: AtomicBool::new(false),
-                hide: AtomicBool::new(false),
-                original: Mutex::new(None),
-                submissions: AtomicUsize::new(0),
-                hidden_lookups: AtomicUsize::new(0),
-                latest: Mutex::new(None),
-            });
+            let fault = Arc::new(LostReply::new(backend.clone()));
             let controller = ExecutionController::create(
                 domain.clone(),
                 ExecutionControllerOptions {

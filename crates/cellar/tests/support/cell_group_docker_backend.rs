@@ -2,6 +2,7 @@
 
 //! Physical backend restart/fence checks using trusted host metadata. The
 //! separate public-driver cases establish the actual Raft source admission.
+use super::docker_execution::LostReply;
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
@@ -293,16 +294,17 @@ const OWNER_CHECKPOINT: &str = "owner-kill-ready.json";
 #[derive(Deserialize, Serialize)]
 struct OwnerCheckpoint {
     controller_id: [u8; 16],
-    claim: ExecutionClaim,
-    operation: ExecutionOperation,
+    original: ExecutionPendingOperation,
     command: Vec<u8>,
-    reply: Reply,
+    resource: String,
+    reply: Vec<u8>,
 }
 
 async fn hold_docker_owner(root: &Path) -> Result<()> {
     let options = physical_options(root)?;
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     let backend = DockerBackend::create(domain.clone(), options, Arc::new(RefuseHistory)).await?;
+    let fault = Arc::new(LostReply::new(backend.clone()));
     let controller = ExecutionController::create(
         domain.clone(),
         ExecutionControllerOptions {
@@ -311,7 +313,7 @@ async fn hold_docker_owner(root: &Path) -> Result<()> {
             backend: backend.identity(),
             limits: ExecutionControllerLimits::default(),
         },
-        backend.clone(),
+        fault.clone(),
         [33; 32],
     )
     .await?;
@@ -334,14 +336,43 @@ async fn hold_docker_owner(root: &Path) -> Result<()> {
         json!({"options":{"cmd":["/bin/sh","-c","printf x >> /workspace/once; printf original"]},"max_bytes":4096}),
     )?;
     let request = operation(&domain, 2, ExecutionOperationKind::Execute, &command).await?;
-    let reply = result(&controller, &current, request.clone(), command.clone()).await?;
-    ensure!(reply.value["exit_code"] == 0 && reply.resource_id == resource);
+    fault.lose_next();
+    let lost = controller
+        .execute(current.clone(), request.clone(), command.clone())
+        .await
+        .err()
+        .context("the original provider reply reached the controller")?;
+    ensure!(
+        lost.downcast_ref::<ExecutionControllerFailure>()
+            == Some(&ExecutionControllerFailure::UnknownOperation)
+    );
+    let original = ExecutionPendingOperation {
+        claim: current.clone(),
+        operation: request,
+    };
+    ensure!(
+        controller.pending(current.clone()).await? == [original.clone()],
+        "the controller lost the original operation debt"
+    );
+    let Some(ExecutionOutcome::Completed(reply)) = backend
+        .clone()
+        .reconcile(current.clone(), original.clone())
+        .await?
+    else {
+        anyhow::bail!("the provider did not retain the original completion");
+    };
+    let completed: Reply = serde_json::from_slice(&reply)?;
+    ensure!(
+        completed.value["exit_code"] == 0
+            && completed.value["stdout"] == STANDARD.encode("original")
+            && completed.resource_id == resource
+    );
     ensure!(read(&controller, &domain, &current, 3, "/workspace/once").await? == b"x");
     let prepared = serde_json::to_vec(&OwnerCheckpoint {
         controller_id: controller.options().controller_id,
-        claim: current,
-        operation: request,
+        original,
         command,
+        resource,
         reply,
     })?;
     let pending = root.join("owner-kill-ready.pending");
@@ -400,7 +431,7 @@ pub async fn qualify_owner_kill() -> Result<()> {
         .and_then(std::convert::identity);
         let ready = async {
             let checkpoint = ready?;
-            let running = process_state(&domain, &options, &checkpoint.reply.resource_id).await?;
+            let running = process_state(&domain, &options, &checkpoint.resource).await?;
             ensure!(
                 running["Running"] == true && running["Pid"].as_u64().is_some_and(|pid| pid > 0)
             );
@@ -425,7 +456,7 @@ pub async fn qualify_owner_kill() -> Result<()> {
                     "Docker owner did not exit by SIGKILL: {status}"
                 );
             }
-            let orphan = process_state(&domain, &options, &checkpoint.reply.resource_id).await?;
+            let orphan = process_state(&domain, &options, &checkpoint.resource).await?;
             ensure!(
                 orphan["Running"] == true && orphan["Pid"] == pid,
                 "owner kill changed the retained Engine process"
@@ -437,7 +468,7 @@ pub async fn qualify_owner_kill() -> Result<()> {
             DockerBackend::open(domain.clone(), options.clone(), Arc::new(RefuseHistory)).await?;
         let reconciled = async {
             let checkpoint = ready?;
-            let joined = process_state(&domain, &options, &checkpoint.reply.resource_id).await?;
+            let joined = process_state(&domain, &options, &checkpoint.resource).await?;
             ensure!(
                 joined["Running"] == false && joined["Pid"] == 0,
                 "reopen left the orphan alive: {joined}"
@@ -454,22 +485,29 @@ pub async fn qualify_owner_kill() -> Result<()> {
             )
             .await?;
             let observed = async {
-                let replay = result(
-                    &controller,
-                    &checkpoint.claim,
-                    checkpoint.operation,
-                    checkpoint.command,
-                )
-                .await?;
                 ensure!(
-                    replay.value == checkpoint.reply.value
-                        && replay.resource_id == checkpoint.reply.resource_id
+                    controller
+                        .pending(checkpoint.original.claim.clone())
+                        .await?
+                        .is_empty(),
+                    "controller reopen left the original receipt unsettled"
+                );
+                let replay = controller
+                    .execute(
+                        checkpoint.original.claim.clone(),
+                        checkpoint.original.operation,
+                        checkpoint.command,
+                    )
+                    .await?;
+                ensure!(
+                    replay == ExecutionOutcome::Completed(checkpoint.reply),
+                    "controller reopen changed the original provider receipt"
                 );
                 ensure!(
                     read(
                         &controller,
                         &domain,
-                        &checkpoint.claim,
+                        &checkpoint.original.claim,
                         4,
                         "/workspace/once"
                     )
