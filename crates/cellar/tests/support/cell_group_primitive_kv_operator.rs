@@ -10,6 +10,7 @@ use super::{
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::Engine as _;
+use cellar::management::EditIdentity;
 use cellar::sdk::kv::{EditExpiration, RevisionCondition};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -287,6 +288,16 @@ impl KvOperator {
         let expected = external_value();
         let mut request = edit(Some(&before.revision), COMMITTED, EditExpiration::Preserve);
         request["value"] = json!(base64::engine::general_purpose::STANDARD.encode(&expected));
+        let identity = EditIdentity {
+            history: hex::decode(&before.history)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid KV history size"))?,
+            client: [229; 12],
+            sequence: 1,
+            retry_until_ms: u64::try_from(cellar::asyncrt::wall_ms())? + 590_000,
+        };
+        request["op"] = json!("edit-identified");
+        request["request_identity"] = serde_json::to_value(identity)?;
         let operator = deployment.operator()?;
         let relay = Relay::start(operator.address(leader)?.parse()?).await?;
         relay.arm();
@@ -337,10 +348,38 @@ impl KvOperator {
             "retained voter did not preserve the original revision and value"
         );
         ensure!(
-            call(deployment, joined, PRIMARY, request).await? == conflict(),
-            "an old revision applied a second operator edit"
+            call(deployment, joined, PRIMARY, request).await? == applied(),
+            "identified edit did not return the original success receipt"
         );
+        let mut changed = request.clone();
+        changed["metadata"] = json!(metadata("changed-input"));
+        let operator = deployment.operator()?;
+        let (status, reply) = operator
+            .wire(
+                deployment,
+                joined,
+                operator.address(joined)?,
+                &cellar::engine_api::kv_cell_scope(PRIMARY, 0),
+                "primitive/k0/0",
+                &changed,
+            )
+            .await?;
+        ensure!(
+            status == 409 && reply["error"] == "CommandConflict",
+            "an occupied signed edit identity accepted different input: {status} {reply}"
+        );
+        refusal(
+            deployment,
+            joined,
+            self.initial.as_ref().map(|entry| entry.revision.as_str()),
+        )
+        .await?;
         ensure!(call(deployment, 0, PRIMARY, &inspect()).await? == committed.state);
+        faults.push(
+            Path::Admin,
+            "kv-edit-receipt-replayed",
+            &retained.proof_identity(),
+        );
         faults.push(
             Path::Admin,
             "kv-revision-recovered",

@@ -678,7 +678,8 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
 def check_kv_operator_replacement(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["path"]) != ("kv-operator-revisions", "leader", "admin"):
         return
-    expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart", "kv-revision-recovered"]
+    expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart",
+                "kv-edit-receipt-replayed", "kv-revision-recovered"]
     events = [event for event in observations["events"] if event["kind"] in expected]
     require([event["kind"] for event in events] == expected, "Missing or unordered KV operator replacement evidence")
     cuts = [event["subjects"] for event in (events[0], events[-1])]
@@ -690,6 +691,7 @@ def check_kv_operator_replacement(ledger, observations, entry, scenario, config)
     expected_value = f"{KV_OPERATOR_VALUE_BYTES}/{sha(b'v' * KV_OPERATOR_VALUE_BYTES)}"
     require(original[1:] == recovered[1:] == [expected_value],
             "KV operator replacement must recover the expected external value bytes")
+    require(events[-2]["subjects"] == cuts[0], "KV operator replacement must replay the original receipt")
     records = [row for row in ledger["records"] if row["identity"] == revision]
     require(len(records) == 1 and records[0]["symbol"] == "cellar::sdk::kv::EditExpiration"
             and records[0]["expected"]["outcome"] == "committed",

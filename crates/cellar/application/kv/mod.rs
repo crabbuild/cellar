@@ -14,8 +14,8 @@ pub(crate) mod read;
 mod validation;
 mod wire;
 pub use options::{
-    EditExpiration, ListOptions, ListResult, ListedKey, PutIdentity, PutOptions, ReadType,
-    RevisionCondition,
+    EditExpiration, EditIdentity, ListOptions, ListResult, ListedKey, PutIdentity, PutOptions,
+    ReadType, RevisionCondition,
 };
 
 use super::storage::{SqlRow, SqlValue};
@@ -41,6 +41,7 @@ use std::sync::{
 pub(crate) const OPERATOR: &str = "__kvOperator";
 pub(crate) const PUT_IDENTIFIED: &str = "__kvPutIdentified";
 pub(crate) const PUT_IDENTITY_PREFIX: &[u8; 4] = b"KVI1";
+pub(crate) const EDIT_IDENTITY_PREFIX: &[u8; 4] = b"KVE1";
 
 #[derive(Clone, Debug)]
 pub struct Namespace {

@@ -660,10 +660,12 @@ See the [vacant target sequence design](unfinished-invocations.md#vacant-target-
    [constrained matrices](primitive-runner.md#constrained-kv-retry-and-retained-readback).
    Include cross-voter SQL bookmarks, rollback and history-qualified KV
    revisions. Carry absolute TTL and a rearmed value across clock rollback,
-   replacement and retained restart. The signed operator edit needs a
-   caller-stable request identity and exact receipt lookup bound to the cell
-   history and input, including the original external payload reference after
-   reply loss.
+   replacement and retained restart. The signed operator path has an opt-in
+   edit identity bound to the target history, client, sequence and retry
+   horizon. It reconstructs the original input and checks for a durable
+   receipt before publishing external bytes. Qualify the same-identity
+   response and conflicting-input refusal after a lost reply and voter
+   replacement.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a
@@ -928,8 +930,9 @@ durability minima.
   beyond the inline limit. The verifier requires its original revision,
   length and digest before the kill and after restart. The driver requires
   conflict on the original condition and checks the current condition with
-  expiry removal. The constrained run and the admin receipt-retry driver
-  remain open.
+  expiry removal. With an identified edit it also requires replay of the
+  original success and refusal of a changed input under that identity. The
+  constrained runtime gate remains open.
 - Qualification: runner increment 4.
 - Retire `codex/cg17-atomic-kv-expiry`, which main supersedes.
 

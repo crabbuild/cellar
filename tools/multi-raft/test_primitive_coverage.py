@@ -260,6 +260,7 @@ class CoverageTests(unittest.TestCase):
                 ordered = observations["events"]
                 kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
                 ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [cut]})
+                ordered.append({"kind": "kv-edit-receipt-replayed", "subjects": [cut]})
                 ordered.append({"kind": "kv-revision-recovered", "subjects": [cut]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
@@ -1167,7 +1168,8 @@ class RunCheckTests(unittest.TestCase):
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": subjects} for kind, subjects in (
             ("kv-edit-reply-lost", [cut]), ("leader-killed", ["old"]),
-            ("retained-restart", ["joined"]), ("kv-revision-recovered", [cut]))]
+            ("retained-restart", ["joined"]), ("kv-edit-receipt-replayed", [cut]),
+            ("kv-revision-recovered", [cut]))]
 
         def check():
             coverage.check_kv_operator_replacement({"records": [record]}, {"events": events},
@@ -1185,6 +1187,10 @@ class RunCheckTests(unittest.TestCase):
             check()
         events[0]["subjects"] = [cut]
         events[-1]["subjects"] = [cut]
+        events[-2]["subjects"] = [f"cg1:{'a' * 64}:3/{payload}"]
+        with self.assertRaisesRegex(coverage.CoverageError, "original receipt"):
+            check()
+        events[-2]["subjects"] = [cut]
         record["symbol"] = "cellar::sdk::kv::RevisionCondition"
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
             check()
