@@ -10,10 +10,12 @@ use crate::application::{
 };
 use crate::engine_api::RpcData;
 use crate::raft::completion::RuntimeError;
+use crate::raft::execution::binding_seal;
 use cellar_logic::{
     cell_group::CellId,
     consensus::{ClusterId, IncarnationId, NamespaceId, ProposalId},
 };
+use rand::RngCore;
 
 pub(super) struct BindingHost(pub std::sync::Weak<Handle>);
 
@@ -252,12 +254,77 @@ impl Host for BindingHost {
         })
     }
 
+    fn prove_prepare(
+        &self,
+        source: binding_seal::PrepareSource,
+        timeout: Duration,
+    ) -> HandlerFuture<bool> {
+        let owner = self.owner();
+        Box::pin(async move {
+            let owner = owner?;
+            let history = source.history()?;
+            let minimum = crate::storage::raft_binding_recovery::durability(source.minimum)?;
+            let cell = owner.handle.core.host.cell(history.clone())?;
+            cell.verify_binding_recovery_schema(source.schema)?;
+            let mut invocation = [0; 16];
+            crate::asyncrt::rng("binding-prepare-read").fill_bytes(&mut invocation);
+            let response = cell
+                .query_routed_admitted(
+                    CellQueryRequest {
+                        invocation: ProposalId::new(invocation)?,
+                        contract: binding_seal::prepare_query_contract(),
+                        input: serde_json::to_vec(&source.request)?,
+                        consistency: CellQueryConsistency::Linearizable,
+                    },
+                    CellRoutingLimits {
+                        timeout,
+                        max_attempts: 4,
+                    },
+                    CellQueryRouting::Automatic,
+                    super::super::QueryAdmission::BindingPrepare(minimum),
+                )?
+                .response()
+                .await?;
+            anyhow::ensure!(
+                response.observation().version.history == history,
+                super::super::CommandFailure::WrongIncarnation
+            );
+            match response.result() {
+                [1] => Ok(true),
+                [0] => Ok(false),
+                _ => anyhow::bail!(super::super::CommandFailure::CorruptState),
+            }
+        })
+    }
+
+    fn binding_target(
+        &self,
+        history: CellHistory,
+        schema: [u8; 32],
+        operation: binding_seal::TargetOperation,
+        timeout: Duration,
+    ) -> HandlerFuture<binding_seal::TargetReceipt> {
+        let owner = self.owner();
+        Box::pin(async move {
+            let owner = owner?;
+            owner
+                .handle
+                .core
+                .host
+                .cell(history)?
+                .binding_target(&owner.handle.core.transport, schema, operation, timeout)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    }
+
     fn retire(
         &self,
         pending: crate::storage::raft_binding_recovery::Pending,
         timeout: Duration,
     ) -> HandlerFuture<bool> {
         let owner = self.owner();
+        let host = Self(self.0.clone());
         Box::pin(async move {
             let owner = owner?;
             anyhow::ensure!(
@@ -330,14 +397,13 @@ impl Host for BindingHost {
                     return Err(error.into());
                 }
             }
-            target
-                .retire_binding(
-                    &owner.handle.core.transport,
-                    body.schema,
-                    retirement,
-                    remaining()?,
-                )
-                .await?;
+            host.binding_target(
+                history,
+                body.schema,
+                binding_seal::TargetOperation::Retire(retirement),
+                remaining()?,
+            )
+            .await?;
             Ok(false)
         })
     }

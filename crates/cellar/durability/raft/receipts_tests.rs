@@ -734,6 +734,17 @@ fn armed_binding_seals_resident_rows_at_full_client_receipt_and_page_capacity() 
         pressure.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DiskFull)
     );
+    assert!(observe_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        &limits,
+        2
+    )?);
+    assert!(matches!(
+        observe_binding_reservation(&connection, &target, changed_claim, &limits, 2),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
     let receipt_pages = |db: &Connection| {
         db.query_row(
             "SELECT sum(pgsize) FROM dbstat

@@ -13,6 +13,7 @@ pub enum CellRouteOperation {
     Command(CommandId),
     Receipt(CommandId),
     BindingRetirement(CommandId),
+    BindingReservation(CommandId),
     Enrollment(ProposalId),
     Query(ProposalId),
 }
@@ -366,7 +367,11 @@ impl CellRoutingSession {
         CellRoutingError {
             reason,
             ambiguous_command: match self.request.operation {
-                CellRouteOperation::Command(id) if self.submitted => Some(id),
+                CellRouteOperation::Command(id) | CellRouteOperation::BindingReservation(id)
+                    if self.submitted =>
+                {
+                    Some(id)
+                }
                 _ => None,
             },
         }

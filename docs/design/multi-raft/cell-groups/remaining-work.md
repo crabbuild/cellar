@@ -136,32 +136,28 @@ full `primitives_*` acceptance drivers, and no complete coverage report is
 accepted. Existing focused tests are useful implementation evidence; renaming or
 aliasing them cannot fill missing public operations or lifecycle coverage.
 
-### Next work from PR #275
+### Priorities after #276
 
-The [current handoff](handoff.md#current-cg-17-handoff-through-main-f10a22fbf940)
-records the scoped development passes. The formal count remains **0/32**.
-The inventory lists 6,056 required cells across 2,920 default executions. It
-includes 592 shared-group cells for each language, using reviewed scenarios
-and guest SDK declarations pinned to the verified source. The storage
-examples exercise the guest SDK. A diagnostic Docker target stages the
-verified Node package and drives three public voters. Its physical run and
-the full language voter and driver set remain due. The native export audit
-still has 2,797 unclassified compiled exports.
-Prioritize the issues that could prevent a committed operation from settling
-and the infrastructure needed to prove it.
+Main `9c3fa7a43` includes the public adapter follow-up (#275) and native
+qualification drivers (#276). `check-catalog` reports a partial inventory
+with 38 entries, 2,468 classified public symbols, 2,797 unclassified compiled
+exports and 6,560 required cells for the listed entries. The matrix includes
+592 JavaScript and 592 Python cells. Formal CG-17 acceptance remains **0/32**.
+The [handoff](handoff.md#remaining-work-in-the-users-order) records proof and
+qualification limits for each adapter.
 
 | Order | Gap | Closing check |
 | --- | --- | --- |
-| 1 | The source reserves the receipt slots for a pending parent and its children. The private target command reserves the original child row, client row and proof in one transaction. A fixed-size terminal write passed the storage cap oracle. The live prepare and arm proofs and the dedicated terminal proposal remain open. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
-| 2 | The Docker SQL `retry` campaign passed all 16 configurations on `8c0b576d3`. The launcher stages a constrained standby, and the verifier binds replacement to its start. The scoped leader probes need their physical runs. The public unmanaged preflight checks the existing route and roster. Durable standby admission, seeding, catch-up and promotion remain open. | Repeat the retry slice with the integrated owner. Drive leader loss, quorum refusal, catch-up, replacement and a separate retained restart in both namespace modes. Reuse the independent Docker journal and SQL ledgers for KV and language fixtures. |
-| 3 | Reopen can settle a Docker `Configure` reserved before helper entry. Live provider inspection failure can also settle that exact operation. Once the helper can have entered, the original outcome still needs provider proof. The container lease and owner lifecycle still needs independent voters. | Kill the owner before helper entry and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
-| 4 | The rebuilt five-namespace fixture exposed a forwarded Queue delivery failure and intermittent extent/S3 handler errors. Callback routing now caps the window at the target's one-minute limit. JavaScript's focused follower-routed overload and joined-shutdown test passed. The binding reruns, other guest lifecycle conditions and physical guest packaging are still due. | Trace guest entry, the consumer's original SQL binding receipt and broker settlement for the same message. Repeat V8, Node and CPython against RustFS after the native control passes. Prove guest expiry, cancellation, overload, leader loss and joined shutdown. Run the 1,184 planned language cells after the representative cases pass. |
-| 5 | Formal closure still depends on classifying the remaining compiled exports, the broader native family drivers, CG-13's disaster gate and restoration of prior evidence custody. | A single source passes the reviewed inventory, every required cell and the unchanged prerequisite gates. |
+| P0. Settle the exact child at capacity | [#278](https://github.com/crabbuild/cellar/pull/278) adds the private current prepare read, target reservation and routing that keeps the original identity. Connect the ordinary named call to a durable source arm and pre-arm abort. Publish target consumption or in-place retirement under the same turn. | Fill receipt, client and physical byte budgets separately and together. Lose the reservation reply, then the business reply in a separate run. Kill or move the relevant owner and recover against independent counters and business state. Require Quorum or S3 proof of the original child and the original parent receipt or typed `Interrupted`. |
+| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. A native RustFS run passed six managed materialized/Quorum SQL and KV leader cells. The constrained KV baseline read, full SQL/KV leader profiles and the public unmanaged replacement operation remain open. | Reuse the Docker journal and independent public ledgers for SDK, Native HTTP and Axum. Exercise process death, minority refusal with node leases intact, catch-up, measured replacement and retained restart. Preserve real bookmarks and history-qualified revisions, external payloads and TTLs. |
+| P0. Qualify provider, network and language owners | Main includes invocation-scoped ports, Docker outbound interception and guest binding fixtures. The public port and interception checks have scoped in-process RustFS evidence. The proposed volume design specifies capture, retention and fenced install. Guest coverage has focused RPC and CPython binding passes, plus a Node Docker diagnostic target. | Kill holders at the provider acknowledgement boundary and prove stale claims and callbacks refuse. Exercise WebSocket shutdown, provider reconciliation and volume restore. Trace the original Queue delivery across guest entry, SQL and broker settlement in V8, Node and CPython. Finish the lifecycle cases and physical staging and run the 1,184 language cells. |
+| P1. Close the rest of the public surface | Queue partial leases and DLQ, EventStream replay and outbox/inbox, Workflow external effects and compensation, autonomous alarms and cron, filesystem and Blob recovery, and the auxiliary APIs still have open public contracts or fault oracles. | Reuse the physical process, clock and disk controls built for SQL and KV. Preserve the family-specific receipt, generation, bytes and expiry assertions. Classify the remaining exports and run every reviewed case and cell on one source. |
 
 The source prepare, target reservation and source arm must establish one
-durable ordering before the child runs. Wire the live checks and the target's
-in-place settlement through the exact receipt and sequence. Verify maximum
-occupancy, restart, movement and post-horizon receipt checks. The retention
+durable ordering before the child runs. Advance the source sequence only
+with the durable arm. Keep pre-arm abort evidence until the target proves
+that the tentative reservation is gone. Verify maximum occupancy, restart,
+movement and post-horizon receipt checks. The retention
 follow-up applies decision 5 to `Unfinished` receipts and skips prefixes
 pinned by payloads or an unconfirmed child settlement. Its regression fixtures check
 that a pruned invocation returns `CommandExpired`, drops completed child rows,
@@ -187,12 +183,11 @@ identity is a prerequisite for carrying the reservation across group movement.
 Test full count and byte quotas with independent source and target outages
 before accepting the owner.
 
-Reuse the SQL `retry` campaign's process, disk, public-path and archive
-verification for the physical `leader` scenario. Provision three initial
-voters and a fourth standby with separate disk ownership. Record the leader's
-actual process exit, public quorum behavior, the replacement's catch-up and
-the affected identities' replies and durable state. This supplies one driver
-for subsequent KV and forwarded language cases.
+Reuse the [SQL `retry` campaign](primitive-runner.md#constrained-sql-retry-matrix)
+for the physical `leader` scenario. Preserve the minority proof and the
+replacement's independent catch-up and retained restart checks. Keep the
+EventStream cold activation, Axum SQL startup and loaded SQL read failures
+visible while reproducing them within their original deadlines.
 
 | Priority | Concrete remaining delivery | Closure evidence |
 | --- | --- | --- |
@@ -2850,7 +2845,7 @@ inspection. See [progress](progress.md) for exact artifacts and limits.
 | CG-12 | **Accepted: 5/5 native cases and ten commands at `2cd71d32`.** Five cases cover both image modes; seven additional protocol/routing regressions pass. Includes all-voter eligibility, interrupted delivery, first read/write wake, retained restart and leader loss. | Functional acceptance is closed. RustFS, physical/load and wake-latency profiles remain CG-15/16. |
 | CG-13 | All six formal cases have entry points in `native_cell_groups_disaster` and pass in memory and against real RustFS ([record](progress.md#all-six-formal-cg-13-cases-wired-and-passing--2026-11-28)). The `rustfs_disaster` plan, independent verifier, `plan.py` report exporter and all six scenario drivers exist (#244, #249); stable managed groups recover under a Fleet `Recovery` slot (#237, #239). No campaign run exists. Earlier Docker permanent-fence/disk-erasure results retain `320a40ce`. | The managed Docker replacement engine; development runs on a reduced catalog in both image modes; the six-cohort run; and one evidence record with the six exact gates and the exported report at one source. Scoped native or Docker drills do not accept the complete recovery gate. |
 | CG-14 | **Accepted: 5/5 cases at `23414b47`.** Owned, source-pinned serial campaigns now enforce disk bounds and retain operation, replica, archive-lag, file/engine, kernel and joined native-close evidence. The five-process Quorum matrix passes both modes at occupancies 1/2. | Harness implementation is closed. CG-15 must qualify full profiles, complete historical controls and authority/lifecycle adapters, and resolve the retained S3 deadline miss; a passing reduced reproduction does not waive it. |
-| CG-17 | In progress. 0/32 formal cases are accepted; only case 31 has an entry point. The inventory is partial: 4,872 required cells, none with evidence. See the [audit on `4135487d6`](#audit-on-main-4135487d6--2026-12-01). | Finish the public adapters and family semantics in that audit, the runner's platforms and drivers, and the full 32-case matrix on one source. |
+| CG-17 | In progress. 0/32 formal cases are accepted. The partial catalog lists 6,560 required cells at `9c3fa7a43`. The constrained SQL `retry` run verified 48 diagnostic cells at its recorded source. | Finish the [public adapters and family semantics](#priorities-after-276), the runner's platforms and drivers, and the complete 32-case matrix on one source. |
 | CG-15 | Checkpoints cover individual public faults and archive recovery. | Run the history oracle, full crash and transition matrix, archive reclamation under load, wake profiles, soak and independent-domain loss. |
 | CG-16 | Public shared-group SQL has scoped coverage. The per-cell host and its seed, archive and inspection wire adapters are retired. | Audit the remaining low-level verification surface, prove full public operations and joined shutdown in all modes, and bind release evidence to one source. |
 

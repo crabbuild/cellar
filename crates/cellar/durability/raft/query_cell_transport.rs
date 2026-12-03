@@ -383,6 +383,9 @@ impl State {
                         crate::application::consensus::QueryAdmission::QueueMetrics(_) => {
                             route.for_queue_metrics_query()?
                         }
+                        crate::application::consensus::QueryAdmission::BindingPrepare(_) => {
+                            route.for_binding_prepare()?
+                        }
                     };
                     let body = self
                         .exchange_query(connection, &RaftPeerNode::from(&request.peer), route, body)
@@ -444,7 +447,7 @@ impl State {
 pub(super) enum IncomingCall {
     Shared(CellQueryCall),
     Command(wire::command::CellCommandCall, CommandAdmission),
-    Binding(crate::raft::query_wire::binding::Call),
+    Binding(wire::binding::TargetCall),
     CommandProbe(crate::raft::query_wire::command::CellCommandProbe),
     Enrollment(crate::raft::query_wire::enrollment::CellEnrollmentCall),
     Receipt(crate::raft::query_wire::receipt::CellReceiptCall),
@@ -458,9 +461,18 @@ impl IncomingCall {
         limit: usize,
     ) -> Result<Self, TransportError> {
         if route.is_binding_retirement() {
-            return Ok(Self::Binding(
-                crate::raft::query_wire::binding::Call::decode(bytes, limit)?,
-            ));
+            return Ok(Self::Binding(wire::binding::TargetCall::decode(
+                bytes,
+                limit,
+                crate::raft::execution::binding_seal::TargetRead::Retirement,
+            )?));
+        }
+        if route.is_binding_reservation() {
+            return Ok(Self::Binding(wire::binding::TargetCall::decode(
+                bytes,
+                limit,
+                crate::raft::execution::binding_seal::TargetRead::Reservation,
+            )?));
         }
         if route.is_name() {
             return Ok(Self::Name(
@@ -499,6 +511,11 @@ impl IncomingCall {
                 bytes, limit,
             )?));
         }
+        if route.is_binding_prepare() {
+            return Ok(Self::Shared(CellQueryCall::decode_binding_prepare(
+                bytes, limit,
+            )?));
+        }
         Ok(Self::Shared(CellQueryCall::decode(bytes, limit)?))
     }
 
@@ -526,11 +543,7 @@ impl IncomingCall {
     {
         Box::pin(async move {
             match self {
-                Self::Binding(call) => {
-                    state
-                        .execute_binding_retirement(route, call, deadline)
-                        .await
-                }
+                Self::Binding(call) => state.execute_binding_target(route, call, deadline).await,
                 Self::Name(call) => state.execute_cell_name(route, call, deadline).await,
                 Self::Command(call, admission) => {
                     state

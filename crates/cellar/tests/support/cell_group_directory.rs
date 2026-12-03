@@ -1276,6 +1276,17 @@ pub async fn routing_authentication() -> Result<()> {
     let first = session.begin().await?;
     assert_eq!(first.route(), birth.route());
     session.mark_submitted(&first)?;
+    let CellRouteOperation::Command(id) = &request.operation else {
+        unreachable!()
+    };
+    let id = *id;
+    let mut reservation = request.clone();
+    reservation.operation = CellRouteOperation::BindingReservation(id);
+    let mut reserving =
+        f.directory
+            .routing_session(&f.domain, reservation.clone(), routing_limits(4), None)?;
+    let before_move = reserving.begin().await?;
+    reserving.mark_submitted(&before_move)?;
     let next = publish_route_split(&f, birth.route(), &request.cell.cell).await?;
     let second = session.redirect(&first, &next).await?;
     assert_eq!(second.route(), &next);
@@ -1288,6 +1299,13 @@ pub async fn routing_authentication() -> Result<()> {
     let third = session.retry(&second).await?;
     assert_eq!(third.request(), first.request());
     assert_eq!(third.deadline_ms(), first.deadline_ms());
+    let after_move = reserving.redirect(&before_move, &next).await?;
+    let retried = reserving.retry(&after_move).await?;
+    assert_eq!(retried.route(), &next);
+    assert_eq!(retried.request(), &reservation);
+    assert_eq!(retried.deadline_ms(), before_move.deadline_ms());
+    let stale = reserving.redirect(&before_move, &next).await.err().unwrap();
+    assert_eq!(stale.ambiguous_command, Some(id));
 
     // Valid-looking but unpublished history must fail catalog confirmation.
     let mut forged = next.clone();
@@ -1304,9 +1322,6 @@ pub async fn routing_authentication() -> Result<()> {
     let failure = result.err().unwrap();
     assert!(matches!(failure.reason, CellRoutingFailure::InvalidHint));
     assert!(!reads.is_empty());
-    let CellRouteOperation::Command(id) = request.operation else {
-        unreachable!()
-    };
     assert_eq!(failure.ambiguous_command, Some(id));
     assert!(matches!(
         refused.retry(&attempt).await.err().unwrap().reason,

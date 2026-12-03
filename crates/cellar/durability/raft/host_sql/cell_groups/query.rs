@@ -4,7 +4,10 @@
 
 use super::*;
 use crate::raft::cell_groups::{CellImagePin, CellReadAuthority};
+use crate::raft::execution::binding_seal;
+use crate::storage::raft_binding_recovery as binding;
 use cellar_logic::cell_group::CellVersion;
+use cellar_logic::consensus::{CommandFailure, Durability};
 use std::panic::AssertUnwindSafe;
 
 type VerificationCallback = Box<
@@ -30,9 +33,20 @@ enum Callback {
         input: Box<[u8]>,
         system: bool,
     },
-    BindingRetirement {
+    BindingTarget {
         request: crate::raft::execution::CommandRequest,
         source_claim: [u8; 32],
+        kind: binding_seal::TargetRead,
+    },
+    BindingSource {
+        request: binding::Claim,
+        expected: binding::SourceDecision,
+        minimum: Durability,
+    },
+    BindingPrepare {
+        request: Box<binding_seal::PrepareRead>,
+        encoded_bytes: usize,
+        minimum: Durability,
     },
     Verification(VerificationCallback),
     Registered {
@@ -259,33 +273,69 @@ impl CellGroupSqlPool {
         }
     }
 
-    /// Prove a consumed binding without allocating the child's retained value.
-    /// Only a locally led read can rely on an idle physical SQL writer.
-    pub(crate) async fn observe_binding_retirement(
+    /// Prove the committed status of a binding without allocating its retained
+    /// value. Only a locally led retirement read can rely on an idle writer.
+    pub(crate) async fn observe_binding_target(
         &self,
         options: CellSqlOptions,
         authority: CellReadAuthority,
         request: crate::raft::execution::CommandRequest,
         source_claim: [u8; 32],
+        kind: binding_seal::TargetRead,
     ) -> Result<CellSqlQueryResult, ExecutionError> {
         if authority.barrier().is_none() {
             return Err(ExecutionError::Invalid(
-                "binding retirement requires quorum read",
+                "binding target requires quorum read",
             ));
         }
         match self
             .query_callback(
                 options,
                 authority,
-                Callback::BindingRetirement {
+                Callback::BindingTarget {
                     request,
                     source_claim,
+                    kind,
                 },
             )
             .await?
         {
             CellSqlOutcome::Queried(output) => Ok(output),
-            _ => Err(ExecutionError::Invalid("binding retirement reply")),
+            _ => Err(ExecutionError::Invalid("binding target reply")),
+        }
+    }
+
+    /// Read the exact bound intent under a fresh quorum grant on the source.
+    /// The selected image remains attached to the result for proof checking.
+    /// The effect owner's metadata reservation covers reading the intent body.
+    pub(crate) async fn observe_binding_source(
+        &self,
+        options: CellSqlOptions,
+        authority: CellReadAuthority,
+        (request, expected): (binding::Claim, binding::SourceDecision),
+        minimum: Durability,
+        retention: ReadRetention,
+    ) -> Result<CellSqlQueryResult, ExecutionError> {
+        if authority.barrier().is_none() {
+            return Err(ExecutionError::Invalid(
+                "binding source requires quorum read",
+            ));
+        }
+        match self
+            .query_callback_retained(
+                options,
+                authority,
+                Callback::BindingSource {
+                    request,
+                    expected,
+                    minimum,
+                },
+                Some(retention),
+            )
+            .await?
+        {
+            CellSqlOutcome::Queried(output) => Ok(output),
+            _ => Err(ExecutionError::Invalid("binding source reply")),
         }
     }
 
@@ -327,6 +377,36 @@ impl CellGroupSqlPool {
             input,
             admission,
         } = request;
+        if let crate::application::consensus::QueryAdmission::BindingPrepare(minimum) = admission {
+            class
+                .validate_query_admission(&contract, admission)
+                .map_err(ExecutionError::Registration)?;
+            if authority.barrier().is_none() || retention.is_none() {
+                return Err(ExecutionError::Invalid("binding prepare read authority"));
+            }
+            let encoded_bytes = input.len();
+            if encoded_bytes > binding_seal::MAX_PREPARE_READ {
+                return Err(overloaded());
+            }
+            let request = serde_json::from_slice(&input)
+                .map_err(|_| ExecutionError::Invalid("binding prepare read request"))?;
+            return match self
+                .query_callback_retained(
+                    options,
+                    authority,
+                    Callback::BindingPrepare {
+                        request: Box::new(request),
+                        encoded_bytes,
+                        minimum,
+                    },
+                    retention,
+                )
+                .await?
+            {
+                CellSqlOutcome::Queried(output) => Ok(output),
+                _ => Err(ExecutionError::Invalid("binding prepare read reply")),
+            };
+        }
         if contract.operation.len() > 128 {
             return Err(ExecutionError::Registration(
                 crate::application::consensus::RegistrationError::Invalid("class/operation name"),
@@ -457,10 +537,16 @@ impl CellGroupSqlPool {
             Callback::Registered { input, .. } | Callback::Receipt { input, .. } => {
                 (input.len(), max_result)
             }
-            Callback::BindingRetirement {
+            Callback::BindingTarget {
                 request,
                 source_claim,
+                ..
             } => (request.operation.len() + source_claim.len(), 1),
+            Callback::BindingSource { .. } => (
+                std::mem::size_of::<(binding::Claim, binding::SourceDecision)>(),
+                1,
+            ),
+            Callback::BindingPrepare { encoded_bytes, .. } => (*encoded_bytes, 1),
         };
         let bytes = self.inner.admission.reserve_read(
             authority.route().history,
@@ -632,22 +718,67 @@ pub(super) fn run(
         Callback::Verification(callback) => callback(&database, &observation.version)
             .map(Output::Query)
             .map_err(crate::raft::execution::storage),
-        Callback::BindingRetirement {
+        Callback::BindingTarget {
             request,
             source_claim,
+            kind,
+        } => match kind {
+            binding_seal::TargetRead::Retirement => {
+                let state = crate::raft::receipts::observe_binding_retirement(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    &query.options.limits(),
+                    observation.version.sequence.get(),
+                    writer_idle && query.authority.is_local_leader_read(),
+                )?;
+                Ok(Output::Query(
+                    state.map_or_else(Vec::new, |state| vec![state as u8]),
+                ))
+            }
+            binding_seal::TargetRead::Reservation => {
+                let reserved = crate::raft::receipts::observe_binding_reservation(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    &query.options.limits(),
+                    observation.version.sequence.get(),
+                )?;
+                Ok(Output::Query(if reserved { vec![1] } else { Vec::new() }))
+            }
+        },
+        Callback::BindingSource {
+            request,
+            expected,
+            minimum,
         } => {
-            let state = crate::raft::receipts::observe_binding_retirement(
+            let state = binding::observe_source_decision(
                 database.connection(),
+                &observation.version.history,
+                binding_source_origin(&query.authority)?,
+                crate::asyncrt::wall_ms().max(0) as u64,
+                minimum,
                 &request,
-                source_claim,
-                &query.options.limits(),
-                observation.version.sequence.get(),
-                writer_idle && query.authority.is_local_leader_read(),
-            )?;
-            Ok(Output::Query(
-                state.map_or_else(Vec::new, |state| vec![state as u8]),
-            ))
+            )
+            .map_err(binding_source_error)?;
+            Ok(Output::Query(if state == Some(expected) {
+                vec![1]
+            } else {
+                Vec::new()
+            }))
         }
+        Callback::BindingPrepare {
+            request, minimum, ..
+        } => binding::observe_target_prepare(
+            database.connection(),
+            &observation.version.history,
+            binding_source_origin(&query.authority)?,
+            crate::asyncrt::wall_ms().max(0) as u64,
+            minimum,
+            &request,
+        )
+        .map(|matched| Output::Query(vec![u8::from(matched)]))
+        .map_err(binding_source_error),
         Callback::Registered {
             class,
             contract,
@@ -729,6 +860,23 @@ pub(super) fn run(
             },
         }),
     })
+}
+
+fn binding_source_origin(authority: &CellReadAuthority) -> Result<binding::Origin, ExecutionError> {
+    let barrier = authority
+        .barrier()
+        .ok_or(ExecutionError::Invalid("binding source barrier"))?;
+    Ok(binding::Origin {
+        group: authority.route().history,
+        term: barrier.term.get(),
+    })
+}
+
+fn binding_source_error(error: anyhow::Error) -> ExecutionError {
+    match error.downcast_ref::<CommandFailure>() {
+        Some(failure) => ExecutionError::Refused(failure.clone()),
+        None => crate::raft::execution::storage(error),
+    }
 }
 
 #[cfg(all(test, not(cellar_internal_tests)))]

@@ -172,7 +172,7 @@ impl CellRemoteReceiptResponse {
 
 enum WriteCall {
     Command(CellCommandCall, CommandAdmission),
-    Binding(wire::binding::Call),
+    Binding(wire::binding::TargetCall),
     Probe(CellCommandProbe),
     Enrollment(CellEnrollmentCall),
     Receipt(CellReceiptCall),
@@ -206,7 +206,10 @@ impl WriteCall {
     fn input_bytes(&self) -> usize {
         match self {
             Self::Command(c, _) => c.request.input.len(),
-            Self::Binding(_) => 4096,
+            Self::Binding(call) => match call.operation.kind() {
+                crate::raft::execution::binding_seal::TargetRead::Retirement => 4096,
+                crate::raft::execution::binding_seal::TargetRead::Reservation => 8192,
+            },
             Self::Enrollment(_) | Self::Probe(_) | Self::Name(_) => 0,
             Self::Receipt(c) => c.request.input.len(),
         }
@@ -215,7 +218,7 @@ impl WriteCall {
 
 enum WriteValue {
     Command(CellCommandValue),
-    Binding,
+    Binding(crate::raft::execution::binding_seal::TargetReceipt),
     Probe(bool),
     Enrollment(CellEnrollmentValue),
     EnrollmentFailure(crate::raft::cell_groups::CellEnrollmentError),
@@ -687,7 +690,12 @@ impl State {
                     )?;
                     let route = match &request.call {
                         WriteCall::Command(_, admission) => route.for_command_admission(*admission)?,
-                        WriteCall::Binding(_) => route.for_binding_retirement()?,
+                        WriteCall::Binding(call) => match call.operation.kind() {
+                            crate::raft::execution::binding_seal::TargetRead::Retirement =>
+                                route.for_binding_retirement()?,
+                            crate::raft::execution::binding_seal::TargetRead::Reservation =>
+                                route.for_binding_reservation()?,
+                        },
                         WriteCall::Probe(_) => route.for_command_probe()?,
                         WriteCall::Enrollment(_) => route.for_enrollment()?,
                         WriteCall::Receipt(_) => route.for_receipt()?,
@@ -722,8 +730,8 @@ impl State {
                                 .map_err(|_| TransportError::Authentication)?;
                             let result = wire::binding::decode_reply(
                                 &body,
+                                &call.operation,
                                 (
-                                    &call.request,
                                     &request.cell,
                                     request.route.schema_digest,
                                     request.keys.as_ref().ok_or(TransportError::Protocol)?,
@@ -742,8 +750,7 @@ impl State {
                                     request.peer.replica.member,
                                 );
                             }
-                            result?;
-                            return Ok(WriteValue::Binding);
+                            return result.map(WriteValue::Binding);
                         }
                         WriteCall::Command(call, _) => {
                             let now = u64::try_from(crate::asyncrt::wall_ms())

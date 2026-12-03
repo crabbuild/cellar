@@ -116,6 +116,139 @@ fn rows(db: &Connection, table: &str) -> Result<usize> {
 }
 
 #[test]
+fn source_decision_binds_the_current_selection_and_claim() -> Result<()> {
+    let (db, scope, origin, key) = fixture(0)?;
+    let prepared = read(&db, &key)?.unwrap().0.claim_request();
+    let observe =
+        |request, now, minimum| observe_source_decision(&db, &scope, origin, now, minimum, request);
+    assert_eq!(
+        observe(&prepared, 999, Durability::S3)?,
+        Some(SourceDecision::Prepared)
+    );
+    assert_eq!(observe(&prepared, 1000, Durability::S3)?, None);
+    assert_eq!(
+        observe(&prepared, 999, Durability::Quorum)
+            .unwrap_err()
+            .downcast_ref::<CommandFailure>(),
+        Some(&CommandFailure::UnsupportedCapability)
+    );
+
+    let replacement = [41_u8; 16];
+    db.execute(
+        "UPDATE __sys_raft_binding_intents SET phase=2,selected=?1",
+        [replacement.as_slice()],
+    )?;
+    assert_eq!(observe(&prepared, 999, Durability::S3)?, None);
+    let selected = read(&db, &key)?.unwrap().0.claim_request();
+    assert_eq!(
+        observe(&selected, 999, Durability::S3)?,
+        Some(SourceDecision::Prepared)
+    );
+    db.execute(
+        "UPDATE __sys_raft_binding_lanes SET sequence=?1",
+        [2_u64.to_be_bytes().as_slice()],
+    )?;
+    assert_eq!(
+        observe(&selected, 999, Durability::S3)
+            .unwrap_err()
+            .downcast_ref::<CommandFailure>(),
+        Some(&CommandFailure::CorruptState)
+    );
+    db.execute(
+        "UPDATE __sys_raft_binding_lanes SET sequence=?1",
+        [1_u64.to_be_bytes().as_slice()],
+    )?;
+
+    let request = claim_request(Durability::S3);
+    db.execute_batch("BEGIN")?;
+    assert!(claim(&db, &scope, origin, 1000, &selected, &request)?);
+    db.execute_batch("COMMIT")?;
+    assert_eq!(observe(&prepared, 1000, Durability::S3)?, None);
+    assert_eq!(
+        observe(&selected, 1000, Durability::S3)?,
+        Some(SourceDecision::Claimed(ReceiptReference::new(
+            &request, false
+        )))
+    );
+
+    let mut missing = selected.clone();
+    missing.key.ordinal += 1;
+    assert_eq!(observe(&missing, 1000, Durability::S3)?, None);
+
+    db.execute_batch("BEGIN")?;
+    settle(
+        &db,
+        &scope,
+        origin,
+        Durability::S3,
+        &Settlement {
+            key,
+            digest: selected.digest,
+            candidate_lost: false,
+        },
+        &maintenance(),
+    )?;
+    db.execute_batch("COMMIT")?;
+    assert_eq!(observe(&selected, 1000, Durability::S3)?, None);
+    Ok(())
+}
+
+#[test]
+fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
+    use crate::raft::execution::binding_seal::{PrepareRead, Request};
+
+    let (db, scope, origin, key) = fixture(0)?;
+    let pending = read(&db, &key)?.unwrap().0;
+    let request = PrepareRead::from_pending(&pending)?;
+    let observe = |request: &PrepareRead, now, policy| {
+        observe_target_prepare(&db, &scope, origin, now, policy, request)
+    };
+    assert!(observe(&request, 999, Durability::S3)?);
+    assert!(!observe(&request, 1000, Durability::S3)?);
+    assert_eq!(
+        observe(&request, 999, Durability::Quorum)
+            .unwrap_err()
+            .downcast_ref::<CommandFailure>(),
+        Some(&CommandFailure::UnsupportedCapability)
+    );
+
+    let changes: [fn(&mut Request); 9] = [
+        |target| target.target_history[0] ^= 1,
+        |target| target.source_claim[0] ^= 1,
+        |target| target.client[15] ^= 1,
+        |target| target.sequence += 1,
+        |target| target.operation.push('x'),
+        |target| target.contract[0] ^= 1,
+        |target| target.request_digest[0] ^= 1,
+        |target| target.durability = 2,
+        |target| target.retry_until_ms += 1,
+    ];
+    for change in changes {
+        let mut changed = request.clone();
+        change(&mut changed.target);
+        assert!(!observe(&changed, 999, Durability::S3)?);
+    }
+    let mut changed = request.clone();
+    changed.target_schema[0] ^= 1;
+    assert!(!observe(&changed, 999, Durability::S3)?);
+    let mut changed = request.clone();
+    changed.deadline_unix_ms += 1;
+    assert!(!observe(&changed, 999, Durability::S3)?);
+
+    db.execute(
+        "UPDATE __sys_raft_binding_intents SET phase=2,selected=?1",
+        [[41_u8; 16].as_slice()],
+    )?;
+    assert!(!observe(&request, 999, Durability::S3)?);
+    let replaced = read(&db, &key)?.unwrap().0;
+    let mut reselected = PrepareRead::from_pending(&replaced)?;
+    assert!(observe(&reselected, 999, Durability::S3)?);
+    reselected.target = request.target;
+    assert!(!observe(&reselected, 999, Durability::S3)?);
+    Ok(())
+}
+
+#[test]
 fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> Result<()> {
     let (db, scope, origin, key) = fixture(0)?;
     assert!(due(&db, 999)?.is_none());

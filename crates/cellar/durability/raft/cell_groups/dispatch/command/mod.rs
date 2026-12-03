@@ -183,6 +183,7 @@ pub struct CellCommandInvocation {
     output: Option<PendingOutput>,
     archive_invocation: Option<super::super::controller::S3Invocation>,
     remote_route: Option<super::RemoteMutationRoute>,
+    binding_reservation_term: Option<cellar_logic::consensus::Term>,
     _admission: Permit,
 }
 
@@ -470,6 +471,7 @@ impl PendingCellCommand {
             output: None,
             archive_invocation: None,
             remote_route: None,
+            binding_reservation_term: None,
             _admission: admission,
         })
     }
@@ -627,6 +629,11 @@ impl CellCommandInvocation {
             .map_err(CellDispatchError::Runtime)?;
         if authority.route() != attempt.route() {
             return Err(CellDispatchError::Invalid("destination route binding"));
+        }
+        if self.binding_reservation_cell().is_some()
+            && self.binding_reservation_term != Some(authority.term())
+        {
+            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
         }
         if self.request.durability == Durability::S3 {
             let archive = self

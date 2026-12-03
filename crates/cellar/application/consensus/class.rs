@@ -477,15 +477,17 @@ pub(crate) enum QueryAdmission {
     Event(super::Durability),
     QueueOperator(super::Durability),
     QueueMetrics(super::Durability),
+    BindingPrepare(super::Durability),
 }
 
 impl QueryAdmission {
     pub(crate) fn minimum(self) -> Option<super::Durability> {
         match self {
             Self::Public => None,
-            Self::Event(minimum) | Self::QueueOperator(minimum) | Self::QueueMetrics(minimum) => {
-                Some(minimum)
-            }
+            Self::Event(minimum)
+            | Self::QueueOperator(minimum)
+            | Self::QueueMetrics(minimum)
+            | Self::BindingPrepare(minimum) => Some(minimum),
         }
     }
 }
@@ -2188,6 +2190,14 @@ impl RaftClass {
                 Ok(())
             }
             QueryAdmission::QueueMetrics(_) => Err(RegistrationError::ContractMismatch),
+            QueryAdmission::BindingPrepare(_)
+                if self.has_binding_maintenance()
+                    && *contract
+                        == crate::raft::execution::binding_seal::prepare_query_contract() =>
+            {
+                Ok(())
+            }
+            QueryAdmission::BindingPrepare(_) => Err(RegistrationError::ContractMismatch),
         }
     }
 
@@ -2549,6 +2559,11 @@ impl RaftClass {
                     }
                     QueryAdmission::QueueMetrics(_) => {
                         super::native_queue_metrics::invoke(&context, input)
+                    }
+                    QueryAdmission::BindingPrepare(_) => {
+                        // This reader uses the selected SQL worker's current
+                        // quorum grant rather than a registered application callback.
+                        anyhow::bail!(super::CommandFailure::UnsupportedCapability)
                     }
                 }
             })

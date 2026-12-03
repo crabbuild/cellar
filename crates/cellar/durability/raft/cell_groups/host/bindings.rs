@@ -950,25 +950,25 @@ impl CellGroupCellHandle {
         Ok(())
     }
 
-    pub(crate) async fn retire_binding(
+    pub(crate) async fn binding_target(
         &self,
         transport: &crate::raft::transport::RaftTransport,
         schema: [u8; 32],
-        request: crate::raft::execution::binding_seal::Request,
+        operation: crate::raft::execution::binding_seal::TargetOperation,
         timeout: std::time::Duration,
-    ) -> Result<(), CellDispatchError> {
+    ) -> Result<crate::raft::execution::binding_seal::TargetReceipt, CellDispatchError> {
         self.host.check_open()?;
         let options = self.binding.options(&self.history)?;
         self.host
             .controller
-            .binding_retire_routed(
+            .binding_target_routed(
                 &self.binding.dispatcher,
                 transport,
                 options,
                 (
                     self.history.clone(),
                     schema,
-                    request,
+                    operation,
                     CellRoutingLimits {
                         timeout,
                         max_attempts: 4,
