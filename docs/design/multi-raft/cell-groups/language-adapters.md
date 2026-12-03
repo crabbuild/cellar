@@ -656,16 +656,26 @@ then fails. The suite observes one terminal attempt and the next minute's
 alarm. This passed on local RustFS with host `004aacbdc`. It uses three
 voters in one process.
 
+The `python-alarm-leader` suite arms two CPython cells for the same deadline
+through public storage calls, deletes one alarm, and stops the group leader
+before that deadline. An independent observer sees the surviving callback's
+first committed checkpoint before any new application ingress. The public
+read then verifies the callback's completion marker and the other cell's
+deleted alarm. The hosted materialized Quorum test passed with owned RustFS
+and the development store on host `004aacbdc`.
+
 `node_shared_queue_isolated_extents_s3`,
 `javascript_shared_queue_isolated_extents_s3` and
 `python_shared_queue_isolated_extents_s3` select the Queue round with
 extent images and an S3 minimum. They use the public guest Queue binding and
 verify forwarded delivery through two public SQL reads, terminal broker
 settlement and an empty dead-letter queue. All three probes passed on the
-`004aacbdc` host with the development object store. Select each ignored
-CPython fixture by its exact test name because the interpreter initializes
-once per executable. Independent RustFS runs and the compound bindings run
-remain due.
+`004aacbdc` host with the development object store. The `javascript-queue-s3`
+and `python-queue-s3` RustFS suites select the same hosted extent/S3 cases
+against owned RustFS. All three passed within the existing deadlines.
+Select each ignored CPython fixture by its exact test name because the
+interpreter initializes once per executable. Independent voter process
+faults and the compound bindings runs still need evidence.
 
 `shared_typed_rpc` uses the existing generated Counter clients and provider
 registrations. It checks exact i64 values, replays the business receipt after
@@ -686,8 +696,11 @@ callback stays pending. A higher term retires the old callback and releases
 its bridge admission. A retained context refuses the next mutation, and the
 successor reads both committed writes. The hosted CPython fixture exercises
 the same writer handoff and revokes a cancelled handler's retained context.
-Independent process loss, deadline expiry and the full lifecycle matrix
-remain due.
+Packaged Node, V8 and CPython also passed independent local voter loss on
+RustFS at unmanaged materialized Quorum. The owner died with its reply
+pending. The higher-term successor preserved both writes in the original
+cell and read back the second group's unchanged value. Docker custody,
+deadline expiry and the full lifecycle matrix remain due.
 
 ## Qualification
 

@@ -493,6 +493,32 @@ SUITES = {
         "Observe the completed cron occurrence and its committed guest effect through different "
         "voters. Three voters share one host process. Typed RPC has a separate gate.",
     ),
+    "javascript-queue-s3": (
+        "shared_bindings",
+        ("rustfs_javascript_shared_queue_isolated_extents_s3",
+         "rustfs_node_shared_queue_isolated_extents_s3"),
+        "forwarded V8 and Node Queue delivery on shared RF3 with extent images and an S3 minimum",
+        "An ordinary guest publishes one message. Read the delivery through a separate SQL "
+        "group, verify broker settlement and an empty dead-letter queue, then repeat the SQL "
+        "read. Three voters share one host process.",
+    ),
+    "python-queue-s3": (
+        "shared_bindings",
+        ("rustfs_python_shared_queue_isolated_extents_s3",),
+        "forwarded CPython Queue delivery on shared RF3 with extent images and an S3 minimum",
+        "An ordinary guest publishes one message. Read the delivery through a separate SQL "
+        "group, verify broker settlement and an empty dead-letter queue, then repeat the SQL "
+        "read. Three voters share one host process.",
+    ),
+    "python-alarm-leader": (
+        "shared_alarm",
+        ("rustfs_python_shared_alarm_fires_after_its_leader_stops",),
+        "a CPython storage alarm retained after its group leader stops",
+        "Materialized Quorum. Set and read two alarms, delete one, and stop the owner "
+        "before their common deadline. The successor fires the original live alarm "
+        "without an application request and retains its callback effect. The deleted "
+        "alarm stays absent. The three voters start in one host process.",
+    ),
     "python-cron-leader": (
         "shared_cron",
         ("rustfs_python_shared_cron_declines_retry_after_leader_stop",),
@@ -1236,6 +1262,9 @@ ADAPTER_PACKAGES = {
     "javascript-bindings": ("cellar-javascript", "embed,node"),
     "python-bindings": ("cellar-python", "embed"),
     "python-cron-leader": ("cellar-python", "embed"),
+    "python-alarm-leader": ("cellar-python", "embed"),
+    "javascript-queue-s3": ("cellar-javascript", "embed,node"),
+    "python-queue-s3": ("cellar-python", "embed"),
     "python-named-service-cancellation": ("cellar-python", "embed"),
     "javascript-named-service-cancellation": ("cellar-javascript", "embed,node"),
     "javascript-typed-rpc": ("cellar-javascript", "embed,node"),
@@ -1826,7 +1855,8 @@ def main():
                                                    "javascript-dependent-typed-rpc",
                                                    "python-named-service-cancellation",
                                                    "javascript-named-service-cancellation",
-                                                   "python-cron-leader",
+                                                   "python-cron-leader", "python-alarm-leader",
+                                                   "javascript-queue-s3", "python-queue-s3",
                                                ) else 2)}), flush=True)
 
 

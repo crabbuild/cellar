@@ -322,8 +322,9 @@ pub async fn run_first_queue_round(
     image: RaftImageStorage,
     minimum: Durability,
     round: QueueRound,
+    store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<()> {
-    run_scenario(application, image, minimum, None, Some(round)).await
+    run_scenario(application, image, minimum, store, Some(round)).await
 }
 
 async fn run_scenario(

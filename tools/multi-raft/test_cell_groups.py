@@ -156,7 +156,8 @@ class SqlCampaignTests(unittest.TestCase):
                                      "javascript-dependent-typed-rpc",
                                      "python-named-service-cancellation",
                                      "javascript-named-service-cancellation",
-                                     "python-cron-leader",
+                                     "python-cron-leader", "python-alarm-leader",
+                                     "javascript-queue-s3", "python-queue-s3",
                                  ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
@@ -548,6 +549,28 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_typed_rpc")
         self.assertEqual(cases, ("rustfs_python_shared_dependent_typed_rpc_preserves_target_receipt",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_queue_s3_suites_select_the_exact_hosted_cases(self):
+        for language, engines, features in (
+            ("javascript", ("javascript", "node"), "embed,node"),
+            ("python", ("python",), "embed"),
+        ):
+            with self.subTest(language=language):
+                suite = f"{language}-queue-s3"
+                target, cases, _, _ = cell_groups.SUITES[suite]
+                self.assertEqual(target, "shared_bindings")
+                self.assertEqual(cases, tuple(
+                    f"rustfs_{engine}_shared_queue_isolated_extents_s3" for engine in engines))
+                self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellar-{language}", features))
+                self.campaign(suite=suite)
+
+    def test_alarm_leader_selects_the_hosted_cpython_adapter(self):
+        suite = "python-alarm-leader"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_alarm")
+        self.assertEqual(cases, ("rustfs_python_shared_alarm_fires_after_its_leader_stops",))
         self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
         self.campaign(suite=suite)
 

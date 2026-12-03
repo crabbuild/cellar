@@ -191,3 +191,9 @@ name = "sandboxes"
 path = "tests/sandboxes.rs"
 harness = false
 required-features = ["embed"]
+
+[[test]]
+name = "shared_alarm"
+path = "tests/shared_alarm.rs"
+harness = false
+required-features = ["embed"]

@@ -21,7 +21,9 @@ mod shared_cluster;
 
 const ISOLATED_QUEUE: &str = "python_shared_queue_isolated_extents_s3";
 
-const CASES: [(&str, bool); 3] = [
+const RUSTFS_ISOLATED_QUEUE: &str = "rustfs_python_shared_queue_isolated_extents_s3";
+
+const CASES: [(&str, bool); 4] = [
     (
         "python_shared_service_bindings_survive_leader_transfer",
         false,
@@ -31,12 +33,13 @@ const CASES: [(&str, bool); 3] = [
         true,
     ),
     (ISOLATED_QUEUE, true),
+    (RUSTFS_ISOLATED_QUEUE, true),
 ];
 
 fn qualify(case: &str) -> Result<()> {
     binding_fixture::enable_tracing()?;
     let real_rustfs = case.starts_with("rustfs_");
-    let isolated_queue = case == ISOLATED_QUEUE;
+    let isolated_queue = matches!(case, ISOLATED_QUEUE | RUSTFS_ISOLATED_QUEUE);
     let source = Source::new(include_str!("shared_bindings.py"), "shared_bindings.py")
         .events([EventKind::Fetch, EventKind::Queue, EventKind::Scheduled])
         .cell_events("BindingProbe", [EventKind::Fetch])
@@ -56,11 +59,15 @@ fn qualify(case: &str) -> Result<()> {
                 .enable_all()
                 .build()?;
             if isolated_queue {
+                let store = real_rustfs
+                    .then(|| rustfs::store("python-queue-extents-s3", true))
+                    .transpose()?;
                 return runtime.block_on(binding_fixture::run_first_queue_round(
                     application,
                     RaftImageStorage::Extents,
                     Durability::S3,
                     binding_fixture::QueueRound::Isolated,
+                    store,
                 ));
             }
             shared_cluster::qualify("Python shared bindings", |image, minimum| {

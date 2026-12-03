@@ -236,13 +236,15 @@ JavaScript and 592 Python cells.
    original readback. Its physical run remains due. The hosted V8 fixture
    passed the same-cell writer check and retired the parked context after a
    higher-term election.
-   The packaged runtime driver now stages and verifies Node and V8 as well
-   as CPython. Node and V8 both passed the parked-callback owner-loss cut
-   with three independent local voter processes and owned RustFS. Each run
-   killed the exact owner while its response was pending, then verified
-   both writes and the untouched peer group through a higher-term successor.
-   Both survivors shut down cleanly. The local RustFS runs used unmanaged,
-   materialized Quorum. Docker journal and cgroup evidence remain due.
+   The packaged runtime driver stages and verifies Node, V8 and CPython.
+   All three passed the parked-callback owner-loss cut with independent
+   local processes and owned RustFS. Each run killed the exact owner while
+   its response was pending, then verified both writes and the untouched
+   peer group through a higher-term successor. Both survivors shut down
+   cleanly. In the CPython 3.14.6 run, the same storage history moved from
+   member 1 in term 2 at apply index 7 to member 3 in term 3 at index 11.
+   The local runs used unmanaged materialized Quorum. Docker journal and
+   cgroup evidence remain due.
    The hosted V8 shared-group overload test passed with the original
    follower-ingress deadline and joined shutdown. It observed the typed
    nested refusal and HTTP 503 with `x-cellar-overload`, then verified no
@@ -326,7 +328,15 @@ JavaScript and 592 Python cells.
    that host and store. The V8 public enqueue returned in 1,574 ms, drained
    the broker and DLQ, and confirmed one delivery on both public reads.
    The named CPython test passed the same checks with a 1,321 ms enqueue.
-   Pinned independent voters with real RustFS remain due.
+   The isolated extent/S3 checks now also pass with owned local RustFS on
+   host `004aacbdc`. The `javascript-queue-s3` suite selects the Node and
+   V8 cases, and `python-queue-s3` selects CPython. Each used ordinary guest
+   enqueue, a forwarded callback, a separate SQL group and two public SQL
+   reads around the broker drain observation. Each saw one delivered row
+   and an empty DLQ within the original deadlines. Node finished in
+   24.95 seconds, CPython in 18.03 seconds and V8 in 15.61 seconds.
+   The three voters in each case started in one process. Independent
+   voter processes and the compound binding runs remain due.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
    cell to a guest provider in a separate RF3 group. After the target advanced
    to a higher term and accepted a later write, replay returned the original
@@ -361,6 +371,15 @@ JavaScript and 592 Python cells.
    The history recorded attempt 1 as `failed_no_retry` and armed the next
    minute. No application request triggered recovery. The three voters
    started in one host process.
+   The hosted `python-alarm-leader` suite passed on owned RustFS and
+   the development store at materialized Quorum on host `004aacbdc`.
+   Two distinct CPython cells set alarms for the same time and deleted one.
+   After the group leader stopped, a successor took over before the due
+   time and ran the original remaining alarm without application ingress.
+   The independent observer saw its first checkpoint, and a public read
+   verified the completion marker in the original cell history. No callback
+   fired for the deleted alarm. Both runs stayed within the 20-second
+   observation window and joined shutdown.
    The packaged SQL diagnostic now selects Node, V8 or CPython for
    unmanaged materialized Quorum. An ordinary guest cell calls
    `Context.sql("DB").query` against a separate reserved SQL group.

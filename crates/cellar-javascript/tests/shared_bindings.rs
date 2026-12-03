@@ -61,11 +61,16 @@ fn qualify(
             .build()?;
         if let Some((image, minimum, round)) = first_queue_round {
             eprintln!("{backend:?} first Queue round image={image:?} minimum={minimum:?}");
+            let case = format!("javascript-queue-{backend:?}-{minimum:?}").to_lowercase();
+            let store = real_rustfs
+                .then(|| rustfs::store(&case, image == RaftImageStorage::Extents))
+                .transpose()?;
             return runtime.block_on(binding_fixture::run_first_queue_round(
                 application,
                 image,
                 minimum,
                 round,
+                store,
             ));
         }
         shared_cluster::qualify(&format!("{backend:?} shared bindings"), |image, minimum| {
@@ -215,6 +220,36 @@ fn node_shared_queue_isolated_extents_s3() -> Result<()> {
     qualify(
         Backend::Node,
         false,
+        Some((
+            RaftImageStorage::Extents,
+            Durability::S3,
+            QueueRound::Isolated,
+        )),
+    )
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_javascript_shared_queue_isolated_extents_s3() -> Result<()> {
+    qualify(
+        Backend::V8,
+        true,
+        Some((
+            RaftImageStorage::Extents,
+            Durability::S3,
+            QueueRound::Isolated,
+        )),
+    )
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_node_shared_queue_isolated_extents_s3() -> Result<()> {
+    qualify(
+        Backend::Node,
+        true,
         Some((
             RaftImageStorage::Extents,
             Durability::S3,
