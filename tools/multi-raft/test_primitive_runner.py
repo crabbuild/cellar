@@ -164,6 +164,25 @@ class PlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "diagnostic must not emit evidence"):
             coverage.exact_test(f"{output}cellar_primitive_evidence {json.dumps(marker)}\n", probe["case"], None)
 
+    def test_sql_diagnostics_select_only_their_owned_fault_steps(self):
+        executions = runner.plan(self.inventory, ["sql-binding"], ["leader"])
+        managed = next(plan for plan in executions if plan["deployment"]["namespace"] == "managed")
+        unmanaged = next(plan for plan in executions if plan["deployment"]["namespace"] == "unmanaged")
+        with self.assertRaisesRegex(lab.RunnerError, "needs a fault driver"):
+            runner.execution_slots(managed)
+        with self.assertRaisesRegex(lab.RunnerError, "needs a managed namespace"):
+            runner.sql_probe(unmanaged, replace=True)
+        for planned, replace, case, slots in (
+                (managed, False, runner.SQL_MINORITY_PROBE, (3, 3)),
+                (unmanaged, False, runner.SQL_MINORITY_PROBE, (3, 3)),
+                (managed, True, runner.SQL_REPLACEMENT_PROBE, (4, 3))):
+            with self.subTest(planned=planned["name"], replace=replace):
+                probe = runner.sql_probe(planned, replace)
+                self.assertTrue(probe["diagnostic"])
+                self.assertEqual(probe["case"], case)
+                self.assertEqual(probe["cells"], planned["cells"])
+                self.assertEqual(runner.execution_slots(probe), slots)
+
     def test_a_rerun_gets_a_new_execution_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory)
@@ -392,6 +411,7 @@ class DockerContractTests(unittest.TestCase):
             platform = docker.Docker(Lab(), "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
                                      {"image": "materialized", "minimum": "s3"}, "sql-binding-retry-mms1-1")
             platform.prefix, platform.network_name, platform.bucket, platform.user = "10.231.7", "n", "b", "501:20"
+            platform.storage_prefix, platform.storage_network = "10.231.8", "n-objects"
             platform.create({"slot": 1, "disk": "/guest/x/slot-1", "identity": {"label": "primitive-1"}})
         (args, environment), = commands
         options = list(args)
@@ -407,6 +427,10 @@ class DockerContractTests(unittest.TestCase):
         self.assertTrue(value("--tmpfs").startswith("/tmp:"))
         self.assertEqual([options[n + 1] for n, flag in enumerate(options) if flag == "--mount"],
                          ["type=bind,src=/guest/x/slot-1,dst=/guest/x/slot-1"])
+        self.assertEqual([options[n + 1] for n, flag in enumerate(options) if flag == "--network"],
+                         ["name=n,ip=10.231.7.11", "name=n-objects,ip=10.231.8.11"])
+        self.assertEqual(value("--listen"), "10.231.7.11:8080")
+        self.assertEqual(value("--endpoint"), "http://10.231.8.2:9000")
         self.assertIn("io.cellar.primitive.run=sql-binding-retry-mms1-1", options)
         for secret in platform.secret_values():
             self.assertNotIn(secret, " ".join(options))
@@ -435,6 +459,7 @@ class DockerContractTests(unittest.TestCase):
             platform = docker.Docker(Lab(), "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
                                      {"image": "materialized", "minimum": "s3"}, "sql-binding-leader-mms1-1")
             platform.prefix, platform.network_name, platform.bucket, platform.user = "10.231.7", "n", "b", "501:20"
+            platform.storage_prefix, platform.storage_network = "10.231.8", "n-objects"
             standby = {"slot": 3, "role": "standby", "disk": "/guest/slot-3", "identity": {"label": "primitive-3"}}
             platform.create(standby)
             process = platform.observe_standby(standby, "1" * 64)
@@ -452,6 +477,29 @@ class DockerContractTests(unittest.TestCase):
         self.assertIn("{{.State.Running}} {{.State.ExitCode}}", stopped)
         self.assertEqual(arm, "test ! -e /guest/slot-3/start-voter.measuring && umask 077 && touch /guest/slot-3/start-voter")
         self.assertEqual(process["cgroup"], f"/system.slice/docker-{container}.scope")
+
+    def test_storage_bridge_is_internal_and_owns_the_rustfs_endpoint(self):
+        commands = []
+
+        class Lab:
+            def docker(self, *args, **options):
+                commands.append(args)
+                return {("network", "ls"): "existing", ("network", "inspect"): "10.231.2.0/24"}.get(
+                    args[:2], "c" * 64)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(docker, "probe_bucket", return_value="b"), \
+                mock.patch.object(docker, "free_ports", return_value=[35001]):
+            platform = docker.Docker(Lab(), "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
+                                     {"image": "materialized", "minimum": "s3"}, "synthetic")
+            platform.network()
+            store = platform.start_rustfs()
+
+        _, _, primary, secondary, rustfs = commands
+        self.assertEqual((primary[-1], secondary[-1]), ("cprim-synthetic", "cprim-synthetic-objects"))
+        self.assertIn("--internal", secondary)
+        self.assertEqual(store["endpoint"], "http://10.231.3.2:9000")
+        self.assertIn("name=cprim-synthetic-objects,ip=10.231.3.2", rustfs)
 
 
 class AssemblyTests(unittest.TestCase):

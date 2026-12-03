@@ -153,7 +153,7 @@ impl<'a> Lab<'a> {
                 );
             }
             Action::Disconnect => {
-                let network = self.network_id().await?;
+                let network = self.network_id(&self.network).await?;
                 ensure!(
                     state.running
                         && attached
@@ -161,15 +161,28 @@ impl<'a> Lab<'a> {
                             .is_some_and(|a| a.network == network),
                     "disconnect requires a live voter on the execution network"
                 );
-                docker(&["network", "disconnect", &network, id]).await?;
-                let (_, attached) = self.inspect(slot, process).await?;
+                let storage = format!("{}-objects", self.network);
+                let storage_id = self.network_id(&storage).await?;
                 ensure!(
-                    !attached.contains_key(&self.network),
-                    "voter remains attached"
+                    attached
+                        .get(&storage)
+                        .is_some_and(|a| a.network == storage_id),
+                    "the voter needs its independent RustFS attachment before the partition"
+                );
+                docker(&["network", "disconnect", &network, id]).await?;
+                let (isolated, attached) = self.inspect(slot, process).await?;
+                ensure!(
+                    isolated.running
+                        && isolated.pid == state.pid
+                        && !attached.contains_key(&self.network)
+                        && attached
+                            .get(&storage)
+                            .is_some_and(|a| a.network == storage_id),
+                    "partition did not preserve the original voter and its RustFS attachment"
                 );
             }
             Action::Connect => {
-                let network = self.network_id().await?;
+                let network = self.network_id(&self.network).await?;
                 ensure!(
                     state.running && !attached.contains_key(&self.network),
                     "reconnect requires a live voter detached from the execution network"
@@ -248,13 +261,13 @@ impl<'a> Lab<'a> {
         Ok(())
     }
 
-    async fn network_id(&self) -> Result<String> {
+    async fn network_id(&self, name: &str) -> Result<String> {
         let result = docker(&[
             "network",
             "inspect",
             "--format",
             "[{{json .Id}},{{json .Labels}}]",
-            &self.network,
+            name,
         ])
         .await?;
         let (id, labels): (String, Labels) =

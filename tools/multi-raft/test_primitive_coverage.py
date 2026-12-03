@@ -110,6 +110,10 @@ class CoverageTests(unittest.TestCase):
     @classmethod
     def journal(cls, observations):
         events = [{"Type": "container", "Action": "start", "Actor": {"ID": "a" * 64}}]
+        for process in observations["processes"][:1]:
+            events.append({"Type": "container", "Action": "create", "Actor": {
+                "ID": process["id"], "Attributes": {
+                    coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"}}})
         for event in observations["events"]:
             fault = event["kind"]
             if fault in coverage.RUSTFS_RULES:
@@ -122,7 +126,7 @@ class CoverageTests(unittest.TestCase):
                 _, alternatives = coverage.JOURNAL_RULES[fault]
                 for subject in event["subjects"]:
                     for kind, action, attribute, values in alternatives[0]:
-                        attrs = {"container": subject} if kind == "network" else {}
+                        attrs = {"container": subject, "name": "cprim-synthetic"} if kind == "network" else {}
                         if attribute is not None:
                             attrs[attribute] = sorted(values)[0]
                         events.append({"Type": kind, "Action": action,
@@ -778,8 +782,10 @@ class RunCheckTests(unittest.TestCase):
                                         for history in ("range-a", "range-b")],
                              "events": leader_events(ids)}
         # Docker's own record of each physical fault, in the observed order.
-        self.journal = [line for event in self.observations["events"] for subject in event["subjects"]
-                        for line in self.actions(event["kind"], subject)]
+        self.journal = [self.event("container", "create", ids[0], **{
+            coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
+        self.journal += [line for event in self.observations["events"] for subject in event["subjects"]
+                         for line in self.actions(event["kind"], subject)]
         records = []
         for number, symbol in enumerate(self.entry["symbols"]):
             error = self.entry["refusals"].get(symbol)
@@ -794,7 +800,7 @@ class RunCheckTests(unittest.TestCase):
     def event(kind, action, subject, **attributes):
         """One `docker events --format '{{json .}}'` line."""
         if kind == "network":
-            actor = {"ID": "f" * 64, "Attributes": {"container": subject, "name": "execution", **attributes}}
+            actor = {"ID": "f" * 64, "Attributes": {"container": subject, "name": "cprim-synthetic", **attributes}}
         else:
             actor = {"ID": subject, "Attributes": {"image": "sha256:" + "9" * 64, **attributes}}
         return json.dumps({"Type": kind, "Action": action, "Actor": actor, "scope": "local",
@@ -882,6 +888,12 @@ class RunCheckTests(unittest.TestCase):
     def test_journal_must_record_each_physical_fault(self):
         self.journal = [line for line in self.journal if json.loads(line)["Action"] != "kill"]
         with self.assertRaisesRegex(coverage.CoverageError, "lacks leader-killed"):
+            self.check()
+
+    def test_storage_bridge_detach_cannot_prove_a_raft_partition(self):
+        self.journal = [line.replace('"cprim-synthetic"', '"cprim-synthetic-objects"')
+                        if json.loads(line)["Type"] == "network" else line for line in self.journal]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks quorum-refused"):
             self.check()
 
     def test_journal_must_keep_the_observed_fault_order(self):

@@ -41,7 +41,13 @@ ROOT = coverage.ROOT
 
 TEST = "native_cell_groups_primitives"
 KV_PUBLIC_PROBE = "primitive_kv_public_binding_probe"
-KV_PROBE_COMPLETE = "KV public binding probe checked SDK, native and Axum"
+SQL_MINORITY_PROBE = "primitive_sql_leader_minority_probe"
+SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
+PROBE_COMPLETION = {
+    KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
+    SQL_MINORITY_PROBE: "SQL probe observed minority refusal on all paths and recovered the original state after catch-up",
+    SQL_REPLACEMENT_PROBE: "managed SQL replacement preserved both groups and their original state",
+}
 # Process slots and initial voters per scenario. A standby has an observed
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
@@ -155,6 +161,25 @@ def kv_probe(execution):
     require(execution["entry"] == "kv-binding" and execution["scenario"] == "retry",
             "The KV public probe needs a KV retry deployment")
     return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
+
+
+def sql_probe(execution, replace):
+    require(execution["entry"] == "sql-binding" and execution["scenario"] == "leader",
+            "The SQL probe needs a SQL leader deployment")
+    require(not replace or execution["deployment"]["namespace"] == "managed",
+            "The replacement probe needs a managed namespace")
+    case = SQL_REPLACEMENT_PROBE if replace else SQL_MINORITY_PROBE
+    return {**execution, "case": case, "diagnostic": True}
+
+
+def execution_slots(planned):
+    require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
+    slots, initial = SLOTS[planned["scenario"]]
+    if planned.get("diagnostic") and planned["case"] == SQL_MINORITY_PROBE:
+        return initial, initial
+    require(slots == initial or (planned.get("diagnostic") and planned["case"] == SQL_REPLACEMENT_PROBE),
+            f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
+    return slots, initial
 
 
 def stage_binaries(report, voter, cli, test):
@@ -288,10 +313,8 @@ def check_cells(report, directory, contexts, platform):
 
 def run_execution(platform, report, planned, binaries, revision, dirty, timeout):
     """Deploy one planned execution on `platform`, run its exact case and check every cell."""
-    require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
-    slots, initial = SLOTS[planned["scenario"]]
-    require(slots == initial, f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
+    slots, _ = execution_slots(planned)
     ident = platform.ident
     diagnostic = planned.get("diagnostic", False)
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
@@ -324,8 +347,8 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         if diagnostic:
             try:
                 coverage.exact_test((directory / "output.log").read_text(), planned["case"], None)
-                require(KV_PROBE_COMPLETE in (directory / "stderr.log").read_text().splitlines(),
-                        "The KV probe did not exercise its deployment")
+                require(PROBE_COMPLETION[planned["case"]] in (directory / "stderr.log").read_text().splitlines(),
+                        "The probe did not exercise its deployment")
                 attempt["passed"] = True
             except (OSError, ValueError, RunnerError) as error:
                 attempt["error"] = str(error)
@@ -417,8 +440,8 @@ def main():
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
-    parser.add_argument("--probe", choices=("kv-public-binding",),
-                        help="run: check one selected execution's public KV paths without recording evidence")
+    parser.add_argument("--probe", choices=("kv-public-binding", "sql-minority", "sql-managed-replacement"),
+                        help="run: diagnose one selected execution without recording acceptance evidence")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
@@ -462,7 +485,11 @@ def main():
         require(executions, "No planned execution selected")
         if args.probe is not None:
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
-            executions = [kv_probe(executions[0])]
+            if args.probe == "kv-public-binding":
+                executions = [kv_probe(executions[0])]
+            else:
+                require(args.platform == "docker", "The SQL leader probes require the Docker platform")
+                executions = [sql_probe(executions[0], replace=args.probe == "sql-managed-replacement")]
         unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {"native"})
         require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
         report.mkdir(parents=True, exist_ok=True)
@@ -473,8 +500,10 @@ def main():
             require(not dirty, "The Docker platform runs only a committed, clean source")
             lab = Colima(args.colima_profile, args.colima_home)
             guest = lab.run('printf %s "$HOME"') + f"/cellar-primitive/{report.name}"
+            voter_slots = max(execution_slots(planned)[0] for planned in executions)
             binaries = stage_image(lab, args.image, report, f"{guest}/report",
-                                   preflight(lab, args.image, revision, source_manifest(revision=revision)))
+                                   preflight(lab, args.image, revision, source_manifest(revision=revision),
+                                             voter_slots=voter_slots))
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
@@ -499,7 +528,7 @@ def main():
             print(json.dumps({key: attempt.get(key) for key in ("execution", "passed", "exit_code", "seconds",
                                                                  "restarts", "error")}), flush=True)
         print(json.dumps({"executions": len(executions), "failed": failed, "platform": args.platform,
-                          "evidence": args.platform == "docker" and not dirty}))
+                          "evidence": args.platform == "docker" and not dirty and args.probe is None}))
         return 1 if failed else 0
     except (OSError, ValueError, RunnerError, subprocess.SubprocessError) as error:
         print(f"primitive runner: {error}", file=sys.stderr)

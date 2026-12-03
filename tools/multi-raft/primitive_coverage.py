@@ -648,6 +648,7 @@ JOURNAL_RULES = {
 # The execution's RustFS container carries this role label.
 ROLE_LABEL = "io.cellar.primitive.role"
 SLOT_ROLE_LABEL = "io.cellar.primitive.slot-role"
+EXECUTION_LABEL = "io.cellar.primitive.run"
 RUSTFS_RULES = {"rustfs-unavailable": "die", "rustfs-returned": "start"}
 
 
@@ -669,7 +670,7 @@ def read_journal(data):
     return entries
 
 
-def journal_match(entries, start, steps, subject=None):
+def journal_match(entries, start, steps, subject=None, network=None):
     """Return the position after `steps` occur in order from `start`, or None."""
     position = start
     for kind, action, attribute, values in steps:
@@ -677,6 +678,7 @@ def journal_match(entries, start, steps, subject=None):
                          if entries[index][:2] == (kind, action)
                          and (entries[index][2] == subject if subject is not None
                               else entries[index][3].get(ROLE_LABEL) == "rustfs")
+                         and (kind != "network" or (network is not None and entries[index][3].get("name") == network))
                          and (attribute is None or entries[index][3].get(attribute) in values)), None)
         if position is None:
             return None
@@ -694,6 +696,11 @@ def replacement_standby(subjects, source_voters):
 def check_journal(entries, observation):
     """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
     voters = {process["id"] for process in observation["processes"]}
+    executions = {attrs[EXECUTION_LABEL] for kind, action, subject, attrs in entries
+                  if (kind, action) == ("container", "create") and subject in voters
+                  and attrs.get(ROLE_LABEL) == "voter" and matches(attrs.get(EXECUTION_LABEL), ID)}
+    require(len(executions) <= 1, "Docker journal mixes voter executions")
+    network = next((f"cprim-{execution}" for execution in executions), None)
     cursor = 0
     for event in observation["events"]:
         kind = event["kind"]
@@ -716,7 +723,7 @@ def check_journal(entries, observation):
         ends = []
         for subject in (subject for subject in event["subjects"] if subject in voters):
             matched = [end for steps in alternatives
-                       if (end := journal_match(entries, cursor, steps, subject)) is not None]
+                       if (end := journal_match(entries, cursor, steps, subject, network)) is not None]
             require(matched or quantifier == "any",
                     f"Docker journal lacks {kind} for voter {subject[:12]} after the preceding fault")
             if matched:

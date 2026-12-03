@@ -334,14 +334,24 @@ report and into the guest, checking each digest.
 
 For each execution the runner records `docker events` for the execution's
 label, from before its first resource exists, as `journal.jsonl`. It creates
-one bridge network on a free `10.231.N.0/24`, one RustFS container on a fresh
-volume, and one container per slot: one CPU, 3 GiB and no swap, no restart
+two bridge networks on free `10.231.N.0/24` subnets. Voters bind their public
+and peer listeners to the execution bridge and reach the fresh RustFS volume
+over the internal object-store bridge. A partition detaches the first bridge
+and checks that the same voter keeps its RustFS attachment. The verifier
+matches fault events to the execution bridge recorded for the voter. Each
+slot has one container with one CPU, 3 GiB and no swap, no restart
 policy, a read-only root, a private `/tmp`, no capabilities, the guest user and
 one bind-mounted disk. Each slot's process record is its container ID, disk
 and cgroup, from the limits the guest reads in `cpu.max`, `memory.max` and
 `memory.swap.max`. A capacity attestation carries those limits and the
 digest of that record. A retained restart is `docker start` of the same
 container, which keeps its identity, disk and cgroup.
+
+For a scoped SQL recovery diagnostic, pass `--entry sql-binding --scenario
+leader --only sql-binding-leader-mmq1 --probe sql-minority` with the Docker
+arguments above. The minority probe uses three voters. `--probe
+sql-managed-replacement` uses a measured fourth slot in a managed namespace.
+Both retain the physical journal and stay outside acceptance assembly.
 
 The test runs in the guest, outside every container, from a mirror of the
 report. The runner copies the execution back with every file's digest

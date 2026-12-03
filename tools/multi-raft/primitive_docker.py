@@ -128,7 +128,7 @@ class Colima:
 
 
 class Docker:
-    """One execution's constrained voters, RustFS and network on a Colima lab.
+    """One execution's constrained voters, RustFS and bridges on a Colima lab.
 
     Each voter is a container with one CPU, 3 GiB and no swap, a read-only
     root, a private /tmp, no capabilities, a non-root user and one bind-mounted
@@ -148,6 +148,7 @@ class Docker:
         self.report = f"{guest_root}/report"
         self.private.mkdir(parents=True)
         self.voters, self.containers, self.restarts, self.events = [], {}, {}, None
+        self.networks = []
         self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
         self.labels = ["--label", f"{LABEL}={ident}"]
@@ -173,27 +174,40 @@ class Docker:
         for name in self.lab.docker("network", "ls", "--format", "{{.ID}}").split():
             used.update(re.findall(r"10\.231\.(\d+)\.0/24", self.lab.docker(
                 "network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", name)))
-        octet = next(octet for octet in range(1, 255) if str(octet) not in used)
-        self.prefix = f"10.231.{octet}"
+        available = [octet for octet in range(1, 255) if str(octet) not in used]
+        require(len(available) >= 2, "The Docker lab needs two available execution subnets")
+        self.prefix, self.storage_prefix = (f"10.231.{octet}" for octet in available[:2])
         self.network_name = f"cprim-{self.ident}"
+        self.storage_network = f"{self.network_name}-objects"
         self.lab.docker("network", "create", "--driver", "bridge", "--subnet", f"{self.prefix}.0/24",
                         *self.labels, self.network_name)
+        self.networks.append(self.network_name)
+        self.lab.docker("network", "create", "--driver", "bridge", "--internal",
+                        "--subnet", f"{self.storage_prefix}.0/24", *self.labels, self.storage_network)
+        self.networks.append(self.storage_network)
+
+    def storage_endpoint(self):
+        return f"http://{self.storage_prefix}.2:9000"
+
+    def attachments(self, suffix):
+        return ["--network", f"name={self.network_name},ip={self.prefix}.{suffix}",
+                "--network", f"name={self.storage_network},ip={self.storage_prefix}.{suffix}"]
 
     def start_rustfs(self):
         port, = free_ports(1)
         name = f"cprim-{self.ident}-rustfs"
         self.containers["rustfs"] = self.lab.docker(
             "run", "--detach", "--name", name, *self.labels, "--label", f"{ROLE}=rustfs",
-            "--network", self.network_name, "--ip", f"{self.prefix}.2", "--cpus", "1", "--memory", "2g",
+            *self.attachments(2), "--cpus", "1", "--memory", "2g",
             "--memory-swap", "2g", "--restart", "no", "--publish", f"127.0.0.1:{port}:9000",
             "--env", "RUSTFS_ACCESS_KEY", "--env", "RUSTFS_SECRET_KEY", "--env", "RUSTFS_CONSOLE_ENABLE=false",
             "--env", "RUSTFS_OBS_LOGGER_LEVEL=error", "--mount", f"type=volume,src={name}-objects,dst=/data",
             RUSTFS_IMAGE, "/data",
             environment={"RUSTFS_ACCESS_KEY": self.secrets["access"], "RUSTFS_SECRET_KEY": self.secrets["secret"]})
-        # The host reaches RustFS through Colima's loopback forward; voters
-        # reach it on the execution's bridge.
+        # The host reaches RustFS through Colima's loopback forward. A voter
+        # keeps its internal storage interface when its Raft bridge is detached.
         self.bucket = probe_bucket(f"http://127.0.0.1:{port}", self.secrets)
-        return {"endpoint": f"http://{self.prefix}.2:9000", "bucket": self.bucket, "prefix": "run"}
+        return {"endpoint": self.storage_endpoint(), "bucket": self.bucket, "prefix": "run"}
 
     def address(self, slot, port):
         return f"{self.prefix}.{10 + slot}:{self.PORTS[port]}"
@@ -248,8 +262,8 @@ class Docker:
                        "CELLAR_SHUTDOWN_TOTAL_MS": "10000", "CELLAR_SHUTDOWN_REPORT_JSON": "1"}
         role = voter.get("role", "voter")
         arguments = ["create", "--name", f"cprim-{self.ident}-slot-{slot}", *self.labels, "--label", f"{ROLE}=voter",
-                     "--label", f"io.cellar.primitive.slot={slot}", "--network", self.network_name,
-                     "--ip", f"{self.prefix}.{10 + slot}", "--restart", "no", "--cpus", "1",
+                     "--label", f"io.cellar.primitive.slot={slot}", *self.attachments(10 + slot),
+                     "--restart", "no", "--cpus", "1",
                      "--memory", str(MEMORY_BYTES), "--memory-swap", str(MEMORY_BYTES), "--cap-drop", "ALL",
                      "--security-opt", "no-new-privileges", "--read-only",
                      "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728", "--user", self.user,
@@ -266,7 +280,7 @@ class Docker:
             arguments += ["-c", STANDBY_ENTRYPOINT, "cellar-primitive-standby"]
         arguments += ["--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
                       "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
-                      "--endpoint", f"http://{self.prefix}.2:9000", "--region", "us-east-1"]
+                      "--endpoint", self.storage_endpoint(), "--region", "us-east-1"]
         voter["container"] = self.lab.docker(*arguments, environment=environment)
         self.containers[f"slot-{slot}"] = voter["container"]
 
@@ -466,8 +480,8 @@ done''', timeout=20)
             attempt(self.lab.docker, "stop", "--time", "30", self.containers["rustfs"], timeout=120)
         for container in self.containers.values():
             attempt(self.lab.docker, "rm", container)
-        if getattr(self, "network_name", None):
-            attempt(self.lab.docker, "network", "rm", self.network_name)
+        for network in reversed(self.networks):
+            attempt(self.lab.docker, "network", "rm", network)
         if self.events is not None:
             # The daemon delivers the last events shortly after the action.
             time.sleep(2)
