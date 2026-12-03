@@ -301,6 +301,7 @@ class ManifestStagingTests(unittest.TestCase):
         lab.network_name, lab.ident, lab.labels = "owned-network", "port-owner-run", []
         lab.controller_image, lab.scaffold_image = "controller-image", "scaffold-image"
         lab.helper_image = "sha256:" + "d" * 64
+        lab.allow_reopen = False
         lab.provider_owner, lab.containers = "owner", {}
         lab.voters = [{"slot": slot, "disk": f"/guest/slot-{slot}"} for slot in range(3)]
 
@@ -314,6 +315,7 @@ class ManifestStagingTests(unittest.TestCase):
         self.assertEqual(start, ("start", "c" * 64))
         config, mode = lab.lab.files["/guest/run/port-controller"]["controller.json"]
         self.assertEqual(json.loads(config)["helper_image"], lab.helper_image)
+        self.assertNotIn("allow_reopen", json.loads(config))
         self.assertEqual(mode, 0o600)
         for slot in range(3):
             disk = f"/guest/slot-{slot}"
@@ -523,6 +525,78 @@ class LeasedGenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(RunnerError, "one abnormal close"):
             probe.exercise_leased_generation(lab, lab.processes, record)
         self.assertNotIn("destroyed", record)
+
+
+class FakeProviderRestartLab(FakeGenerationLab):
+    def __init__(self):
+        super().__init__()
+        self.reopened = False
+        self.resource_survived = False
+
+    def restart_controller(self, original):
+        self.calls.append(("controller-stop",))
+        self.calls.append(("controller-start",))
+        self.reopened, self.closed = True, True
+        return {"container": "controller", "before": original,
+                "after": self.process_state("controller")}
+
+    def process_state(self, process):
+        if self.reopened and process == "controller":
+            return {"running": True, "exit_code": 0, "pid": 45}
+        if process == "1" * 64:
+            return {"running": self.resource_survived, "exit_code": 0,
+                    "pid": 51 if self.resource_survived else 0}
+        return super().process_state(process)
+
+
+class ProviderRestartTests(unittest.TestCase):
+    def test_controller_reopens_exact_container_and_checks_process_start(self):
+        lab = probe.PortLab.__new__(probe.PortLab)
+        lab.allow_reopen = True
+        lab.prefix = "10.231.4"
+        lab.containers = {"port-controller": "c" * 64}
+        lab.lab = Mock()
+        original = {"running": True, "exit_code": 0, "pid": 30}
+        stopped = {"running": False, "exit_code": 0, "pid": 0}
+        lab.process_state = Mock(side_effect=[original, stopped, original])
+        ready = probe.CONTROLLER_READY + "10.231.4.3:7801"
+        lab.lab.docker.side_effect = [ready, "", "", f"{ready}\n{ready}"]
+        lab.lab.run.side_effect = ["30 (controller) S " + "0 " * 18 + f"{start} 0" for start in (300, 301)]
+        reopened = lab.restart_controller(original)
+        self.assertEqual(reopened["before"]["start_ticks"], 300)
+        self.assertEqual(reopened["after"]["start_ticks"], 301)
+        stop, start = [call.args for call in lab.lab.docker.call_args_list][1:3]
+        self.assertEqual(stop, ("stop", "--time", "60", "c" * 64))
+        self.assertEqual(start, ("start", "c" * 64))
+
+    def test_restart_retires_socket_and_keeps_the_original_voters(self):
+        lab, record = FakeProviderRestartLab(), {}
+        probe.exercise_provider_restart(lab, lab.processes, record)
+        self.assertEqual(record["provider_restart"]["before"]["pid"], 30)
+        self.assertEqual(record["provider_restart"]["after"]["pid"], 45)
+        self.assertEqual(record["provider_close"]["socket"]["closes"],
+                         [{"code": 1006, "reason": "", "was_clean": False}])
+        self.assertEqual(lab.lab.run.call_count, 2)
+        self.assertTrue(record["destroyed"])
+        self.assertEqual(lab.calls[-4:], [("controller-stop",), ("controller-start",),
+                                         ("destroy", 0), ("verified-provider-cleanup",)])
+
+    def test_retained_backend_must_fence_the_original_resource(self):
+        lab, record = FakeProviderRestartLab(), {}
+        lab.resource_survived = True
+        with self.assertRaisesRegex(RunnerError, "did not fence"):
+            probe.exercise_provider_restart(lab, lab.processes, record)
+        self.assertNotIn(("destroy", 0), lab.calls)
+
+    def test_docker_journal_requires_two_clean_controller_lifetimes(self):
+        controller, peer = "e" * 64, "b" * 64
+        started, died = event("start", controller), event("die", controller, exitCode="0")
+        other = event("die", peer, exitCode="137")
+        probe.verify_provider_restart("\n".join((started, died, other, started, died)).encode(), controller)
+        for entries in ((started, died), (started, event("die", controller, exitCode="137"), started, died),
+                        (started, died, started, died, started, died)):
+            with self.subTest(entries=entries), self.assertRaisesRegex(RunnerError, "exactly one retained"):
+                probe.verify_provider_restart("\n".join(entries).encode(), controller)
 
 
 class FakeInvocationRelayLab(FakeLeasedLab):

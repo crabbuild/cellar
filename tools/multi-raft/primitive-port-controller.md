@@ -117,6 +117,15 @@ new generation, Engine identity and socket. The voters and controller retain
 their original processes and the group keeps its term. Run both image forms
 at each durability minimum.
 
+Add `--provider-restart` to stop and reopen the exact controller container
+while a leased WebSocket is open. The fixture reuses the original journals,
+listener address, server certificate and voter permissions. The driver
+requires the old application and relay processes to stop, one durable
+abnormal close with code 1006, and a public destroy through the reopened
+controller. The voters and their group's term remain the same. The Docker
+journal must show two clean controller lifetimes. The retained server
+credential file stays in the controller's private directory.
+
 Add `--invocation-relays` to exercise `Port::connect` and
 `Port::connect_websocket`. The first leader exchanges bytes over both SDK
 transports, then holds both open in a second invocation. The driver records

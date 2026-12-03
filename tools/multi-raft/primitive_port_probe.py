@@ -35,6 +35,7 @@ RELAY = ("/bin/busybox", "nc", "127.0.0.1", "8080")
 SOCKET_STATE = "/sdk/p0/container-port-socket-state"
 PROVIDER_LEASE_SECONDS = 90
 CONTROLLER_PORT = 7801
+CONTROLLER_READY = "Docker port controller listening on "
 SDK_TIMEOUT_MS = 5000
 HELD_INVOCATION_MS = 30_000
 OUTBOUND_TIMEOUT_MS = 15_000
@@ -67,11 +68,12 @@ class PortLab(Docker):
     """Attach the independent controller before the inherited voter provision."""
 
     def __init__(self, lab, voter_image, controller_image, scaffold_image, guest, private, ident, *,
-                 deployment, helper_image=None):
+                 deployment, helper_image=None, allow_reopen=False):
         super().__init__(lab, voter_image, guest, private, deployment["namespace"], deployment, ident)
         self.controller_image = controller_image
         self.scaffold_image = scaffold_image
         self.helper_image = helper_image
+        self.allow_reopen = allow_reopen
         self.provider_owner = secrets.token_hex(16)
         self.client = secrets.token_hex(16)
         self.command_sequence = 0
@@ -85,6 +87,8 @@ class PortLab(Docker):
                    "image": self.scaffold_image, "owner": self.provider_owner, "state_dir": "/data/state"}
         if self.helper_image is not None:
             options["helper_image"] = self.helper_image
+        if self.allow_reopen:
+            options["allow_reopen"] = True
         self.lab.push(directory, {"controller.json": (json.dumps(options).encode(), 0o600)})
         engine_group = self.lab.run(f"stat -c %g -- {ENGINE_SOCKET}", timeout=15).strip()
         require(engine_group.isdecimal(), "The guest Engine socket group is invalid")
@@ -178,6 +182,35 @@ class PortLab(Docker):
         output = self.lab.docker("inspect", "--format", "{{json .State}}", process, timeout=15)
         value = json.loads(output)
         return {"pid": value["Pid"], "running": value["Running"], "exit_code": value["ExitCode"]}
+
+    def restart_controller(self, original):
+        require(self.allow_reopen, "This controller was started without retained restart")
+        controller = self.containers["port-controller"]
+        require(self.process_state(controller) == original, "The original controller process changed")
+        ready = CONTROLLER_READY + f"{self.prefix}.3:{CONTROLLER_PORT}"
+        require(self.lab.docker("logs", controller, timeout=10).splitlines().count(ready) == 1,
+                "The controller did not have exactly one ready boot")
+        old_pid = original["pid"]
+        old_start = listener_start(self.lab.run(f"cat /proc/{old_pid}/stat", timeout=10).strip(), old_pid)
+        self.lab.docker("stop", "--time", "60", controller, timeout=75)
+        stopped = self.process_state(controller)
+        require(stopped == {"pid": 0, "running": False, "exit_code": 0},
+                f"The original controller did not join: {stopped}")
+        self.lab.docker("start", controller, timeout=30)
+        deadline = time.monotonic() + 35
+        while (remaining := deadline - time.monotonic()) > 0:
+            current = self.process_state(controller)
+            require(current["running"] and current["pid"] > 0, "The reopened controller exited")
+            boots = self.lab.docker("logs", controller, timeout=min(5, remaining)).splitlines().count(ready)
+            if boots == 2:
+                pid = current["pid"]
+                started = listener_start(self.lab.run(f"cat /proc/{pid}/stat", timeout=10).strip(), pid)
+                require((pid, started) != (old_pid, old_start), "The original controller still owns the listener")
+                return {"container": controller, "before": {**original, "start_ticks": old_start},
+                        "stopped": stopped, "after": {**current, "start_ticks": started}}
+            require(boots == 1, "The controller was unexpectedly reopened more than once")
+            time.sleep(0.1)
+        raise RunnerError("The reopened controller did not bind its original listener")
 
     def listener(self, resource):
         require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
@@ -588,11 +621,7 @@ def leased_generation(lab, leader):
     return {"socket": socket, "endpoint": endpoint, "listener": listener, "relay": relay}
 
 
-def check_retired_generation(lab, leader, generation):
-    resource = generation["endpoint"]["resource"]
-    require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
-    listed = lab.lab.docker("ps", "--all", "--quiet", "--no-trunc", "--filter", f"id={resource}", timeout=10)
-    require(not listed.strip(), "The public command returned before the old Engine resource was removed")
+def check_retired_processes(lab, generation):
     for label in ("listener", "relay"):
         process = generation[label]
         pid = process["pid"]
@@ -600,8 +629,10 @@ def check_retired_generation(lab, leader, generation):
         path = f"/proc/{pid}/stat"
         stat = lab.lab.run(f"if test -e {path}; then cat {path} || test ! -e {path}; fi", timeout=5).strip()
         require(not stat or listener_start(stat, pid) != process["start_ticks"],
-                f"The public command returned while the original {label} still ran")
-    deadline = time.monotonic() + PROVIDER_LEASE_SECONDS
+                f"The original {label} still ran after provider retirement")
+
+
+def wait_generation_close(lab, leader, generation, deadline):
     while (left := deadline - time.monotonic()) > 0:
         state = socket_state(lab, leader, min(5, left), allow_unavailable=True)
         if state is not None:
@@ -609,10 +640,20 @@ def check_retired_generation(lab, leader, generation):
                     "The retired generation changed the open socket's identity or frames")
             if state["closes"]:
                 require(state["closes"] == [{"code": 1006, "reason": "", "was_clean": False}],
-                        "Generation retirement must commit one abnormal close")
+                        "Provider retirement must commit one abnormal close")
+                require(time.monotonic() <= deadline, "The close was observed past the provider lease")
                 return state
         time.sleep(0.1)
-    raise RunnerError("Generation retirement did not commit the leased socket's close")
+    raise RunnerError("Provider retirement did not commit the leased socket's close")
+
+
+def check_retired_generation(lab, leader, generation):
+    resource = generation["endpoint"]["resource"]
+    require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
+    listed = lab.lab.docker("ps", "--all", "--quiet", "--no-trunc", "--filter", f"id={resource}", timeout=10)
+    require(not listed.strip(), "The public command returned before the old Engine resource was removed")
+    check_retired_processes(lab, generation)
+    return wait_generation_close(lab, leader, generation, time.monotonic() + PROVIDER_LEASE_SECONDS)
 
 
 def exercise_leased_generation(lab, processes, record):
@@ -645,6 +686,38 @@ def exercise_leased_generation(lab, processes, record):
             "The diagnostic changed a voter or controller process")
     lab.clean_provider()
     record["destroyed"] = True
+
+
+def exercise_provider_restart(lab, processes, record):
+    slots = list(range(INITIAL_VOTERS))
+    controller, voters = start_fixture(lab, processes, record)
+    leader, before = settled(lab, slots)
+    original = leased_generation(lab, leader)
+    record["original_socket"] = original
+
+    deadline = time.monotonic() + PROVIDER_LEASE_SECONDS
+    record["provider_restart"] = lab.restart_controller(controller)
+    resource = original["endpoint"]["resource"]
+    retained = lab.process_state(resource)
+    require(retained["running"] is False and retained["pid"] == 0,
+            "The reopened provider did not fence the original Engine resource")
+    check_retired_processes(lab, original)
+    close = wait_generation_close(lab, leader, original, deadline)
+    record["provider_close"] = {"socket": close, "retained": retained}
+
+    # This public command must authenticate to the reopened provider with the
+    # manifests already loaded by the original voters.
+    destroyed = lab.action(leader, "destroy")
+    require(destroyed.get("destroyed") is True, "The reopened provider did not accept public Destroy")
+    require(socket_state(lab, leader, 5) == close, "The reopened provider changed the committed close")
+    stable, after = settled(lab, slots)
+    require(stable == leader and after[leader]["term"] == before[leader]["term"]
+            and group_identity(after[leader]) == group_identity(before[leader]),
+            "A leadership change interfered with the provider restart")
+    require(all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in slots),
+            "The provider restart changed a voter process")
+    lab.clean_provider()
+    record.update(destroy=destroyed, destroyed=True, voters=after)
 
 
 def wait_relays(lab, resource, count, deadline, *, pending=None, upgrades=None):
@@ -795,6 +868,13 @@ def verify_journal(data, process, *, restarted=False):
     return starts[0] if restarted else kills[0]
 
 
+def verify_provider_restart(data, controller):
+    lifecycle = [(kind, attributes.get("exitCode")) for kind_type, kind, subject, attributes in read_journal(data)
+                 if kind_type == "container" and subject == controller and kind in ("start", "die")]
+    require(lifecycle == [("start", None), ("die", "0"), ("start", None), ("die", "0")],
+            "Docker did not record exactly one retained controller restart and joined shutdown")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("voter-image", "controller-image", "scaffold-image", "colima-profile"):
@@ -806,6 +886,8 @@ def main():
                        help="exercise public leased WebSocket leadership and socket-owner loss")
     cases.add_argument("--leased-generation", action="store_const", dest="case", const="leased-generation",
                        help="exercise live leased WebSocket retirement on replacing start and destroy")
+    cases.add_argument("--provider-restart", action="store_const", dest="case", const="provider-restart",
+                       help="exercise leased WebSocket loss when the original Docker backend reopens")
     cases.add_argument("--invocation-relays", action="store_const", dest="case", const="invocation-relays",
                        help="exercise public invocation TCP and WebSocket relays across a term change")
     cases.add_argument("--outbound-interception", action="store_const", dest="case", const="outbound",
@@ -853,13 +935,15 @@ def main():
         ident = "port-owner-" + secrets.token_hex(6)
         stage_image(lab, args.voter_image, report, f"{guest}/report", digests, voter_only=True)
         platform = PortLab(lab, args.voter_image, args.controller_image, args.scaffold_image,
-                           guest, private, ident, deployment=deployment, helper_image=args.egress_helper_image)
+                           guest, private, ident, deployment=deployment, helper_image=args.egress_helper_image,
+                           allow_reopen=args.case == "provider-restart")
         record["run"] = ident
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, digests["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)
         record["voter_profiles"] = platform.observe_profile()
         probes = {"fetch": exercise, "leased-websocket": exercise_leased,
                   "leased-generation": exercise_leased_generation,
+                  "provider-restart": exercise_provider_restart,
                   "invocation-relays": exercise_invocation_relays, "outbound": exercise_outbound}
         probes[args.case](platform, processes, record)
         record["status"] = "passed"
@@ -892,6 +976,8 @@ def main():
                     if "socket_owner_kill" in record:
                         second = verify_journal(data, record["socket_owner_kill"]["process"])
                         require(restarted and first < second, "Socket owner died before RF3 was restored")
+                if "provider_restart" in record:
+                    verify_provider_restart(data, record["provider_restart"]["container"])
             except (RunnerError, OSError, ValueError) as error:
                 errors.append(platform.control_error(error))
             if errors:

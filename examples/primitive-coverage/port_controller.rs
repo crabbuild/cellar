@@ -29,7 +29,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
     RootCertStore,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{DirBuilder, File, OpenOptions},
@@ -53,6 +53,8 @@ struct Config {
     owner: String,
     state_dir: PathBuf,
     helper_image: Option<String>,
+    #[serde(default)]
+    allow_reopen: bool,
 }
 
 impl Config {
@@ -127,9 +129,45 @@ struct ClientManifests {
     voters: Vec<VoterCredential>,
 }
 
-fn credentials() -> Result<(ServerTls, ClientManifests)> {
-    let cluster = configuration::cluster()?.bytes();
-    let namespace = Namespace::Probe.id()?.bytes();
+/// Private server state used only by the controller restart diagnostic. The
+/// voters keep their original manifests and never receive the server key.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ServerCredentials {
+    ca: Vec<u8>,
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+    client_pins: Vec<[u8; 32]>,
+}
+
+impl ServerCredentials {
+    fn tls(self) -> Result<ServerTls> {
+        ensure!(
+            self.client_pins.len() == INITIAL_VOTERS,
+            "port controller must retain its original voter permissions"
+        );
+        let cluster = configuration::cluster()?.bytes();
+        let namespace = Namespace::Probe.id()?.bytes();
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(CertificateDer::from(self.ca))?;
+        Ok(ServerTls {
+            certificates: vec![CertificateDer::from(self.certificate)],
+            key: PrivatePkcs8KeyDer::from(self.key).into(),
+            client_roots,
+            permissions: self
+                .client_pins
+                .into_iter()
+                .map(|certificate_sha256| Permission {
+                    certificate_sha256,
+                    cluster,
+                    namespace,
+                })
+                .collect(),
+        })
+    }
+}
+
+fn credentials() -> Result<(ServerCredentials, ClientManifests)> {
     let mut ca = CertificateParams::new(Vec::<String>::new())?;
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
@@ -139,9 +177,7 @@ fn credentials() -> Result<(ServerTls, ClientManifests)> {
         .der()
         .clone();
     let pin = Sha256::digest(certificate.as_ref()).into();
-    let mut client_roots = RootCertStore::empty();
-    client_roots.add(ca.der().clone())?;
-    let mut permissions = Vec::with_capacity(INITIAL_VOTERS);
+    let mut client_pins = Vec::with_capacity(INITIAL_VOTERS);
     let mut voters = Vec::with_capacity(INITIAL_VOTERS);
     for slot in 0..INITIAL_VOTERS {
         let key = KeyPair::generate()?;
@@ -149,21 +185,17 @@ fn credentials() -> Result<(ServerTls, ClientManifests)> {
             .signed_by(&key, &ca)?
             .der()
             .clone();
-        permissions.push(Permission {
-            certificate_sha256: Sha256::digest(certificate.as_ref()).into(),
-            cluster,
-            namespace,
-        });
+        client_pins.push(Sha256::digest(certificate.as_ref()).into());
         voters.push(VoterCredential {
             certificate,
             key: key.serialize_der(),
         });
     }
-    let tls = ServerTls {
-        certificates: vec![certificate],
-        key: PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
-        client_roots,
-        permissions,
+    let tls = ServerCredentials {
+        ca: ca.der().to_vec(),
+        certificate: certificate.to_vec(),
+        key: server_key.serialize_der(),
+        client_pins,
     };
     let manifests = ClientManifests {
         ca: ca.der().to_vec(),
@@ -219,6 +251,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "retained controller file exceeds its limit"
+    );
+    Ok(bytes)
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let mut arguments = std::env::args_os().skip(1);
@@ -233,43 +275,76 @@ async fn main() -> Result<()> {
     let policy = config.policy();
     policy.identity()?;
     let outbound = policy.outbound.is_some().then(|| policy.clone());
-    let (tls, clients) = credentials()?;
+    let reopen = config.allow_reopen && config.state_dir.join("clients").try_exists()?;
+    let (server_credentials, clients, controller_id) = if reopen {
+        let bytes = read_bounded(
+            &config.state_dir.join("server-credentials.json"),
+            MAX_ENDPOINT_BYTES,
+        )?;
+        let mut id = [0; 16];
+        let encoded = read_bounded(&config.state_dir.join("controller-id"), 32)?;
+        hex::decode_to_slice(encoded, &mut id)?;
+        (serde_json::from_slice(&bytes)?, None, id)
+    } else {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&config.state_dir)
+            .context("create fresh private port controller state directory")?;
+        let (server, clients) = credentials()?;
+        if config.allow_reopen {
+            let bytes = serde_json::to_vec(&server)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_ENDPOINT_BYTES,
+                "server credentials exceed their restart bound"
+            );
+            write_private(&config.state_dir.join("server-credentials.json"), &bytes)?;
+        }
+        (server, Some(clients), [0; 16])
+    };
+    let tls = server_credentials.tls()?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&config.state_dir)
-        .context("create fresh private port controller state directory")?;
 
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     let result = async {
-        let backend =
-            DockerBackend::create(domain.clone(), policy, Arc::new(NoDisasterAuthority)).await?;
+        let backend = if reopen {
+            DockerBackend::open(domain.clone(), policy, Arc::new(NoDisasterAuthority)).await?
+        } else {
+            DockerBackend::create(domain.clone(), policy, Arc::new(NoDisasterAuthority)).await?
+        };
         let result = async {
-            let recovery_secret = domain
-                .run(async {
-                    let mut key = [0; 32];
-                    cellar::asyncrt::rng("primitive-port-controller-recovery").fill_bytes(&mut key);
-                    key
-                })
-                .await?;
-            let controller = ExecutionController::create(
-                domain.clone(),
-                ExecutionControllerOptions {
-                    directory: config.state_dir.join("controller"),
-                    controller_id: [0; 16],
-                    backend: backend.identity(),
-                    limits: ExecutionControllerLimits::default(),
-                },
-                backend.clone(),
-                recovery_secret,
-            )
-            .await?;
+            let options = ExecutionControllerOptions {
+                directory: config.state_dir.join("controller"),
+                controller_id,
+                backend: backend.identity(),
+                limits: ExecutionControllerLimits::default(),
+            };
+            let controller = if reopen {
+                ExecutionController::open(domain.clone(), options, backend.clone()).await?
+            } else {
+                let recovery_secret = domain
+                    .run(async {
+                        let mut key = [0; 32];
+                        cellar::asyncrt::rng("primitive-port-controller-recovery")
+                            .fill_bytes(&mut key);
+                        key
+                    })
+                    .await?;
+                ExecutionController::create(
+                    domain.clone(),
+                    options,
+                    backend.clone(),
+                    recovery_secret,
+                )
+                .await?
+            };
             let result = async {
-                write_private(
-                    &config.state_dir.join("controller-id"),
-                    hex::encode(controller.options().controller_id).as_bytes(),
-                )?;
+                if !reopen {
+                    write_private(
+                        &config.state_dir.join("controller-id"),
+                        hex::encode(controller.options().controller_id).as_bytes(),
+                    )?;
+                }
                 let server = ControllerServer::bind(
                     domain.clone(),
                     controller.clone(),
@@ -278,13 +353,15 @@ async fn main() -> Result<()> {
                 )
                 .await?;
                 let result = async {
-                    clients.publish(
-                        &config.state_dir,
-                        server.address(),
-                        &controller,
-                        outbound.as_ref(),
-                    )?;
-                    eprintln!("Docker port controller listening on {}", server.address());
+                    if let Some(clients) = clients {
+                        clients.publish(
+                            &config.state_dir,
+                            server.address(),
+                            &controller,
+                            outbound.as_ref(),
+                        )?;
+                    }
+                    println!("Docker port controller listening on {}", server.address());
                     cellar::asyncrt::select_biased! {
                         "stop the Docker port controller on a process shutdown signal";
                         _ = terminate.recv() => Ok(()),
