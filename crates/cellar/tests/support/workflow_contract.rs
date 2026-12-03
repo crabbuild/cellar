@@ -616,6 +616,7 @@ pub(crate) async fn workflow(
         }
         "race" => {
             struct RecordExit(Arc<Signals>);
+
             impl Drop for RecordExit {
                 fn drop(&mut self) {
                     self.0.race_exits.fetch_add(1, Ordering::SeqCst);

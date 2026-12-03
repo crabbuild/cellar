@@ -15,13 +15,19 @@ import unittest.mock
 import primitive_coverage as coverage
 
 
-def docker_event(kind, action, subject, **attributes):
+def docker_event(kind, action, subject, *, time_ns=1, **attributes):
     if kind == "network":
         actor = {"ID": "f" * 64, "Attributes": {"container": subject, **attributes}}
     else:
         actor = {"ID": subject, "Attributes": attributes}
     return json.dumps({"Type": kind, "Action": action, "Actor": actor, "scope": "local",
-                       "time": 1, "timeNano": 1})
+                       "time": 1, "timeNano": time_ns})
+
+
+def clock_journal_event(event, time_ns):
+    return docker_event("runner-clock", "offset", event["subjects"][0], time_ns=time_ns,
+                        before=str(event["clock"]["offset_before_ms"]),
+                        after=str(event["clock"]["offset_after_ms"]))
 
 
 def replacement_cuts(group, removed, joining):
@@ -328,12 +334,16 @@ class CoverageTests(unittest.TestCase):
             test = binaries["test"]["artifact"]["path"]
             events = [docker_event("container", "create", process_ids[0],
                                    **{coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
+            clock_confirmation = None
             for event in observations["events"]:
                 kind = event["kind"]
+                if (entry["id"], scenario) == ("kv-binding", "clock"):
+                    if kind in {"timer-recovered", "kv-ttl-rearmed"}:
+                        clock_confirmation = event["sequence"]
+                    elif kind in coverage.KV_TTL_READBACKS:
+                        clock_confirmation = None
                 if kind in coverage.CLOCK_DIRECTIONS:
-                    events.append(docker_event("runner-clock", "offset", event["subjects"][0],
-                                               before=str(event["clock"]["offset_before_ms"]),
-                                               after=str(event["clock"]["offset_after_ms"])))
+                    events.append(clock_journal_event(event, clock_confirmation or event["sequence"]))
                 elif kind in coverage.RUSTFS_RULES:
                     events.append(docker_event("container", coverage.RUSTFS_RULES[kind], "9" * 64,
                                                **{coverage.ROLE_LABEL: "rustfs"}))
@@ -1375,6 +1385,68 @@ class RunCheckTests(unittest.TestCase):
         survived["new_expiry_floor_ms"] -= 1000
         records[-1]["observed"]["result_sha256"] = coverage.sha(b"null")
         with self.assertRaisesRegex(coverage.CoverageError, "rearmed value"):
+            check()
+
+    def test_kv_ttl_requires_the_same_joint_offset_and_a_continuous_voter_clock(self):
+        voters = ["original", "successor", "follower"]
+        events, records = kv_clock_fixture("native", voters)
+        observation = {"events": events, "groups": [{"history": "kv/group/initial", "voters": voters}]}
+
+        def check():
+            coverage.check_kv_clock_recovery(
+                {"records": records}, observation, {"id": "kv-binding"}, "clock",
+                {"backend": "cell-group-raft", "path": "native"})
+
+        check()
+        follower = events[-2]["clock"]
+        follower["offset_after_ms"] += 1
+        follower["wall_after_ms"] += 1
+        with self.assertRaisesRegex(coverage.CoverageError, "one common offset"):
+            check()
+        follower["offset_after_ms"] -= 1
+        follower["wall_after_ms"] -= 1
+        follower["offset_before_ms"] -= 1
+        follower["wall_before_ms"] -= 1
+        with self.assertRaisesRegex(coverage.CoverageError, "prior offset"):
+            check()
+
+    def test_kv_ttl_journal_requires_one_confirmation_per_coordinated_cut(self):
+        voters = ["original", "successor", "follower"]
+        events, _ = kv_clock_fixture("native", voters)
+        observation = {"events": events, "processes": [{"id": voter} for voter in voters]}
+        journal = []
+        batch = None
+        for event in events:
+            kind = event["kind"]
+            if kind in {"timer-recovered", "kv-ttl-rearmed"}:
+                batch = event["sequence"]
+            elif kind in coverage.KV_TTL_READBACKS:
+                batch = None
+            if kind in coverage.CLOCK_DIRECTIONS:
+                journal.append(clock_journal_event(event, batch or event["sequence"]))
+            elif kind in {"process-suspended", "process-resumed"}:
+                action = "pause" if kind == "process-suspended" else "unpause"
+                journal.append(docker_event("container", action, event["subjects"][0]))
+
+        def check():
+            coverage.check_journal(coverage.read_journal("\n".join(journal).encode()), observation)
+
+        check()
+        saved = journal[-1]
+        call = json.loads(saved)
+        call["timeNano"] += 1
+        journal[-1] = json.dumps(call)
+        with self.assertRaisesRegex(coverage.CoverageError, "one coordinated confirmation"):
+            check()
+        journal[-1] = saved
+        original = journal[-3:]
+        first_confirmation = json.loads(journal[-4])["timeNano"]
+        journal[-3:] = [json.dumps({**json.loads(line), "timeNano": first_confirmation}) for line in original]
+        with self.assertRaisesRegex(coverage.CoverageError, "after its preceding cut"):
+            check()
+        journal[-3:] = original
+        journal.append(clock_journal_event(events[-2], 99))
+        with self.assertRaisesRegex(coverage.CoverageError, "unobserved clock offset"):
             check()
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):

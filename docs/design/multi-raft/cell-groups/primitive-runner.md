@@ -797,7 +797,10 @@ old deadline while the newer value's TTL is still live. Each readback
 records the successor's wall and monotonic clocks immediately before and
 after the public request. The verifier ties those samples to the measured
 clock changes and reconstructs the original and rearmed value, metadata and
-list expiry hashes. It rejects an absent read after the original expiry, a
+list expiry hashes. Each cut must install the same offset on all three voters
+with one confirmation in the runner journal. The verifier checks continuity
+from each voter's previous offset and refuses unobserved offsets in the journal.
+It rejects an absent read after the original expiry, a
 rearmed read before the old expiry or after the new one, and a deadline that
 differs from the public list result. The expanded clock run still needs
 constrained Docker and RustFS results.

@@ -19,6 +19,7 @@ const GROUP: &str = "kv";
 const VOTERS: &[usize] = &[0, 1, 2];
 const TTL_SECONDS: i64 = 120;
 const REWIND_WINDOW_MS: i64 = 2_500;
+
 // Leave room under the runner's default 10-second node lease. Fail before
 // injection if setup makes the positive readback require a larger step.
 const MAX_REWIND_MS: i64 = 5_500;
