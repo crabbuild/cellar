@@ -326,6 +326,13 @@ impl Cell for Caller {
                 }
                 "Status" => json!(self.0.subscription("fulfillment")?.status(&context).await?),
                 "PruneInbox" => json!(storage.inbox("fulfillment")?.prune_before(i64::MAX, 1)?),
+                "RetentionConfigure" => {
+                    let definition = serde_json::from_value(args["definition"].clone())?;
+                    let operation = args["operation"]
+                        .as_str()
+                        .context("configuration operation")?;
+                    json!(self.0.configure(&context, &definition, operation).await?)
+                }
                 "Configuration" => json!(self.0.configuration_status(&context).await?),
                 "Seal" => {
                     json!(storage.tx(|tx| tx.seal(&self.0, args.as_str().context("operation")?))?)
@@ -416,7 +423,9 @@ fn application_for_selector(
         class = class.json_cell_rpc(name, [u8::try_from(index + 173)?; 32])?;
     }
     if retained_definition.is_some() {
-        class = class.json_cell_rpc("RetentionPage", [231; 32])?;
+        class = class
+            .json_cell_rpc("RetentionPage", [231; 32])?
+            .json_cell_rpc("RetentionConfigure", [232; 32])?;
     }
     if cut.is_some() {
         class = class

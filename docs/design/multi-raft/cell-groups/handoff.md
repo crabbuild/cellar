@@ -552,7 +552,10 @@ durability minima.
   outside the part of this run that executed. The new retention drill
   exercises a required consumer protecting two expired events, a one-offset
   prune, a typed stale cursor and byte-identical replay of the retained
-  event. Its runtime qualification is pending.
+  event. It uses the SDK to delete and recreate the drained subscription.
+  A replayed deletion and an old Ack must leave the new lease unchanged.
+  A valid cursor obtained before deletion reads the next event at the
+  retained tail. Runtime qualification is pending.
 - Needed:
   - initial activation within its 3 s deadline;
   - checkpoint and receipt pruning;

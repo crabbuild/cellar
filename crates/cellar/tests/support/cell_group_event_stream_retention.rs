@@ -58,6 +58,213 @@ async fn activate(cluster: &ManagedCluster) -> Result<()> {
     Ok(())
 }
 
+async fn configure(
+    cluster: &ManagedCluster,
+    consumer: &CellHistory,
+    sequence: &mut BTreeMap<String, u64>,
+    definition: &events::Definition,
+    operation: &str,
+) -> Result<()> {
+    invoke(
+        cluster,
+        consumer,
+        sequence,
+        "RetentionConfigure",
+        json!({"definition":definition,"operation":operation}),
+    )
+    .await?;
+    cellar::asyncrt::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = invoke(cluster, consumer, sequence, "Configuration", Value::Null).await?;
+            ensure!(
+                status["last_error"].is_null(),
+                "configuration failed: {status}"
+            );
+            if status["state"] == "active" && status["operation"] == operation {
+                ensure!(status["resource"] == definition.resource.id);
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("wait for the catalog and broker configuration to agree")?
+}
+
+async fn recreate_subscription(
+    cluster: &ManagedCluster,
+    source: &CellHistory,
+    consumer: &CellHistory,
+    sequence: &mut BTreeMap<String, u64>,
+    original: events::SubscriptionStatus,
+    receipt: Value,
+    cursors: (&str, Value),
+) -> Result<()> {
+    let (continuation, stale) = cursors;
+    let mut replacement = retention_definition();
+    replacement.revision += 1;
+    // The broker requires at least one live required subscription. The
+    // keeper starts at the retained tail and never reopens a pruned offset.
+    replacement
+        .subscriptions
+        .push(events::SubscriptionDefinition {
+            name: "retention-keeper".into(),
+            start: events::Start::Latest,
+            required: true,
+        });
+    configure(
+        cluster,
+        consumer,
+        sequence,
+        &replacement,
+        "33333333333333333333333333333333",
+    )
+    .await?;
+    let deletion = json!(events::Change {
+        operation: "44444444444444444444444444444444".into(),
+        expected: original.identity.clone(),
+        action: events::ChangeAction::Delete { force: false },
+        reason: "recreate the drained required subscription".into(),
+    });
+    let deleted = invoke(cluster, consumer, sequence, "Change", deletion.clone()).await?;
+    let tombstone: events::LifecycleReceipt = serde_json::from_value(deleted.clone())?;
+    ensure!(
+        tombstone.state == "deleted"
+            && tombstone.previous == original.identity
+            && tombstone.current.generation != original.identity.generation
+            && tombstone.checkpoint == 2
+            && tombstone.skipped.is_none(),
+        "deleting a drained subscription changed its history: {deleted}"
+    );
+    ensure!(
+        invoke(cluster, consumer, sequence, "Change", deletion.clone()).await? == deleted,
+        "exact deletion replay changed the receipt"
+    );
+    ensure!(
+        invoke(cluster, consumer, sequence, "Ack", receipt.clone()).await? == "SubscriptionReset",
+        "a retired subscription accepted its original Ack"
+    );
+
+    replacement.revision += 1;
+    configure(
+        cluster,
+        consumer,
+        sequence,
+        &replacement,
+        "55555555555555555555555555555555",
+    )
+    .await?;
+    let current: events::SubscriptionStatus =
+        serde_json::from_value(invoke(cluster, consumer, sequence, "Status", Value::Null).await?)?;
+    ensure!(
+        current.identity.name == original.identity.name
+            && current.identity.resource == original.identity.resource
+            && current.identity.id != original.identity.id
+            && current.identity.generation != original.identity.generation
+            && current.identity.generation != tombstone.current.generation
+            && current.state == "active"
+            && current.required
+            && current.checkpoint == 2
+            && current.earliest == 3
+            && current.end == 3
+            && current.lease.is_none(),
+        "the new subscription did not start at the retained floor: {current:?}"
+    );
+    ensure!(
+        invoke(cluster, consumer, sequence, PAGE, stale).await?
+            == json!({"error":"CursorExpired","data":{"earliest":"3"}}),
+        "subscription recreation reopened an already pruned cursor"
+    );
+
+    ensure!(
+        invoke(
+            cluster,
+            source,
+            sequence,
+            "PublishS3",
+            json!("after-recreation"),
+        )
+        .await?
+            == 3
+    );
+    let event = cellar::asyncrt::timeout(Duration::from_secs(20), async {
+        loop {
+            let settlement = invoke(cluster, source, sequence, "Inspect", Value::Null).await?;
+            if settlement["pending_rows"] == "0" {
+                let page = invoke(
+                    cluster,
+                    consumer,
+                    sequence,
+                    PAGE,
+                    json!({"cursor":continuation}),
+                )
+                .await?;
+                ensure!(
+                    page["earliest"] == 3
+                        && page["end"] == 4
+                        && page["records"]
+                            .as_array()
+                            .is_some_and(|records| records.len() == 1)
+                        && page["records"][0]["offset"] == 3
+                        && page["records"][0]["event"]["sequence"] == "3",
+                    "a pre-deletion reader did not continue at the retained tail: {page}"
+                );
+                return Ok::<_, anyhow::Error>(page["records"][0]["bytes"].clone());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("new event settled after subscription recreation")??;
+    let delivery = invoke(
+        cluster,
+        consumer,
+        sequence,
+        "Consume",
+        json!({"fetch":"66666666666666666666666666666666","ack":false,"max_records":1}),
+    )
+    .await?;
+    ensure!(delivery["encoded"] == json!([event]) && delivery["effects"] == 3);
+    ensure!(
+        invoke(cluster, consumer, sequence, "Change", deletion).await? == deleted,
+        "replaying the deletion targeted the recreated subscription"
+    );
+    ensure!(
+        invoke(cluster, consumer, sequence, "Ack", receipt).await? == "SubscriptionReset",
+        "the deleted subscription's receipt crossed into the new lease"
+    );
+    let live: events::SubscriptionStatus =
+        serde_json::from_value(invoke(cluster, consumer, sequence, "Status", Value::Null).await?)?;
+    ensure!(
+        live.identity == current.identity
+            && live.checkpoint == 2
+            && live
+                .lease
+                .is_some_and(|lease| lease.first == 3 && lease.last == 3),
+        "stale Ack changed the new subscription's checkpoint or lease"
+    );
+    ensure!(
+        invoke(
+            cluster,
+            consumer,
+            sequence,
+            "Ack",
+            delivery["receipt"].clone()
+        )
+        .await?
+            == "Acknowledged"
+    );
+    let settled: events::SubscriptionStatus =
+        serde_json::from_value(invoke(cluster, consumer, sequence, "Status", Value::Null).await?)?;
+    ensure!(
+        settled.identity == current.identity
+            && settled.checkpoint == 3
+            && settled.lease.is_none()
+            && invoke(cluster, consumer, sequence, "Effects", Value::Null).await? == 3
+    );
+    Ok(())
+}
+
 async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
     named_service::activate_at(cluster, "retention-stream-archive", 0).await?;
     named_service::activate_at(cluster, "retention-catalog-archive", 1).await?;
@@ -234,11 +441,11 @@ async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
         empty["earliest"] == 3 && empty["end"] == 3 && empty["records"] == json!([]),
         "retained restart restored pruned broker rows: {empty}"
     );
-    let expired = invoke(cluster, &consumer, &mut sequence, PAGE, stale).await?;
+    let expired = invoke(cluster, &consumer, &mut sequence, PAGE, stale.clone()).await?;
     ensure!(expired == json!({"error":"CursorExpired","data":{"earliest":"3"}}));
     for (receipt, expected) in [
         (first_receipt, "Obsolete"),
-        (second_receipt, "AlreadyAcknowledged"),
+        (second_receipt.clone(), "AlreadyAcknowledged"),
     ] {
         ensure!(invoke(cluster, &consumer, &mut sequence, "Ack", receipt).await? == expected);
     }
@@ -274,7 +481,25 @@ async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {
         pending["pending_rows"] == "0",
         "replayed source receipt opened another delivery"
     );
-    Ok(())
+    recreate_subscription(
+        cluster,
+        source.history(),
+        &consumer,
+        &mut sequence,
+        status,
+        second_receipt,
+        (
+            snapshot["next"].as_str().context("retained tail cursor")?,
+            stale,
+        ),
+    )
+    .await
+}
+
+fn retention_definition() -> events::Definition {
+    let mut definition = definition();
+    definition.max_age_ms = AGE_MS;
+    definition
 }
 
 async fn run(real: bool, rooted: bool) -> Result<()> {
@@ -283,9 +508,7 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
     } else {
         catalog_fault::Store::default()
     });
-    let mut definition = definition();
-    definition.max_age_ms = AGE_MS;
-    let (app, configuration) = application_for_selector(false, None, Some(definition))?;
+    let (app, configuration) = application_for_selector(false, None, Some(retention_definition()))?;
     app.validate_configuration(&configuration)?;
     let definitions = [
         ("Counter", Durability::Quorum),
