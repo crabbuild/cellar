@@ -425,6 +425,7 @@ class HistoryOracle(unittest.TestCase):
             'wrong_group_history': lambda e: e[3]['response'].update(group_incarnation='other'),
             'wrong_logical_sequence': lambda e: e[3]['response'].update(sequence=4),
             'wrong_sequence': lambda e: e[2].update(command_id='client:3'),
+            'older_version_token': lambda e: e[3]['response'].update(version_token=e[1]['response']['version_token']),
             'old_read': lambda e: e[5]['response'].update(index=2),
             'weaker_durability': lambda e: e[3]['response'].update(durability='local'),
             'wrong_minimum': lambda e: e[4].update(min_version='v1'),
@@ -434,6 +435,25 @@ class HistoryOracle(unittest.TestCase):
             corrupt(events)
             with self.subTest(name=name), self.assertRaises(ValueError):
                 self.check(events)
+
+
+    def test_interleaved_sibling_cannot_supply_its_version_token(self):
+        first = self.events()
+        sibling = self.events()
+        for row in sibling:
+            row['cell'] = 1
+            if 'id' in row:
+                row['id'] = 'sibling:' + row['id']
+            if 'min_version' in row:
+                row['min_version'] += '-sibling'
+            if 'response' in row:
+                row['response']['cell'] = 'Workload:1'
+                row['response']['version_token'] += '-sibling'
+        events = [row for pair in zip(first, sibling) for row in pair]
+        self.assertEqual(self.check(events)['cells'], 2)
+        sibling[5]['response']['version_token'] = first[5]['response']['version_token']
+        with self.assertRaisesRegex(ValueError, 'reused across logical cell versions'):
+            self.check(events)
 
 
 class IndependentReport(unittest.TestCase):
@@ -450,10 +470,13 @@ class IndependentReport(unittest.TestCase):
                 event['cell'] = cell
                 if 'id' in event:
                     event['id'] = str(cell) + ':' + event['id']
+                if 'min_version' in event:
+                    event['min_version'] = f"{cell}:{event['min_version']}"
                 if 'response' in event:
                     event['response'].update(group=layout.group(cell)['group'],
                                              group_incarnation=layout.group(cell)['incarnation'],
-                                             cell=f'Workload:{cell}')
+                                             cell=f'Workload:{cell}',
+                                             version_token=f"{cell}:{event['response']['version_token']}")
                 if event['event'] == 'complete':
                     event['latency_ms'] = 10.0
                     event['response']['served_by'] = members(cell, node_count, layout)[1]

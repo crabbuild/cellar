@@ -169,7 +169,7 @@ CHECKPOINT_COUNTERS = SETTLEMENT_COUNTERS + (
     'cell_binding_recovery_settlements',
     'cell_ingress_sequence_hints',
 )
-COUNTERS = CHECKPOINT_COUNTERS + (
+PRE_WRITER_HANDOFF_COUNTERS = CHECKPOINT_COUNTERS + (
     'cell_apply_prepared_pairs',
     'cell_apply_prefetch_hits',
     'cell_apply_prefetch_evictions',
@@ -192,6 +192,13 @@ COUNTERS = CHECKPOINT_COUNTERS + (
     'cell_read_execution_refusals',
     'cell_name_discovery_admission_refusals',
     'cell_resource_history_discoveries',
+)
+_WRITER_HANDOFF = PRE_WRITER_HANDOFF_COUNTERS.index('cell_command_submission_rejections')
+COUNTERS = (
+    *PRE_WRITER_HANDOFF_COUNTERS[:_WRITER_HANDOFF],
+    'sql_invocation_writer_parks',
+    'sql_invocation_writer_resumes',
+    *PRE_WRITER_HANDOFF_COUNTERS[_WRITER_HANDOFF:],
 )
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
@@ -253,8 +260,9 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (COMMAND_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
            (SETTLEMENT_OPERATIONS, SETTLEMENT_COUNTERS, BOUNDS),
            (CHECKPOINT_OPERATIONS, CHECKPOINT_COUNTERS, BOUNDS),
-           (OPERATIONS, COUNTERS[:COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
-           (OPERATIONS, COUNTERS[:COUNTERS.index('sql_read_admission_refusals')], BOUNDS),
+           (OPERATIONS, PRE_WRITER_HANDOFF_COUNTERS[:PRE_WRITER_HANDOFF_COUNTERS.index('sql_worker_queue_waits')], BOUNDS),
+           (OPERATIONS, PRE_WRITER_HANDOFF_COUNTERS[:PRE_WRITER_HANDOFF_COUNTERS.index('sql_read_admission_refusals')], BOUNDS),
+           (OPERATIONS, PRE_WRITER_HANDOFF_COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 
