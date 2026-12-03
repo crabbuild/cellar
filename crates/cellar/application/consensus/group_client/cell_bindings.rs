@@ -10,10 +10,12 @@ use crate::application::{
 };
 use crate::engine_api::RpcData;
 use crate::raft::completion::RuntimeError;
+use crate::raft::execution::binding_seal;
 use cellar_logic::{
     cell_group::CellId,
     consensus::{ClusterId, IncarnationId, NamespaceId, ProposalId},
 };
+use rand::RngCore;
 
 pub(super) struct BindingHost(pub std::sync::Weak<Handle>);
 
@@ -249,6 +251,49 @@ impl Host for BindingHost {
         Box::pin(async move {
             prepared?.await.map_err(anyhow::Error::from)?;
             Ok(())
+        })
+    }
+
+    fn prove_prepare(
+        &self,
+        source: binding_seal::PrepareSource,
+        timeout: Duration,
+    ) -> HandlerFuture<bool> {
+        let owner = self.owner();
+        Box::pin(async move {
+            let owner = owner?;
+            let history = source.history()?;
+            let minimum = crate::storage::raft_binding_recovery::durability(source.minimum)?;
+            let cell = owner.handle.core.host.cell(history.clone())?;
+            cell.verify_binding_recovery_schema(source.schema)?;
+            let mut invocation = [0; 16];
+            crate::asyncrt::rng("binding-prepare-read").fill_bytes(&mut invocation);
+            let response = cell
+                .query_routed_admitted(
+                    CellQueryRequest {
+                        invocation: ProposalId::new(invocation)?,
+                        contract: binding_seal::prepare_query_contract(),
+                        input: serde_json::to_vec(&source.request)?,
+                        consistency: CellQueryConsistency::Linearizable,
+                    },
+                    CellRoutingLimits {
+                        timeout,
+                        max_attempts: 4,
+                    },
+                    CellQueryRouting::Automatic,
+                    super::super::QueryAdmission::BindingPrepare(minimum),
+                )?
+                .response()
+                .await?;
+            anyhow::ensure!(
+                response.observation().version.history == history,
+                super::super::CommandFailure::WrongIncarnation
+            );
+            match response.result() {
+                [1] => Ok(true),
+                [0] => Ok(false),
+                _ => anyhow::bail!(super::super::CommandFailure::CorruptState),
+            }
         })
     }
 

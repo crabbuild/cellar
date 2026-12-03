@@ -404,7 +404,13 @@ the exact target request, target schema and original deadline. A quorum read
 serves Quorum requests. An S3 match also requires coverage of the selected
 image and a second quorum read matching the same prepare after the archive
 wait. A refused or unmatched preparation grants no reservation authority.
-The target must still invoke this reader while holding its reservation turn.
+The private reservation receiver acquires the target turn before calling
+this reader. It carries the captured target term into SQL admission, so a
+leader that regains ownership must read the source again. An admitted
+reservation retains the turn with its command owner through apply or joined
+rollback, including when the caller stops waiting. An exact retry can observe
+the tentative row at the requested durability without allocating another
+maintenance receipt.
 
 The target receipt layout can hold a tentative child at its final
 `(client, sequence)` key. A virgin lane holds a zero client watermark until

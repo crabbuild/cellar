@@ -121,6 +121,12 @@ pub(crate) trait Host: Send + Sync {
         timeout: Duration,
     ) -> HandlerFuture<()>;
 
+    fn prove_prepare(
+        &self,
+        source: crate::raft::execution::binding_seal::PrepareSource,
+        timeout: Duration,
+    ) -> HandlerFuture<bool>;
+
     /// Recovery follows a proven source claim. It may finish the exact durable
     /// enrollment intent, but never dispatches the expired business input.
     fn retire(

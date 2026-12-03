@@ -1741,6 +1741,89 @@ fn shared_name_lookup_purpose_is_read_only_and_authenticated() {
 }
 
 #[test]
+fn binding_reservation_uses_its_own_bounded_authenticated_request() {
+    use crate::raft::execution::binding_seal::{PrepareRead, PrepareSource, Request};
+
+    let history = cell_observation().version.history;
+    let mut client = [19; 16];
+    client[..4].copy_from_slice(b"RCB1");
+    let parent = [19_u8; 16];
+    let fingerprint = [20_u8; 32];
+    let intent_digest = [21_u8; 32];
+    let intent = serde_json::from_value(serde_json::json!({
+        "key": {"client": parent, "sequence": 3, "ordinal": 1, "fingerprint": fingerprint},
+        "digest": intent_digest,
+    }))
+    .unwrap();
+    let call = binding::ReservationCall {
+        source: PrepareSource {
+            cluster: history.cluster.bytes(),
+            namespace: history.namespace.bytes(),
+            cell: "Counter:source".into(),
+            incarnation: [22; 16],
+            schema: [23; 32],
+            minimum: 2,
+            request: PrepareRead {
+                intent,
+                target: Request {
+                    format: 1,
+                    target_history: crate::raft::cell_groups::cell_image_history_digest(&history),
+                    source_claim: [24; 32],
+                    client,
+                    sequence: 1,
+                    operation: "Add".into(),
+                    contract: [25; 32],
+                    request_digest: [26; 32],
+                    durability: 2,
+                    retry_until_ms: 60_000,
+                },
+                target_schema: [9; 32],
+                deadline_unix_ms: 5000,
+            },
+        },
+        timeout_ms: 500,
+        route_epoch: 3,
+        birth_digest: [84; 32],
+    };
+    let mut bytes = b"CLGBVR01".to_vec();
+    bytes.extend(serde_json::to_vec(&call).unwrap());
+    assert!(binding::ReservationCall::decode(&bytes, bytes.len() - 1).is_err());
+    assert!(binding::Call::decode(&bytes, 8192).is_err());
+    let decoded = binding::ReservationCall::decode(&bytes, 8192).unwrap();
+    assert!(decoded.source.request.target == call.source.request.target);
+    assert_eq!(decoded.source.request.deadline_unix_ms, 5000);
+
+    let route = Route::new_shared(
+        identity(1).node_identity(),
+        "node-1",
+        &identity(2),
+        "node-2",
+        &history,
+        [9; 32],
+    )
+    .unwrap();
+    let mut encoded = serde_json::to_value(route).unwrap();
+    encoded["purpose"] = serde_json::json!("BindingReservation");
+    let route: Route = serde_json::from_value(encoded).unwrap();
+    assert!(route.is_binding_reservation() && route.requires_command_grant());
+    let auth = PeerAuth::new([17; 32], "node-1").unwrap();
+    let options = TransportOptions::default();
+    let request = RequestHead::new(route, 4, &bytes);
+    let head = request_head(&auth, &[3; 32], &request, &bytes, &options).unwrap();
+    for purpose in ["Query", "BindingRetirement", "BindingPrepare"] {
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["route"]["purpose"] = serde_json::json!(purpose);
+        let changed = FrameHead {
+            prefix: head.prefix,
+            header: serde_json::to_vec(&value).unwrap(),
+            tag: head.tag,
+            payload_len: head.payload_len,
+        };
+        assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
+    }
+}
+
+#[test]
 fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
     let mut client = [19; 16];
     client[..4].copy_from_slice(b"RCB1");

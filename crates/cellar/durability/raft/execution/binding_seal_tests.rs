@@ -29,7 +29,7 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
         durability: Durability::S3,
         retry_until_ms: 10,
     };
-    let input = serde_json::to_vec(&Request {
+    let target_request = Request {
         format: 1,
         target_history: cell_image_history_digest(&history),
         source_claim: [29; 32],
@@ -40,6 +40,11 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
         request_digest: original.request_digest,
         durability: 2,
         retry_until_ms: 10,
+    };
+    let input = serde_json::to_vec(&target_request)?;
+    let reservation_input = serde_json::to_vec(&ReservationRequest {
+        target: target_request,
+        deadline_unix_ms: 8,
     })?;
     let root = tempfile::tempdir()?;
     let limits = ExecutionLimits::default();
@@ -57,17 +62,23 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
     };
     assert!(class.validate_operation(&reservation_contract()).is_err());
     let expired_reservation = database
-        .transaction(inputs, |tx| {
-            reserve(
-                &class,
-                &history,
-                maintenance,
-                Durability::S3,
-                tx,
-                &input,
-                limits,
-            )
-        })
+        .transaction(
+            CommandInputs {
+                now_unix_millis: 8,
+                ..inputs
+            },
+            |tx| {
+                reserve(
+                    &class,
+                    &history,
+                    maintenance,
+                    Durability::S3,
+                    tx,
+                    &reservation_input,
+                    limits,
+                )
+            },
+        )
         .unwrap_err();
     assert_eq!(
         expired_reservation.downcast_ref::<CommandFailure>(),
@@ -85,7 +96,7 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
                 maintenance,
                 Durability::S3,
                 tx,
-                &input,
+                &reservation_input,
                 limits
             )?,
             [1]
@@ -97,7 +108,7 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
                 maintenance,
                 Durability::S3,
                 tx,
-                &input,
+                &reservation_input,
                 limits
             )?,
             [0]

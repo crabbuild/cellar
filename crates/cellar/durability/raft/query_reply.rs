@@ -4,7 +4,7 @@
 use super::TransportError;
 use crate::application::consensus::CommandFailure;
 use crate::raft::cell_groups::{
-    BindingRetirement, CellCommandResponse, CellEnrollmentError, CellQueryResponse,
+    BindingTargetProof, CellCommandResponse, CellEnrollmentError, CellQueryResponse,
     CellReceiptResponse, CellSqlEnrollment,
 };
 use crate::raft::leader_advice::{LeaderAdvice, MutationDisposition};
@@ -69,15 +69,15 @@ impl Reply {
         })
     }
 
-    pub(super) fn binding_retirement(
-        result: Result<BindingRetirement, CommandFailure>,
+    pub(super) fn binding_target(
+        result: Result<BindingTargetProof, CommandFailure>,
         request: &crate::raft::execution::binding_seal::Request,
         limit: usize,
     ) -> Result<Self, TransportError> {
         let result = match result {
-            Ok(BindingRetirement::Command(response)) => Ok(response),
+            Ok(BindingTargetProof::Command(response)) => Ok(response),
             Err(error) => Err(error),
-            Ok(BindingRetirement::Observation {
+            Ok(BindingTargetProof::Observation {
                 response,
                 durability,
             }) => {

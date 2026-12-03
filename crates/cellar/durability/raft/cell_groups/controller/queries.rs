@@ -61,6 +61,7 @@ impl CellGroupController {
                     _permit: permit,
                     _work: registration.work.take(),
                     _callback: None,
+                    binding_turn: None,
                 }),
             })))
             .map_err(|error| {

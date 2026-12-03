@@ -33,9 +33,10 @@ enum Callback {
         input: Box<[u8]>,
         system: bool,
     },
-    BindingRetirement {
+    BindingTarget {
         request: crate::raft::execution::CommandRequest,
         source_claim: [u8; 32],
+        kind: binding_seal::TargetRead,
     },
     BindingSource {
         request: binding::Claim,
@@ -272,33 +273,35 @@ impl CellGroupSqlPool {
         }
     }
 
-    /// Prove a consumed binding without allocating the child's retained value.
-    /// Only a locally led read can rely on an idle physical SQL writer.
-    pub(crate) async fn observe_binding_retirement(
+    /// Prove the committed status of a binding without allocating its retained
+    /// value. Only a locally led retirement read can rely on an idle writer.
+    pub(crate) async fn observe_binding_target(
         &self,
         options: CellSqlOptions,
         authority: CellReadAuthority,
         request: crate::raft::execution::CommandRequest,
         source_claim: [u8; 32],
+        kind: binding_seal::TargetRead,
     ) -> Result<CellSqlQueryResult, ExecutionError> {
         if authority.barrier().is_none() {
             return Err(ExecutionError::Invalid(
-                "binding retirement requires quorum read",
+                "binding target requires quorum read",
             ));
         }
         match self
             .query_callback(
                 options,
                 authority,
-                Callback::BindingRetirement {
+                Callback::BindingTarget {
                     request,
                     source_claim,
+                    kind,
                 },
             )
             .await?
         {
             CellSqlOutcome::Queried(output) => Ok(output),
-            _ => Err(ExecutionError::Invalid("binding retirement reply")),
+            _ => Err(ExecutionError::Invalid("binding target reply")),
         }
     }
 
@@ -534,9 +537,10 @@ impl CellGroupSqlPool {
             Callback::Registered { input, .. } | Callback::Receipt { input, .. } => {
                 (input.len(), max_result)
             }
-            Callback::BindingRetirement {
+            Callback::BindingTarget {
                 request,
                 source_claim,
+                ..
             } => (request.operation.len() + source_claim.len(), 1),
             Callback::BindingSource { .. } => (
                 std::mem::size_of::<(binding::Claim, binding::SourceDecision)>(),
@@ -714,22 +718,35 @@ pub(super) fn run(
         Callback::Verification(callback) => callback(&database, &observation.version)
             .map(Output::Query)
             .map_err(crate::raft::execution::storage),
-        Callback::BindingRetirement {
+        Callback::BindingTarget {
             request,
             source_claim,
-        } => {
-            let state = crate::raft::receipts::observe_binding_retirement(
-                database.connection(),
-                &request,
-                source_claim,
-                &query.options.limits(),
-                observation.version.sequence.get(),
-                writer_idle && query.authority.is_local_leader_read(),
-            )?;
-            Ok(Output::Query(
-                state.map_or_else(Vec::new, |state| vec![state as u8]),
-            ))
-        }
+            kind,
+        } => match kind {
+            binding_seal::TargetRead::Retirement => {
+                let state = crate::raft::receipts::observe_binding_retirement(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    &query.options.limits(),
+                    observation.version.sequence.get(),
+                    writer_idle && query.authority.is_local_leader_read(),
+                )?;
+                Ok(Output::Query(
+                    state.map_or_else(Vec::new, |state| vec![state as u8]),
+                ))
+            }
+            binding_seal::TargetRead::Reservation => {
+                let reserved = crate::raft::receipts::observe_binding_reservation(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    &query.options.limits(),
+                    observation.version.sequence.get(),
+                )?;
+                Ok(Output::Query(if reserved { vec![1] } else { Vec::new() }))
+            }
+        },
         Callback::BindingSource {
             request,
             expected,

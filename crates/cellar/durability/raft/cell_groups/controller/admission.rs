@@ -24,6 +24,12 @@ pub(super) struct CallbackCell {
     cell: CellHistory,
 }
 
+impl CallbackCell {
+    pub fn holds(&self, cells: &Arc<CallbackCells>, cell: &CellHistory) -> bool {
+        Arc::ptr_eq(&self.cells, cells) && &self.cell == cell
+    }
+}
+
 /// Why native callback work cannot be admitted for a cell now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Blocked {
@@ -141,6 +147,7 @@ pub(super) struct Retention {
     pub _permit: crate::raft::budget::Permit,
     pub _work: Option<ApplicationWorkGuard>,
     pub _callback: Option<CallbackCell>,
+    pub binding_turn: Option<CallbackCell>,
 }
 
 impl Shared {
@@ -277,6 +284,7 @@ mod tests {
             _permit: budget.acquire(64).unwrap(),
             _work: None,
             _callback: Some(cells.acquire(&cell).unwrap()),
+            binding_turn: None,
         });
         let physical = owner.clone();
         drop(owner);
@@ -285,6 +293,7 @@ mod tests {
             _permit: budget.acquire(64).unwrap(),
             _work: None,
             _callback: Some(cells.acquire(&other).unwrap()),
+            binding_turn: None,
         });
         assert!(cells.contains(&cell).unwrap());
         drop(physical);
@@ -292,10 +301,43 @@ mod tests {
             _permit: budget.acquire(64).unwrap(),
             _work: None,
             _callback: Some(cells.acquire(&cell).unwrap()),
+            binding_turn: None,
         });
         drop((peer, returned));
         assert!(!cells.contains(&cell).unwrap());
         assert_eq!(budget.usage().1, 0);
+    }
+
+    #[test]
+    fn binding_turn_survives_response_drop_and_binds_the_target_bank_and_cell() {
+        let mut history = CellHistory {
+            cluster: ClusterId::new([1; 16]).unwrap(),
+            namespace: NamespaceId::new([2; 16]).unwrap(),
+            incarnation: IncarnationId::new([3; 16]).unwrap(),
+            cell: cellar_logic::cell_group::CellId::new("Counter:target").unwrap(),
+        };
+        let turns = Arc::new(CallbackCells::new(2));
+        let callbacks = Arc::new(CallbackCells::new(2));
+        let turn = turns.acquire(&history).unwrap();
+        assert!(turn.holds(&turns, &history));
+        assert!(!turn.holds(&callbacks, &history));
+        let target = history.clone();
+        history.cell = cellar_logic::cell_group::CellId::new("Counter:source").unwrap();
+        assert!(!turn.holds(&turns, &history));
+        let budget = crate::raft::budget::Budget::new(1024, 2);
+        let physical = Arc::new(Retention {
+            _permit: budget.acquire(64).unwrap(),
+            _work: None,
+            _callback: None,
+            binding_turn: Some(turn),
+        });
+        let response = physical.clone();
+        drop(response);
+        assert!(turns.acquire(&target).is_err());
+        let independent = turns.acquire(&history).unwrap();
+        drop(physical);
+        assert!(turns.acquire(&target).is_ok());
+        assert!(independent.holds(&turns, &history));
     }
 
     #[test]

@@ -48,17 +48,86 @@ impl Call {
         if self.route_epoch == 0
             || self.birth_digest == [0; 32]
             || !(1..=60_000).contains(&self.timeout_ms)
-            || self.request.format != 1
-            || !self.request.client.starts_with(b"RCB1")
-            || self.request.sequence == 0
-            || !(1..=2).contains(&self.request.durability)
-            || self.request.operation.is_empty()
-            || self.request.operation.len() > 128
         {
             return Err(TransportError::Protocol);
         }
-        Ok(())
+        validate_original(&self.request)
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::raft) struct ReservationCall {
+    pub source: binding_seal::PrepareSource,
+    pub timeout_ms: u64,
+    pub route_epoch: u64,
+    pub birth_digest: [u8; 32],
+}
+
+impl ReservationCall {
+    pub fn decode(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
+        if bytes.len() > limit.min(8192) {
+            return Err(TransportError::Limit);
+        }
+        let encoded = bytes
+            .strip_prefix(b"CLGBVR01")
+            .ok_or(TransportError::Protocol)?;
+        let call: Self = serde_json::from_slice(encoded).map_err(|_| TransportError::Protocol)?;
+        if call.route_epoch == 0
+            || call.birth_digest == [0; 32]
+            || !(1..=binding_seal::MAX_PREPARE_WAIT_MS).contains(&call.timeout_ms)
+            || call.source.schema == [0; 32]
+            || !(1..=2).contains(&call.source.minimum)
+            || call.source.request.target_schema == [0; 32]
+            || call.source.request.deadline_unix_ms == 0
+            || call.source.history().is_err()
+        {
+            return Err(TransportError::Protocol);
+        }
+        validate_original(&call.source.request.target)?;
+        Ok(call)
+    }
+}
+
+pub(in crate::raft) enum TargetCall {
+    Retirement(Call),
+    Reservation(Box<ReservationCall>),
+}
+
+impl TargetCall {
+    pub fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::Retirement(call) => call.timeout_ms,
+            Self::Reservation(call) => call.timeout_ms,
+        }
+    }
+
+    pub fn route(&self) -> (u64, [u8; 32]) {
+        match self {
+            Self::Retirement(call) => (call.route_epoch, call.birth_digest),
+            Self::Reservation(call) => (call.route_epoch, call.birth_digest),
+        }
+    }
+
+    pub fn request(&self) -> &binding_seal::Request {
+        match self {
+            Self::Retirement(call) => &call.request,
+            Self::Reservation(call) => &call.source.request.target,
+        }
+    }
+}
+
+fn validate_original(request: &binding_seal::Request) -> Result<(), TransportError> {
+    if request.format != 1
+        || !request.client.starts_with(b"RCB1")
+        || request.sequence == 0
+        || !(1..=2).contains(&request.durability)
+        || request.operation.is_empty()
+        || request.operation.len() > 128
+    {
+        return Err(TransportError::Protocol);
+    }
+    Ok(())
 }
 
 fn digest(request: &binding_seal::Request) -> Result<[u8; 32], TransportError> {

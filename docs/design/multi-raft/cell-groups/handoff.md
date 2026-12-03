@@ -311,10 +311,12 @@ must still hold its lane and reference the previously proven claim receipt.
 The same bounded reader distinguishes a prepared intent from a reselection,
 expired intent or completed settlement. A focused SQLite test exercised these
 transitions. A private peer query now verifies the exact prepare and target
-request, with a live source recheck after S3 coverage. Production binding
-traffic still needs to invoke that query under the target reservation turn,
-publish a durable source arm and use a dedicated target proposal for the
-terminal transition without another receipt.
+request, with a live source recheck after S3 coverage. The private target
+receiver runs that query under a bounded turn tied to the target term. It
+retains the turn after command admission and can read an existing reservation
+without spending another receipt. The ordinary source path still needs to
+send the reservation request, publish the arm and use the dedicated target
+terminal proposal.
 
 ### Language adapter bindings and services checkpoint
 

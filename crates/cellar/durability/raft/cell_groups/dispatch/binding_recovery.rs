@@ -4,7 +4,7 @@ use super::*;
 use crate::raft::execution::binding_seal;
 use cellar_logic::consensus::{ClientId, CommandFailure, CommandId, Durability};
 
-pub(crate) enum BindingRetirement {
+pub(crate) enum BindingTargetProof {
     Command(CellCommandResponse),
     Observation {
         response: Box<CellQueryResponse>,
@@ -13,15 +13,15 @@ pub(crate) enum BindingRetirement {
 }
 
 impl CellGroupDispatcher {
-    pub(crate) async fn observe_binding_retirement(
+    pub(crate) async fn observe_binding_target(
         &self,
         runtime: &CellGroupRuntime,
         sql: &CellGroupSqlPool,
         options: CellSqlOptions,
         cell: &CellHistory,
         (route, deadline): (&GroupRoute, u64),
-        request: &binding_seal::Request,
-    ) -> Result<Option<BindingRetirement>, CellDispatchError> {
+        (request, kind): (&binding_seal::Request, binding_seal::TargetRead),
+    ) -> Result<Option<BindingTargetProof>, CellDispatchError> {
         let (namespace, class, _) = self.host_binding()?;
         if !class.has_binding_maintenance() || class.schema_digest() != route.schema_digest {
             return Err(CellDispatchError::Registration(
@@ -39,7 +39,7 @@ impl CellGroupDispatcher {
             } else if let Some(error) = error.downcast_ref::<RegistrationError>() {
                 CellDispatchError::Registration(error.clone())
             } else {
-                CellDispatchError::Invalid("binding retirement identity")
+                CellDispatchError::Invalid("binding target identity")
             }
         })?;
         let minimum = original.durability.max(namespace.minimum_durability);
@@ -60,8 +60,16 @@ impl CellGroupDispatcher {
             }
             Ok(authority)
         };
-        let mut selected = sql
-            .observe_binding_retirement(options, authority().await?, original, request.source_claim)
+        let inspect = |read| {
+            sql.observe_binding_target(
+                options.clone(),
+                read,
+                original.clone(),
+                request.source_claim,
+                kind,
+            )
+        };
+        let mut selected = inspect(authority().await?)
             .await
             .map_err(CellDispatchError::Execution)?;
         if selected.result().is_empty() {
@@ -69,8 +77,6 @@ impl CellGroupDispatcher {
         }
         let mut final_authority = None;
         if minimum == Durability::S3 {
-            // An observed sequence stays consumed if a later archived cut has
-            // reclaimed the receipt. Its client floor preserves retirement.
             let owner =
                 self.s3
                     .as_ref()
@@ -86,13 +92,28 @@ impl CellGroupDispatcher {
                 .await?;
             let current = authority().await?;
             let observed = settled.selected.observation();
-            if current.cell().version.sequence < observed.version.sequence
-                || (current.cell().version == observed.version
+            if !current
+                .cell()
+                .version
+                .covers(&observed.version)
+                .map_err(|_| CellDispatchError::Invalid("binding observation version lineage"))?
+                || (current.cell().version.sequence == observed.version.sequence
                     && current.cell().witness != observed.witness)
             {
                 return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
             }
-            final_authority = Some(current);
+            if kind == binding_seal::TargetRead::Reservation {
+                // A tentative row can be removed. The archived image alone
+                // can prove storage of an earlier reservation, not a live one.
+                let fresh = inspect(current)
+                    .await
+                    .map_err(CellDispatchError::Execution)?;
+                if fresh.result() != [1] {
+                    return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+                }
+            } else {
+                final_authority = Some(current);
+            }
             selected = *settled.selected;
             selected.retain_archive(settled.proof);
         }
@@ -114,7 +135,7 @@ impl CellGroupDispatcher {
                 .check(finished)
                 .map_err(CellDispatchError::Runtime)?;
         }
-        Ok(Some(BindingRetirement::Observation {
+        Ok(Some(BindingTargetProof::Observation {
             response: Box::new(CellQueryResponse {
                 selected: QuerySelection::Local(selected),
                 token,

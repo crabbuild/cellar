@@ -60,6 +60,7 @@ enum Purpose {
     Command,
     CommandProbe,
     BindingRetirement,
+    BindingReservation,
     BindingPrepare,
     BindingCommand,
     BindingEventCommand,
@@ -266,6 +267,10 @@ impl QueryRoute {
         self.purpose == Purpose::BindingRetirement
     }
 
+    pub fn is_binding_reservation(&self) -> bool {
+        self.purpose == Purpose::BindingReservation
+    }
+
     pub fn for_binding_prepare(mut self) -> Result<Self, TransportError> {
         self.decode_shared()?;
         self.purpose = Purpose::BindingPrepare;
@@ -318,6 +323,7 @@ impl QueryRoute {
             || self.is_queue_metrics_query()
             || self.is_command_probe()
             || self.is_binding_retirement()
+            || self.is_binding_reservation()
             || self.is_binding_prepare()
             || self.is_enrollment()
             || self.is_receipt()
