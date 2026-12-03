@@ -55,7 +55,7 @@ def request_fields(data, sequence):
         raise ValueError("Primitive control request exceeds its size limit")
     value = json.loads(data)
     fields = {"sequence", "action", "slot", "process"}
-    setting_clock = isinstance(value, dict) and value.get("action") == "clock-offset"
+    setting_clock = isinstance(value, dict) and value.get("action") in ("clock-offset", "clock-offset-voters")
     if setting_clock:
         fields.add("offset_ms")
     if (not isinstance(value, dict) or set(value) != fields

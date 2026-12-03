@@ -94,7 +94,12 @@ JavaScript and 592 Python cells.
    5,564 ms rewind against the fixture's 5,500 ms bound. Materialized
    Quorum reached rewind, then the native read missed the remaining
    positive window. The extent S3 Queue clock case passed and the report
-   cited its three cells. Repeat KV with time for the exact readbacks.
+   cited its three cells. The KV fixture now makes one coordinated voter
+   clock step within 5,500 ms. It keeps separate before/after samples and
+   checks each concurrent public read against its own original expiry. The
+   original receipt replay and request deadlines still apply. Retained
+   timing shows serial peer confirmations consumed 2,051 ms. The corrected
+   fixture still needs both physical runs.
    Bookmarks, sessions, TTL and large values still need physical coverage.
    A retained real RustFS EventStream activation trace reached native work
    and captured the exact active catalog at index 5 before the caller
