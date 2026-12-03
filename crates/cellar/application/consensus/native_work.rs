@@ -20,7 +20,12 @@ const MAX_REASONS: usize = 16;
 pub(crate) struct Work {
     pub reason: String,
     pub generation: [u8; 16],
+    /// Discovery deadline, including a claim's lease expiry.
     pub due: u64,
+    /// Deadline passed to ordinary alarm handlers. A known failure can rearm it.
+    pub scheduled_ms: u64,
+    /// Original deadline of the installed generation, used by the cron service.
+    pub installed_ms: u64,
     pub attempts: u32,
     pub lease_ms: u64,
 }
@@ -56,6 +61,8 @@ fn install(db: &Connection) -> Result<()> {
         reason TEXT PRIMARY KEY CHECK(reason IN ('alarm','queue','filesystem','outbox','stream-maintenance','resource-reconciliation','sandbox-cleanup','websocket-lease')),
         generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=16),
         due INTEGER NOT NULL CHECK(typeof(due)='integer' AND due>=0),
+        scheduled_ms INTEGER NOT NULL CHECK(typeof(scheduled_ms)='integer' AND scheduled_ms>=0),
+        installed_ms INTEGER NOT NULL CHECK(typeof(installed_ms)='integer' AND installed_ms>=0),
         attempts INTEGER NOT NULL CHECK(typeof(attempts)='integer' AND attempts BETWEEN 0 AND 4294967295),
         retry INTEGER NOT NULL CHECK(typeof(retry)='integer' AND retry BETWEEN 0 AND 4294967295),
         counted_retry INTEGER NOT NULL CHECK(typeof(counted_retry)='integer' AND counted_retry BETWEEN 0 AND 4294967295),
@@ -88,7 +95,13 @@ pub(crate) fn arm(db: &Connection, reason: &str, due: i64) -> Result<()> {
     install(db)?;
     let mut generation = [0; 16];
     cellar_native::crypto::random_values(&mut generation)?;
-    db.execute("INSERT INTO __sys_raft_native_work(reason,generation,due,attempts,retry,counted_retry,claimed) VALUES(?1,?2,?3,0,0,0,0) ON CONFLICT(reason) DO UPDATE SET generation=excluded.generation,due=excluded.due,attempts=0,retry=0,counted_retry=0,claimed=0",params![reason,generation.as_slice(),due])?;
+    db.execute(
+        "INSERT INTO __sys_raft_native_work(reason,generation,due,scheduled_ms,installed_ms,attempts,retry,counted_retry,claimed)
+         VALUES(?1,?2,?3,?3,?3,0,0,0,0) ON CONFLICT(reason) DO UPDATE SET
+         generation=excluded.generation,due=excluded.due,scheduled_ms=excluded.scheduled_ms,
+         installed_ms=excluded.installed_ms,attempts=0,retry=0,counted_retry=0,claimed=0",
+        params![reason, generation.as_slice(), due],
+    )?;
     Ok(())
 }
 
@@ -197,19 +210,39 @@ pub(crate) fn due(db: &Connection, now: u64) -> Result<Option<Work>> {
         r.get(0)
     })?;
     ensure!(count <= MAX_REASONS, CommandFailure::CorruptState);
-    let row: Option<(String,Vec<u8>,u64,u32)> = db.query_row("SELECT reason,generation,due,attempts FROM __sys_raft_native_work WHERE due<=?1 ORDER BY due,reason LIMIT 1",[i64::try_from(now)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    row.map(|(reason, generation, due, attempts)| {
-        validate(&reason)?;
-        Ok(Work {
-            reason,
-            generation: generation
-                .try_into()
-                .map_err(|_| CommandFailure::CorruptState)?,
-            due,
-            attempts,
-            lease_ms: LEASE_MS,
-        })
-    })
+    let row = db
+        .query_row(
+            "SELECT reason,generation,due,scheduled_ms,installed_ms,attempts
+         FROM __sys_raft_native_work WHERE due<=?1 ORDER BY due,reason LIMIT 1",
+            [i64::try_from(now)?],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(
+        |(reason, generation, due, scheduled_ms, installed_ms, attempts)| {
+            validate(&reason)?;
+            Ok(Work {
+                reason,
+                generation: generation
+                    .try_into()
+                    .map_err(|_| CommandFailure::CorruptState)?,
+                due,
+                scheduled_ms,
+                installed_ms,
+                attempts,
+                lease_ms: LEASE_MS,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -232,7 +265,21 @@ pub(crate) fn claim(db: &Connection, work: &Work, now: u64) -> Result<bool> {
         .attempts
         .checked_add(1)
         .ok_or(CommandFailure::Overloaded)?;
-    Ok(db.execute("UPDATE __sys_raft_native_work SET due=?5,attempts=?6,claimed=1 WHERE reason=?1 AND generation=?2 AND due=?3 AND attempts=?4",params![work.reason,work.generation.as_slice(),work.due,work.attempts,next,attempts])? == 1)
+    Ok(db.execute(
+        "UPDATE __sys_raft_native_work SET due=?5,attempts=?6,claimed=1
+         WHERE reason=?1 AND generation=?2 AND due=?3 AND attempts=?4
+         AND scheduled_ms=?7 AND installed_ms=?8",
+        params![
+            work.reason,
+            work.generation.as_slice(),
+            work.due,
+            work.attempts,
+            next,
+            attempts,
+            work.scheduled_ms,
+            work.installed_ms
+        ],
+    )? == 1)
 }
 
 pub(crate) fn complete(db: &Connection, work: &Work, leased_until: u64) -> Result<()> {
@@ -315,15 +362,21 @@ pub(crate) fn retry_failed(
     let Some((retry, counted)) = counters else {
         return Ok(false);
     };
-    let next =
-        cellar_logic::alarm::alarm_retry(now, retry.into(), counted.into(), counts_against_limit);
+    // A callback can return after its owner's wall clock moved backwards.
+    let backoff_from = now.max(i64::try_from(work.due)?);
+    let next = cellar_logic::alarm::alarm_retry(
+        backoff_from,
+        retry.into(),
+        counted.into(),
+        counts_against_limit,
+    );
     let changed = if let Some(next) = next {
         let next_retry = retry.checked_add(1).ok_or(CommandFailure::Overloaded)?;
         let next_counted = counted
             .checked_add(u32::from(counts_against_limit))
             .ok_or(CommandFailure::Overloaded)?;
         db.execute(
-            "UPDATE __sys_raft_native_work SET due=?5,retry=?6,counted_retry=?7,claimed=0 WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1 AND retry=?8 AND counted_retry=?9",
+            "UPDATE __sys_raft_native_work SET due=?5,scheduled_ms=?5,retry=?6,counted_retry=?7,claimed=0 WHERE reason=?1 AND generation=?2 AND attempts=?3 AND due=?4 AND claimed=1 AND retry=?8 AND counted_retry=?9",
             params![work.reason, work.generation.as_slice(), attempt, leased_until, next, next_retry, next_counted, retry, counted],
         )?
     } else {

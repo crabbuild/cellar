@@ -1007,6 +1007,15 @@ and cases 7, 24 and 30 alarm and cron rediscovery without traffic. Reuse the
 process and clock fault schedule where it preserves every family-specific
 assertion. The scoped passes leave formal acceptance at 0/32.
 
+Shared alarm installations retain the original deadline and the current
+delivery deadline across a claim. Ordinary handlers receive the delivery
+deadline, while cron uses the original armed occurrence before its first
+checkpoint. A known alarm failure can advance the delivery deadline without
+moving the original occurrence. Cron rearming after a rewind keeps the
+settled occurrence as its lower bound. The changed private work contract
+requires matching voters and a fresh compatible namespace. The retained RF3
+alarm fixture now checks the exact original deadline after recovery.
+
 The local follow-up based on `4ce2ba59d` extends the SQL retry driver with
 cross-voter bookmark resumption, failed session rollback and cross-database
 batch refusal. The in-memory RF3 SQL binding and operator checks also passed

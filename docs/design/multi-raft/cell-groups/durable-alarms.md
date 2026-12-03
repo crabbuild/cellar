@@ -65,7 +65,9 @@ commands and pinned immutable queries observe their own image without acquiring
 callback authority. A retained old Context cannot enter a subsequent invocation.
 
 An interrupted callback retains its committed claim and becomes discoverable
-after its lease expires. Recovery is at least once; external effects require
+after its lease expires. The handler receives the armed delivery deadline
+after recovery. A known failure can install a new delivery deadline through
+backoff. Recovery is at least once; external effects require
 application idempotency. `callback_timeout_ms` defaults to 300 seconds and is
 bounded to 300 seconds; the lease includes one additional second. The focused
 alarm fixture selects a five-second callback budget, matching the existing
@@ -157,7 +159,11 @@ The existing cron state machine persists its owed occurrence, attempt and histor
 through `Storage::sync` before invoking the stateless scheduled handler. It also
 checkpoints each expression's settlement before continuing. Retained restart
 resumes the same occurrence and preserves ordinary retry/no-retry semantics,
-declared variables and Context retirement. External side effects remain at least
+declared variables and Context retirement. The alarm installation retains the
+cron occurrence even if the owner is lost after claiming work and before
+that first cron checkpoint. Calendar rearming and retry use the completed
+occurrence as a lower bound when the wall clock moves backwards.
+External side effects remain at least
 once and require their own idempotency contract.
 
 Signed cron history inspection resolves the configured namespace and reads a

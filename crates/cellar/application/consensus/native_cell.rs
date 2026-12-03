@@ -982,7 +982,11 @@ impl NativeCellFactory {
         let invocation = match (&work, fetch, websocket_event) {
             (None, Some((_, request, _)), _) => Invocation::Fetch(request),
             (Some((work, _)), _, _) => Invocation::Alarm {
-                scheduled_ms: i64::try_from(work.due)?,
+                scheduled_ms: i64::try_from(if self.class == cellar_logic::cron::RESERVED_CLASS {
+                    work.installed_ms
+                } else {
+                    work.scheduled_ms
+                })?,
             },
             (None, None, Some(request)) => match request.event {
                 super::native_websocket::Event::Open { protocol } => Invocation::WebSocketOpen {
