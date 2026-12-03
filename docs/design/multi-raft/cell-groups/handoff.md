@@ -47,6 +47,10 @@ JavaScript and 592 Python cells.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
    bookmark readback after the promoted voter restarts on its original disk.
+   The native fixture reached public preflight and panicked while the route
+   check read the caller's ambient clock. The SDK now runs that directory
+   lookup under the receiving node's execution domain and original deadline.
+   The complete promotion and retained restart sequence needs a rerun.
    The independent Docker/RustFS run at `18d379fe3` reached standby
    replacement in the materialized Quorum and extent S3 cases. Retained KV
    access then failed on a get and a delete, respectively. The extent S3
