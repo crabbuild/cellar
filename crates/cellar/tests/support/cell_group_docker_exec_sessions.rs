@@ -42,13 +42,13 @@ type Exercised<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(
 /// exercise that drives it through normal SDK calls.
 struct Suite {
     script: &'static str,
-    cell: fn(Context) -> Result<Arc<dyn Cell>>,
+    cell: fn(Context, Arc<catalog_fault::Store>) -> Result<Arc<dyn Cell>>,
     exercise: for<'a> fn(&'a mut ManagedCluster, &'a Profile, Durability) -> Exercised<'a>,
 }
 
 const EXEC: Suite = Suite {
     script: "container-exec-sessions",
-    cell: |context| {
+    cell: |context, _| {
         Ok(Arc::new(Root {
             storage: Some(context.storage()?),
             container: Some(context.container()?),
@@ -87,6 +87,7 @@ struct Observed {
     socket: PathBuf,
     openings: Mutex<Vec<Opening>>,
     sessions: AtomicUsize,
+    leased_writes: Mutex<Vec<[u8; 16]>>,
     lose: Mutex<Option<&'static str>>,
     revocations: AtomicUsize,
     survivors: Mutex<Vec<String>>,
@@ -273,6 +274,11 @@ impl ExecutionControllerBackend for Observed {
         token: [u8; 32],
         payload: Vec<u8>,
     ) -> HandlerFuture<Vec<u8>> {
+        if serde_json::from_slice::<Value>(&payload).is_ok_and(|message| {
+            message["call"]["method"] == "control" && message["call"]["control"]["kind"] == "write"
+        }) {
+            self.leased_writes.lock().unwrap().push(opening);
+        }
         self.backend
             .clone()
             .leased_session(claim, opening, token, payload)
@@ -328,6 +334,7 @@ impl Profile {
             socket: policy.socket.clone(),
             openings: Mutex::new(Vec::new()),
             sessions: AtomicUsize::new(0),
+            leased_writes: Mutex::new(Vec::new()),
             lose: Mutex::new(None),
             revocations: AtomicUsize::new(0),
             survivors: Mutex::new(Vec::new()),
@@ -628,35 +635,7 @@ async fn start(
     suite: &Suite,
     real_rustfs: bool,
 ) -> Result<ManagedCluster> {
-    let class = RaftClass::new("Counter", 1, [221; 32])?
-        .initializer([222; 32], |_, _| Ok(()))?
-        .json_cell_rpc("Run", [224; 32])?
-        .container_adapter(adapter)?;
-    let class = if suite.script == "container-ports" {
-        class
-            .cell_fetch([231; 32])?
-            .durable_callbacks()?
-            .cell_websockets()?
-            .query("PortState", [232; 32], |query, _| {
-                let opened = query.storage().get_json("port-open")?;
-                let dialed = query.storage().get_json("port-dial")?;
-                let message = query.storage().get_json("port-message")?;
-                let ready = opened.is_some() && opened == dialed && message == Some(json!("hello"));
-                Ok(serde_json::to_vec(&ready)?)
-            })?
-    } else {
-        class
-    };
-    let cell = suite.cell;
-    let application = Arc::new(
-        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
-            .raft_cell(class, move |context, _| cell(context))?,
-    );
-    let mut options = configuration::options(suite.script);
-    options.do_classes = vec!["Counter".into()];
-    application.validate_deployment(&configuration::deployment(options.clone()))?;
-    let definition = application.resolve_raft_class("Counter")?;
-    let store = if real_rustfs {
+    let store = Arc::new(if real_rustfs {
         let suffix = if minimum == Durability::S3 {
             "s3"
         } else {
@@ -668,14 +647,46 @@ async fn start(
         )?)
     } else {
         catalog_fault::Store::default()
+    });
+    let class = RaftClass::new("Counter", 1, [221; 32])?
+        .initializer([222; 32], |_, _| Ok(()))?
+        .json_cell_rpc("Run", [224; 32])?
+        .container_adapter(adapter)?;
+    let class = if matches!(suite.script, "container-ports" | "container-port-archive") {
+        class
+            .cell_fetch([231; 32])?
+            .durable_callbacks()?
+            .cell_websockets()?
+            .query("PortState", [232; 32], |query, _| {
+                let opened = query.storage().get_json("port-open")?;
+                let dialed = query.storage().get_json("port-dial")?;
+                let message = query.storage().get_json("port-message")?;
+                let ready = opened.is_some() && opened == dialed && message == Some(json!("hello"));
+                Ok(serde_json::to_vec(&ready)?)
+            })?
+            .query("PortArchive", [233; 32], |query, _| {
+                let received = query.storage().get_json("port-archive-received")?;
+                let confirmed = query.storage().get_json("port-archive-confirmed")?;
+                Ok(serde_json::to_vec(&(received, confirmed))?)
+            })?
+    } else {
+        class
     };
-    let mut fixture = Fixture::with_definition_policies(
-        rooted,
-        vec![(definition, minimum)],
-        application,
-        Arc::new(store),
-    )
-    .await?;
+    let cell = suite.cell;
+    let callback_store = store.clone();
+    let application = Arc::new(
+        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
+            .raft_cell(class, move |context, _| {
+                cell(context, callback_store.clone())
+            })?,
+    );
+    let mut options = configuration::options(suite.script);
+    options.do_classes = vec!["Counter".into()];
+    application.validate_deployment(&configuration::deployment(options.clone()))?;
+    let definition = application.resolve_raft_class("Counter")?;
+    let mut fixture =
+        Fixture::with_definition_policies(rooted, vec![(definition, minimum)], application, store)
+            .await?;
     fixture.configuration = Some(options);
     fixture.max_input_bytes = 64 * 1024;
     fixture.sql_workers = 1;
@@ -1020,6 +1031,7 @@ async fn run(rooted: bool, minimum: Durability, suite: &Suite, real_rustfs: bool
         .await
         .map_err(anyhow::Error::from)
         .and_then(std::convert::identity);
+    cluster.fixtures[0].store.group_archive_writes.release();
     let closed =
         managed_fixture::close_group_nodes(std::mem::take(&mut cluster.nodes), &cluster.hosts)
             .await;

@@ -209,12 +209,14 @@ SUITES = {
         (
             "rustfs_docker_exec_sessions_fence_custody_and_reconcile_openings",
             "rustfs_docker_ports_relay_fence_and_reconcile_fetches",
+            "rustfs_docker_leased_port_event_waits_for_archive_proof",
         ),
         "Interactive exec and port sessions over a pinned Docker Engine and real RustFS.",
-        "Both image modes and Quorum/S3 namespace minima per case. The port case covers "
+        "Both image modes. The custody cases cover Quorum and S3 namespace minima. The port case covers "
         "bounded HTTP fetch, leased WebSocket openings and invocation-owned TCP and WebSockets. "
-        "It checks same-generation server continuity and stale-claim refusal. Voters share one "
-        "native process. Independent-voter "
+        "It checks same-generation server continuity and stale-claim refusal. The S3 event case holds "
+        "archive writes after an inbound callback and checks that the provider write waits for proof. "
+        "Voters share one native process. Independent-voter "
         "SIGKILL, complete WebSocket lifecycle and formal CG-17 evidence remain separate.",
     ),
     "controller-provider": (
