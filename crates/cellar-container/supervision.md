@@ -4,7 +4,7 @@
 
 [Container guide](README.md) · [Durable bindings](bindings.md) · [Provider contract](providers.md)
 
-E2B, Vercel, Cloudflare and Daytona resources can outlive the request that created them. Register
+Hosted sandbox resources can outlive the request that created them. Register
 their maintenance backends to inspect and retire those resources through native
 internal work. The same registration wraps Rust, Python, JavaScript or TypeScript
 applications; cleanup does not need a guest runtime or an application alarm.

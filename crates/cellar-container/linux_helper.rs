@@ -9,6 +9,22 @@ use serde_json::{json, Value};
 
 pub(crate) const PROGRAM: &str = include_str!("vercel/helper.py");
 
+// Read at most the requested limit plus a sentinel, and only from a regular file.
+pub(crate) const READ: &str = r#"
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as source:
+    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        raise ValueError("expected regular file")
+    remaining = int(sys.argv[2]) + 1
+    while remaining:
+        data = source.read(min(remaining, 65536))
+        if not data:
+            break
+        sys.stdout.buffer.write(data)
+        remaining -= len(data)
+"#;
+
 pub(crate) fn file_request(operation: Operation, mut input: Value) -> Value {
     input["format"] = json!(1);
     input["operation"] = json!(match operation {
@@ -117,4 +133,34 @@ pub(crate) fn decode(
         );
         Ok(result)
     }
+}
+
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+pub(crate) fn shell_command(
+    python: &str,
+    timeout_ms: u64,
+    operation: Operation,
+    input: &Value,
+) -> Result<String> {
+    let request = if operation == Operation::ExecOutput {
+        exec_request(input, timeout_ms.saturating_sub(500))?
+    } else {
+        file_request(operation, input.clone())
+    };
+    // The API passes a shell command as one argument. Quote every value and
+    // stay below Linux's per-argument limit, including the helper source.
+    let command = format!(
+        "printf %s {} | {} -I -c {}",
+        shell_quote(&request.to_string()),
+        shell_quote(python),
+        shell_quote(PROGRAM)
+    );
+    ensure!(
+        command.len() <= 96 * 1024,
+        "command or file write exceeds provider input limit"
+    );
+    Ok(command)
 }

@@ -1,12 +1,14 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Original native invocations, durable restart and actual image-local helper
-//! commands against peers speaking the Cloudflare gateway and Daytona APIs.
+//! commands against the hosted provider protocols.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::*;
-use cellar_container::{cloudflare, daytona, Adapter, Limits, Operation, Ownership, Validation};
+use cellar_container::{
+    cloudflare, daytona, modal, runloop, Adapter, Limits, Operation, Ownership, Validation,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Bytes, Incoming},
@@ -29,6 +31,14 @@ mod native;
 enum Vendor {
     Cloudflare,
     Daytona,
+    Modal,
+    Runloop,
+}
+
+impl Vendor {
+    fn gateway(self) -> bool {
+        matches!(self, Self::Cloudflare | Self::Modal)
+    }
 }
 
 #[derive(Default)]
@@ -100,8 +110,45 @@ impl Peer {
             .headers()
             .get("x-cellar-proof")
             .map(|value| value.to_str().unwrap().to_owned());
-        if self.vendor == Vendor::Cloudflare {
+        if self.vendor.gateway() {
             ensure!(request.headers()["x-cellar-profile"] == "test-image");
+        }
+        let exact_id = request
+            .headers()
+            .get("x-cellar-resource")
+            .map(|value| value.to_str().unwrap().to_owned());
+        if path == "/v1/network-policies/np_test" {
+            ensure!(self.vendor == Vendor::Runloop && method == "GET");
+            let mismatch = self.state.lock().unwrap().mismatch;
+            return Ok(response(200, json!({"id":"np_test", "egress":{
+                "allow_all":mismatch, "allow_agent_gateway":false,"allow_devbox_to_devbox":false,
+                "allow_mcp_gateway":false,"allow_runloop_mirrors":false,"allowed_cidrs":[],"allowed_hostnames":[]
+            }}).to_string()));
+        }
+        if path == "/v1/devboxes" && method == "GET" {
+            ensure!(self.vendor == Vendor::Runloop);
+            let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .collect::<std::collections::BTreeMap<_, _>>();
+            ensure!(query.get("limit").is_some_and(|value| value == "16"));
+            if !query.contains_key("starting_after") {
+                return Ok(response(
+                    200,
+                    json!({"devboxes":[{"id":"db_other"}],"has_more":true}).to_string(),
+                ));
+            }
+            ensure!(query["starting_after"] == "db_other");
+            let state = self.state.lock().unwrap();
+            let devboxes = state
+                .record
+                .as_ref()
+                .filter(|_| !state.hidden)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            return Ok(response(
+                200,
+                json!({"devboxes":devboxes,"has_more":false}).to_string(),
+            ));
         }
         let body = request.into_body().collect().await?.to_bytes();
         let input: Value = if body.is_empty() {
@@ -110,6 +157,10 @@ impl Peer {
             serde_json::from_slice(&body)?
         };
         let (create, id, exec, read) = match segments.as_slice() {
+            ["v1", "devboxes"] => (true, "", false, false),
+            ["v1", "devboxes", id, "execute_sync"] => (false, *id, true, false),
+            ["v1", "devboxes", id, "shutdown"] => (false, *id, false, false),
+            ["v1", "devboxes", id] => (false, *id, false, false),
             ["v1", "sandboxes", id, "exec"] => (false, *id, true, false),
             ["v1", "sandboxes", id] => (method == "POST", *id, false, false),
             ["sandbox"] => (true, "", false, false),
@@ -122,8 +173,12 @@ impl Peer {
             {
                 let mut state = self.state.lock().unwrap();
                 let record = state.record.as_ref().context("no sandbox")?;
-                ensure!(record["id"] == id);
-                if self.vendor == Vendor::Cloudflare {
+                if self.vendor == Vendor::Modal {
+                    ensure!(record["name"] == id && record["id"].as_str() == exact_id.as_deref());
+                } else {
+                    ensure!(record["id"] == id);
+                }
+                if self.vendor.gateway() {
                     ensure!(record["proof"].as_str() == proof.as_deref());
                 }
                 state.execs += 1;
@@ -133,12 +188,18 @@ impl Peer {
                 let (_, file) = url::form_urlencoded::parse(raw.as_bytes()).next().unwrap();
                 return Ok(response(200, tokio::fs::read(file.as_ref()).await?));
             }
-            if self.vendor == Vendor::Daytona {
+            if matches!(self.vendor, Vendor::Daytona | Vendor::Runloop) {
                 let output = Command::new("/bin/sh")
                     .arg("-c")
                     .arg(input["command"].as_str().unwrap())
                     .output()
                     .await?;
+                if self.vendor == Vendor::Runloop {
+                    return Ok(response(200, json!({
+                        "devbox_id":id,"exit_status":output.status.code(),
+                        "stdout":String::from_utf8(output.stdout)?,"stderr":String::from_utf8(output.stderr)?
+                    }).to_string()));
+                }
                 return Ok(response(
                     200,
                     json!({
@@ -185,30 +246,44 @@ impl Peer {
                 .as_ref()
                 .is_none_or(|record| record["state"] == "destroyed"));
             state.creates += 1;
-            let record = if self.vendor == Vendor::Cloudflare {
-                ensure!(input["internet"] == false && input["lifetime_ms"] == 300_000);
-                json!({"id":id,"proof":proof,"profile":"test-image","state":"pending"})
-            } else {
-                ensure!(
-                    input["networkBlockAll"] == true
-                        && input["public"] == false
-                        && input["ttlMinutes"] == 5
-                );
-                json!({"id":format!("sandbox-{}",state.creates),"name":input["name"],
-                    "organizationId":"test-org","labels":input["labels"],"state":"creating",
-                    "sandboxClass":"linux-vm","public":false,"toolboxProxyUrl":self.toolbox,
-                    "networkBlockAll":true,"autoDestroyAt":"2026-12-02T18:05:00Z"})
+            let record = match self.vendor {
+                Vendor::Cloudflare => {
+                    ensure!(input["internet"] == false && input["lifetime_ms"] == 300_000);
+                    json!({"id":id,"proof":proof,"profile":"test-image","state":"pending"})
+                }
+                Vendor::Modal => {
+                    ensure!(input["internet"] == false && input["lifetime_seconds"] == 300);
+                    json!({"id":format!("sb-{}",state.creates),"name":id,"proof":proof,
+                        "profile":"test-image","state":"pending"})
+                }
+                Vendor::Daytona => {
+                    ensure!(
+                        input["networkBlockAll"] == true
+                            && input["public"] == false
+                            && input["ttlMinutes"] == 5
+                    );
+                    json!({"id":format!("sandbox-{}",state.creates),"name":input["name"],
+                        "organizationId":"test-org","labels":input["labels"],"state":"creating",
+                        "sandboxClass":"linux-vm","public":false,"toolboxProxyUrl":self.toolbox,
+                        "networkBlockAll":true,"autoDestroyAt":"2026-12-02T18:05:00Z"})
+                }
+                Vendor::Runloop => {
+                    ensure!(
+                        input["entrypoint"] == "exec /bin/sleep 300"
+                            && input["launch_parameters"]["network_policy_id"] == "np_test"
+                            && input["launch_parameters"]["keep_alive_time_seconds"] == 300
+                    );
+                    json!({"id":format!("db_{}",state.creates),"name":input["name"],
+                        "blueprint_id":input["blueprint_id"],"metadata":input["metadata"],
+                        "launch_parameters":input["launch_parameters"],"status":"running"})
+                }
             };
             state.record = Some(record.clone());
             if std::mem::take(&mut state.lost_create) {
                 return Ok(response(503, "create acknowledgement lost"));
             }
             return Ok(response(
-                if self.vendor == Vendor::Cloudflare {
-                    201
-                } else {
-                    200
-                },
+                if self.vendor.gateway() { 201 } else { 200 },
                 record.to_string(),
             ));
         }
@@ -216,14 +291,25 @@ impl Peer {
             return Ok(response(404, r#"{"error":"unknown_sandbox"}"#));
         }
         let mut record = state.record.clone().unwrap();
-        ensure!(record["id"] == id || (method == "GET" && record["name"] == id));
-        if self.vendor == Vendor::Cloudflare {
+        if self.vendor == Vendor::Modal {
+            ensure!(record["name"] == id);
+            ensure!(exact_id
+                .as_deref()
+                .is_none_or(|known| record["id"] == known));
+        } else {
+            ensure!(record["id"] == id || (method == "GET" && record["name"] == id));
+        }
+        if self.vendor.gateway() {
             ensure!(record["proof"].as_str() == proof.as_deref());
         }
-        if method == "DELETE" {
-            ensure!(record["id"] == id);
+        if method == "DELETE" || path.ends_with("/shutdown") {
+            if self.vendor == Vendor::Modal {
+                ensure!(record["id"].as_str() == exact_id.as_deref());
+            } else {
+                ensure!(record["id"] == id);
+            }
             state.deletes += 1;
-            if self.vendor == Vendor::Cloudflare {
+            if self.vendor.gateway() {
                 record["state"] = json!("destroyed");
                 state.record = Some(record);
             } else {
@@ -235,18 +321,22 @@ impl Peer {
                 response(204, "")
             });
         }
-        if self.vendor == Vendor::Cloudflare {
-            if record["state"] != "destroyed" {
-                record["state"] = json!("running");
+        match self.vendor {
+            Vendor::Cloudflare | Vendor::Modal => {
+                if record["state"] != "destroyed" {
+                    record["state"] = json!("running");
+                }
+                if state.mismatch {
+                    record["proof"] = json!("wrong");
+                }
             }
-            if state.mismatch {
-                record["proof"] = json!("wrong");
+            Vendor::Daytona => {
+                record["state"] = json!("started");
+                if state.mismatch {
+                    record["toolboxProxyUrl"] = json!("https://unconfigured.invalid/toolbox");
+                }
             }
-        } else {
-            record["state"] = json!("started");
-            if state.mismatch {
-                record["toolboxProxyUrl"] = json!("https://unconfigured.invalid/toolbox");
-            }
+            Vendor::Runloop => {}
         }
         Ok(response(200, record.to_string()))
     }
@@ -371,6 +461,15 @@ async fn exercise(vendor: Vendor) -> Result<()> {
                 .endpoints(&base, &peer.toolbox)?
                 .helper_python(&peer.python)?,
         )),
+        Vendor::Modal => Arc::new(modal::Modal::new(
+            modal::Config::new(&base, "test", "test-key", "test-image", ownership)?
+                .helper_python(&peer.python)?,
+        )),
+        Vendor::Runloop => Arc::new(runloop::Runloop::new(
+            runloop::Config::new("test", "test-key", "bp_test", "np_test", ownership)?
+                .api_endpoint(&base)?
+                .helper_python(&peer.python)?,
+        )),
     };
     let adapter = Adapter::new(provider);
     let caps = adapter.capabilities(&Limits {
@@ -465,4 +564,14 @@ async fn cloudflare_binding_recovery_and_bounded_io() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn daytona_binding_recovery_and_bounded_io() -> Result<()> {
     exercise(Vendor::Daytona).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modal_binding_recovery_and_bounded_io() -> Result<()> {
+    exercise(Vendor::Modal).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runloop_binding_recovery_and_bounded_io() -> Result<()> {
+    exercise(Vendor::Runloop).await
 }

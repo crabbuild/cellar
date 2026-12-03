@@ -101,7 +101,12 @@ impl Backend for Daytona {
             );
         }
         if operation != Operation::ReadFile {
-            self.0.helper_command(operation, input)?;
+            linux_helper::shell_command(
+                &self.0.python,
+                self.0.settings.timeout_ms,
+                operation,
+                input,
+            )?;
         }
         Ok(())
     }

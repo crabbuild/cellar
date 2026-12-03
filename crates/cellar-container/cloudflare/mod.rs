@@ -2,38 +2,19 @@
 
 #![doc = include_str!("../cloudflare.md")]
 mod config;
-mod gateway;
 
 pub use crate::Ownership;
 use crate::{
+    gateway::Gateway,
     linux_helper,
     named_remote::{self, Backend, Name, Resource, Settings},
     Limits, Operation,
 };
 use anyhow::{ensure, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::Context;
 pub use config::Config;
 use serde_json::{json, Value};
 use std::sync::Arc;
-
-const BODY_BYTES: usize = 1024 * 1024;
-
-// Read at most the requested limit plus a sentinel, and only from a regular file.
-const READ: &str = r#"
-import os, stat, sys
-fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
-with os.fdopen(fd, "rb") as source:
-    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-        raise ValueError("expected regular file")
-    remaining = int(sys.argv[2]) + 1
-    while remaining:
-        data = source.read(min(remaining, 65536))
-        if not data:
-            break
-        sys.stdout.buffer.write(data)
-        remaining -= len(data)
-"#;
 
 /// Portable operations backed by one hosted Cloudflare Container per binding generation.
 #[derive(Clone)]
@@ -42,6 +23,20 @@ pub struct Cloudflare(Arc<Config>);
 impl Cloudflare {
     pub fn new(config: Config) -> Self {
         Self(Arc::new(config))
+    }
+}
+
+impl Config {
+    fn gateway<'a>(&'a self, name: &'a Name) -> Gateway<'a> {
+        Gateway {
+            endpoint: &self.gateway,
+            token: &self.token,
+            profile: &self.profile,
+            name,
+            timeout_ms: self.settings.timeout_ms,
+            modal: false,
+            modal_id: None,
+        }
     }
 }
 
@@ -101,40 +96,11 @@ impl Backend for Cloudflare {
     }
 
     fn validate(&self, operation: Operation, input: &Value) -> Result<()> {
-        match operation {
-            Operation::ExecOutput => {
-                let options = &input["options"];
-                named_remote::environment(&options["env"])?;
-                ensure!(
-                    ["cwd", "user"].into_iter().all(|key| options[key]
-                        .as_str()
-                        .is_none_or(|value| !value.contains('\0'))),
-                    "invalid Cloudflare command options"
-                );
-                ensure!(
-                    serde_json::to_vec(options)?.len() <= 64 * 1024,
-                    "Cloudflare exec options exceed limit"
-                );
-            }
-            Operation::WriteFile => {
-                ensure!(
-                    STANDARD.decode(input["data"].as_str().unwrap())?.len() <= BODY_BYTES,
-                    "Cloudflare file write exceeds 1 MiB"
-                );
-            }
-            _ => {}
-        }
-        if let Some(bytes) = input["max_bytes"].as_u64() {
-            ensure!(
-                bytes <= BODY_BYTES as u64,
-                "Cloudflare operation exceeds 1 MiB"
-            );
-        }
-        Ok(())
+        crate::gateway::validate(operation, input)
     }
 
     async fn create(&self, context: &Context, name: &Name, options: Value) -> Result<Resource> {
-        self.0.create(context, name, options).await
+        self.0.gateway(name).create(context, options).await
     }
 
     async fn inspect(
@@ -143,11 +109,15 @@ impl Backend for Cloudflare {
         name: &Name,
         exact_id: Option<&str>,
     ) -> Result<Option<Resource>> {
-        self.0.inspect(context, name, exact_id).await
+        ensure!(
+            exact_id.is_none_or(|id| id == name.value),
+            "invalid Cloudflare journal resource ID"
+        );
+        self.0.gateway(name).inspect(context).await
     }
 
     async fn delete(&self, context: &Context, name: &Name, _: &str) -> Result<()> {
-        self.0.delete(context, name).await
+        self.0.gateway(name).delete(context).await
     }
 
     async fn data(
@@ -159,60 +129,9 @@ impl Backend for Cloudflare {
         input: Value,
         limits: &Limits,
     ) -> Result<Value> {
-        let maximum = linux_helper::budget(operation, &input, limits);
-        let timeout = self.0.settings.timeout_ms.saturating_sub(250);
-        match operation {
-            Operation::ExecOutput => {
-                let options = &input["options"];
-                self.0.exec(context, name, json!({
-                    "cmd":options["cmd"], "cwd":options["cwd"], "user":options["user"],
-                    "env":named_remote::environment(&options["env"])?,
-                    "combined":options["combined"] == true, "max_bytes":maximum, "timeout_ms":timeout
-                }), maximum).await
-            }
-            Operation::ReadFile => {
-                let output = self
-                    .0
-                    .exec(
-                        context,
-                        name,
-                        json!({
-                            "cmd":[self.0.python,"-I","-c",READ,input["path"],maximum.to_string()],
-                            "max_bytes":maximum, "timeout_ms":timeout
-                        }),
-                        maximum,
-                    )
-                    .await?;
-                ensure!(
-                    output["exit_code"] == 0 && output["stderr"] == "",
-                    "Cloudflare file read failed"
-                );
-                Ok(output["stdout"].clone())
-            }
-            Operation::WriteFile | Operation::StatFile | Operation::ListFiles => {
-                let request = linux_helper::file_request(operation, input);
-                let wire_max = linux_helper::wire_budget(maximum);
-                let output = self
-                    .0
-                    .exec(
-                        context,
-                        name,
-                        json!({
-                            "cmd":[self.0.python,"-I","-c",linux_helper::PROGRAM],
-                            "stdin":STANDARD.encode(serde_json::to_vec(&request)?),
-                            "max_bytes":wire_max, "timeout_ms":timeout
-                        }),
-                        wire_max,
-                    )
-                    .await?;
-                ensure!(
-                    output["exit_code"] == 0 && output["stderr"] == "",
-                    "Cloudflare file helper failed"
-                );
-                let frames = STANDARD.decode(output["stdout"].as_str().unwrap())?;
-                linux_helper::decode(&frames, operation, maximum, false)
-            }
-            _ => anyhow::bail!("unsupported Cloudflare operation"),
-        }
+        self.0
+            .gateway(name)
+            .data(context, &self.0.python, operation, input, limits)
+            .await
     }
 }

@@ -7,32 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::Context;
 use serde_json::{json, Value};
 
-fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
-}
-
 impl Config {
-    pub(super) fn helper_command(&self, operation: Operation, input: &Value) -> Result<String> {
-        let request = if operation == Operation::ExecOutput {
-            linux_helper::exec_request(input, self.settings.timeout_ms.saturating_sub(500))?
-        } else {
-            linux_helper::file_request(operation, input.clone())
-        };
-        // The API accepts a shell command as one argument. Quote every value,
-        // and keep the full invocation below Linux's per-argument size ceiling.
-        let command = format!(
-            "printf %s {} | {} -I -c {}",
-            quote(&request.to_string()),
-            quote(&self.python),
-            quote(linux_helper::PROGRAM)
-        );
-        ensure!(
-            command.len() <= 96 * 1024,
-            "Daytona command or file write exceeds toolbox input limit"
-        );
-        Ok(command)
-    }
-
     pub(super) async fn data(
         &self,
         context: &Context,
@@ -70,7 +45,7 @@ impl Config {
                 "POST",
                 self.headers(),
                 Some(serde_json::to_vec(&json!({
-                    "command":self.helper_command(operation, &input)?,
+                    "command":linux_helper::shell_command(&self.python, self.settings.timeout_ms, operation, &input)?,
                     "timeout":self.settings.timeout_ms.div_ceil(1000)
                 }))?),
                 linux_helper::wire_budget(maximum),

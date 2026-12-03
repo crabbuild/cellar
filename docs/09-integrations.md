@@ -231,7 +231,9 @@ mutations before provider dispatch. Cellar ships the native Docker/Podman
 provider plus experimental [E2B](../crates/cellar-container/e2b.md),
 [Vercel](../crates/cellar-container/vercel.md),
 [hosted Cloudflare](../crates/cellar-container/cloudflare.md) and
-[Daytona](../crates/cellar-container/daytona.md) adapters.
+[Daytona](../crates/cellar-container/daytona.md),
+[Modal](../crates/cellar-container/modal.md) and
+[Runloop](../crates/cellar-container/runloop.md) adapters.
 Review the [provider matrix](../crates/cellar-container/compatibility.md)
 for supported operations and ownership guarantees.
 

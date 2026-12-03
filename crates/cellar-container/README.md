@@ -32,6 +32,8 @@ container engine. Selecting `Native` keeps the same Docker/Podman execution path
 | A hosted Vercel sandbox | Experimental [`vercel::Vercel`](vercel.md) provider | Bounded commands/files, durable named-resource identity and pinned sessions; explicit weaker ownership |
 | A hosted Cloudflare Container | Experimental [`cloudflare::Cloudflare`](cloudflare.md) provider | Authenticated Worker gateway, bounded commands/files and durable lifecycle |
 | A hosted Daytona sandbox | Experimental [`daytona::Daytona`](daytona.md) provider | Direct REST/toolbox, bounded commands/files and durable lifecycle |
+| A hosted Modal sandbox | Experimental [`modal::Modal`](modal.md) provider | Authenticated Modal gateway, bounded commands/files and durable lifecycle |
+| A hosted Runloop Devbox | Experimental [`runloop::Runloop`](runloop.md) provider | Direct Devbox API with deny-all egress, bounded commands/files and durable lifecycle |
 | Another hosted sandbox | A dedicated Rust `Provider` implementation | Extend the same boundary; additional providers remain planned |
 
 Like celld, a durable object/cell owns container controls and the node executes
@@ -57,7 +59,7 @@ Selection never falls back to a different provider when a slot is missing.
 For remote resources that outlive requests, enable
 [host-managed cleanup](supervision.md). Native internal work observes the original
 resource and retires it at its configured maximum/idle deadline, independently
-of application alarms. E2B, Vercel, Cloudflare and Daytona supply maintenance backends.
+of application alarms. The hosted providers supply maintenance backends.
 
 For durable remote resources, all four language facades expose
 [`reconcile()`](bindings.md#reconcile-from-a-later-invocation): recover a matching
@@ -79,7 +81,8 @@ adapter does not move SDK effects onto the Python, Node or V8 runtime thread.
 | Vercel named sandbox + session API | Experimental bounded execution/files with image-local helper; local protocol/runtime tests; live VM qualification pending | [Vercel configuration and recovery](vercel.md) |
 | Hosted Cloudflare Containers | Experimental gateway and portable provider | [Cloudflare configuration and recovery](cloudflare.md) |
 | Daytona management and toolbox APIs | Experimental bounded execution/files | [Daytona configuration and recovery](daytona.md) |
-| Modal | Planned | [Delivery plan](../../docs/design/sandbox-provider-compatibility.md) |
+| Modal Sandboxes | Experimental gateway and portable provider | [Modal configuration and recovery](modal.md) |
+| Runloop Devboxes | Experimental direct API provider | [Runloop configuration and recovery](runloop.md) |
 | Dynamic Worker isolates, PTY and snapshots | Planned features; the current operation set does not implement them | [Implementation ledger](../../docs/design/sandbox-provider-progress.md) |
 
 **Tested Sandbox baseline:** 0.12.9 SDK + matching image; unchanged exec, file,
