@@ -721,12 +721,28 @@ async fn capacity_observation(
         return failure(StatusCode::NOT_FOUND, "capacity fixture disabled", false);
     };
     let observed = async {
-        if operation == "cut" {
-            return Ok(json!({
+        if matches!(operation.as_str(), "cut" | "source-cut") {
+            let mut sample = json!({
                 "checkpoint": cut.observation()?,
                 "node": hex::encode(service.identity().node.bytes()),
                 "process": hex::encode(service.identity().process.bytes()),
-            }));
+            });
+            if operation == "source-cut" {
+                let performance = service.performance();
+                anyhow::ensure!(
+                    performance.available && !performance.saturated,
+                    "capacity fixture performance sample unavailable"
+                );
+                let binding_history_hints = performance
+                    .counters
+                    .iter()
+                    .find(|counter| counter.name == "cell_binding_applied_history_hints")
+                    .context("capacity fixture binding history hints")?
+                    .value;
+                sample["performance_source"] = json!(performance.source);
+                sample["binding_history_hints"] = json!(binding_history_hints);
+            }
+            return Ok(sample);
         }
         let target = service.cell(binding_capacity::target(cut.forwarded)?)?;
         match operation.as_str() {

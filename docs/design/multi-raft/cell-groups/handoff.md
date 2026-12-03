@@ -167,6 +167,14 @@ source revisions.
    refusals and reused receipt slot, followed by the full final image on a
    target follower. These cuts prove forwarded child execution. The source
    proof can still use a follower with fresh quorum authority.
+   Both split-leader runs at `3d2d92346` observed the full target on a third
+   voter, killed the selected leader and recovered the original parent as
+   `Interrupted` with three checkpoints. The source opened the reservation
+   after a separate Prepare checkpoint. The fixture expected the two
+   checkpoints of the combined Prepare and open path and stopped before the
+   capacity and slot-reuse checks. It now samples reuse of the applied target
+   history on the original source before the cut and requires the exact
+   checkpoint count for that path. The same-group control passed again.
    The independent fixture is part of the runner as
    `--probe binding-capacity --platform development --entry sql-binding
    --scenario leader --namespace managed --only sql-binding-leader-mmq2`.

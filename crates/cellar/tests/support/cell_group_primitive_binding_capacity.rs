@@ -258,6 +258,18 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
     let parent_request =
         |slot| request(&deployment, slot, "p0/CapacityRelay", &original, until).body(input.clone());
     let child_read = format!("receipt?challenge={challenge}");
+    let source_baseline = if forwarded {
+        let (status, source) = observe(&deployment, SOURCE, "source-cut").await?;
+        ensure!(
+            status == 200
+                && report_has_identity(&source, &identities[SOURCE])
+                && source["checkpoint"].is_null(),
+            "forwarded source baseline did not observe the original voter: {source}"
+        );
+        Some(source)
+    } else {
+        None
+    };
     let mut held = Box::pin(parent_request(SOURCE).send());
     let deadline = tokio::time::Instant::now() + COMMAND;
     let cut = async {
@@ -287,15 +299,35 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        if forwarded {
-            let (status, source) = observe(&deployment, SOURCE, "cut").await?;
+        let parent_checkpoints = if let Some(baseline) = source_baseline.as_ref() {
+            let (status, source) = observe(&deployment, SOURCE, "source-cut").await?;
             ensure!(
                 status == 200
                     && report_has_identity(&source, &identities[SOURCE])
                     && source["checkpoint"].is_null(),
                 "the forwarded child checkpoint also appeared on its source voter"
             );
-        }
+            let performance_source = baseline["performance_source"]
+                .as_str()
+                .context("original source performance identity")?;
+            ensure!(source["performance_source"] == performance_source);
+            // Enrollments and seed commands have finished. Only this parent
+            // invokes a binding on the source. A reused history combines
+            // Prepare and reservation-open before the separate arm checkpoint.
+            let hints_before = baseline["binding_history_hints"]
+                .as_u64()
+                .context("source binding history hints before the parent")?;
+            let hints_after = source["binding_history_hints"]
+                .as_u64()
+                .context("source binding history hints at the cut")?;
+            let reused = hints_after
+                .checked_sub(hints_before)
+                .filter(|delta| *delta <= 1)
+                .context("unexpected source binding history hints during the parent")?;
+            3 - reused
+        } else {
+            2
+        };
         let (source_roster, target_roster) = tokio::try_join!(
             membership(&deployment, SOURCE, &source_before, VOTERS),
             async {
@@ -314,12 +346,13 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
                     .is_none_or(|roster| roster.term == target_before.term),
             "a leader changed before the cut"
         );
-        Ok::<_, anyhow::Error>((source_roster, target_roster))
+        Ok::<_, anyhow::Error>((source_roster, target_roster, parent_checkpoints))
     };
     // Observe the applied child checkpoint while the original public caller
     // remains pending. Bound the cut and process kill by the original turn.
     let witness = Box::pin(tokio::time::timeout_at(deadline, cut));
-    let (source_roster, target_roster) = match select(&mut held, witness).await {
+    let (source_roster, target_roster, parent_checkpoints) = match select(&mut held, witness).await
+    {
         Either::Left((response, _)) => anyhow::bail!("parent ended before the kill: {response:?}"),
         Either::Right((witness, _)) => {
             witness.context("full target checkpoint before the kill")??
@@ -335,7 +368,7 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
         "the selected original owner was not killed"
     );
     let expected = json!({"failure":"Interrupted","ambiguous":false,"command":original,
-                          "checkpoints":2});
+                          "checkpoints":parent_checkpoints});
     if loss == OwnerLoss::Target {
         let response = original_reply.context("the surviving source lost its public connection")?;
         let status = response.status().as_u16();
@@ -398,7 +431,10 @@ pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
                 "unexpected child receipt reply {child}: {receipt}"
             );
             if parent == 409 && child == 200 {
-                ensure!(replay == expected, "wrong original parent: {replay}");
+                ensure!(
+                    replay == expected,
+                    "wrong original parent: expected {expected}, got {replay}"
+                );
                 ensure!(
                     receipt["checkpoints"] == 1
                         && receipt["command"].as_str().is_some_and(|command| {
