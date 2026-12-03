@@ -562,6 +562,32 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual(deployment.get("operator_credentials", False), entry == "kv-operator-revisions")
                     self.assertEqual([cell["configuration"]["path"] for cell in execution["cells"]], paths)
 
+    def test_signed_kv_retry_starts_three_voters_and_selects_case_26(self):
+        plan = runner.plan(self.inventory, ["kv-operator-revisions"], ["retry"])[0]
+        platform = mock.Mock(name="docker")
+        platform.name = "docker"
+        platform.ident = f"{plan['name']}-1"
+        platform.restarts = {}
+        platform.journal_path = None
+        platform.secret_values.return_value = []
+        platform.stop.return_value = {slot: 0 for slot in range(3)}
+        platform.deploy.return_value = ([], [], {})
+        platform.run_test.return_value = (b"", b"", 1)
+        binaries = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            (report / "executions" / platform.ident).mkdir(parents=True)
+            with mock.patch.object(runner, "write_plan", return_value=(None, [])):
+                attempt = runner.run_execution(platform, report, plan, binaries, "a" * 40, False, 30)
+            platform.deploy.assert_called_once_with(3, binaries["voter"], platform.ident)
+            platform.run_test.assert_called_once_with(
+                report, platform.ident,
+                ["binaries/native/test", "primitives_sql_sessions_kv_ttl_and_revision_conditions",
+                 "--exact", "--test-threads=1", "--nocapture"], 30,
+            )
+            self.assertEqual(attempt["exit_code"], 1)
+            self.assertFalse(attempt["evidence"])
+
     def test_execution_names_are_unique_and_fit_the_identity_pattern(self):
         executions = runner.plan(self.inventory)
         names = [execution["name"] for execution in executions]

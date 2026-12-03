@@ -939,8 +939,14 @@ and repeat both RustFS startup paths within their original deadlines.
    resource query after the rewind and returned `Runtime(DeadlineExceeded)`
    at its original 15-second limit. The receiving and fallback voter logs
    also show query deadlines. This run produced no TTL absence result.
+   The managed materialized/Quorum pilot returned its three absent values
+   after the earliest expiry. Its first clock sample was 148 ms outside
+   the required interval. That run could not establish durable absence.
    Measure clock installation skew and the first successful quorum barrier
    before repeating the three public readbacks under the existing clock cap.
+   The same campaign then refused the signed retry entry before provisioning.
+   The Python runner admits the signed retry entry and case 26 selects its
+   registered native operator driver. The physical retries remain due.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a

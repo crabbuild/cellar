@@ -403,6 +403,7 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
         vec![
             Box::new(primitive_sql::SqlBinding::default()),
             Box::new(primitive_kv::KvBinding::default()),
+            Box::new(primitive_kv_operator::KvOperator::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
         ],
     )
