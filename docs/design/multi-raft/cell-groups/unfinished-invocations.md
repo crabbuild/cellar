@@ -476,6 +476,23 @@ receipt and rolled back. Exact armed retirement committed the original
 checkpoint as `Interrupted` at the same page limit. General invocation
 expiry and first-checkpoint index admission still need byte-cap coverage.
 
+The source has a separate byte-cap gap. Fixed-page SQLite controls isolated
+five allocations: the claim reference, insertion into the recovery pin
+index, a same-width rekey of that index at settlement, the first system
+client watermark, and the ordinary receipt that commits the transition.
+Inserting the ordinary receipt can fail after the settlement update succeeds
+and roll back the entire transition. Releasing the stored input at claim
+helps when pages are available, but a completely full image can still
+refuse the claim.
+
+Capacity admission must cover each transition's peak page use before
+publishing the first unresolved intent. Subsequent image writes must
+preserve the capacity promised to other unresolved intents. The check
+must cover each B-tree and its indexes, as well as structural page growth.
+A transition releases its allowance only when the matching state change
+and receipt commit together. Keep the ordinary recovery receipts queryable
+by their exact identities and preserve the allowance on rollback.
+
 **Fault oracle.** Fill the target's receipt, client and physical byte budgets
 independently and together, including protected latest receipts. Use the
 normal named-binding path and hold the exact original frames at these cuts:

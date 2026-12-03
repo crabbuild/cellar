@@ -33,8 +33,15 @@ JavaScript and 592 Python cells.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
    bookmark readback after the promoted voter restarts on its original disk.
-   Qualify leader loss, minority refusal, bookmarks, sessions, TTL and large
-   values.
+   The independent Docker/RustFS run at `18d379fe3` reached standby
+   replacement in the materialized Quorum and extent S3 cases. Retained KV
+   access then failed on a get and a delete, respectively. The extent S3
+   clock case reached the rewind, then the voters fenced on expired node
+   leases. This revision predates the clock-step lease fix (#301). All 15
+   focused lease readback tests pass on the current revision. The older
+   physical evidence is in `cellar-cg17-kv-rearm-lab-V5Vann/report`.
+   Repeat those cases on a current revision. Bookmarks, sessions, TTL and
+   large values still need physical coverage.
 3. Use the Docker bridge and independent voter kill driver from #306 to
    exercise leased port owner loss and invocation relay revocation across a
    term change. The independent outbound probe now configures the remote
