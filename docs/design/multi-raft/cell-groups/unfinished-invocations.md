@@ -374,6 +374,14 @@ and obtains a current target barrier before certifying absence. A successor
 revalidates the source prepare under its own target turn. This closes the gap
 where a queued positive prepare read could outlive the abort proof.
 
+Private binding commands now use binding-specific authenticated peer purposes
+and target admission. The arm adds a second proof to that admission. A
+purpose-separated source read must bind the exact arm row to the selected
+source version and independently establish archive coverage at an S3 minimum.
+The target writer then checks the corresponding reservation before business
+entry. The existing cell version token authenticates the image and witness.
+The source read must also authenticate the row and achieved durability.
+
 Reservations, arms, abort evidence and their cleanup must survive leader
 changes, restarts and movement at the recorded minima. Define how the existing
 receipt horizon, source floor and target cleanup preserve these proofs before

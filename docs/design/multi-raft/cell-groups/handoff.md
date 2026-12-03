@@ -291,6 +291,16 @@ four focused source claim and recovery tests passed, along with ten retention
 tests and three owner-capacity tests. The target read and wire rejection tests
 are queued.
 
+The sealed target receipt now retains the exact source claim digest. The
+target writer and its quorum read refuse a different claim while the seal
+is retained. The source only advances a destination sequence from its exact
+predecessor and verifies that the selected intent still owns the busy lane.
+The current source still publishes that sequence during preparation. Named
+binding commands use private host and peer purposes at target admission.
+Ordinary command and Event entry refuse a binding client identity, and the
+authorized immutable receipt path is still available. A tentative target
+reservation, a durable source arm and a physical byte bound remain open.
+
 ### Language adapter bindings and services checkpoint
 
 JavaScript and Python now accept a stateless Raft service declaration through
@@ -330,7 +340,8 @@ minute, while the default durable callback can have five minutes remaining.
 In the old executable, the debugger observed a 296-second KV binding window
 at the routing layer's 60-second rejection branch. The follow-up caps the
 child's original dispatch window before resolution or submission. The binding
-reruns remain open. The first JavaScript rerun hit a compiler incremental
+fixture passed on CPython in all four image and minimum profiles in one RF3
+process after the change. The first JavaScript rerun hit a compiler incremental
 fingerprint failure during the build. The inventory and verifier
 now plan 1,184 language cells, 592 per language, using guest-facing SDK symbols
 and hashed language SDK sources. The full listed matrix has 6,056 required
@@ -349,8 +360,10 @@ fixture type-checked with both features. The CPython package passed a local SDK
 smoke using a stubbed host backed by SQLite. The runner can stage the Node
 archive from the committed application and runtime SDK. The verifier checks
 the archive contents against the verified source and requires a separate voter
-executable. The guest RF3 storage runs, V8 and CPython staging, and physical
-voter and driver integration are still due.
+executable. The standalone Node voter and unmanaged provision mode type-checked.
+It requires a build-bound runtime inventory before starting the ordinary native
+Raft host. The guest RF3 storage runs, V8 and CPython staging, and physical voter
+and driver integration are still due.
 
 ### Runner verification checkpoint
 
@@ -400,6 +413,23 @@ The KV revision fixture seeds both namespaces through public `Namespace`
 writes and independently checks their bytes after accepted and refused
 operator edits, leader transfer, and retained restart. It keeps the existing
 request deadline and still needs its runtime result.
+A separate native fixture pins the node wall clocks around a committed relative
+TTL. It reads point values, metadata, bulk values and listing one millisecond
+before expiry and at expiry, with a persistent control in each namespace.
+The new fixture still needs its runtime run.
+
+The held-child Docker pilot at `bfb95113b` observed a genuine leader SIGKILL.
+The original SDK request stayed unresolved, and a detached voter self-fenced
+when the RustFS-backed node lease expired. The pinned SQL minority probes at
+`35ce038d9` also failed. The managed probe exposed a native write deadline
+reported as a SQL refusal because shared ingress retains the typed dispatch
+error behind an `Arc`. The example now preserves the unresolved result for
+that type. The Docker runner uses an internal RustFS bridge alongside the
+execution bridge, and the fault verifier identifies the execution bridge
+before accepting network events. Physical reruns with the corrected topology
+and current example remain due. The runner exposes `sql-minority` with three
+voters and `sql-managed-replacement` with a measured fourth slot. These
+diagnostics preserve the journals outside the acceptance report.
 
 ### Remaining work, in the user's order
 
