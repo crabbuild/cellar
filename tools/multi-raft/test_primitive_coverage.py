@@ -236,6 +236,9 @@ class CoverageTests(unittest.TestCase):
                                 "expected": recorded, "observed": recorded,
                                 "proof": config["minimum"] if kind == "committed" else "none",
                                 "duplicate_commits": 0})
+                if (entry["id"], scenario) == (coverage.NODE_STORAGE_ENTRY, "retry"):
+                    sync = "@cellar/sdk::Context.storage.sync"
+                    records.append({**records[-1], "symbol": sync, "identity": f"{command}/{sync}"})
                 ordered = [event for event in observations["events"]
                            if event["kind"] not in ("commit-reply-lost", "same-id-reconciled")]
                 ordered.insert(0, {"kind": "commit-reply-lost", "subjects": [command]})

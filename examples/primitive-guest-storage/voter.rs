@@ -8,7 +8,7 @@ use cellar::{
 };
 use cellar_primitive_coverage::{
     configuration::{Config, Mode, Namespace},
-    unmanaged,
+    guest_storage_observe, unmanaged,
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -125,14 +125,20 @@ impl Voter {
                     namespaces,
                 ));
         }
+        let observer = self.with_peer.then(|| config.clone());
         let host = Host::local(graph)
             .register(SCRIPT, VERSION, move || Ok(application.clone()))?
-            .raft_cells(
+            .raft_cells_with_startup(
                 SCRIPT,
                 move |native| async move {
                     unmanaged::prepare_namespaces(config, native, namespaces).await
                 },
-                |_| Ok(()),
+                move |service| async move {
+                    if let Some(config) = observer {
+                        guest_storage_observe::start(config, service).await?;
+                    }
+                    Ok(())
+                },
             )?;
         start_host(host)
     }

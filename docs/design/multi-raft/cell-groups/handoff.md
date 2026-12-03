@@ -59,9 +59,16 @@ JavaScript and 592 Python cells.
    after dropping a committed response, verifying the target state through
    another voter, moving leadership and replaying the original receipt.
    The Node and V8 storage probes now provision two groups. The CPython
-   storage probe still uses one. These probes remain diagnostic. The
-   independent language fault drivers, forwarded Queue at extent/S3 and
-   per-symbol evidence remain due.
+   storage probe still uses one. The compiled V8 driver for the single
+   `javascript-cell-storage-retry-umq1` execution checks authenticated
+   quorum membership for both groups and records all four storage symbols.
+   Its local verifier run passed, including rejection of a changed replay
+   identity. The constrained Docker execution, other language fault drivers
+   and forwarded Queue at extent/S3 remain due.
+
+Pinned Rust metadata checks passed for Cellar and its downstream admin crate
+after breaking the archive client type cycle. The native binding and
+unmanaged replacement results remain pending.
 
 CG-15 owns combined fault and load qualification. CG-16 owns the public
 default switch after CG-17 qualification.

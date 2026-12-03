@@ -5,5 +5,6 @@
 
 pub mod configuration;
 pub mod controller_manifest;
+pub mod guest_storage_observe;
 pub mod queue;
 pub mod unmanaged;

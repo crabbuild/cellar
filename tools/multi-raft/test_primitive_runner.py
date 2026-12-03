@@ -279,6 +279,29 @@ class NodeStorageTests(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines(), [case])
                 self.assertIn(runner.PROBE_COMPLETION[case], result.stderr.splitlines())
 
+    def test_v8_retry_runs_the_compiled_case_and_requires_joined_voters(self):
+        plan = next(execution for execution in runner.plan(runner.load_inventory(), ["javascript-cell-storage"], ["retry"])
+                    if execution["name"].endswith("-umq1"))
+        plan = runner.guest_storage_retry(plan)
+        digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+        processes = [{"id": str(slot) * 64, "voter_sha256": digests["voter"]} for slot in range(3)]
+        slots = [{"slot": slot, "process": process["id"]} for slot, process in enumerate(processes)]
+        for exits, evidence in (({0: 0, 1: 0, 2: 0}, True), ({0: 0, 1: 1, 2: 0}, False)):
+            with tempfile.TemporaryDirectory() as directory, self.subTest(exits=exits):
+                platform = mock.Mock(name="docker")
+                platform.name, platform.ident, platform.restarts = "docker", "guest-retry-1", {}
+                platform.journal_path = None
+                platform.secret_values.return_value = []
+                platform.stop.return_value = exits
+                platform.deploy.return_value = (processes, slots, {})
+                platform.run_test.return_value = (b"evidence marker\n", b"", 0)
+                with mock.patch.object(runner, "check_cells", return_value={"context": {"passed": True}}):
+                    attempt = runner.run_execution(platform, Path(directory), plan, digests, "a" * 40, False, 30)
+                self.assertEqual(attempt["argv"], ["binaries/javascript/test", plan["case"], "--exact",
+                                                   "--test-threads=1", "--nocapture"])
+                self.assertEqual(attempt["evidence"], evidence)
+                self.assertFalse(attempt["diagnostic"])
+
 
 class V8StorageTests(unittest.TestCase):
     def test_v8_build_outputs_are_staged_from_the_checked_image(self):
@@ -488,6 +511,23 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(runner.execution_slots(probe), (3, 3))
                 with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
                     runner.storage_probe(other, runtime)
+
+    def test_v8_storage_retry_selects_only_the_compiled_slice(self):
+        plans = runner.plan(self.inventory, ["javascript-cell-storage"], ["retry"])
+        expected = "javascript-cell-storage-retry-umq1"
+        plan = next(item for item in plans if item["name"] == expected)
+        compiled = runner.guest_storage_retry(plan)
+        self.assertEqual(compiled["case"], "primitives_storage_sql_kv_atomicity")
+        self.assertEqual(runner.execution_slots(compiled), (3, 3))
+        self.assertNotIn("diagnostic", compiled)
+        self.assertTrue(runner.voter_deployment(compiled)["guest_storage_retry"])
+        self.assertEqual(docker.image_binaries("javascript", "V8", guest_storage_retry=True)[1]["test"], runner.TEST)
+        self.assertEqual(docker.image_binaries("javascript", "V8")[1]["test"], "primitive_node_storage_test")
+        for other in (item for item in plans if item["name"] != expected):
+            with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
+                runner.guest_storage_retry(other)
+        with self.assertRaisesRegex(lab.RunnerError, "needs the V8 voter"):
+            docker.image_binaries("javascript", "Node", guest_storage_retry=True)
 
     def test_hybrid_language_executions_use_their_own_feature_and_driver_path(self):
         expected_by_entry = {"cell-storage": 96, "alarms-cron": 96, "filesystem": 96, "websocket": 64,

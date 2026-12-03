@@ -32,6 +32,8 @@ mod evidence;
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_guest_storage.rs"]
+mod primitive_guest_storage;
 #[path = "support/cell_group_primitive_kv.rs"]
 mod primitive_kv;
 #[path = "support/cell_group_primitive_kv_identity.rs"]
@@ -407,6 +409,12 @@ async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> 
         ],
     )
     .await
+}
+
+/// The V8 guest storage slice of CG-17's storage atomicity case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primitives_storage_sql_kv_atomicity() -> Result<()> {
+    primitive_guest_storage::run().await
 }
 
 /// CG-17 case 4's Queue retry execution through all three public producer paths.

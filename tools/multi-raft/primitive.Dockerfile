@@ -101,6 +101,7 @@ FROM debian:bookworm-slim AS primitive-v8
 ARG SOURCE_REVISION=unspecified
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 COPY --from=v8-build /out/ /usr/local/bin/
+COPY --from=build /out/native_cell_groups_primitives /usr/local/bin/
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 RUN mkdir -p /opt/cellar/primitive-v8/app
 WORKDIR /data

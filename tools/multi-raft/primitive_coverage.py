@@ -751,6 +751,8 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
 
 def sql_kv_reply_record(entry, path):
     """Return the public operation which witnesses the replay for this cell."""
+    if entry == NODE_STORAGE_ENTRY and path == "sdk":
+        return "@cellar/sdk::Context.storage.apply", "committed"
     if entry == "sql-binding":
         return "cellar::sdk::sql::Database::batch", "committed"
     if entry == "kv-stateless-identity":
@@ -781,6 +783,11 @@ def check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config):
     require(any(row["symbol"] == symbol and row["identity"] == f"{identity[0]}/{symbol}"
                 and row["observed"]["outcome"] == outcome for row in ledger["records"]),
             "SQL/KV replay identity lacks its original committed write or public readback")
+    if (entry["id"], scenario) == (NODE_STORAGE_ENTRY, "retry"):
+        sync = "@cellar/sdk::Context.storage.sync"
+        require(any(row["symbol"] == sync and row["identity"] == f"{identity[0]}/{sync}"
+                    and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
+                "Guest storage replay lacks the original committed sync")
 
 
 def check_held_sql_child(ledger, observations, entry, scenario, config):

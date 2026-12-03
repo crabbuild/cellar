@@ -207,6 +207,12 @@ two cells in its single group. Every probe checks SDK storage and original
 operation-ID replay through each voter's public listener, then checks that the
 voters exit cleanly. The hosted JavaScript test additionally drops one
 successful response, observes the commit before replay and checks one cell
-under fresh quorum membership in each group. Formal evidence still needs to
-record that lost-response exchange and its ledger on the constrained Docker
-deployment.
+under fresh quorum membership in each group.
+
+For the exact unmanaged, materialized Quorum retry cell on V8, repeat the
+V8 Docker command with `--v8-storage-retry` in place of `--probe v8-storage`
+and fresh report and private directories. The image includes the native test
+driver alongside the shell diagnostic. The driver loses one successful public
+response, checks storage through another voter before replay, and records the
+same-ID result and all four storage symbols under both observed group histories.
+The other guest configurations still use their explicitly supported diagnostics.

@@ -561,7 +561,10 @@ done''', timeout=20)
             slot = voter["slot"]
             public = f"http://{self.address(slot, 'public')}"
             command = f"http://{self.address(slot, 'ingress')}" if self.feature == "native" else public
-            observation = command + ("/observe" if self.feature == "native" else "/cells/one")
+            if self.feature == "native" or self.deployment.get("guest_storage_retry"):
+                observation = f"http://{self.address(slot, 'ingress')}/observe"
+            else:
+                observation = f"{public}/cells/one"
             records.append({"slot": slot, "role": voter["role"], "process": process["id"], "endpoints": {
                 "public": public, "command": command, "observation": observation,
                 "peer": self.address(slot, "internal")}})
@@ -797,14 +800,19 @@ def require_lab_capacity(lab, voter_slots):
             f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
 
 
-def image_binaries(feature, runtime):
+def image_binaries(feature, runtime, *, guest_storage_retry=False):
     if feature == "native":
         return "/usr/local/bin", BINARIES
     require(GUEST_FEATURES.get(runtime) == feature, "The runtime does not match the voter feature")
-    return (PYTHON_BIN if runtime == "CPython" else "/usr/local/bin"), GUEST_BINARIES[runtime]
+    binaries = GUEST_BINARIES[runtime]
+    if guest_storage_retry:
+        require(runtime == "V8", "The storage retry driver needs the V8 voter")
+        binaries = {**binaries, "test": BINARIES["test"]}
+    return (PYTHON_BIN if runtime == "CPython" else "/usr/local/bin"), binaries
 
 
-def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node"):
+def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node",
+              guest_storage_retry=False):
     """Check the lab and the image before any resource exists.
 
     The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
@@ -812,7 +820,7 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
     from this committed source, and its embedded manifest matches it.
     Returns each role's executable digest inside the image.
     """
-    binary_root, binaries = image_binaries(feature, runtime)
+    binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry)
     require_lab_capacity(lab, voter_slots)
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
@@ -830,8 +838,9 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
     require(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests.values()),
             "Invalid executable digest inside the image")
     if feature != "native":
-        require(digests["test"] == manifest.get(GUEST_DRIVER),
-                f"The {runtime} diagnostic driver differs from committed source")
+        if not guest_storage_retry:
+            require(digests["test"] == manifest.get(GUEST_DRIVER),
+                    f"The {runtime} diagnostic driver differs from committed source")
         if runtime == "Node":
             check_node_image(lab, image, isolated, manifest)
     return digests
@@ -876,9 +885,10 @@ def read_image_package(lab, image, package, members, limit):
             lab.docker("rm", helper)
 
 
-def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node"):
+def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node",
+                guest_storage_retry=False):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
-    binary_root, binaries = image_binaries(feature, runtime)
+    binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry)
     if feature != "native":
         require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)
                 and application not in digests.values(), f"{runtime} application must be a distinct verified artifact")
