@@ -184,8 +184,13 @@ contains the manifest reference.
 For a retained engine, verify the original provider journal and volume identity
 before reopening. For a replacement engine, use the selected
 [zero-quorum recovery set](protocols.md#zero-quorum-recovery-and-transition-closure).
-Pin every required volume manifest in that exact set. Independently fence the
-old execution lineages and old provider hosts before admitting a replacement.
+Look up the immutable group cut named by the checkpoint receipt in that set.
+The same manifest digest may still appear in a later cut after the provider
+reopened write admission. Require the exact cut identity as well as the matching
+binding, generation and manifest reference in its selected cell leaf. Pin every
+required manifest in the verified set before starting reconstruction.
+Independently fence the old execution lineages and old provider hosts before
+admitting a replacement.
 Verify chunks and reconstruct each volume into an isolated, fresh mount. Bind
 the resulting resource identity to the fresh cell history, and keep it
 unavailable until both the provider attestation and the group's fresh-quorum
@@ -242,6 +247,9 @@ affected binding unavailable.
   corrupt objects and an unconfirmed old-host fence. Verify that the
   replacement writes fresh provider-managed files and refuses unsupported
   entries before publication.
+- After a checkpoint, reopen writes and publish a later cell cut carrying the
+  same manifest reference. Substitute that later cut for the one named in the
+  checkpoint receipt. Restore must refuse before creating a replacement mount.
 - Lose the replacement install reply. Verify the isolated mount only opens
   after replay of the original install and corroborating fresh binding state.
 - Kill the replacement provider on each side of its durable install record.
