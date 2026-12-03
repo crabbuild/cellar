@@ -75,7 +75,9 @@ JavaScript and 592 Python cells.
    follower-ingress deadline and joined shutdown. It observed the typed
    nested refusal and HTTP 503 with `x-cellar-overload`, then verified no
    active invocations after shutdown. The fixture needed the same Rust
-   recursion limit as the adapter library for the Axum service bound.
+   recursion limit as the adapter library for the Axum service bound. A
+   parked-callback rerun on that host reached the stale-context refusal, then
+   returned HTTP 500 on the final public state read.
    Report assembly verifies feature-specific
    executable and package digests, with Node, V8 and CPython storage package
    checks. The hosted Node test used two independent Raft groups and passed

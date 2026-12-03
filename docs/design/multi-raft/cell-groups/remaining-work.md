@@ -131,10 +131,10 @@ ambiguous event outcomes remain required for case 10 under priority 1 below.
 ## CG-17 closure priorities
 
 The [32 unchanged acceptance oracles](primitive-acceptance-cases.md) remain the
-completion contract. The inventory is partial, the declared Rust target has no
-full `primitives_*` acceptance drivers, and no complete coverage report is
-accepted. Existing focused tests are useful implementation evidence; renaming or
-aliasing them cannot fill missing public operations or lifecycle coverage.
+completion contract. The inventory is partial, several scenarios lack runnable
+drivers, and no complete coverage report is accepted. Scoped runs establish the
+behaviors they exercise. Full acceptance requires the declared symbols, faults
+and deployment cells through their normal public APIs.
 
 ### Priorities after #276
 
@@ -146,12 +146,19 @@ exports and 6,560 required cells for the listed entries. The matrix includes
 The [handoff](handoff.md#remaining-work-in-the-users-order) records proof and
 qualification limits for each adapter.
 
-| Order | Gap | Closing check |
+The [current handoff](handoff.md#current-cg-17-handoff-through-main-2deb5128d)
+tracks the consolidated [PR #314](https://github.com/crabbuild/cellar/pull/314)
+against main `2deb5128d`.
+
+| Order | Current progress | Highest-value remaining check |
 | --- | --- | --- |
-| P0. Settle the exact child at capacity | [#278](https://github.com/crabbuild/cellar/pull/278) adds the private prepare read and target reservation. The [local dispatch follow-up](handoff.md#reserved-dependent-call-dispatch-checkpoint) connects ordinary named calls to the source arm, target consumption and authenticated cleanup. The native integration run remains due. | Fill receipt, client and physical byte budgets separately and together. Lose the reservation reply, then the business reply in a separate run. Kill or move the relevant owner and recover against independent counters and business state. Require Quorum or S3 proof of the original child and the original parent receipt or typed `Interrupted`. |
-| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. A native RustFS run passed six managed materialized/Quorum SQL and KV leader cells. [#287](https://github.com/crabbuild/cellar/pull/287) preserves authorization errors on forwarded read-only SQL and strengthens the minority oracle. The constrained KV baseline read, full SQL/KV leader profiles and the public unmanaged replacement operation remain open. | Reuse the Docker journal and independent public ledgers for SDK, Native HTTP and Axum. Exercise process death, minority refusal with node leases intact, catch-up, measured replacement and retained restart. Preserve real bookmarks and history-qualified revisions, external payloads and TTLs. |
-| P0. Qualify provider, network and language owners | Main includes invocation-scoped ports, Docker outbound interception and guest binding fixtures. The public port and interception checks have scoped in-process RustFS evidence. The proposed volume design specifies capture, retention and fenced install. Guest coverage has focused RPC and CPython binding passes, plus a Node Docker diagnostic target. [#288](https://github.com/crabbuild/cellar/pull/288) adds the V8 voter candidate for the same public storage workload. | Kill holders at the provider acknowledgement boundary and prove stale claims and callbacks refuse. Exercise WebSocket shutdown, provider reconciliation and volume restore. Trace the original Queue delivery across guest entry, SQL and broker settlement in V8, Node and CPython. Finish the lifecycle cases and physical staging and run the 1,184 language cells. |
-| P1. Close the rest of the public surface | Queue partial leases and DLQ, EventStream replay and outbox/inbox, Workflow external effects and compensation, autonomous alarms and cron, filesystem and Blob recovery, and the auxiliary APIs still have open public contracts or fault oracles. | Reuse the physical process, clock and disk controls built for SQL and KV. Preserve the family-specific receipt, generation, bytes and expiry assertions. Classify the remaining exports and run every reviewed case and cell on one source. |
+| P0. Settle the exact child at capacity | Exact source reservation, target proof, and in-place intent changes preserve the original child identity. The first checkpoint now reserves the private system client floor. | Fund the peak page allocation for private recovery receipts and finish expiry in the smallest supported SQLite layouts. Then saturate receipt, client and byte limits on independent voters. Lose reservation and business replies in separate runs and kill the relevant owner. Require proof of the original child and the original parent result or typed `Interrupted`. |
+| P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. SDK promote and finish now cover unmanaged replacement. | Use public sessions, transactions, bookmarks, revisions, TTLs and large values through SDK, native and Axum. Check leader loss, minority refusal with node leases intact, catch-up, measured replacement and retained restart on real RustFS. Close the intermittent SQL and EventStream activation failures within their original deadlines. |
+| P0. Qualify provider, network and language owners | The independent port drivers and proposed volume design are available. Node, V8 and CPython share a compiled storage retry driver. A hosted V8 test proved typed overload and joined shutdown. | Run the independent port probes in generation, lease, invocation and outbound order. Finish provider capture and fenced restore, and exercise HTTP, RPC and WebSockets after cancellation and owner loss. Trace Queue delivery through guest entry, SQL and broker settlement in each runtime. Prove held S3 recovery and run all 1,184 planned language cells. |
+| P1. Close the rest of the public surface | Public Queue, EventStream, Workflow, schedules, filesystem and Blob have scoped evidence and open recovery checks. Auxiliary APIs still have unclassified exports and open lifecycle contracts. | Reuse the SQL and KV fault controls to verify Queue leases and DLQ, EventStream replay and outbox/inbox, Workflow compensation, alarm and cron restart, and payload recovery and collection. Close the declared durability, recovery or ephemeral contract for each auxiliary API. |
+
+CG-15 owns combined fault and load qualification. CG-16 owns the public
+default switch and legacy removal after CG-17 qualification.
 
 The source prepare, target reservation and source arm must establish one
 durable ordering before the child runs. Advance the source sequence only
