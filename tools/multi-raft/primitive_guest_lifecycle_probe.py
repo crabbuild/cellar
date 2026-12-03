@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Packaged guest checkpoints, alarms, shutdown recovery and standby admission."""
+"""Packaged guest checkpoints, alarms, shutdown and managed voter recovery."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +15,7 @@ import subprocess
 import time
 
 import primitive_coverage as coverage
+import primitive_guest_replacement as replacement
 from primitive_docker import GUEST_FEATURES, Colima, Docker, allocate_guest_run, preflight, stage_image
 from primitive_lab import INITIAL_VOTERS, RunnerError, redact, require
 from primitive_port_probe import verify_journal
@@ -39,6 +40,10 @@ OWNER_SAMPLE_SECONDS = 5
 OBSERVATION_SECONDS = 90
 ADMISSION_LIMIT = 3
 ADMISSION_INGRESS_MS = 5_000
+SURVIVOR, FOLLOWER, REMOVED, JOINED = range(4)
+INITIAL = (SURVIVOR, FOLLOWER, REMOVED)
+RECOVERED = (SURVIVOR, FOLLOWER, JOINED)
+MINORITY_FAILURE = {"code": "Ambiguous", "outcome": "unknown"}
 
 
 def admission_usage(raw, expected, *, drained=False):
@@ -190,14 +195,15 @@ printf '%s\n' "$baseline" "$full" "$refusal" "$refusal_body" "$first" "$remainin
     return admission_result(platform.lab.run(script, timeout=20), process, slot)
 
 
-def request(platform, slot, path, *, method="GET", observer=False, payload=None, deadline=None):
+def request(platform, slot, path, *, method="GET", observer=False, payload=None, deadline=None,
+            decode_non_200=False):
     port = "ingress" if observer else "public"
     url = f"http://{platform.address(slot, port)}{path}"
     timeout = OWNER_SAMPLE_SECONDS if observer else PUBLIC_REQUEST_SECONDS
     if deadline is not None:
         timeout = min(timeout, int((deadline - time.monotonic()) * 1000) / 1000)
         require(timeout > 0, "The lifecycle request budget expired")
-    command = (f"curl --silent --show-error --max-time {timeout:.3f} --request {method} "
+    command = (f"curl --noproxy '*' --silent --show-error --max-time {timeout:.3f} --request {method} "
                f"--write-out '\n%{{http_code}}' {shlex.quote(url)}")
     if payload is not None:
         command += f" --header 'content-type: application/json' --data-binary {shlex.quote(json.dumps(payload))}"
@@ -208,10 +214,10 @@ def request(platform, slot, path, *, method="GET", observer=False, payload=None,
     if code:
         return code, None, None
     body, status = out.rsplit(b"\n", 1)
-    return code, int(status), json.loads(body) if status == b"200" else None
+    return code, int(status), json.loads(body) if body and (status == b"200" or decode_non_200) else None
 
 
-def observe_profiles(platform, slots, deployment, *, expected=None):
+def observe_profiles(platform, slots, deployment, *, expected=None, members=(1, 2, 3)):
     groups = expected
     for slot in slots:
         code, status, view = request(platform, slot, "/observe", observer=True)
@@ -223,7 +229,7 @@ def observe_profiles(platform, slots, deployment, *, expected=None):
         require(isinstance(observed, list) and len(observed) == 2
                 and all(coverage.matches(group["history"], GROUP_HISTORY)
                         and group["history"].startswith(namespace + "/")
-                        and group["voters"] == [1, 2, 3]
+                        and group["voters"] == list(members)
                         and type(group["cells"]) is int and group["cells"] == deployment["occupancy"]
                         for group, namespace in zip(observed, ("probe", "sql"), strict=True)),
                 "A voter did not prove both occupied RF3 groups")
@@ -232,19 +238,23 @@ def observe_profiles(platform, slots, deployment, *, expected=None):
     return groups
 
 
-def owner(platform, slots, history, occupancy, *, previous=None, deadline=None):
+def owner(platform, slots, history, occupancy, *, previous=None, deadline=None,
+          namespace=None, target=None, applied_through=0, commit_after=0):
     if deadline is None:
         deadline = time.monotonic() + OBSERVATION_SECONDS
+    path = f"/observe/{namespace}" if namespace is not None else "/observe/lifecycle-owner"
     while time.monotonic() < deadline:
         views = []
         for slot in slots:
-            code, status, view = request(platform, slot, "/observe/lifecycle-owner", observer=True, deadline=deadline)
+            code, status, view = request(platform, slot, path, observer=True, deadline=deadline)
             if code or status != 200:
                 break
             require(view["slot"] == slot and view["member"] == slot + 1
                     and type(view["cells"]) is int and 0 <= view["cells"] <= occupancy
                     and view["history"] == history
-                    and view["term"] > 0 and view["applied"] > 0,
+                    and all(type(view[key]) is int and view[key] > 0 for key in ("term", "applied"))
+                    and (namespace is None or (type(view["committed"]) is int
+                                              and view["committed"] >= view["applied"])),
                     "A voter reported an unrelated lifecycle authority")
             views.append(view)
         if len(views) == len(slots):
@@ -252,14 +262,16 @@ def owner(platform, slots, history, occupancy, *, previous=None, deadline=None):
             if all((v["history"], v["term"], v["leader"], v["cells"]) ==
                    (first["history"], first["term"], first["leader"], occupancy) for v in views):
                 leader = next((v for v in views if v["leader"] == v["member"] and v["ready"]), None)
-                if leader and (previous is None or leader["term"] > previous["term"]):
+                if (leader and (previous is None or leader["term"] > previous["term"])
+                        and (target is None or leader["slot"] == target)
+                        and all(v["applied"] >= applied_through for v in views)
+                        and (not commit_after or leader["applied"] >= leader["committed"] > commit_after)):
                     return leader
         time.sleep(0.05)
     raise RunnerError("The original physical storage group did not settle")
 
 
-def exercise(platform, processes, record, deployment):
-    slots = tuple(range(INITIAL_VOTERS))
+def enroll_parked_storage(platform, deployment):
     peer = {"count": 5, "writes": 1}
     require(request(platform, 2, "/peer-cells/one", method="POST", payload={"id": "peer", "delta": 5})
             == (0, 200, peer), "The second storage group did not publish its independent write")
@@ -272,14 +284,12 @@ def exercise(platform, processes, record, deployment):
             require(request(platform, slot, path, method="POST", payload={"id": "other", "delta": delta})
                     == (0, 200, state), "An additional public guest cell did not commit")
             additional.append((path, state))
-    groups = observe_profiles(platform, slots, deployment)
-    record["groups"] = groups
-    history = groups[0]["history"]
-    occupancy = deployment["occupancy"]
-    before = owner(platform, slots, history, occupancy)
-    record["original_owner"] = before
+    return peer, additional
+
+
+def kill_parked_owner(platform, processes, record, before, others, *, probe_path="/observe/lifecycle-owner",
+                      other_leader=None):
     old = before["slot"]
-    others = tuple(slot for slot in slots if slot != old)
     with ThreadPoolExecutor(max_workers=1) as pool:
         deadline = time.monotonic() + PUBLIC_REQUEST_SECONDS
         held = pool.submit(request, platform, old, "/lifecycle/hold", method="POST", deadline=deadline)
@@ -294,10 +304,17 @@ def exercise(platform, processes, record, deployment):
                 == (0, 200, "held"),
                 "A new writer did not commit to the same cell while the guest was parked")
         require(not held.done(), "The original callback returned before the owning process was killed")
-        code, status, observed = request(platform, old, "/observe/lifecycle-owner", observer=True, deadline=deadline)
+        code, status, observed = request(platform, old, probe_path, observer=True, deadline=deadline)
         require(code == 0 and status == 200 and observed["ready"] and observed["leader"] == before["member"]
                 and observed["term"] == before["term"] and observed["history"] == before["history"],
                 "The held callback's group changed owner before SIGKILL")
+        if other_leader is not None:
+            code, status, peer = request(platform, old, "/observe/sql", observer=True, deadline=deadline)
+            require(code == 0 and status == 200 and peer["ready"] and peer["leader"] == peer["member"]
+                    and peer["member"] == before["member"]
+                    and peer["term"] == other_leader["term"] and peer["history"] == other_leader["history"],
+                    "The second storage group changed owner before SIGKILL")
+            record["peer_kill_cut"] = peer
         require(not held.done() and time.monotonic() < deadline,
                 "The original callback returned or expired before SIGKILL")
         killed = platform.control_voter("kill", old, processes[old]["id"])
@@ -307,20 +324,39 @@ def exercise(platform, processes, record, deployment):
         exit_code, status, _ = held.result()
         require(exit_code in TRANSPORT_LOSS and status is None,
                 "The outstanding guest call did not lose its response on process death")
-    successor = owner(platform, others, history, occupancy, previous=before)
-    require(successor["applied"] >= observed["applied"], "The successor lost the original applied prefix")
-    require(request(platform, successor["slot"], "/lifecycle/ready") == (0, 200, False),
+    record["held_transport_exit"] = exit_code
+    return observed
+
+
+def read_parked_storage(platform, slot, peer, additional):
+    require(request(platform, slot, "/lifecycle/ready") == (0, 200, False),
             "A successor process inherited an in-memory guest callback")
-    final = request(platform, successor["slot"], "/lifecycle/state")
+    final = request(platform, slot, "/lifecycle/state")
     require(final == (0, 200, PARKED), "The successor lost a checkpoint or published a stale guest write")
-    require(request(platform, successor["slot"], "/peer-cells/one") == (0, 200, peer),
+    require(request(platform, slot, "/peer-cells/one") == (0, 200, peer),
             "The other storage history changed when the callback owner died")
     for path, expected in additional:
-        require(request(platform, successor["slot"], path) == (0, 200, expected),
+        require(request(platform, slot, path) == (0, 200, expected),
                 "An additional guest cell changed after owner loss")
+    return final[2]
+
+
+def exercise(platform, processes, record, deployment):
+    slots = tuple(range(INITIAL_VOTERS))
+    peer, additional = enroll_parked_storage(platform, deployment)
+    groups = observe_profiles(platform, slots, deployment)
+    record["groups"] = groups
+    history = groups[0]["history"]
+    occupancy = deployment["occupancy"]
+    before = owner(platform, slots, history, occupancy)
+    record["original_owner"] = before
+    others = tuple(slot for slot in slots if slot != before["slot"])
+    observed = kill_parked_owner(platform, processes, record, before, others)
+    successor = owner(platform, others, history, occupancy, previous=before,
+                      applied_through=observed["applied"])
+    final = read_parked_storage(platform, successor["slot"], peer, additional)
     observe_profiles(platform, others, deployment, expected=groups)
-    record.update(successor=successor, held_transport_exit=exit_code,
-                  state=final[2], peer_state=peer, additional_states=dict(additional))
+    record.update(successor=successor, state=final, peer_state=peer, additional_states=dict(additional))
 
 
 def named_owners(platform, slots, *, after_term=0, source_slot=None, source_term=0):
@@ -503,8 +539,16 @@ def exercise_standby_admission(platform, processes, record, deployment):
                     "The standby diagnostic did not commit its public guest baseline")
             expected[path] = state
     groups = observe_profiles(platform, slots, deployment)
+    admit_empty_standby(platform, processes, record, deployment)
+    for path, state in expected.items():
+        require(request(platform, slots[-1], path) == (0, 200, state),
+                "Standby admission changed committed guest state")
+    observe_profiles(platform, slots, deployment, expected=groups)
+    record.update(groups=groups, guest_state=expected)
 
-    slot = INITIAL_VOTERS
+
+def admit_empty_standby(platform, processes, record, deployment):
+    slot = JOINED
     process = processes[slot]["id"]
     before_start_ms = vm_wall_ms(platform)
     admitted = platform.control_voter("start", slot, process)
@@ -526,31 +570,148 @@ def exercise_standby_admission(platform, processes, record, deployment):
             and capacity["used_durable_bytes"] == platform.voters[slot]["used_durable_bytes"],
             "The admission attestation does not bind the measured empty guest boot and disk")
 
-    for path, state in expected.items():
-        require(request(platform, slots[-1], path) == (0, 200, state),
-                "Standby admission changed committed guest state")
-    observe_profiles(platform, slots, deployment, expected=groups)
-    record.update(groups=groups, guest_state=expected, standby_admission={
+    record["standby_admission"] = {
         "process": process, "view": view, "capacity": capacity,
         "before_start_ms": before_start_ms, "witness_ms": vm_wall_ms(platform),
-    })
+    }
+    return admitted
 
 
-def verify_standby_journal(journal, record):
-    events = coverage.read_journal(journal)
-    admitted = record["standby_admission"]
-    voters = record["voters"]
-    require(len(voters) == INITIAL_VOTERS + 1 and admitted["process"] == voters[-1]["id"]
-            and len({voter["id"] for voter in voters}) == len(voters),
-            "The standby admission journal needs four distinct planned processes")
+def group_owner(platform, slots, history, occupancy, **expectations):
+    return owner(platform, slots, history, occupancy, namespace=history.split("/", 1)[0], **expectations)
+
+
+def select_guest_leader(platform, slots, history, occupancy, target):
+    deadline = time.monotonic() + OBSERVATION_SECONDS
+    current = group_owner(platform, slots, history, occupancy, deadline=deadline)
+    if current["slot"] == target:
+        return current
+    request_body = {"member": target + 1, "term": current["term"],
+                    "revision": current["membership_revision"]}
+    path = f"/transfer/{history.split('/', 1)[0]}"
+    require(request(platform, current["slot"], path, method="POST", observer=True,
+                    payload=request_body, deadline=deadline, decode_non_200=True) ==
+            (0, 202, {"member": target + 1, "term": current["term"]}),
+            "The observed guest leader did not accept its fenced transfer")
+    return group_owner(platform, slots, history, occupancy, previous=current,
+                       target=target, applied_through=current["committed"], deadline=deadline)
+
+
+def observe_minority(platform):
+    for method in ("GET", "POST"):
+        require(request(platform, SURVIVOR, "/lifecycle/admission-ready") == (0, 200, True),
+                "The minority's stateless guest ingress is unavailable")
+        require(request(platform, SURVIVOR, "/lifecycle/minority", method=method, decode_non_200=True)
+                == (0, 503, MINORITY_FAILURE),
+                f"The remaining voter did not report an unknown outcome for the public minority {method}")
+    return {"GET": MINORITY_FAILURE, "POST": MINORITY_FAILURE}
+
+
+def exercise_managed_leader(platform, processes, record, deployment):
+    peer, additional = enroll_parked_storage(platform, deployment)
+    groups = observe_profiles(platform, INITIAL, deployment)
+    probe, sql = (group["history"] for group in groups)
+    occupancy = deployment["occupancy"]
+    baseline = {"count": 0, "writes": 0}
+    require(request(platform, SURVIVOR, "/cells/one") == (0, 200, baseline),
+            "The original probe counter has unexpected data")
+    record.update(groups=groups, peer_state=peer, additional_states=dict(additional), fault_cuts=[])
+
+    def fault(kind, *slots):
+        record["fault_cuts"].append({
+            "kind": kind, "subjects": [processes[slot]["id"] for slot in slots],
+            "witness_ms": vm_wall_ms(platform),
+        })
+
+    original = select_guest_leader(platform, INITIAL, probe, occupancy, REMOVED)
+    other = select_guest_leader(platform, INITIAL, sql, occupancy, REMOVED)
+    record["original_owner"] = original
+    cut = kill_parked_owner(platform, processes, record, original, (SURVIVOR, FOLLOWER),
+                            probe_path="/observe/probe", other_leader=other)
+    fault("leader-killed", REMOVED)
+
+    successors = {}
+    for previous in (cut, record["peer_kill_cut"]):
+        history = previous["history"]
+        successors[history] = group_owner(
+            platform, (SURVIVOR, FOLLOWER), history, occupancy, previous=previous,
+            applied_through=previous["applied"], commit_after=previous["committed"],
+        )
+    record["successors"] = successors
+    read_parked_storage(platform, successors[probe]["slot"], peer, additional)
+
+    process = processes[FOLLOWER]["id"]
+    require(platform.control_voter("kill", FOLLOWER, process) == {"process": process, "exit_code": 137},
+            "The second original voter did not stop before the minority requests")
+    record["minority"] = observe_minority(platform)
+    fault("quorum-refused", FOLLOWER)
+
+    for slot in (REMOVED, FOLLOWER):
+        process = processes[slot]["id"]
+        require(platform.control_voter("start", slot, process) == {"process": process},
+                "The initial cohort restarted a different process")
+    record["caught_up"] = {
+        history: group_owner(platform, INITIAL, history, occupancy, applied_through=cut["committed"])
+        for history, cut in successors.items()
+    }
+    require(request(platform, FOLLOWER, "/cells/one") == (0, 200, baseline),
+            "The minority mutation changed the recovered counter")
+    fault("follower-caught-up", FOLLOWER)
+
+    admitted = admit_empty_standby(platform, processes, record, deployment)
+    movements = {}
+    for history in (probe, sql):
+        source = select_guest_leader(platform, INITIAL, history, occupancy, SURVIVOR)
+        initial, joined = replacement.replace(platform, history, source=source["slot"],
+                                              removed=REMOVED, admitted=admitted)
+        movements[history] = {"initial": initial, "joined": joined}
+    record["replacements"] = movements
+    expected = [{**group, "voters": [slot + 1 for slot in RECOVERED]} for group in groups]
+    observe_profiles(platform, RECOVERED, deployment, expected=expected,
+                     members=tuple(slot + 1 for slot in RECOVERED))
+    fault("voter-replaced", REMOVED, JOINED)
+
+    process = processes[JOINED]["id"]
+    require(platform.control_voter("stop", JOINED, process) == {"process": process, "exit_code": 0},
+            "The joined standby did not shut down cleanly")
+    require(platform.control_voter("start", JOINED, process) == {"process": process},
+            "The joined standby did not restart on its retained disk")
+    for history, movement in movements.items():
+        select_guest_leader(platform, RECOVERED, history, occupancy, JOINED)
+        movement["retained"] = replacement.retained_membership(
+            platform, history, movement["joined"], RECOVERED, deadline=time.monotonic() + OBSERVATION_SECONDS,
+        )
+    replacement.grant_standby_origins(platform, (SURVIVOR, FOLLOWER),
+                                      deadline=time.monotonic() + OBSERVATION_SECONDS)
+    code, status, view = request(platform, JOINED, "/observe", observer=True)
+    admitted_view = record["standby_admission"]["view"]
+    require(code == 0 and status == 200 and view["slot"] == JOINED and view["standby"] is True
+            and view["node"] == admitted_view["node"] and coverage.matches(view["process"], coverage.GROUP_COMPONENT)
+            and view["process"] != admitted_view["process"], "The retained standby did not prove a fresh boot")
+    record["retained_boot"] = view["process"]
+    observe_profiles(platform, RECOVERED, deployment, expected=expected,
+                     members=tuple(slot + 1 for slot in RECOVERED))
+    fault("retained-restart", JOINED)
+
+    record["state"] = read_parked_storage(platform, JOINED, peer, additional)
+    require(request(platform, FOLLOWER, "/cells/one") == (0, 200, baseline),
+            "The minority mutation appeared after the retained restart")
+    require(request(platform, JOINED, "/peer-cells/one", method="POST", payload={"id": "peer", "delta": 5})
+            == (0, 200, peer)
+            and request(platform, FOLLOWER, "/peer-cells/one") == (0, 200, peer),
+            "The restarted guest did not replay the original peer result with unchanged state")
+
+
+def four_voter_lifecycles(events, voters, exits):
+    require(len(voters) == INITIAL_VOTERS + 1 and len({voter["id"] for voter in voters}) == len(voters),
+            "The Docker journal needs four distinct planned processes")
     lifecycles = []
     for slot, voter in enumerate(voters):
-        standby = slot == INITIAL_VOTERS
-        role = "standby" if standby else "voter"
+        role = "standby" if slot == JOINED else "voter"
         lifecycle = [(action, attributes, timestamp)
                      for kind, action, subject, attributes, timestamp in events
                      if kind == "container" and subject == voter["id"] and action in {"start", "die"}]
-        expected = [("start", None), ("die", "0")] * (2 if standby else 1)
+        expected = [event for code in exits[slot] for event in (("start", None), ("die", str(code)))]
         require([(action, attrs.get("exitCode")) for action, attrs, _ in lifecycle] == expected
                 and all(attrs.get(coverage.SLOT_ROLE_LABEL) == role for _, attrs, _ in lifecycle),
                 "The Docker journal lacks the exact standby measurement, start or four joined exits")
@@ -559,6 +720,14 @@ def verify_standby_journal(journal, record):
                 and all(left < right for left, right in zip(times, times[1:])),
                 "The Docker journal reordered standby lifecycle events")
         lifecycles.append(times)
+    return lifecycles
+
+
+def verify_standby_journal(journal, record):
+    admitted = record["standby_admission"]
+    voters = record["voters"]
+    lifecycles = four_voter_lifecycles(coverage.read_journal(journal), voters, ((0,), (0,), (0,), (0, 0)))
+    require(admitted["process"] == voters[JOINED]["id"], "The journal does not identify the admitted standby")
     _, measured_exit, admitted_start, _ = lifecycles[-1]
     before = admitted["before_start_ms"] * 1_000_000
     witness = admitted["witness_ms"] * 1_000_000
@@ -566,6 +735,43 @@ def verify_standby_journal(journal, record):
             and before <= admitted_start < witness + 1_000_000
             and all(times[-1] >= witness for times in lifecycles),
             "The Docker journal does not bracket the admitted start and joined shutdown")
+
+
+def verify_managed_leader_journal(journal, record):
+    voters = record["voters"]
+    times = four_voter_lifecycles(coverage.read_journal(journal), voters, ((0,), (137, 0), (137, 0), (0, 0, 0)))
+    selected = [voter["id"] for voter in voters]
+    for slot in (REMOVED, FOLLOWER):
+        verify_journal(journal, selected[slot], restarted=True)
+    require(record["kill"]["process"] == selected[REMOVED]
+            and record["standby_admission"]["process"] == selected[JOINED],
+            "The observed guest cut names another leader or standby")
+    cuts = record["fault_cuts"]
+    subjects = ((REMOVED,), (FOLLOWER,), (FOLLOWER,), (REMOVED, JOINED), (JOINED,))
+    require(tuple(cut["kind"] for cut in cuts) == coverage.LEADER_FAULT_ORDER
+            and [cut["subjects"] for cut in cuts] == [[selected[slot] for slot in slots] for slots in subjects],
+            "The packaged leader cut changed its fault order or planned processes")
+    marks = [cut["witness_ms"] for cut in cuts]
+    require(all(type(value) is int and value > 0 for value in marks) and marks == sorted(marks),
+            "The guest leader witness times are invalid or out of order")
+    _, measured_exit, admitted_start, joined_stop, retained_start, _ = times[JOINED]
+    killed, original_start = times[REMOVED][1:3]
+    minority, follower_start = times[FOLLOWER][1:3]
+    require(all(measured_exit < times[slot][0] < killed for slot in INITIAL)
+            and killed < minority < original_start < follower_start < admitted_start < joined_stop < retained_start,
+            "The Docker journal reordered the five guest leader cuts")
+    admitted = record["standby_admission"]
+    windows = (
+        (killed, marks[0], minority),
+        (minority, marks[1], original_start),
+        (follower_start, marks[2], admitted_start),
+        (admitted_start, marks[3], joined_stop),
+        (retained_start, marks[4], min(row[-1] for row in times)),
+    )
+    require(all(start // 1_000_000 <= observed <= end // 1_000_000 for start, observed, end in windows)
+            and marks[2] <= admitted["before_start_ms"] <= admitted_start // 1_000_000
+            and admitted_start // 1_000_000 <= admitted["witness_ms"] <= marks[3],
+            "The guest leader witnesses fall outside their Docker lifecycle cuts")
 
 
 def vm_wall_ms(platform):
@@ -746,6 +952,8 @@ def main():
                        help="prove a parked named Fetch interruption across joined stop and retained restart")
     cases.add_argument("--standby-admission", action="store_true",
                        help="prove admission and joined shutdown of a fourth managed guest host")
+    cases.add_argument("--managed-leader", action="store_true",
+                       help="exercise the five guest leader faults and retained restart on managed RF3")
     for flag in ("image", "colima-profile"):
         parser.add_argument(f"--{flag}", required=True)
     for flag in ("colima-home", "report", "private"):
@@ -753,12 +961,13 @@ def main():
     args = parser.parse_args()
     scenario = next((case for enabled, case in (
         (args.alarm_leader, "alarm-leader"), (args.named_shutdown, "named-shutdown"),
-        (args.standby_admission, "standby-admission"),
+        (args.standby_admission, "standby-admission"), (args.managed_leader, "managed-leader"),
     ) if enabled), "owner")
     base, execute = {
         "alarm-leader": (ALARM_DEPLOYMENT, exercise_alarm),
         "named-shutdown": (NAMED_SHUTDOWN_DEPLOYMENT, exercise_named_shutdown),
         "standby-admission": (STANDBY_DEPLOYMENT, exercise_standby_admission),
+        "managed-leader": (STANDBY_DEPLOYMENT, exercise_managed_leader),
         "owner": (DEPLOYMENT, exercise),
     }[scenario]
     occupancy = args.occupancy if args.occupancy is not None else base["occupancy"]
@@ -766,9 +975,10 @@ def main():
     if args.alarm_leader and (namespace, args.image_storage, args.minimum, occupancy) != (
             "unmanaged", "materialized", "quorum", 2):
         parser.error("--alarm-leader requires unmanaged materialized Quorum with two cells per group")
-    if args.standby_admission and namespace != "managed":
-        parser.error("--standby-admission requires a managed namespace")
-    slots = INITIAL_VOTERS + (1 if args.standby_admission else 0)
+    four_voters = args.standby_admission or args.managed_leader
+    if four_voters and namespace != "managed":
+        parser.error(f"--{scenario} requires a managed namespace")
+    slots = INITIAL_VOTERS + int(four_voters)
     runtime = args.runtime
     feature = GUEST_FEATURES[runtime]
     report, private = args.report.resolve(), args.private.resolve()
@@ -786,7 +996,7 @@ def main():
     report.mkdir(mode=0o700, parents=True, exist_ok=False)
     package, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
     guest = allocate_guest_run(lab)
-    if args.standby_admission:
+    if four_voters:
         stage_image(lab, args.image, report, f"{guest}/report", binaries,
                     feature=feature, application=package["sha256"], runtime=runtime,
                     guest_storage_retry=True)
@@ -813,7 +1023,7 @@ def main():
                 journal = platform.journal_path.read_bytes()
                 (report / "journal.jsonl").write_bytes(journal)
                 record["journal_sha256"] = hashlib.sha256(journal).hexdigest()
-                if "kill" in record:
+                if "kill" in record and not args.managed_leader:
                     cut = verify_journal(journal, record["kill"]["process"])
                     if args.alarm_leader and record["status"] == "passed":
                         verify_alarm_journal(journal, record, cut)
@@ -821,11 +1031,13 @@ def main():
                     verify_named_shutdown_journal(journal, record)
                 if args.standby_admission and record["status"] == "passed":
                     verify_standby_journal(journal, record)
+                if args.managed_leader and record["status"] == "passed":
+                    verify_managed_leader_journal(journal, record)
             else:
                 require(not {"kill", "joined_stop", "standby_admission"} & record.keys(),
                         "The voter fault journal is missing")
             if record["status"] == "passed":
-                killed = record.get("kill", {}).get("slot")
+                killed = None if args.managed_leader else record.get("kill", {}).get("slot")
                 require(record["voter_exits"] == {slot: 137 if slot == killed else 0
                                                  for slot in range(slots)},
                         "The live voters did not shut down cleanly")
@@ -836,6 +1048,7 @@ def main():
             "alarm-leader": "guest-alarm-leader-probe.json",
             "named-shutdown": "guest-named-shutdown-probe.json",
             "standby-admission": "guest-standby-admission-probe.json",
+            "managed-leader": "guest-managed-leader-probe.json",
             "owner": "guest-lifecycle-probe.json",
         }[scenario]
         (report / record_name).write_text(json.dumps(record, indent=2) + "\n")

@@ -933,9 +933,23 @@ qualifies and activates the host through the fleet CLI with measured disk
 and cgroup usage. It reads back the original guest state in both groups
 and checks that all four voter processes join shutdown. Use
 `tools/multi-raft/primitive_guest_lifecycle_probe.py --standby-admission`
-with a packaged storage voter image. This diagnostic covers host admission.
-The canonical leader scenario still needs the replacement and retained
-restart cuts in the five-fault schedule.
+with a packaged storage voter image.
+
+The separate `--managed-leader` diagnostic adds the five-fault schedule
+for Node, V8 and CPython. It commits a parked guest checkpoint and a
+neighboring write, kills the leader, and reads both groups in the higher
+term. It then stops a second voter and calls the ordinary guest Fetch
+read and mutation from the remaining voter. The typed HTTP 503 preserves
+the unknown outcome. The recovered counter verifies the minority
+mutation left the original state intact. The original cohort catches up
+before the fleet operator installs the measured standby in both groups.
+The runner replays each exact reservation, checks the joined membership,
+then stops and restarts the same standby container and disk. It requires
+a fresh authenticated boot, unchanged membership, both committed states,
+and replay of the original peer write. The Docker journal verifies both
+SIGKILLs, retained boots and final joins. Use the same storage voter
+image and runtime options as the standby diagnostic. Physical validation
+and the full language matrix remain separate.
 
 ## Qualification
 

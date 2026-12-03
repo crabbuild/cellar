@@ -1,27 +1,34 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Authenticated observations and origin grants for the managed guest standby.
+//! Authenticated group controls and origin grants for the managed guest standby.
 
 use super::Observer;
 use crate::{
-    configuration::{Mode, INITIAL_VOTERS, TIMEOUT},
+    configuration::{Mode, Namespace, INITIAL_VOTERS, TIMEOUT},
     managed,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
+use cellar::sdk::consensus::{
+    CellGroupObservation, LeadershipTransfer, MemberId, NodeIdentity, RaftGroupHandle,
+};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-async fn membership(
-    State(observer): State<Arc<Observer>>,
-    Path(namespace): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    observer.authorize(&headers)?;
+fn managed_group(
+    observer: &Observer,
+    namespace: &str,
+    headers: &HeaderMap,
+) -> Result<(Namespace, RaftGroupHandle, NodeIdentity), StatusCode> {
+    observer.authorize(headers)?;
+    if observer.config.mode != Mode::Managed || observer.config.voters.len() != INITIAL_VOTERS + 1 {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let local = observer.local_identity()?;
     let namespace = observer
         .config
@@ -38,18 +45,29 @@ async fn membership(
         .service
         .group(history)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok((namespace, group, local))
+}
+
+async fn membership(
+    State(observer): State<Arc<Observer>>,
+    Path(namespace): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let (namespace, group, local) = managed_group(&observer, &namespace, &headers)?;
     let proof = group
         .quorum_membership(TIMEOUT)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let replica = proof.replica();
-    if (replica.node, replica.disk, replica.process) != (local.node, local.disk, local.process)
-        || replica.scope != history
+    if replica.node_identity() != local
+        || replica.scope != group.history()
+        || replica.member.get() != observer.config.slot as u64 + 1
         || proof.membership().fleet_status().is_none()
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let configuration = proof.configuration();
+    let history = group.history();
     Ok(Json(json!({
         "namespace": namespace.name(),
         "group": hex::encode(history.group.bytes()),
@@ -64,6 +82,112 @@ async fn membership(
         "learners": configuration.learners,
         "learners_next": configuration.learners_next,
     })))
+}
+
+async fn observe_group(
+    observer: &Observer,
+    group: &RaftGroupHandle,
+    local: NodeIdentity,
+    timeout: Duration,
+) -> Result<CellGroupObservation, StatusCode> {
+    let observed = group
+        .observe(timeout)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if observed.replica.node_identity() != local
+        || observed.replica.scope != group.history()
+        || observed.replica.member.get() != observer.config.slot as u64 + 1
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(observed)
+}
+
+async fn topology(
+    State(observer): State<Arc<Observer>>,
+    Path(namespace): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let (namespace, group, local) = managed_group(&observer, &namespace, &headers)?;
+    // A local sample is available even without a quorum. It grants no authority.
+    let observed = observe_group(&observer, &group, local, TIMEOUT).await?;
+    let history = group.history();
+    Ok(Json(json!({
+        "slot": observer.config.slot,
+        "history": format!(
+            "{}/{}/{}",
+            namespace.name(),
+            hex::encode(history.group.bytes()),
+            hex::encode(history.incarnation.bytes()),
+        ),
+        "member": observed.replica.member.get(),
+        "leader": observed.status.leader,
+        "term": observed.status.term.get(),
+        "membership_revision": observed.membership_revision.get(),
+        "ready": observed.status.ready,
+        "applied": observed.status.applied.index.get(),
+        "committed": observed.status.committed.get(),
+        "cells": observed.cells,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transfer {
+    member: u64,
+    term: u64,
+    revision: Option<u64>,
+}
+
+async fn transfer(
+    State(observer): State<Arc<Observer>>,
+    Path(namespace): Path<String>,
+    request: Request,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    let (_, group, local) = managed_group(&observer, &namespace, request.headers())?;
+    let Json(request) = Json::<Transfer>::from_request(request, &observer)
+        .await
+        .map_err(|error| error.status())?;
+    if request.term == 0 || request.member > observer.config.voters.len() as u64 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let target = MemberId::new(request.member).map_err(|_| StatusCode::BAD_REQUEST)?;
+    observer
+        .domain
+        .run(async {
+            let deadline = cellar::asyncrt::instant() + TIMEOUT;
+            let observed = observe_group(&observer, &group, local, TIMEOUT).await?;
+            if !observed.status.ready
+                || observed.status.leader != Some(observed.replica.member.get())
+                || observed.status.term.get() != request.term
+                || request
+                    .revision
+                    .is_some_and(|revision| revision != observed.membership_revision.get())
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            // The owner rechecks term, revision and caught-up incoming membership.
+            group
+                .transfer_leadership(
+                    LeadershipTransfer {
+                        target,
+                        expected_term: observed.status.term,
+                        expected_revision: observed.membership_revision,
+                    },
+                    deadline.saturating_duration_since(cellar::asyncrt::instant()),
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "guest leadership transfer unavailable");
+                    StatusCode::SERVICE_UNAVAILABLE
+                })
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"term": request.term, "member": request.member})),
+    ))
 }
 
 async fn grant_origin(
@@ -99,5 +223,10 @@ async fn grant_origin(
 pub(super) fn routes() -> Router<Arc<Observer>> {
     Router::new()
         .route("/membership/{namespace}", get(membership))
+        .route("/observe/{namespace}", get(topology))
+        .route(
+            "/transfer/{namespace}",
+            post(transfer).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/fixture/standby-origin", post(grant_origin))
 }

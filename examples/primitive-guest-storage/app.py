@@ -104,6 +104,25 @@ async def lifecycle_cell(request, ctx):
     return Response.json({"error": "unknown lifecycle operation"}, status=404)
 
 
+async def minority_probe(request, ctx):
+    if request.method not in ("GET", "POST"):
+        return Response.json({"error": "method not allowed"}, status=405)
+    mutation = request.method == "POST"
+    child = Request(
+        "http://storage-probe/", method=request.method,
+        headers=[("content-type", "application/json")] if mutation else [],
+        body=dumps({"id": "minority-cut", "delta": 17}) if mutation else b"",
+    )
+    cell = ctx.namespace("PROBES").get_by_name("one")
+    try:
+        return await cell.fetch(child)
+    except SDKError as error:
+        # The bridge preserves uncertainty. The driver verifies the physical cut.
+        if error.code == "Ambiguous" and error.outcome == "unknown":
+            return Response.json({"code": error.code, "outcome": error.outcome}, status=503)
+        raise
+
+
 async def lifecycle(request, ctx):
     global _held
     route = request.method, request.path
@@ -409,6 +428,8 @@ StoragePeer = StorageProbe
 
 
 async def fetch(request, ctx):
+    if request.path == "/lifecycle/minority":
+        return await minority_probe(request, ctx)
     if request.path in ("/lifecycle/admission-hold", "/lifecycle/admission-ready"):
         if request.method != "GET":
             return Response.json({"error": "method not allowed"}, status=405)

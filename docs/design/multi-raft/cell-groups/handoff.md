@@ -60,8 +60,13 @@ in their existing plans. Keep the closeout changes together in
    materialized Quorum run is queued. The managed standby diagnostic now
    measures, starts and admits a fourth packaged guest host, checks the
    two original RF3 groups and joins all four processes. Physical standby
-   evidence remains due. Canonical guest leader still needs the five-fault
-   replacement and restart schedule. Canonical shutdown still needs
+   evidence remains due. The `--managed-leader` guest diagnostic now
+   exercises the five-fault schedule through both guest groups. It checks
+   the original committed prefix after SIGKILL, ordinary Fetch refusal
+   from the physical minority, catch-up, both exact membership changes
+   and retained restart with a fresh standby boot. The Docker journal
+   binds each cut to the original processes. Physical evidence for this
+   diagnostic remains due. Canonical shutdown still needs
    coverage of the remaining declared budgets.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
