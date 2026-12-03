@@ -7,7 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import primitive_guest_lifecycle_probe as probe
 
@@ -356,6 +356,156 @@ class GuestStandbyAdmissionTests(unittest.TestCase):
             self.assertEqual((record["scope"], record["case"], record["status"]),
                              ("diagnostic", "standby-admission", "passed"))
             self.assertEqual(record["voter_exits"], {str(slot): 0 for slot in range(4)})
+
+
+class ManagedGuestLeaderTests(unittest.TestCase):
+    PROCESSES = GuestStandbyAdmissionTests.PROCESSES
+    HISTORIES = ("probe/" + "a" * 32 + "/" + "b" * 32, "sql/" + "c" * 32 + "/" + "d" * 32)
+
+    def test_managed_leader_uses_the_five_faults_and_replays_the_original_result(self):
+        planned = self.PROCESSES
+        groups = [{"history": history, "voters": [1, 2, 3], "cells": 1} for history in self.HISTORIES]
+        peer = {"count": 5, "writes": 1}
+        platform = MagicMock()
+        admitted = {"process": planned[3]["id"], "view": {"node": "a" * 32, "process": "b" * 32}}
+        record = {}
+
+        def control(action, slot, process):
+            self.assertEqual(process, planned[slot]["id"])
+            if action in ("kill", "stop"):
+                return {"process": process, "exit_code": 137 if action == "kill" else 0}
+            return {"process": process}
+
+        platform.control_voter.side_effect = control
+
+        def select(_platform, slots, history, occupancy, target):
+            self.assertEqual(occupancy, 1)
+            self.assertIn(target, slots)
+            return {"slot": target, "history": history, "committed": 5}
+
+        def kill(_platform, processes, result, before, others, *, probe_path, other_leader):
+            self.assertEqual((before["slot"], others, probe_path), (2, (0, 1), "/observe/probe"))
+            self.assertEqual(other_leader["slot"], 2)
+            result["peer_kill_cut"] = {**other_leader, "applied": 6}
+            result["kill"] = platform.control_voter("kill", 2, processes[2]["id"])
+            return {**before, "applied": 7}
+
+        def start_standby(_platform, processes, result, _deployment):
+            platform.control_voter("start", 3, processes[3]["id"])
+            result["standby_admission"] = admitted
+            return admitted
+
+        def request(_platform, slot, path, **kwargs):
+            if path == "/observe":
+                self.assertEqual((slot, kwargs), (3, {"observer": True}))
+                return 0, 200, {"slot": 3, "standby": True, "node": "a" * 32, "process": "c" * 32}
+            if path == "/peer-cells/one":
+                if kwargs:
+                    self.assertEqual((slot, kwargs), (3, {"method": "POST", "payload": {"id": "peer", "delta": 5}}))
+                return 0, 200, peer
+            self.assertEqual(path, "/cells/one")
+            return 0, 200, {"count": 0, "writes": 0}
+
+        with (
+            patch.object(probe, "enroll_parked_storage", return_value=(peer, [])),
+            patch.object(probe, "observe_profiles", return_value=groups) as profiles,
+            patch.object(probe, "select_guest_leader", side_effect=select) as transfers,
+            patch.object(probe, "kill_parked_owner", side_effect=kill),
+            patch.object(probe, "group_owner", return_value={"slot": 0, "committed": 10}) as owners,
+            patch.object(probe, "read_parked_storage", return_value=probe.PARKED) as readback,
+            patch.object(probe, "observe_minority", return_value={"GET": probe.MINORITY_FAILURE}),
+            patch.object(probe, "admit_empty_standby", side_effect=start_standby),
+            patch.object(probe, "request", side_effect=request),
+            patch.object(probe, "vm_wall_ms", side_effect=(20, 30, 50, 80, 110)),
+            patch.object(probe.replacement, "replace", return_value=({"index": 5}, {"index": 11})) as replace,
+            patch.object(probe.replacement, "retained_membership", return_value={"index": 12}) as retained,
+            patch.object(probe.replacement, "grant_standby_origins") as origins,
+        ):
+            probe.exercise_managed_leader(platform, planned, record, probe.STANDBY_DEPLOYMENT)
+
+        self.assertEqual(platform.control_voter.call_args_list, [
+            call(action, slot, planned[slot]["id"]) for action, slot in (
+                ("kill", 2), ("kill", 1), ("start", 2), ("start", 1),
+                ("start", 3), ("stop", 3), ("start", 3),
+            )
+        ])
+        self.assertEqual([event["kind"] for event in record["fault_cuts"]], list(probe.coverage.LEADER_FAULT_ORDER))
+        self.assertEqual([entry.kwargs["commit_after"] for entry in owners.call_args_list[:2]], [5, 5])
+        self.assertEqual([entry.kwargs["applied_through"] for entry in owners.call_args_list], [7, 6, 10, 10])
+        self.assertEqual([entry.args[-1] for entry in transfers.call_args_list], [2, 2, 0, 0, 3, 3])
+        self.assertEqual([entry.args[1] for entry in replace.call_args_list], list(self.HISTORIES))
+        self.assertEqual([entry.args[1] for entry in retained.call_args_list], list(self.HISTORIES))
+        self.assertEqual(readback.call_args.args[1], 3)
+        self.assertEqual(origins.call_args.args[1], (0, 1))
+        self.assertEqual(profiles.call_args.kwargs["members"], (1, 2, 4))
+        self.assertEqual(record["retained_boot"], "c" * 32)
+
+    def test_minority_requires_a_live_ingress_and_the_exact_bound_failure(self):
+        responses = [(0, 200, True), (0, 503, probe.MINORITY_FAILURE)] * 2
+        with patch.object(probe, "request", side_effect=responses) as request:
+            probe.observe_minority(object())
+        self.assertEqual([item.kwargs.get("method") for item in request.call_args_list], [None, "GET", None, "POST"])
+        for wrong in ((0, 200, {"count": 17}), (52, None, None),
+                      (0, 503, {"code": "Overloaded", "outcome": "unknown"})):
+            with self.subTest(wrong=wrong):
+                with patch.object(probe, "request", side_effect=[(0, 200, True), wrong]):
+                    with self.assertRaisesRegex(probe.RunnerError, "public minority GET"):
+                        probe.observe_minority(object())
+
+    def test_transfer_requires_a_new_term_and_the_prior_committed_prefix(self):
+        platform = object()
+        history = self.HISTORIES[0]
+        before = {"slot": 0, "term": 4, "committed": 9, "membership_revision": 3}
+        elected = {"slot": 2, "term": 5, "committed": 10}
+        with (
+            patch.object(probe, "group_owner", side_effect=(before, elected)) as owner,
+            patch.object(probe, "request", return_value=(0, 202, {"term": 4, "member": 3})) as request,
+        ):
+            self.assertEqual(probe.select_guest_leader(platform, (0, 1, 2), history, 1, 2), elected)
+        self.assertEqual(request.call_args.args, (platform, 0, "/transfer/probe"))
+        self.assertEqual(request.call_args.kwargs["payload"], {"term": 4, "member": 3, "revision": 3})
+        self.assertEqual(owner.call_args.kwargs["previous"], before)
+        self.assertEqual(owner.call_args.kwargs["target"], 2)
+        self.assertEqual(owner.call_args.kwargs["applied_through"], 9)
+
+    def test_journal_binds_all_five_windows_to_exact_stopped_and_restarted_voters(self):
+        def event(slot, action, ms, **attrs):
+            role = "standby" if slot == 3 else "voter"
+            return {"Type": "container", "Action": action, "timeNano": ms * 1_000_000, "Actor": {
+                "ID": self.PROCESSES[slot]["id"],
+                "Attributes": {probe.coverage.SLOT_ROLE_LABEL: role, **attrs},
+            }}
+
+        events = [
+            event(3, "start", 1), event(3, "die", 2, exitCode="0"),
+            event(0, "start", 3), event(1, "start", 4), event(2, "start", 5),
+            event(2, "kill", 8, signal="9"), event(2, "die", 10, exitCode="137"),
+            event(1, "kill", 18, signal="9"), event(1, "die", 20, exitCode="137"),
+            event(2, "start", 30), event(1, "start", 35), event(3, "start", 50),
+            event(3, "die", 70, exitCode="0"), event(3, "start", 80),
+            *(event(slot, "die", 100 + slot, exitCode="0") for slot in range(4)),
+        ]
+        record = {
+            "voters": self.PROCESSES, "kill": {"process": self.PROCESSES[2]["id"]},
+            "standby_admission": {"process": self.PROCESSES[3]["id"], "before_start_ms": 45, "witness_ms": 55},
+            "fault_cuts": [{"kind": kind, "witness_ms": stamp,
+                            "subjects": [self.PROCESSES[slot]["id"] for slot in slots]}
+                           for kind, stamp, slots in zip(probe.coverage.LEADER_FAULT_ORDER,
+                                                        (12, 25, 40, 60, 90),
+                                                        ((2,), (1,), (1,), (2, 3), (3,)))],
+        }
+
+        def check(journal):
+            probe.verify_managed_leader_journal("\n".join(map(json.dumps, journal)).encode(), record)
+
+        check(events)
+        with self.assertRaisesRegex(probe.RunnerError, "SIGKILL"):
+            check(events[:7] + events[8:])
+        with self.assertRaisesRegex(probe.RunnerError, "four joined exits"):
+            check(events[:13] + events[14:])
+        record["fault_cuts"][1]["witness_ms"] = 34
+        with self.assertRaisesRegex(probe.RunnerError, "outside their Docker lifecycle cuts"):
+            check(events)
 
 
 class GuestNamedShutdownTests(unittest.TestCase):

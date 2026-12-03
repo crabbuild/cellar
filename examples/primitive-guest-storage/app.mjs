@@ -387,8 +387,35 @@ export const cells = { StorageProbe, StoragePeer: StorageProbe };
  * @param {import("@cellar/sdk").Request} req
  * @param {import("@cellar/sdk").Context} ctx
  */
+async function minorityProbe(req, ctx) {
+  if (req.method !== "GET" && req.method !== "POST")
+    return jsonResponse({ error: "method not allowed" }, { status: 405 });
+  const mutation = req.method === "POST";
+  const child = request("http://storage-probe/", {
+    method: req.method,
+    headers: mutation ? [["content-type", "application/json"]] : [],
+    body: mutation ? JSON.stringify({ id: "minority-cut", delta: 17 }) : "",
+  });
+  const cell = ctx.cell("PROBES", "one");
+  try {
+    const result = await cell.fetch(child);
+    return response(result.body, { status: result.status, headers: result.headers });
+  } catch (error) {
+    // The bridge preserves uncertainty. The driver verifies the physical cut.
+    if (error instanceof Error && "code" in error && error.code === "Ambiguous" &&
+        "outcome" in error && error.outcome === "unknown")
+      return jsonResponse({ code: error.code, outcome: error.outcome }, { status: 503 });
+    throw error;
+  }
+}
+
+/**
+ * @param {import("@cellar/sdk").Request} req
+ * @param {import("@cellar/sdk").Context} ctx
+ */
 export async function fetch(req, ctx) {
   const path = pathOf(req.url);
+  if (path === "/lifecycle/minority") return minorityProbe(req, ctx);
   if (path === "/lifecycle/admission-hold" || path === "/lifecycle/admission-ready") {
     if (req.method !== "GET") return jsonResponse({ error: "method not allowed" }, { status: 405 });
     if (path === "/lifecycle/admission-ready") return jsonResponse(true);
