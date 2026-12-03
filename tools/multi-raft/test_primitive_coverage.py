@@ -146,6 +146,7 @@ def guest_result(count, writes):
 
 class GuestArchiveRetryTests(unittest.TestCase):
     def setUp(self):
+        self.entry = coverage.PYTHON_STORAGE_ENTRY
         self.config = {"backend": "cell-group-raft", "feature": "python", "image": "materialized",
                        "namespace": "unmanaged", "minimum": "s3", "occupancy": 1, "path": "sdk", "provider": "none"}
         self.revision = "a" * 40
@@ -177,13 +178,35 @@ class GuestArchiveRetryTests(unittest.TestCase):
     def check(self, observation):
         coverage.check_observations(observation, self.config, self.binaries, self.revision, self.case, self.faults,
                                     guest_archive=True)
-        coverage.check_sql_kv_reply_recovery(self.ledger, observation, {"id": coverage.PYTHON_STORAGE_ENTRY},
+        coverage.check_sql_kv_reply_recovery(self.ledger, observation, {"id": self.entry},
                                             "retry", self.config)
 
     def test_archive_cuts_bind_both_public_write_results(self):
         self.check(self.observation)
         self.ledger["records"][-1]["observed"]["result_sha256"] = guest_result(2, 1)
         with self.assertRaisesRegex(coverage.CoverageError, "matching public delete result"):
+            self.check(self.observation)
+
+    def test_javascript_requires_apply_and_sync_from_both_cuts(self):
+        self.entry = coverage.NODE_STORAGE_ENTRY
+        self.config["feature"] = "javascript"
+        self.ledger["records"] = [
+            {"symbol": symbol, "proof": "s3", "identity": f"cells/one/{operation}/{symbol}",
+             "observed": {"outcome": "committed", "result_sha256": guest_result(count, writes)}}
+            for operation, count, writes in (("original", 2, 1), ("next", 6, 2))
+            for symbol in ("@cellar/sdk::Context.storage.apply", "@cellar/sdk::Context.storage.sync")
+        ]
+        self.check(self.observation)
+        for row in self.ledger["records"][2:]:
+            with self.subTest(symbol=row["symbol"]):
+                outcome = row["observed"]
+                rightful_digest = outcome["result_sha256"]
+                outcome["result_sha256"] = guest_result(2, 1)
+                with self.assertRaisesRegex(coverage.CoverageError, "matching public (apply|sync) result"):
+                    self.check(self.observation)
+                outcome["result_sha256"] = rightful_digest
+        self.ledger["records"].pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "matching public sync result"):
             self.check(self.observation)
 
     def test_refuses_duplicate_wrong_and_mislabeled_cuts(self):
@@ -328,6 +351,12 @@ class CoverageTests(unittest.TestCase):
                 if (entry["id"], scenario) == (coverage.NODE_STORAGE_ENTRY, "retry"):
                     sync = "@cellar/sdk::Context.storage.sync"
                     records.append({**records[-1], "symbol": sync, "identity": f"{command}/{sync}"})
+                    if guest_archive:
+                        later = {**recorded, "result_sha256": guest_result(6, 2)}
+                        for write_symbol in (symbol, sync):
+                            records.append({**records[-1], "symbol": write_symbol,
+                                            "identity": f"cells/one/next/{write_symbol}",
+                                            "expected": later, "observed": later})
                 if (entry["id"], scenario) == (coverage.PYTHON_STORAGE_ENTRY, "retry"):
                     later = "cells/one/next" if guest_archive else f"next-{index}"
                     for op, name in ((command, "sync"), (command, "put_json"), (later, "delete")):

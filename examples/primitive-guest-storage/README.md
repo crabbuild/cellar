@@ -214,7 +214,7 @@ persists a marker with `put_json` and the next write removes it with `delete`.
 Readback on a different voter checks the marker before replay and verifies
 that replay leaves it absent. The peer group's marker stays intact.
 
-For an exact unmanaged Quorum JavaScript retry cell, replace
+For an exact unmanaged JavaScript retry cell, replace
 `--probe node-storage` with `--node-storage-retry` or replace
 `--probe v8-storage` with `--v8-storage-retry`. Keep each runtime in a fresh
 report and private directory. Both images include the native test driver
@@ -230,12 +230,12 @@ value to a second cell in each group and read both values through different
 voters before and after replay. The driver verifies the requested occupancy
 in both roots through each voter's authenticated quorum observer.
 
-CPython also accepts `--only python-cell-storage-retry-ums1` with
-`--python-storage-retry`. This selects unmanaged, materialized S3 with one
-cell per group. The compiled driver checks the original and later archive
-cuts through distinct voters and binds both observations to the exact SDK
-results in the report. Extent and two-cell S3 profiles and managed guest
-profiles still need their own retry evidence.
+Use `--only javascript-cell-storage-retry-ums1` for Node or V8 and
+`--only python-cell-storage-retry-ums1` for CPython to select unmanaged,
+materialized S3 with one cell per group. The compiled driver checks the
+original and later archive cuts through distinct voters and binds both
+observations to the exact SDK results in the report. Extent and two-cell
+S3 profiles and managed guest profiles still need their own retry evidence.
 
 An unmanaged S3 guest voter has a private authenticated archive observer at
 `POST /observe/archive/original` and `POST /observe/archive/later`. Call the

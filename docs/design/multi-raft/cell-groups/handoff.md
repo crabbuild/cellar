@@ -186,11 +186,13 @@ JavaScript and 592 Python cells.
    before the terminal receipt reached its separate S3 proof. The terminal
    foreground archive job captured the cut with about 210 ms left of the
    original five seconds. Public ingress returned the typed unknown outcome.
-   The compiled CPython runner now accepts the unmanaged
-   materialized S3 retry profile with one cell per group. It binds the
-   original and later archive observations to distinct voters and to the
-   matching public result digests. The exact compiled driver and report
-   verifier passed focused controls. Constrained Docker executions, other
+   The compiled retry driver accepts the unmanaged materialized S3 profile
+   with one cell per group for CPython, Node and V8. It binds the original
+   and later archive observations to distinct voters and the matching public
+   results. In JavaScript, each cut needs both `apply` and `sync` results.
+   The compiled Node and V8 plans passed the report verifier against local
+   fixture voters, with the driver's relay dropping the successful reply.
+   Constrained Docker executions, other
    S3 profiles, other language fault drivers and
    forwarded Queue at extent/S3 remain due. The original hosted Node
    extent/S3 diagnostic at `bf85192ce`

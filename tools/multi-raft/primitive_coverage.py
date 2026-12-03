@@ -581,8 +581,9 @@ def check_clock_cut(event, voters):
 
 
 def guest_archive_retry_profile(entry, scenario, config):
-    return (entry, scenario) == (PYTHON_STORAGE_ENTRY, "retry") and config == {
-        "backend": "cell-group-raft", "feature": "python", "image": "materialized",
+    feature = {NODE_STORAGE_ENTRY: "javascript", PYTHON_STORAGE_ENTRY: "python"}.get(entry)
+    return feature is not None and scenario == "retry" and config == {
+        "backend": "cell-group-raft", "feature": feature, "image": "materialized",
         "namespace": "unmanaged", "minimum": "s3", "occupancy": 1, "path": "sdk", "provider": "none",
     }
 
@@ -825,8 +826,13 @@ def check_guest_archive_retry(ledger, observations, events, identity, config):
             "Guest archive retry requires both exact RF3 histories")
     archive_cuts = []
     observers = set()
-    phases = (("original", identity, 2, 1, ("apply", "sync", "put_json")),
-              ("later", "cells/one/next", 6, 2, ("delete",)))
+    if config["feature"] == "python":
+        original_symbols = ("cellar.Storage.apply", "cellar.Storage.sync", "cellar.Storage.put_json")
+        later_symbols = ("cellar.Storage.delete",)
+    else:
+        original_symbols = later_symbols = ("@cellar/sdk::Context.storage.apply", "@cellar/sdk::Context.storage.sync")
+    phases = (("original", identity, 2, 1, original_symbols),
+              ("later", "cells/one/next", 6, 2, later_symbols))
     for event, (stage, operation, count, writes, symbols) in zip(events, phases, strict=True):
         proof = event["guest_archive"]
         fields(proof, "observer operation cut", "guest archive event")
@@ -853,13 +859,12 @@ def check_guest_archive_retry(ledger, observations, events, identity, config):
                 "Guest archive cut does not bind the selected physical history")
         archive_cuts.append(cut)
         digest = sha(json.dumps({"count": count, "writes": writes}, separators=(",", ":")).encode())
-        for name in symbols:
-            symbol = f"cellar.Storage.{name}"
+        for symbol in symbols:
             rows = [row for row in ledger["records"] if row["identity"] == f"{operation}/{symbol}"]
             require(len(rows) == 1 and rows[0]["symbol"] == symbol and rows[0]["proof"] == "s3"
                     and rows[0]["observed"]["outcome"] == "committed"
                     and rows[0]["observed"]["result_sha256"] == digest,
-                    f"Guest archive cut lacks its matching public {name} result")
+                    f"Guest archive cut lacks its matching public {symbol.rsplit('.', 1)[-1]} result")
     original, later = archive_cuts
     require(original["cell"] == later["cell"] and original["index"] < later["index"]
             and original["term"] <= later["term"] and original["membership_revision"] == later["membership_revision"]

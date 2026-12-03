@@ -152,8 +152,7 @@ pub async fn run() -> Result<()> {
             && config.namespace == "unmanaged"
             && matches!(config.image.as_str(), "materialized" | "extents")
             && (config.minimum == "quorum"
-                || (python
-                    && config.minimum == "s3"
+                || (config.minimum == "s3"
                     && config.image == "materialized"
                     && config.occupancy == 1))
             && matches!(config.occupancy, 1 | 2)
@@ -442,6 +441,19 @@ pub async fn run() -> Result<()> {
             (&next, &deleted),
             &durability,
         )?;
+    }
+    if !python && durability == "s3" {
+        for symbol in [apply_symbol, sync_symbol] {
+            record(
+                ledger,
+                NEXT,
+                symbol,
+                Committed,
+                (&later, &later),
+                (&next, &current),
+                &durability,
+            )?;
+        }
     }
     execution.finish()?;
     Ok(())

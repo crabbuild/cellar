@@ -209,14 +209,11 @@ def guest_storage_retry(execution, runtime="V8"):
     quorum = (deployment["minimum"] == "quorum" and deployment["image"] in {"materialized", "extents"}
               and deployment["occupancy"] in {1, 2})
     configuration = execution["cells"][0]["configuration"]
-    s3 = (runtime == "CPython" and coverage.guest_archive_retry_profile(
-        execution["entry"], execution["scenario"], configuration)
-        and all(deployment[key] == configuration[key] for key in SHARED))
-    profiles = "an unmanaged Quorum deployment"
-    if runtime == "CPython":
-        profiles += " or the unmanaged materialized S3 deployment with one cell per group"
+    s3 = (coverage.guest_archive_retry_profile(execution["entry"], execution["scenario"], configuration)
+          and all(deployment[key] == configuration[key] for key in SHARED))
     require(is_unmanaged_storage_retry(execution, runtime) and (quorum or s3),
-            f"The {runtime} storage retry driver needs {profiles}")
+            f"The {runtime} storage retry driver needs an unmanaged Quorum deployment "
+            "or the unmanaged materialized S3 deployment with one cell per group")
     return {**execution, "guest_storage_retry": runtime}
 
 
@@ -583,9 +580,9 @@ def main():
                         help="run: diagnose one selected execution without recording acceptance evidence")
     retry = parser.add_mutually_exclusive_group()
     retry.add_argument("--node-storage-retry", action="store_const", const="Node", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one unmanaged Quorum Node storage retry cell")
+                       help="run: use the compiled driver for one supported unmanaged Node storage retry cell")
     retry.add_argument("--v8-storage-retry", action="store_const", const="V8", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one unmanaged Quorum V8 storage retry cell")
+                       help="run: use the compiled driver for one supported unmanaged V8 storage retry cell")
     retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",
                        help="run: use the compiled driver for one supported unmanaged CPython storage retry cell")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
