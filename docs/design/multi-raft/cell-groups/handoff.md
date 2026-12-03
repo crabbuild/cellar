@@ -771,6 +771,12 @@ deadline during an outstanding RustFS PUT. Most catalog reads returned in
 under a millisecond. One completed write took 1.5 s, and several others took
 hundreds of milliseconds. The Workflow repeat progressed past startup and
 later hit its public status deadline while waiting for the stream step.
+After the failed read, two retained voter images contain all 33 chunks and
+the waiting state. The stream writer now groups each existing checkpoint's
+chunks and byte accounting in one SQLite transaction. The checkpoint still
+precedes the next batch or suspension on input. Run the status and stream
+drills over both image modes to check the original deadline, exact chunk
+ranges and the retained generation fences.
 Fleet catalog commits now prepare immutable journal and table pages
 concurrently after recording the exact request. Both paths and the existing
 authority check precede the single root CAS. Run the held-page regression

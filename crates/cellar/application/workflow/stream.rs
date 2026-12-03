@@ -173,6 +173,16 @@ impl StreamOutput {
     }
 }
 
+fn stream_batch_len(remaining: usize, chunk: usize, limit: usize) -> usize {
+    if remaining <= limit {
+        remaining
+    } else {
+        // Cut on a chunk boundary so the checkpoint limit never changes the
+        // manifest's chunk count or the byte ranges returned to readers.
+        limit / chunk * chunk
+    }
+}
+
 fn chunk_key(id: &str, index: u64) -> String {
     format!("__wf.stream.{id}.chunk.{index:020}")
 }
@@ -309,26 +319,27 @@ impl Step {
                 );
                 put_field(&mut record, "pendingStream", json!(id))?;
                 capturing.put(&key, &record)?;
-                // The manifest becomes visible only after the whole step. Group
-                // chunks into bounded roots instead of proving every 32 KiB.
-                // Reserve headroom for SQLite pages and framework journal rows;
-                // the producer still checks the actual complete encoded bound.
-                let (checkpoint_bytes, chunk_bytes) = if capturing.storage.is_raft() {
+                // The manifest becomes visible after the whole step. Coalesce
+                // a bounded checkpoint batch in one SQLite transaction so the
+                // byte accounting and its chunks have the same commit point.
+                let raft = capturing.storage.is_raft();
+                let (batch_limit, chunk_size) = if raft {
                     let dispatch = crate::storage::capture_raft_dispatch()?.ok_or(
                         crate::application::consensus::CommandFailure::UnsupportedCapability,
                     )?;
-                    let checkpoint_bytes = dispatch
+                    // Leave headroom for SQLite pages and framework journal rows.
+                    // The checkpoint checks the complete encoded bound.
+                    let limit = dispatch
                         .checkpoint_limit()?
                         .saturating_sub(64 << 10)
                         .clamp(CHUNK_BYTES / 2, 256 << 10);
                     (
-                        checkpoint_bytes,
-                        raft_chunk_limit(dispatch.result_limit()?)?.min(checkpoint_bytes),
+                        limit,
+                        raft_chunk_limit(dispatch.result_limit()?)?.min(limit),
                     )
                 } else {
-                    (usize::MAX, CHUNK_BYTES)
+                    (CHUNK_BYTES, CHUNK_BYTES)
                 };
-                let mut unproven = 0;
                 let mut chunks = 0_u64;
                 let mut size = 0_u64;
                 loop {
@@ -341,12 +352,17 @@ impl Step {
                         .value
                         .ok_or_else(|| error("stream read returned no bytes"))?
                         .into_bytes();
-                    for chunk in bytes.chunks(chunk_bytes) {
-                        if unproven != 0 && unproven + chunk.len() > checkpoint_bytes {
-                            capturing.checkpoint().await?;
-                            unproven = 0;
-                        }
-                        let length = chunk.len() as u64;
+                    let mut remaining: &[u8] = bytes.as_ref();
+                    while !remaining.is_empty() {
+                        let batch_len = stream_batch_len(remaining.len(), chunk_size, batch_limit);
+                        let (batch, rest) = remaining.split_at(batch_len);
+                        let length = batch.len() as u64;
+                        let next_size = size
+                            .checked_add(length)
+                            .ok_or_else(|| error("stream size overflow"))?;
+                        let next_chunk = chunks
+                            .checked_add(batch.len().div_ceil(chunk_size) as u64)
+                            .ok_or_else(|| error("stream chunk index overflow"))?;
                         capturing.track(capturing.storage.transaction_sync(|transaction| {
                             let mut meta = required(transaction)?;
                             ensure!(
@@ -375,29 +391,28 @@ impl Step {
                                 )
                                 .into());
                             }
-                            transaction
-                                .put_clone(&chunk_key(&id, chunks), &value(chunk.to_vec()))?;
+                            for (index, chunk) in (chunks..next_chunk).zip(batch.chunks(chunk_size))
+                            {
+                                transaction
+                                    .put_clone(&chunk_key(&id, index), &value(chunk.to_vec()))?;
+                            }
                             put_field(&mut meta, "streamBytes", json!(total))?;
                             transaction.put_clone(META, &meta)
                         }))?;
-                        unproven += chunk.len();
-                        if unproven >= checkpoint_bytes {
+                        if raft {
                             capturing.checkpoint().await?;
-                            unproven = 0;
                         }
-                        chunks += 1;
-                        size = size
-                            .checked_add(length)
-                            .ok_or_else(|| error("stream size overflow"))?;
-                        if chunks.is_multiple_of(16) {
+                        if next_chunk / 16 != chunks / 16 {
                             crate::asyncrt::sleep(std::time::Duration::ZERO).await;
                         }
+                        chunks = next_chunk;
+                        size = next_size;
+                        remaining = rest;
                     }
-                    // A slow producer must never suspend at its next read while
-                    // retaining an unproven writer, however small this item was.
-                    if unproven != 0 {
+                    // A slow producer can suspend on its next read. Prove the
+                    // current item's bytes before that suspension.
+                    if !raft && !bytes.is_empty() {
                         capturing.checkpoint().await?;
-                        unproven = 0;
                     }
                 }
                 data(json!({"__cellarWorkflowStream":{"id":id,"chunks":chunks,"size":size}}))
@@ -552,6 +567,34 @@ pub(super) fn control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raft_checkpoint_batches_preserve_wire_chunk_boundaries() -> Result<()> {
+        let limit = 256 << 10;
+        let chunk = raft_chunk_limit(64 << 10)?;
+        for length in [limit - 1, limit, limit + 1, 2 * 1024 * 1024 + 17] {
+            let mut remaining = length;
+            let mut observed = Vec::new();
+            while remaining != 0 {
+                let batch = stream_batch_len(remaining, chunk, limit);
+                assert!((1..=limit).contains(&batch));
+                if batch < remaining {
+                    assert_eq!(batch % chunk, 0);
+                }
+                observed.extend(std::iter::repeat_n(chunk, batch / chunk));
+                if batch % chunk != 0 {
+                    observed.push(batch % chunk);
+                }
+                remaining -= batch;
+            }
+            let mut expected = vec![chunk; length / chunk];
+            if length % chunk != 0 {
+                expected.push(length % chunk);
+            }
+            assert_eq!(observed, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn raft_stream_chunks_fit_the_complete_reply_codec() -> Result<()> {
