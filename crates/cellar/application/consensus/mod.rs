@@ -195,6 +195,7 @@ pub use group_client::{
     CellGroupStartupError, CommandOptions, CommandReceipt, LearnerActivation, MutationOutcomes,
     QueryConsistency, QueryOptions, QueryResult, QueryRouting, RaftCellHandle, RaftCells,
     RaftCloseError, RaftCloseReport, RaftGroupCloseReport, RaftGroupHandle, StaleReadPolicy,
+    UnmanagedReplacementPreflight,
 };
 
 pub use crate::raft::version::CellVersionObservation;
