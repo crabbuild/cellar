@@ -283,20 +283,31 @@ class CoverageTests(unittest.TestCase):
                 ordered.insert(kill + 2, {"kind": "parent-interrupted", "subjects": [parent]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
-            if (entry["id"], scenario, config["path"]) == ("kv-operator-revisions", "leader", "admin"):
+            if (entry["id"], config["path"]) == ("kv-operator-revisions", "admin") and scenario in ("retry", "leader"):
                 revision = f"cg1:{'a' * 64}:2"
                 size = coverage.KV_OPERATOR_VALUE_BYTES
                 cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
+                identity = f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}" if scenario == "retry" else revision
                 outcome = {"outcome": "committed", "result_sha256": "a" * 64,
                            "state_sha256": "b" * 64, "error_code": None}
-                records.append({"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+                records.append({"symbol": "cellar::sdk::kv::EditExpiration", "identity": identity,
                                 "expected": outcome, "observed": outcome,
                                 "proof": config["minimum"], "duplicate_commits": 0})
                 ordered = observations["events"]
-                kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
-                ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [cut]})
-                ordered.append({"kind": "kv-edit-receipt-replayed", "subjects": [cut]})
-                ordered.append({"kind": "kv-revision-recovered", "subjects": [cut]})
+                if scenario == "retry":
+                    ordered[:] = [
+                        {"kind": "commit-reply-lost", "subjects": [identity]},
+                        {"kind": "kv-edit-reply-lost", "subjects": [cut]},
+                        {"kind": "kv-edit-receipt-replayed", "subjects": [cut]},
+                        {"kind": "kv-edit-conflict-refused", "subjects": [identity]},
+                        {"kind": "kv-revision-recovered", "subjects": [cut]},
+                        {"kind": "same-id-reconciled", "subjects": [identity]},
+                    ]
+                else:
+                    kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
+                    ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [cut]})
+                    ordered.append({"kind": "kv-edit-receipt-replayed", "subjects": [cut]})
+                    ordered.append({"kind": "kv-revision-recovered", "subjects": [cut]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
             if (entry["id"], scenario) == ("kv-binding", "leader"):
@@ -1244,8 +1255,8 @@ class RunCheckTests(unittest.TestCase):
             ("kv-revision-recovered", [cut]))]
 
         def check():
-            coverage.check_kv_operator_replacement({"records": [record]}, {"events": events},
-                                                   {"id": "kv-operator-revisions"}, "leader", {"path": "admin"})
+            coverage.check_kv_operator_recovery({"records": [record]}, {"events": events},
+                                                {"id": "kv-operator-revisions"}, "leader", {"path": "admin"})
 
         check()
         events[-1]["subjects"] = [f"cg1:{'a' * 64}:3/{payload}"]
@@ -1264,6 +1275,39 @@ class RunCheckTests(unittest.TestCase):
             check()
         events[-2]["subjects"] = [cut]
         record["symbol"] = "cellar::sdk::kv::RevisionCondition"
+        with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
+            check()
+
+    def test_kv_operator_retry_requires_same_signed_edit_and_conflict(self):
+        history = "a" * 64
+        revision = f"cg1:{history}:2"
+        identity = f"kv-edit/{history}/{'b' * 24}/1/{revision}"
+        size = coverage.KV_OPERATOR_VALUE_BYTES
+        cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
+        record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": identity,
+                  "expected": {"outcome": "committed"}}
+        events = [{"kind": kind, "subjects": [subject]} for kind, subject in (
+            ("commit-reply-lost", identity), ("kv-edit-reply-lost", cut),
+            ("kv-edit-receipt-replayed", cut), ("kv-edit-conflict-refused", identity),
+            ("kv-revision-recovered", cut), ("same-id-reconciled", identity))]
+
+        def check():
+            coverage.check_kv_operator_recovery({"records": [record]}, {"events": events},
+                                                {"id": "kv-operator-revisions"}, "retry", {"path": "admin"})
+
+        check()
+        events[3]["subjects"] = [f"kv-edit/{history}/{'c' * 24}/1/{revision}"]
+        with self.assertRaisesRegex(coverage.CoverageError, "refuse changed input"):
+            check()
+        events[3]["subjects"] = [identity]
+        swapped = f"kv-edit/{'c' * 64}/{'b' * 24}/1/{revision}"
+        for index in (0, 3, 5):
+            events[index]["subjects"] = [swapped]
+        with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
+            check()
+        for index in (0, 3, 5):
+            events[index]["subjects"] = [identity]
+        record["identity"] = revision
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
             check()
 

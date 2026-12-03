@@ -787,27 +787,41 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
             "SQL owner loss must fall between the child's commit and the same parent interruption")
 
 
-def check_kv_operator_replacement(ledger, observations, entry, scenario, config):
-    if (entry["id"], scenario, config["path"]) != ("kv-operator-revisions", "leader", "admin"):
+def check_kv_operator_recovery(ledger, observations, entry, scenario, config):
+    if (entry["id"], config["path"]) != ("kv-operator-revisions", "admin") or scenario not in ("retry", "leader"):
         return
-    expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart",
-                "kv-edit-receipt-replayed", "kv-revision-recovered"]
+    if scenario == "retry":
+        expected = ["commit-reply-lost", "kv-edit-reply-lost", "kv-edit-receipt-replayed",
+                    "kv-edit-conflict-refused", "kv-revision-recovered", "same-id-reconciled"]
+    else:
+        expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart",
+                    "kv-edit-receipt-replayed", "kv-revision-recovered"]
     events = [event for event in observations["events"] if event["kind"] in expected]
-    require([event["kind"] for event in events] == expected, "Missing or unordered KV operator replacement evidence")
-    cuts = [event["subjects"] for event in (events[0], events[-1])]
+    require([event["kind"] for event in events] == expected, "Missing or unordered KV operator recovery evidence")
+    subjects = {event["kind"]: event["subjects"] for event in events}
+    cuts = [subjects["kv-edit-reply-lost"], subjects["kv-revision-recovered"]]
     require(all(len(subjects) == 1 for subjects in cuts), "KV edit cuts must each identify one value")
     original, recovered = (subjects[0].split("/", 1) for subjects in cuts)
     revision = original[0]
     require(re.fullmatch(r"cg1:[0-9a-f]{64}:[1-9][0-9]*", revision) and recovered[0] == revision,
-            "KV operator replacement must recover the original qualified revision")
+            "KV operator recovery must preserve the original qualified revision")
     expected_value = f"{KV_OPERATOR_VALUE_BYTES}/{sha(b'v' * KV_OPERATOR_VALUE_BYTES)}"
     require(original[1:] == recovered[1:] == [expected_value],
-            "KV operator replacement must recover the expected external value bytes")
-    require(events[-2]["subjects"] == cuts[0], "KV operator replacement must replay the original receipt")
-    records = [row for row in ledger["records"] if row["identity"] == revision]
+            "KV operator recovery must preserve the expected external value bytes")
+    require(subjects["kv-edit-receipt-replayed"] == cuts[0], "KV operator recovery must replay the original receipt")
+    identity = revision
+    if scenario == "retry":
+        lost = subjects["commit-reply-lost"]
+        require(len(lost) == 1 and subjects["same-id-reconciled"] == subjects["kv-edit-conflict-refused"] == lost,
+                "KV operator retry must replay the original signed edit and refuse changed input under it")
+        identity = lost[0]
+        history = revision.split(":")[1]
+        require(re.fullmatch(rf"kv-edit/{history}/[0-9a-f]{{24}}/[1-9][0-9]*/{re.escape(revision)}", identity),
+                "KV operator retry identity must bind the signed request to its committed revision")
+    records = [row for row in ledger["records"] if row["identity"] == identity]
     require(len(records) == 1 and records[0]["symbol"] == "cellar::sdk::kv::EditExpiration"
             and records[0]["expected"]["outcome"] == "committed",
-            "Retained KV revision lacks a committed edit in its original ledger")
+            "Recovered KV revision lacks a committed edit in its original ledger")
 
 
 def check_kv_retained_readback(ledger, observations, entry, scenario):
@@ -1070,7 +1084,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
         check_held_sql_child(ledger, observations, entry, scenario, config)
-        check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+        check_kv_operator_recovery(ledger, observations, entry, scenario, config)
         check_kv_retained_readback(ledger, observations, entry, scenario)
         check_kv_clock_recovery(ledger, observations, entry, scenario, config)
         check_queue_groups(observations, entry, scenario, config)
@@ -1266,7 +1280,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
     check_held_sql_child(ledger, observations, entry, scenario, config)
-    check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+    check_kv_operator_recovery(ledger, observations, entry, scenario, config)
     check_kv_retained_readback(ledger, observations, entry, scenario)
     check_kv_clock_recovery(ledger, observations, entry, scenario, config)
     check_queue_groups(observations, entry, scenario, config)

@@ -794,7 +794,10 @@ differs from the public list result. The expanded clock run still needs
 constrained Docker and RustFS results.
 
 The positive TTL drill runs the three setup writes, absent readbacks and
-rearm writes concurrently within their respective phases. For the rewind it
+rearm writes concurrently within their respective phases. The original
+owner's post-commit clock and the public list's rounded expiration both bound
+the wait for idle expiry. The successor samples its wall and monotonic clocks
+before and after the entire batch of concurrent absent readbacks. For the rewind it
 targets 2,500 ms before the earliest recorded original deadline. If expiry
 recovery arrives too late and would require a step greater than 5,500 ms,
 the test refuses before changing those clocks. The runner keeps the production
@@ -885,8 +888,14 @@ manifest has SHA-256
    The original request must return the retained receipt, and changed input
    under that identity must conflict. The old condition on the ordinary edit
    route must also conflict, and a fresh condition must advance the revision
-   once. The constrained leader result and the separate admin `retry` driver
-   remain open. The verifier rejects
+   once. The admin `retry` driver drops the signed edit's successful reply
+   through one voter, reads the committed value through a second and replays
+   through the third. It checks the original external bytes and TTL, refuses
+   changed input under the same identity, and verifies that the original edit
+   advanced the revision once. The verifier binds the signed history, client
+   and sequence to the reconciled revision and checks the ordered fault
+   observations and matching ledger. The remaining constrained leader and
+   retry profiles need runs. The verifier rejects
    unresolved retry ledger rows and accepts a proven interruption with a
    matching checkpoint count and state in a Raft `leader` ledger. The SQL
    retry driver stops resending after an interruption under the original identity.

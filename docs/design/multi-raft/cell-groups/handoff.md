@@ -898,7 +898,20 @@ and repeat both RustFS startup paths within their original deadlines.
    admitted one cell with four ledger records, two groups and eight fault
    observations. The attempt manifest has SHA-256
    `8b0cdad8726cd85da803db6f00280b310611931f362ac6328ee0b96c7303cb78`.
-   The other profiles and the separate admin retry driver remain due.
+   The admin retry driver now loses the signed reply through one voter,
+   observes the commit through another, and replays the same request through
+   the third. Its verifier requires the matching signed edit, recovered
+   revision, external value digest and changed-input refusal. Run the
+   constrained retry matrix and the remaining leader profiles.
+   The pinned `a5c5ad62a` managed extent/S3 clock attempt reached the rewind
+   guard. It needed 5,564 ms to cover every original TTL and refused at the
+   5,500 ms bound before applying that rewind. The materialized/Quorum
+   attempt applied its rewind, then missed the Native HTTP readback window.
+   The runner now uses the original owner's post-commit clock and the public
+   list's rounded expiration to bound idle waiting. One pair of successor
+   samples brackets all three concurrent readbacks after the rewind.
+   It keeps the original rewind cap and requires the whole readback batch
+   to finish before the earliest original expiry.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a
