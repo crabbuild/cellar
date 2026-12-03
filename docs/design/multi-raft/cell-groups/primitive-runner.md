@@ -773,6 +773,15 @@ attempt manifest has SHA-256
 `3c6123f0b454419e8bbf3650231108819732590aa467a8b234440519823db9e8`.
 The remaining constrained retry profiles and the combined source are open.
 
+At `28848bdfc`, the signed KV operator retry passed on Docker with
+RustFS for managed extent/S3 and materialized/Quorum at occupancy one.
+An independent voter observed the committed revision after the lost reply.
+Replaying the signed edit returned the same receipt, and changing the input
+under that identity refused. The verifier checked four records across two
+groups and six fault observations in each profile. The scoped report is
+diagnostic and has SHA-256
+`d9dae1f1f951df9565da4cdc9701684f909f2e5bd0d4c7bebf61c931fcaf1d07`.
+
 The leader driver keeps the original text, bytes and external stream across
 replacement and retained restart. It continues the original list cursor
 through the restarted voter on each public path, checks metadata and expiry

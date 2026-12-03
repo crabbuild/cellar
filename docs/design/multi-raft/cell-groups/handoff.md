@@ -1000,7 +1000,16 @@ and repeat both RustFS startup paths within their original deadlines.
    Repeat both profiles to measure the first stalled phase.
    The same campaign then refused the signed retry entry before provisioning.
    The Python runner admits the signed retry entry and case 26 selects its
-   registered native operator driver. The physical retries remain due.
+   registered native operator driver. At `28848bdfc`, both constrained signed
+   retries passed on Docker with RustFS. Managed extent/S3 and
+   materialized/Quorum each ran at occupancy one. The independent verifier
+   confirmed four ledger records, two groups and six fault observations
+   per profile, including lost reply, exact receipt replay, conflicting
+   identity refusal and independent revision readback. The attempt
+   manifests have SHA-256
+   `fc7af1a089b17e909db5084e6320b479fd686ece8dd5e48e671ed764f6f46cb2`
+   and `1f277e37c04a22472673b4ae9e3b716b2b0813654d74159f2ef2c5dc69360ee0`.
+   The ordinary KV matrix and coordinated clock rerun remain open.
    A bounded KV expiry sweep now commits its cutoff with its deletions. A
    rewound successor applies that cutoff to reads and revision conditions
    while later maintenance reclaims the remaining rows. New relative TTLs
