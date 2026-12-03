@@ -351,6 +351,7 @@ class WorkflowLifecycleCampaignTests(unittest.TestCase):
             "rustfs_s3_settles_binding_at_full_image",
             "rustfs_quorum_settles_full_image_binding_after_leader_stop",
             "rustfs_s3_settles_full_image_binding_after_leader_stop",
+            "rustfs_s3_target_settles_full_image_binding_after_leader_stop",
         ))
 
     def test_lifecycle_captures_native_and_axum_cases(self):

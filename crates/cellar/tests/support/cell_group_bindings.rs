@@ -19,6 +19,7 @@ pub(super) struct RecoveryCapacity {
     pub(super) retained_receipts: usize,
     pub(super) clients: usize,
     pub(super) image_bytes: Option<u64>,
+    pub(super) minimum: Durability,
 }
 
 struct BoundCounter(
@@ -84,7 +85,17 @@ impl Cell for BoundCounter {
                 "Hold" => {
                     update(&self.0, 1)?;
                     if let Some(image) = &self.3 {
+                        tracing::debug!(
+                            target: "cellar::raft::binding",
+                            phase = "full-image-target-entered",
+                            at_ms = cellar::asyncrt::mono_ms(),
+                        );
                         fill_recovery_image(&self.0, image.limit)?;
+                        tracing::debug!(
+                            target: "cellar::raft::binding",
+                            phase = "full-image-target-filled",
+                            at_ms = cellar::asyncrt::mono_ms(),
+                        );
                         self.0.sync().await?;
                         update(&self.0, 1)?;
                         ensure!(self.0.sql_database_size()? == image.limit);
@@ -445,7 +456,11 @@ pub(super) async fn start_with_recovery_observer(
     declared.do_classes = vec!["Counter".into()];
     declared.bindings = vec![("COUNTERS".into(), "Counter".into())];
     application.validate_deployment(&configuration::deployment(declared.clone()))?;
-    let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
+    let definition = application.resolve_raft_class("Counter")?;
+    let minimum = capacity.map_or(Durability::Quorum, |limits| limits.minimum);
+    let mut fixture =
+        Fixture::with_definition_policies(rooted, vec![(definition, minimum)], application, store)
+            .await?;
     fixture.configuration = Some(declared);
     fixture.sql_workers = 1;
     if let Some(capacity) = capacity {

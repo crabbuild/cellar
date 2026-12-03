@@ -89,6 +89,7 @@ pub(super) async fn qualify_at_capacity() -> Result<()> {
             retained_receipts: 12,
             clients: 3,
             image_bytes: None,
+            minimum: Durability::Quorum,
         }),
         RecoveryCut::Restart,
     )
@@ -96,19 +97,42 @@ pub(super) async fn qualify_at_capacity() -> Result<()> {
 }
 
 pub(super) async fn qualify_at_capacity_on_rustfs(durability: Durability) -> Result<()> {
-    qualify_limits_on_rustfs(durability, None, RecoveryCut::Restart).await
+    qualify_limits_on_rustfs(durability, Durability::Quorum, None, RecoveryCut::Restart).await
 }
 
 pub(super) async fn qualify_at_full_image_on_rustfs(durability: Durability) -> Result<()> {
-    qualify_limits_on_rustfs(durability, Some(128 * 1024), RecoveryCut::Restart).await
+    qualify_limits_on_rustfs(
+        durability,
+        Durability::Quorum,
+        Some(128 * 1024),
+        RecoveryCut::Restart,
+    )
+    .await
 }
 
 pub(super) async fn qualify_full_image_after_leader_stop(durability: Durability) -> Result<()> {
-    qualify_limits_on_rustfs(durability, Some(128 * 1024), RecoveryCut::StopLeader).await
+    qualify_limits_on_rustfs(
+        durability,
+        Durability::Quorum,
+        Some(128 * 1024),
+        RecoveryCut::StopLeader,
+    )
+    .await
+}
+
+pub(super) async fn qualify_s3_target_full_image_after_leader_stop() -> Result<()> {
+    qualify_limits_on_rustfs(
+        Durability::S3,
+        Durability::S3,
+        Some(128 * 1024),
+        RecoveryCut::StopLeader,
+    )
+    .await
 }
 
 async fn qualify_limits_on_rustfs(
     durability: Durability,
+    minimum: Durability,
     image_bytes: Option<u64>,
     cut: RecoveryCut,
 ) -> Result<()> {
@@ -119,6 +143,9 @@ async fn qualify_limits_on_rustfs(
             .try_init();
     }
     let case = match (durability, cut, image_bytes.is_some()) {
+        (Durability::S3, RecoveryCut::StopLeader, true) if minimum == Durability::S3 => {
+            "binding-image-leader-stop-s3-target"
+        }
         (Durability::Quorum, RecoveryCut::StopLeader, _) => "binding-image-leader-stop-quorum",
         (Durability::S3, RecoveryCut::StopLeader, _) => "binding-image-leader-stop-s3",
         (Durability::Quorum, RecoveryCut::Restart, false) => "binding-capacity-quorum",
@@ -134,6 +161,7 @@ async fn qualify_limits_on_rustfs(
             retained_receipts: 12,
             clients: 3,
             image_bytes,
+            minimum,
         }),
         cut,
     )
@@ -178,6 +206,10 @@ async fn run_case(
                 .await?;
             let pressure = match capacity {
                 Some(capacity) => {
+                    ensure!(
+                        cluster.directory.namespace_config().minimum_durability == capacity.minimum,
+                        "running group has the wrong durable namespace minimum"
+                    );
                     Some(preload_target(&cluster, leader, durability, capacity).await?)
                 }
                 None => None,
@@ -519,12 +551,22 @@ async fn preload_target(
     // uses its reserved receipt and its unfinished owner's settlement slot.
     let count = u64::try_from(capacity.retained_receipts - 3)?;
     let mut last = bindings::options(1, durability)?;
+    if capacity.minimum == Durability::S3 {
+        // An ordinary target command requesting Quorum must cross the
+        // running namespace's S3 admission floor independently of the parent.
+        last.durability = Durability::Quorum;
+    }
     last.retry_until_ms = u64::try_from(cellar::asyncrt::wall_ms())? + 180_000;
     let add = target.contract("Add")?;
     let mut result = Vec::new();
     for sequence in 1..=count {
         last.id = CommandId::new(last.id.client, sequence)?;
         let receipt = target.command(&add, b"0".to_vec(), last.clone()).await?;
+        ensure!(receipt.version.history == *target.history());
+        ensure!(
+            receipt.durability >= capacity.minimum,
+            "ordinary target admission did not enforce its namespace minimum"
+        );
         ensure!(serde_json::from_slice::<serde_json::Value>(&receipt.result)?["value"] == json!(0));
         result = receipt.result;
     }
