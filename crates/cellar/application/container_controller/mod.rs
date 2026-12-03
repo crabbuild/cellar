@@ -1127,7 +1127,7 @@ impl ExecutionController {
                 // This performs no business operation or uncertain resubmission.
                 self.backend
                     .clone()
-                    .revoke(
+                    .restore_fence(
                         active.active.clone(),
                         Some(successor.clone()),
                         slot.pending(),

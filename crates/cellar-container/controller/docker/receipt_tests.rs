@@ -495,7 +495,8 @@ async fn queued_revocation_cannot_reactivate_after_shutdown_closes_admission() -
         let exclusive = f.backend.admission.exclusive().await;
         let before = f.backend.admission.attempts();
         let backend = f.backend.clone();
-        let queued = domain.spawn(async move { backend.revoke_to(successor).await })?;
+        let queued = domain
+            .spawn(async move { backend.revoke_to(successor, FencePurpose::Activate).await })?;
         domain
             .run(async {
                 cellar::asyncrt::timeout(Duration::from_secs(5), async {
