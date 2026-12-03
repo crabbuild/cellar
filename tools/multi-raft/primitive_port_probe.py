@@ -1043,8 +1043,11 @@ def verify_journal(data, process, *, restarted=False):
 
 
 def verify_provider_restart(data, controller):
-    lifecycle = [(kind, attributes.get("exitCode")) for kind_type, kind, subject, attributes in read_journal(data)
-                 if kind_type == "container" and subject == controller and kind in ("start", "die")]
+    lifecycle = [
+        (kind, attributes.get("exitCode"))
+        for kind_type, kind, subject, attributes, _ in read_journal(data)
+        if kind_type == "container" and subject == controller and kind in ("start", "die")
+    ]
     require(lifecycle == [("start", None), ("die", "0"), ("start", None), ("die", "0")],
             "Docker did not record exactly one retained controller restart and joined shutdown")
 
