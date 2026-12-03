@@ -714,8 +714,17 @@ the same writer handoff and revokes a cancelled handler's retained context.
 Packaged Node, V8 and CPython also passed independent local voter loss on
 RustFS at unmanaged materialized Quorum. The owner died with its reply
 pending. The higher-term successor preserved both writes in the original
-cell and read back the second group's unchanged value. Docker custody,
-deadline expiry and the full lifecycle matrix remain due.
+cell and read back the second group's unchanged value. Docker custody and
+the full lifecycle matrix remain due.
+
+The hosted `python-guest-deadline` suite exercised the five-second public
+ingress deadline at materialized Quorum on owned RustFS with host
+`004aacbdc`. A parked CPython callback returned the sanitized HTTP 500
+after 5.004 seconds while the same owner remained ready in the same term.
+The guest task joined and bridge admission drained. A retained context
+refused a write with `ContextExpired/not_committed`. Both committed markers
+survived and a fresh same-cell write and read succeeded. All three voters
+shared one host process.
 
 The `python-filesystem-leader` and `javascript-filesystem-leader` suites
 exercise ordinary filesystem and Storage APIs through Axum for CPython,

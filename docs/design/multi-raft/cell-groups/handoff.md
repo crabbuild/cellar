@@ -400,6 +400,13 @@ JavaScript and 592 Python cells.
    The origin connection closed before a fresh request succeeded. Native
    V8, Node through Axum and the Python regression all passed against
    local RustFS at materialized Quorum.
+   The hosted `python-guest-deadline` check passed on owned RustFS at
+   materialized Quorum with host `004aacbdc`. A packaged CPython callback
+   parked after its checkpoint and a neighbor published the second marker.
+   The original HTTP call returned at the five-second ingress deadline.
+   The callback joined, bridge admission drained, the retired context
+   refused a write with `ContextExpired/not_committed`, and a fresh
+   same-cell write and read succeeded under the same leader and term.
    The hosted `python-axum-websockets` suite passed on owned RustFS with
    host `004aacbdc` at materialized Quorum. The ordinary Axum `CellarService`
    preserved the surviving Python Room sessions, their ordered frames and

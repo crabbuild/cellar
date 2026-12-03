@@ -698,6 +698,15 @@ SUITES = {
         "the owner. A retired descriptor refuses a write with no completed bytes. The voters "
         "share one host process.",
     ),
+    "python-guest-deadline": (
+        "primitive_guest_storage",
+        ("rustfs_python_packaged_storage_retires_expired_context",),
+        "CPython context retirement after the public ingress deadline",
+        "Materialized Quorum. Keep a parked callback and its caller alive across the "
+        "five-second deadline. Check both committed writes, task cleanup, bridge admission "
+        "release, retired-context refusal and a fresh same-cell call. The owner stays "
+        "ready in the same term. Three voters share one host process.",
+    ),
     "javascript-filesystem-leader": (
         "shared_filesystem",
         (
@@ -1307,6 +1316,7 @@ ADAPTER_PACKAGES = {
     "python-cron-leader": ("cellar-python", "embed"),
     "python-alarm-leader": ("cellar-python", "embed"),
     "python-filesystem-leader": ("cellar-python", "embed"),
+    "python-guest-deadline": ("cellar-python", "embed"),
     "javascript-filesystem-leader": ("cellar-javascript", "embed,node"),
     "javascript-queue-s3": ("cellar-javascript", "embed,node"),
     "python-queue-s3": ("cellar-python", "embed"),
@@ -1906,6 +1916,7 @@ def main():
                                                    "javascript-axum-websockets",
                                                    "python-filesystem-leader",
                                                    "javascript-filesystem-leader",
+                                                   "python-guest-deadline",
                                                ) else 2)}), flush=True)
 
 

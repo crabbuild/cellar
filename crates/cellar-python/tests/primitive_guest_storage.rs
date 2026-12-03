@@ -4,11 +4,15 @@
 #![recursion_limit = "256"]
 
 use anyhow::{ensure, Result};
-use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
+use cellar_python::{EventKind, Options, PythonApplication, PythonRuntime, SharedCell, Source};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
+#[path = "../../cellar/tests/support/cell_group_rustfs.rs"]
+#[allow(dead_code)]
+mod rustfs;
 #[path = "support/shared_cases.rs"]
 mod shared_cases;
 #[path = "../../cellar-javascript/tests/support/shared_cluster.rs"]
@@ -20,8 +24,11 @@ mod storage_fixture;
 
 const STORAGE: &str = "python_packaged_storage_survives_leader_transfer";
 const LIFECYCLE: &str = "python_packaged_storage_retires_cancelled_context";
+const DEADLINE: &str = "rustfs_python_packaged_storage_retires_expired_context";
 
-fn qualify(lifecycle: bool) -> Result<()> {
+fn qualify(case: &str) -> Result<()> {
+    let lifecycle = matches!(case, LIFECYCLE | DEADLINE);
+    let deadline = case == DEADLINE;
     let mut source = Source::new(
         include_str!("../../../examples/primitive-guest-storage/app.py"),
         "primitive_guest_storage.py",
@@ -44,17 +51,24 @@ fn qualify(lifecycle: bool) -> Result<()> {
     let report = unsafe {
         PythonRuntime::run(Options::default(), source, move |application, _| {
             if lifecycle {
-                run_lifecycle(application)
+                run_lifecycle(application, deadline)
             } else {
                 storage_fixture::run(application, true)
             }
         })
     }?;
     ensure!(report.complete(), "Python guest storage did not join");
+    if deadline {
+        ensure!(
+            report.interpreter.handlers_cancelled == 1,
+            "expected one retired deadline callback: {:?}",
+            report.interpreter
+        );
+    }
     Ok(())
 }
 
-fn run_lifecycle(application: std::sync::Arc<dyn cellar::sdk::Application>) -> Result<()> {
+fn run_lifecycle(application: Arc<PythonApplication>, deadline: bool) -> Result<()> {
     use cellar::sdk::consensus::{Durability, RaftImageStorage};
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -68,10 +82,12 @@ fn run_lifecycle(application: std::sync::Arc<dyn cellar::sdk::Application>) -> R
                 image: RaftImageStorage::Materialized,
                 minimum: Durability::Quorum,
                 ingress: shared_cluster::Ingress::Native,
-                store: None,
+                store: deadline
+                    .then(|| rustfs::store("python-guest-lifecycle-deadline", false))
+                    .transpose()?,
             };
             let cluster = shared_cluster::start_with_bindings(
-                application,
+                application.clone(),
                 deployment,
                 &["StoragePeer"],
                 |graph| {
@@ -83,15 +99,20 @@ fn run_lifecycle(application: std::sync::Arc<dyn cellar::sdk::Application>) -> R
                 },
             )
             .await?;
-            let checked = shared_lifecycle::exercise(&cluster).await;
+            let checked = if deadline {
+                shared_lifecycle::exercise_deadline(&application, &cluster).await
+            } else {
+                shared_lifecycle::exercise(&cluster).await
+            };
             let closed = cluster.close().await;
             checked.and(closed)
         })
 }
 
 fn main() -> Result<()> {
-    // The lifecycle case shares the package but requires a fresh interpreter.
-    shared_cases::run_named(&[(STORAGE, false), (LIFECYCLE, true)], |name| {
-        qualify(name == LIFECYCLE)
-    })
+    // Each case needs a fresh interpreter.
+    shared_cases::run_named(
+        &[(STORAGE, false), (LIFECYCLE, true), (DEADLINE, true)],
+        qualify,
+    )
 }
