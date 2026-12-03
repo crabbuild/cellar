@@ -4,7 +4,7 @@
 //! installs a snapshot, invokes application callbacks or grants a quorum fence.
 use super::super::{apply::Storage, CellGroupApplyImages, CellImagePin, PreparedGroupManifest};
 use super::{tail::Cut, *};
-use crate::raft::member_state::GroupMembership;
+use crate::raft::{catalog::InitialMember, member_state::GroupMembership};
 use raft::prelude::{ConfState, Entry, EntryType};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -108,29 +108,11 @@ impl VerifiedCellGroupArchiveRecovery {
         &self,
         target: &crate::raft::catalog::CellGroupBirthRequest,
     ) -> Result<()> {
-        if !self.configuration.voters_outgoing.is_empty()
-            || !self.configuration.learners_next.is_empty()
-            || self.configuration.auto_leave
-            || self
-                .membership
-                .repair_status()
-                .map_err(CellGroupCheckpointError::from)?
-                .is_some()
-            || self.membership.fleet_status().is_some()
-        {
-            return Err(CellGroupArchiveError::Invalid(
-                "recovery requires static unmanaged membership",
-            ));
-        }
-        for member in target.voters().iter().chain(target.learners()) {
-            if member.member.get() <= self.membership.high_water()
-                || self.membership.has_node_binding(member.node)
-            {
-                return Err(CellGroupArchiveError::Invalid(
-                    "reused recovery member or node",
-                ));
-            }
-        }
+        check_disaster_membership(
+            &self.configuration,
+            &self.membership,
+            target.voters().iter().chain(target.learners()).copied(),
+        )?;
         self.check_recovery_cell_incarnation(target.route().history.incarnation)
     }
 
@@ -148,6 +130,46 @@ impl VerifiedCellGroupArchiveRecovery {
         })
     }
 }
+
+fn check_disaster_membership(
+    configuration: &ConfState,
+    membership: &GroupMembership,
+    target: impl IntoIterator<Item = InitialMember>,
+) -> Result<()> {
+    let repair = membership
+        .repair_status()
+        .map_err(CellGroupCheckpointError::from)?;
+    if !configuration.voters_outgoing.is_empty()
+        || !configuration.learners_next.is_empty()
+        || configuration.auto_leave
+        || repair.as_ref().is_some_and(|status| status.phase.active())
+        || membership.fleet_status().is_some()
+    {
+        return Err(CellGroupArchiveError::Invalid(
+            "recovery requires static unmanaged membership",
+        ));
+    }
+    for member in target {
+        // An aborted learner loses its active binding. The terminal repair
+        // receipt still identifies that old node, and the fence authority
+        // covers the rest of the deployment's historical inventory.
+        if member.member.get() <= membership.high_water()
+            || membership.has_node_binding(member.node)
+            || repair
+                .as_ref()
+                .is_some_and(|status| status.plan.replacement.node == member.node)
+        {
+            return Err(CellGroupArchiveError::Invalid(
+                "reused recovery member or node",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "replay_tests.rs"]
+mod tests;
 
 pub(super) fn replay(
     reference: CellGroupArchiveTailReference,
