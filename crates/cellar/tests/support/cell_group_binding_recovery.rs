@@ -219,7 +219,10 @@ async fn run_case(
                     probe.result == b"true",
                     "settlement left a source obligation"
                 );
-                ensure!(probe.durability >= durability, "missing source durability proof");
+                ensure!(
+                    probe.durability >= durability,
+                    "missing source durability proof"
+                );
                 return verify_target_at_capacity(&target, last, expected_result).await;
             }
             drop((target, value));
