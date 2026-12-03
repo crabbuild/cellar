@@ -200,7 +200,10 @@ JavaScript and 592 Python cells.
    Docker killed each term-2 leader with exit 137. The term-4 Quorum and
    term-3 S3 successors fetched through their original generation and
    listener. Both providers observed exactly two hits and public
-   Destroy removed their resources.
+   Destroy removed their resources. Extent-backed Quorum also passed.
+   Extent-backed S3 reached the successor fetch with the original
+   generation and listener. Its subsequent Destroy expired under the
+   five-second deadline before either provider journal recorded a Delete.
    At both materialized minima, the leased WebSocket, generation, close and
    provider-restart cases stopped before the first callback committed.
    The SDK returned an upgraded socket. The owner then logged an
@@ -222,7 +225,8 @@ JavaScript and 592 Python cells.
    starts a new callback with the 15-second node policy.
    The fixture now takes the Docker cap from the controller's existing
    30-second limit. The public operation deadlines and wire transport
-   timeout still apply. The corrected images need a physical rerun.
+   timeout still apply. The corrected controller linked against the
+   pinned dependencies. Its Linux campaign is queued on the same lab.
    The driver supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
    The hosted port fixture now drops an actual completed WebSocket upgrade
