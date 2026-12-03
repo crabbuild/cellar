@@ -510,6 +510,14 @@ SUITES = {
         "restart, archive PUT refusal, RF3 voter replacement through a standby, park/wake and quorum refusal. Host-native TLS voters share a process; "
         "no HTTP/operator CLI, independent voter limits, sustained load or all-voter disk loss is qualified by this suite.",
     ),
+    "filesystem-conformance": (
+        "native_cell_groups_primitives",
+        ("rustfs_filesystem_native_conformance_uses_shared_group_storage",),
+        "Native filesystem conformance assertions on shared RF3 storage",
+        "Both image forms and Quorum/S3 namespace minima. Runs the native transaction, metadata, "
+        "directory, quota, sync affinity and partial I/O assertions through the shared backend. "
+        "Confirms independent file bytes and atomic business state before and after retained restart.",
+    ),
     "ordinary-alarms": (
         "native_cell_groups_primitives",
         ("rustfs_ordinary_alarms_recover_through_shared_quorum",
@@ -1474,7 +1482,7 @@ def main():
         if args.suite == "native-docker":
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
+        if args.suite in ("native-docker", "controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1485,7 +1493,7 @@ def main():
         cargo = ["cargo", "+1.98.1", "test", "-p", package,
                  *(["--features", features] if features else []),
                  "--locked", "--test", target, "--"]
-        if args.suite in ("ordinary-filesystem", "ordinary-event-stream", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster"):
+        if args.suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-event-stream", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster"):
             # Large coroutine layouts make incremental cache serialization a
             # poor fit for the constrained local qualification machine.
             env.update(CARGO_INCREMENTAL="0", CARGO_BUILD_JOBS="1")
@@ -1507,7 +1515,7 @@ def main():
                 argv.append("--nocapture")
             elif number and (args.suite in ROUTING_SUITES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
-                             or args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets")):
+                             or args.suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets")):
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. One decision: libtest exits 101 on a repeated
                 # --show-output. The strict success verifier remains unchanged.

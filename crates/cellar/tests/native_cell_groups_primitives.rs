@@ -765,6 +765,8 @@ async fn rustfs_ordinary_cell_fetch_retains_http_response_and_child_identity() -
 
 #[path = "support/cell_group_filesystem.rs"]
 mod filesystem;
+#[path = "support/cell_group_filesystem_conformance.rs"]
+mod filesystem_conformance;
 #[path = "support/cell_group_initial_read.rs"]
 mod initial_reads;
 #[path = "support/cell_group_interleaving.rs"]
@@ -1251,6 +1253,17 @@ async fn rustfs_filesystem_maintenance_runs_without_business_constructor() -> Re
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn filesystem_transactions_and_descriptors_recover_through_shared_quorum() -> Result<()> {
     filesystem::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filesystem_native_conformance_uses_shared_group_storage() -> Result<()> {
+    filesystem_conformance::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned RustFS qualification backend"]
+async fn rustfs_filesystem_native_conformance_uses_shared_group_storage() -> Result<()> {
+    filesystem_conformance::qualify(true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

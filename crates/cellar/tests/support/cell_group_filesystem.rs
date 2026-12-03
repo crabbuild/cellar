@@ -20,7 +20,7 @@ fn snapshot(storage: &Storage) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn retained_receipt(original: &CommandReceipt, replay: &CommandReceipt) -> Result<()> {
+pub(super) fn retained_receipt(original: &CommandReceipt, replay: &CommandReceipt) -> Result<()> {
     ensure!(
         replay.id == original.id && replay.result == original.result,
         "retry changed the stored command identity or result"

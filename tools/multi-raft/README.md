@@ -1926,6 +1926,11 @@ erases all owned voter disks after contract fencing, seeds fresh RF3 histories,
 and compares restored filesystem bytes and exact command receipts. Both image
 forms run within each selected test.
 
+`--suite filesystem-conformance` runs the native filesystem assertions on
+shared RF3 storage. It covers both image forms and both namespace minima,
+including exact partial I/O outcomes, cross-cell authority, and independent
+file and business-state reads across a retained restart.
+
 `--suite ordinary-blob` reuses the native Blob provider assertions through
 explicit Raft declarations and proven source turns. A five-second single-operation
 control accompanies twenty-second conformance phases that perform many separately

@@ -96,6 +96,10 @@ the destination serves. Restore the object before running subsequent controls.
    existing descriptor and rollback assertions with revision-aware GC, quota
    accounting and the three independent `delete_all` refusal cuts. Keep the
    Fleet conformance profile as an independent control.
+   The `filesystem-conformance` RustFS suite now invokes the same assertions
+   in shared RF3 commands under both minima, then reconciles the I/O receipt
+   and reads its files and business rows through another voter after retained
+   restart. Runtime qualification of the new suite remains open.
 2. Exercise the same public surfaces after losing a successful reply, after
    losing the leader and current quorum, and through retained restart,
    movement, park/wake and archive recovery. The successor must observe the
