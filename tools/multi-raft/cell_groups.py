@@ -615,6 +615,14 @@ SUITES = {
         "Check a typed conflict and an independent read. Three voters share one host "
         "process. Requires the built tools/rpc fixtures.",
     ),
+    "javascript-dependent-typed-rpc-s3": (
+        "shared_typed_rpc",
+        ("rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3",),
+        "Node generated RPC between separate shared Raft groups",
+        "Extents and S3 through Axum. Check higher-term provider transfer, the original "
+        "receipt after a later mutation, changed-input conflict and independent readback. "
+        "Three voters share one host process. Requires the built tools/rpc fixtures.",
+    ),
     "auxiliary-streams": (
         "native_cell_groups_primitives",
         (
@@ -1355,6 +1363,7 @@ ADAPTER_PACKAGES = {
     "python-typed-rpc": ("cellar-python", "embed"),
     "python-dependent-typed-rpc": ("cellar-python", "embed"),
     "javascript-dependent-typed-rpc": ("cellar-javascript", "embed,node"),
+    "javascript-dependent-typed-rpc-s3": ("cellar-javascript", "node"),
 }
 
 ROUTING_SUITES = ("routing-range-repairs", "routing-authority", "routing-endpoint", "routing-advice", "routing-boot", "routing-removed", "routing-read-cohorts")
@@ -1717,7 +1726,7 @@ def main():
                                      + limitations)
         elif docker_suite:
             record["planned_configurations"] = dict.fromkeys(cases, 4)
-        elif args.suite == "binding-capacity":
+        elif args.suite in ("binding-capacity", "javascript-dependent-typed-rpc-s3"):
             record["planned_configurations"] = dict.fromkeys(cases, 1)
             record["limitations"] = limitations
         bucket = remote["owner"] + "-cg-" + secrets.token_hex(4)
@@ -1963,7 +1972,7 @@ def main():
                                                1 if args.suite in (
                                                    "binding-capacity", "binding-settlement-diagnostic",
                                                    "managed-shutdown-retirement", "python-dependent-typed-rpc",
-                                                   "javascript-dependent-typed-rpc",
+                                                   "javascript-dependent-typed-rpc", "javascript-dependent-typed-rpc-s3",
                                                    "python-named-service-cancellation",
                                                    "javascript-named-service-cancellation",
                                                    "python-cron-leader", "python-alarm-leader",

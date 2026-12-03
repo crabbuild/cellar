@@ -165,7 +165,7 @@ class SqlCampaignTests(unittest.TestCase):
                                  1 if suite in (
                                      "binding-capacity", "binding-settlement-diagnostic",
                                      "managed-shutdown-retirement", "python-dependent-typed-rpc",
-                                     "javascript-dependent-typed-rpc",
+                                     "javascript-dependent-typed-rpc", "javascript-dependent-typed-rpc-s3",
                                      "python-named-service-cancellation",
                                      "javascript-named-service-cancellation",
                                      "python-cron-leader", "python-alarm-leader",
@@ -696,6 +696,16 @@ class LanguageBindingCampaignTests(unittest.TestCase):
             "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt",
         ))
         self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.campaign(suite=suite)
+
+    def test_dependent_rpc_s3_profile_selects_axum_node_only(self):
+        suite = "javascript-dependent-typed-rpc-s3"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_typed_rpc")
+        self.assertEqual(cases, (
+            "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3",
+        ))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "node"))
         self.campaign(suite=suite)
 
 
