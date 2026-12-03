@@ -695,15 +695,30 @@ read then verifies the callback's completion marker and the other cell's
 deleted alarm. The hosted materialized Quorum test passed with owned RustFS
 and the development store on host `004aacbdc`.
 
+#### Packaged storage retry batches
+
+With the [Docker runner](primitive-runner.md#components), select
+`--entry javascript-cell-storage --scenario retry` and use
+`--node-storage-retry` or `--v8-storage-retry`. For CPython use
+`--entry python-cell-storage --scenario retry --python-storage-retry`.
+Each selection covers all 16 supported profiles across namespace modes,
+image forms, durability minima and occupancies. Repeat `--only` for a
+subset. The runner stages the selected runtime package once and keeps a
+separate report and private state for each execution. It checks that the
+lab has no live runner containers between profiles. Use distinct report
+roots for Node and V8, which share the JavaScript inventory rows.
+
 #### Exact guest named Fetch retry
 
 Select `--guest-named-retry Node`, `V8` or `CPython` with
-`--platform docker`. Use `javascript-named-cell-bindings-retry-umq1` for
-Node or V8 and `python-named-cell-bindings-retry-umq1` for CPython. Build
-the pinned runtime image with `QUALIFICATION_SQL_REPLY_LOSS=1`, the same
-compile gate as the SQL child probe. The two case 9 rows use unmanaged
-materialized Quorum and one cell per group. Both use the existing guest
-application and its public named Fetch SDK.
+`--platform docker`. For Node and V8 the execution names start with
+`javascript-named-cell-bindings-retry-`. For CPython use
+`python-named-cell-bindings-retry-`. Append `umq1`, `umq2`, `ueq1` or `ueq2`
+for the materialized and extent-backed unmanaged Quorum profiles with one
+or two cells per group. Repeat `--only` to run selected profiles serially
+with one staged package. Build the pinned runtime image with
+`QUALIFICATION_SQL_REPLY_LOSS=1`, the same compile gate as the SQL child
+probe. Both features exercise the public named Fetch SDK.
 
 The driver holds the source and target on distinct leaders. It drops one
 committed authenticated child reply for buffered Fetch and one for finite
@@ -714,11 +729,14 @@ both original receipts after a later write. Changed input under either
 identity must return `CommandConflict`. The independent verifier requires
 one loss and recovery per symbol, three distinct voter roles, the same
 source lane and terms across both calls, and the final peer state.
-Node passed both cuts on three Docker voters and RustFS at `a3f603f2b`.
+The two-cell driver verifies distinct public writes in the additional source
+and peer cells after both cuts. It checks the original groups and occupancy on
+all three voters before and after the cuts. Node passed both cuts at the
+one-cell materialized profile on Docker and RustFS at `a3f603f2b`.
 The 19.9-second attempt joined all three voters with exit zero. The
 source-pinned independent verifier checked two ledger records, two groups
-and four fault events for the one JavaScript inventory cell. The CPython
-runtime rerun remains due.
+and four fault events for that JavaScript inventory cell. CPython and the
+additional image and occupancy combinations remain due.
 
 #### Exact guest SQL retry
 

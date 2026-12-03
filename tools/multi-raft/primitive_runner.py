@@ -35,7 +35,7 @@ import time
 
 import primitive_coverage as coverage
 from primitive_docker import (
-    GUEST_FEATURES, Colima, Docker, allocate_guest_run, preflight, read_python_package,
+    GUEST_FEATURES, LABEL, Colima, Docker, allocate_guest_run, preflight, read_python_package,
     read_v8_package, stage_image,
 )
 from primitive_lab import Development, RunnerError, redact, require, write_json
@@ -297,7 +297,7 @@ def guest_named_retry(execution, runtime):
             and deployment["feature"] == GUEST_FEATURES[runtime] and len(cells) == 1
             and coverage.guest_named_child_retry_profile(entry, execution["scenario"], cells[0]["configuration"])
             and coverage.same_config(deployment, {key: cells[0]["configuration"][key] for key in SHARED}),
-            f"The {runtime} named retry driver needs the exact unmanaged materialized Quorum SDK named-cell retry cell")
+            f"The {runtime} named retry driver needs an unmanaged Quorum SDK named-cell retry cell")
     return {**execution, "guest_named_retry": runtime}
 
 
@@ -722,15 +722,15 @@ def main():
                         help="select the packaged runtime for the SQL child reply or named retry probe")
     retry = parser.add_mutually_exclusive_group()
     retry.add_argument("--node-storage-retry", action="store_const", const="Node", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one supported Node storage retry cell")
+                       help="run: use the compiled driver for selected Node storage retry profiles")
     retry.add_argument("--v8-storage-retry", action="store_const", const="V8", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one supported V8 storage retry cell")
+                       help="run: use the compiled driver for selected V8 storage retry profiles")
     retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one supported CPython storage retry cell")
+                       help="run: use the compiled driver for selected CPython storage retry profiles")
     retry.add_argument("--guest-sql-retry", choices=GUEST_FEATURES,
                        help="run: exercise one exact packaged SQL retry cell with child reply loss")
     retry.add_argument("--guest-named-retry", choices=GUEST_FEATURES,
-                       help="run: exercise one exact packaged named Fetch retry cell with child reply loss")
+                       help="run: exercise selected packaged named Fetch profiles with exact child reply loss")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
@@ -786,19 +786,18 @@ def main():
         require(executions, "No planned execution selected")
         runtime = args.runtime or STORAGE_OPTIONS.get(args.probe) or GUEST_SQL_OPTIONS.get(args.probe)
         guest_sql = sql_child_reply or args.probe in GUEST_SQL_OPTIONS
+        guest_batch = args.guest_retry_runtime is not None or args.guest_named_retry is not None
         compiled_guest = any((args.guest_retry_runtime, args.guest_sql_retry, args.guest_named_retry, guest_sql, guest_named))
         if args.guest_retry_runtime is not None:
-            require(len(executions) == 1, "The compiled storage retry driver requires one execution selected by --only")
             runtime = args.guest_retry_runtime
-            executions = [guest_storage_retry(executions[0], runtime)]
+            executions = [guest_storage_retry(execution, runtime) for execution in executions]
         if args.guest_sql_retry is not None:
             require(len(executions) == 1, "The compiled guest SQL retry driver requires one execution selected by --only")
             runtime = args.guest_sql_retry
             executions = [guest_sql_retry(executions[0], runtime)]
         if args.guest_named_retry is not None:
-            require(len(executions) == 1, "The compiled guest named retry driver requires one execution selected by --only")
             runtime = args.guest_named_retry
-            executions = [guest_named_retry(executions[0], runtime)]
+            executions = [guest_named_retry(execution, runtime) for execution in executions]
         if args.probe is not None:
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
@@ -860,7 +859,10 @@ def main():
                 return Development(private / ident, staged, args.rustfs, planned["deployment"]["namespace"],
                                    deployment, args.voter_log)
         failed = 0
-        for planned in executions:
+        for index, planned in enumerate(executions):
+            if guest_batch and index:
+                require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"),
+                        "A previous execution left guest containers running")
             ident = execution_id(report, planned["name"], private)
             selected = platform(planned, ident)
             selected.ident = ident

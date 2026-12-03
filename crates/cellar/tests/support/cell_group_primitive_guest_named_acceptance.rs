@@ -81,9 +81,9 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
             && config.path == "sdk"
             && config.provider == "none"
             && config.namespace == "unmanaged"
-            && config.image == "materialized"
+            && matches!(config.image.as_str(), "materialized" | "extents")
             && config.minimum == "quorum"
-            && config.occupancy == 1,
+            && matches!(config.occupancy, 1 | 2),
         "unsupported guest named acceptance profile"
     );
     let mut slots = execution.plan().slots.clone();
@@ -141,8 +141,24 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
     )
     .await?;
 
+    let additional_cells = [("/cells/two", 7, 1), ("/peer-cells/two", 9, 2)];
+    if config.occupancy == 2 {
+        for (path, delta, slot) in additional_cells {
+            read_reply(
+                client
+                    .post(public(slot, path))
+                    .json(&json!({"id":"neighbor","delta":delta}))
+                    .send()
+                    .await?,
+                StatusCode::OK,
+                &json!({"count":delta,"writes":1}),
+            )
+            .await?;
+        }
+    }
     let probe = Probe::new(&client, &slots, token);
     let owners = probe.separate_owners().await?;
+    let original_groups = observe_rf3(&client, &slots, token, config).await?;
     let mut recovered = Vec::with_capacity(ROUNDS.len());
     for (index, (round, symbol)) in ROUNDS.into_iter().zip(symbols).enumerate() {
         let sequence = index as u64 + 1;
@@ -245,11 +261,25 @@ pub(crate) async fn run(mut execution: evidence::Execution) -> Result<()> {
         &expected_state,
     )
     .await?;
+    if config.occupancy == 2 {
+        for (path, delta, _) in additional_cells {
+            read_reply(
+                client.get(public(observer, path)).send().await?,
+                StatusCode::OK,
+                &json!({"count":delta,"writes":1}),
+            )
+            .await?;
+        }
+    }
     ensure!(
         probe.owners(true).await? == owners,
         "the observed group ownership changed before receipt readback completed"
     );
     let groups = observe_rf3(&client, &slots, token, config).await?;
+    ensure!(
+        groups == original_groups,
+        "the observed RF3 histories or occupancy changed across the two named child cuts"
+    );
     let voters: Vec<_> = slots.iter().map(|slot| slot.process.as_str()).collect();
     let ledger = &mut execution.cells_mut()[0];
     for group in groups {

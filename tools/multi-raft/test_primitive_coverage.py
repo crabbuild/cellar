@@ -255,6 +255,42 @@ class GuestNamedChildRetryTests(unittest.TestCase):
         coverage.check_guest_named_child_retry({"records": records}, observation,
                                                {"id": self.entry}, "retry", self.config)
 
+    def test_verifies_the_unmanaged_quorum_profiles_for_both_features(self):
+        profiles = itertools.product(("javascript", "python"), ("materialized", "extents"), (1, 2))
+        for feature, image, occupancy in profiles:
+            entry = f"{feature}-named-cell-bindings"
+            with self.subTest(feature=feature, image=image, occupancy=occupancy):
+                config = {**self.config, "feature": feature, "image": image, "occupancy": occupancy}
+                self.assertTrue(coverage.guest_named_child_retry_profile(entry, "retry", config))
+                observation = copy.deepcopy(self.observation)
+                observation["configuration"] = config
+                for group in observation["groups"]:
+                    group["cells"] = occupancy
+                observation["events"], records = guest_named_child_rows(entry, self.processes)
+                coverage.check_observations(
+                    observation, config, self.binaries, self.revision, self.case,
+                    {"commit-reply-lost", "same-id-reconciled"}, guest_named_child=True,
+                )
+                coverage.check_guest_named_child_retry({"records": records}, observation,
+                                                       {"id": entry}, "retry", config)
+                observation["groups"][1]["cells"] = 3 - occupancy
+                with self.assertRaisesRegex(coverage.CoverageError, "RF3 group/occupancy proof"):
+                    coverage.check_observations(
+                        observation, config, self.binaries, self.revision, self.case,
+                        {"commit-reply-lost", "same-id-reconciled"}, guest_named_child=True,
+                    )
+
+    def test_keeps_other_named_and_sql_profiles_outside_the_child_verifier(self):
+        profile = {**self.config, "image": "extents", "occupancy": 2}
+        for change in ({"namespace": "managed"}, {"minimum": "s3"}, {"path": "native"},
+                       {"feature": "python"}, {"occupancy": True}):
+            with self.subTest(change=change):
+                self.assertFalse(coverage.guest_named_child_retry_profile(self.entry, "retry", {**profile, **change}))
+        self.assertFalse(coverage.guest_named_child_retry_profile(self.entry, "leader", profile))
+        sql_entry = "javascript-sql-binding"
+        self.assertTrue(coverage.guest_sql_child_retry_profile(sql_entry, "retry", self.config))
+        self.assertFalse(coverage.guest_sql_child_retry_profile(sql_entry, "retry", profile))
+
     def test_requires_both_independently_observed_receipts(self):
         self.check(self.observation, self.records)
         for change in ("missing", "reordered", "wrong-symbol", "wrong-hash", "wrong-observer", "wrong-term",

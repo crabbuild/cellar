@@ -842,13 +842,20 @@ store. Pagination preserved prefix, cursor and metadata without advancing
 the Raft group. Get and list refused independently during missing archive
 coverage and lost quorum. The extent S3 clock rerun remains due.
 
+The traced extent S3 repeat at `a3f603f2b` stopped at the earlier absent
+readbacks. The coordinated rewind left 570 ms before the first original
+expiry. The public readbacks returned absence in 793 ms, and the final
+sample was 223 ms beyond that expiry. The original rewind bound refused the
+evidence before rearm. A repeat at `b8f0e90a9` is queued with the bounded list
+change and the same clock bounds.
+
 The positive TTL drill runs the three setup writes, absent readbacks and
 rearm writes concurrently within their respective phases. The original
 owner's post-commit clock and the public list's rounded expiration both bound
 the wait for idle expiry. The successor samples its wall and monotonic clocks
-before and after the entire batch of concurrent absent readbacks. For the rewind it
-targets 2,500 ms before the earliest recorded original deadline. If expiry
-recovery arrives too late and would require a step greater than 5,500 ms,
+before and after the entire batch of concurrent absent readbacks. The rewind
+targets 2,500 ms before the earliest recorded original deadline and caps the
+step at 5,500 ms. If the capped step would leave no time before that deadline,
 the test refuses before changing those clocks. The runner keeps the production
 node lease configuration and the original request and enrollment deadlines.
 The readback still has to finish before the captured expiry. A separate

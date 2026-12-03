@@ -116,10 +116,10 @@ pub(super) struct Evidence {
     matching_positive_receipts: u64,
 }
 
-pub(super) fn supported(config: &Config) -> bool {
+pub(super) fn supported(config: &Config, named_binding: bool) -> bool {
     config.mode == Mode::Unmanaged
         && config.target == Target::Sql
-        && config.image == "materialized"
+        && (config.image == "materialized" || (named_binding && config.image == "extents"))
         && config.minimum == "quorum"
         && config.voters.len() == INITIAL_VOTERS
         && config.admin.is_none()

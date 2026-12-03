@@ -553,6 +553,67 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual({key: deployment[key] for key in runner.SHARED}, plan["deployment"])
             self.assertEqual(selected, expected)
 
+    def test_guest_storage_retry_reuses_one_package_for_serial_profiles(self):
+        for runtime, option, live in (("Node", "node", False), ("V8", "v8", False),
+                                      ("CPython", "python", False), ("Node", "node", True)):
+            with self.subTest(runtime=runtime, live=live), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                feature = docker.GUEST_FEATURES[runtime]
+                entry = f"{feature}-cell-storage"
+                plans = runner.plan(self.inventory, [entry], ["retry"])
+                self.assertEqual(len(plans), 16)
+                argv = ["primitive_runner.py", "run", "--platform", "docker",
+                        "--entry", entry, "--scenario", "retry", f"--{option}-storage-retry",
+                        "--image", "sha256:" + "1" * 64, "--colima-profile", "lab",
+                        "--colima-home", str(root), "--report", str(root / "report"),
+                        "--private", str(root / "private")]
+                digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+                attempts = [{"passed": False}] + [{"passed": True}] * (len(plans) - 1)
+                with (patch("sys.argv", argv), patch("sys.stdout"), patch("sys.stderr") as stderr,
+                      patch.object(runner, "source_revision", return_value=("a" * 40, False)),
+                      patch.object(runner, "source_manifest", return_value={}),
+                      patch.object(runner, "Colima") as colima,
+                      patch.object(runner, "allocate_guest_run", return_value="/guest"),
+                      patch.object(runner, "preflight", return_value=digests) as preflight,
+                      patch.object(runner, "stage_verified_guest",
+                                   return_value=({"sha256": digests["application"]}, {})) as package,
+                      patch.object(runner, "stage_image", return_value=digests) as binaries,
+                      patch.object(runner, "Docker") as docker_lab,
+                      patch.object(runner, "run_execution", side_effect=attempts) as run):
+                    colima.return_value.docker.return_value = "unjoined-voter" if live else ""
+                    self.assertEqual(runner.main(), 1)
+                preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
+                                                  voter_slots=3, feature=feature, runtime=runtime,
+                                                  guest_storage_retry=True, sql_child_reply=False)
+                package.assert_called_once()
+                binaries.assert_called_once()
+                visited = plans[:1] if live else plans
+                self.assertEqual([call.args[2] for call in run.call_args_list],
+                                 [{**plan, "guest_storage_retry": runtime} for plan in visited])
+                self.assertEqual([call.args[6] for call in docker_lab.call_args_list],
+                                 [f"{plan['name']}-1" for plan in visited])
+                self.assertEqual(colima.return_value.docker.call_args_list,
+                                 [mock.call("ps", "-q", "--filter", f"label={docker.LABEL}")]
+                                 * (1 if live else len(plans) - 1))
+                if live:
+                    self.assertIn("previous execution left guest containers running", str(stderr.write.call_args_list))
+
+    def test_guest_storage_retry_refuses_mixed_plans_before_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "report"
+            argv = ["primitive_runner.py", "run", "--platform", "docker", "--node-storage-retry",
+                    "--entry", "javascript-cell-storage", "--entry", "javascript-sql-binding",
+                    "--scenario", "retry", "--report", str(report), "--private", str(root / "private")]
+            with (patch("sys.argv", argv), patch("sys.stderr") as stderr,
+                  patch.object(runner, "Colima") as colima,
+                  patch.object(runner, "stage_verified_guest") as package):
+                self.assertEqual(runner.main(), 1)
+            colima.assert_not_called()
+            package.assert_not_called()
+            self.assertFalse(report.exists())
+            self.assertIn("exact SDK storage cell", str(stderr.write.call_args_list))
+
     def test_guest_sql_selects_one_exact_plan_without_acceptance(self):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-sql-binding"
@@ -581,24 +642,29 @@ class PlanningTests(unittest.TestCase):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-{entry_suffix}"
             plans = runner.plan(self.inventory, [entry], ["retry"])
-            allowed = next(plan for plan in plans if plan["name"] == f"{entry}-retry-umq1")
+            allowed = [plan for plan in plans if plan["name"] == f"{entry}-retry-umq1"
+                       or (binding == "named" and plan["deployment"]["namespace"] == "unmanaged"
+                           and plan["deployment"]["minimum"] == "quorum")]
+            self.assertEqual(len(allowed), 4 if binding == "named" else 1)
             for plan in plans:
                 with self.subTest(runtime=runtime, plan=plan["name"]):
-                    if plan == allowed:
+                    if plan in allowed:
                         compiled = select(plan, runtime)
-                        self.assertEqual(compiled, {**allowed, plan_key: runtime})
+                        self.assertEqual(compiled, {**plan, plan_key: runtime})
                         self.assertTrue(runner.voter_deployment(compiled)[f"guest_{binding}_binding"])
                         self.assertNotIn("diagnostic", compiled)
                     else:
-                        with self.assertRaisesRegex(lab.RunnerError, "exact unmanaged materialized Quorum"):
+                        with self.assertRaisesRegex(lab.RunnerError, "unmanaged.*Quorum"):
                             select(plan, runtime)
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 report = root / "report"
                 argv = ["primitive_runner.py", "run", "--platform", "docker", "--entry", entry,
-                        "--scenario", "retry", "--only", allowed["name"], f"--guest-{binding}-retry", runtime,
+                        "--scenario", "retry", f"--guest-{binding}-retry", runtime,
                         "--image", "sha256:" + "1" * 64, "--colima-profile", "lab", "--colima-home", str(root),
                         "--report", str(report), "--private", str(root / "private")]
+                for profile in allowed:
+                    argv.extend(("--only", profile["name"]))
                 digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
                 with (patch("sys.argv", argv), patch("sys.stdout"),
                       patch.object(runner, "source_revision", return_value=("a" * 40, False)),
@@ -608,12 +674,14 @@ class PlanningTests(unittest.TestCase):
                       patch.object(runner, "stage_verified_guest", return_value=({"sha256": digests["application"]}, {})),
                       patch.object(runner, "stage_image", return_value=digests) as stage,
                       patch.object(runner, "Docker"), patch.object(runner, "run_execution", return_value={"passed": True}) as run):
+                    colima.return_value.docker.return_value = ""
                     self.assertEqual(runner.main(), 0)
                 preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
                                                   voter_slots=3, feature=feature, runtime=runtime,
                                                   guest_storage_retry=True, sql_child_reply=True)
                 self.assertTrue(stage.call_args.kwargs["guest_storage_retry"])
-                self.assertEqual(run.call_args.args[2], {**allowed, plan_key: runtime})
+                self.assertEqual([call.args[2] for call in run.call_args_list],
+                                 [{**plan, plan_key: runtime} for plan in allowed])
 
     def test_guest_sql_retry_evidence_requires_independent_verification_and_joined_voters(self):
         self.assert_guest_binding_retry_evidence("javascript-sql-binding", runner.guest_sql_retry)

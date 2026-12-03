@@ -614,7 +614,15 @@ def guest_sql_child_retry_profile(entry, scenario, config):
 
 
 def guest_named_child_retry_profile(entry, scenario, config):
-    return entry in GUEST_NAMED_SYMBOLS and guest_binding_retry_profile(entry, scenario, config)
+    image = config.get("image")
+    occupancy = config.get("occupancy")
+    return (entry in GUEST_NAMED_SYMBOLS and scenario == "retry"
+            and image in ("materialized", "extents") and occupancy in (1, 2)
+            and same_config(config, {
+                "backend": "cell-group-raft", "feature": entry.split("-", 1)[0], "image": image,
+                "minimum": "quorum", "namespace": "unmanaged", "occupancy": occupancy,
+                "path": "sdk", "provider": "none",
+            }))
 
 
 def check_observations(observation, config, binaries, revision, case, faults, development=False, *,

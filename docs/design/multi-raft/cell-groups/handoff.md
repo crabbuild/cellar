@@ -36,9 +36,11 @@ in their existing plans. Keep the closeout changes together in
    child-reply-loss cut on independent Docker voters and RustFS at
    `df736fd19`. Each run verified one ledger record across two groups.
    The CPython variant is still due. The case 9 driver now stages the
-   separate exact buffered and finite-stream named Fetch cuts on two inventory
-   rows. At `a3f603f2b`, Node passed both cuts on independent Docker
-   voters and RustFS. The CPython run is still due. Reuse the
+   separate exact buffered and finite-stream named Fetch cuts on four
+   unmanaged Quorum deployments per feature. At `a3f603f2b`, Node passed
+   both cuts on independent Docker voters and RustFS at materialized
+   Quorum with one cell per group. The CPython and additional profile runs
+   are still due. Reuse the
    existing runtime lifecycle evidence and track the remaining scenarios in
    the 1,184-cell inventory.
 
