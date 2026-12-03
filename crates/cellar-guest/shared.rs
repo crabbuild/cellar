@@ -203,19 +203,13 @@ pub fn registry<'a>(
 
 /// Whether a shared cell must refuse a guest operation before any effect.
 ///
-/// The Workers profile needs Fleet lifetimes and `wait_until`; containers and
-/// sandboxes have no shared-group design; an early response head cannot leave
-/// before the command's receipt. Refusals use [`crate::failure::SharedRefusal`].
+/// The Workers profile needs Fleet lifetimes and `wait_until`. The shared
+/// fetch command drains a finite response into its receipt. Waiting for the
+/// client to close or upgrading a raw response still needs a live transport.
+/// Refusals use [`crate::failure::SharedRefusal`].
 pub fn refuses(operation: &str) -> bool {
     operation.starts_with("workers.")
         || operation.starts_with("container.")
         || operation.starts_with("sandbox.")
-        || matches!(
-            operation,
-            "response.start"
-                | "response.write"
-                | "response.finish"
-                | "response.closed"
-                | "response.upgrade"
-        )
+        || matches!(operation, "response.closed" | "response.upgrade")
 }

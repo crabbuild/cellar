@@ -116,11 +116,10 @@ var CellarApp = {
           await ctx.storage.apply({alarm_at_ms: (await ctx.now()) + 100});
           return reply(ctx, {armed: true});
         }
-        if (route === "POST /stream") {
-          // A shared cell answers through its command receipt, so an early
-          // response head refuses before any effect.
+        if (route === "POST /stream-closed") {
+          // The response receipt has no live downstream connection to await.
           try {
-            await ctx._call("response.start", {status: 200, headers: [], body: ""});
+            await ctx._call("response.closed");
             return reply(ctx, {code: null});
           } catch (error) {
             return reply(ctx, {code: error.code, outcome: error.outcome});

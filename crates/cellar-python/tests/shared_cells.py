@@ -68,11 +68,10 @@ class Counter:
         if route == "POST /alarm":
             await ctx.storage.apply(alarm_at_ms=await ctx.now_ms() + 100)
             return Response.json({"armed": True})
-        if route == "POST /stream":
-            # A shared cell answers through its command receipt, so an early
-            # response head refuses before any effect.
+        if route == "POST /stream-closed":
+            # The response receipt has no live downstream connection to await.
             try:
-                await ctx._call("response.start", status=200, headers=[], body="")
+                await ctx._call("response.closed")
                 return Response.json({"code": None})
             except SDKError as error:
                 return Response.json({"code": error.code, "outcome": error.outcome})

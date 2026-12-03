@@ -71,7 +71,7 @@ pub async fn exercise(cluster: &Cluster) -> Result<()> {
         state == json!({"count": 3, "alarms": 0, "initialized": true}),
         "state before the move: {state}"
     );
-    let refused = post(&cluster.urls[2], "/stream").await?;
+    let refused = post(&cluster.urls[2], "/stream-closed").await?;
     ensure!(
         refused == json!({"code": "UnsupportedCapability", "outcome": "not_committed"}),
         "typed refusal: {refused}"

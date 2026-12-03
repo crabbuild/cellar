@@ -272,7 +272,7 @@ fn shared_cells_refuse_operations_without_a_shared_owner() {
         "workers.callback.begin",
         "container.start",
         "sandbox.get",
-        "response.start",
+        "response.closed",
         "response.upgrade",
     ] {
         assert!(refuses(operation), "{operation}");
@@ -281,8 +281,13 @@ fn shared_cells_refuse_operations_without_a_shared_owner() {
         "storage.apply",
         "websocket.accept",
         "cell.fetch",
+        "cell.fetch_stream",
         "http.fetch_stream",
+        "response.start",
+        "response.write",
+        "response.finish",
         "response.read",
+        "response.cancel",
     ] {
         assert!(!refuses(operation), "{operation}");
     }
