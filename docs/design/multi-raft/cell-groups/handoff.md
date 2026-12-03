@@ -366,8 +366,11 @@ JavaScript and 592 Python cells.
    `Context.sql("DB").query` against a separate reserved SQL group.
    A real dropped success response is followed by independent readback,
    a later write, replay of the original application key and rejection of
-   changed input. Node and V8 each passed with three independent local
-   voters and RustFS. CPython passed metadata and its SDK-and-SQLite control.
+   changed input. Node, V8 and inventory-bound CPython 3.14.6 each passed
+   with three independent local voters and owned RustFS. All three CPython
+   voters joined shutdown. The CPython run used the standard runner startup
+   allowance after a shorter local diagnostic allowance expired on the third
+   voter. The SQL probe finished in 4.88 seconds on host `004aacbdc`.
    The retry proof covers the application key. The formal SQL retry cell
    also needs the framework child's command identity.
 
