@@ -470,10 +470,19 @@ pub(super) async fn probe_lease_expiry(case: &str) -> Result<()> {
         tokio::join!(lab.action(Action::Resume, owner.index as u64), submitted);
     resumed?;
     match response {
-        Ok((status, reply)) => ensure!(
-            status == 503 && reply["ambiguous"] == false,
-            "the expired voter did not refuse the command: {status} {reply}"
-        ),
+        Ok((status, reply)) => {
+            let refused = status == 503 && reply["ambiguous"] == false;
+            // The request can reach the dispatcher as fencing closes it.
+            // Treat that reply as unknown until the joined host outcome and
+            // surviving quorum independently establish what happened.
+            let closed = status == 504
+                && reply["ambiguous"] == true
+                && reply["failure"] == "Runtime(Closed)";
+            ensure!(
+                refused || closed,
+                "the expired voter returned an unexpected outcome: {status} {reply}"
+            );
+        }
         Err(error) => ensure!(
             error.downcast_ref::<reqwest::Error>().is_some(),
             "unexpected error submitting to the expired voter: {error:#}"

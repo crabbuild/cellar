@@ -829,7 +829,12 @@ no acceptance marker. At `647a36fae` the probe stopped during setup with zero
 cells in the KV group. It had enrolled the probe group before asking both
 groups to report the target occupancy. At `58b430632` it uses the ordinary
 KV preparation to enroll both groups before selecting the owner. The corrected
-physical run remains due.
+run reached suspension and resume at `58b430632`. The original container
+reported a joined `NodeLeaseExpired` shutdown. Its in-flight request returned
+HTTP 504 with an ambiguous `Runtime(Closed)`, and the probe stopped before
+the surviving-quorum readbacks. The probe now accepts that exact reply as
+unknown and still requires the independent shutdown and surviving-quorum
+checks before reporting a pass.
 
 Both extent/S3 clock attempts at `647a36fae` reached the coordinated rewind.
 The first failed when the Native HTTP read reached SQLite and exhausted its
