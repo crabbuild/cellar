@@ -61,8 +61,10 @@ JavaScript and 592 Python cells.
    existing receipt allowance. An unrelated maintenance write must preserve
    the remaining placeholders or roll back. Capped controls exercised two
    interleaved intents, an unrelated binary result and a refused stale
-   transition. Initial destination preparation and ordinary business results
-   still need space. Vacant target seals, WAL capture ceilings and
+   transition. All 73 focused receipt, capacity and effect tests passed.
+   Cellar and its downstream admin crate passed metadata checks on `3520d2ebb`.
+   Initial destination preparation and ordinary business results still
+   need space. Vacant target seals, WAL capture ceilings and
    independent owner-loss evidence remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
@@ -102,7 +104,9 @@ JavaScript and 592 Python cells.
    three 4 MiB directory caches left too little of the 16 MiB namespace
    bank for binding recovery. Three 3 MiB directory caches fit that same
    bank. The corrected fixture passed cold node-0 activation in 467 ms of
-   the original three seconds. The corrected S3 fixture still needs a run.
+   the original three seconds. The corrected S3 fixture with locally owned
+   RustFS and the same pinned host passed in 1,049 ms. Independent voter
+   recovery and the full EventStream workload remain due.
 3. Use the Docker bridge and independent voter kill driver from #306 to
    exercise leased port owner loss and invocation relay revocation across a
    term change. The driver now stages only the voter executable for these
@@ -193,8 +197,10 @@ JavaScript and 592 Python cells.
    The isolated Node extent/S3 run on that host returned the public send
    in 3.699 seconds, acknowledged one delivery attempt, drained both queues
    and observed the same single SQL delivery on two public reads. It used
-   the development store. Pinned independent voters with real RustFS remain
-   due.
+   the development store. Both named Node and V8 isolation tests passed on
+   that host and store. The V8 public enqueue returned in 1,574 ms, drained
+   the broker and DLQ, and confirmed one delivery on both public reads.
+   Pinned independent voters with real RustFS remain due.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

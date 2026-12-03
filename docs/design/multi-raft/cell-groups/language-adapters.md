@@ -652,8 +652,8 @@ occurrence through native ingress.
 `javascript_shared_queue_isolated_extents_s3` select the Queue round with
 extent images and an S3 minimum. They use the public guest Queue binding and
 verify forwarded delivery through two public SQL reads, terminal broker
-settlement and an empty dead-letter queue. The Node probe passed on the
-`004aacbdc` host with the development object store. The V8 test compiled.
+settlement and an empty dead-letter queue. Both probes passed on the
+`004aacbdc` host with the development object store.
 Independent RustFS runs for both guests and the compound bindings run remain
 due.
 
