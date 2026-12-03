@@ -7,7 +7,7 @@ use super::{call, client_id, listing, observe, outcome, record, value, Command, 
 use crate::{
     evidence::{KvTtlReadback, OutcomeKind, Plan, Platform},
     primitive_driver::{Deployment, Faults, Path, Record, Slot},
-    primitive_lab::{observe_clock, shift_clock, Action, Lab},
+    primitive_lab::{observe_clock, shift_clock, shift_voter_clocks, Action, Lab},
     primitive_leader::{select_leader, settled, view},
 };
 use anyhow::{ensure, Context as _, Result};
@@ -282,11 +282,21 @@ pub(super) async fn exercise(
 
     // Read before the old TTL can filter anything. A stored row would reappear.
     let rewind_ms = rewind_offset(200, expired_at, first_expiry)?;
-    for (slot, previous) in [(successor, 200), (old, 120), (follower, 0)] {
-        shift_clock(deployment, &mut lab, faults, slot, previous, rewind_ms).await?;
-    }
+    shift_voter_clocks(
+        deployment,
+        &mut lab,
+        faults,
+        [(successor, 200), (old, 120), (follower, 0)],
+        rewind_ms,
+    )
+    .await?;
     // One pair of samples bounds all of the concurrent public requests.
     let before_read = observe_clock(deployment, successor).await?;
+    ensure!(
+        before_read.wall_ms < first_expiry,
+        "clock installation missed the rewind window: before={} earliest_expiry={first_expiry}",
+        before_read.wall_ms
+    );
     let absent = try_join_all(
         keys.iter()
             .map(|key| key.read_expired(deployment, successor)),
@@ -294,7 +304,7 @@ pub(super) async fn exercise(
     .await?;
     let after_read = observe_clock(deployment, successor).await?;
     ensure!(
-        before_read.wall_ms < first_expiry && after_read.wall_ms < first_expiry,
+        after_read.wall_ms < first_expiry,
         "absent readbacks missed the rewind window: before={} after={} earliest_expiry={first_expiry}",
         before_read.wall_ms,
         after_read.wall_ms
@@ -342,9 +352,18 @@ pub(super) async fn exercise(
     }
     let now = observe_clock(deployment, successor).await?.wall_ms;
     let forward_ms = rewind_ms + (last_expiry + 1_000 - now).max(1_000);
-    for slot in [old, successor, follower] {
-        shift_clock(deployment, &mut lab, faults, slot, rewind_ms, forward_ms).await?;
-    }
+    shift_voter_clocks(
+        deployment,
+        &mut lab,
+        faults,
+        [
+            (successor, rewind_ms),
+            (old, rewind_ms),
+            (follower, rewind_ms),
+        ],
+        forward_ms,
+    )
+    .await?;
     let crossed = view(deployment, successor.index, GROUP).await?;
     ensure!(
         crossed.member == elected.member

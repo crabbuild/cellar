@@ -572,11 +572,79 @@ done''', timeout=20)
     def control_error(self, error):
         return redact(str(error), self.secret_values())
 
+    def clock_offset_voters(self, process, offset):
+        """Retime the original three voters in one guest operation."""
+        voters = self.voters[:INITIAL_VOTERS]
+        require(len(voters) == INITIAL_VOTERS and process in {voter["container"] for voter in voters},
+                "A coordinated clock action requires the original voters")
+        containers, directories = [], []
+        for slot, voter in enumerate(voters):
+            container = voter["container"]
+            clock = voter.get("clock_directory")
+            require(voter["slot"] == slot and voter["plan"]["id"] == container
+                    and re.fullmatch(r"[0-9a-f]{64}", container) and clock is not None,
+                    f"Slot {slot} has no planned clock control")
+            containers.append(container)
+            directories.append(clock)
+        require(len(set(containers)) == len(set(directories)) == INITIAL_VOTERS,
+                "Clock voters must have distinct containers and clock files")
+        require(len(self.clock_events) + INITIAL_VOTERS <= 256, "Clock action budget exhausted")
+        rows = self.lab.docker(
+            "inspect", "--type", "container", "--format", "{{.Id}} {{.State.Status}} {{json .Config.Labels}}",
+            *containers, timeout=15).splitlines()
+        require(len(rows) == len(containers), "Clock voter inspection is incomplete")
+        for slot, (expected, row) in enumerate(zip(containers, rows)):
+            container, state, raw_labels = row.split(" ", 2)
+            labels = json.loads(raw_labels)
+            owned = {LABEL: self.ident, ROLE: "voter", SLOT: str(slot)}
+            require(container == expected and state == "running" and isinstance(labels, dict)
+                    and all(labels.get(key) == value for key, value in owned.items()),
+                    f"Slot {slot} is not an owned running voter")
+        # Stage and validate every file before replacing any live offset.
+        # Each rename is atomic for that voter. An I/O error during replacement
+        # fails the action without claiming success or issuing another write.
+        paths = " ".join(shlex.quote(directory) for directory in directories)
+        observed = self.lab.run(f'''set -eu
+set -- {paths}
+for clock do
+    [ ! -e "$clock/offset.batch" ] && [ ! -L "$clock/offset.batch" ] || exit 1
+    old=$(cat "$clock/offset-ms")
+    [ "$old" -ge -86400000 ] && [ "$old" -le 86400000 ] || exit 1
+    printf '%s\n' "$old"
+done
+cleanup() {{
+    for clock do rm -f -- "$clock/offset.batch"; done
+}}
+trap 'cleanup "$@"' EXIT
+for clock do
+    (set -C; printf '%s\n' {offset} > "$clock/offset.batch")
+    chmod 444 "$clock/offset.batch"
+done
+for clock do mv -f -- "$clock/offset.batch" "$clock/offset-ms"; done
+for clock do cat "$clock/offset-ms"; done
+''', timeout=15).splitlines()
+        require(len(observed) == 2 * INITIAL_VOTERS
+                and all(value == str(offset) for value in observed[INITIAL_VOTERS:]),
+                "Voter clock offsets did not confirm")
+        confirmed = time.time_ns()
+        for container, before in zip(containers, observed[:INITIAL_VOTERS]):
+            self.record_clock_offset(container, clock_offset(int(before)), offset, confirmed)
+        return {"process": process, "offset_ms": offset}
+
+    def record_clock_offset(self, process, before, after, confirmed):
+        self.clock_events.append({
+            "Type": "runner-clock", "Action": "offset",
+            "Actor": {"ID": process, "Attributes": {"before": str(before), "after": str(after)}},
+            "timeNano": confirmed,
+        })
+
     def control_voter(self, action, slot, process, offset_ms=None):
         """Check container ownership before touching physical state."""
         voter = planned_voter(self.voters, slot, process)
         require(re.fullmatch(r"[0-9a-f]{64}", process) is not None and voter["container"] == process,
                 "Invalid controlled container identity")
+        if action == "clock-offset-voters":
+            return self.clock_offset_voters(process, clock_offset(offset_ms))
         container, state, raw_labels = self.lab.docker(
             "inspect", "--type", "container", "--format", "{{.Id}} {{.State.Status}} {{json .Config.Labels}}",
             process, timeout=15).split(" ", 2)
@@ -603,11 +671,7 @@ cat offset-ms
 ''', timeout=15).splitlines()
             require(len(observed) == 2 and observed[1] == str(offset), f"Slot {slot} clock offset did not confirm")
             before = clock_offset(int(observed[0]))
-            self.clock_events.append({
-                "Type": "runner-clock", "Action": "offset",
-                "Actor": {"ID": process, "Attributes": {"before": str(before), "after": str(offset)}},
-                "timeNano": time.time_ns(),
-            })
+            self.record_clock_offset(process, before, offset, time.time_ns())
             return {"process": process, "offset_ms": offset}
         require(offset_ms is None, "Only a clock action can set an offset")
         if action == "start":

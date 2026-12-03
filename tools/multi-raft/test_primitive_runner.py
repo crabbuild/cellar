@@ -926,6 +926,9 @@ class FaultControlTests(unittest.TestCase):
         encoded = lambda value: json.dumps(value).encode()
         self.assertEqual(control.request_fields(encoded({**request, "offset_ms": -2501}), 1),
                          ("clock-offset", 2, "b" * 64, -2501))
+        self.assertEqual(control.request_fields(encoded({
+            **request, "action": "clock-offset-voters", "offset_ms": -5300,
+        }), 1), ("clock-offset-voters", 2, "b" * 64, -5300))
         with self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
             control.request_fields(encoded(request), 1)
         with self.assertRaisesRegex(ValueError, "Invalid or out-of-order"):
@@ -965,6 +968,57 @@ class DockerContractTests(unittest.TestCase):
     CONTAINER = "f" * 64
     LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
               "memory.current": "1"}
+
+    def test_coordinated_clock_action_checks_all_voters_before_replacing_offsets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            guest = MagicMock()
+            guest.run.side_effect = lambda script, timeout: subprocess.run(
+                ["sh", "-c", script], capture_output=True, check=True, timeout=timeout, text=True,
+            ).stdout
+            platform = docker.Docker(guest, "image", "/guest", root / "private", "managed", {}, "owned")
+            processes = [char * 64 for char in "abc"]
+            clocks = [root / f"clock {slot}" for slot in range(3)]
+            initial = [120, 200, 0]
+            platform.voters = [
+                {"slot": slot, "container": process, "plan": {"id": process}, "clock_directory": str(clock)}
+                for slot, (process, clock) in enumerate(zip(processes, clocks))
+            ]
+            for clock, offset in zip(clocks, initial):
+                clock.mkdir()
+                (clock / "offset-ms").write_text(f"{offset}\n")
+            def inspection(slot, status):
+                labels = {docker.LABEL: "owned", docker.ROLE: "voter", docker.SLOT: str(slot)}
+                return f"{processes[slot]} {status} {json.dumps(labels)}"
+            guest.docker.return_value = "\n".join(
+                inspection(slot, "paused" if slot == 2 else "running") for slot in range(3))
+            with self.assertRaisesRegex(lab.RunnerError, "Slot 2 is not an owned running voter"):
+                platform.control_voter("clock-offset-voters", 0, processes[0], -5300)
+            guest.run.assert_not_called()
+            self.assertEqual(platform.clock_events, [])
+
+            guest.docker.return_value = "\n".join(inspection(slot, "running") for slot in range(3))
+            (clocks[2] / "offset.batch").write_text("unexpected")
+            with self.assertRaises(subprocess.CalledProcessError):
+                platform.control_voter("clock-offset-voters", 0, processes[0], -5300)
+            self.assertEqual([(clock / "offset-ms").read_text() for clock in clocks],
+                             [f"{offset}\n" for offset in initial])
+            self.assertEqual(platform.clock_events, [])
+            (clocks[2] / "offset.batch").unlink()
+            guest.run.reset_mock()
+
+            self.assertEqual(platform.control_voter("clock-offset-voters", 0, processes[0], -5300),
+                             {"process": processes[0], "offset_ms": -5300})
+            self.assertEqual(guest.run.call_count, 1)
+            self.assertEqual(guest.docker.call_args.args[-3:], tuple(processes))
+            for clock in clocks:
+                self.assertEqual((clock / "offset-ms").read_text(), "-5300\n")
+                self.assertEqual((clock / "offset-ms").stat().st_mode & 0o777, 0o444)
+                self.assertFalse((clock / "offset.batch").exists())
+            self.assertEqual([event["Actor"] for event in platform.clock_events], [
+                {"ID": process, "Attributes": {"before": str(offset), "after": "-5300"}}
+                for process, offset in zip(processes, initial)
+            ])
 
     def test_guest_runs_cannot_reuse_a_retained_voter_directory(self):
         class Lab:

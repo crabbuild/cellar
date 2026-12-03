@@ -942,8 +942,14 @@ and repeat both RustFS startup paths within their original deadlines.
    The managed materialized/Quorum pilot returned its three absent values
    after the earliest expiry. Its first clock sample was 148 ms outside
    the required interval. That run could not establish durable absence.
-   Measure clock installation skew and the first successful quorum barrier
-   before repeating the three public readbacks under the existing clock cap.
+   The clock pilot now uses the coordinated voter control from
+   [the adapter recovery branch](https://github.com/crabbuild/cellar/pull/314).
+   It stages all three offsets in one guest operation and verifies each
+   voter independently. The original rewind cap, TTL deadlines and common
+   readback interval still apply. The test refuses an elapsed window before
+   sending its absent reads. KV read tracing records routing, ReadIndex,
+   SQL selection and archive authority under each original query deadline.
+   Repeat both profiles to measure the first stalled phase.
    The same campaign then refused the signed retry entry before provisioning.
    The Python runner admits the signed retry entry and case 26 selects its
    registered native operator driver. The physical retries remain due.
