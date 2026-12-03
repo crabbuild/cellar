@@ -622,10 +622,11 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
    different group. Compare the original message IDs, lease generations and
    DLQ contents with independent reads before and after receipt expiry.
 3. Close Workflow's external boundary (cases 6, 23, 24, 29 and 30). Scoped
-   native live transfer and retained restart passed in both image modes for
-   pending compensation and callback fencing. Repeat the exact pending step
-   under an independent process kill and RustFS. Check the provider's receipt
-   or generation fence, then exercise the supported deployment transition
+   live transfer and retained restart passed in both image modes for pending
+   compensation and callback fencing, including the host-native run against
+   RustFS at `ef6931a71`. Repeat the exact pending step under an independent
+   process kill. Check the provider's receipt or generation fence, then
+   exercise the supported deployment transition
    with durable work pending and verify that stale executors refuse.
 4. Prove the older recovery cut through public storage (cases 8, 25 and 27).
    The filesystem fixture now overwrites the live value, seeds fresh voters

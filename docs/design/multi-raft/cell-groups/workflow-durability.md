@@ -226,8 +226,10 @@ unchanged voter boots. The old callback must drop before the successor enters
 the original pending attempt. The exact history prefix and the independently
 committed compensation effects verify that the completed step stays complete.
 The native tests at `671db0bc4` passed live transfer in 95.589 s and retained
-restart in 92.379 s across both image modes. Real RustFS and separate OS
-processes still need their own runs.
+restart in 92.379 s across both image modes. At `ef6931a71`, the same
+host-native tests passed against a local RustFS 1.0.0-rc.1 server, with live
+transfer in 117.201 s and retained restart in 130.065 s. The independent voter
+process-kill run remains open.
 
 The common callback budget is bounded to 300 seconds; long sleeps and event
 waits release that owner, but continuous callback work must fit its admitted
