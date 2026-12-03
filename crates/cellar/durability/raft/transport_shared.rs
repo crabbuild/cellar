@@ -7,7 +7,8 @@ use crate::raft::catalog::NodeView;
 use crate::raft::cell_groups::{CellGroupQuorumMembership, CellGroupRuntime};
 use crate::raft::group_host::{RouterRefreshClient, RouterRefreshKey};
 use crate::raft::member_state::{members, JoiningMember};
-use cellar_logic::consensus::{MemberId, NodeIdentity};
+use cellar_logic::consensus::{DiskLineage, EngineInstanceId, MemberId, NodeIdentity};
+use std::sync::Weak;
 
 type PhysicalRoute = GroupRoute<GroupHistory>;
 type PhysicalPeer = RaftPeer<GroupHistory>;
@@ -103,12 +104,139 @@ pub(super) fn permitted(
     Ok(())
 }
 
+/// The exact routing and standby observations stamped on one local proposal.
+#[derive(Clone, Debug)]
+pub(crate) struct UnmanagedStandby {
+    pub(crate) history: GroupHistory,
+    pub(crate) identity: NodeIdentity,
+    pub(crate) engine: EngineInstanceId,
+    pub(crate) revision: u64,
+    route: Weak<PhysicalRoute>,
+    local_engine: EngineInstanceId,
+}
+
+fn unmanaged_replacement_view<'a>(
+    registry: &'a Registry,
+    route: &PhysicalRoute,
+    engine: EngineInstanceId,
+    node: NodeId,
+    disk: DiskLineage,
+) -> Result<&'a NodeView, RuntimeError> {
+    if route
+        .peers
+        .iter()
+        .any(|peer| peer.replica.node == node || peer.replica.disk == disk)
+    {
+        return Err(RuntimeError::Invalid(
+            "replacement reuses a roster node or disk".into(),
+        ));
+    }
+    let standby = registry
+        .node_views
+        .get(&node)
+        .ok_or(RuntimeError::NotReady)?;
+    if standby.cluster() != route.scope.cluster
+        || standby.peer().node != node
+        || standby.peer().disk != disk
+    {
+        return Err(RuntimeError::Invalid(
+            "unmanaged replacement standby identity".into(),
+        ));
+    }
+    if route
+        .peers
+        .iter()
+        .any(|peer| peer.replica.process == standby.peer().process)
+    {
+        return Err(RuntimeError::Invalid(
+            "replacement reuses a roster process".into(),
+        ));
+    }
+    if standby.storage_instance() == engine
+        || route.peers.iter().any(|peer| {
+            registry
+                .node_views
+                .get(&peer.replica.node)
+                .is_some_and(|view| {
+                    view.cluster() == route.scope.cluster
+                        && view.storage_instance() == standby.storage_instance()
+                })
+        })
+    {
+        return Err(RuntimeError::Invalid(
+            "replacement reuses a roster engine".into(),
+        ));
+    }
+    Ok(standby)
+}
+
 impl RaftTransport {
     pub(crate) fn unmanaged_replacement_endpoints(
         &self,
         observed: &CellGroupQuorumMembership,
         replacement: &JoiningMember,
-    ) -> Result<(Arc<PhysicalRoute>, NodeView), RuntimeError> {
+    ) -> Result<(Arc<PhysicalRoute>, UnmanagedStandby), RuntimeError> {
+        self.with_unmanaged_repair(None, |registry| {
+            let route = registry
+                .physical_groups
+                .get(&observed.replica().scope)
+                .ok_or(RuntimeError::NotReady)?;
+            let roster = members(observed.configuration());
+            if route.schema_digest != observed.root().route().schema_digest
+                || route.peers.len() != roster.len()
+                || route.peers.iter().any(|peer| {
+                    !roster.contains(&peer.replica.member.get())
+                        || !observed.membership().permits_group(&peer.replica)
+                })
+                || !route
+                    .peers
+                    .iter()
+                    .any(|peer| &peer.replica == observed.replica())
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
+            let local_engine = observed.engine();
+            let standby = unmanaged_replacement_view(
+                registry,
+                route,
+                local_engine,
+                replacement.node,
+                replacement.disk,
+            )?;
+            Ok((
+                route.clone(),
+                UnmanagedStandby {
+                    history: route.scope,
+                    identity: NodeIdentity {
+                        node: standby.peer().node,
+                        disk: standby.peer().disk,
+                        process: standby.peer().process,
+                    },
+                    engine: standby.storage_instance(),
+                    revision: standby.revision(),
+                    // A queued change must not retain a superseded peer roster.
+                    route: Arc::downgrade(route),
+                    local_engine,
+                },
+            ))
+        })
+    }
+
+    /// Keep a checked standby view from changing until the owner appends. The
+    /// callback must stay synchronous and must not call back into transport.
+    pub(crate) fn with_unmanaged_repair_append<T>(
+        &self,
+        expected: Option<&UnmanagedStandby>,
+        append: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        self.with_unmanaged_repair(expected, |_| append())
+    }
+
+    fn with_unmanaged_repair<T>(
+        &self,
+        expected: Option<&UnmanagedStandby>,
+        operation: impl FnOnce(&Registry) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
         let state = &self.handle.0;
         let registry = state.registry.lock().map_err(|_| RuntimeError::Closed)?;
         state.admit(&registry).map_err(|_| RuntimeError::Closed)?;
@@ -117,66 +245,27 @@ impl RaftTransport {
                 "unmanaged replacement transport".into(),
             ));
         }
-        let scope = observed.replica().scope;
-        let route = registry
-            .physical_groups
-            .get(&scope)
-            .ok_or(RuntimeError::NotReady)?;
-        let roster = members(observed.configuration());
-        if route.schema_digest != observed.root().route().schema_digest
-            || route.peers.len() != roster.len()
-            || route.peers.iter().any(|peer| {
-                !roster.contains(&peer.replica.member.get())
-                    || !observed.membership().permits_group(&peer.replica)
-            })
-            || !route
-                .peers
-                .iter()
-                .any(|peer| &peer.replica == observed.replica())
-        {
-            return Err(RuntimeError::StaleCompletion);
+        if let Some(expected) = expected {
+            let route = registry
+                .physical_groups
+                .get(&expected.history)
+                .filter(|route| std::ptr::eq(Arc::as_ptr(*route), expected.route.as_ptr()))
+                .ok_or(RuntimeError::StaleCompletion)?;
+            let standby = unmanaged_replacement_view(
+                &registry,
+                route,
+                expected.local_engine,
+                expected.identity.node,
+                expected.identity.disk,
+            )?;
+            if standby.peer().process != expected.identity.process
+                || standby.storage_instance() != expected.engine
+                || standby.revision() != expected.revision
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
         }
-        if route.peers.iter().any(|peer| {
-            peer.replica.node == replacement.node || peer.replica.disk == replacement.disk
-        }) {
-            return Err(RuntimeError::Invalid(
-                "replacement reuses a roster node or disk".into(),
-            ));
-        }
-        let standby = registry
-            .node_views
-            .get(&replacement.node)
-            .ok_or(RuntimeError::NotReady)?;
-        if standby.cluster() != scope.cluster || standby.peer().disk != replacement.disk {
-            return Err(RuntimeError::Invalid(
-                "unmanaged replacement standby identity".into(),
-            ));
-        }
-        if route
-            .peers
-            .iter()
-            .any(|peer| peer.replica.process == standby.peer().process)
-        {
-            return Err(RuntimeError::Invalid(
-                "replacement reuses a roster process".into(),
-            ));
-        }
-        if standby.storage_instance() == observed.engine()
-            || route.peers.iter().any(|peer| {
-                registry
-                    .node_views
-                    .get(&peer.replica.node)
-                    .is_some_and(|view| {
-                        view.cluster() == scope.cluster
-                            && view.storage_instance() == standby.storage_instance()
-                    })
-            })
-        {
-            return Err(RuntimeError::Invalid(
-                "replacement reuses a roster engine".into(),
-            ));
-        }
-        Ok((route.clone(), standby.clone()))
+        operation(&registry)
     }
 
     pub(crate) fn uses_shared_runtime(&self, runtime: &CellGroupRuntime) -> bool {

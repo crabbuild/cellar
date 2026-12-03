@@ -16,6 +16,7 @@ use runtime_adapter::TransportRuntime;
 mod group_snapshots;
 #[path = "transport_shared.rs"]
 mod shared;
+pub(crate) use shared::UnmanagedStandby;
 #[cfg(all(test, not(cellar_internal_tests)))]
 #[path = "transport_shared_fixture.rs"]
 mod shared_fixture;
