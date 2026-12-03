@@ -60,18 +60,26 @@ fn provision(directory: PathBuf) -> Result<()> {
     runtime.block_on(async {
         let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
         let result = async {
-            let adapter = config
+            let ports = config
                 .container_controller
                 .as_deref()
-                .map(|path| container_port::adapter(domain.clone(), path))
+                .map(|path| {
+                    container_port::fixture(
+                        domain.clone(),
+                        path,
+                        config.container_port_supervision,
+                        config.holds_port_maintenance(),
+                    )
+                })
                 .transpose()?;
-            let outbound = adapter.as_ref().is_some_and(|adapter| {
-                adapter
+            let outbound = ports.as_ref().is_some_and(|ports| {
+                ports
+                    .adapter
                     .outbound_authority(ContainerOutboundProtocol::Http)
                     .is_some()
             });
             let application =
-                application::application(config.token()?.into(), config.target, adapter)?;
+                application::application(config.token()?.into(), config.target, ports)?;
             application
                 .validate_deployment(&application::deployment(config.target, outbound).primary)?;
             match config.mode {
@@ -97,13 +105,21 @@ fn serve() -> Result<()> {
         .enable_all()
         .build()?;
     let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
-    let adapter = config
+    let ports = config
         .container_controller
         .as_deref()
-        .map(|path| container_port::adapter(domain.clone(), path))
+        .map(|path| {
+            container_port::fixture(
+                domain.clone(),
+                path,
+                config.container_port_supervision,
+                config.holds_port_maintenance(),
+            )
+        })
         .transpose()?;
-    let outbound = adapter.as_ref().is_some_and(|adapter| {
-        adapter
+    let outbound = ports.as_ref().is_some_and(|ports| {
+        ports
+            .adapter
             .outbound_authority(ContainerOutboundProtocol::Http)
             .is_some()
     });
@@ -116,7 +132,7 @@ fn serve() -> Result<()> {
     let mut host = Host::local(application::deployment(target, outbound)).register(
         SCRIPT,
         VERSION,
-        move || application::application(factory.clone(), target, adapter.clone()),
+        move || application::application(factory.clone(), target, ports.clone()),
     )?;
     if outbound {
         host = host.register(container_outbound::SERVICE, VERSION, || {

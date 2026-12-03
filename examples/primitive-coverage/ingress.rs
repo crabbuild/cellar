@@ -70,6 +70,19 @@ impl Ingress {
         } else {
             None
         };
+        let mut deployment = json!({
+            "mode": match config.mode {
+                crate::configuration::Mode::Managed => "managed",
+                crate::configuration::Mode::Unmanaged => "unmanaged",
+            },
+            "image": config.image,
+            "minimum": config.minimum,
+            "target": config.target.namespace().name(),
+        });
+        if config.container_port_supervision {
+            deployment["container_port_supervision"] = json!(true);
+            deployment["container_port_maintenance_held"] = json!(config.holds_port_maintenance());
+        }
         Ok(Arc::new(Self {
             cells: Mutex::new(None),
             startup: Mutex::new(None),
@@ -82,15 +95,7 @@ impl Ingress {
             started_at: Instant::now(),
             queue,
             standby_origin,
-            deployment: json!({
-                "mode": match config.mode {
-                    crate::configuration::Mode::Managed => "managed",
-                    crate::configuration::Mode::Unmanaged => "unmanaged",
-                },
-                "image": config.image,
-                "minimum": config.minimum,
-                "target": config.target.namespace().name(),
-            }),
+            deployment,
         }))
     }
 

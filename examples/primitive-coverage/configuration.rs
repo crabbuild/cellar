@@ -126,6 +126,9 @@ pub struct Config {
     /// Private client manifest for the optional independent Docker controller.
     #[serde(default)]
     pub container_controller: Option<PathBuf>,
+    /// Enable autonomous provider cleanup in the port recovery probe.
+    #[serde(default)]
+    pub container_port_supervision: bool,
     pub store: Store,
     /// Application-owned listener for canonical commands and observation.
     pub ingress: SocketAddr,
@@ -146,6 +149,10 @@ impl Config {
             config.slot < slots && ((INITIAL_VOTERS..=INITIAL_VOTERS + 1).contains(&slots)),
             "expected three voters and at most one managed standby"
         );
+        ensure!(
+            !config.container_port_supervision || config.container_controller.is_some(),
+            "port supervision requires a controller manifest"
+        );
         config.image_storage()?;
         config.durability()?;
         for voter in &config.voters {
@@ -164,6 +171,10 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let path = std::env::var_os(ENV).with_context(|| format!("set {ENV}"))?;
         Self::load(Path::new(&path))
+    }
+
+    pub fn holds_port_maintenance(&self) -> bool {
+        self.container_port_supervision && self.slot == 0
     }
 
     pub fn is_standby(&self) -> bool {

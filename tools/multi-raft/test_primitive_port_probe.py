@@ -91,6 +91,21 @@ class PortProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RunnerError, "Voter 1 did not observe"):
                 lab.observe_profile()
 
+    def test_supervised_diagnostic_requires_each_voter_to_report_supervision(self):
+        lab = probe.PortLab.__new__(probe.PortLab)
+        lab.mode = "unmanaged"
+        lab.deployment = {**probe.DEPLOYMENT, "container_port_supervision": True}
+        lab.voters = [{"slot": 0, "identity": {"node": "node", "process": "process"}}]
+        profile = {"slot": 0, "node": "node", "process": "process", "standby": False,
+                   "deployment": {"mode": "unmanaged", "target": "sql", "image": "materialized",
+                                  "minimum": "quorum", "container_port_supervision": True,
+                                  "container_port_maintenance_held": True}}
+        lab.request = Mock(return_value=(200, profile))
+        self.assertEqual(lab.observe_profile()[0]["deployment"], profile["deployment"])
+        profile["deployment"]["container_port_maintenance_held"] = False
+        with self.assertRaisesRegex(RunnerError, "Voter 0 did not observe"):
+            lab.observe_profile()
+
     def test_public_command_requires_the_selected_receipt_minimum(self):
         lab = probe.PortLab.__new__(probe.PortLab)
         lab.client, lab.command_sequence = "fixture", 0
@@ -229,6 +244,139 @@ class ProbeChoreographyTests(unittest.TestCase):
         self.assertNotIn("destroyed", record)
 
 
+class FakeDestroyRecoveryLab(FakeLab):
+    resource = "a" * 64
+
+    def __init__(self):
+        super().__init__()
+        self.term, self.leader, self.committed = 3, 1, 30
+        self.resources = [[self.resource], [self.resource], []]
+        self.staged = {"generation": 1, "resource": self.resource, "sequence": 23, "revision": 3,
+                       "intent": "deleted", "observation": "pending"}
+        self.event_times = {"die": 100, "destroy": 200}
+        self.replace_listener = False
+        self.listener_reads = 0
+        self.change_term_before_cut = False
+        self.change_term_after_cleanup = False
+
+    def request(self, slot, path, timeout, *, body=None, **kwargs):
+        self.calls.append(("http", slot, path))
+        if path == "/enroll/p0":
+            return 200, {"enrolled": "p0"}
+        if path == "/transfer/probe":
+            if slot != self.leader or body != {"member": 1, "term": 3, "revision": 1}:
+                raise AssertionError((slot, body))
+            self.term, self.leader, self.committed = 4, 0, 32
+            return 202, {"member": 1, "term": 3}
+        return 200, observation(slot, self.term, self.leader, self.committed)
+
+    def action(self, slot, operation):
+        if slot != 0 or self.killed:
+            raise AssertionError((operation, slot))
+        if operation == "stage-delete":
+            self.calls.append((operation, slot))
+            self.committed += 4
+            if self.change_term_before_cut:
+                self.term += 1
+            return self.staged
+        return super().action(slot, operation)
+
+    def process_state(self, process):
+        if self.killed:
+            if process == "slot-0":
+                return {"running": False, "exit_code": 137, "pid": 0}
+            if process == "slot-1":
+                return {"running": True, "exit_code": 0, "pid": 32}
+        return super().process_state(process)
+
+    def control_voter(self, action, slot, process):
+        self.calls.append((action, slot))
+        if action != "kill" or slot != 0 or process != "slot-0" or self.killed:
+            raise AssertionError((action, slot, process))
+        self.killed = True
+        self.term, self.leader, self.committed = 5, 2, 40
+        return {"process": process, "exit_code": 137}
+
+    def owned_resources(self, timeout):
+        self.calls.append(("engine-observe", self.killed))
+        state = self.resources.pop(0)
+        if not state and self.killed and self.change_term_after_cleanup:
+            self.term += 1
+        return state
+
+    def listener(self, resource):
+        self.listener_reads += 1
+        original = super().listener(resource)
+        if self.replace_listener and self.listener_reads > 1:
+            original["start_ticks"] += 1
+        return original
+
+    def engine_time(self):
+        return "after" if self.killed else "before"
+
+    def engine_event(self, identifier, action, since, until):
+        expected = {"die": "slot-0", "destroy": self.resource}
+        if not self.killed or (identifier, since, until) != (expected[action], "before", "after"):
+            raise AssertionError((identifier, action, since, until))
+        return {"Actor": {"Attributes": {"exitCode": "137"}}, "timeNano": self.event_times[action]}
+
+
+class DestroyRecoveryTests(unittest.TestCase):
+    def test_transfers_proves_pending_and_kills_only_the_held_voter(self):
+        lab, record = FakeDestroyRecoveryLab(), {}
+        probe.exercise_destroy_recovery(lab, lab.processes, record)
+        ordered = [call for call in lab.calls if call[0] != "http"]
+        self.assertEqual(ordered, [("start", 0), ("fetch", 0), ("engine-observe", False),
+                                   ("stage-delete", 0), ("engine-observe", False), ("kill", 0),
+                                   ("engine-observe", True)])
+        self.assertEqual(record["pending_delete"]["revision"], 3)
+        self.assertEqual(record["kill"], {"slot": 0, "term": 4, "pid": 31,
+                                         "process": "slot-0", "exit_code": 137})
+        self.assertEqual(record["after_kill"]["leader"], 2)
+        self.assertEqual(set(record["after_kill"]["voters"]), {1, 2})
+        cleanup = record["autonomous_cleanup"]
+        self.assertEqual((cleanup["resource"], cleanup["generation"]), (lab.resource, 1))
+        self.assertEqual((cleanup["voter_die_ns"], cleanup["resource_destroy_ns"]), (100, 200))
+
+    def test_refuses_pending_receipt_for_another_binding_or_wrong_outcome(self):
+        for key, value in (("intent", "running"), ("observation", "confirmed"),
+                           ("generation", 2), ("resource", "b" * 64), ("sequence", 21)):
+            with self.subTest(key=key):
+                lab = FakeDestroyRecoveryLab()
+                lab.staged[key] = value
+                with self.assertRaisesRegex(RunnerError, "did not prove pending retirement"):
+                    probe.exercise_destroy_recovery(lab, lab.processes, {})
+                self.assertFalse(lab.killed)
+
+    def test_refuses_changed_epoch_or_resource_before_the_kill(self):
+        for setup, error in (
+                ({"change_term_before_cut": True}, "did not retain the term"),
+                ({"resources": [[FakeDestroyRecoveryLab.resource], []]}, "was not live"),
+                ({"replace_listener": True}, "was not live")):
+            with self.subTest(setup=setup):
+                lab = FakeDestroyRecoveryLab()
+                for name, value in setup.items():
+                    setattr(lab, name, value)
+                with self.assertRaisesRegex(RunnerError, error):
+                    probe.exercise_destroy_recovery(lab, lab.processes, {})
+                self.assertFalse(lab.killed)
+
+    def test_refuses_a_replacement_or_out_of_order_provider_deletion(self):
+        for setup, error in (
+                ({"resources": [[FakeDestroyRecoveryLab.resource], [FakeDestroyRecoveryLab.resource],
+                                ["b" * 64]]}, "changed the original Engine resource"),
+                ({"event_times": {"die": 200, "destroy": 100}}, "after the observed voter died"),
+                ({"change_term_after_cleanup": True}, "successor term or survivor roster changed")):
+            with self.subTest(setup=setup):
+                lab, record = FakeDestroyRecoveryLab(), {}
+                for name, value in setup.items():
+                    setattr(lab, name, value)
+                with self.assertRaisesRegex(RunnerError, error):
+                    probe.exercise_destroy_recovery(lab, lab.processes, record)
+                self.assertTrue(lab.killed)
+                self.assertNotIn("autonomous_cleanup", record)
+
+
 class SdkRequestTests(unittest.TestCase):
     def test_sdk_requests_send_private_bearer_and_json_string_body(self):
         requests = []
@@ -303,6 +451,7 @@ class ManifestStagingTests(unittest.TestCase):
         lab.controller_image, lab.scaffold_image = "controller-image", "scaffold-image"
         lab.helper_image = "sha256:" + "d" * 64
         lab.allow_reopen = False
+        lab.deployment = {**probe.DEPLOYMENT, "container_port_supervision": True}
         lab.provider_owner, lab.containers = "owner", {}
         lab.voters = [{"slot": slot, "disk": f"/guest/slot-{slot}"} for slot in range(3)]
 
@@ -324,6 +473,7 @@ class ManifestStagingTests(unittest.TestCase):
                           f"{disk}/container-controller.json", lab.lab.shell)
             data, mode = lab.lab.files[disk]["config.json"]
             self.assertEqual(json.loads(data)["container_controller"], f"{disk}/container-controller.json")
+            self.assertIs(json.loads(data)["container_port_supervision"], True)
             self.assertEqual(mode, 0o600)
             self.assertEqual(set(lab.lab.files[disk]), {"config.json"})
 

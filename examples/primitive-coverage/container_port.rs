@@ -4,12 +4,15 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
     clone::StructuredValue,
     containers::{
-        BindingJournal, BindingObservation, Container, ExecOptions, FilePath, StartOptions,
+        BackendIdentity, BindingCheckpoint, BindingIntent, BindingJournal, BindingObservation,
+        Container, DeleteSafety, ExecOptions, ExecutionFenceAuthority, ExecutionGrant,
+        FencedMaintenanceBackend, FilePath, MaintenanceAction, MaintenancePolicy,
+        MaintenancePreparation, StartOptions, Supervision,
     },
     http::{Headers, OutboundRequest},
     sockets::SocketOptions,
     websocket::{Message, SocketEvent, UpgradeResponse, WebSocket},
-    Context, ExecutionDomain, Invocation, Output,
+    Context, ExecutionDomain, HandlerFuture, Invocation, Output,
 };
 use cellar_container::{
     controller::{
@@ -37,10 +40,55 @@ const PROTOCOL: &str = "cellar.test";
 const SOCKET_TAG: &str = "container-port";
 pub(crate) const SOCKET_STATE: &str = "container-port-socket-state";
 
-pub(crate) fn adapter(
+#[derive(Clone)]
+pub(crate) struct Fixture {
+    pub adapter: Arc<NativeContainerAdapter>,
+    pub supervision: Option<Supervision>,
+}
+
+/// The designated voter retains the same fenced registration but cannot run
+/// maintenance. Refuse during preparation, before the scheduler activates a
+/// controller claim or sends an operation.
+struct HeldMaintenance(Arc<ControllerProvider>);
+
+impl FencedMaintenanceBackend for HeldMaintenance {
+    fn identity(&self) -> BackendIdentity {
+        FencedMaintenanceBackend::identity(self.0.as_ref())
+    }
+
+    fn authority(&self) -> Arc<dyn ExecutionFenceAuthority> {
+        FencedMaintenanceBackend::authority(self.0.as_ref())
+    }
+
+    fn delete_safety(&self) -> DeleteSafety {
+        FencedMaintenanceBackend::delete_safety(self.0.as_ref())
+    }
+
+    fn prepare(
+        &self,
+        _: &BindingCheckpoint,
+        _: MaintenanceAction,
+    ) -> Result<MaintenancePreparation> {
+        Err(cellar::sdk::consensus::CommandFailure::Unavailable.into())
+    }
+
+    fn maintain(
+        self: Arc<Self>,
+        _: Context,
+        _: BindingCheckpoint,
+        _: MaintenanceAction,
+        _: ExecutionGrant,
+    ) -> HandlerFuture<()> {
+        Box::pin(async { Err(cellar::sdk::consensus::CommandFailure::Unavailable.into()) })
+    }
+}
+
+pub(crate) fn fixture(
     domain: Arc<ExecutionDomain>,
     path: &Path,
-) -> Result<Arc<NativeContainerAdapter>> {
+    supervised: bool,
+    holds_maintenance: bool,
+) -> Result<Fixture> {
     let mut bytes = Vec::new();
     File::open(path)
         .context("open container controller manifest")?
@@ -78,13 +126,37 @@ pub(crate) fn adapter(
         ),
         None => RemoteController::new(domain, options, endpoint.identity, endpoint.limits, tls),
     }?;
-    let provider = ControllerProvider::from_endpoint(controller)?;
-    Ok(Arc::new(NativeContainerAdapter::new(
-        Arc::new(provider),
+    let provider = Arc::new(ControllerProvider::from_endpoint(controller)?);
+    let adapter = Arc::new(NativeContainerAdapter::new(
+        provider.clone(),
         Limits {
             max_body_bytes: 4096,
         },
-    )?))
+    )?);
+    let supervision = if supervised {
+        let backend: Arc<dyn FencedMaintenanceBackend> = if holds_maintenance {
+            Arc::new(HeldMaintenance(provider))
+        } else {
+            provider
+        };
+        let mut supervision = Supervision::default();
+        supervision.register_fenced(
+            backend,
+            MaintenancePolicy {
+                inspect_interval_ms: 60_000,
+                maximum_lifetime_ms: 86_400_000,
+                attempt_timeout_ms: 15_000,
+                idle_timeout_ms: None,
+            },
+        )?;
+        Some(supervision)
+    } else {
+        None
+    };
+    Ok(Fixture {
+        adapter,
+        supervision,
+    })
 }
 
 #[derive(Deserialize)]
@@ -102,6 +174,7 @@ enum Action {
     InvocationRelays,
     HoldInvocationRelays,
     Outbound(crate::container_outbound::Action),
+    StageDelete,
     Destroy,
 }
 
@@ -329,7 +402,7 @@ async fn invocation_relays(context: &Context, container: &Container, hold: bool)
     Ok(json!({"tcp":"0","websocket":"1"}))
 }
 
-pub(crate) async fn execute(context: &Context, input: &str) -> Result<Value> {
+pub(crate) async fn execute(context: &Context, input: &str, supervised: bool) -> Result<Value> {
     let container = context.container()?;
     match serde_json::from_str(input)? {
         Action::Start => {
@@ -434,6 +507,35 @@ pub(crate) async fn execute(context: &Context, input: &str) -> Result<Value> {
         }
         Action::Outbound(action) => {
             crate::container_outbound::execute(context, &container, action).await
+        }
+        Action::StageDelete => {
+            ensure!(
+                supervised,
+                "staging a delete requires the supervised recovery fixture"
+            );
+            let journal = BindingJournal::open(context, BINDING)?;
+            let _lifecycle = journal.lock_lifecycle(context).await?;
+            let current = journal
+                .load(context)?
+                .context("container binding checkpoint")?;
+            let mut record = current.record;
+            ensure!(
+                record.intent == BindingIntent::Running
+                    && record.observation == BindingObservation::Confirmed,
+                "the original container must be confirmed running"
+            );
+            record.intent = BindingIntent::Deleted;
+            record.observation = BindingObservation::Pending;
+            // The normal command receipt proves the desired state and schedules
+            // maintenance. This action makes no provider Delete call.
+            let pending = journal.prepare_exchange(context, Some(current.revision), record)?;
+            Ok(json!({
+                "resource": pending.record.resource_id.context("container resource missing")?,
+                "generation": pending.record.generation,
+                "revision": pending.revision,
+                "intent": pending.record.intent,
+                "observation": pending.record.observation,
+            }))
         }
         Action::Destroy => {
             container.destroy(context).await?;

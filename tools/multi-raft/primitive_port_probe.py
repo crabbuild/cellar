@@ -37,6 +37,7 @@ PROVIDER_LEASE_SECONDS = 90
 CONTROLLER_PORT = 7801
 CONTROLLER_READY = "Docker port controller listening on "
 SDK_TIMEOUT_MS = 5000
+DESTROY_RECOVERY_OWNER = 0
 HELD_INVOCATION_MS = 30_000
 OUTBOUND_TIMEOUT_MS = 15_000
 OBSERVE_SECONDS = 90
@@ -122,6 +123,8 @@ class PortLab(Docker):
             self.lab.run(f"install -m 600 -- {shlex.quote(f'{manifests}/slot-{slot}.json')} "
                          f"{shlex.quote(manifest)}", timeout=10)
             config["container_controller"] = manifest
+            if self.deployment.get("container_port_supervision"):
+                config["container_port_supervision"] = True
             self.lab.push(disk, {"config.json": (json.dumps(config).encode(), 0o600)})
 
     def request(self, slot, path, timeout, *, body=None, headers=None):
@@ -144,14 +147,19 @@ class PortLab(Docker):
             "mode": self.mode,
             **{key: self.deployment[key] for key in ("image", "minimum", "target")},
         }
+        if self.deployment.get("container_port_supervision"):
+            expected["container_port_supervision"] = True
         observations = []
         for voter in self.voters:
             slot = voter["slot"]
+            profile = expected
+            if self.deployment.get("container_port_supervision"):
+                profile = {**expected, "container_port_maintenance_held": slot == DESTROY_RECOVERY_OWNER}
             status, body = self.request(slot, "/observe", 10)
             require(status == 200 and body.get("slot") == slot
                     and body.get("node") == voter["identity"]["node"]
                     and body.get("process") == voter["identity"]["process"]
-                    and body.get("standby") is False and body.get("deployment") == expected,
+                    and body.get("standby") is False and body.get("deployment") == profile,
                     f"Voter {slot} did not observe the selected port profile")
             observations.append({"slot": slot, "node": body["node"], "process": body["process"],
                                  "deployment": body["deployment"]})
@@ -268,10 +276,31 @@ class PortLab(Docker):
         return self.lab.docker("exec", resource, "/bin/busybox", "cat",
                                "/workspace/container-port-close-witness", timeout=timeout).splitlines()
 
+    def owned_resources(self, timeout):
+        return self.lab.docker("ps", "--all", "--quiet", "--no-trunc", "--filter",
+                               f"label={OWNER_LABEL}={self.provider_owner}", timeout=timeout).split()
+
     def clean_provider(self):
-        owned = self.lab.docker("ps", "--all", "--quiet", "--filter",
-                                f"label={OWNER_LABEL}={self.provider_owner}", timeout=15)
-        require(not owned, "A Docker application survived public Destroy")
+        require(not self.owned_resources(15), "A Docker application survived public Destroy")
+
+    def engine_time(self):
+        timestamp = self.lab.run("date -u +%Y-%m-%dT%H:%M:%S.%NZ", timeout=5).strip()
+        require(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z", timestamp),
+                "The Docker guest did not report an RFC 3339 event cut")
+        return timestamp
+
+    def engine_event(self, identifier, action, since, until):
+        require(RESOURCE.fullmatch(identifier) is not None, "Invalid Docker event subject")
+        lines = self.lab.docker(
+            "events", "--since", since, "--until", until, "--filter", "type=container",
+            "--filter", f"container={identifier}", "--filter", f"event={action}",
+            "--format", "{{json .}}", timeout=10).splitlines()
+        require(len(lines) == 1, f"Docker did not record exactly one {action} for the selected container")
+        event = json.loads(lines[0])
+        require(event["Type"] == "container" and event["Action"] == action
+                and event["Actor"]["ID"] == identifier and type(event["timeNano"]) is int
+                and event["timeNano"] > 0, "Docker returned an invalid event witness")
+        return event
 
     def stop(self):
         controller = self.containers.get("port-controller")
@@ -438,6 +467,75 @@ def exercise(lab, processes, record):
     require(lab.action(successor, "destroy").get("destroyed") is True, "The public container did not destroy")
     lab.clean_provider()
     record["destroyed"] = True
+
+
+def exercise_destroy_recovery(lab, processes, record):
+    controller, voters = start_fixture(lab, processes, record, initialize_listener=False)
+    slots = list(range(INITIAL_VOTERS))
+    owner = DESTROY_RECOVERY_OWNER
+    leader, views = settled(lab, slots, transfer_target=owner)
+    leader, opening = transfer(lab, slots, leader, views, owner)
+    require(leader == owner, "The recovery command needs the voter with held maintenance")
+    require(lab.action(leader, "start").get("started") is True, "The public port listener did not start")
+    opened = lab.action(leader, "fetch")
+    resource = opened["resource"]
+    require(opened["hits"] == 1 and RESOURCE.fullmatch(resource) is not None
+            and lab.owned_resources(5) == [resource],
+            "Recovery requires one matching original Engine resource")
+    listener = lab.listener(resource)
+    since = lab.engine_time()
+
+    # The ordinary public receipt proves the pending intent. From here on
+    # only peer/process controls and read-only observations may run.
+    pending = lab.action(leader, "stage-delete")
+    require(pending["resource"] == resource and pending["generation"] == opened["generation"]
+            and type(pending["revision"]) is int and pending["revision"] > 0
+            and pending["intent"] == "deleted" and pending["observation"] == "pending"
+            and pending["sequence"] > opened["sequence"],
+            "The staged Delete did not prove pending retirement of the original generation")
+    record["pending_delete"] = pending
+    serving, before_kill = settled(lab, slots)
+    previous = before_kill[owner]
+    require(serving == owner and previous["term"] == opening[owner]["term"]
+            and group_identity(previous) == group_identity(opening[owner])
+            and previous["committed"] > opening[owner]["committed"],
+            "The held voter did not retain the term that proved pending Delete")
+    require(lab.owned_resources(5) == [resource] and lab.listener(resource) == listener,
+            "The original Engine resource was not live at the pending-intent cut")
+    record["before_kill"] = {"voters": before_kill, "listener": listener}
+    record["kill"] = kill_voter(lab, processes, voters, owner, previous["term"])
+
+    survivors = [slot for slot in slots if slot != owner]
+    deadline = time.monotonic() + OBSERVE_SECONDS
+    successor, after_kill = settled(lab, survivors, previous=previous, deadline=deadline)
+    record["after_kill"] = {"leader": successor, "voters": after_kill}
+    while (remaining := deadline - time.monotonic()) > 0:
+        owned = lab.owned_resources(min(5, remaining))
+        if not owned:
+            require(time.monotonic() <= deadline, "Provider cleanup was first observed after its deadline")
+            break
+        require(owned == [resource], "Provider recovery changed the original Engine resource")
+        time.sleep(0.1)
+    else:
+        raise RunnerError("Autonomous provider recovery did not remove the original Engine resource")
+    serving, after_cleanup = settled(lab, survivors, previous=previous, deadline=deadline)
+    require(serving == successor
+            and after_cleanup[successor]["term"] == after_kill[successor]["term"]
+            and group_identity(after_cleanup[successor]) == group_identity(after_kill[successor]),
+            "The observed successor term or survivor roster changed during provider recovery")
+    require(lab.process_state(lab.containers["port-controller"]) == controller
+            and all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in survivors)
+            and lab.process_state(processes[owner]["id"]) == {"pid": 0, "running": False, "exit_code": 137},
+            "A fixture process changed before autonomous cleanup completed")
+    until = lab.engine_time()
+    death = lab.engine_event(record["kill"]["process"], "die", since, until)
+    deletion = lab.engine_event(resource, "destroy", since, until)
+    require(death["Actor"]["Attributes"]["exitCode"] == "137" and death["timeNano"] < deletion["timeNano"],
+            "Docker did not remove the original resource after the observed voter died")
+    record["autonomous_cleanup"] = {
+        "resource": resource, "generation": pending["generation"], "voters": after_cleanup,
+        "voter_die_ns": death["timeNano"], "resource_destroy_ns": deletion["timeNano"],
+    }
 
 
 def kill_voter(lab, processes, voters, slot, term):
@@ -970,6 +1068,8 @@ def main():
                        help="exercise public invocation TCP and WebSocket relays across a term change")
     cases.add_argument("--outbound-interception", action="store_const", dest="case", const="outbound",
                        help="exercise public outbound HTTP and HTTPS after loss of the installing voter")
+    cases.add_argument("--destroy-recovery", action="store_const", dest="case", const="destroy-recovery",
+                       help="prove autonomous deletion of a durably staged binding after voter SIGKILL")
     parser.add_argument("--egress-helper-image", help="immutable offline egress helper image for outbound")
     parser.add_argument("--image-storage", choices=("materialized", "extents"), default=DEPLOYMENT["image"])
     parser.add_argument("--minimum", choices=("quorum", "s3"), default=DEPLOYMENT["minimum"])
@@ -982,6 +1082,8 @@ def main():
     platform = None
     created_report = False
     deployment = {**DEPLOYMENT, "image": args.image_storage, "minimum": args.minimum}
+    if args.case == "destroy-recovery":
+        deployment["container_port_supervision"] = True
     record = {"format": 1, "scope": "diagnostic", "configuration": deployment, "status": "failed",
               "case": args.case, "voter_log": args.voter_log}
     try:
@@ -1024,7 +1126,8 @@ def main():
                   "leased-generation": exercise_leased_generation,
                   "leased-close": exercise_leased_close,
                   "provider-restart": exercise_provider_restart,
-                  "invocation-relays": exercise_invocation_relays, "outbound": exercise_outbound}
+                  "invocation-relays": exercise_invocation_relays, "outbound": exercise_outbound,
+                  "destroy-recovery": exercise_destroy_recovery}
         probes[args.case](platform, processes, record)
         record["status"] = "passed"
     except (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

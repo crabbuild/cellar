@@ -220,12 +220,17 @@ JavaScript and 592 Python cells.
    the terminal interruption at cell mutation index 14. The extent-S3
    rerun captures the archive controller and SQL publication phases
    under the same deadline.
-   Both retained heads had zero provider maintenance tasks. The port
-   fixture registers the container adapter alone. A separate
-   supervised case needs to prove the pending intent before owner loss
-   and observe the original resource disappear before any fresh
-   application command. The ordinary Destroy case keeps its original
-   deadline and success assertion.
+   Both retained heads had zero provider maintenance tasks. The original
+   port fixture registers the container adapter alone. The opt-in
+   `primitive_port_probe.py --destroy-recovery` fixture registers fenced
+   supervision. It holds maintenance on the initial owner, proves the exact
+   pending intent at the selected minimum, and checks the original Engine
+   resource is still live before killing that owner. It requires a
+   higher-term quorum and matching Docker events that order the original
+   resource deletion after the voter death. After proving the pending intent,
+   the probe uses only peer and process controls and read-only observations.
+   The ordinary Destroy case keeps its original deadline and success
+   assertion. The supervised case still needs a physical run.
    At both materialized minima, the leased WebSocket, generation, close and
    provider-restart cases stopped before the first callback committed.
    The SDK returned an upgraded socket. The owner then logged an

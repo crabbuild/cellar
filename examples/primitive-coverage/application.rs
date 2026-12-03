@@ -11,8 +11,8 @@ use anyhow::{Context as _, Result};
 use cellar::engine_api::{HttpResponse, RpcData, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
 use cellar::sdk::{
-    consensus::*, Application, Cell, CellIdentity, Context, DeploymentGraph, HandlerFuture,
-    Invocation, Output, RaftClass, Registry,
+    consensus::*, containers::supervise, Application, Cell, CellIdentity, Context, DeploymentGraph,
+    HandlerFuture, Invocation, Output, RaftClass, Registry,
 };
 use cellar_container::controller::NativeContainerAdapter;
 use futures_util::TryStreamExt as _;
@@ -148,7 +148,10 @@ fn probe(target: Target, adapter: Option<Arc<NativeContainerAdapter>>) -> Result
 }
 
 /// A probe cell runs the same operations as the stateless handlers.
-struct Probe(Target);
+struct Probe {
+    target: Target,
+    supervised_ports: bool,
+}
 
 impl Cell for Probe {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
@@ -166,12 +169,13 @@ impl Cell for Probe {
                 _ => anyhow::bail!("probe cells accept JSON cell RPC only"),
             };
             if method == container_port::OPERATION {
-                let result = container_port::execute(&context, &input).await?;
+                let result =
+                    container_port::execute(&context, &input, self.supervised_ports).await?;
                 return Ok(Output::Rpc(RpcData::Json(
                     json!({"ok": result}).to_string(),
                 )));
             }
-            if self.0 == Target::Kv {
+            if self.target == Target::Kv {
                 let request: kv::Request = serde_json::from_str(&input)?;
                 anyhow::ensure!(
                     method.strip_prefix("kv-") == Some(request.operation())
@@ -183,7 +187,7 @@ impl Cell for Probe {
                     json!({"ok": result}).to_string(),
                 )));
             }
-            if self.0 == Target::Queue {
+            if self.target == Target::Queue {
                 let request: queue::Request = serde_json::from_str(&input)?;
                 anyhow::ensure!(
                     method.strip_prefix("queue-") == Some(request.operation.as_str())
@@ -275,16 +279,22 @@ fn path(url: &str) -> String {
 pub fn application(
     token: Arc<str>,
     target: Target,
-    adapter: Option<Arc<NativeContainerAdapter>>,
+    ports: Option<container_port::Fixture>,
 ) -> Result<Arc<dyn Application>> {
     let bearer = token.clone();
+    let adapter = ports.as_ref().map(|ports| ports.adapter.clone());
+    let supervision = ports.and_then(|ports| ports.supervision);
+    let supervised_ports = supervision.is_some();
     let native = Arc::new(
         Registry::new(move |context, invocation| {
             Box::pin(native_request(context, invocation, bearer.clone(), target))
         })
         .raft_primitives()?
         .raft_cell(probe(target, adapter)?, move |_, _| {
-            Ok(Arc::new(Probe(target)))
+            Ok(Arc::new(Probe {
+                target,
+                supervised_ports,
+            }))
         })?,
     );
     let router = axum::Router::new()
@@ -294,7 +304,11 @@ pub fn application(
         router,
         native.clone(),
     ));
-    Ok(Arc::new(App { native, axum }))
+    let application: Arc<dyn Application> = Arc::new(App { native, axum });
+    Ok(match supervision {
+        Some(supervision) => supervise(application, supervision),
+        None => application,
+    })
 }
 
 fn authorized(headers: &[(String, String)], token: &str) -> bool {
