@@ -670,6 +670,7 @@ impl SqlBinding {
                 state.path.name(),
                 state.sequence
             ),
+            Path::Admin => anyhow::bail!("operator path cannot allocate a SQL binding identity"),
         })
     }
 
