@@ -98,20 +98,55 @@ async fn generation(cluster: &ManagedCluster) -> Result<String> {
         .to_owned())
 }
 
-async fn history_page(cluster: &ManagedCluster) -> Result<serde_json::Value> {
-    let (status, body) = operator(
-        cluster,
-        INSTANCE,
-        json!({"operation":"history","cursor":0}),
-        None,
-        true,
-    )
-    .await?;
-    ensure!(
-        status == 200 && body["result"]["events"].is_array(),
-        "Workflow compensation history page: {status} {body}"
-    );
-    Ok(body["result"].clone())
+async fn history_snapshot(cluster: &ManagedCluster) -> Result<serde_json::Value> {
+    let mut cursor = 0u64;
+    let mut events = Vec::new();
+    let mut definitions = serde_json::Map::new();
+    for _ in 0..64 {
+        let (status, body) = operator(
+            cluster,
+            INSTANCE,
+            json!({"operation":"history","cursor":cursor}),
+            None,
+            true,
+        )
+        .await?;
+        let page = &body["result"];
+        ensure!(
+            status == 200 && page["instanceId"] == INSTANCE && page["cursor"] == cursor,
+            "Workflow compensation history page at {cursor}: {status} {body}"
+        );
+        let done = page["done"]
+            .as_bool()
+            .context("Workflow history completion")?;
+        let batch = page["events"]
+            .as_array()
+            .context("Workflow history events")?;
+        ensure!(page["count"] == batch.len());
+        for event in batch {
+            cursor += 1;
+            ensure!(
+                event["eventId"].as_f64() == Some(cursor as f64),
+                "Workflow history omitted or repeated event {cursor}: {event}"
+            );
+        }
+        events.extend_from_slice(batch);
+        for (generation, definition) in page["definitions"]
+            .as_object()
+            .context("Workflow history definitions")?
+        {
+            if let Some(previous) = definitions.insert(generation.clone(), definition.clone()) {
+                ensure!(
+                    &previous == definition,
+                    "Workflow definition for {generation} changed between history pages"
+                );
+            }
+        }
+        if batch.is_empty() || done {
+            return Ok(json!({"events":events,"definitions":definitions,"done":done}));
+        }
+    }
+    anyhow::bail!("Workflow compensation history exceeded the fixture's page bound")
 }
 
 async fn transfer_owner(
@@ -181,7 +216,7 @@ pub(super) async fn exercise(
     ];
     ensure!(signals.v2_rollback.lock().unwrap().as_slice() == first);
     ensure!(sink_effects(cluster, 149).await? == json!(["undo-charge"]));
-    let pending = history_page(cluster).await?;
+    let pending = history_snapshot(cluster).await?;
     let prefix = pending["events"].as_array().context("pending history")?;
     let definition = original_definition();
     let expected_definition =
@@ -285,7 +320,7 @@ pub(super) async fn exercise(
     ensure!(signals.v2_rollback.lock().unwrap().as_slice() == expected);
     ensure!(sink_effects(cluster, 150).await? == json!(["undo-charge"]));
     ensure!(
-        history_page(cluster).await? == pending,
+        history_snapshot(cluster).await? == pending,
         "owner cut {cut:?} changed the proven history prefix"
     );
 
@@ -296,7 +331,7 @@ pub(super) async fn exercise(
         "{final_status}"
     );
     ensure!(sink_effects(cluster, 151).await? == json!(["undo-charge", "undo-reserve"]));
-    let terminal = history_page(cluster).await?;
+    let terminal = history_snapshot(cluster).await?;
     let events = terminal["events"].as_array().context("terminal history")?;
     ensure!(
         terminal["done"] == true
