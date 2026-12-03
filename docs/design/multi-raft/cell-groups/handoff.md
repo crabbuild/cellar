@@ -671,6 +671,10 @@ failed baseline so each family drill can establish that it reached its fault.
    Isolate initial enrollment before the next replay run. Then join broker
    reply loss and a leader kill with one destination effect, byte-identical
    replay, slow-consumer retention and the subscription generation fence.
+   The expanded retention drill also checks coordinated retirement refusal and
+   force retirement of the whole resource across broker and catalog leader
+   changes. Same-name resource recreation still needs a compatible provisioning
+   transition over the retained catalog contract.
 3. Complete increment 4 and close the signed KV retry gap (cases 2, 22, 26
    and 30). Preserve the 48 constrained SQL retry cells from `313acc57b`.
    Constrained pilots also passed managed materialized/Quorum SQL `leader` at
