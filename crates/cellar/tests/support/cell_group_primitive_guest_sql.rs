@@ -63,15 +63,21 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
         (PYTHON, "python") => PYTHON_QUERY,
         _ => anyhow::bail!("unsupported guest SQL runtime"),
     };
+    let profile = match run {
+        Run::Acceptance => {
+            matches!(config.image.as_str(), "materialized" | "extents")
+                && matches!(config.occupancy, 1 | 2)
+        }
+        _ => config.image == "materialized" && config.occupancy == 1,
+    };
     ensure!(
         context.scenario == "retry"
             && config.backend == "cell-group-raft"
             && config.path == "sdk"
             && config.provider == "none"
             && config.namespace == "unmanaged"
-            && config.image == "materialized"
             && config.minimum == "quorum"
-            && config.occupancy == 1,
+            && profile,
         "unsupported guest SQL probe profile"
     );
     let mut slots = execution.plan().slots.clone();
@@ -128,8 +134,43 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
         before["source_absent"] == true && hex_bytes(&before["target_incarnation"], 16),
         "the original guest write needs a fresh source and an enrolled SQL target"
     );
-    let cut = if run != Run::ApplicationReplyProbe {
-        Some(child_reply::recover(&client, &slots, token.trim(), &first).await?)
+    let source_neighbor = json!({"count":7,"writes":1});
+    let sql_neighbor = json!({"id":"neighbor","delta":9,"result":9});
+    if config.occupancy == 2 {
+        read_reply(
+            client
+                .post(format!("{}/cells/two", endpoint(1)))
+                .json(&json!({"id":"neighbor","delta":7}))
+                .send()
+                .await?,
+            StatusCode::OK,
+            &source_neighbor,
+        )
+        .await?;
+        read_reply(
+            client
+                .post(format!("{}/sql-retry/neighbor/setup", endpoint(2)))
+                .send()
+                .await?,
+            StatusCode::OK,
+            &json!({"ready":true}),
+        )
+        .await?;
+        read_reply(
+            client
+                .post(format!("{}/sql-retry/neighbor/write", endpoint(2)))
+                .json(&json!({"id":"neighbor","delta":9}))
+                .send()
+                .await?,
+            StatusCode::OK,
+            &sql_neighbor,
+        )
+        .await?;
+    }
+    let (cut, original_groups) = if run != Run::ApplicationReplyProbe {
+        let (cut, groups) =
+            child_reply::recover(&client, &slots, token.trim(), &first, config).await?;
+        (Some(cut), Some(groups))
     } else {
         let upstream = endpoint(0)
             .strip_prefix("http://")
@@ -147,7 +188,7 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
             "the caller timed out instead of observing the dropped reply"
         );
         relay.settled(1)?;
-        None
+        (None, None)
     };
     let observer = cut.as_ref().map_or(1, |cut| cut.observer);
     let verifier = cut.as_ref().map_or(2, |cut| cut.observer);
@@ -220,7 +261,33 @@ async fn exercise(mut execution: evidence::Execution, run: Run) -> Result<()> {
         &expected_state,
     )
     .await?;
+    if config.occupancy == 2 {
+        read_reply(
+            client
+                .get(format!("{}/cells/two", endpoint(verifier)))
+                .send()
+                .await?,
+            StatusCode::OK,
+            &source_neighbor,
+        )
+        .await?;
+        read_reply(
+            client
+                .get(format!("{}/sql-retry/neighbor/state", endpoint(verifier)))
+                .send()
+                .await?,
+            StatusCode::OK,
+            &json!([sql_neighbor]),
+        )
+        .await?;
+    }
     let groups = observe_rf3(&client, &slots, token.trim(), config).await?;
+    ensure!(
+        original_groups
+            .as_ref()
+            .is_none_or(|original| original == &groups),
+        "the RF3 group histories or occupancy changed during guest SQL retry"
+    );
     eprintln!(
         "guest SQL checked keyed replay and exact state in {} and {}",
         groups[0].history, groups[1].history

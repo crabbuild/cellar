@@ -642,10 +642,9 @@ class PlanningTests(unittest.TestCase):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-{entry_suffix}"
             plans = runner.plan(self.inventory, [entry], ["retry"])
-            allowed = [plan for plan in plans if plan["name"] == f"{entry}-retry-umq1"
-                       or (binding == "named" and plan["deployment"]["namespace"] == "unmanaged"
-                           and plan["deployment"]["minimum"] == "quorum")]
-            self.assertEqual(len(allowed), 4 if binding == "named" else 1)
+            allowed = [plan for plan in plans if plan["deployment"]["namespace"] == "unmanaged"
+                       and plan["deployment"]["minimum"] == "quorum"]
+            self.assertEqual(len(allowed), 4)
             for plan in plans:
                 with self.subTest(runtime=runtime, plan=plan["name"]):
                     if plan in allowed:
@@ -671,7 +670,8 @@ class PlanningTests(unittest.TestCase):
                       patch.object(runner, "source_manifest", return_value={}), patch.object(runner, "Colima") as colima,
                       patch.object(runner, "allocate_guest_run", return_value="/guest"),
                       patch.object(runner, "preflight", return_value=digests) as preflight,
-                      patch.object(runner, "stage_verified_guest", return_value=({"sha256": digests["application"]}, {})),
+                      patch.object(runner, "stage_verified_guest",
+                                   return_value=({"sha256": digests["application"]}, {})) as package,
                       patch.object(runner, "stage_image", return_value=digests) as stage,
                       patch.object(runner, "Docker"), patch.object(runner, "run_execution", return_value={"passed": True}) as run):
                     colima.return_value.docker.return_value = ""
@@ -679,7 +679,11 @@ class PlanningTests(unittest.TestCase):
                 preflight.assert_called_once_with(colima.return_value, "sha256:" + "1" * 64, "a" * 40, {},
                                                   voter_slots=3, feature=feature, runtime=runtime,
                                                   guest_storage_retry=True, sql_child_reply=True)
+                package.assert_called_once()
+                stage.assert_called_once()
                 self.assertTrue(stage.call_args.kwargs["guest_storage_retry"])
+                self.assertEqual(colima.return_value.docker.call_args_list,
+                                 [mock.call("ps", "-q", "--filter", f"label={docker.LABEL}")] * (len(allowed) - 1))
                 self.assertEqual([call.args[2] for call in run.call_args_list],
                                  [{**plan, plan_key: runtime} for plan in allowed])
 

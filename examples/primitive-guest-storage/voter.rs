@@ -30,7 +30,10 @@ fn deployment(peer_class: &str, sql_binding: bool, vars: Vec<(String, String)>) 
     let (bindings, sql_bindings) = if sql_binding {
         (
             vec![(BINDING.into(), CLASS.into())],
-            vec![("DB".into(), "guest-db".into())],
+            vec![
+                ("DB".into(), "guest-db".into()),
+                ("DB_NEIGHBOR".into(), "guest-db-neighbor".into()),
+            ],
         )
     } else {
         (
@@ -132,12 +135,15 @@ impl Voter {
                 config.mode == Mode::Unmanaged
                     && config.target == Target::Sql
                     && config.voters.len() == INITIAL_VOTERS
-                    && config.image_storage()? == RaftImageStorage::Materialized
                     && config.durability()? == Durability::Quorum
                     && config.admin.is_none(),
-                "the guest SQL and alarm diagnostics require unmanaged materialized Quorum RF3 SQL placement"
+                "the guest SQL and alarm diagnostics require unmanaged Quorum RF3 SQL placement"
             );
         }
+        ensure!(
+            !alarm || config.image_storage()? == RaftImageStorage::Materialized,
+            "the guest alarm diagnostic requires materialized images"
+        );
         if config.mode == Mode::Managed {
             ensure!(
                 config.target == Target::Sql

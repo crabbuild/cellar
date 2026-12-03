@@ -7,6 +7,7 @@ const NEIGHBOR = "lifecycle-neighbor";
 const FORBIDDEN = "lifecycle-forbidden";
 const PROFILE = "lifecycle-profile";
 const ALARM_PROBE = "alarm-probe";
+const SQL_NEIGHBOR_PREFIX = "/sql-retry/neighbor/";
 // Keep the original handle to test that retirement revokes its authority.
 /** @type {import("@cellar/sdk").Context["storage"] | undefined} */
 let parkedStorage;
@@ -29,17 +30,19 @@ function sqlRows(result) {
  * @param {string} path
  * @param {import("@cellar/sdk").Request} req
  * @param {import("@cellar/sdk").Context} ctx
+ * @param {boolean} [neighbor]
  */
-async function sqlBinding(path, req, ctx) {
-  const database = ctx.sql("DB");
-  if (req.method === "POST" && path === "/sql-retry/setup") {
+async function sqlBinding(path, req, ctx, neighbor = false) {
+  const database = ctx.sql(neighbor ? "DB_NEIGHBOR" : "DB");
+  const prefix = neighbor ? SQL_NEIGHBOR_PREFIX : "/sql-retry/";
+  if (req.method === "POST" && path === prefix + "setup") {
     await database.query("CREATE TABLE guest_operations (id TEXT PRIMARY KEY, delta INTEGER, result INTEGER)");
     return jsonResponse({ ready: true });
   }
-  if (req.method === "GET" && path === "/sql-retry/state") {
+  if (req.method === "GET" && path === prefix + "state") {
     return jsonResponse(sqlRows(await database.query("SELECT id, delta, result FROM guest_operations ORDER BY id")));
   }
-  if (req.method !== "POST" || path !== "/sql-retry/write")
+  if (req.method !== "POST" || path !== prefix + "write")
     return jsonResponse({ error: "unknown SQL operation" }, { status: 404 });
   let operation;
   try {
@@ -405,6 +408,8 @@ export async function fetch(req, ctx) {
   }
   if (path === "/sql-retry/setup" || path === "/sql-retry/state")
     return sqlBinding(path, req, ctx);
+  if (path.startsWith(SQL_NEIGHBOR_PREFIX))
+    return sqlBinding(path, req, ctx, true);
   if (path === "/named-retry/buffered" || path === "/named-retry/stream") {
     if (req.method !== "POST") return jsonResponse({ error: "method not allowed" }, { status: 405 });
     return fetchCell(req, ctx, "PROBES", "one", path);

@@ -15,22 +15,24 @@ NEIGHBOR = "lifecycle-neighbor"
 FORBIDDEN = "lifecycle-forbidden"
 PROFILE = "lifecycle-profile"
 ALARM_PROBE = "alarm-probe"
+SQL_NEIGHBOR_PREFIX = "/sql-retry/neighbor/"
 
 # The fixture arms one held callback on the process serving this cell.
 _held = None
 _profile_release = None
 
 
-async def sql_binding(request, ctx):
-    database = ctx.sql("DB")
+async def sql_binding(request, ctx, *, neighbor=False):
+    database = ctx.sql("DB_NEIGHBOR" if neighbor else "DB")
+    prefix = SQL_NEIGHBOR_PREFIX if neighbor else "/sql-retry/"
     route = request.method, request.path
-    if route == ("POST", "/sql-retry/setup"):
+    if route == ("POST", prefix + "setup"):
         await database.query("CREATE TABLE guest_operations (id TEXT PRIMARY KEY, delta INTEGER, result INTEGER)")
         return Response.json({"ready": True})
-    if route == ("GET", "/sql-retry/state"):
+    if route == ("GET", prefix + "state"):
         selected = await database.query("SELECT id, delta, result FROM guest_operations ORDER BY id")
         return Response.json(selected["results"])
-    if route != ("POST", "/sql-retry/write"):
+    if route != ("POST", prefix + "write"):
         return Response.json({"error": "unknown SQL operation"}, status=404)
     try:
         operation = await request.json()
@@ -409,6 +411,8 @@ async def fetch(request, ctx):
         ))
     if request.path in ("/sql-retry/setup", "/sql-retry/state"):
         return await sql_binding(request, ctx)
+    if request.path.startswith(SQL_NEIGHBOR_PREFIX):
+        return await sql_binding(request, ctx, neighbor=True)
     if request.path.startswith("/sql-retry/"):
         return await ctx.namespace("PROBES").get_by_name("one").fetch(
             Request("http://storage-probe" + request.path, method=request.method,

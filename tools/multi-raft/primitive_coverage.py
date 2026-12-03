@@ -603,10 +603,14 @@ def guest_archive_retry_profile(entry, scenario, config):
 
 
 def guest_binding_retry_profile(entry, scenario, config):
-    return scenario == "retry" and same_config(config, {
-        "backend": "cell-group-raft", "feature": entry.split("-", 1)[0], "image": "materialized",
-        "minimum": "quorum", "namespace": "unmanaged", "occupancy": 1, "path": "sdk", "provider": "none",
-    })
+    image = config.get("image")
+    occupancy = config.get("occupancy")
+    return (scenario == "retry" and image in ("materialized", "extents") and occupancy in (1, 2)
+            and same_config(config, {
+                "backend": "cell-group-raft", "feature": entry.split("-", 1)[0], "image": image,
+                "minimum": "quorum", "namespace": "unmanaged", "occupancy": occupancy,
+                "path": "sdk", "provider": "none",
+            }))
 
 
 def guest_sql_child_retry_profile(entry, scenario, config):
@@ -614,15 +618,7 @@ def guest_sql_child_retry_profile(entry, scenario, config):
 
 
 def guest_named_child_retry_profile(entry, scenario, config):
-    image = config.get("image")
-    occupancy = config.get("occupancy")
-    return (entry in GUEST_NAMED_SYMBOLS and scenario == "retry"
-            and image in ("materialized", "extents") and occupancy in (1, 2)
-            and same_config(config, {
-                "backend": "cell-group-raft", "feature": entry.split("-", 1)[0], "image": image,
-                "minimum": "quorum", "namespace": "unmanaged", "occupancy": occupancy,
-                "path": "sdk", "provider": "none",
-            }))
+    return entry in GUEST_NAMED_SYMBOLS and guest_binding_retry_profile(entry, scenario, config)
 
 
 def check_observations(observation, config, binaries, revision, case, faults, development=False, *,
@@ -884,8 +880,9 @@ def check_guest_sql_child_retry(ledger, observations, events, identity, symbol, 
     dropped, reconciled = proofs
     require(dropped == reconciled and identity == f"named-child/{dropped['client']}/{dropped['sequence']}",
             "The original guest SQL child reply and recovered receipt do not match")
-    records = [row for row in ledger["records"] if row["symbol"] == symbol and row["identity"] == f"{identity}/{symbol}"]
-    require(len(records) == 1 and records[0]["proof"] == config["minimum"]
+    records = ledger["records"]
+    require(len(records) == 1 and records[0]["symbol"] == symbol and records[0]["identity"] == f"{identity}/{symbol}"
+            and records[0]["proof"] == config["minimum"]
             and records[0]["expected"]["result_sha256"] == dropped["result_sha256"]
             and records[0]["observed"]["result_sha256"] == reconciled["result_sha256"],
             "Guest SQL child recovery lacks the exact durable result in its public-operation ledger")

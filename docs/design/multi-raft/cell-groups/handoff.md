@@ -34,8 +34,10 @@ in their existing plans. Keep the closeout changes together in
    Keep volume recovery at its design milestone.
 3. **Guest adapters.** Node and bundled V8 passed the exact SQL
    child-reply-loss cut on independent Docker voters and RustFS at
-   `df736fd19`. Each run verified one ledger record across two groups.
-   The CPython variant is still due. The case 9 driver now stages the
+   `df736fd19`. Each run verified one ledger record across two groups at
+   one-cell materialized Quorum. The driver now includes both image forms
+   and occupancies at unmanaged Quorum. CPython and the added profiles
+   need physical runs. The case 9 driver now stages the
    separate exact buffered and finite-stream named Fetch cuts on four
    unmanaged Quorum deployments per feature. At `a3f603f2b`, Node passed
    both cuts on independent Docker voters and RustFS at materialized

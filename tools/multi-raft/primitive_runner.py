@@ -252,20 +252,21 @@ def guest_storage_retry(execution, runtime="V8"):
     return {**execution, "guest_storage_retry": runtime}
 
 
-def require_guest_sql_retry_profile(execution, runtime):
+def require_guest_sql_retry_profile(execution, runtime, *, diagnostic=False):
     require(runtime in GUEST_FEATURES, "Unknown guest SQL retry runtime")
     feature = GUEST_FEATURES[runtime]
-    profile = {"backend": "cell-group-raft", "feature": feature, "image": "materialized",
-               "namespace": "unmanaged", "minimum": "quorum", "occupancy": 1, "provider": "none"}
-    require(execution["entry"] == f"{feature}-sql-binding" and execution["scenario"] == "retry"
-            and execution["case"] == "primitives_sql_sessions_kv_ttl_and_revision_conditions"
-            and execution["deployment"] == profile and len(execution["cells"]) == 1
-            and coverage.same_config(execution["cells"][0]["configuration"], {**profile, "path": "sdk"}),
-            f"The {runtime} SQL probe needs the exact unmanaged materialized Quorum SQL retry cell")
+    entry, cells, deployment = execution["entry"], execution["cells"], execution["deployment"]
+    require(execution["case"] == "primitives_sql_sessions_kv_ttl_and_revision_conditions"
+            and deployment["feature"] == feature and len(cells) == 1
+            and coverage.guest_sql_child_retry_profile(entry, execution["scenario"], cells[0]["configuration"])
+            and coverage.same_config(deployment, {key: cells[0]["configuration"][key] for key in SHARED})
+            and (not diagnostic or (deployment["image"] == "materialized" and deployment["occupancy"] == 1)),
+            f"The {runtime} SQL probe needs the exact unmanaged materialized Quorum SQL retry cell"
+            if diagnostic else f"The {runtime} SQL retry driver needs an unmanaged Quorum SDK SQL-binding retry cell")
 
 
 def guest_sql_probe(execution, runtime, *, child_reply=False):
-    require_guest_sql_retry_profile(execution, runtime)
+    require_guest_sql_retry_profile(execution, runtime, diagnostic=True)
     case = GUEST_SQL_CHILD_REPLY_PROBE if child_reply else GUEST_SQL_PROBE
     return {**execution, "case": case, "diagnostic": True}
 
@@ -728,7 +729,7 @@ def main():
     retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",
                        help="run: use the compiled driver for selected CPython storage retry profiles")
     retry.add_argument("--guest-sql-retry", choices=GUEST_FEATURES,
-                       help="run: exercise one exact packaged SQL retry cell with child reply loss")
+                       help="run: exercise selected packaged SQL profiles with exact child reply loss")
     retry.add_argument("--guest-named-retry", choices=GUEST_FEATURES,
                        help="run: exercise selected packaged named Fetch profiles with exact child reply loss")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
@@ -786,15 +787,14 @@ def main():
         require(executions, "No planned execution selected")
         runtime = args.runtime or STORAGE_OPTIONS.get(args.probe) or GUEST_SQL_OPTIONS.get(args.probe)
         guest_sql = sql_child_reply or args.probe in GUEST_SQL_OPTIONS
-        guest_batch = args.guest_retry_runtime is not None or args.guest_named_retry is not None
-        compiled_guest = any((args.guest_retry_runtime, args.guest_sql_retry, args.guest_named_retry, guest_sql, guest_named))
+        guest_batch = any((args.guest_retry_runtime, args.guest_sql_retry, args.guest_named_retry))
+        compiled_guest = guest_batch or guest_sql or guest_named
         if args.guest_retry_runtime is not None:
             runtime = args.guest_retry_runtime
             executions = [guest_storage_retry(execution, runtime) for execution in executions]
         if args.guest_sql_retry is not None:
-            require(len(executions) == 1, "The compiled guest SQL retry driver requires one execution selected by --only")
             runtime = args.guest_sql_retry
-            executions = [guest_sql_retry(executions[0], runtime)]
+            executions = [guest_sql_retry(execution, runtime) for execution in executions]
         if args.guest_named_retry is not None:
             runtime = args.guest_named_retry
             executions = [guest_named_retry(execution, runtime) for execution in executions]

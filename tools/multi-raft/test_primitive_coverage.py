@@ -202,10 +202,42 @@ class GuestSqlChildRetryTests(unittest.TestCase):
         self.ledger = {"records": [{"symbol": symbol, "identity": f"{identity}/{symbol}", "proof": "quorum",
                                     "expected": dict(outcome), "observed": dict(outcome), "duplicate_commits": 0}]}
 
-    def check(self, observation):
-        coverage.check_observations(observation, self.config, self.binaries, self.revision, self.case, self.faults,
-                                    guest_sql_child=coverage.guest_sql_child_retry_profile(self.entry, "retry", self.config))
-        coverage.check_sql_kv_reply_recovery(self.ledger, observation, {"id": self.entry}, "retry", self.config)
+    def check(self, observation, *, config=None, entry=None, ledger=None):
+        config = self.config if config is None else config
+        entry = self.entry if entry is None else entry
+        ledger = self.ledger if ledger is None else ledger
+        coverage.check_observations(observation, config, self.binaries, self.revision, self.case, self.faults,
+                                    guest_sql_child=coverage.guest_sql_child_retry_profile(entry, "retry", config))
+        coverage.check_sql_kv_reply_recovery(ledger, observation, {"id": entry}, "retry", config)
+
+    def test_verifies_both_groups_in_each_unmanaged_quorum_profile(self):
+        profiles = itertools.product(("javascript", "python"), ("materialized", "extents"), (1, 2))
+        for feature, image, occupancy in profiles:
+            entry = f"{feature}-sql-binding"
+            with self.subTest(feature=feature, image=image, occupancy=occupancy):
+                config = {**self.config, "feature": feature, "image": image, "occupancy": occupancy}
+                self.assertTrue(coverage.guest_sql_child_retry_profile(entry, "retry", config))
+                observation = copy.deepcopy(self.observation)
+                observation["configuration"] = config
+                for group in observation["groups"]:
+                    group["cells"] = occupancy
+                symbol = coverage.GUEST_SQL_SYMBOLS[entry]
+                identity, = observation["events"][0]["subjects"]
+                row = {**self.ledger["records"][0], "symbol": symbol, "identity": f"{identity}/{symbol}"}
+                ledger = {"records": [row]}
+                self.check(observation, config=config, entry=entry, ledger=ledger)
+                for group in observation["groups"]:
+                    group["cells"] = 3 - occupancy
+                    with self.assertRaisesRegex(coverage.CoverageError, "RF3 group/occupancy proof"):
+                        self.check(observation, config=config, entry=entry, ledger=ledger)
+                    group["cells"] = occupancy
+
+    def test_refuses_profiles_outside_unmanaged_quorum_sdk_retry(self):
+        for change in ({"image": "invalid"}, {"namespace": "managed"}, {"minimum": "s3"},
+                       {"path": "native"}, {"feature": "python"}, {"occupancy": True}, {"occupancy": 3}):
+            with self.subTest(change=change):
+                self.assertFalse(coverage.guest_sql_child_retry_profile(self.entry, "retry", {**self.config, **change}))
+        self.assertFalse(coverage.guest_sql_child_retry_profile(self.entry, "leader", self.config))
 
     def test_requires_the_exact_typed_child_witness_in_both_events(self):
         self.check(self.observation)
@@ -233,6 +265,12 @@ class GuestSqlChildRetryTests(unittest.TestCase):
             self.check(self.observation)
         row["observed"]["result_sha256"] = row["expected"]["result_sha256"]
         row["proof"] = "none"
+        with self.assertRaisesRegex(coverage.CoverageError, "exact durable result"):
+            self.check(self.observation)
+
+    def test_refuses_an_extra_ledger_row(self):
+        row, = self.ledger["records"]
+        self.ledger["records"].append({**row, "identity": "another-operation"})
         with self.assertRaisesRegex(coverage.CoverageError, "exact durable result"):
             self.check(self.observation)
 
@@ -280,16 +318,13 @@ class GuestNamedChildRetryTests(unittest.TestCase):
                         {"commit-reply-lost", "same-id-reconciled"}, guest_named_child=True,
                     )
 
-    def test_keeps_other_named_and_sql_profiles_outside_the_child_verifier(self):
+    def test_keeps_other_named_profiles_outside_the_child_verifier(self):
         profile = {**self.config, "image": "extents", "occupancy": 2}
         for change in ({"namespace": "managed"}, {"minimum": "s3"}, {"path": "native"},
                        {"feature": "python"}, {"occupancy": True}):
             with self.subTest(change=change):
                 self.assertFalse(coverage.guest_named_child_retry_profile(self.entry, "retry", {**profile, **change}))
         self.assertFalse(coverage.guest_named_child_retry_profile(self.entry, "leader", profile))
-        sql_entry = "javascript-sql-binding"
-        self.assertTrue(coverage.guest_sql_child_retry_profile(sql_entry, "retry", self.config))
-        self.assertFalse(coverage.guest_sql_child_retry_profile(sql_entry, "retry", profile))
 
     def test_requires_both_independently_observed_receipts(self):
         self.check(self.observation, self.records)
@@ -597,6 +632,7 @@ class CoverageTests(unittest.TestCase):
                 if sql_child:
                     ordered[0]["guest_sql_child"] = sql_child
                     ordered[-1]["guest_sql_child"] = sql_child
+                    records = records[-1:]
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
                 observations["events"] = ordered

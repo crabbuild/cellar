@@ -3,7 +3,10 @@
 //! Select two physical owners, cut the original child reply, and prove recovery.
 #![allow(clippy::disallowed_methods)]
 
-use super::{evidence, primitive_guest_storage::read_reply};
+use super::{
+    evidence,
+    primitive_guest_storage::{observe_rf3, read_reply, Group as ObservedGroup},
+};
 use anyhow::{ensure, Context as _, Result};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
@@ -254,7 +257,8 @@ pub(super) async fn recover(
     slots: &[evidence::Slot],
     token: &str,
     expected: &Value,
-) -> Result<ReplyCut> {
+    config: &evidence::Configuration,
+) -> Result<(ReplyCut, Vec<ObservedGroup>)> {
     let probe = Probe::new(client, slots, token);
     // The calling fixture has already proved the source absent and target
     // enrolled. This read establishes the source history without a SQL child.
@@ -268,6 +272,7 @@ pub(super) async fn recover(
     )
     .await?;
     let owners = probe.separate_owners().await?;
+    let groups = observe_rf3(client, slots, token, config).await?;
     let request = client
         .post(format!(
             "{}/sql-retry/write",
@@ -277,5 +282,5 @@ pub(super) async fn recover(
     let cut = probe.recover(&owners, None, 1, request, expected).await?;
     eprintln!("guest SQL child reply proof source_slot={} source_term={} target_slot={} target_term={} plan_sha256={} result_sha256={}",
               owners.0.slot, owners.0.term, owners.1.slot, owners.1.term, cut.proof.plan_sha256, cut.proof.result_sha256);
-    Ok(cut)
+    Ok((cut, groups))
 }

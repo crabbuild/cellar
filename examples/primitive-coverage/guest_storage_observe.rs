@@ -265,7 +265,7 @@ impl Observer {
     fn authorize_reply_loss(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
         self.authorize(headers)?;
         self.local_identity()?;
-        if !reply_loss::supported(&self.config, self.named_cells.is_some())
+        if !reply_loss::supported(&self.config)
             || (self.sql_source.is_none() && self.named_cells.is_none())
         {
             return Err(StatusCode::NOT_FOUND);

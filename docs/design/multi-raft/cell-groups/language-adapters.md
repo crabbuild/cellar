@@ -741,18 +741,22 @@ additional image and occupancy combinations remain due.
 #### Exact guest SQL retry
 
 The case 26 runner now accepts `--guest-sql-retry Node`, `V8` or
-`CPython` with `--platform docker`. Select
-`javascript-sql-binding-retry-umq1` for Node or V8 and
-`python-sql-binding-retry-umq1` for CPython. Build the runtime's pinned
-qualification image with `QUALIFICATION_SQL_REPLY_LOSS=1`. These two
-inventory rows use unmanaged materialized Quorum with one cell per group.
-The JavaScript row can use either supported runtime.
+`CPython` with `--platform docker`. Execution names start with
+`javascript-sql-binding-retry-` for Node or V8 and
+`python-sql-binding-retry-` for CPython. Append `umq1`, `umq2`, `ueq1` or
+`ueq2` for the materialized and extent-backed unmanaged Quorum profiles
+with one or two cells per group. Repeat `--only` to run selected profiles
+serially with one staged runtime package. Build the pinned qualification
+image with `QUALIFICATION_SQL_REPLY_LOSS=1`.
 
 The original public SQL operation must recover the exact framework child
 after the target drops its committed reply. The verifier ties both witnesses
 to the original lane-zero identity, the participating voter processes and
 the exact Quorum result. Readback on the third voter checks the SQL rows
-after recovery and a later write. Node and bundled V8 passed at `df736fd19`
+after recovery and a later write. At occupancy two, public writes seed a
+second source cell and a second database in the SQL group. The independent
+voter reads those writes after recovery, and all three report the original
+histories and occupancy. Node and bundled V8 passed at `df736fd19`
 on three independent Docker voters and RustFS. The 26.0 and 18.6 second
 runs each proved the original child sequence across two separate groups and
 joined all three voters with exit zero. The independent verifier reported
