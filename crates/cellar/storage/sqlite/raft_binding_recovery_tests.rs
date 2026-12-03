@@ -156,6 +156,22 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
         serde_json::to_vec(&rediscovered.claim_request())?,
         command.1
     );
+    let target = CellHistory {
+        cell: CellId::new(&rediscovered.body.cell)?,
+        incarnation: IncarnationId::new(rediscovered.body.candidate)?,
+        ..scope.clone()
+    };
+    let retirement =
+        crate::raft::execution::binding_seal::Request::for_claim(&rediscovered, &target)?;
+    assert_eq!(
+        retirement.source_claim,
+        crate::application::consensus::command_request_digest(&command.1)
+    );
+    assert_eq!(retirement.durability, rediscovered.body.durability);
+    assert_eq!(retirement.retry_until_ms, rediscovered.body.retry_until_ms);
+    assert!(
+        crate::raft::execution::binding_seal::Request::for_claim(&rediscovered, &scope).is_err()
+    );
     let mut fresh = scope.clone();
     fresh.incarnation = IncarnationId::new([20; 16])?;
     assert!(validate_source(&rediscovered, &fresh, origin, Durability::S3).is_err());

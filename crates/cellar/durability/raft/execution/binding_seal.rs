@@ -4,6 +4,9 @@
 //! that earlier independent transactions did not execute.
 
 use super::*;
+use crate::raft::cell_groups::cell_image_history_digest;
+use crate::storage::raft_binding_recovery::Pending;
+use cellar_logic::cell_group::CellHistory;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const OPERATION: &str = "__sys_raft_binding_seal";
@@ -13,7 +16,7 @@ pub(crate) fn contract() -> OperationContract {
     OperationContract {
         operation: OPERATION.into(),
         kind: OperationKind::Command,
-        digest: Sha256::digest(b"cellar-binding-sequence-seal-1").into(),
+        digest: Sha256::digest(b"cellar-binding-sequence-seal-exact-target-1").into(),
     }
 }
 
@@ -23,6 +26,10 @@ pub(crate) fn contract() -> OperationContract {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub format: u8,
+    pub target_history: [u8; 32],
+    /// Digest of the exact input of the proven source claim. The target
+    /// authenticates its retirement reply against this whole envelope.
+    pub source_claim: [u8; 32],
     pub client: [u8; 16],
     pub sequence: u64,
     pub operation: String,
@@ -33,7 +40,43 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    pub(crate) fn original(&self, class: &RaftClass) -> anyhow::Result<CommandRequest> {
+    pub(crate) fn for_claim(pending: &Pending, target: &CellHistory) -> anyhow::Result<Self> {
+        let body = &pending.body;
+        anyhow::ensure!(
+            body.cluster == target.cluster.bytes()
+                && body.namespace == target.namespace.bytes()
+                && body.cell == target.cell.as_str()
+                && pending.selected.unwrap_or(body.candidate) == target.incarnation.bytes(),
+            CommandFailure::WrongIncarnation
+        );
+        let claim = serde_json::to_vec(&pending.claim_request())?;
+        Ok(Self {
+            format: 1,
+            target_history: cell_image_history_digest(target),
+            source_claim: command_request_digest(&claim),
+            client: body.child_client,
+            sequence: body.child_sequence,
+            operation: body.operation.clone(),
+            contract: body.contract,
+            request_digest: body.request_digest,
+            durability: body.durability,
+            retry_until_ms: body.retry_until_ms,
+        })
+    }
+
+    pub(crate) fn check_target(&self, target: &CellHistory) -> Result<(), CommandFailure> {
+        if self.target_history != cell_image_history_digest(target) {
+            return Err(CommandFailure::WrongIncarnation);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn original(
+        &self,
+        class: &RaftClass,
+        target: &CellHistory,
+    ) -> anyhow::Result<CommandRequest> {
+        self.check_target(target)?;
         anyhow::ensure!(
             self.format == 1 && self.client.starts_with(b"RCB1") && self.operation.len() <= 128,
             CommandFailure::UnsupportedCapability
@@ -65,6 +108,7 @@ impl Request {
 
 pub(crate) fn execute(
     class: &RaftClass,
+    target: &CellHistory,
     maintenance: CommandId,
     durability: Durability,
     transaction: &CommandTransaction<'_>,
@@ -73,7 +117,7 @@ pub(crate) fn execute(
 ) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(input.len() <= MAX_INPUT, CommandFailure::Overloaded);
     let request: Request = serde_json::from_slice(input)?;
-    let original = request.original(class)?;
+    let original = request.original(class, target)?;
     anyhow::ensure!(
         durability >= original.durability,
         CommandFailure::UnsupportedCapability

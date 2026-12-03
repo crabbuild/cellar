@@ -2284,6 +2284,7 @@ impl RaftClass {
             let _guard = CallbackGuard::enter()?;
             return crate::raft::execution::binding_seal::execute(
                 self,
+                scope,
                 request.id,
                 request.durability,
                 transaction,

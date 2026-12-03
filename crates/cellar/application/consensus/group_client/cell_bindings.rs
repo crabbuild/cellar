@@ -288,6 +288,8 @@ impl Host for BindingHost {
                 ))
             };
             let minimum = crate::storage::raft_binding_recovery::durability(body.durability)?;
+            let retirement =
+                crate::raft::execution::binding_seal::Request::for_claim(&pending, &history)?;
             let target = owner.handle.core.host.cell(history.clone())?;
             target.verify_binding_recovery_schema(body.schema)?;
             if body.enroll && pending.selected.is_none() {
@@ -332,16 +334,7 @@ impl Host for BindingHost {
                 .retire_binding(
                     &owner.handle.core.transport,
                     body.schema,
-                    crate::raft::execution::binding_seal::Request {
-                        format: 1,
-                        client: body.child_client,
-                        sequence: body.child_sequence,
-                        operation: body.operation.clone(),
-                        contract: body.contract,
-                        request_digest: body.request_digest,
-                        durability: body.durability,
-                        retry_until_ms: body.retry_until_ms,
-                    },
+                    retirement,
                     remaining()?,
                 )
                 .await?;

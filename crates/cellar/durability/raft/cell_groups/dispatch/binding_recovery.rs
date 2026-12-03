@@ -33,7 +33,7 @@ impl CellGroupDispatcher {
                 "binding observation execution domain",
             ));
         }
-        let original = request.original(&class).map_err(|error| {
+        let original = request.original(&class, cell).map_err(|error| {
             if let Some(failure) = error.downcast_ref::<CommandFailure>() {
                 CellDispatchError::Execution(ExecutionError::Refused(failure.clone()))
             } else if let Some(error) = error.downcast_ref::<RegistrationError>() {
@@ -135,6 +135,9 @@ impl CellGroupDispatcher {
                 RegistrationError::ContractMismatch,
             ));
         }
+        request
+            .check_target(&cell)
+            .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
         let started = self.domain.mono_ms().map_err(|_| closed())?;
         let id = CommandId::new(
             ClientId::new(request.client)

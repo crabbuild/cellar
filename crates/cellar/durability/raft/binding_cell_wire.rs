@@ -139,6 +139,9 @@ pub(in crate::raft) fn decode_reply(
     if bytes.len() > limit {
         return Err(TransportError::Limit);
     }
+    request
+        .check_target(cell)
+        .map_err(|_| TransportError::Authentication)?;
     let mut reader = Reader(bytes);
     let kind = reader.take(8)?;
     if reader.array::<32>()? != digest(request)? {

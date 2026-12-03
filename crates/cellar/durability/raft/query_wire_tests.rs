@@ -1640,9 +1640,14 @@ fn shared_name_lookup_purpose_is_read_only_and_authenticated() {
 fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
     let mut client = [19; 16];
     client[..4].copy_from_slice(b"RCB1");
+    let observation = cell_observation();
     let call = binding::Call {
         request: crate::raft::execution::binding_seal::Request {
             format: 1,
+            target_history: crate::raft::cell_groups::cell_image_history_digest(
+                &observation.version.history,
+            ),
+            source_claim: [20; 32],
             client,
             sequence: 1,
             operation: "Add".into(),
@@ -1671,7 +1676,6 @@ fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
     let mut invalid = binding::Call::decode(&body, 8192).unwrap();
     invalid.request.client = [19; 16];
     assert!(invalid.encode(8192).is_err());
-    let observation = cell_observation();
     let keys = keys();
     let token = keys.issue_cell(&observation, [9; 32], 1000).unwrap();
     let decode = |reply: &[u8], request| {
@@ -1691,6 +1695,14 @@ fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
     let proof =
         binding::encode_observation(&token, Durability::S3, &[1], &call.request, 8192).unwrap();
     decode(&proof, &call.request).unwrap();
+    let mut other_intent = call.request.clone();
+    other_intent.source_claim = [23; 32];
+    assert!(decode(&proof, &other_intent).is_err());
+    let mut other_target = call.request.clone();
+    other_target.target_history = [24; 32];
+    let other_proof =
+        binding::encode_observation(&token, Durability::S3, &[1], &other_target, 8192).unwrap();
+    assert!(decode(&other_proof, &other_target).is_err());
     let floor =
         binding::encode_observation(&token, Durability::S3, &[2], &call.request, 8192).unwrap();
     decode(&floor, &call.request).unwrap();

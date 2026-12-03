@@ -297,6 +297,14 @@ no longer duplicates the metadata in the receipt or needs a callback result
 budget larger than one byte. The private claim contract and shared class digest
 change together under the format-1 cutover.
 
+The target retirement request includes the exact logical target history and
+the digest of the proven source claim input. The route, committed read and
+target SQL writer check the target history. The forwarded response binds
+the whole request, including the source claim digest, original child identity,
+retry horizon and durability. This gives an exact retirement envelope that
+survives physical group movement. A source claim digest alone grants no
+target reservation or business admission.
+
 Other work that a checkpoint committed keeps its own owner: outbox and
 EventStream deliveries, provider operations and Workflow steps. Canonical SDK
 calls from an RPC are not journaled by the framework; the caller persists their
