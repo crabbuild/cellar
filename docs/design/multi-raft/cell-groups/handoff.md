@@ -71,13 +71,15 @@ JavaScript and 592 Python cells.
    hosted CPython 3.14 run passed the lost-reply, cross-voter readback,
    leader transfer and original-result checks. It exercised the declared
    initial snapshots, batch reads, default reads, marker writes and deletion
-   through the packaged facade. The compiled retry driver selects
-   `javascript-cell-storage-retry-umq1` or `python-cell-storage-retry-umq1`.
-   It checks authenticated quorum membership for both groups and records
-   all four JavaScript or nine CPython storage symbols. Local verifier runs
-   passed and rejected changes to the evidence identities. Constrained Docker
-   executions, other language fault drivers and forwarded Queue at extent/S3
-   remain due. The original hosted Node extent/S3 diagnostic at `bf85192ce`
+   through the packaged facade. The compiled retry driver supports four
+   unmanaged Quorum profiles each for V8 and CPython. It checks authenticated
+   membership and root occupancy on all three voters, and records all four
+   JavaScript or nine CPython storage symbols. Eight local verifier runs
+   passed against fixture endpoints. The hosted CPython extent test passed
+   with two occupied cells per group and a real leadership transfer. The
+   S3 profiles still need a held archive cut tied to the original receipt
+   and later state. Constrained Docker executions, other language fault
+   drivers and forwarded Queue at extent/S3 remain due. The original hosted Node extent/S3 diagnostic at `bf85192ce`
    stopped in SQL setup. With the unrelated setup, cron and fetch checks
    isolated, the diagnostic started the `queue.send` source checkpoint with
    65 ms left in the same five-second ingress budget. The request expired
@@ -86,8 +88,9 @@ JavaScript and 592 Python cells.
    failed its public state readback.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
-after breaking the archive client type cycle. The native binding and
-unmanaged replacement results remain pending.
+after breaking the archive client type cycle and again after changing the
+receipt layout. The native binding and unmanaged replacement results remain
+pending.
 
 CG-15 owns combined fault and load qualification. CG-16 owns the public
 default switch after CG-17 qualification.

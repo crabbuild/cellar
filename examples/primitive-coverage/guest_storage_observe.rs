@@ -43,6 +43,10 @@ async fn observe(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
+    let local = observer
+        .config
+        .peer(observer.config.slot)
+        .map_err(unavailable)?;
     let mut groups = Vec::new();
     for namespace in [Namespace::Probe, Namespace::Sql] {
         let history = namespace.group().map_err(unavailable)?;
@@ -54,12 +58,17 @@ async fn observe(
             .quorum_membership(TIMEOUT)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let replica = proof.replica();
+        if (replica.node, replica.disk, replica.process) != (local.node, local.disk, local.process)
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         groups.push(Group {
             history: format!(
                 "{}/{}/{}",
                 namespace.name(),
-                hex::encode(proof.replica().scope.group.bytes()),
-                hex::encode(proof.replica().scope.incarnation.bytes()),
+                hex::encode(replica.scope.group.bytes()),
+                hex::encode(replica.scope.incarnation.bytes()),
             ),
             voters: proof.configuration().get_voters().to_vec(),
             cells: proof.root().root().cells(),

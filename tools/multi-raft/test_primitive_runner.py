@@ -517,38 +517,38 @@ class PlanningTests(unittest.TestCase):
                 with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
                     runner.storage_probe(other, runtime)
 
-    def test_v8_storage_retry_selects_only_the_compiled_slice(self):
-        plans = runner.plan(self.inventory, ["javascript-cell-storage"], ["retry"])
-        expected = "javascript-cell-storage-retry-umq1"
-        plan = next(item for item in plans if item["name"] == expected)
-        compiled = runner.guest_storage_retry(plan)
-        self.assertEqual(compiled["case"], "primitives_storage_sql_kv_atomicity")
-        self.assertEqual(runner.execution_slots(compiled), (3, 3))
-        self.assertNotIn("diagnostic", compiled)
-        self.assertTrue(runner.voter_deployment(compiled)["guest_storage_retry"])
+    def test_guest_storage_retry_selects_unmanaged_quorum_profiles(self):
+        for runtime, feature in (("V8", "javascript"), ("CPython", "python")):
+            entry = f"{feature}-cell-storage"
+            expected = {f"{entry}-retry-{suffix}" for suffix in ("umq1", "umq2", "ueq1", "ueq2")}
+            plans = runner.plan(self.inventory, [entry], ["retry"])
+            self.assertEqual(len(plans), 16)
+            selected = set()
+            for plan in plans:
+                with self.subTest(runtime=runtime, profile=plan["name"]):
+                    if plan["name"] not in expected:
+                        with self.assertRaisesRegex(lab.RunnerError, "needs an unmanaged Quorum"):
+                            runner.guest_storage_retry(plan, runtime)
+                        continue
+                    compiled = runner.guest_storage_retry(plan, runtime)
+                    selected.add(compiled["name"])
+                    self.assertEqual(compiled["case"], "primitives_storage_sql_kv_atomicity")
+                    self.assertEqual(compiled["guest_storage_retry"], runtime)
+                    self.assertEqual(runner.execution_slots(compiled), (3, 3))
+                    self.assertNotIn("diagnostic", compiled)
+                    deployment = runner.voter_deployment(compiled)
+                    self.assertTrue(deployment["guest_storage_retry"])
+                    self.assertEqual({key: deployment[key] for key in runner.SHARED}, plan["deployment"])
+            self.assertEqual(selected, expected)
+
+    def test_guest_storage_retry_selects_compiled_test_binaries(self):
         self.assertEqual(docker.image_binaries("javascript", "V8", guest_storage_retry=True)[1]["test"], runner.TEST)
         self.assertEqual(docker.image_binaries("javascript", "V8")[1]["test"], "primitive_node_storage_test")
-        for other in (item for item in plans if item["name"] != expected):
-            with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
-                runner.guest_storage_retry(other)
         with self.assertRaisesRegex(lab.RunnerError, "needs V8 or CPython"):
             docker.image_binaries("javascript", "Node", guest_storage_retry=True)
-
-    def test_cpython_storage_retry_selects_only_the_compiled_slice(self):
-        plans = runner.plan(self.inventory, ["python-cell-storage"], ["retry"])
-        expected = "python-cell-storage-retry-umq1"
-        selected = next(item for item in plans if item["name"] == expected)
-        compiled = runner.guest_storage_retry(selected, "CPython")
-        self.assertEqual(compiled["case"], "primitives_storage_sql_kv_atomicity")
-        self.assertEqual(compiled["guest_storage_retry"], "CPython")
-        self.assertNotIn("diagnostic", compiled)
-        self.assertEqual(runner.execution_slots(compiled), (3, 3))
         root, binaries = docker.image_binaries("python", "CPython", guest_storage_retry=True)
         self.assertEqual((root, binaries["test"]), (docker.PYTHON_BIN, runner.TEST))
         self.assertEqual(docker.image_binaries("python", "CPython")[1]["test"], "primitive_node_storage_test")
-        for other in (item for item in plans if item["name"] != expected):
-            with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
-                runner.guest_storage_retry(other, "CPython")
 
     def test_hybrid_language_executions_use_their_own_feature_and_driver_path(self):
         expected_by_entry = {"cell-storage": 96, "alarms-cron": 96, "filesystem": 96, "websocket": 64,

@@ -97,13 +97,15 @@ pub async fn run() -> Result<()> {
         context.scenario == "retry"
             && config.backend == "cell-group-raft"
             && config.namespace == "unmanaged"
-            && config.image == "materialized"
+            && matches!(config.image.as_str(), "materialized" | "extents")
             && config.minimum == "quorum"
-            && config.occupancy == 1
+            && matches!(config.occupancy, 1 | 2)
             && config.path == "sdk"
             && config.provider == "none",
         "unsupported guest storage retry cell"
     );
+    let image = config.image.clone();
+    let occupancy = config.occupancy;
     let mut slots = execution.plan().slots.clone();
     slots.sort_by_key(|slot| slot.slot);
     ensure!(
@@ -128,6 +130,10 @@ pub async fn run() -> Result<()> {
     let first = json!({"count": 2, "writes": 1});
     let later = json!({"count": 6, "writes": 2});
     let other = json!({"count": 5, "writes": 1});
+    let additional_cells = (occupancy == 2).then_some([
+        ("/cells/two", 7, 1, json!({"count": 7, "writes": 1})),
+        ("/peer-cells/two", 9, 2, json!({"count": 9, "writes": 1})),
+    ]);
     let expected_put = readback::expected(Some(2), Some(2));
     let expected_delete = readback::expected(Some(6), None);
     if python {
@@ -144,6 +150,20 @@ pub async fn run() -> Result<()> {
         &other,
     )
     .await?;
+    for (path, delta, slot, expected) in additional_cells.iter().flatten() {
+        read_reply(
+            write(url(*slot, path), "original", *delta).send().await?,
+            StatusCode::OK,
+            expected,
+        )
+        .await?;
+        read_reply(
+            read((slot + 1) % slots.len(), path).send().await?,
+            StatusCode::OK,
+            expected,
+        )
+        .await?;
+    }
     let upstream = slots[0]
         .endpoints
         .public
@@ -222,6 +242,14 @@ pub async fn run() -> Result<()> {
         )
         .await?;
     }
+    for (path, _, slot, expected) in additional_cells.iter().flatten() {
+        read_reply(
+            read((slot + 2) % slots.len(), path).send().await?,
+            StatusCode::OK,
+            expected,
+        )
+        .await?;
+    }
     execution.event("same-id-reconciled", &[IDENTITY])?;
 
     let secrets =
@@ -240,7 +268,7 @@ pub async fn run() -> Result<()> {
         ensure!(
             observation.slot == index
                 && observation.mode == "unmanaged"
-                && observation.image == "materialized"
+                && observation.image == image
                 && observation.minimum == "quorum"
                 && observation.groups.len() == 2
                 && observation.groups[0].history.starts_with("probe/")
@@ -248,8 +276,8 @@ pub async fn run() -> Result<()> {
                 && observation
                     .groups
                     .iter()
-                    .all(|group| group.cells == 1 && group.voters == [1, 2, 3]),
-            "the guest voter did not prove the two one-cell RF3 histories"
+                    .all(|group| u64::from(group.cells) == occupancy && group.voters == [1, 2, 3]),
+            "guest voter {index} reported the wrong RF3 storage deployment"
         );
         if let Some(previous) = &groups {
             ensure!(

@@ -185,24 +185,28 @@ def kv_probe(execution):
     return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
 
 
-def require_storage_layout(execution, runtime):
+def is_unmanaged_quorum_storage_retry(execution, runtime):
     deployment = execution["deployment"]
     entry = coverage.PYTHON_STORAGE_ENTRY if runtime == "CPython" else coverage.NODE_STORAGE_ENTRY
-    require(execution["entry"] == entry and execution["scenario"] == "retry"
+    return (execution["entry"] == entry and execution["scenario"] == "retry"
             and deployment["feature"] == GUEST_FEATURES[runtime] and deployment["namespace"] == "unmanaged"
-            and deployment["image"] == "materialized" and deployment["minimum"] == "quorum"
-            and deployment["occupancy"] == 1,
-            f"The {runtime} storage probe needs the unmanaged materialized Quorum storage retry deployment")
+            and deployment["minimum"] == "quorum")
 
 
 def storage_probe(execution, runtime="Node"):
-    require_storage_layout(execution, runtime)
+    deployment = execution["deployment"]
+    require(is_unmanaged_quorum_storage_retry(execution, runtime)
+            and deployment["image"] == "materialized" and deployment["occupancy"] == 1,
+            f"The {runtime} storage probe needs the unmanaged materialized Quorum storage retry deployment")
     return {**execution, "case": STORAGE_PROBES[runtime], "diagnostic": True}
 
 
 def guest_storage_retry(execution, runtime="V8"):
     require(runtime in {"V8", "CPython"}, "The compiled storage retry driver requires V8 or CPython")
-    require_storage_layout(execution, runtime)
+    deployment = execution["deployment"]
+    require(is_unmanaged_quorum_storage_retry(execution, runtime)
+            and deployment["image"] in {"materialized", "extents"} and deployment["occupancy"] in {1, 2},
+            f"The {runtime} storage retry driver needs an unmanaged Quorum storage retry deployment")
     require(execution["case"] == "primitives_storage_sql_kv_atomicity"
             and len(execution["cells"]) == 1 and execution["cells"][0]["configuration"]["path"] == "sdk",
             f"The {runtime} storage retry driver requires the exact SDK storage cell")
@@ -572,9 +576,9 @@ def main():
                         help="run: diagnose one selected execution without recording acceptance evidence")
     retry = parser.add_mutually_exclusive_group()
     retry.add_argument("--v8-storage-retry", action="store_const", const="V8", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one unmanaged materialized Quorum V8 storage retry cell")
+                       help="run: use the compiled driver for one unmanaged Quorum V8 storage retry cell")
     retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one unmanaged materialized Quorum CPython storage retry cell")
+                       help="run: use the compiled driver for one unmanaged Quorum CPython storage retry cell")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
