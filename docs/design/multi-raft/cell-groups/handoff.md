@@ -4,15 +4,15 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current CG-17 handoff through main `f10a22fbf940`
+## Current CG-17 handoff through main `34b210fbb`
 
 Written on 2026-12-02 for the next session. Next focus: finish CG-17, then
 CG-13, CG-15 and CG-16.
 
-Main now includes #275 and #276 at `9c3fa7a43`. The
-[current priorities](remaining-work.md#priorities-after-276) incorporate that
-revision and the private binding reservation follow-up in #278. The scoped
-records below retain each run's original source.
+Main includes the family changes in #275 and #276, private binding
+reservations in #278, and qualification fixture repairs in #280. The
+[full family priorities](#priorities-after-pr-280) account for the latest
+scoped checks. The records below retain each run's original source.
 
 - The invocation-port campaign stopped its lab VM and released its lock. The
   VM's disk and Docker build cache were kept.
@@ -623,8 +623,9 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 The shared implementation gap is the ordinary binding handoff. #278 landed
 reservation and recovery infrastructure. #281 proposes the source dispatch
 checkpoint and pre-dispatch expiry decision. The next shared implementation
-slice for cases 21, 22 and 24 is to prove the target reservation from that
-checkpoint, publish the source arm and submit the dedicated terminal proposal.
+slice for cases 21, 22 and 24 is to reserve on the target from the source's
+prepared proof, commit a source arm referencing that reservation, and settle
+through the dedicated target terminal proposal.
 The Queue and EventStream pilots can establish where their deadlines fail
 while that work proceeds.
 See the [vacant target sequence design](unfinished-invocations.md#vacant-target-sequence-admission).
