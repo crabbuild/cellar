@@ -663,11 +663,28 @@ exited zero.
 The retained attempt manifest has SHA-256
 `ae8eaaac92237a6b133a5b7045fd5848e6b886d0fb677f5f6999fd612d26c6f1`.
 
+The same constrained KV profile at `c06bd071b` stopped earlier. Slot 0
+reopened a retained disk from the first campaign and refused `WrongIdentity`
+on its initial boot and both retained restart attempts. Both host reports
+ended in `report`, which the old runner used as its guest directory key.
+The runner now allocates a fresh guest root per invocation. The retained
+voter log has SHA-256
+`2df1eb2dd00a3f230ece57671baf94ed0e740686ba04b2a92fa4211157769dff`.
+
 The first constrained KV clock pilot at `6dff61e55` stopped before the
 clock schedule when its three-voter run had no physical-control mailbox.
 The retained attempt manifest has SHA-256
 `2efd222f244838d2dca2ed1a1ec7f6ca4d2948f827368de13117b3a518127dda`.
 The runner now opens the mailbox for clock executions with three voters.
+The follow-up clock pilot at `c06bd071b` hit the same retained guest disk
+collision before reaching the control mailbox. Its voter log matches the
+KV retry log digest above.
+
+The constrained materialized/Quorum Queue retry pilot at `c06bd071b`
+started three voters. An SDK batch submission returned ambiguous HTTP 504
+with `Execution(Refused(Unavailable))` before the reply-loss drill. Its
+attempt manifest has SHA-256
+`cb96aadfd827a095c838df7f95e7845dbd4a0e6b73895d31c8778bd4ed8dba5c`.
 
 The managed materialized/Quorum Docker SQL leader pilot at `bfb95113b`
 observed the dependent SQL commit, killed the owning container with exit 137

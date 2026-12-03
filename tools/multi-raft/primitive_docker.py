@@ -641,6 +641,19 @@ def preflight(lab, image, revision, manifest):
     return digests
 
 
+def allocate_guest_run(lab):
+    """Keep retained disks private to this invocation, including report resumes."""
+    home = Path(lab.run('printf %s "$HOME"'))
+    require(home.is_absolute(), "The Docker lab needs an absolute guest home")
+    parent = home / "cellar-primitive"
+    directory = Path(lab.run("set -eu\numask 077\n"
+                             f"mkdir -p -- {shlex.quote(str(parent))}\n"
+                             f"mktemp -d -- {shlex.quote(str(parent / 'run.XXXXXXXXXX'))}").rstrip("\n"))
+    require(directory.parent == parent and re.fullmatch(r"run\.[A-Za-z0-9]{10}", directory.name),
+            "The Docker lab returned an invalid run directory")
+    return str(directory)
+
+
 def stage_image(lab, image, report, guest_report, digests):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
     directory = report / "binaries" / "native"

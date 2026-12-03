@@ -573,8 +573,9 @@ durability minima.
   wake. The new live transfer drill holds compensation until the old
   callback drops and the successor resumes the same attempt. The retained
   variant exercises a changed deployment over the pending compensation.
-  Both use the same definition at registration and startup. Their runtime
-  qualification is pending.
+  The native runs passed both drills at `671db0bc4`. They exercised
+  materialized and extent images. Independent-process kills and the
+  real-RustFS variants remain open.
 - Needed:
   - cancellation and compensation across a leader kill, with stale settlement
     refused;

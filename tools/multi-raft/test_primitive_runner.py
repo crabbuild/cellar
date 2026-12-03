@@ -406,6 +406,30 @@ class DockerContractTests(unittest.TestCase):
     LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
               "memory.current": "1"}
 
+    def test_guest_runs_cannot_reuse_a_retained_voter_directory(self):
+        class Lab:
+            def __init__(self, home):
+                self.home = home
+
+            def run(self, command):
+                if command == 'printf %s "$HOME"':
+                    return str(self.home)
+                return subprocess.check_output(["sh", "-c", command], text=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            client = Lab(Path(directory))
+            first = Path(docker.allocate_guest_run(client))
+            disk = first / "kv-binding-retry-mes1-1" / "slot-0"
+            disk.mkdir(parents=True)
+            marker = disk / "identity"
+            marker.write_text("retained")
+            second = Path(docker.allocate_guest_run(client))
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.parent, second.parent)
+            self.assertEqual(second.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(list(second.iterdir()), [])
+            self.assertEqual(marker.read_text(), "retained")
+
     def test_the_record_names_the_container_its_disk_and_its_cgroup(self):
         record = docker.docker_process(self.CONTAINER, "/guest/slot-0", f"/system.slice/docker-{self.CONTAINER}.scope",
                                        self.LIMITS, "v" * 64)

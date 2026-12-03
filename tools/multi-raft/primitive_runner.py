@@ -30,7 +30,7 @@ import sys
 import time
 
 import primitive_coverage as coverage
-from primitive_docker import Colima, Docker, preflight, stage_image
+from primitive_docker import Colima, Docker, allocate_guest_run, preflight, stage_image
 from primitive_lab import Development, RunnerError, redact, require, write_json
 
 ROOT = coverage.ROOT
@@ -375,9 +375,9 @@ def main():
                     "the Docker platform needs --image, --colima-profile and --colima-home")
             require(not dirty, "The Docker platform runs only a committed, clean source")
             lab = Colima(args.colima_profile, args.colima_home)
-            guest = lab.run('printf %s "$HOME"') + f"/cellar-primitive/{report.name}"
-            binaries = stage_image(lab, args.image, report, f"{guest}/report",
-                                   preflight(lab, args.image, revision, source_manifest()))
+            digests = preflight(lab, args.image, revision, source_manifest())
+            guest = allocate_guest_run(lab)
+            binaries = stage_image(lab, args.image, report, f"{guest}/report", digests)
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):

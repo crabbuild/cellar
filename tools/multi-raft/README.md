@@ -308,7 +308,10 @@ requested one-CPU and 3-GiB limits. Their plans, contexts and observations say
 ### Primitive runner Docker platform
 
 `run --platform docker` deploys each execution on a dedicated Colima lab. It
-needs the image built from the committed, clean source it runs:
+needs the image built from the committed, clean source it runs. Each invocation
+allocates a fresh private guest directory, including when it resumes a host
+report. The host report names attempts, while the guest directories retain
+the physical disks of failed attempts for diagnosis.
 
 ```sh
 revision=$(git rev-parse HEAD)
