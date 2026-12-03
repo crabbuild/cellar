@@ -373,6 +373,13 @@ JavaScript and 592 Python cells.
    The origin connection closed before a fresh request succeeded. Native
    V8, Node through Axum and the Python regression all passed against
    local RustFS at materialized Quorum.
+   The hosted `python-axum-websockets` suite passed on owned RustFS with
+   host `004aacbdc` at materialized Quorum. The ordinary Axum `CellarService`
+   preserved the surviving Python Room sessions, their ordered frames and
+   replicated metadata across leader movement. The stopped owner produced
+   1006 for its session, and reconnect and typed polled refusal passed.
+   The three voters started in one host process. The remaining Axum
+   profiles and independent process faults still need evidence.
    The hosted `python-cron-leader` suite passed on owned RustFS at
    materialized Quorum with host `004aacbdc`. It stopped the voter owning
    the armed cron occurrence. A successor held the same cron cell and

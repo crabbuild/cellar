@@ -637,8 +637,14 @@ Implemented on branch `claude/cg17-python-shared-cells`:
   `tests/support/shared_counter.rs` and `tests/support/shared_sessions.rs` in
   `cellar-javascript`.
 
-Not covered yet: Python through the Axum `CellarService` ingress, process
-kills, owner partitions and the CG17-08 lifecycle matrix.
+The `python-axum-websockets` RustFS suite uses the same Python `Room` through
+the ordinary Axum `CellarService` at materialized Quorum. It passed on host
+`004aacbdc`. The surviving owner retained frames, tags, attachment and
+auto-response state across a leader move and the later leader stop. The
+stopped owner's session produced a 1006 close event. A new connection and
+the typed polled refusal remained available. The three voters share a host
+process. The remaining Axum profiles, independent process loss, owner
+partitions and the CG17-08 lifecycle matrix still need evidence.
 
 ### Increment 4 development fixtures
 

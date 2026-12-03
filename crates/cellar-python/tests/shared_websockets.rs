@@ -1,16 +1,17 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! The streaming example's `Room`, in Python, as a shared-group class: the
-//! WebSocket session scenario of `shared_sessions.rs` on native RF3, in both
-//! image forms and both durability minima, across a leader move, leader loss
-//! and owner loss, against a local store or an isolated real RustFS. CPython
+//! WebSocket session scenario of `shared_sessions.rs` over hosted RF3, with
+//! both image forms and minima through native ingress and materialized Quorum
+//! through Axum on isolated RustFS. The same leader and owner faults apply. CPython
 //! starts once per process, so one process runs one case and one application
 //! serves every configuration's cluster in turn.
 //! See `docs/design/multi-raft/cell-groups/language-adapters.md`, increment 3.
 #![allow(clippy::disallowed_methods)]
+#![recursion_limit = "256"]
 
 use anyhow::{ensure, Result};
-use cellar::sdk::consensus::RaftImageStorage;
+use cellar::sdk::consensus::{Durability, RaftImageStorage};
 use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
 
 #[path = "../../cellar-javascript/tests/support/native.rs"]
@@ -25,16 +26,25 @@ mod shared_cluster;
 #[path = "../../cellar-javascript/tests/support/shared_sessions.rs"]
 mod shared_sessions;
 
+const AXUM: &str = "rustfs_python_axum_websocket_sessions_survive_leader_moves";
+
 /// Each case and whether libtest would ignore it by default.
-const CASES: [(&str, bool); 2] = [
+const CASES: [(&str, bool); 3] = [
     ("python_websocket_sessions_survive_leader_moves", false),
     (
         "rustfs_python_websocket_sessions_survive_leader_moves",
         true,
     ),
+    (AXUM, true),
 ];
 
-fn qualify(real_rustfs: bool) -> Result<()> {
+fn qualify(case: &str) -> Result<()> {
+    let real_rustfs = case.starts_with("rustfs_");
+    let ingress = if case == AXUM {
+        shared_cluster::Ingress::Axum
+    } else {
+        shared_cluster::Ingress::Native
+    };
     let source = Source::new(include_str!("shared_websockets.py"), "shared_websockets.py")
         .events([EventKind::Fetch])
         .cell_events(
@@ -62,20 +72,20 @@ fn qualify(real_rustfs: bool) -> Result<()> {
                 .enable_all()
                 .build()?;
             let echo = runtime.block_on(shared_sessions::echo_server())?;
-            shared_cluster::qualify("shared Python WebSocket Native", |image, minimum| {
+            let run = |image, minimum| {
                 // Each configuration owns its store prefix: the catalog
                 // identities repeat across configurations.
-                let case = format!("python-websockets-{minimum:?}").to_lowercase();
+                let case = match ingress {
+                    shared_cluster::Ingress::Native => {
+                        format!("python-websockets-{minimum:?}").to_lowercase()
+                    }
+                    shared_cluster::Ingress::Axum => "python-websockets-axum-quorum".into(),
+                };
                 let store = real_rustfs
                     .then(|| rustfs::store(&case, image == RaftImageStorage::Extents))
                     .transpose()?;
-                let deployment = shared_sessions::deployment(
-                    image,
-                    minimum,
-                    shared_cluster::Ingress::Native,
-                    &echo.url,
-                    store,
-                );
+                let deployment =
+                    shared_sessions::deployment(image, minimum, ingress, &echo.url, store);
                 runtime.block_on(async {
                     let mut cluster =
                         shared_cluster::start(application.clone(), deployment).await?;
@@ -83,7 +93,15 @@ fn qualify(real_rustfs: bool) -> Result<()> {
                     let closed = cluster.close().await;
                     exercised.and(closed)
                 })
-            })
+            };
+            match ingress {
+                shared_cluster::Ingress::Native => {
+                    shared_cluster::qualify("shared Python WebSocket Native", run)
+                }
+                shared_cluster::Ingress::Axum => {
+                    run(RaftImageStorage::Materialized, Durability::Quorum)
+                }
+            }
         })
     }?;
     ensure!(
@@ -94,5 +112,5 @@ fn qualify(real_rustfs: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    shared_cases::run(&CASES, qualify)
+    shared_cases::run_named(&CASES, qualify)
 }

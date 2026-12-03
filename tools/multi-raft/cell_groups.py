@@ -472,6 +472,15 @@ SUITES = {
         "turn. No Axum ingress, independent voter processes, owner partition or complete "
         "WebSocket family is qualified.",
     ),
+    "python-axum-websockets": (
+        "shared_websockets",
+        ("rustfs_python_axum_websocket_sessions_survive_leader_moves",),
+        "the CPython Room over Axum on hosted shared RF3",
+        "Materialized Quorum through CellarService. Verify attachments, tags, auto-response "
+        "renewals and dialed frames across a leader move. Stop the leader and check survival "
+        "of the other owner's session, its peer's 1006 close callback, reconnect and typed "
+        "polled refusal. The voters share one host process.",
+    ),
     "javascript-bindings": (
         "shared_bindings",
         (
@@ -1259,6 +1268,7 @@ SUITES = {
 ADAPTER_PACKAGES = {
     "javascript-websockets": ("cellar-javascript", "embed,node"),
     "python-websockets": ("cellar-python", "embed"),
+    "python-axum-websockets": ("cellar-python", "embed"),
     "javascript-bindings": ("cellar-javascript", "embed,node"),
     "python-bindings": ("cellar-python", "embed"),
     "python-cron-leader": ("cellar-python", "embed"),
@@ -1857,6 +1867,7 @@ def main():
                                                    "javascript-named-service-cancellation",
                                                    "python-cron-leader", "python-alarm-leader",
                                                    "javascript-queue-s3", "python-queue-s3",
+                                                   "python-axum-websockets",
                                                ) else 2)}), flush=True)
 
 
