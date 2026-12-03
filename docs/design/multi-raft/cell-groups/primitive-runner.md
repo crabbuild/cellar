@@ -791,7 +791,9 @@ read and cursor results, including the external stream's length and digest.
 The expanded physical leader run is pending.
 
 The clock driver rewinds all voters after autonomous expiry and reads the
-original key before its captured deadline to prove the row was removed. It
+original key before its captured deadline to check that the value stays
+absent. The committed expiry cutoff can hide expired rows during bounded
+cleanup. The driver
 then writes a new value at the same key and advances all clocks beyond the
 old deadline while the newer value's TTL is still live. Each readback
 records the successor's wall and monotonic clocks immediately before and
@@ -823,7 +825,22 @@ requires the joined `node_lease_expired` report and the original container's
 pause, resume and exit events. The surviving quorum must keep its logical
 history and serve the original value through SDK, Native HTTP and Axum.
 A second voter checks the original metadata and TTL. The diagnostic emits
-no acceptance marker. Its physical execution remains due.
+no acceptance marker. At `647a36fae` the probe stopped during setup with zero
+cells in the KV group. It had enrolled the probe group before asking both
+groups to report the target occupancy. At `58b430632` it uses the ordinary
+KV preparation to enroll both groups before selecting the owner. The corrected
+physical run remains due.
+
+Both extent/S3 clock attempts at `647a36fae` reached the coordinated rewind.
+The first failed when the Native HTTP read reached SQLite and exhausted its
+original deadline waiting for archive proof. The traced repeat returned the
+original value on the Axum path after rewind. The aggregate applied index can
+advance before the expiry cutoff covers all three original writes. The next
+drill needs to observe the exact committed expiry horizon for each key and the
+archive coverage of that cut before the public readbacks. Both attempts
+verified zero cells. The attempt manifests have SHA-256 digests
+`2e3d334eaeeea0fce98cf405214b1512280ae69fb4487d02a9d4a9af72cfa2ca`
+and `d211b6165c0c06457a7a9936435354b0b1ae6b3bb542cfc44fac55315afd3cc1`.
 
 The managed materialized/Quorum `c06bd071b` pilot on a fresh guest root
 completed the three voter clock rewinds to -31,807 ms. The SDK readback
