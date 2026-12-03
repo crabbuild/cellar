@@ -347,9 +347,11 @@ impl CellGroupDispatcher {
         if bytes.len() > bound {
             return Err(CellDispatchError::Invalid("binding target bounds"));
         }
+        // Retain the route through retry without taking the slot needed by
+        // the system command that settles the reservation.
         let admission = self
-            .budget
-            .acquire(40 * 1024)
+            .binding_budgets
+            .acquire_target_route()
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
         let session = self
             .directory
