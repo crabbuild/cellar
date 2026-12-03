@@ -256,7 +256,7 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     });
     let signals = Arc::new(contract::Signals::default());
     let (application, configuration) =
-        application_with_sink(signals.clone(), false, false, WORKFLOW_DEFINITION)?;
+        application_with_sink(signals.clone(), false, false, WORKFLOW_DEFINITION, None)?;
     let class = cellar::deploy::workflow_class(contract::SCRIPT);
     let mut fixture = Fixture::with_application(extents, &class, application, store).await?;
     fixture.configuration = Some(configuration);

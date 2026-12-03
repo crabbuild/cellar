@@ -40,9 +40,13 @@ fn definition(version: &str) -> cellar::sdk::workflow::Definition {
 
 async fn refuse_changed_definition(cluster: &ManagedCluster, generation: u8) -> Result<()> {
     let signals = Arc::new(contract::Signals::default());
-    let (application, mut configuration) =
-        application_with_sink(signals.clone(), false, true, [95; 32])?;
-    configuration.workflow_bindings[0].settings.definition = Some(definition("replacement"));
+    let (application, configuration) = application_with_sink(
+        signals.clone(),
+        false,
+        true,
+        [95; 32],
+        Some(definition("replacement")),
+    )?;
     let mut candidate = cluster.fixtures[0].clone();
     candidate.application = application;
     candidate.configuration = Some(configuration);

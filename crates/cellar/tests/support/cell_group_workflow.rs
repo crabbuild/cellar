@@ -19,18 +19,12 @@ mod deletion;
 const CALLBACK_TIMEOUT_MS: u64 = 30_000;
 const WORKFLOW_DEFINITION: [u8; 32] = [94; 32];
 
-fn application(
-    signals: Arc<contract::Signals>,
-    scheduled: bool,
-) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    application_with_sink(signals, scheduled, !scheduled, WORKFLOW_DEFINITION)
-}
-
 fn application_with_sink(
     signals: Arc<contract::Signals>,
     scheduled: bool,
     include_sink: bool,
-    definition: [u8; 32],
+    code_digest: [u8; 32],
+    definition: Option<cellar::sdk::workflow::Definition>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let worker_signals = signals.clone();
     let workflow_signals = signals.clone();
@@ -57,7 +51,7 @@ fn application_with_sink(
         .raft_cell(sink, |ctx, _| {
             Ok(Arc::new(Sink(contract::Sink(ctx.storage()?))))
         })?
-        .raft_workflow("Orders", definition, move |ctx, event, step| {
+        .raft_workflow("Orders", code_digest, move |ctx, event, step| {
             Box::pin(workflow(ctx, event, step, workflow_signals.clone()))
         })?,
     );
@@ -71,7 +65,10 @@ fn application_with_sink(
         environment: "WF".into(),
         workflow: "orders".into(),
         class: "Orders".into(),
-        settings: Default::default(),
+        settings: cellar::application::workflow::BindingSettings {
+            definition,
+            ..Default::default()
+        },
     }];
     if scheduled {
         options.workflow_bindings[0].settings.schedules = vec!["* * * * *".into()];
@@ -618,10 +615,15 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
         None => catalog_fault::Store::default(),
     });
     let signals = Arc::new(contract::Signals::default());
-    let (app, mut config) = application(signals.clone(), scheduled)?;
-    if matches!(scenario, Scenario::Compensation(_)) {
-        config.workflow_bindings[0].settings.definition = Some(compensation::original_definition());
-    }
+    let definition =
+        matches!(scenario, Scenario::Compensation(_)).then(compensation::original_definition);
+    let (app, config) = application_with_sink(
+        signals.clone(),
+        scheduled,
+        !scheduled,
+        WORKFLOW_DEFINITION,
+        definition,
+    )?;
     let mut fixture = Fixture::with_namespaces(
         extents,
         &[
