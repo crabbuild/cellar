@@ -344,7 +344,7 @@ JavaScript and 592 Python cells.
    five-second ingress deadline. SQL returned its child result at 1,547 ms
    and KV at 3,239 ms. The Queue child submitted at 4,763 ms after its
    source arm was proved. The fetch deadline expired at 5,000 ms before
-   its receipt was returned. The next Queue-group archive upload resumed
+   its receipt was returned. The Queue-group archive upload completed
    after that cutoff. This trace reached target submission, later than
    the earlier failure before Queue entry.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
