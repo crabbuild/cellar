@@ -365,6 +365,24 @@ not configured limits or synthetic host metrics. A recovered follower is not pro
 that every replica or every cell recovered. Selected-cut Quorum suffix loss is
 reported separately from missing S3-protected history.
 
+### Native transition history and process cuts
+
+The `native_cell_groups_faults` target supplies two scoped CG-15 checks.
+`managed_split_history_rejects_cross_cell_loss` replays public SDK receipts and
+local strong reads for two cells across all nine managed split phases in both
+image modes. It checks both possible group owners at each stable cut. Once a
+writer is active, it verifies the original receipt and exact replay, reads the
+retained bytes from that writer and requires a typed refusal for the other
+cell's minimum version token. The live trace's negative controls remove a
+phase, substitute a logical version, lose an acknowledged value, introduce a
+second writer and simulate duplicate execution.
+
+`group_install_and_membership_survive_process_crash` kills an owned subprocess
+at the six seed-install cuts and both joint-membership cuts in each image mode.
+It reopens the child's retained Raft Engine and image state and checks the
+selected closure. The broader CG-15 cases still require the remaining process
+cuts, combined public primitive histories and the physical campaign profiles.
+
 ## Required fault schedule
 
 Kill/restart at image sync, manifest sync, marker commit, enrollment, snapshot
