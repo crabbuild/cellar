@@ -456,6 +456,13 @@ impl DatabaseCell {
     }
 }
 
+fn structured_rpc_error(error: &anyhow::Error) -> anyhow::Result<RpcData> {
+    let cause = error.downcast_ref::<Error>().map(Error::cause);
+    Ok(RpcData::Structured(
+        cellar_native::rpc::encode_error(&error.to_string(), "Error", cause)?.into(),
+    ))
+}
+
 impl Cell for DatabaseCell {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
@@ -467,17 +474,7 @@ impl Cell for DatabaseCell {
                     let structured = matches!(args, RpcData::Structured(_));
                     match self.rpc(&method, args) {
                         Ok(response) => Ok(Output::Rpc(response)),
-                        Err(error) if structured => {
-                            let cause = error.downcast_ref::<Error>().map(Error::cause);
-                            Ok(Output::Rpc(RpcData::Structured(
-                                cellar_native::rpc::encode_error(
-                                    &error.to_string(),
-                                    "Error",
-                                    cause,
-                                )?
-                                .into(),
-                            )))
-                        }
+                        Err(error) if structured => Ok(Output::Rpc(structured_rpc_error(&error)?)),
                         Err(error) => Err(error),
                     }
                 }
