@@ -7,6 +7,7 @@ use super::storage::{RaftDispatch, RaftDispatchIo};
 use super::{consensus::*, HandlerFuture};
 use super::{Context, Storage};
 use crate::engine_api::RpcData;
+use crate::raft::cell_groups::CellRoutingLimits;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -775,8 +776,12 @@ fn admitted<T: Send + 'static>(
         if let Some(signal) = &call_scope.signal {
             signal.throw_if_aborted()?;
         }
+        // A durable callback can own a longer turn than an ordinary child
+        // route accepts. Pin the smaller window before resolving, enrolling
+        // or submitting the same child identity.
         let mut dispatch = crate::storage::capture_raft_dispatch()?
-            .ok_or(CommandFailure::UnsupportedCapability)?;
+            .ok_or(CommandFailure::UnsupportedCapability)?
+            .limit_source(Duration::from_millis(CellRoutingLimits::MAX_TIMEOUT_MS))?;
         if let Some(deadline) = call_scope.deadline_ms {
             let remaining = deadline
                 .checked_sub(crate::asyncrt::mono_ms())

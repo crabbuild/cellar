@@ -269,7 +269,7 @@ impl CellGroupDispatcher {
         {
             300_000
         } else {
-            60_000
+            CellRoutingLimits::MAX_TIMEOUT_MS
         };
         let deadline = limits
             .deadline_at_bounded(started, maximum_ms)
@@ -441,7 +441,7 @@ impl PendingCellCommand {
                 {
                     300_000
                 } else {
-                    60_000
+                    CellRoutingLimits::MAX_TIMEOUT_MS
                 },
             )
             .map_err(|e| error(CellDispatchError::Routing(e)))?

@@ -36,8 +36,10 @@ pub struct CellRoutingLimits {
 }
 
 impl CellRoutingLimits {
+    pub(crate) const MAX_TIMEOUT_MS: u64 = 60_000;
+
     pub(crate) fn deadline_at(self, started_at: u64) -> Option<u64> {
-        self.deadline_at_bounded(started_at, 60_000)
+        self.deadline_at_bounded(started_at, Self::MAX_TIMEOUT_MS)
     }
 
     pub(crate) fn deadline_at_bounded(self, started_at: u64, maximum_ms: u64) -> Option<u64> {

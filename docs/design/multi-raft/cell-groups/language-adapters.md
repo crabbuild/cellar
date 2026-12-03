@@ -375,6 +375,12 @@ builder. The composed Registry validates the configured services and the
 deployment names their Raft namespaces. A `SharedCell` declaration already
 selects the same service adapters.
 
+Queue and cron keep their configured callback deadlines. A dependent mutating
+binding call pins its deadline to the earlier of the source deadline, any
+shorter explicit call deadline and the routing layer's one-minute ceiling.
+Target resolution, enrollment, submission and same-identity retries share
+that deadline.
+
 ### Other bridge APIs
 
 These refuse on shared cells. The shared marker lets the adapter refuse them

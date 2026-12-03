@@ -309,8 +309,14 @@ Node tests each failed all four profiles. Six profiles traced three broker
 callbacks and later had no message in the broker and no matching SQL delivery.
 V8 extent/S3 instead returned HTTP 500 on the state read. Node materialized
 Quorum failed during node startup. This narrows the repeated delivery failure
-to the callback and settlement sequence. The logs do not isolate the guest
-failure that precedes settlement. RustFS, lifecycle
+to the callback and settlement sequence. A subsequent V8 trace follows the
+original callback's SQL child through source proof and target resolution to
+an immediate submission error. The ordinary route rejects timeouts over one
+minute, while the default durable callback can have five minutes remaining.
+In the old executable, the debugger observed a 296-second KV binding window
+at the routing layer's 60-second rejection branch. The follow-up caps the
+child's original dispatch window before resolution or submission. The binding
+fixtures are queued against that change. RustFS, lifecycle
 and the physical language campaigns remain open. The inventory and verifier
 now plan 1,184 language cells, 592 per language, using guest-facing SDK symbols
 and hashed language SDK sources. The full listed matrix has 6,056 required
