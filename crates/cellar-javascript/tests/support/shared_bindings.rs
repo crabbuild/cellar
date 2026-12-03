@@ -257,6 +257,26 @@ pub async fn run(
     minimum: Durability,
     store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<()> {
+    run_scenario(application, image, minimum, store, false).await
+}
+
+/// Isolate the existing first delivery oracle from leader transfer and cron.
+#[allow(dead_code)] // The CPython full fixture also includes this module.
+pub async fn run_first_queue_round(
+    application: Arc<dyn Application>,
+    image: RaftImageStorage,
+    minimum: Durability,
+) -> Result<()> {
+    run_scenario(application, image, minimum, None, true).await
+}
+
+async fn run_scenario(
+    application: Arc<dyn Application>,
+    image: RaftImageStorage,
+    minimum: Durability,
+    store: Option<Arc<dyn object_store::ObjectStore>>,
+    first_queue_round: bool,
+) -> Result<()> {
     let cluster = shared_cluster::start_with_bindings(
         application,
         Deployment {
@@ -287,6 +307,9 @@ pub async fn run(
             "before",
         )
         .await?;
+        if first_queue_round {
+            return Ok(());
+        }
         let successor = cluster.move_leader().await?;
         round(&client, &cluster, leader, "after").await?;
         let retained = send(
