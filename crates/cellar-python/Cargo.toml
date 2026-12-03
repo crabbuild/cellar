@@ -158,6 +158,12 @@ path = "tests/shared_named_service.rs"
 harness = false
 required-features = ["embed"]
 
+[[test]]
+name = "shared_cron"
+path = "tests/shared_cron.rs"
+harness = false
+required-features = ["embed"]
+
 [[bin]]
 name = "cellar-streaming-python"
 path = "../../examples/streaming/python.rs"

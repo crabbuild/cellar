@@ -156,6 +156,7 @@ class SqlCampaignTests(unittest.TestCase):
                                      "javascript-dependent-typed-rpc",
                                      "python-named-service-cancellation",
                                      "javascript-named-service-cancellation",
+                                     "python-cron-leader",
                                  ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
@@ -547,6 +548,14 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_typed_rpc")
         self.assertEqual(cases, ("rustfs_python_shared_dependent_typed_rpc_preserves_target_receipt",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_cron_leader_selects_the_hosted_cpython_adapter(self):
+        suite = "python-cron-leader"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_cron")
+        self.assertEqual(cases, ("rustfs_python_shared_cron_declines_retry_after_leader_stop",))
         self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
         self.campaign(suite=suite)
 

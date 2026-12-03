@@ -353,6 +353,14 @@ JavaScript and 592 Python cells.
    The origin connection closed before a fresh request succeeded. Native
    V8, Node through Axum and the Python regression all passed against
    local RustFS at materialized Quorum.
+   The hosted `python-cron-leader` suite passed on owned RustFS at
+   materialized Quorum with host `004aacbdc`. It stopped the voter owning
+   the armed cron occurrence. A successor held the same cron cell and
+   occurrence in a higher term before the scheduled minute. The forwarded
+   CPython callback committed one keyed effect in a separate SQL group.
+   The history recorded attempt 1 as `failed_no_retry` and armed the next
+   minute. No application request triggered recovery. The three voters
+   started in one host process.
    The packaged SQL diagnostic now selects Node, V8 or CPython for
    unmanaged materialized Quorum. An ordinary guest cell calls
    `Context.sql("DB").query` against a separate reserved SQL group.

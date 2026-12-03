@@ -648,6 +648,14 @@ cron namespaces each have their own RF3 group. One voter reads the completed
 cron history entry and another serves the guest-written value for that exact
 occurrence through native ingress.
 
+The `python-cron-leader` RustFS suite stops the hosted cron group's leader
+before the due minute at materialized Quorum. The successor carries the
+same occurrence into a higher term. An ordinary CPython scheduled handler
+commits one occurrence-keyed SQL result, calls `Scheduled.no_retry`, and
+then fails. The suite observes one terminal attempt and the next minute's
+alarm. This passed on local RustFS with host `004aacbdc`. It uses three
+voters in one process.
+
 `node_shared_queue_isolated_extents_s3`,
 `javascript_shared_queue_isolated_extents_s3` and
 `python_shared_queue_isolated_extents_s3` select the Queue round with

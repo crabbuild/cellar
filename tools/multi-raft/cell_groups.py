@@ -493,6 +493,14 @@ SUITES = {
         "Observe the completed cron occurrence and its committed guest effect through different "
         "voters. Three voters share one host process. Typed RPC has a separate gate.",
     ),
+    "python-cron-leader": (
+        "shared_cron",
+        ("rustfs_python_shared_cron_declines_retry_after_leader_stop",),
+        "a forwarded CPython scheduled callback after the cron-group leader stops",
+        "Materialized Quorum. Stop the voter that owns the armed cron occurrence. Observe "
+        "the same occurrence in a higher term, one committed guest SQL effect, the terminal "
+        "no-retry history and the next alarm. The three voters start in one host process.",
+    ),
     "python-named-service-cancellation": (
         "shared_named_service",
         ("rustfs_python_shared_named_service_cancels_after_checkpoint",),
@@ -1227,6 +1235,7 @@ ADAPTER_PACKAGES = {
     "python-websockets": ("cellar-python", "embed"),
     "javascript-bindings": ("cellar-javascript", "embed,node"),
     "python-bindings": ("cellar-python", "embed"),
+    "python-cron-leader": ("cellar-python", "embed"),
     "python-named-service-cancellation": ("cellar-python", "embed"),
     "javascript-named-service-cancellation": ("cellar-javascript", "embed,node"),
     "javascript-typed-rpc": ("cellar-javascript", "embed,node"),
@@ -1817,6 +1826,7 @@ def main():
                                                    "javascript-dependent-typed-rpc",
                                                    "python-named-service-cancellation",
                                                    "javascript-named-service-cancellation",
+                                                   "python-cron-leader",
                                                ) else 2)}), flush=True)
 
 
