@@ -1,14 +1,16 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Replay a committed absolute sleep on a successor with an earlier wall clock.
+//! Workflow sleep and event-wait replay across clock changes.
 
 use super::*;
 use std::{sync::atomic::AtomicI64, time::Instant};
 
 pub(super) const INSTANCE: &str = "absolute-sleep";
+pub(super) const EVENT_INSTANCE: &str = "event-before-deadline";
 pub(super) const HORIZON_MS: i64 = 15_000;
 const MAX_REWIND_MS: i64 = 5_500;
 const VOTER_CLOCK_PERIOD_MS: i64 = 10;
+const EVENT_WAIT_MS: i64 = 8_000;
 
 pub(super) struct Clock {
     wall_ms: i64,
@@ -79,6 +81,64 @@ pub(super) async fn workflow(
             StructuredValue::from_json(json!(deadline))
         })
         .await
+}
+
+pub(super) async fn event_workflow(
+    steps: Step,
+    signals: Arc<contract::Signals>,
+) -> Result<StructuredValue> {
+    if signals.first.fetch_add(1, Ordering::SeqCst) == 0 {
+        signals
+            .event_wait_started_ms
+            .store(cellar::asyncrt::wall_ms(), Ordering::SeqCst);
+    } else {
+        signals.timeout_started.notify_one();
+        signals.release_timeout.notified().await;
+    }
+    let event = steps
+        .wait_for_event(
+            "approval",
+            WaitOptions::new("approve").timeout(EVENT_WAIT_MS as f64),
+        )
+        .await?;
+    contract::check_complex(&contract::field(&event, "payload"));
+    signals.last.fetch_add(1, Ordering::SeqCst);
+    Ok(event)
+}
+
+pub(super) async fn exercise_event_wait(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    signals: &contract::Signals,
+    clock: &Clock,
+) -> Result<()> {
+    let owner = managed_fixture::leader(&cluster.hosts, group).await?;
+    call_at(cluster, owner, "create", EVENT_INSTANCE).await?;
+    state(cluster, EVENT_INSTANCE, "waiting").await?;
+    let first_sample = signals.event_wait_started_ms.load(Ordering::SeqCst);
+    ensure!(first_sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == owner as i64);
+    let earliest_deadline = first_sample + EVENT_WAIT_MS;
+    let latest_deadline = clock.now(owner) + EVENT_WAIT_MS;
+    call_at(cluster, owner, "event", EVENT_INSTANCE).await?;
+    ensure!(
+        clock.now(owner) < earliest_deadline,
+        "Workflow event did not commit before the recorded wait deadline"
+    );
+    cellar::asyncrt::timeout(TIMEOUT, signals.timeout_started.notified()).await?;
+    ensure!(signals.last.load(Ordering::SeqCst) == 0);
+
+    // Hold only the callback. Its event and original wait remain committed.
+    let approach = latest_deadline - clock.now(owner) - 500;
+    if approach > 0 {
+        cellar::asyncrt::sleep(Duration::from_millis(approach as u64)).await;
+    }
+    let advance = (latest_deadline - clock.now(owner)).max(0) + VOTER_CLOCK_PERIOD_MS;
+    clock.offsets_ms[owner].store(advance, Ordering::SeqCst);
+    ensure!(clock.now(owner) > latest_deadline);
+    signals.release_timeout.notify_one();
+    state(cluster, EVENT_INSTANCE, "complete").await?;
+    ensure!(signals.last.load(Ordering::SeqCst) == 1);
+    Ok(())
 }
 
 pub(super) async fn exercise(

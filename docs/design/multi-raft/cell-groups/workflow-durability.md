@@ -46,6 +46,10 @@ external operation can give each operation its own stable suffix.
 
 Sleep, event and retry deadlines become new committed alarm generations. They
 release the physical callback instead of retaining a per-instance idle task.
+An event wait uses the matching event's committed arrival time. A callback
+that resumes after its deadline can consume an event recorded before that
+deadline. An event recorded at or after the deadline remains queued and
+cannot satisfy that wait.
 Late completion cannot clear a replacement installation or write another
 Workflow generation's journal. Retained startup rediscovers work without client
 traffic when the persisted installation becomes due. A claimed installation

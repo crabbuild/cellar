@@ -1583,6 +1583,17 @@ async fn rustfs_workflow_absolute_sleep_resumes_after_wall_clock_rewind() -> Res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow_committed_event_survives_wait_deadline() -> Result<()> {
+    workflows::event_wait_replay(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned RustFS qualification backend"]
+async fn rustfs_workflow_committed_event_survives_wait_deadline() -> Result<()> {
+    workflows::event_wait_replay(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_alarm_failures_persist_backoff_and_rollback() -> Result<()> {
     alarms::qualify_failures(false, false).await
 }

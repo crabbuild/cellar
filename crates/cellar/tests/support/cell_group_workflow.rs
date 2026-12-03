@@ -252,6 +252,9 @@ async fn workflow(
     if event.instance_id == clock::INSTANCE {
         return clock::workflow(steps, signals).await;
     }
+    if event.instance_id == clock::EVENT_INSTANCE {
+        return clock::event_workflow(steps, signals).await;
+    }
     if let Some(schedule) = event.schedule {
         let scheduled = signals.clone();
         let output = steps
@@ -446,6 +449,7 @@ enum Scenario {
     Scheduled,
     Status,
     Clock,
+    EventDeadline,
     Deletion,
     Compensation(compensation::Cut),
 }
@@ -524,6 +528,15 @@ pub async fn absolute_sleep_replay(real: bool) -> Result<()> {
         Box::pin(case(real, false, extents, Scenario::Clock))
             .await
             .with_context(|| format!("Workflow absolute sleep RustFS={real} extents={extents}"))?;
+    }
+    Ok(())
+}
+
+pub async fn event_wait_replay(real: bool) -> Result<()> {
+    for extents in [false, true] {
+        Box::pin(case(real, false, extents, Scenario::EventDeadline))
+            .await
+            .with_context(|| format!("Workflow event deadline RustFS={real} extents={extents}"))?;
     }
     Ok(())
 }
@@ -615,6 +628,8 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     "workflow-status-progress"
                 } else if matches!(scenario, Scenario::Clock) {
                     "workflow-absolute-sleep"
+                } else if matches!(scenario, Scenario::EventDeadline) {
+                    "workflow-event-deadline"
                 } else if let Scenario::Compensation(cut) = scenario {
                     match cut {
                         compensation::Cut::RetainedRestart => "workflow-compensation",
@@ -685,7 +700,7 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
     fixture.cell_limits.workflow.max_stream_bytes = 3 * 1024 * 1024;
-    let clock = if matches!(scenario, Scenario::Clock) {
+    let clock = if matches!(scenario, Scenario::Clock | Scenario::EventDeadline) {
         let clock = fixture.domain.run(async { clock::Clock::new() }).await?;
         for (index, id) in [4, 5, 6].into_iter().enumerate() {
             fixture
@@ -735,7 +750,13 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 .await
                 .context("Workflow initial quorum leader")?;
             if let Some(clock) = &clock {
-                let result = clock::exercise(&cluster, group, &signals, clock).await;
+                let result = if matches!(scenario, Scenario::EventDeadline) {
+                    let result = clock::exercise_event_wait(&cluster, group, &signals, clock).await;
+                    signals.release_timeout.notify_one();
+                    result
+                } else {
+                    clock::exercise(&cluster, group, &signals, clock).await
+                };
                 clock.restore();
                 return result;
             }

@@ -787,31 +787,21 @@ impl Step {
                 }
                 let record = record.unwrap();
                 let deadline = number(&record, "deadline")?;
-                // A late event cannot satisfy an already-expired wait even
-                // if the cell only reopens after both deadlines have passed.
-                if deadline <= now() as f64 {
-                    let error = error(format!(
-                        "waitForEvent {:?} timed out waiting for event of type {:?}",
-                        String::from_utf16_lossy(&name), text(&record, "type")?,
-                    ));
-                    let mut failed = data(json!({
-                        "kind": "event", "status": "failed", "ordinal": number(&record, "ordinal")?,
-                    }))?;
-                    set(&mut failed, "error", &error_value(&error)?)?;
-                    shared.put(&key, &failed)?;
-                    return Err(error);
-                }
                 let consumed = shared.track(shared.storage.transaction_sync(|transaction| {
                     let current = read(transaction, &key)?.ok_or_else(|| error("event ledger disappeared"))?;
                     if text(&current, "status")? == "completed" { return property(&current, "value"); }
                     if text(&current, "status")? == "failed" { return Err(revive(&current)?); }
                     for (event_key, event) in list(transaction, &format!("{}event.", prefix(&shared.generation)))? {
                         if text(&event, "type")? != text(&current, "type")? { continue; }
+                        // Replay can run after the deadline. Use the event's
+                        // committed arrival to decide whether it can satisfy the wait.
+                        let timestamp = number(&event, "timestampMs")?;
+                        if timestamp >= deadline { continue; }
                         let mut value = data(json!({"type": text(&event, "type")?}))?;
                         if let Some(payload) = property(&event, "payload")? { set(&mut value, "payload", &payload)?; }
                         set(&mut value, "timestamp", &StructuredValue {
                             root: CloneValue::Reference(0),
-                            objects: vec![cellar_native::clone::Object::Date(number(&event, "timestampMs")?)],
+                            objects: vec![cellar_native::clone::Object::Date(timestamp)],
                         })?;
                         transaction.delete(&event_key)?;
                         let mut completed = data(json!({
@@ -827,10 +817,22 @@ impl Step {
                     }
                     Ok(None)
                 }))?;
-                Ok(match consumed {
-                    Some(value) => StepResult::Value(value),
-                    None => StepResult::Block(deadline),
-                })
+                if let Some(value) = consumed {
+                    return Ok(StepResult::Value(value));
+                }
+                if deadline <= now() as f64 {
+                    let error = error(format!(
+                        "waitForEvent {:?} timed out waiting for event of type {:?}",
+                        String::from_utf16_lossy(&name), text(&record, "type")?,
+                    ));
+                    let mut failed = data(json!({
+                        "kind": "event", "status": "failed", "ordinal": number(&record, "ordinal")?,
+                    }))?;
+                    set(&mut failed, "error", &error_value(&error)?)?;
+                    shared.put(&key, &failed)?;
+                    return Err(error);
+                }
+                Ok(StepResult::Block(deadline))
             })
         })
     }

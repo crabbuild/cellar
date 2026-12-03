@@ -809,6 +809,11 @@ and repeat both RustFS startup paths within their original deadlines.
    covered the offset changes, process suspension, leadership transfer,
    delayed delivery and expired lease recovery. The attempt manifest has
    SHA-256 `29053bd843920840bd35553b17079c8d58fdc16e318bc54418853950fac80cfc`.
+   The constrained managed extent/S3 repeat at `a5c5ad62a` also passed
+   SDK, Native HTTP and Axum. The independent verifier accepted all three
+   cells and the Docker journal across three groups, with 91 ledger records.
+   Its attempt manifest has SHA-256
+   `e9ba39b717f188860efe5939dcd03f7cba50dec68984ea71816e7c248522b9b5`.
    Other clock profiles still need runs. The first metrics refusal remains
    recorded at its original deadline.
    Paused queues now keep the cleanup wake for a purged delivery whose callback
@@ -949,6 +954,10 @@ and repeat both RustFS startup paths within their original deadlines.
    beyond the limit still refuses. Run the RF3 successor clock drill on both
    image modes and with RustFS, then extend case 30 to retries and independent
    Docker voters.
+   Event waits now compare the committed event timestamp with the stored
+   deadline before deciding whether the step timed out. The public fixture
+   commits an event before expiry, delays its callback past the deadline,
+   and checks the original payload and one completion after replay.
 5. Prove public recovery of an older payload cut (cases 8, 25 and 27).
    The filesystem fixture at `0dbd70d78` restored file and business bytes
    from the older archive in both native image modes under the two-receipt
