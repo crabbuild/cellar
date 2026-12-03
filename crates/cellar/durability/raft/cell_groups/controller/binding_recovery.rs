@@ -450,6 +450,20 @@ impl CellGroupController {
             super::commands::admit_with_binding_turn(shared, invocation, options, Some(turn))
                 .map_err(|error| *error.error.cause)?;
         let response = call.response().await.map_err(|error| {
+            let cause = match error.cause.as_ref() {
+                CellDispatchError::Archive(_) => "archive",
+                CellDispatchError::Runtime(RuntimeError::DeadlineExceeded) => "deadline",
+                cause if cause.refusal().is_some() => "refusal",
+                _ => "execution",
+            };
+            tracing::debug!(
+                target: "cellar::raft::binding",
+                phase = "target-reservation-response",
+                command = ?id,
+                ?minimum,
+                cause,
+                ambiguous = error.ambiguous,
+            );
             error.cause.refusal().cloned().map_or(
                 CellDispatchError::Execution(ExecutionError::Uncertain),
                 |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),

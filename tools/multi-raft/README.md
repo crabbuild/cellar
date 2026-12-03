@@ -722,6 +722,12 @@ Both image modes and original request/maintenance budgets remain in force.
 The focused `binding-ack-recovery` suite reruns both interrupted-Ack functions
 without replacing the original public binding/Consume deadline gates.
 
+`--suite binding-capacity --keep-going` runs the two materialized retained
+restart cases against separate RustFS prefixes. Both fill the target's receipt
+and client budgets and require the original outcome at the requested Quorum
+or S3 minimum. Use `RUST_LOG=cellar::raft::binding=debug,cellar::raft::group_archive=debug`
+to retain source and reservation phases in the case logs.
+
 The focused `binding-settlement-output-loss` suite first confirms an actual
 settlement archive write was denied, holds the fault beyond the admitted
 maintenance window, then restores the store without application traffic. It

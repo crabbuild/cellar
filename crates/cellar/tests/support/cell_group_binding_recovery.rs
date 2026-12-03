@@ -79,6 +79,12 @@ pub(super) async fn qualify_at_capacity() -> Result<()> {
 }
 
 pub(super) async fn qualify_at_capacity_on_rustfs(durability: Durability) -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     let case = match durability {
         Durability::Quorum => "binding-capacity-quorum",
         Durability::S3 => "binding-capacity-s3",

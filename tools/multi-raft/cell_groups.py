@@ -285,6 +285,18 @@ SUITES = {
         "No full primitive family, deployment/clock fault, independent voter process, "
         "load or all-voter disk loss is qualified by this suite.",
     ),
+    "binding-capacity": (
+        "native_cell_groups_primitives",
+        (
+            "rustfs_quorum_settles_binding_at_receipt_and_client_capacity",
+            "rustfs_s3_settles_binding_at_receipt_and_client_capacity",
+        ),
+        "exact interrupted binding settlement at target receipt and client capacity",
+        "Materialized native RF3 with RustFS, one SQL worker per voter, and the original deadlines. "
+        "Each case holds one child after its checkpoint and rejoins the original voter disks. "
+        "One case uses Quorum and one uses S3. Physical byte exhaustion and independent owner loss "
+        "remain separate evidence.",
+    ),
     "binding-ack-recovery": (
         "native_cell_groups_primitives",
         (
@@ -1474,7 +1486,7 @@ def main():
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
-    if args.keep_going and not docker_suite and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
+    if args.keep_going and not docker_suite and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
     if not args.target_directory.is_absolute():
@@ -1514,6 +1526,9 @@ def main():
                                      + limitations)
         elif docker_suite:
             record["planned_configurations"] = dict.fromkeys(cases, 4)
+        elif args.suite == "binding-capacity":
+            record["planned_configurations"] = dict.fromkeys(cases, 1)
+            record["limitations"] = limitations
         bucket = remote["owner"] + "-cg-" + secrets.token_hex(4)
         record["s3_probe"] = probe(remote["endpoint"], bucket,
                                    credentials["RUSTFS_ACCESS_KEY"], credentials["RUSTFS_SECRET_KEY"])
@@ -1549,7 +1564,7 @@ def main():
         if docker_suite:
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if docker_suite or args.suite in ADAPTER_PACKAGES or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets"):
+        if docker_suite or args.suite in ADAPTER_PACKAGES or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1566,7 +1581,7 @@ def main():
             env.update(CARGO_INCREMENTAL="0", CARGO_BUILD_JOBS="1")
             record["build_environment"] = {key: env[key] for key in ("CARGO_INCREMENTAL", "CARGO_BUILD_JOBS")}
         operator_cli = None
-        isolated_cases = docker_suite or args.suite in ("native-docker", "queue-primitives")
+        isolated_cases = docker_suite or args.suite in ("binding-capacity", "queue-primitives")
         for number, selection in enumerate(("--list", *cases)):
             # Each standalone RustFS case must start from its own catalog
             # namespace. Reusing one prefix makes a later case observe an
@@ -1582,7 +1597,7 @@ def main():
                 argv.append("--nocapture")
             elif number and (docker_suite or args.suite in ROUTING_SUITES or args.suite in ADAPTER_PACKAGES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
-                             or args.suite in ("controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
+                             or args.suite in ("controller-provider", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. One decision: libtest exits 101 on a repeated
                 # --show-output. The strict success verifier remains unchanged.
@@ -1739,7 +1754,7 @@ def main():
                                        if args.suite == "native-docker" else len(cases)),
                       "image_modes_per_case": (None if args.suite == "native-docker" else
                                                0 if args.suite == "immutable-payloads" else
-                                               1 if args.suite in ("binding-settlement-diagnostic", "managed-shutdown-retirement") else 2)}), flush=True)
+                                               1 if args.suite in ("binding-capacity", "binding-settlement-diagnostic", "managed-shutdown-retirement") else 2)}), flush=True)
 
 
 if __name__ == "__main__":
