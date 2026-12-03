@@ -437,7 +437,7 @@ pub(super) async fn probe_lease_expiry(case: &str) -> Result<()> {
     };
     ensure!(execution.plan().platform == Platform::Docker);
     let deployment = Deployment::open(&execution, false, false).await?;
-    deployment.enroll_probes(Duration::from_secs(20)).await?;
+    super::prepare(&deployment).await?;
     deployment
         .groups(
             &["probe", GROUP],
