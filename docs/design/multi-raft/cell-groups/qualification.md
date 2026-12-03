@@ -367,10 +367,11 @@ reported separately from missing S3-protected history.
 
 ### Native transition history and process cuts
 
-The `native_cell_groups_faults` target supplies two scoped CG-15 checks.
-`managed_split_history_rejects_cross_cell_loss` replays public SDK receipts and
-local strong reads for two cells across all nine managed split phases in both
-image modes. It checks both possible group owners at each stable cut. Once a
+The `native_cell_groups_faults` target supplies scoped CG-15 checks.
+`managed_split_history_rejects_cross_cell_loss_materialized` and
+`managed_split_history_rejects_cross_cell_loss_extents` replay public SDK
+receipts and local strong reads for two cells across all nine managed split
+phases. They check both possible group owners at each stable cut. Once a
 writer is active, it verifies the original receipt and exact replay, reads the
 retained bytes from that writer and requires a typed refusal for the other
 cell's minimum version token. The live trace's negative controls remove a

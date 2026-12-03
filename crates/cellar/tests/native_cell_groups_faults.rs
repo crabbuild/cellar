@@ -31,16 +31,22 @@ pub use source_fixture::rustfs;
 // This is the native transition portion of the CG-15 history oracle. The
 // multi-family and physical campaign evidence has its own admission gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn managed_split_history_rejects_cross_cell_loss() -> Result<()> {
-    for rooted in [false, true] {
-        Box::pin(bootstrap::transition::restart::qualify(
-            rooted,
-            Arc::new(fault::Store::default()),
-        ))
-        .await
-        .with_context(|| format!("managed split history oracle, extents={rooted}"))?;
-    }
-    Ok(())
+async fn managed_split_history_rejects_cross_cell_loss_materialized() -> Result<()> {
+    managed_split_history(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_split_history_rejects_cross_cell_loss_extents() -> Result<()> {
+    managed_split_history(true).await
+}
+
+async fn managed_split_history(rooted: bool) -> Result<()> {
+    Box::pin(bootstrap::transition::restart::qualify(
+        rooted,
+        Arc::new(fault::Store::default()),
+    ))
+    .await
+    .with_context(|| format!("managed split history oracle, extents={rooted}"))
 }
 
 // The crash fixture waits for the named on-disk cut, checks the child died by
