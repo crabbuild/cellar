@@ -1029,6 +1029,7 @@ impl RaftCells {
                             options,
                             Some(reservation.clone()),
                             admission,
+                            None,
                         )
                         .await;
                     tracing::debug!(target: "cellar::raft::sql_ingress", %method,

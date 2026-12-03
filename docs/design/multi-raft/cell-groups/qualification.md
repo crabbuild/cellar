@@ -76,6 +76,27 @@ The counts below exclude counterexample searches.
 | [Strong reads](../../../../tools/multi-raft/tla/ReadAuthority.tla), I03, I05, I08, I10 | 27,852 | One delayed read across a term change, joint configuration, source seal or park/wake. Check the pinned prefix, exact target minimum and intersection with every old and incoming majority during joint consensus. A sibling update cannot satisfy the minimum. |
 | [Invocation settlement](../../../../tools/multi-raft/tla/InvocationSettlement.tla), I03, I13 | Current 37, proposed owner 42 | One durable parent checkpoint, child delivery, same-ID retry or absence seal, deadline, continuation loss and a pending final transaction racing interruption. Check child uniqueness and a single terminal outcome. |
 
+### Binding reservation under saturation
+
+The [binding reservation model](../../../../tools/multi-raft/tla/BindingReservation.tla)
+starts with one durable prepare. It checks that the source advances its
+sequence only after the reservation, that a pre-arm abort waits for the
+target turn, and that an armed child commits once or is sealed using its
+reserved footprint. The model explores all combinations of saturation of
+receipt slots, client slots and physical bytes. Each resource is measured
+in units of the charged reservation footprint.
+
+Separate witnesses lose the reservation reply and the committed business
+reply. Both change each owner after the loss and settle at full capacity.
+The business witness retries on the successor and preserves one effect.
+Three other witnesses isolate the resource limits, and an abort witness
+leaves the tentative sequence free after both owner changes. Six deliberate
+mutations exercise the safety oracles. The liveness property assumes an
+expired source, eventually available owners and fair execution of durable
+cleanup. TLC abstracts proof issuance and byte accounting. Runtime
+qualification still needs to establish the exact receipt and state on
+the original histories at Quorum and S3.
+
 ### Recovery progress when the archive advances
 
 **P0 · Locked recovery.** `CellGroupRecovery-LateArchiveProgress` pins the child

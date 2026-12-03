@@ -661,6 +661,40 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
         require(payload["restored"]["sha256"] == payload["expected_sha256"], "Restored payload bytes differ")
 
 
+def sql_kv_reply_record(entry, path):
+    """Return the public operation which witnesses the replay for this cell."""
+    if entry == "sql-binding":
+        return "cellar::sdk::sql::Database::batch", "committed"
+    if entry == "kv-stateless-identity":
+        return "cellar::sdk::kv::Namespace::put_text_with_identity", "committed"
+    if entry == "kv-binding":
+        # HTTP binding cells check the signed put in the driver, then record
+        # its public readback. The SDK path retains the outer command receipt.
+        if path == "sdk":
+            return "cellar::sdk::kv::Namespace::put_text", "committed"
+        return "cellar::sdk::kv::Namespace::get", "observed"
+    return None
+
+
+def check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config):
+    operation = sql_kv_reply_record(entry["id"], config["path"])
+    if operation is None or scenario not in ("retry", "leader"):
+        return
+    symbol, outcome = operation
+    expected = ["commit-reply-lost", "same-id-reconciled"]
+    if scenario == "leader":
+        expected[1:1] = LEADER_FAULT_ORDER
+    events = [event for event in observations["events"] if event["kind"] in expected]
+    require([event["kind"] for event in events] == expected,
+            "SQL/KV reply loss must precede recovery of the original operation after the scheduled faults")
+    identity = events[0]["subjects"]
+    require(len(identity) == 1 and events[-1]["subjects"] == identity,
+            "SQL/KV replay must name one original operation")
+    require(any(row["symbol"] == symbol and row["identity"] == f"{identity[0]}/{symbol}"
+                and row["observed"]["outcome"] == outcome for row in ledger["records"]),
+            "SQL/KV replay identity lacks its original committed write or public readback")
+
+
 def check_held_sql_child(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["path"]) != ("sql-binding", "leader", "sdk"):
         return
@@ -668,9 +702,9 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
     require(len(interrupted) == 1, "SQL leader scenario needs one interrupted parent")
     parent = interrupted[0]
     require(parent["symbol"] == "cellar::sdk::sql::PreparedStatement::run"
-            and parent["expected"]["checkpoints"] == 2
+            and parent["expected"]["checkpoints"] == 3
             and parent["expected"]["state_sha256"] == sha(b"1"),
-            "Interrupted parent must retain both binding checkpoints and one dependent SQL commit")
+            "Interrupted parent must retain prepare, reservation-open, and arm checkpoints plus one dependent SQL commit")
     required = ["dependent-commit-observed", "leader-killed", "parent-interrupted"]
     events = [event for event in observations["events"] if event["kind"] in required]
     require([event["kind"] for event in events] == required
@@ -959,6 +993,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_observations(observations, config, selected, revision, case, faults)
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
+        check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
         check_held_sql_child(ledger, observations, entry, scenario, config)
         check_kv_operator_replacement(ledger, observations, entry, scenario, config)
         check_kv_retained_readback(ledger, observations, entry, scenario)
@@ -1130,6 +1165,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     if journal_path is not None:
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
+    check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
     check_held_sql_child(ledger, observations, entry, scenario, config)
     check_kv_operator_replacement(ledger, observations, entry, scenario, config)
     check_kv_retained_readback(ledger, observations, entry, scenario)

@@ -101,6 +101,11 @@ impl CellGroupDispatcher {
         if selected.result().is_empty() {
             return Ok(None);
         }
+        if !kind.accepts_observation(selected.result()) {
+            return Err(CellDispatchError::Invalid(
+                "binding target observation state",
+            ));
+        }
         let mut final_authority = None;
         if minimum == Durability::S3 {
             let owner =
@@ -128,13 +133,13 @@ impl CellGroupDispatcher {
             {
                 return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
             }
-            if kind == binding_seal::TargetRead::Reservation {
-                // A tentative row can be removed. The archived image alone
-                // can prove storage of an earlier reservation, not a live one.
+            if kind != binding_seal::TargetRead::Retirement {
+                // A tentative row can be removed. Verify the exact reservation
+                // state again after the archive owner proves the selected image.
                 let fresh = inspect(current)
                     .await
                     .map_err(CellDispatchError::Execution)?;
-                if fresh.result() != [1] {
+                if !kind.accepts_observation(fresh.result()) {
                     return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
                 }
             } else {
@@ -199,7 +204,9 @@ impl CellGroupDispatcher {
                 serde_json::to_vec(request),
                 4096,
             ),
-            binding_seal::TargetOperation::Reserve(source) => {
+            binding_seal::TargetOperation::Reserve(source)
+            | binding_seal::TargetOperation::Abort(source)
+            | binding_seal::TargetOperation::RetireReservation(source) => {
                 if source.request.target_schema != schema {
                     return Err(CellDispatchError::Registration(
                         RegistrationError::ContractMismatch,

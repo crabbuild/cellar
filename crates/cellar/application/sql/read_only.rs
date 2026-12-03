@@ -84,7 +84,13 @@ impl ReadOnlyStatement {
 }
 
 pub(crate) fn read_query(storage: Storage, args: RpcData) -> anyhow::Result<RpcData> {
-    DatabaseCell(storage).rpc(METHOD, args)
+    let structured = matches!(args, RpcData::Structured(_));
+    match DatabaseCell(storage).rpc(METHOD, args) {
+        // A forwarded pinned query otherwise reduces an application error to
+        // Unavailable. Carry the SQL refusal in the authenticated RPC reply.
+        Err(error) if structured && error.is::<Error>() => structured_rpc_error(&error),
+        result => result,
+    }
 }
 
 pub(super) fn statements(storage: &Storage, statements: &Value) -> anyhow::Result<Value> {

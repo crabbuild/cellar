@@ -441,6 +441,7 @@ async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
             Box::new(primitive_sql::SqlBinding::default()),
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_kv_operator::KvOperator::default()),
+            Box::new(primitive_kv_identity::KvIdentity::default()),
         ],
     )
     .await
@@ -697,6 +698,11 @@ mod live_binding_recovery;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_materialized_binding_recovers_without_host_restart() -> Result<()> {
     live_binding_recovery::qualify(false, false, live_binding_recovery::Cut::Checkpoint).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_restart_settles_binding_at_receipt_and_client_capacity() -> Result<()> {
+    binding_recovery::qualify_at_capacity().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

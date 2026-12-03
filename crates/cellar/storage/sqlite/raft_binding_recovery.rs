@@ -17,11 +17,16 @@ use sha2::{Digest, Sha256};
 pub(crate) const CLAIM: &str = "__sys_raft_binding_claim";
 pub(crate) const CLAIM_CONTRACT_DOMAIN: &[u8] = b"cellar-binding-claim-reservation-state-1";
 pub(crate) const SETTLE: &str = "__sys_raft_binding_settle";
+pub(crate) const SETTLE_ABORT: &str = "__sys_raft_binding_settle_abort";
+pub(crate) const SETTLE_ARMED: &str = "__sys_raft_binding_settle_armed";
 pub(crate) const CONFIRM: &str = "__sys_raft_binding_confirm";
 pub(crate) const MAX_METADATA: usize = 16 * 1024;
 
 pub(crate) fn uses_reserved_receipt(operation: &str) -> bool {
-    matches!(operation, CLAIM | SETTLE | CONFIRM)
+    matches!(
+        operation,
+        CLAIM | SETTLE | SETTLE_ABORT | SETTLE_ARMED | CONFIRM
+    )
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +46,7 @@ pub(crate) struct Pending {
     pub selected: Option<[u8; 16]>,
     pub digest: [u8; 32],
     pub recovery: Option<RecoveryReceipt>,
+    pub reservation_arm: Option<[u8; 32]>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +124,7 @@ pub(crate) struct Claim {
 pub(crate) enum SourceDecision {
     Prepared,
     ReservationOpen,
+    Armed([u8; 32]),
     Claimed(ReceiptReference),
 }
 
@@ -129,15 +136,26 @@ pub(crate) enum ClaimOutcome {
     BeforeDispatch = 2,
     /// A reservation may exist, but the source claim excluded an arm.
     AbortReservation = 3,
+    /// The source advanced the sequence under a verified target reservation.
+    RetireReservation = 4,
 }
 
 impl ClaimOutcome {
+    pub(crate) fn settlement_operation(self) -> &'static str {
+        match self {
+            Self::AbortReservation => SETTLE_ABORT,
+            Self::RetireReservation => SETTLE_ARMED,
+            _ => SETTLE,
+        }
+    }
+
     pub(crate) fn from_result(result: &[u8]) -> Option<Self> {
         match result {
             [0] => Some(Self::Gone),
             [1] => Some(Self::RetireChild),
             [2] => Some(Self::BeforeDispatch),
             [3] => Some(Self::AbortReservation),
+            [4] => Some(Self::RetireReservation),
             _ => None,
         }
     }
@@ -187,11 +205,13 @@ pub(crate) fn reserved_slots(connection: &Connection) -> Result<usize> {
     })
 }
 
-fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
+pub(super) fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
     let row = connection.query_row(
-        "SELECT format,fingerprint,CASE WHEN typeof(body)='blob' AND length(body)<=?4 THEN body ELSE NULL END,phase,selected,CASE WHEN typeof(recovery_receipt)='blob' AND length(recovery_receipt)<=1024 THEN recovery_receipt ELSE NULL END,recovery_client,recovery_sequence FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3",
+        "SELECT format,fingerprint,CASE WHEN typeof(body)='blob' AND length(body)<=?4 THEN body ELSE NULL END,phase,selected,CASE WHEN typeof(recovery_receipt)='blob' AND length(recovery_receipt)<=1024 THEN recovery_receipt ELSE NULL END,recovery_client,recovery_sequence,
+            CASE WHEN reservation_arm IS NULL THEN NULL WHEN typeof(reservation_arm)='blob' AND length(reservation_arm)=32 THEN reservation_arm ELSE X'' END
+         FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3",
         params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),MAX_METADATA],
-        |row| Ok((row.get::<_,u8>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,u8>(3)?,row.get::<_,Option<Vec<u8>>>(4)?,row.get::<_,Option<Vec<u8>>>(5)?,row.get::<_,Option<Vec<u8>>>(6)?,row.get::<_,Option<Vec<u8>>>(7)?)),
+        |row| Ok((row.get::<_,u8>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,u8>(3)?,row.get::<_,Option<Vec<u8>>>(4)?,row.get::<_,Option<Vec<u8>>>(5)?,row.get::<_,Option<Vec<u8>>>(6)?,row.get::<_,Option<Vec<u8>>>(7)?,row.get::<_,Option<Vec<u8>>>(8)?)),
     ).optional()?;
     let Some((
         format,
@@ -202,12 +222,15 @@ fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
         recovery,
         pinned_client,
         pinned_sequence,
+        reservation_arm,
     )) = row
     else {
         return Ok(None);
     };
     ensure!(
-        format == 1 && fingerprint.as_slice() == key.fingerprint && phase <= 7,
+        format == 1
+            && fingerprint.as_slice() == key.fingerprint
+            && phase <= super::raft_bindings::MAX_INTENT_PHASE,
         CommandFailure::CorruptState
     );
     let body: IntentWire = serde_json::from_slice(&bytes)?;
@@ -264,6 +287,21 @@ fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
         (_, None, None, None) => None,
         _ => anyhow::bail!(CommandFailure::CorruptState),
     };
+    let armed = phase == 8
+        || matches!(
+            &recovery,
+            Some(RecoveryReceipt::Claim(reference) | RecoveryReceipt::Settlement(reference))
+                if reference.outcome == ClaimOutcome::RetireReservation
+        );
+    let reservation_arm = match (armed, reservation_arm) {
+        (true, Some(bytes)) if selected.is_some() => Some(
+            bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!(CommandFailure::CorruptState))?,
+        ),
+        (false, None) => None,
+        _ => anyhow::bail!(CommandFailure::CorruptState),
+    };
     let mut hash = Sha256::new();
     hash.update(bytes);
     hash.update([u8::from(selected.is_some())]);
@@ -277,6 +315,7 @@ fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending, u8)>> {
             selected,
             digest: hash.finalize().into(),
             recovery,
+            reservation_arm,
         },
         phase,
     )))
@@ -389,8 +428,16 @@ pub(crate) fn observe_target_source(
     }
     match (decision, &request.expected) {
         (SourceDecision::ReservationOpen, Expected::Prepared) => Ok(true),
+        (SourceDecision::Armed(arm), Expected::Armed(expected)) => Ok(&arm == expected),
         (SourceDecision::Claimed(reference), Expected::Aborted(expected))
             if &reference == expected && reference.outcome == ClaimOutcome::AbortReservation =>
+        {
+            Ok(policy >= durability(reference.durability)?)
+        }
+        (SourceDecision::Claimed(reference), Expected::Retiring { arm, claim })
+            if &reference == claim
+                && reference.outcome == ClaimOutcome::RetireReservation
+                && pending.reservation_arm.as_ref() == Some(arm) =>
         {
             Ok(policy >= durability(reference.durability)?)
         }
@@ -431,6 +478,15 @@ fn read_source_decision(
                 if now < pending.body.deadline_unix_ms && now < pending.body.retry_until_ms =>
             {
                 SourceDecision::ReservationOpen
+            }
+            (8, None)
+                if now < pending.body.deadline_unix_ms && now < pending.body.retry_until_ms =>
+            {
+                SourceDecision::Armed(
+                    pending
+                        .reservation_arm
+                        .ok_or(CommandFailure::CorruptState)?,
+                )
             }
             (4, Some(RecoveryReceipt::Claim(reference))) => {
                 SourceDecision::Claimed(reference.clone())
@@ -481,7 +537,7 @@ pub(crate) fn claim(
             CommandFailure::Unavailable
         );
         ensure!(
-            matches!(phase, 0 | 1 | 2 | 6 | 7)
+            matches!(phase, 0 | 1 | 2 | 6 | 7 | 8)
                 && request.operation == CLAIM
                 && pending.digest == claim.digest,
             CommandFailure::CommandConflict
@@ -489,6 +545,7 @@ pub(crate) fn claim(
         let outcome = match phase {
             0 | 2 => ClaimOutcome::BeforeDispatch,
             7 => ClaimOutcome::AbortReservation,
+            8 => ClaimOutcome::RetireReservation,
             _ => ClaimOutcome::RetireChild,
         };
         let reference = ReceiptReference::new(request, false, outcome);
@@ -518,10 +575,6 @@ pub(crate) fn settle(
             matches!(phase, 4 | 5) && pending.digest == settlement.digest,
             CommandFailure::CommandConflict
         );
-        ensure!(
-            request.operation == SETTLE && request.durability >= policy,
-            CommandFailure::CommandConflict
-        );
         let outcome = match &pending.recovery {
             Some(RecoveryReceipt::Claim(reference) | RecoveryReceipt::Settlement(reference)) => {
                 reference.outcome
@@ -529,7 +582,8 @@ pub(crate) fn settle(
             None => anyhow::bail!(CommandFailure::CorruptState),
         };
         ensure!(
-            outcome != ClaimOutcome::AbortReservation
+            request.operation == outcome.settlement_operation()
+                && request.durability >= policy
                 && (!settlement.candidate_lost || outcome == ClaimOutcome::RetireChild),
             CommandFailure::CommandConflict
         );

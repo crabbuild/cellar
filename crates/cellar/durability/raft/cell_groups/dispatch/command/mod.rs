@@ -14,7 +14,7 @@ use crate::application::consensus::CommandAdmission;
 use crate::raft::host_sql::cell_groups::{CellSqlReconciliationObservation, SqlCapacityWait};
 use crate::raft::{
     cell_groups::CellSqlStageMode,
-    execution::{CommandAttempt, CommandRequest},
+    execution::{binding_seal, CommandAttempt, CommandRequest},
 };
 use crate::storage::CommandInputs;
 use cellar_logic::cell_group::CellVersion;
@@ -172,6 +172,7 @@ pub struct CellCommandInvocation {
     admission_kind: CommandAdmission,
     cell: CellHistory,
     request: CellCommandRequest,
+    binding_arm: Option<binding_seal::PrepareSource>,
     inputs: CommandInputs,
     session: CellRoutingSession,
     attempt: Option<CellRouteAttempt>,
@@ -194,6 +195,7 @@ pub(crate) struct PendingCellCommand {
     dispatcher: CellGroupDispatcher,
     cell: CellHistory,
     request: CellCommandRequest,
+    binding_arm: Option<binding_seal::PrepareSource>,
     limits: CellRoutingLimits,
     cached: Option<ResolvedCellRoute>,
     captured: Option<CommandInputs>,
@@ -347,6 +349,7 @@ impl CellGroupDispatcher {
             dispatcher: self.clone(),
             cell,
             request,
+            binding_arm: None,
             limits,
             cached,
             captured,
@@ -359,6 +362,10 @@ impl CellGroupDispatcher {
 }
 
 impl PendingCellCommand {
+    pub(crate) fn bind_source_arm(&mut self, source: Option<binding_seal::PrepareSource>) {
+        self.binding_arm = source;
+    }
+
     pub(crate) fn retain_submission(
         &mut self,
         reservation: Option<crate::rpc_reservation::Reservation>,
@@ -401,6 +408,7 @@ impl PendingCellCommand {
             dispatcher,
             cell,
             request,
+            binding_arm,
             limits,
             cached,
             captured,
@@ -413,6 +421,54 @@ impl PendingCellCommand {
             command: request.id,
             ambiguous: false,
             cause: Box::new(cause),
+        };
+        if admission_kind.is_binding() != binding_arm.is_some() {
+            return Err(error(CellDispatchError::Execution(
+                ExecutionError::Refused(CommandFailure::UnsupportedCapability),
+            )));
+        }
+        let binding_deadline = if let Some(source) = &binding_arm {
+            let target = &source.request.target;
+            let valid_arm = matches!(
+                source.request.expected,
+                binding_seal::ExpectedSourceDecision::Armed(arm) if arm != [0; 32]
+            );
+            if !valid_arm
+                || source.cluster != cell.cluster.bytes()
+                || source.request.target_schema != dispatcher.class.schema_digest()
+                || !dispatcher.class.is_cell_rpc(&request.contract.operation)
+                || target.check_target(&cell).is_err()
+                || target.format != 1
+                || target.client != request.id.client.bytes()
+                || target.sequence != request.id.sequence()
+                || target.operation != request.contract.operation
+                || target.contract != request.contract.digest
+                || target.request_digest != command_request_digest(&request.input)
+                || crate::storage::raft_binding_recovery::durability(target.durability).ok()
+                    != Some(request.durability)
+                || target.retry_until_ms != request.retry_until_ms
+            {
+                return Err(error(CellDispatchError::Execution(
+                    ExecutionError::Refused(CommandFailure::CommandConflict),
+                )));
+            }
+            let now = dispatcher.domain.mono_ms().map_err(|_| error(closed()))?;
+            let wall = u64::try_from(crate::asyncrt::wall_ms())
+                .map_err(|_| error(CellDispatchError::Runtime(RuntimeError::NotReady)))?;
+            let remaining = source
+                .request
+                .deadline_unix_ms
+                .min(request.retry_until_ms)
+                .checked_sub(wall)
+                .filter(|remaining| *remaining > 0)
+                .ok_or_else(|| {
+                    error(CellDispatchError::Execution(ExecutionError::Refused(
+                        CommandFailure::CommandExpired,
+                    )))
+                })?;
+            Some(now.saturating_add(remaining))
+        } else {
+            None
         };
         let inputs = if let Some(inputs) = captured {
             inputs
@@ -431,7 +487,7 @@ impl PendingCellCommand {
                 .await
                 .map_err(|_| error(closed()))?
         };
-        let session = dispatcher
+        let mut session = dispatcher
             .directory
             .routing_session_bounded_in(
                 dispatcher.domain.clone(),
@@ -454,12 +510,18 @@ impl PendingCellCommand {
             )
             .map_err(|e| error(CellDispatchError::Routing(e)))?
             .using_cache(dispatcher.routes.clone());
+        if let Some(deadline) = binding_deadline {
+            session
+                .constrain_deadline(deadline)
+                .map_err(|cause| error(CellDispatchError::Routing(cause)))?;
+        }
         Ok(CellCommandInvocation {
             _submission: submission,
             dispatcher,
             admission_kind,
             cell,
             request,
+            binding_arm,
             inputs,
             session,
             attempt: None,
@@ -616,6 +678,51 @@ impl CellCommandInvocation {
         self.checked(result, attempt.deadline_ms())
     }
 
+    async fn prove_source_arm(
+        &self,
+        authority: &CellExecutionAuthority,
+        deadline: u64,
+    ) -> Result<Option<[u8; 32]>, CellDispatchError> {
+        let Some(source) = &self.binding_arm else {
+            return Ok(None);
+        };
+        let binding_seal::ExpectedSourceDecision::Armed(_) = source.request.expected else {
+            return Err(CellDispatchError::Invalid(
+                "binding command requires an arm",
+            ));
+        };
+        let host = self
+            .dispatcher
+            .bindings
+            .get()
+            .ok_or(CellDispatchError::Invalid("binding source host"))?;
+        let now = self.dispatcher.domain.mono_ms().map_err(|_| closed())?;
+        let remaining = deadline
+            .checked_sub(now)
+            .filter(|remaining| *remaining != 0)
+            .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+        let timeout =
+            std::time::Duration::from_millis(remaining.min(binding_seal::MAX_PREPARE_WAIT_MS));
+        let proved = host
+            .prove_binding_source(source.clone(), timeout)
+            .await
+            .map_err(|error| {
+                error.downcast_ref::<CommandFailure>().cloned().map_or(
+                    CellDispatchError::Runtime(RuntimeError::NotReady),
+                    |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+                )
+            })?;
+        if !proved {
+            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                CommandFailure::Unavailable,
+            )));
+        }
+        authority.check().map_err(CellDispatchError::Runtime)?;
+        // The worker's activation fence carries this same target term across
+        // writer acquisition. Receipt admission then checks the exact row.
+        Ok(Some(source.request.target.source_claim))
+    }
+
     async fn prepare_at(
         &mut self,
         attempt: &CellRouteAttempt,
@@ -635,6 +742,9 @@ impl CellCommandInvocation {
         {
             return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
         }
+        let reserved_binding = self
+            .prove_source_arm(&authority, attempt.deadline_ms())
+            .await?;
         if self.request.durability == Durability::S3 {
             let archive = self
                 .dispatcher
@@ -758,6 +868,7 @@ impl CellCommandInvocation {
                 deadline: attempt.deadline_ms(),
                 admission: self.admission_kind,
                 bindings: self.dispatcher.bindings.get().cloned(),
+                reserved_binding,
             };
             sql.stage_rpc_owned(
                 options,

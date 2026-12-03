@@ -474,6 +474,20 @@ impl IncomingCall {
                 crate::raft::execution::binding_seal::TargetRead::Reservation,
             )?));
         }
+        if route.is_binding_abort() {
+            return Ok(Self::Binding(wire::binding::TargetCall::decode(
+                bytes,
+                limit,
+                crate::raft::execution::binding_seal::TargetRead::Abort,
+            )?));
+        }
+        if route.is_binding_retire_reservation() {
+            return Ok(Self::Binding(wire::binding::TargetCall::decode(
+                bytes,
+                limit,
+                crate::raft::execution::binding_seal::TargetRead::RetireReservation,
+            )?));
+        }
         if route.is_name() {
             return Ok(Self::Name(
                 crate::raft::query_wire::name::CellNameCall::decode(bytes, limit)?,

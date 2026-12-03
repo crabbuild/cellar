@@ -567,6 +567,8 @@ impl CellCommandInvocation {
                             self.request.contract.operation.as_str(),
                             crate::storage::raft_binding_recovery::CLAIM
                                 | crate::storage::raft_binding_recovery::SETTLE
+                                | crate::storage::raft_binding_recovery::SETTLE_ABORT
+                                | crate::storage::raft_binding_recovery::SETTLE_ARMED
                                 | crate::storage::raft_binding_recovery::CONFIRM
                                 | crate::raft::execution::binding_seal::OPERATION
                         ))

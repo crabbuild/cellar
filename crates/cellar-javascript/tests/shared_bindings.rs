@@ -4,7 +4,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::Result;
-use cellar::sdk::consensus::RaftImageStorage;
+use cellar::sdk::consensus::{Durability, RaftImageStorage};
 use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
 use std::{sync::Arc, time::Duration};
 
@@ -42,7 +42,11 @@ fn registrations(source: Source) -> Result<Source> {
         )
 }
 
-fn qualify(backend: Backend, real_rustfs: bool) -> Result<()> {
+fn qualify(
+    backend: Backend,
+    real_rustfs: bool,
+    first_queue_round: Option<(RaftImageStorage, Durability)>,
+) -> Result<()> {
     binding_fixture::enable_tracing()?;
     let options = Options {
         turn_timeout: Duration::from_secs(2),
@@ -53,6 +57,14 @@ fn qualify(backend: Backend, real_rustfs: bool) -> Result<()> {
             .worker_threads(8)
             .enable_all()
             .build()?;
+        if let Some((image, minimum)) = first_queue_round {
+            eprintln!("{backend:?} first Queue round image={image:?} minimum={minimum:?}");
+            return runtime.block_on(binding_fixture::run_first_queue_round(
+                application,
+                image,
+                minimum,
+            ));
+        }
         shared_cluster::qualify(&format!("{backend:?} shared bindings"), |image, minimum| {
             let case = format!("javascript-bindings-{backend:?}-{minimum:?}").to_lowercase();
             let store = real_rustfs
@@ -95,25 +107,69 @@ fn qualify(backend: Backend, real_rustfs: bool) -> Result<()> {
 #[cfg(feature = "embed")]
 #[test]
 fn javascript_shared_service_bindings_survive_leader_transfer() -> Result<()> {
-    qualify(Backend::V8, false)
+    qualify(Backend::V8, false, None)
 }
 
 #[cfg(feature = "embed")]
 #[test]
 #[ignore = "requires isolated real RustFS"]
 fn rustfs_javascript_shared_service_bindings_survive_leader_transfer() -> Result<()> {
-    qualify(Backend::V8, true)
+    qualify(Backend::V8, true, None)
 }
 
 #[cfg(feature = "node")]
 #[test]
 fn node_shared_service_bindings_survive_leader_transfer() -> Result<()> {
-    qualify(Backend::Node, false)
+    qualify(Backend::Node, false, None)
 }
 
 #[cfg(feature = "node")]
 #[test]
 #[ignore = "requires isolated real RustFS"]
 fn rustfs_node_shared_service_bindings_survive_leader_transfer() -> Result<()> {
-    qualify(Backend::Node, true)
+    qualify(Backend::Node, true, None)
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "focused Queue diagnostic"]
+fn javascript_shared_queue_first_round() -> Result<()> {
+    qualify(
+        Backend::V8,
+        false,
+        Some((RaftImageStorage::Materialized, Durability::Quorum)),
+    )
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "focused Queue diagnostic"]
+fn javascript_shared_queue_first_round_extents_s3() -> Result<()> {
+    qualify(
+        Backend::V8,
+        false,
+        Some((RaftImageStorage::Extents, Durability::S3)),
+    )
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "focused Queue diagnostic"]
+fn node_shared_queue_first_round() -> Result<()> {
+    qualify(
+        Backend::Node,
+        false,
+        Some((RaftImageStorage::Materialized, Durability::Quorum)),
+    )
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "focused Queue diagnostic"]
+fn node_shared_queue_first_round_extents_s3() -> Result<()> {
+    qualify(
+        Backend::Node,
+        false,
+        Some((RaftImageStorage::Extents, Durability::S3)),
+    )
 }

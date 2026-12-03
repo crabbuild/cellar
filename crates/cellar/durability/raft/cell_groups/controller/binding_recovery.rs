@@ -5,13 +5,14 @@
 use super::*;
 use crate::raft::cell_groups::dispatch::mutation_route::MutationSelectionError;
 use crate::raft::cell_groups::{
-    BindingTargetProof, CellCommandRequest, CellDispatchError, CellGroupDispatcher,
-    CellReadConsistency, CellRoutingLimits, CellSqlOptions,
+    BindingTargetProof, CellCommandRequest, CellDispatchError, CellEffectAuthority,
+    CellGroupDispatcher, CellReadConsistency, CellRoutingLimits, CellSqlOptions,
 };
 use crate::raft::execution::binding_seal;
+use crate::raft::receipts::BindingReservationDecision;
 use cellar_logic::{
     cell_group::{CellHistory, GroupRoute},
-    consensus::{ClientId, CommandFailure, CommandId},
+    consensus::{ClientId, CommandFailure, CommandId, Term},
 };
 
 impl CellGroupController {
@@ -71,7 +72,7 @@ impl CellGroupController {
                 &shared.domain,
             )
             .await;
-            if selected.is_ok() && kind == binding_seal::TargetRead::Reservation {
+            if selected.is_ok() && kind != binding_seal::TargetRead::Retirement {
                 // A transport error after dispatch cannot resolve the effect.
                 // All later attempts use the same source and target identity.
                 session
@@ -105,6 +106,26 @@ impl CellGroupController {
                         }
                         binding_seal::TargetOperation::Reserve(source) => {
                             self.binding_reserve_local(
+                                dispatcher,
+                                options.clone(),
+                                cell.clone(),
+                                destination,
+                                source.as_ref().clone(),
+                            )
+                            .await
+                        }
+                        binding_seal::TargetOperation::Abort(source) => {
+                            self.binding_abort_local(
+                                dispatcher,
+                                options.clone(),
+                                cell.clone(),
+                                destination,
+                                source.as_ref().clone(),
+                            )
+                            .await
+                        }
+                        binding_seal::TargetOperation::RetireReservation(source) => {
+                            self.binding_retire_reservation_local(
                                 dispatcher,
                                 options.clone(),
                                 cell.clone(),
@@ -334,62 +355,9 @@ impl CellGroupController {
         {
             return Err(CellDispatchError::Invalid("binding reservation route"));
         }
-        source
-            .request
-            .target
-            .check_target(&cell)
-            .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
-        let turn = shared
-            .binding_turns
-            .acquire(&cell)
-            .map_err(CellDispatchError::Runtime)?;
-        let execution = shared
-            .runtime
-            .independent_cell_authority(route.history, cell.clone())
-            .await
-            .map_err(CellDispatchError::Runtime)?;
-        if execution.route() != &route {
-            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
-        }
-        let term = execution.term();
-        let version = execution.cell().version.clone();
-        let fence = execution
-            .effect_authority(&version, term)
-            .map_err(CellDispatchError::Runtime)?;
-        let host = dispatcher
-            .bindings
-            .get()
-            .ok_or(CellDispatchError::Invalid("binding reservation host"))?;
-        let remaining = |deadline: u64| {
-            deadline
-                .checked_sub(
-                    shared
-                        .domain
-                        .mono_ms()
-                        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
-                )
-                .filter(|ms| *ms != 0)
-                .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))
-        };
-        if !host
-            .prove_binding_source(
-                source.clone(),
-                std::time::Duration::from_millis(remaining(deadline)?),
-            )
-            .await
-            .map_err(|error| {
-                error.downcast_ref::<CommandFailure>().cloned().map_or(
-                    CellDispatchError::Runtime(RuntimeError::NotReady),
-                    |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
-                )
-            })?
-        {
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
-                CommandFailure::Unavailable,
-            )));
-        }
-
-        fence.check().map_err(CellDispatchError::Runtime)?;
+        let (turn, fence, term) =
+            authorize_target_binding(shared, dispatcher, &cell, (&route, deadline), &source)
+                .await?;
         let request = source.request;
         let now = u64::try_from(crate::asyncrt::wall_ms())
             .map_err(|_| CellDispatchError::Invalid("binding reservation clock"))?;
@@ -459,7 +427,7 @@ impl CellGroupController {
                     retry_until_ms,
                 },
                 CellRoutingLimits {
-                    timeout: std::time::Duration::from_millis(remaining(deadline)?),
+                    timeout: binding_target_remaining(shared, deadline)?,
                     max_attempts: 1,
                 },
             )
@@ -492,6 +460,231 @@ impl CellGroupController {
         }
         Ok(BindingTargetProof::Command(response))
     }
+
+    /// Authenticate pre-arm cleanup under the target's current term before
+    /// transferring the turn and physical work to the controller owner.
+    pub(crate) async fn binding_abort_local(
+        &self,
+        dispatcher: &CellGroupDispatcher,
+        options: CellSqlOptions,
+        cell: CellHistory,
+        destination: (GroupRoute, u64),
+        source: binding_seal::PrepareSource,
+    ) -> Result<BindingTargetProof, CellDispatchError> {
+        if source.abort_claim().is_none() {
+            return Err(CellDispatchError::Invalid("binding abort claim"));
+        }
+        self.binding_settle_local(
+            dispatcher,
+            options,
+            cell,
+            destination,
+            (source, BindingReservationDecision::AbortedBeforeArm),
+        )
+        .await
+    }
+
+    /// Retire the exact armed reservation after proving the source's claim.
+    pub(crate) async fn binding_retire_reservation_local(
+        &self,
+        dispatcher: &CellGroupDispatcher,
+        options: CellSqlOptions,
+        cell: CellHistory,
+        destination: (GroupRoute, u64),
+        source: binding_seal::PrepareSource,
+    ) -> Result<BindingTargetProof, CellDispatchError> {
+        if source.retiring_claim().is_none() {
+            return Err(CellDispatchError::Invalid("armed binding retirement claim"));
+        }
+        self.binding_settle_local(
+            dispatcher,
+            options,
+            cell,
+            destination,
+            (source, BindingReservationDecision::Armed),
+        )
+        .await
+    }
+
+    async fn binding_settle_local(
+        &self,
+        dispatcher: &CellGroupDispatcher,
+        mut options: CellSqlOptions,
+        cell: CellHistory,
+        (route, deadline): (GroupRoute, u64),
+        (source, decision): (binding_seal::PrepareSource, BindingReservationDecision),
+    ) -> Result<BindingTargetProof, CellDispatchError> {
+        let shared = &self.handle.0;
+        let (_, class, _) = dispatcher.host_binding()?;
+        if !class.has_binding_maintenance()
+            || source.cluster != cell.cluster.bytes()
+            || source.request.target_schema != route.schema_digest
+            || class.schema_digest() != route.schema_digest
+        {
+            return Err(CellDispatchError::Invalid("binding settlement route"));
+        }
+        let work = shared
+            .registration()
+            .map_err(CellDispatchError::Runtime)?
+            .work
+            .take();
+        let (turn, fence, term) =
+            authorize_target_binding(shared, dispatcher, &cell, (&route, deadline), &source)
+                .await?;
+        let original = source.request.target;
+        let request = original.original(&class, &cell).map_err(|error| {
+            error.downcast_ref::<CommandFailure>().cloned().map_or(
+                CellDispatchError::Invalid("binding settlement target identity"),
+                |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+            )
+        })?;
+        let authority = shared
+            .runtime
+            .independent_cell_authority(route.history, cell.clone())
+            .await
+            .map_err(CellDispatchError::Runtime)?;
+        if authority.route() != &route || authority.term() != term {
+            return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+        }
+        fence.check().map_err(CellDispatchError::Runtime)?;
+
+        let bytes =
+            super::commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?;
+        let permit = shared
+            .commands
+            .acquire(bytes + 40 * 1024)
+            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+        use rand::RngCore as _;
+        let mut rng = crate::asyncrt::rng("binding-reservation-settlement");
+        let mut proposal = [0; 16];
+        let mut preview = [0; 16];
+        let mut random = [0; 32];
+        rng.fill_bytes(&mut proposal);
+        rng.fill_bytes(&mut preview);
+        rng.fill_bytes(&mut random);
+        let attempt = crate::raft::execution::CommandAttempt {
+            request,
+            proposal: cellar_logic::consensus::ProposalId::new(proposal)
+                .map_err(|_| CellDispatchError::Invalid("binding settlement proposal"))?,
+            preview: cellar_ltx::generation::ImageId::new(preview)
+                .map_err(|_| CellDispatchError::Invalid("binding settlement image"))?,
+            inputs: crate::storage::CommandInputs {
+                now_unix_millis: u64::try_from(crate::asyncrt::wall_ms())
+                    .map_err(|_| CellDispatchError::Invalid("binding settlement clock"))?,
+                random,
+            },
+        };
+        let settlement = crate::raft::execution::BindingSettlement {
+            target_history: original.target_history,
+            target_term: term,
+            source_claim: original.source_claim,
+            decision,
+        };
+        let timeout = shared
+            .domain
+            .sleep_until(deadline)
+            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+        binding_target_remaining(shared, deadline)?;
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        shared
+            .requests
+            .try_send(requests::Request::BindingSettlement(Box::new(
+                binding_settlement::Request {
+                    dispatcher: dispatcher.clone(),
+                    options,
+                    authority,
+                    attempt,
+                    settlement,
+                    original,
+                    deadline,
+                    reply,
+                    retention: admission::Retention {
+                        _permit: permit,
+                        _work: work,
+                        _callback: None,
+                        binding_turn: Some(turn),
+                    },
+                },
+            )))
+            .map_err(|error| {
+                CellDispatchError::Runtime(match error {
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
+                })
+            })?;
+        crate::asyncrt::select_biased! {
+            "binding settlement output deadline";
+            _ = timeout => Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded)),
+            result = receiver => result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+        }
+    }
+}
+
+fn binding_target_remaining(
+    shared: &Shared,
+    deadline: u64,
+) -> Result<std::time::Duration, CellDispatchError> {
+    let now = shared
+        .domain
+        .mono_ms()
+        .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+    let remaining = deadline
+        .checked_sub(now)
+        .filter(|ms| *ms != 0)
+        .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
+    Ok(std::time::Duration::from_millis(remaining))
+}
+
+/// Keep a bounded turn and target fence while the source confirms the decision.
+async fn authorize_target_binding(
+    shared: &Shared,
+    dispatcher: &CellGroupDispatcher,
+    cell: &CellHistory,
+    (route, deadline): (&GroupRoute, u64),
+    source: &binding_seal::PrepareSource,
+) -> Result<(admission::CallbackCell, CellEffectAuthority, Term), CellDispatchError> {
+    source
+        .request
+        .target
+        .check_target(cell)
+        .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
+    let turn = shared
+        .binding_turns
+        .acquire(cell)
+        .map_err(CellDispatchError::Runtime)?;
+    let execution = shared
+        .runtime
+        .independent_cell_authority(route.history, cell.clone())
+        .await
+        .map_err(CellDispatchError::Runtime)?;
+    if execution.route() != route {
+        return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+    }
+    let term = execution.term();
+    let version = execution.cell().version.clone();
+    let fence = execution
+        .effect_authority(&version, term)
+        .map_err(CellDispatchError::Runtime)?;
+    let host = dispatcher
+        .bindings
+        .get()
+        .ok_or(CellDispatchError::Invalid("binding source host"))?;
+    if !host
+        .prove_binding_source(source.clone(), binding_target_remaining(shared, deadline)?)
+        .await
+        .map_err(|error| {
+            error.downcast_ref::<CommandFailure>().cloned().map_or(
+                CellDispatchError::Runtime(RuntimeError::NotReady),
+                |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
+            )
+        })?
+    {
+        return Err(CellDispatchError::Execution(ExecutionError::Refused(
+            CommandFailure::Unavailable,
+        )));
+    }
+    fence.check().map_err(CellDispatchError::Runtime)?;
+    Ok((turn, fence, term))
 }
 
 pub(super) async fn next_system(
