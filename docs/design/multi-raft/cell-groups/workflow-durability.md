@@ -220,6 +220,12 @@ The fixture follows the bounded operator history pages during the hold,
 after the refused startup and retained restart, and after completion. These
 checks bind the resumed attempt to the original definition, generation and
 event prefix, and require the rejected deployment to enter zero callbacks.
+The extended retained restart drill attempts three changes on the retained
+voter roots. It changes only the handler digest, changes only the definition,
+and removes the Workflow binding and handler. Each candidate must refuse
+with a contract mismatch. A newly constructed registry with the original
+deployment contract then resumes the pending compensation. The previously
+reported passes predate these additional cuts.
 The live-election variant transfers the Workflow group while a compensation
 callback waits. It requires fresh quorum membership in the next term and
 unchanged voter boots. The old callback must drop before the successor enters

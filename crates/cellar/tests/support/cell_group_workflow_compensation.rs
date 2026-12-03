@@ -38,44 +38,85 @@ fn definition(version: &str) -> cellar::sdk::workflow::Definition {
     }
 }
 
-async fn refuse_changed_definition(cluster: &ManagedCluster, generation: u8) -> Result<()> {
-    let signals = Arc::new(contract::Signals::default());
-    let (application, configuration) = application_with_sink(
-        signals.clone(),
-        false,
-        true,
-        [95; 32],
-        Some(definition("replacement")),
-    )?;
-    let mut candidate = cluster.fixtures[0].clone();
-    candidate.application = application;
-    candidate.configuration = Some(configuration);
-    let node = candidate.start_node(cluster.roots[0].path()).await?;
-    let attempt = Box::pin(async {
-        let (mut config, services) = candidate
-            .config(&node, LogOpenMode::Resume, generation)
-            .await?;
-        managed_fixture::archives::configure(&mut config);
-        Ok::<_, anyhow::Error>(node.start_raft_cells(config, services).await)
-    })
-    .await;
-    node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?;
-    let error = match attempt? {
-        Ok(_) => anyhow::bail!("changed Workflow definition admitted over pending compensation"),
-        Err(error) => error,
-    };
-    ensure!(
-        matches!(
-            error.downcast_ref::<RegistrationError>(),
-            Some(RegistrationError::ContractMismatch)
+async fn qualify_redeployment(
+    cluster: &mut ManagedCluster,
+    generation: u8,
+    signals: Arc<contract::Signals>,
+) -> Result<()> {
+    let proposals = [
+        ("changed code", [95; 32], Some(original_definition())),
+        (
+            "changed definition",
+            WORKFLOW_DEFINITION,
+            Some(definition("replacement")),
         ),
-        "changed Workflow definition refused for another reason: {error:#}"
-    );
-    ensure!(
-        signals.v2_forward.load(Ordering::SeqCst) == 0
-            && signals.v2_rollback.lock().unwrap().is_empty(),
-        "the refused deployment entered an original Workflow callback"
-    );
+        ("removed Workflow binding", WORKFLOW_DEFINITION, None),
+    ];
+    ensure!(cluster.fixtures.len() == proposals.len());
+    let class = cellar::deploy::workflow_class(contract::SCRIPT);
+    for (slot, (change, digest, definition)) in proposals.into_iter().enumerate() {
+        let probes = Arc::new(contract::Signals::default());
+        let mut candidate = cluster.fixtures[slot].clone();
+        let assigned = &candidate.additional_namespaces[0].namespace;
+        let binding = definition.map(
+            |definition| cellar::application::workflow::BindingSettings {
+                definition: Some(definition),
+                ..Default::default()
+            },
+        );
+        let removed = binding.is_none();
+        let (application, configuration) =
+            application_with_sink(probes.clone(), true, digest, binding)?;
+        match (removed, application.resolve_raft_class(&class)) {
+            (false, Ok(class)) => ensure!(class.schema_digest() != assigned.schema_digest),
+            (true, Err(RegistrationError::UnknownClass(_))) => (),
+            _ => anyhow::bail!("{change} did not alter the retained Workflow contract"),
+        }
+        candidate.application = application;
+        candidate.configuration = Some(configuration);
+        let process = generation
+            .checked_add(u8::try_from(slot)?)
+            .context("Workflow redeployment boot generation exhausted")?;
+        let node = candidate.start_node(cluster.roots[slot].path()).await?;
+        let attempt = Box::pin(async {
+            let (mut config, services) = candidate
+                .config(&node, LogOpenMode::Resume, process)
+                .await?;
+            managed_fixture::archives::configure(&mut config);
+            Ok::<_, anyhow::Error>(node.start_raft_cells(config, services).await)
+        })
+        .await;
+        node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?;
+        let error = match attempt? {
+            Ok(_) => anyhow::bail!("{change} admitted over pending Workflow compensation"),
+            Err(error) => error,
+        };
+        ensure!(
+            matches!(
+                error.downcast_ref::<RegistrationError>(),
+                Some(RegistrationError::ContractMismatch)
+            ),
+            "{change} refused for another reason: {error:#}"
+        );
+        ensure!(
+            probes.v2_forward.load(Ordering::SeqCst) == 0
+                && probes.v2_rollback.lock().unwrap().is_empty(),
+            "{change} entered a Workflow callback before refusal"
+        );
+    }
+    let (application, configuration) = application_with_sink(
+        signals,
+        true,
+        WORKFLOW_DEFINITION,
+        Some(cellar::application::workflow::BindingSettings {
+            definition: Some(original_definition()),
+            ..Default::default()
+        }),
+    )?;
+    for fixture in &mut cluster.fixtures {
+        fixture.application = application.clone();
+        fixture.configuration = Some(configuration.clone());
+    }
     Ok(())
 }
 
@@ -191,7 +232,7 @@ async fn transfer_owner(
 
 pub(super) async fn exercise(
     cluster: &mut ManagedCluster,
-    signals: &contract::Signals,
+    signals: &Arc<contract::Signals>,
     group: GroupHistory,
     cut: Cut,
 ) -> Result<()> {
@@ -256,8 +297,13 @@ pub(super) async fn exercise(
         .collect();
     match cut {
         Cut::RetainedRestart => {
-            named_service::restart_with_probe(cluster, |cluster, generation| {
-                Box::pin(refuse_changed_definition(cluster, generation))
+            let callback_observations = signals.clone();
+            named_service::restart_with_probe(cluster, move |cluster, generation| {
+                Box::pin(qualify_redeployment(
+                    cluster,
+                    generation,
+                    callback_observations,
+                ))
             })
             .await?;
             ensure!(

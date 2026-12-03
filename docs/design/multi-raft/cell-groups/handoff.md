@@ -648,6 +648,9 @@ failed baseline so each family drill can establish that it reached its fault.
    callback budget. Repeat on the constrained runner, then cut the
    broker-owned destination reply across groups and join the evidence with
    partial batch settlement after SIGKILL and lease expiry.
+   The constrained image from `9aea7d4ad` built successfully. The first run
+   refused its execution selector before deployment. Reuse that image with
+   the verified `queue-retry-mmq1` and `queue-clock-mmq1` plans.
    Compare exact message IDs, lease generations and DLQ contents through
    independent reads before and after receipt expiry. Include the constrained
    clock case under the same lease and delay policy.
@@ -687,8 +690,11 @@ failed baseline so each family drill can establish that it reached its fault.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a
-   changed definition over pending work. Kill an independent process during
-   the exact pending step, verify the provider receipt or generation fence,
+   changed definition over pending work. The follow-up separates handler,
+   definition and binding-removal refusals and reloads the original contract
+   from a fresh registry over the retained journal. Its runtime result is
+   pending. Kill an independent process during the exact pending step, verify
+   the provider receipt or generation fence,
    and exercise a supported deployment transition with the same durable work
    and stale-executor checks. Include undeploy/redeploy with pending queue,
    stream and cleanup obligations when qualifying the deployment contract.

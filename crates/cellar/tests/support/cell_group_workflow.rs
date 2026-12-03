@@ -21,10 +21,9 @@ const WORKFLOW_DEFINITION: [u8; 32] = [94; 32];
 
 fn application_with_sink(
     signals: Arc<contract::Signals>,
-    scheduled: bool,
     include_sink: bool,
     code_digest: [u8; 32],
-    definition: Option<cellar::sdk::workflow::Definition>,
+    binding: Option<cellar::application::workflow::BindingSettings>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let worker_signals = signals.clone();
     let workflow_signals = signals.clone();
@@ -44,39 +43,37 @@ fn application_with_sink(
         .query("Effects", [93; 32], |q, _| {
             Ok(serde_json::to_vec(&q.storage().get_json("effects")?)?)
         })?;
-    let app = Arc::new(
-        Registry::new(move |ctx, invocation| {
-            Box::pin(worker(ctx, invocation, worker_signals.clone()))
-        })
-        .raft_cell(sink, |ctx, _| {
-            Ok(Arc::new(Sink(contract::Sink(ctx.storage()?))))
-        })?
-        .raft_workflow("Orders", code_digest, move |ctx, event, step| {
-            Box::pin(workflow(ctx, event, step, workflow_signals.clone()))
-        })?,
-    );
+    let mut app = Registry::new(move |ctx, invocation| {
+        Box::pin(worker(ctx, invocation, worker_signals.clone()))
+    })
+    .raft_cell(sink, |ctx, _| {
+        Ok(Arc::new(Sink(contract::Sink(ctx.storage()?))))
+    })?;
     let mut options = configuration::options(contract::SCRIPT);
-    options.do_classes = vec![cellar::deploy::workflow_class(contract::SCRIPT)];
     if include_sink {
-        options.do_classes.insert(0, "Sink".into());
+        options.do_classes.push("Sink".into());
     }
     options.vars = vec![("SETTING".into(), "native".into())];
-    options.workflow_bindings = vec![cellar::engine_api::WorkflowBinding {
-        environment: "WF".into(),
-        workflow: "orders".into(),
-        class: "Orders".into(),
-        settings: cellar::application::workflow::BindingSettings {
-            definition,
-            ..Default::default()
-        },
-    }];
-    if scheduled {
-        options.workflow_bindings[0].settings.schedules = vec!["* * * * *".into()];
+    if let Some(settings) = binding {
+        app = app.raft_workflow("Orders", code_digest, move |ctx, event, step| {
+            Box::pin(workflow(ctx, event, step, workflow_signals.clone()))
+        })?;
+        options
+            .do_classes
+            .push(cellar::deploy::workflow_class(contract::SCRIPT));
+        options
+            .workflow_bindings
+            .push(cellar::engine_api::WorkflowBinding {
+                environment: "WF".into(),
+                workflow: "orders".into(),
+                class: "Orders".into(),
+                settings,
+            });
     }
     let mut deployment = managed_fixture::graph::graph(contract::SCRIPT, "", Vec::new()).primary;
     deployment.options = options.clone();
     app.validate_deployment(&deployment)?;
-    Ok((app, options))
+    Ok((Arc::new(app), options))
 }
 
 struct Sink(contract::Sink);
@@ -617,12 +614,18 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     let signals = Arc::new(contract::Signals::default());
     let definition =
         matches!(scenario, Scenario::Compensation(_)).then(compensation::original_definition);
+    let mut settings = cellar::application::workflow::BindingSettings {
+        definition,
+        ..Default::default()
+    };
+    if scheduled {
+        settings.schedules.push("* * * * *".into());
+    }
     let (app, config) = application_with_sink(
         signals.clone(),
-        scheduled,
         !scheduled,
         WORKFLOW_DEFINITION,
-        definition,
+        Some(settings),
     )?;
     let mut fixture = Fixture::with_namespaces(
         extents,
