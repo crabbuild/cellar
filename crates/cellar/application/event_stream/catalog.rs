@@ -693,13 +693,21 @@ async fn configure(context: &Context, body: &Value) -> Result<Value> {
     }
     let db = context.storage()?;
     open(&db)?;
+    // Shared deployment activation waits for the current result separately.
+    // Return its durable intent before broker enrollment so a live or
+    // unproven retired predecessor can refuse while the broker is still absent.
+    let prepare_only = db.is_raft() && caller.require_provisioning().is_ok();
     if let Some(prior) = receipt(&db, operation)? {
         authorize_resource(&db, &caller, Action::Configure)?;
         validate_receipt(&prior, &caller, "configure", Some(&digest))?;
         if let Some(SqlValue::Text(result)) = prior.get("result") {
             return Ok(serde_json::from_str(result)?);
         }
-        return reconcile(context, &desired.resource.id).await;
+        return if prepare_only {
+            operation_result(&db, &desired.resource.id, operation)
+        } else {
+            reconcile(context, &desired.resource.id).await
+        };
     }
     db.tx(|tx| {
         if let Some(prior)=configuration_resource(tx, &desired.resource)? {
@@ -728,7 +736,11 @@ async fn configure(context: &Context, body: &Value) -> Result<Value> {
         }
         schedule(tx)
     })?;
-    reconcile(context, &desired.resource.id).await
+    if prepare_only {
+        operation_result(&db, &desired.resource.id, operation)
+    } else {
+        reconcile(context, &desired.resource.id).await
+    }
 }
 
 impl Cell for Catalog {
