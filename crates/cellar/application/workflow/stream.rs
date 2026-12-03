@@ -270,12 +270,8 @@ impl Step {
             config,
             move |attempt| async move {
                 let attempt_number = attempt.attempt;
-                let key = format!(
-                    "{}step.{}.{}",
-                    prefix(&capturing.generation),
-                    attempt.count,
-                    String::from_utf16_lossy(&attempt.name)
-                );
+                let key = super::journal_key::JournalName::new(&attempt.name)
+                    .key(&capturing.generation, attempt.count);
                 if let Some(record) = capturing.get(&key)? {
                     if let Some(pending) = property(&record, "pendingStream")? {
                         cleanup(
@@ -507,12 +503,11 @@ pub(super) fn control(
             count > 0.0 && count.fract() == 0.0,
             "WORKFLOW_ERROR: invalid stream occurrence"
         );
-        let key = format!(
-            "{}step.{}.{}",
-            prefix(&text(&meta, "generation")?),
+        let key = super::journal_key::JournalName::new(&name).checked_key(
+            storage,
+            &text(&meta, "generation")?,
             count as u64,
-            String::from_utf16_lossy(&name)
-        );
+        )?;
         let record = read(storage, &key)?.ok_or_else(|| error("stream step does not exist"))?;
         ensure!(
             property(&record, "stream")?.is_some_and(|v| v.root == CloneValue::Boolean(true)),

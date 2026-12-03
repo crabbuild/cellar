@@ -93,3 +93,52 @@ fn missing_stats_rebuild_and_subsequent_triggers_preserve_metrics() -> rusqlite:
     assert_eq!(stats(&connection)?, (0, 0, 0, None));
     Ok(())
 }
+
+#[test]
+fn lease_deadlines_separate_delivery_purge_and_settlement() -> rusqlite::Result<()> {
+    use super::sql::{NEXT_CONSUMER_LEASE, NEXT_PURGE_LEASE, SETTLEMENT_MEMBERS};
+    use rusqlite::OptionalExtension;
+
+    let connection = Connection::open_in_memory()?;
+    connection.execute_batch(SCHEMA)?;
+    connection.execute_batch(
+        "INSERT INTO __sys_queue_messages
+         (id,body,content_type,size,enqueued_at,visible_at,lease_id,lease_generation,leased_until,purge_on_settle)
+         VALUES ('expired', X'01', 'text', 1, 0, 0, 'original', 1, 100, 0),
+                ('other-member', X'02', 'text', 1, 0, 0, 'original', 1, 110, 0),
+                ('occupied', X'03', 'text', 1, 0, 0, 'busy', 2, 150, 0),
+                ('purged', X'04', 'text', 1, 0, 0, 'removed', 1, 90, 1);",
+    )?;
+    let settlement = |at| {
+        let mut query = connection.prepare(SETTLEMENT_MEMBERS)?;
+        let members = query.query_map(rusqlite::params![at, "original"], |row| {
+            Ok((
+                row.get::<_, String>("id")?,
+                row.get::<_, bool>("lease_live")?,
+            ))
+        })?;
+        members.collect::<rusqlite::Result<Vec<_>>>()
+    };
+    assert_eq!(
+        settlement(99)?,
+        vec![("expired".into(), true), ("other-member".into(), true)]
+    );
+    // Still select every member at the exact expiry; the live sibling cannot
+    // settle as a smaller batch while the first member is still present.
+    assert_eq!(
+        settlement(100)?,
+        vec![("expired".into(), false), ("other-member".into(), true)]
+    );
+    let delivery = |at| {
+        connection
+            .query_row(NEXT_CONSUMER_LEASE, [at], |row| row.get::<_, i64>(0))
+            .optional()
+    };
+    assert_eq!(delivery(100)?, Some(110));
+    assert_eq!(delivery(110)?, Some(150));
+    assert_eq!(delivery(150)?, None);
+    let purge = connection.query_row(NEXT_PURGE_LEASE, [], |row| row.get::<_, i64>(0))?;
+    assert_eq!(purge, 90);
+    assert_eq!(stats(&connection)?.0, 4);
+    Ok(())
+}

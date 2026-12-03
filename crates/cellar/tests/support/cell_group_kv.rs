@@ -69,6 +69,7 @@ enum Coverage {
     InlineRead,
     InlineReadBoundaries,
     PayloadRecovery,
+    PayloadArchive(Durability),
     StreamDeadline,
     IngressDeadline,
 }
@@ -82,6 +83,7 @@ impl Coverage {
                 | Self::InlineRead
                 | Self::InlineReadBoundaries
                 | Self::PayloadRecovery
+                | Self::PayloadArchive(_)
                 | Self::StreamDeadline
                 | Self::IngressDeadline
         )
@@ -563,14 +565,22 @@ pub async fn qualify_inline_read_boundaries() -> Result<()> {
     qualify_case(false, true, Coverage::InlineReadBoundaries).await
 }
 
-pub async fn qualify_payload_recovery(real_rustfs: bool, external: bool) -> Result<()> {
-    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
+pub async fn qualify_payload_recovery(real_rustfs: bool) -> Result<()> {
+    qualify_case(real_rustfs, false, Coverage::PayloadRecovery).await
+}
+
+pub async fn qualify_payload_archive(real_rustfs: bool) -> Result<()> {
+    let quorum = qualify_case(
+        real_rustfs,
+        false,
+        Coverage::PayloadArchive(Durability::Quorum),
+    )
+    .await;
+    let s3 = qualify_case(real_rustfs, false, Coverage::PayloadArchive(Durability::S3)).await;
+    match (quorum, s3) {
+        (Err(error), Err(s3)) => Err(error.context(format!("S3 older payload archive: {s3:#}"))),
+        (quorum, s3) => quorum.and(s3),
     }
-    qualify_case(real_rustfs, external, Coverage::PayloadRecovery).await
 }
 
 pub async fn qualify_stream_deadline(real_rustfs: bool) -> Result<()> {
@@ -594,10 +604,23 @@ fn payload_recovery_usage(cluster: &ManagedCluster, stage: &str) -> Result<()> {
 }
 
 async fn qualify_case(real_rustfs: bool, external: bool, coverage: Coverage) -> Result<()> {
+    if matches!(
+        coverage,
+        Coverage::PayloadRecovery | Coverage::PayloadArchive(_)
+    ) {
+        if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_test_writer()
+                .try_init();
+        }
+    }
     let mut failures = Vec::new();
     let kind = match coverage {
         Coverage::Preparation => "preparation",
-        Coverage::PayloadRecovery => "payload recovery",
+        Coverage::PayloadRecovery => "payload refusal and read recovery",
+        Coverage::PayloadArchive(Durability::Quorum) => "older payload archive minimum=Quorum",
+        Coverage::PayloadArchive(Durability::S3) => "older payload archive minimum=S3",
         Coverage::StreamDeadline => "stream deadline",
         Coverage::IngressDeadline => "ingress deadline",
         _ => "binding",
@@ -606,22 +629,17 @@ async fn qualify_case(real_rustfs: bool, external: bool, coverage: Coverage) -> 
         let result = async {
             let backend = real_rustfs
                 .then(|| {
-                    rustfs::StoreConfig::load(
-                        if coverage == Coverage::StreamDeadline {
-                            "kv-stream-deadline"
-                        } else if coverage == Coverage::PayloadRecovery {
-                            if external {
-                                "kv-payload-recovery-axum"
-                            } else {
-                                "kv-payload-recovery"
-                            }
-                        } else if external {
-                            "kv-bindings-axum"
-                        } else {
-                            "kv-bindings"
-                        },
-                        rooted,
-                    )
+                    let scenario = match coverage {
+                        Coverage::StreamDeadline => "kv-stream-deadline",
+                        Coverage::PayloadRecovery => "kv-payload-recovery",
+                        Coverage::PayloadArchive(Durability::Quorum) => {
+                            "kv-payload-older-cut-quorum"
+                        }
+                        Coverage::PayloadArchive(Durability::S3) => "kv-payload-older-cut-s3",
+                        _ if external => "kv-bindings-axum",
+                        _ => "kv-bindings",
+                    };
+                    rustfs::StoreConfig::load(scenario, rooted)
                 })
                 .transpose()?;
             let store = if let Some(backend) = &backend {
@@ -675,7 +693,12 @@ async fn run(
 ) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let (application, declared) = application(calls.clone())?;
-    let mut fixture = if coverage == Coverage::InlineReadBoundaries {
+    let kv_minimum = match coverage {
+        Coverage::InlineReadBoundaries => Some(Durability::S3),
+        Coverage::PayloadArchive(minimum) => Some(minimum),
+        _ => None,
+    };
+    let mut fixture = if let Some(minimum) = kv_minimum {
         Fixture::with_definition_policies(
             rooted,
             vec![
@@ -685,7 +708,7 @@ async fn run(
                 ),
                 (
                     application.resolve_raft_class(cellar::deploy::KV_CLASS)?,
-                    Durability::S3,
+                    minimum,
                 ),
             ],
             application,
@@ -888,6 +911,13 @@ async fn run(
                 }
                 sequence += 1;
             }
+            if matches!(coverage, Coverage::PayloadArchive(_)) {
+                // A publisher can stop after observing corrupt or missing
+                // bytes. Use a fresh fleet for the positive old-cut replay.
+                let original = payload_fault::locate(&cluster).await?;
+                public_ok(&cluster, 0, "PublicLarge").await?;
+                return Box::pin(payload_archive::qualify(&cluster, kv_group, &original)).await;
+            }
             let original_payload = if coverage == Coverage::PayloadRecovery {
                 Some(payload_fault::locate(&cluster).await?)
             } else {
@@ -986,7 +1016,6 @@ async fn run(
             public_ok(&cluster, 2, "ReadLarge").await?;
             if let Some(original_payload) = original_payload {
                 payload_fault::qualify(&cluster, &original_payload).await?;
-                Box::pin(payload_archive::qualify(&cluster, kv_group, &original_payload)).await?;
                 payload_recovery_usage(&cluster, "restored")?;
                 return Ok(());
             }

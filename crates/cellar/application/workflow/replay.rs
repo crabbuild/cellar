@@ -281,11 +281,7 @@ impl Step {
         let ordinal = state.ordinal;
         state.running += 1;
         state.activity += 1;
-        let key = format!(
-            "{}step.{count}.{}",
-            prefix(&self.0.generation),
-            String::from_utf16_lossy(&name)
-        );
+        let name = super::journal_key::JournalName::new(&name);
         let (send, receive) = tokio::sync::oneshot::channel();
         let shared = self.0.clone();
         state.queued.push(Box::pin(async move {
@@ -305,6 +301,7 @@ impl Step {
                 if property(&meta, "rollbackTarget")?.is_some() && !shared.rollback_mode {
                     return Ok(StepResult::Pause);
                 }
+                let key = name.checked_key(&shared.storage, &shared.generation, count)?;
                 body(shared.clone(), key, count, ordinal).await
             }
             .await;
@@ -347,6 +344,10 @@ impl Step {
     }
 
     /// Execute a named durable step, reusing its recorded result on replay.
+    ///
+    /// Names preserve their exact UTF-16 code units. If an older journal entry
+    /// collapsed this name into a replacement-character spelling, the step
+    /// reports an ambiguous identity before invoking the callback.
     ///
     /// Rust reserves `do`, so Cellar uses `run` for Cloudflare's `step.do`.
     #[doc(alias = "do")]

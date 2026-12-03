@@ -21,11 +21,12 @@ import secrets
 import shlex
 import subprocess
 import tarfile
+import tempfile
 import time
 from contextlib import nullcontext
 
 from primitive_control import CONTROL_ENV, REQUEST_BYTES, clock_offset, planned_voter, serve_controls
-from primitive_coverage import NODE_STORAGE_FILES
+from primitive_coverage import MAX_PACKAGE_BYTES, NODE_STORAGE_FILES, V8_STORAGE_FILES
 from primitive_lab import (CPU_MILLIS, GIB, INITIAL_VOTERS, MEMORY_BYTES, Operator, RESTARTS, RunnerError, TLS, evidence, free_ports, probe_bucket, redact, require, slot_configuration)
 
 LABEL = "io.cellar.primitive.run"
@@ -36,9 +37,16 @@ RUSTFS_IMAGE = ("ghcr.io/rustfs/rustfs@sha256:"
                 "bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858")
 BINARIES = {"voter": "cellar-primitive-coverage", "cli": "cellar", "test": "native_cell_groups_primitives"}
 NODE_BINARIES = {"voter": "cellar-primitive-node-storage", "cli": "cellar", "test": "primitive_node_storage_test"}
-NODE_VOTER = f"/usr/local/bin/{NODE_BINARIES['voter']}"
 NODE_PREFIX = "/opt/cellar/primitive-node"
 NODE_APP = f"{NODE_PREFIX}/app"
+V8_APP = "/opt/cellar/primitive-v8/app"
+V8_BUNDLE = f"{V8_APP}/app.bundle.js"
+V8_PACKAGE = "/usr/local/bin/v8-package"
+V8_BINARIES = {**NODE_BINARIES, "voter": "cellar-primitive-v8-storage"}
+JAVASCRIPT_BINARIES = {"Node": NODE_BINARIES, "V8": V8_BINARIES}
+GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES}
+GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP}
+GUEST_DRIVER = "tools/multi-raft/primitive_node_storage_test.sh"
 MANIFEST = "primitive-source.sha256"
 CLOCK_DIRECTORY = "/run/cellar-primitive-clock"
 CLOCK_SHIM = "/usr/local/lib/cellar-primitive-clock.so"
@@ -183,13 +191,16 @@ class Docker:
     PORTS = {"public": 8080, "internal": 8081, "ingress": 8090, "admin": 8091,
              "control": 7001, "data": 7002, "query": 7003}
 
-    def __init__(self, lab, image, guest_root, private, mode, deployment, ident, log="warn", *, package_files=None):
+    def __init__(self, lab, image, guest_root, private, mode, deployment, ident, log="warn", *, package_files=None,
+                 runtime="Node"):
         self.lab, self.image, self.private, self.log = lab, image, Path(private), log
         self.mode, self.deployment, self.ident = mode, deployment, ident
         self.feature = deployment.get("feature", "native")
+        self.runtime = runtime
+        require(runtime in GUEST_FILES, "Unknown JavaScript storage runtime")
         require(self.feature == "native" or (self.feature == "javascript" and mode == "unmanaged"
                                              and package_files is not None
-                                             and set(package_files) == set(NODE_STORAGE_FILES)),
+                                             and set(package_files) == set(GUEST_FILES[runtime])),
                 "Invalid Docker voter feature or guest package")
         self.package_files = package_files
         self.root = f"{guest_root}/{ident}"
@@ -301,7 +312,7 @@ class Docker:
     def provision(self):
         """Declare the namespaces with the voter's `provision` mode, from the guest."""
         if self.feature == "javascript":
-            self.provision_node()
+            self.provision_guest()
             return
         config = shlex.quote(self.voters[0]["disk"] + "/config.json")
         code, output, errors = self.lab.guest(
@@ -314,10 +325,14 @@ class Docker:
                                                            self.secret_values()))
         require(code == 0, f"provisioning failed ({code}); see {self.private / 'provision.log'}")
 
-    def node_mount(self):
-        return f"type=bind,src={self.root}/application,dst={NODE_APP},readonly"
+    def guest_application(self, environment):
+        if self.runtime == "V8":
+            environment["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
+        mount = f"type=bind,src={self.root}/application,dst={GUEST_MOUNTS[self.runtime]},readonly"
+        voter = f"/usr/local/bin/{JAVASCRIPT_BINARIES[self.runtime]['voter']}"
+        return ["--mount", mount, "--entrypoint", voter]
 
-    def provision_node(self):
+    def provision_guest(self):
         """Load the same mounted package in the one-shot namespace provisioner."""
         self.lab.push(f"{self.root}/application",
                       {name: (data, 0o644) for name, data in self.package_files.items()})
@@ -326,6 +341,7 @@ class Docker:
         slot = self.voters[0]["disk"]
         environment = {**self.keys(), "AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true",
                        "CELLAR_PRIMITIVE_COVERAGE": f"{slot}/config.json", "RUST_LOG": self.log}
+        application = self.guest_application(environment)
         env_options = [option for key in environment for option in ("--env", key)]
         container = self.lab.docker(
             "create", "--name", f"cprim-{self.ident}-provision", *self.labels, "--label", f"{ROLE}=provisioner",
@@ -333,12 +349,12 @@ class Docker:
             "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728",
             "--mount", f"type=bind,src={slot},dst={slot},readonly",
             "--mount", f"type=bind,src={directory},dst=/provision",
-            "--mount", self.node_mount(), "--entrypoint", NODE_VOTER, *env_options,
+            *application, *env_options,
             self.image, "provision", "/provision", environment=environment)
         self.containers["provisioner"] = container
         self.lab.docker("start", "--attach", container, timeout=300)
         status = self.lab.docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", container)
-        require(status == "exited 0", "Node namespace provisioning did not exit successfully")
+        require(status == "exited 0", f"{self.runtime} namespace provisioning did not exit successfully")
 
     def create(self, voter):
         disk, slot = voter["disk"], voter["slot"]
@@ -364,7 +380,7 @@ class Docker:
             environment["CELLAR_PRIMITIVE_STANDBY_FLAG"] = f"{disk}/start-voter"
             arguments += ["--entrypoint", "/bin/sh"]
         if self.feature == "javascript":
-            arguments += ["--mount", self.node_mount(), "--entrypoint", NODE_VOTER]
+            arguments += self.guest_application(environment)
         for key in environment:
             arguments += ["--env", key]
         arguments.append(self.image)
@@ -416,7 +432,12 @@ done'''
         require(pid.isdigit() and int(pid) > 0, f"slot {voter['slot']} has no live container process")
         if self.feature == "javascript":
             actual = self.lab.docker("exec", container, "sha256sum", "/proc/1/exe")
-            require(actual == f"{voter_sha256}  /proc/1/exe", "Running Node voter executable differs from the staged digest")
+            require(actual == f"{voter_sha256}  /proc/1/exe",
+                    f"Running {self.runtime} voter executable differs from the staged digest")
+            if self.runtime == "V8":
+                digest = hashlib.sha256(self.package_files["app.bundle.js"]).hexdigest()
+                actual_bundle = self.lab.docker("exec", container, "sha256sum", V8_BUNDLE)
+                require(actual_bundle == f"{digest}  {V8_BUNDLE}", "Running V8 bundle differs from the staged digest")
         lines = self.lab.run(f'''cgroup=$(sed -n 's/^0:://p' /proc/{int(pid)}/cgroup)
 echo "$cgroup"
 for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(cat /sys/fs/cgroup$cgroup/$name)"; done''').splitlines()
@@ -478,7 +499,8 @@ done''', timeout=20)
 
     def deploy(self, slots, voter_sha256, execution, timeout=600, *, initial_voters=3):
         require(initial_voters == 3 and slots in (3, 4), "Expected three initial voters and at most one standby")
-        require(self.feature != "javascript" or slots == initial_voters, "Node storage has no standby driver")
+        require(self.feature != "javascript" or slots == initial_voters,
+                f"{self.runtime} storage has no standby driver")
         self.journal()
         self.network()
         store = self.start_rustfs()
@@ -507,7 +529,7 @@ done''', timeout=20)
                                      self.secrets["token"])
             self.operator.provision([voter["identity"]["node"] for voter in initial], self.capacity,
                                     self.deployment.get("target", "sql"))
-        if self.feature == "native":
+        if self.feature == "native" or self.runtime == "V8":
             for voter in initial:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
         # A retained restart keeps the container, disk and cgroup; read the
@@ -729,9 +751,7 @@ cat offset-ms
         return results
 
 
-def check_node_image(lab, image, isolated, manifest, driver_sha256):
-    require(driver_sha256 == manifest.get("tools/multi-raft/primitive_node_storage_test.sh"),
-            "The Node diagnostic driver differs from committed source")
+def check_node_image(lab, image, isolated, manifest):
     inventory = json.loads(lab.docker(*isolated, "cat", image, "/usr/local/bin/node-inventory.json"))
     executable = f"{NODE_PREFIX}/bin/node"
     require(isinstance(inventory, dict) and inventory.get("prefix") == NODE_PREFIX
@@ -759,7 +779,7 @@ def require_lab_capacity(lab, voter_slots):
             f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
 
 
-def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"):
+def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node"):
     """Check the lab and the image before any resource exists.
 
     The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
@@ -779,13 +799,16 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
         digest, path = line.split("  ", 1)
         embedded[path] = digest
     require(embedded == manifest, "The image's embedded source manifest differs from this checkout")
-    binaries = NODE_BINARIES if feature == "javascript" else BINARIES
+    binaries = JAVASCRIPT_BINARIES[runtime] if feature == "javascript" else BINARIES
     digests = {role: lab.docker(*isolated, "sha256sum", image, f"/usr/local/bin/{name}").split()[0]
                for role, name in binaries.items()}
     require(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests.values()),
             "Invalid executable digest inside the image")
     if feature == "javascript":
-        check_node_image(lab, image, isolated, manifest, digests["test"])
+        require(digests["test"] == manifest.get(GUEST_DRIVER),
+                f"The {runtime} diagnostic driver differs from committed source")
+        if runtime == "Node":
+            check_node_image(lab, image, isolated, manifest)
     return digests
 
 
@@ -802,12 +825,29 @@ def allocate_guest_run(lab):
     return str(directory)
 
 
-def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None):
+def read_v8_package(lab, image):
+    """Copy the build output from the preflighted immutable image without starting it."""
+    with tempfile.TemporaryDirectory() as directory:
+        helper = lab.docker("create", "--network", "none", "--label", f"{LABEL}=staging", image)
+        try:
+            files = {}
+            for name in sorted(V8_STORAGE_FILES):
+                target = Path(directory) / name
+                lab.docker("cp", f"{helper}:{V8_PACKAGE}/{name}", str(target))
+                require(not target.is_symlink() and target.is_file() and 0 < target.stat().st_size <= MAX_PACKAGE_BYTES,
+                        f"Expected a bounded regular V8 build artifact at {name}")
+                files[name] = target.read_bytes()
+            return files
+        finally:
+            lab.docker("rm", helper)
+
+
+def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node"):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
-    binaries = NODE_BINARIES if feature == "javascript" else BINARIES
+    binaries = JAVASCRIPT_BINARIES[runtime] if feature == "javascript" else BINARIES
     if feature == "javascript":
         require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)
-                and application not in digests.values(), "Node application must be a distinct verified artifact")
+                and application not in digests.values(), f"{runtime} application must be a distinct verified artifact")
     directory = report / "binaries" / feature
     directory.mkdir(parents=True, exist_ok=True)
     helper = lab.docker("create", "--network", "none", "--label", f"{LABEL}=staging", image)

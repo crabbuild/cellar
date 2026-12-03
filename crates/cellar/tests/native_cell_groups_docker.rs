@@ -123,6 +123,12 @@ async fn rustfs_docker_ports_relay_fence_and_reconcile_fetches() -> anyhow::Resu
     docker_exec_sessions::ports::qualify(true).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated Docker, a pinned local scaffold image with busybox nc, and real RustFS"]
+async fn rustfs_docker_public_ports_use_a_separate_controller() -> anyhow::Result<()> {
+    docker_exec_sessions::ports::qualify_remote().await
+}
+
 #[path = "support/cell_group_sandbox_execution.rs"]
 mod sandbox_execution;
 

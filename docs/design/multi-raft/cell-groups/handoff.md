@@ -41,7 +41,8 @@ combined fault and load qualification. CG-16 owns the public default switch.
 
 ## Reserved dependent-call dispatch checkpoint
 
-The local follow-up to #281 on main `34b210fbb` connects the
+The [follow-up to #281](https://github.com/crabbuild/cellar/pull/290) on
+main `fe32495d9` connects the
 [reservation protocol](unfinished-invocations.md#increments) to ordinary
 dependent commands. The source proves prepare, reservation-open and arm
 checkpoints. The target obtains a fresh proof of that arm and uses the reserved
@@ -67,6 +68,14 @@ Native integration and the independent process-kill cut at full target
 capacity remain due. First-checkpoint due-index growth, large result pages
 and general invocation expiry still need physical byte-cap coverage.
 Formal CG-17 acceptance remains **0/32**.
+
+The retained-restart fixture twice stopped before the reservation committed.
+Each retained voter image reproduced a 1,295-byte source proof. The
+dispatcher checked that private request against the fixture's 1,024-byte
+application limit before checking the 2,048-byte proof limit. The same
+failure prevented callback entry in the uncapped receipt fixture. The
+dispatcher now selects the private limit for authenticated prepare reads.
+The native rerun still uses the original checkpoint deadline.
 
 ## Current CG-17 handoff through main `f10a22fbf940`
 
@@ -519,12 +528,15 @@ replacement preflight and target reservation.
 The first unmanaged operator increment can admit and abort one nonvoting
 learner through the SDK. Check the original term, membership revision,
 deadline and standby identity in the Raft owner immediately before append.
-Return the exact admission only after a fresh quorum observation. Confirm
-recovery of stable cuts containing terminal static repair records before
-exposing that operator. The current archive gate refuses those records, and
-static transport still needs to install an advisory learner route from the
-committed roster before the existing seed protocol can run. Exercise an
-old-term request and two competing requests at the same revision.
+Return the exact admission only after a fresh quorum observation. The archive
+gate accepts stable unmanaged cuts with an aborted or completed repair. The
+recorded learner's node and previously allocated member IDs remain excluded
+from the replacement roster. The external fence still has to cover every
+old writer. Confirm physical recovery from such a cut before qualifying
+learner admission. Static transport still needs to install an advisory
+learner route from the committed roster before the existing seed protocol
+can run. Exercise an old-term request and two competing requests at the same
+revision.
 
 The SQL probe reopens the actual returned primary bookmark through a
 different voter and checks it again after catch-up and retained restart.
@@ -741,12 +753,20 @@ failed baseline so each family drill can establish that it reached its fault.
    callback budget. Repeat on the constrained runner, then cut the
    broker-owned destination reply across groups and join the evidence with
    partial batch settlement after SIGKILL and lease expiry.
-   The constrained image from `9aea7d4ad` built successfully. The first run
-   refused its execution selector before deployment. Reuse that image with
-   the verified `queue-retry-mmq1` and `queue-clock-mmq1` plans.
-   Compare exact message IDs, lease generations and DLQ contents through
-   independent reads before and after receipt expiry. Include the constrained
-   clock case under the same lease and delay policy.
+   The constrained Docker/RustFS `queue-retry-mmq1` run at `9aea7d4ad`
+   passed the Queue test on SDK, Native HTTP and Axum across three groups.
+   The original verifier refused the same voter's retained restart because
+   it required a second exit after the verified kill. Rechecking the frozen
+   output and Docker journal with the corrected verifier passed all three
+   cells, with 92 records across the three ledger views. The original attempt
+   manifest has SHA-256
+   `6ad3b5f0ae73b21222697a3d92522a2632e127bb43b51a7e50971d600407035f`.
+   Pair that fault with broker-owned DLQ reply loss and compare identities,
+   generations and DLQ contents before and after receipt expiry. The
+   constrained `queue-clock-mmq1` run on the same image stopped before the
+   clock fault. A Native HTTP baseline metrics read returned
+   `Query(VersionUnavailable)` after the send batch. Reproduce that read
+   within the existing budget before drawing conclusions about clocks.
    Paused queues now keep the cleanup wake for a purged delivery whose callback
    loses ownership before settlement. The focused successor test checks that
    the row is reclaimed after the original lease expiry with the queue still
@@ -768,6 +788,11 @@ failed baseline so each family drill can establish that it reached its fault.
    force retirement of the whole resource across broker and catalog leader
    changes. Same-name resource recreation still needs a compatible provisioning
    transition over the retained catalog contract.
+   Append capacity refusals now retain bounded pruning progress for a batch
+   that can fit the stream. The focused SQLite test shows a one-row sweep
+   surviving `StreamFull`, the producer prefix staying at its original
+   sequence, and the same batch succeeding on retry. Repeat that cut across
+   independent voters before qualifying replay and pruning.
 3. Complete increment 4 and close the signed KV retry gap (cases 2, 22, 26
    and 30). Preserve the 48 constrained SQL retry cells from `313acc57b`.
    Constrained pilots also passed managed materialized/Quorum SQL `leader` at
@@ -785,10 +810,15 @@ failed baseline so each family drill can establish that it reached its fault.
    list results. The signed operator path has an opt-in edit identity bound
    to the target history, client,
    sequence and retry horizon. It reconstructs the original input and checks
-   for a durable receipt before publishing external bytes. Qualify the
-   same-identity response and conflicting-input refusal after a lost reply
-   and voter replacement. The focused envelope reconstruction test passed
-   at `d3d52fea6`.
+   for a durable receipt before publishing external bytes. The constrained
+   Docker/RustFS `kv-operator-revisions-leader-mmq2` pilot at `d3d52fea6`
+   passed the signed admin path at managed materialized/Quorum occupancy two.
+   It checked the same-identity result and conflicting-input refusal after a
+   lost reply, voter replacement and retained restart. The independent verifier
+   admitted one cell with four ledger records, two groups and eight fault
+   observations. The attempt manifest has SHA-256
+   `8b0cdad8726cd85da803db6f00280b310611931f362ac6328ee0b96c7303cb78`.
+   The other profiles and the separate admin retry driver remain due.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a
@@ -797,7 +827,12 @@ failed baseline so each family drill can establish that it reached its fault.
    from a fresh registry over the retained journal. It also leaves a provider
    effect committed while the Workflow result is still pending. The successor
    uses the same compensation key to read the provider receipt before
-   reporting completion. The key test passed in isolation. Run the two owner
+   reporting completion. The key test passed in isolation. The journal, stream
+   selector and restart selector now use exact UTF-16 step names, matching
+   provider key identity. Old unescaped replacement-character entries cannot
+   identify the original step and refuse callback replay. The shared Workflow
+   contract digest changes so retained incompatible roots refuse startup.
+   Run the two owner
    cuts on both image modes, then kill an independent process during the exact
    pending step and verify the provider receipt or generation fence,
    and exercise a supported deployment transition with the same durable work
@@ -816,12 +851,17 @@ failed baseline so each family drill can establish that it reached its fault.
    either fault. The older-cut run at `5792841ab` passed the public refusal
    and restored live reads in memory. It then timed out awaiting coverage of
    applied indices 45 and 46. The retained registry selected indices 37 and
-   38 respectively. The leader journals held reservation intents while the
-   follower journals were still acquiring those published cuts. Capture
-   per-voter publisher status and archive stage traces at that boundary. Once
-   replay reaches the value, hide only the original object from the restored
-   row's reader and require a missing-payload refusal before the successful
-   readback. The final gate needs fresh voters to serve the old cut and bounded
+   38 respectively. The pending generations had uploaded checkpoint chunks,
+   an index and a tail for cuts 39 and 40. Neither had written a root. The
+   archive publisher treats missing and corrupt payloads as terminal for that
+   registration. The combined run also injected both faults, so restoring
+   foreground reads alone could leave its archive owner stopped. Continue to
+   capture per-voter publisher status and stages to determine the exact cause.
+   Run the public refusal and positive older-cut tests in independent fleets.
+   The older-cut test covers both image modes and both durability minima,
+   replaces the live value and verifies the original allocation after
+   collection. It hides only that allocation from the restored row's reader
+   and requires a missing-payload refusal before successful readback. The final gate needs fresh voters to serve the old cut and bounded
    collection around live readers, pending uploads and other retained cuts.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,

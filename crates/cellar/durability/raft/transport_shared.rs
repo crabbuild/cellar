@@ -12,6 +12,31 @@ use cellar_logic::consensus::{MemberId, NodeIdentity};
 type PhysicalRoute = GroupRoute<GroupHistory>;
 type PhysicalPeer = RaftPeer<GroupHistory>;
 
+pub(super) fn joined_physical_peer(
+    history: GroupHistory,
+    joined: &JoiningMember,
+    view: &NodeView,
+) -> Option<PhysicalPeer> {
+    let node = view.peer();
+    if view.cluster() != history.cluster || node.node != joined.node || node.disk != joined.disk {
+        return None;
+    }
+    Some(RaftPeer {
+        replica: ReplicaIdentity {
+            scope: history,
+            member: joined.member,
+            node: joined.node,
+            disk: joined.disk,
+            process: node.process,
+        },
+        label: node.label.clone(),
+        server_name: node.server_name.clone(),
+        control_address: node.control_address,
+        data_address: node.data_address,
+        query_address: node.query_address,
+    })
+}
+
 fn endpoint_request(
     registry: &Registry,
     view: &PhysicalRoute,
@@ -504,10 +529,10 @@ impl RaftTransport {
         Ok((route, owner))
     }
 
-    /// Refresh only advisory managed peer routes. Committed membership supplies
-    /// member/disk bindings; a current rooted node view supplies the endpoint.
-    /// Missing discovery keeps known voters usable and never removes Raft debt.
-    pub(crate) fn reconcile_managed_physical(
+    /// Rebuild advisory peer routes from committed membership. The roster
+    /// supplies member and disk bindings, and accepted node views supply their
+    /// current endpoints. Managed groups also require the rooted fleet cut.
+    pub(crate) fn reconcile_physical_roster(
         &self,
         history: &GroupHistory,
     ) -> Result<(), TransportError> {
@@ -545,9 +570,16 @@ impl RaftTransport {
             let cache = group
                 .read()
                 .map_err(|e| TransportError::Runtime(e.into()))?;
-            let Some(fleet) = cache.membership.fleet_status() else {
+            let fleet = cache.membership.fleet_status();
+            if fleet.is_none()
+                && cache
+                    .membership
+                    .repair_status()
+                    .map_err(|error| TransportError::Runtime(error.into()))?
+                    .is_none()
+            {
                 return Ok(());
-            };
+            }
             let current = crate::raft::member_state::members(&cache.conf_state);
             if !has_isolated_peer
                 && current.len() == old.peers.len()
@@ -573,7 +605,7 @@ impl RaftTransport {
                     Ok((member, joined.map(|(binding, _)| binding)))
                 })
                 .collect::<Result<Vec<_>, TransportError>>()?;
-            (fleet.binding, members)
+            (fleet.map(|fleet| fleet.binding), members)
         };
         let peers = {
             let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
@@ -585,17 +617,18 @@ impl RaftTransport {
             {
                 return Err(TransportError::StalePeer);
             }
-            // An advisory view by itself cannot expand a managed route. Until
-            // trust arrives, leave existing routing permissions unchanged.
-            let Some(trust) = &registry.fleet_trust else {
-                return Ok(());
+            let trust = match (&binding, &registry.fleet_trust) {
+                (Some(binding), Some(trust))
+                    if trust.fleet() == binding.fleet()
+                        && trust.catalog() == binding.catalog()
+                        && trust.cluster() == history.cluster =>
+                {
+                    Some(trust)
+                }
+                (Some(_), None) => return Ok(()),
+                (None, None) => None,
+                _ => return Err(TransportError::Refused),
             };
-            if trust.fleet() != binding.fleet()
-                || trust.catalog() != binding.catalog()
-                || trust.cluster() != history.cluster
-            {
-                return Err(TransportError::Refused);
-            }
             let mut peers = Vec::with_capacity(members.len());
             for (member, joined) in members {
                 let prior = old.peers.iter().find(|peer| peer.replica.member == member);
@@ -603,24 +636,13 @@ impl RaftTransport {
                     let Some(view) = registry.node_views.get(&joined.node) else {
                         continue;
                     };
-                    let node = view.peer();
-                    if node.disk != joined.disk || registry.check_node_view(node).is_err() {
+                    if registry.check_node_view(view.peer()).is_err() {
                         continue;
                     }
-                    RaftPeer {
-                        replica: ReplicaIdentity {
-                            scope: *history,
-                            member,
-                            node: node.node,
-                            disk: node.disk,
-                            process: node.process,
-                        },
-                        label: node.label.clone(),
-                        server_name: node.server_name.clone(),
-                        control_address: node.control_address,
-                        data_address: node.data_address,
-                        query_address: node.query_address,
-                    }
+                    let Some(peer) = joined_physical_peer(*history, &joined, view) else {
+                        continue;
+                    };
+                    peer
                 } else {
                     // Initial member identities come from the authorized birth
                     // route, never from guessing an ID from node discovery.
@@ -635,7 +657,7 @@ impl RaftTransport {
                 // its durable membership and seed-owner/resource debt intact.
                 if peer.replica.node != group.identity().node
                     && trust
-                        .node(peer.replica.node)
+                        .and_then(|trust| trust.node(peer.replica.node))
                         .is_some_and(|node| node.is_isolated())
                 {
                     continue;
@@ -716,7 +738,7 @@ impl RaftTransport {
         let state = &self.handle.0;
         let runtime = state.runtime.shared()?;
         if message.get_msg_type() == MessageType::MsgSnapshot {
-            self.reconcile_managed_physical(history)?;
+            self.reconcile_physical_roster(history)?;
             return self.submit_group_checkpoint(history, message, source);
         }
         let lane = frame::classify(&message)?;
@@ -749,7 +771,7 @@ impl RaftTransport {
                 // Only a missing route needs discovery on ordinary traffic.
                 // Retry once, before allocating/charging a serialized frame.
                 drop(registry);
-                self.reconcile_managed_physical(history)?;
+                self.reconcile_physical_roster(history)?;
                 return self.submit_physical_inner(history, message, false, source);
             }
             None => return Err(TransportError::StalePeer),

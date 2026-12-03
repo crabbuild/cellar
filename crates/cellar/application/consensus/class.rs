@@ -622,7 +622,8 @@ impl RaftClass {
         compiled: [u8; 32],
     ) -> Result<Self, RegistrationError> {
         let mut digest = Sha256::new();
-        digest.update(b"cellar-raft-workflow-quorum-journal-service-1");
+        // Older writers collapsed distinct UTF-16 names into one journal key.
+        digest.update(b"cellar-raft-workflow-quorum-exact-step-journal-service-1");
         digest.update(compiled);
         Self::definition(
             crate::deploy::workflow_class(script),

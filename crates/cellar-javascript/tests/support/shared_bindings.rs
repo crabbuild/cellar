@@ -127,6 +127,26 @@ async fn inspect_queue(
     Ok(serde_json::from_str(&body)?)
 }
 
+async fn delivery_diagnostics(
+    client: &reqwest::Client,
+    cluster: &Cluster,
+    voter: usize,
+    deadline: tokio::time::Instant,
+) -> String {
+    if tokio::time::Instant::now() >= deadline {
+        return "Queue and DLQ observations unavailable after the original delivery deadline"
+            .into();
+    }
+    let (queue, dead) = tokio::join!(
+        tokio::time::timeout_at(deadline, inspect_queue(client, cluster, voter, QUEUE)),
+        tokio::time::timeout_at(
+            deadline,
+            inspect_queue(client, cluster, voter, DEAD_LETTER_QUEUE),
+        ),
+    );
+    format!("Queue broker peek {queue:?}. DLQ peek {dead:?}")
+}
+
 async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &str) -> Result<()> {
     let child = send(client, cluster, voter, reqwest::Method::GET, "/children").await?;
     ensure!(
@@ -150,7 +170,13 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
     let observer = (voter + 1) % cluster.urls.len();
     let state_path = format!("/state/{key}");
     loop {
-        let state = send(client, cluster, observer, reqwest::Method::GET, &state_path).await?;
+        let state = match send(client, cluster, observer, reqwest::Method::GET, &state_path).await {
+            Ok(state) => state,
+            Err(error) => {
+                let diagnostics = delivery_diagnostics(client, cluster, observer, deadline).await;
+                return Err(error.context(diagnostics));
+            }
+        };
         ensure!(
             state["writes"] == 1 && state["kv"] == json!({"value": key}),
             "binding state: {state}"
@@ -186,8 +212,9 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
         if !matches!(state["delivered"].as_u64(), Some(0 | 1))
             || tokio::time::Instant::now() >= deadline
         {
-            let queue = inspect_queue(client, cluster, observer, QUEUE).await;
-            anyhow::bail!("queue delivery did not settle once: {state}; broker peek: {queue:?}");
+            let error = anyhow::anyhow!("queue delivery did not settle once: {state}");
+            let diagnostics = delivery_diagnostics(client, cluster, observer, deadline).await;
+            return Err(error.context(diagnostics));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

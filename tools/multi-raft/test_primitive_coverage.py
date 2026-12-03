@@ -1398,6 +1398,36 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "lacks retained-restart"):
             self.check()
 
+    def test_retained_restart_can_follow_the_same_voters_verified_kill(self):
+        old, other = [process["id"] for process in self.observations["processes"][:2]]
+        killed = {"kind": "leader-killed", "subjects": [old]}
+        restarted = {"kind": "retained-restart", "subjects": [old]}
+        suspended = {"kind": "process-suspended", "subjects": [other]}
+        journal = [
+            self.event("container", "start", old),
+            self.event("container", "kill", old, signal="9"),
+            self.event("container", "die", old, exitCode="137"),
+        ]
+        start = self.event("container", "start", old)
+        pause = self.event("container", "pause", other)
+
+        def check(events, tail):
+            observation = {**self.observations, "events": events}
+            coverage.check_journal(coverage.read_journal("\n".join(journal + tail).encode()), observation)
+
+        check([killed, restarted], [start])
+        check([killed, suspended, restarted], [pause, start])
+        refused = (
+            ("no later start", [killed, restarted], []),
+            ("another voter started", [killed, restarted], [self.event("container", "start", other)]),
+            ("start reused", [killed, restarted, restarted], [start]),
+            ("start out of order", [killed, suspended, restarted], [start, pause]),
+            ("container destroyed", [killed, restarted], [self.event("container", "destroy", old), start]),
+        )
+        for description, events, tail in refused:
+            with self.subTest(description), self.assertRaisesRegex(coverage.CoverageError, "lacks retained-restart"):
+                check(events, tail)
+
     def test_suspension_needs_the_same_voter_in_both_observations_and_docker_events(self):
         first, second = [process["id"] for process in self.observations["processes"][:2]]
         events = self.observations["events"]
