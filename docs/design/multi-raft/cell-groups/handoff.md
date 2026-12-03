@@ -87,10 +87,15 @@ JavaScript and 592 Python cells.
    fenced on expired node leases. This revision predates the clock-step lease fix (#301). All 15
    focused lease readback tests pass on the current revision. The older
    physical evidence is in `cellar-cg17-kv-rearm-lab-V5Vann/report`.
-   Repeat those cases on a current revision. Bookmarks, sessions, TTL and
-   large values still need physical coverage. A retained real RustFS
-   EventStream activation trace reached native work and captured the exact
-   active catalog at index 5 before the caller deadline. Upload, independent
+   In the independent Docker run at `a5c5ad62a`, extent S3 required a
+   5,564 ms rewind against the fixture's 5,500 ms bound. Materialized
+   Quorum reached rewind, then the native read missed the remaining
+   positive window. The extent S3 Queue clock case passed and the report
+   cited its three cells. Repeat KV with time for the exact readbacks.
+   Bookmarks, sessions, TTL and large values still need physical coverage.
+   A retained real RustFS EventStream activation trace reached native work
+   and captured the exact active catalog at index 5 before the caller
+   deadline. Upload, independent
    verification and publication followed the deadline. The immutable catalog
    images distinguish this S3 readiness wait from the earlier Quorum
    preparation-only failure. The native integration target now provides
@@ -200,6 +205,7 @@ JavaScript and 592 Python cells.
    the development store. Both named Node and V8 isolation tests passed on
    that host and store. The V8 public enqueue returned in 1,574 ms, drained
    the broker and DLQ, and confirmed one delivery on both public reads.
+   The named CPython test passed the same checks with a 1,321 ms enqueue.
    Pinned independent voters with real RustFS remain due.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate

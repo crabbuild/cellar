@@ -161,7 +161,6 @@ async fn check_children(client: &reqwest::Client, cluster: &Cluster, voter: usiz
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QueueRound {
     Bindings,
-    #[allow(dead_code)] // The CPython fixture uses the compound binding round.
     Isolated,
 }
 
@@ -318,7 +317,6 @@ pub async fn run(
 }
 
 /// Run the first delivery and settlement oracle on three hosted voters.
-#[allow(dead_code)] // The CPython full fixture also includes this module.
 pub async fn run_first_queue_round(
     application: Arc<dyn Application>,
     image: RaftImageStorage,

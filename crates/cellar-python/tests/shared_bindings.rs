@@ -1,9 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Result};
-use cellar::sdk::consensus::RaftImageStorage;
+use cellar::sdk::consensus::{Durability, RaftImageStorage};
 use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
 
 #[path = "../../cellar-javascript/tests/support/shared_bindings.rs"]
@@ -18,7 +19,9 @@ mod shared_cases;
 #[path = "../../cellar-javascript/tests/support/shared_cluster.rs"]
 mod shared_cluster;
 
-const CASES: [(&str, bool); 2] = [
+const ISOLATED_QUEUE: &str = "python_shared_queue_isolated_extents_s3";
+
+const CASES: [(&str, bool); 3] = [
     (
         "python_shared_service_bindings_survive_leader_transfer",
         false,
@@ -27,10 +30,13 @@ const CASES: [(&str, bool); 2] = [
         "rustfs_python_shared_service_bindings_survive_leader_transfer",
         true,
     ),
+    (ISOLATED_QUEUE, true),
 ];
 
-fn qualify(real_rustfs: bool) -> Result<()> {
+fn qualify(case: &str) -> Result<()> {
     binding_fixture::enable_tracing()?;
+    let real_rustfs = case.starts_with("rustfs_");
+    let isolated_queue = case == ISOLATED_QUEUE;
     let source = Source::new(include_str!("shared_bindings.py"), "shared_bindings.py")
         .events([EventKind::Fetch, EventKind::Queue, EventKind::Scheduled])
         .cell_events("BindingProbe", [EventKind::Fetch])
@@ -49,6 +55,14 @@ fn qualify(real_rustfs: bool) -> Result<()> {
                 .worker_threads(8)
                 .enable_all()
                 .build()?;
+            if isolated_queue {
+                return runtime.block_on(binding_fixture::run_first_queue_round(
+                    application,
+                    RaftImageStorage::Extents,
+                    Durability::S3,
+                    binding_fixture::QueueRound::Isolated,
+                ));
+            }
             shared_cluster::qualify("Python shared bindings", |image, minimum| {
                 let case = format!("python-bindings-{minimum:?}").to_lowercase();
                 let store = real_rustfs
@@ -68,5 +82,5 @@ fn qualify(real_rustfs: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    shared_cases::run(&CASES, qualify)
+    shared_cases::run_named(&CASES, qualify)
 }

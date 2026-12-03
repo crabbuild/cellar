@@ -648,14 +648,16 @@ cron namespaces each have their own RF3 group. One voter reads the completed
 cron history entry and another serves the guest-written value for that exact
 occurrence through native ingress.
 
-`node_shared_queue_isolated_extents_s3` and
-`javascript_shared_queue_isolated_extents_s3` select the Queue round with
+`node_shared_queue_isolated_extents_s3`,
+`javascript_shared_queue_isolated_extents_s3` and
+`python_shared_queue_isolated_extents_s3` select the Queue round with
 extent images and an S3 minimum. They use the public guest Queue binding and
 verify forwarded delivery through two public SQL reads, terminal broker
-settlement and an empty dead-letter queue. Both probes passed on the
-`004aacbdc` host with the development object store.
-Independent RustFS runs for both guests and the compound bindings run remain
-due.
+settlement and an empty dead-letter queue. All three probes passed on the
+`004aacbdc` host with the development object store. Select each ignored
+CPython fixture by its exact test name because the interpreter initializes
+once per executable. Independent RustFS runs and the compound bindings run
+remain due.
 
 `shared_typed_rpc` uses the existing generated Counter clients and provider
 registrations. It checks exact i64 values, replays the business receipt after
