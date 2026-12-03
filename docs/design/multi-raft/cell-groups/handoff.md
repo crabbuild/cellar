@@ -806,7 +806,12 @@ failed baseline so each family drill can establish that it reached its fault.
    from a fresh registry over the retained journal. It also leaves a provider
    effect committed while the Workflow result is still pending. The successor
    uses the same compensation key to read the provider receipt before
-   reporting completion. The key test passed in isolation. Run the two owner
+   reporting completion. The key test passed in isolation. The journal, stream
+   selector and restart selector now use exact UTF-16 step names, matching
+   provider key identity. Old unescaped replacement-character entries cannot
+   identify the original step and refuse callback replay. The shared Workflow
+   contract digest changes so retained incompatible roots refuse startup.
+   Run the two owner
    cuts on both image modes, then kill an independent process during the exact
    pending step and verify the provider receipt or generation fence,
    and exercise a supported deployment transition with the same durable work

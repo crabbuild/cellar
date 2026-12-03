@@ -436,6 +436,7 @@ impl InstanceCell {
                             return Err(error("invalid restart name"));
                         };
                         check_step_name(&name)?;
+                        let name = super::journal_key::JournalName::new(&name);
                         let count = number(&from, "count")?;
                         ensure!(
                             count >= 1.0 && count.fract() == 0.0,
@@ -468,9 +469,7 @@ impl InstanceCell {
                                 .and_then(|suffix| suffix.split_once('.'))
                                 .map(|(_, name)| name)
                                 .unwrap_or("");
-                            if text(record, "kind")? == kind
-                                && key_name.encode_utf16().eq(name.iter().copied())
-                            {
+                            if text(record, "kind")? == kind && name.matches(key_name)? {
                                 occurrence += 1.0;
                                 if occurrence == count {
                                     ordinal = Some(at);

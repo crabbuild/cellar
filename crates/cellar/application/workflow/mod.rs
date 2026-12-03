@@ -31,6 +31,7 @@ mod cell;
 mod configuration;
 mod definition;
 mod history;
+mod journal_key;
 mod operator;
 mod replay;
 mod rollback;

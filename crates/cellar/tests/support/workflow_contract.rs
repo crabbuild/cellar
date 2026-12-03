@@ -22,6 +22,8 @@ use tokio::sync::Notify;
 pub(crate) const SCRIPT: &str = "native-workflow-cell";
 pub(crate) const COMPENSATION_BINDING: &str = "COMPENSATION";
 pub(crate) const COMPENSATION_BUCKET: &str = "workflow-compensation-effects";
+pub(crate) const UTF16_INSTANCE: &str = "utf16-step-identity";
+pub(crate) const UTF16_NAMES: [u16; 3] = [0xd800, 0xd801, 0xfffd];
 
 pub(crate) fn sink_scope() -> String {
     cellar_native::cell_id::Namespace::new(
@@ -63,6 +65,7 @@ pub(crate) struct Signals {
     pub(crate) stream_retries: AtomicUsize,
     pub(crate) stream_compensations: AtomicUsize,
     pub(crate) bad_delay_calls: AtomicUsize,
+    pub(crate) utf16_steps: Mutex<Vec<(Vec<u16>, String)>>,
 }
 
 async fn reconcile_compensation(context: &Context, key: &str) -> Result<bool> {
@@ -444,6 +447,48 @@ pub(crate) async fn workflow(
             steps.wait_for_event("finish", "approve").await?;
             StructuredValue::from_json(json!({"bytes":total}))
         }
+        UTF16_INSTANCE => {
+            let capturing = signals.clone();
+            let step = steps.clone();
+            let stream = steps
+                .run_stream(vec![UTF16_NAMES[0]], move |attempt| async move {
+                    let key = step.idempotency_key(&attempt);
+                    capturing
+                        .utf16_steps
+                        .lock()
+                        .unwrap()
+                        .push((attempt.name, key));
+                    let pipe = cellar::sdk::streams::IdentityTransformStream::new();
+                    let writer = pipe.writable.get_writer()?;
+                    context.wait_until_byte_stream(&pipe.readable, async move {
+                        writer.write(vec![7; 3]).await?;
+                        writer.close().await?;
+                        Ok(())
+                    })?;
+                    Ok(pipe.readable)
+                })
+                .await?;
+            let mut results = vec![json!(stream.size())];
+            for unit in &UTF16_NAMES[1..] {
+                let unit = *unit;
+                let counted = signals.clone();
+                let step = steps.clone();
+                let result = steps
+                    .run(vec![unit], move |attempt| async move {
+                        let key = step.idempotency_key(&attempt);
+                        counted
+                            .utf16_steps
+                            .lock()
+                            .unwrap()
+                            .push((attempt.name, key));
+                        StructuredValue::from_json(json!(unit))
+                    })
+                    .await?;
+                results.push(result.to_json()?);
+            }
+            steps.wait_for_event("utf16-gate", "approve").await?;
+            StructuredValue::from_json(json!(results))
+        }
         "sensitive" => {
             steps
                 .run_with(
@@ -682,7 +727,12 @@ pub(crate) async fn worker(
                 } else if id.starts_with("cron-")
                     || matches!(
                         id,
-                        "stream" | "stream-retry" | "stream-rollback" | "sensitive" | "lifecycle"
+                        "stream"
+                            | "stream-retry"
+                            | "stream-rollback"
+                            | "sensitive"
+                            | "lifecycle"
+                            | UTF16_INSTANCE
                     )
                 {
                     Some(output.to_json()?)
@@ -693,6 +743,26 @@ pub(crate) async fn worker(
                 None
             };
             json!({"state":status.state, "error":status.error.map(|error| error.message_lossy()),"rollback":status.rollback.map(|r|r.to_json()).transpose()?,"output":output})
+        }
+        "utf16-history" => {
+            let mut history = instance
+                .subscribe(
+                    &context,
+                    SubscribeOptions {
+                        filter: Some(vec![InstanceEventType::StepCompleted]),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let mut names = Vec::new();
+            while let Some(event) = history.next().await? {
+                let name = field(&event.data, "stepName");
+                let CloneValue::String(units) = name.root else {
+                    anyhow::bail!("Workflow history returned a non-string step name");
+                };
+                names.push(units);
+            }
+            json!(names)
         }
         "history" | "history-resume" | "filtered" | "live" => {
             let filter = if matches!(action, "filtered" | "live") {
@@ -749,9 +819,15 @@ pub(crate) async fn worker(
             json!(true)
         }
         "read-stream" => {
-            let mut stream = instance
-                .step_stream(&context, StepSelector::new("bytes"))
-                .await?;
+            let selector = if id == UTF16_INSTANCE {
+                StepSelector {
+                    name: vec![UTF16_NAMES[0]],
+                    count: 1,
+                }
+            } else {
+                StepSelector::new("bytes")
+            };
+            let mut stream = instance.step_stream(&context, selector).await?;
             let mut count = 0;
             while let Some(bytes) = stream.next(&context).await? {
                 assert!(bytes.iter().all(|b| *b == 7));
@@ -798,7 +874,11 @@ pub(crate) async fn worker(
                     &context,
                     RestartOptions {
                         from: Some(RestartFrom {
-                            name: "last".encode_utf16().collect(),
+                            name: if id == UTF16_INSTANCE {
+                                vec![UTF16_NAMES[1]]
+                            } else {
+                                "last".encode_utf16().collect()
+                            },
                             count: 1,
                             kind: StepKind::Do,
                         }),
