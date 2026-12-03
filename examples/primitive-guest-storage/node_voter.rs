@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! An unmanaged Raft voter for the inventory-bound Node storage guest.
+//! A Raft voter for the inventory-bound Node storage guest.
 #![allow(clippy::disallowed_methods)]
 
 mod javascript_voter;

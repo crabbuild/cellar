@@ -206,7 +206,11 @@ class Docker:
         self.feature = deployment.get("feature", "native")
         self.runtime = runtime
         require(runtime in GUEST_FILES, "Unknown guest storage runtime")
-        require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime] and mode == "unmanaged"
+        managed_retry = (mode == "managed" and deployment.get("guest_storage_retry")
+                         and deployment.get("target") == "sql" and deployment.get("image") == "materialized"
+                         and deployment.get("minimum") == "quorum" and deployment.get("occupancy") == 1)
+        require(self.feature == "native" or (self.feature == GUEST_FEATURES[runtime]
+                                             and (mode == "unmanaged" or managed_retry)
                                              and package_files is not None
                                              and set(package_files) == set(GUEST_FILES[runtime])),
                 "Invalid Docker voter feature or guest package")
@@ -412,7 +416,7 @@ class Docker:
         A container that exits first gets a retained restart: `docker start`
         of the same container keeps its identity, disk and cgroup.
         """
-        if self.feature != "native":
+        if self.feature != "native" and (ready or self.mode == "unmanaged"):
             url = f"http://{self.address(voter['slot'], 'public')}/cells/one"
             curl_limit = "--noproxy '*' --max-time 2 "
         else:
@@ -535,11 +539,12 @@ done''', timeout=20)
         for voter in standby:
             voter["process"] = self.observe_standby(voter, voter_sha256)
         started = time.monotonic()
+        observe_boot = self.feature == "native" or self.mode == "managed"
         for voter in initial:
             self.lab.docker("start", voter["container"])
-            if self.feature == "native":
+            if observe_boot:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=False)
-        if self.feature == "native":
+        if observe_boot:
             for voter in initial:
                 voter["process"] = self.identity(voter, voter_sha256)
         if self.mode == "managed":

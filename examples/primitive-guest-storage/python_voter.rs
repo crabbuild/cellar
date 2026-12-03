@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! An unmanaged Raft voter for the inventory-bound CPython storage guest.
+//! A Raft voter for the inventory-bound CPython storage guest.
 #![allow(clippy::disallowed_methods)]
 
 mod voter;

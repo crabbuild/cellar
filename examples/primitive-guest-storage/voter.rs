@@ -4,11 +4,14 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::{
     engine_api::WorkerConfigOptions,
     fleet::LoadedDeployment,
-    sdk::{consensus::Durability, Application, DeploymentGraph, Host},
+    sdk::{
+        consensus::{Durability, RaftImageStorage, RaftNamespaceRegistration},
+        Application, DeploymentGraph, Host,
+    },
 };
 use cellar_primitive_coverage::{
-    configuration::{Config, Mode, Namespace},
-    guest_storage_observe, unmanaged,
+    configuration::{Config, Mode, Namespace, Target, INITIAL_VOTERS},
+    guest_storage_observe, managed, unmanaged,
 };
 use std::{
     path::PathBuf,
@@ -79,6 +82,11 @@ fn provision_directory() -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+struct Prepared {
+    archive: Option<guest_storage_observe::ArchiveLocation>,
+    declarations: Option<Vec<RaftNamespaceRegistration>>,
+}
+
 pub struct Voter {
     config: Arc<Config>,
     provision_directory: Option<PathBuf>,
@@ -88,10 +96,16 @@ impl Voter {
     pub fn from_env(backend: &str) -> Result<Self> {
         let provision_directory = provision_directory()?;
         let config = Arc::new(Config::from_env()?);
-        ensure!(
-            config.mode == Mode::Unmanaged,
-            "{backend} storage voter requires unmanaged provisioning"
-        );
+        if config.mode == Mode::Managed {
+            ensure!(
+                config.target == Target::Sql
+                    && config.voters.len() == INITIAL_VOTERS
+                    && config.image_storage()? == RaftImageStorage::Materialized
+                    && config.durability()? == Durability::Quorum
+                    && config.admin.is_some() == (config.slot == 0),
+                "{backend} managed storage voter requires the materialized Quorum retry deployment"
+            );
+        }
         Ok(Self {
             config,
             provision_directory,
@@ -111,43 +125,93 @@ impl Voter {
                 .worker_threads(2)
                 .enable_all()
                 .build()?
-                .block_on(unmanaged::provision_namespaces(
-                    &config,
-                    application,
-                    &directory,
-                    &NAMESPACES,
-                ));
+                .block_on(async {
+                    match config.mode {
+                        Mode::Managed => {
+                            managed::provision_namespaces(&config, application, &NAMESPACES).await
+                        }
+                        Mode::Unmanaged => {
+                            unmanaged::provision_namespaces(
+                                &config,
+                                application,
+                                &directory,
+                                &NAMESPACES,
+                            )
+                            .await
+                        }
+                    }
+                });
         }
         let (server, bind) = guest_storage_observe::Server::prepare(config.clone())?;
-        let archive = Arc::new(OnceLock::new());
-        let prepare_archive = archive.clone();
-        let host = Host::local(graph)
-            .register(SCRIPT, VERSION, move || Ok(application.clone()))?
-            .raft_cells(
-                SCRIPT,
-                move |native| async move {
-                    if config.durability()? == Durability::S3 {
-                        let location = guest_storage_observe::ArchiveLocation::new(
-                            native.data_dir.clone(),
-                            SCRIPT,
-                            CLASS,
-                        )?;
-                        ensure!(
-                            prepare_archive.set(location).is_ok(),
-                            "guest archive observer already prepared"
-                        );
-                    }
-                    unmanaged::prepare_namespaces(config, native, &NAMESPACES).await
-                },
-                move |service| {
-                    bind.send(guest_storage_observe::Ready {
-                        service,
-                        archive: archive.get().cloned(),
-                    })
-                    .map_err(|_| anyhow::anyhow!("guest storage observer stopped during startup"))
-                },
-            )?;
-        let result = start_host(host);
+        let domain = server.domain();
+        let prepared = Arc::new(OnceLock::new());
+        let result = (|| {
+            let host = Host::local(graph)
+                .register(SCRIPT, VERSION, move || Ok(application.clone()))?
+                .raft_cells_with_startup(
+                    SCRIPT,
+                    {
+                        let (config, domain, prepared) =
+                            (config.clone(), domain.clone(), prepared.clone());
+                        move |native| async move {
+                            let archive = if config.durability()? == Durability::S3 {
+                                Some(guest_storage_observe::ArchiveLocation::new(
+                                    native.data_dir.clone(),
+                                    SCRIPT,
+                                    CLASS,
+                                )?)
+                            } else {
+                                None
+                            };
+                            let (cells, declarations) = match config.mode {
+                                Mode::Managed => {
+                                    let (cells, declarations) = managed::prepare_namespaces(
+                                        config,
+                                        domain,
+                                        native,
+                                        &NAMESPACES,
+                                    )
+                                    .await?;
+                                    (cells, Some(declarations))
+                                }
+                                Mode::Unmanaged => (
+                                    unmanaged::prepare_namespaces(config, native, &NAMESPACES)
+                                        .await?,
+                                    None,
+                                ),
+                            };
+                            ensure!(
+                                prepared
+                                    .set(Prepared {
+                                        archive,
+                                        declarations
+                                    })
+                                    .is_ok(),
+                                "guest storage observer already prepared"
+                            );
+                            Ok(cells)
+                        }
+                    },
+                    move |service| async move {
+                        let prepared = prepared
+                            .get()
+                            .context("guest storage observer was not prepared")?;
+                        bind.send(guest_storage_observe::Ready {
+                            service: service.clone(),
+                            archive: prepared.archive.clone(),
+                            declarations: prepared.declarations.clone(),
+                        })
+                        .map_err(|_| {
+                            anyhow::anyhow!("guest storage observer stopped during startup")
+                        })?;
+                        if config.mode == Mode::Managed {
+                            managed::start(&config, &domain, &service).await?;
+                        }
+                        Ok(())
+                    },
+                )?;
+            start_host(host)
+        })();
         result.and(server.shutdown())
     }
 }

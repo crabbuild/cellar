@@ -1,8 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Authenticated physical group observation for the guest storage voter.
-use crate::configuration::{Config, Namespace, TIMEOUT};
+use crate::configuration::{Config, Mode, Namespace, TIMEOUT};
 use crate::guest_storage_archive as archive;
+use crate::managed;
 use anyhow::Result;
 use axum::{
     extract::{Path, State},
@@ -10,22 +11,30 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::sdk::{consensus::RaftCells, ExecutionDomain};
+use cellar::sdk::{
+    consensus::{FleetCapacityAttestation, NodeIdentity, RaftCells, RaftNamespaceRegistration},
+    ExecutionDomain,
+};
 use serde::Serialize;
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{SocketAddr, TcpListener},
+    sync::Arc,
+    time::Duration,
+};
 use subtle::ConstantTimeEq as _;
 use tokio::{
     runtime::Runtime,
-    sync::{oneshot, Mutex},
+    sync::{oneshot, watch, Mutex},
     task::JoinHandle,
 };
 
 pub use archive::ArchiveLocation;
 
-/// Supplied only after the fixture's host has opened its retained group.
+/// The installed Raft host can serve capacity before its first groups start.
 pub struct Ready {
     pub service: RaftCells,
     pub archive: Option<ArchiveLocation>,
+    pub declarations: Option<Vec<RaftNamespaceRegistration>>,
 }
 
 struct Observer {
@@ -33,7 +42,7 @@ struct Observer {
     service: RaftCells,
     authorization: String,
     archive: Option<ArchiveLocation>,
-    archive_owner: Arc<ExecutionDomain>,
+    domain: Arc<ExecutionDomain>,
     archive_admission: Arc<Mutex<()>>,
 }
 
@@ -48,6 +57,20 @@ impl Observer {
             }
             _ => Err(StatusCode::UNAUTHORIZED),
         }
+    }
+
+    fn local_identity(&self) -> Result<NodeIdentity, StatusCode> {
+        let configured = self
+            .config
+            .peer(self.config.slot)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let local = self.service.identity();
+        if (local.node, local.disk) != (configured.node, configured.disk)
+            || (self.config.mode == Mode::Unmanaged && local.process != configured.process)
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(local)
     }
 }
 
@@ -73,10 +96,8 @@ async fn observe(
 ) -> Result<Json<Observation>, StatusCode> {
     observer.authorize(&headers)?;
     let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
-    let local = observer
-        .config
-        .peer(observer.config.slot)
-        .map_err(unavailable)?;
+    let local = observer.local_identity()?;
+    let managed = observer.config.mode == Mode::Managed;
     let mut groups = Vec::new();
     for namespace in [Namespace::Probe, Namespace::Sql] {
         let history = namespace.group().map_err(unavailable)?;
@@ -90,6 +111,7 @@ async fn observe(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let replica = proof.replica();
         if (replica.node, replica.disk, replica.process) != (local.node, local.disk, local.process)
+            || proof.membership().fleet_status().is_some() != managed
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -106,7 +128,7 @@ async fn observe(
     }
     Ok(Json(Observation {
         slot: observer.config.slot,
-        mode: "unmanaged",
+        mode: if managed { "managed" } else { "unmanaged" },
         image: observer.config.image.clone(),
         minimum: observer.config.minimum.clone(),
         groups,
@@ -132,10 +154,7 @@ async fn observe_lifecycle_owner(
     observer.authorize(&headers)?;
     let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
     let history = Namespace::Probe.group().map_err(unavailable)?;
-    let local = observer
-        .config
-        .peer(observer.config.slot)
-        .map_err(unavailable)?;
+    let local = observer.local_identity()?;
     let observation = observer
         .service
         .group(history)
@@ -168,6 +187,26 @@ async fn observe_lifecycle_owner(
     }))
 }
 
+async fn capacity(
+    State(observer): State<Arc<Observer>>,
+    headers: HeaderMap,
+    Json(request): Json<managed::CapacityRequest>,
+) -> Result<Json<FleetCapacityAttestation>, StatusCode> {
+    observer.authorize(&headers)?;
+    if observer.config.mode != Mode::Managed {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let node = observer.local_identity()?.node;
+    Ok(Json(
+        managed::attestation(&observer.service, node, request)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "guest capacity attestation unavailable");
+                StatusCode::SERVICE_UNAVAILABLE
+            })?,
+    ))
+}
+
 async fn observe_archive(
     State(observer): State<Arc<Observer>>,
     Path(stage): Path<archive::Stage>,
@@ -180,9 +219,9 @@ async fn observe_archive(
         .clone()
         .try_lock_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let owner = observer.archive_owner.clone();
+    let owner = observer.domain.clone();
     let task = observer
-        .archive_owner
+        .domain
         .spawn({
             let observer = observer.clone();
             async move {
@@ -208,10 +247,29 @@ async fn observe_archive(
     Ok(Json(evidence))
 }
 
-/// The fixture's observer owns its listener and accepted connections.
+fn listener(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+async fn serve(
+    listener: TcpListener,
+    router: Router,
+    mut stopping: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    axum::serve(tokio::net::TcpListener::from_std(listener)?, router)
+        .with_graceful_shutdown(async move {
+            let _ = stopping.wait_for(|stop| *stop).await;
+        })
+        .await
+}
+
+/// The guest fixture owns its observation and operator listeners.
 pub struct Server {
     runtime: Runtime,
-    stop: oneshot::Sender<()>,
+    domain: Arc<ExecutionDomain>,
+    stop: watch::Sender<bool>,
     task: JoinHandle<std::io::Result<()>>,
 }
 
@@ -219,53 +277,79 @@ impl Server {
     /// Reserve the listener before starting the host. The host supplies the
     /// service when its Raft startup hook runs.
     pub fn prepare(config: Arc<Config>) -> Result<(Self, oneshot::Sender<Ready>)> {
-        let listener = std::net::TcpListener::bind(config.ingress)?;
-        listener.set_nonblocking(true)?;
+        let ingress = listener(config.ingress)?;
+        let admin = config
+            .admin
+            .as_ref()
+            .map(|admin| listener(admin.listen))
+            .transpose()?;
         let authorization = format!("Bearer {}", config.token()?);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()?;
+        let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
+        let service_domain = domain.clone();
         let (bind, ready) = oneshot::channel();
-        let (stop, mut stopping) = oneshot::channel();
+        let (stop, mut stopping) = watch::channel(false);
         let task = runtime.spawn(async move {
-            let Ready { service, archive } = tokio::select! {
+            let Ready {
+                service,
+                archive,
+                declarations,
+            } = tokio::select! {
                 result = ready => match result {
                     Ok(service) => service,
                     Err(_) => return Ok(()),
                 },
-                _ = &mut stopping => return Ok(()),
+                _ = stopping.changed() => return Ok(()),
             };
-            let listener = tokio::net::TcpListener::from_std(listener)?;
-            let archive_owner = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
             let archive_admission = Arc::new(Mutex::new(()));
             let state = Arc::new(Observer {
                 config,
                 service,
                 authorization,
                 archive,
-                archive_owner: archive_owner.clone(),
+                domain: service_domain,
                 archive_admission: archive_admission.clone(),
             });
             let router = Router::new()
                 .route("/observe", get(observe))
                 .route("/observe/lifecycle-owner", get(observe_lifecycle_owner))
                 .route("/observe/archive/{stage}", post(observe_archive))
-                .with_state(state);
-            let result = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = stopping.await;
-                })
-                .await;
-            // Entered verification must release its hold and private stores
-            // even if the authenticated HTTP caller left or timed out.
+                .route("/capacity", post(capacity))
+                .with_state(state.clone());
+            let result = if let Some(admin_listener) = admin {
+                let operate = async {
+                    let admin = state.config.admin.as_ref().ok_or_else(|| {
+                        std::io::Error::other("missing guest operator configuration")
+                    })?;
+                    let declarations = declarations.as_deref().ok_or_else(|| {
+                        std::io::Error::other("missing guest operator declarations")
+                    })?;
+                    let operator = managed::operator(
+                        &state.config,
+                        admin,
+                        &state.domain,
+                        &state.service,
+                        declarations,
+                    )
+                    .await
+                    .map_err(std::io::Error::other)?;
+                    serve(admin_listener, operator, stopping.clone()).await
+                };
+                tokio::try_join!(serve(ingress, router, stopping.clone()), operate).map(|_| ())
+            } else {
+                serve(ingress, router, stopping).await
+            };
+            // Entered verification releases its archive hold before shutdown.
             let _archive = archive_admission.lock().await;
-            archive_owner.shutdown().await;
             result
         });
         Ok((
             Self {
                 runtime,
+                domain,
                 stop,
                 task,
             },
@@ -273,10 +357,19 @@ impl Server {
         ))
     }
 
-    /// Stop admission and join the server and its connections after Host exits.
+    /// Managed startup uses the listener's independent execution domain.
+    pub fn domain(&self) -> Arc<ExecutionDomain> {
+        self.domain.clone()
+    }
+
+    /// Stop admission and join the listeners and their connections after Host exits.
     pub fn shutdown(self) -> Result<()> {
-        let _ = self.stop.send(());
-        self.runtime.block_on(self.task)??;
-        Ok(())
+        self.stop.send_replace(true);
+        self.runtime.block_on(async {
+            let served = self.task.await;
+            self.domain.shutdown().await;
+            served??;
+            Ok(())
+        })
     }
 }

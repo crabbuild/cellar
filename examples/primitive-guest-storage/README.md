@@ -249,7 +249,14 @@ materialized S3 with one cell per group. The compiled driver checks the
 original and later archive cuts through distinct voters and binds both
 observations to the exact SDK results in the report. Each S3 cut must match
 the selected image form and occupancy. The configured profiles still need
-independent Docker/RustFS evidence. Managed guest profiles need a runner path.
+independent Docker/RustFS evidence.
+
+Use `--only javascript-cell-storage-retry-mmq1` for Node or V8 and
+`--only python-cell-storage-retry-mmq1` for CPython to select managed,
+materialized Quorum with one cell per group. The packaged guest voter declares
+its own two storage classes. The runner's compiled fleet CLI admits the three
+measured voters and creates both first groups before public requests.
+The same lost-reply and original-receipt checks apply.
 
 An unmanaged S3 guest voter has a private authenticated archive observer at
 `POST /observe/archive/original` and `POST /observe/archive/later`. Call the

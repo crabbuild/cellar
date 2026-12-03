@@ -33,19 +33,39 @@ fn namespaces(
     config: &Config,
     fleet: &FleetCatalog,
     application: &dyn Application,
+    declarations: &[(Namespace, &str)],
 ) -> Result<Vec<RaftNamespaceRegistration>> {
+    declarations
+        .iter()
+        .map(|&(namespace, class_name)| {
+            let class = namespace_definition(application, namespace, class_name)?;
+            Ok(RaftNamespaceRegistration {
+                namespace: fleet
+                    .bind_namespace(config.namespace(namespace.id()?, class.schema_digest())?)?,
+                class: class_name.into(),
+            })
+        })
+        .collect()
+}
+
+fn namespace_definition(
+    application: &dyn Application,
+    namespace: Namespace,
+    class: &str,
+) -> Result<Arc<RaftClass>> {
+    if class == namespace.class() {
+        namespace.definition(application)
+    } else {
+        Ok(application.resolve_raft_class(class)?)
+    }
+}
+
+fn default_declarations(config: &Config) -> Vec<(Namespace, &'static str)> {
     config
         .target
         .namespaces()
         .iter()
-        .map(|&namespace| {
-            let class = namespace.definition(application)?;
-            Ok(RaftNamespaceRegistration {
-                namespace: fleet
-                    .bind_namespace(config.namespace(namespace.id()?, class.schema_digest())?)?,
-                class: namespace.class().into(),
-            })
-        })
+        .map(|&namespace| (namespace, namespace.class()))
         .collect()
 }
 
@@ -59,6 +79,15 @@ fn physical_host() -> Result<IncarnationId> {
 /// Declare the fleet, both namespaces and the configured nodes. Runs once, before
 /// any voter starts.
 pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Result<()> {
+    provision_namespaces(config, application, &default_declarations(config)).await
+}
+
+/// Declare the explicit classes used by this application.
+pub async fn provision_namespaces(
+    config: &Config,
+    application: Arc<dyn Application>,
+    declarations: &[(Namespace, &str)],
+) -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async {
@@ -67,11 +96,11 @@ pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Re
                 .initialize_with_replica_separation(FleetReplicaSeparation::Nodes, STARTUP)
                 .await?;
             let adapter = Catalog::new(config.store()?, config.catalog())?;
-            let mut declarations = Vec::new();
-            for (index, &namespace) in (0u8..).zip(config.target.namespaces()) {
-                let class = namespace.definition(application.as_ref())?;
+            let mut registered = Vec::new();
+            for (index, &(namespace, class_name)) in (0u8..).zip(declarations) {
+                let class = namespace_definition(application.as_ref(), namespace, class_name)?;
                 let revision = fleet.read(TIMEOUT).await?.revision();
-                declarations.push(
+                registered.push(
                     fleet
                         .provision_managed_namespace(
                             &request(10 + index, 70 + index, revision),
@@ -84,7 +113,7 @@ pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Re
                         .await?,
                 );
             }
-            let capability = RaftManagedHostOptions::capability_digest(&declarations)?;
+            let capability = RaftManagedHostOptions::capability_digest(&registered)?;
             for (index, voter) in (0u8..).zip(&config.voters) {
                 let snapshot = fleet.read(TIMEOUT).await?;
                 fleet
@@ -118,8 +147,19 @@ pub async fn prepare(
     domain: Arc<ExecutionDomain>,
     native: NativeRaftNode,
 ) -> Result<(NativeRaftCells, Vec<RaftNamespaceRegistration>)> {
+    let declarations = default_declarations(&config);
+    prepare_namespaces(config, domain, native, &declarations).await
+}
+
+/// Open the managed host with the same class declarations used by provisioning.
+pub async fn prepare_namespaces(
+    config: Arc<Config>,
+    domain: Arc<ExecutionDomain>,
+    native: NativeRaftNode,
+    declarations: &[(Namespace, &str)],
+) -> Result<(NativeRaftCells, Vec<RaftNamespaceRegistration>)> {
     let fleet = config.fleet(&domain)?;
-    let declarations = namespaces(&config, &fleet, native.application.as_ref())?;
+    let declarations = namespaces(&config, &fleet, native.application.as_ref(), declarations)?;
     let mut peer = config.peer(config.slot)?;
     peer.label = native.node;
     // A retained restart keeps its registered node and disk, and publishes a
@@ -300,9 +340,7 @@ pub async fn operator(
         Permission::FleetTopology,
     ];
     let token = config.token()?;
-    let replacements =
-        crate::replacement::router(config, token.clone(), domain, service, declarations).await?;
-    let admin = cellar_admin::router(Console {
+    let router = cellar_admin::router(Console {
         domain: domain.clone(),
         fleets: BTreeMap::from([(
             FLEET.to_owned(),
@@ -325,12 +363,6 @@ pub async fn operator(
         assets: admin.state.join("assets"),
         origins: vec![],
     })?;
-    let router = admin.merge(replacements);
-    if config.voters.len() > INITIAL_VOTERS {
-        return Ok(router.merge(
-            crate::replacement_diagnostic::router(config, domain, service, declarations).await?,
-        ));
-    }
     Ok(router)
 }
 
@@ -358,7 +390,7 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
     Ok(())
 }
 
-pub(crate) async fn grant_origins(
+pub async fn grant_origins(
     service: &RaftCells,
     node: NodeId,
     revision: u64,

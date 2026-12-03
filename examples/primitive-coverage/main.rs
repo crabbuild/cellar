@@ -16,7 +16,6 @@ mod container_outbound;
 mod container_port;
 mod ingress;
 mod kv;
-mod managed;
 mod replacement;
 mod replacement_diagnostic;
 mod sql;
@@ -26,7 +25,7 @@ use cellar::sdk::{
     containers::{ContainerAdapter, ContainerOutboundProtocol},
     ExecutionDomain, Host,
 };
-use cellar_primitive_coverage::{configuration, queue, unmanaged};
+use cellar_primitive_coverage::{configuration, managed, queue, unmanaged};
 use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
@@ -184,8 +183,29 @@ fn serve() -> Result<()> {
                     .map_err(|_| anyhow::anyhow!("startup state poisoned"))?
                     .clone();
                 if let Some(admin) = &config.admin {
-                    let operator =
+                    let mut operator =
                         managed::operator(&config, admin, &domain, &service, &declarations).await?;
+                    operator = operator.merge(
+                        replacement::router(
+                            &config,
+                            config.token()?,
+                            &domain,
+                            &service,
+                            &declarations,
+                        )
+                        .await?,
+                    );
+                    if config.voters.len() > configuration::INITIAL_VOTERS {
+                        operator = operator.merge(
+                            replacement_diagnostic::router(
+                                &config,
+                                &domain,
+                                &service,
+                                &declarations,
+                            )
+                            .await?,
+                        );
+                    }
                     serve(admin.listen, operator)?;
                 }
                 managed::start(&config, &domain, &service).await?;

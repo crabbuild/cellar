@@ -185,16 +185,17 @@ def kv_probe(execution):
     return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
 
 
-def is_unmanaged_storage_retry(execution, runtime):
+def is_storage_retry(execution, runtime):
     deployment = execution["deployment"]
     entry = coverage.PYTHON_STORAGE_ENTRY if runtime == "CPython" else coverage.NODE_STORAGE_ENTRY
     return (execution["entry"] == entry and execution["scenario"] == "retry"
-            and deployment["feature"] == GUEST_FEATURES[runtime] and deployment["namespace"] == "unmanaged")
+            and deployment["feature"] == GUEST_FEATURES[runtime])
 
 
 def storage_probe(execution, runtime="Node"):
     deployment = execution["deployment"]
-    require(is_unmanaged_storage_retry(execution, runtime) and deployment["minimum"] == "quorum"
+    require(is_storage_retry(execution, runtime) and deployment["namespace"] == "unmanaged"
+            and deployment["minimum"] == "quorum"
             and deployment["image"] == "materialized" and deployment["occupancy"] == 1,
             f"The {runtime} storage probe needs the unmanaged materialized Quorum storage retry deployment")
     return {**execution, "case": STORAGE_PROBES[runtime], "diagnostic": True}
@@ -209,11 +210,14 @@ def guest_storage_retry(execution, runtime="V8"):
     quorum = (deployment["minimum"] == "quorum" and deployment["image"] in {"materialized", "extents"}
               and deployment["occupancy"] in {1, 2})
     configuration = execution["cells"][0]["configuration"]
-    s3 = (coverage.guest_archive_retry_profile(execution["entry"], execution["scenario"], configuration)
-          and all(deployment[key] == configuration[key] for key in SHARED))
-    require(is_unmanaged_storage_retry(execution, runtime) and (quorum or s3),
+    s3 = coverage.guest_archive_retry_profile(execution["entry"], execution["scenario"], configuration)
+    unmanaged = deployment["namespace"] == "unmanaged" and (quorum or s3)
+    managed = (deployment["namespace"] == "managed" and deployment["image"] == "materialized"
+               and deployment["minimum"] == "quorum" and deployment["occupancy"] == 1)
+    require(is_storage_retry(execution, runtime) and (unmanaged or managed)
+            and all(deployment[key] == configuration[key] for key in SHARED),
             f"The {runtime} storage retry driver needs an unmanaged Quorum or S3 deployment "
-            "with one or two cells per group")
+            "with one or two cells per group, or managed materialized Quorum with one cell per group")
     return {**execution, "guest_storage_retry": runtime}
 
 
@@ -580,11 +584,11 @@ def main():
                         help="run: diagnose one selected execution without recording acceptance evidence")
     retry = parser.add_mutually_exclusive_group()
     retry.add_argument("--node-storage-retry", action="store_const", const="Node", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one supported unmanaged Node storage retry cell")
+                       help="run: use the compiled driver for one supported Node storage retry cell")
     retry.add_argument("--v8-storage-retry", action="store_const", const="V8", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one supported unmanaged V8 storage retry cell")
+                       help="run: use the compiled driver for one supported V8 storage retry cell")
     retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",
-                       help="run: use the compiled driver for one supported unmanaged CPython storage retry cell")
+                       help="run: use the compiled driver for one supported CPython storage retry cell")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")

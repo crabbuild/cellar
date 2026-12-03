@@ -518,11 +518,12 @@ class PlanningTests(unittest.TestCase):
                 with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
                     runner.storage_probe(other, runtime)
 
-    def test_guest_storage_retry_selects_supported_unmanaged_profiles(self):
+    def test_guest_storage_retry_selects_supported_profiles(self):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-cell-storage"
             expected = {f"{entry}-retry-u{image}{minimum}{occupancy}"
                         for image in ("m", "e") for minimum in ("q", "s") for occupancy in (1, 2)}
+            expected.add(f"{entry}-retry-mmq1")
             plans = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(plans), 16)
             selected = set()
@@ -1009,6 +1010,47 @@ class DockerContractTests(unittest.TestCase):
     CONTAINER = "f" * 64
     LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
               "memory.current": "1"}
+
+    def test_managed_guest_admits_measured_voters_before_public_readiness(self):
+        for runtime, feature in docker.GUEST_FEATURES.items():
+            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as temporary:
+                deployment = {"feature": feature, "target": "sql", "guest_storage_retry": True,
+                              "image": "materialized", "minimum": "quorum", "occupancy": 1}
+                package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
+                platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
+                                         "managed", deployment, "guest", package_files=package, runtime=runtime)
+                platform.prefix = "10.231.12"
+                platform.voters = [{"slot": slot, "container": str(slot), "identity": {"node": str(slot)}}
+                                   for slot in range(3)]
+                platform.containers["rustfs"] = "storage"
+                calls = []
+
+                def wait(voter, timeout, ready):
+                    calls.append(("ready" if ready else "boot", voter["slot"]))
+
+                def identify(voter, digest):
+                    calls.append(("identity", voter["slot"]))
+                    return {"id": voter["container"], "cgroup": f"slot-{voter['slot']}"}
+
+                def operator(nodes, capacity, target):
+                    self.assertEqual((nodes, capacity, target), (["0", "1", "2"], platform.capacity, "sql"))
+                    self.assertEqual([voter["process"]["id"] for voter in platform.voters], nodes)
+                    calls.append(("operator", None))
+
+                with (
+                    patch.multiple(platform, journal=MagicMock(), network=MagicMock(),
+                                   start_rustfs=MagicMock(return_value={}), configure=MagicMock(),
+                                   provision=MagicMock(), wait=wait, identity=identify),
+                    patch.object(platform, "create"),
+                    patch.object(docker, "Operator") as cli,
+                ):
+                    cli.return_value.provision.side_effect = operator
+                    _, records, _ = platform.deploy(3, self.CONTAINER, "guest")
+                self.assertEqual(calls, [(phase, slot) for phase in ("boot", "identity") for slot in range(3)]
+                                 + [("operator", None)]
+                                 + [(phase, slot) for phase in ("ready", "identity") for slot in range(3)])
+                self.assertTrue(records[0]["endpoints"]["admin"].endswith(":8091"))
+                self.assertTrue(all(record["endpoints"]["observation"].endswith("/observe") for record in records))
 
     def test_coordinated_clock_action_checks_all_voters_before_replacing_offsets(self):
         with tempfile.TemporaryDirectory() as temporary:

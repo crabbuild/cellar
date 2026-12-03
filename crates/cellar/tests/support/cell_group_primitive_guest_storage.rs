@@ -146,13 +146,26 @@ pub async fn run() -> Result<()> {
             (PYTHON, "python") => (PYTHON_SYMBOLS, true),
             _ => anyhow::bail!("unsupported guest storage feature"),
         };
+    let namespace = config.namespace.clone();
+    let supported_profile = matches!(
+        (
+            namespace.as_str(),
+            config.image.as_str(),
+            config.minimum.as_str(),
+            config.occupancy
+        ),
+        ("managed", "materialized", "quorum", 1)
+            | (
+                "unmanaged",
+                "materialized" | "extents",
+                "quorum" | "s3",
+                1 | 2
+            )
+    );
     ensure!(
         context.scenario == "retry"
             && config.backend == "cell-group-raft"
-            && config.namespace == "unmanaged"
-            && matches!(config.image.as_str(), "materialized" | "extents")
-            && matches!(config.minimum.as_str(), "quorum" | "s3")
-            && matches!(config.occupancy, 1 | 2)
+            && supported_profile
             && config.path == "sdk"
             && config.provider == "none",
         "unsupported guest storage retry cell"
@@ -328,7 +341,7 @@ pub async fn run() -> Result<()> {
             .await?;
         ensure!(
             observation.slot == index
-                && observation.mode == "unmanaged"
+                && observation.mode == namespace
                 && observation.image == image
                 && observation.minimum == durability
                 && observation.groups.len() == 2
