@@ -9,7 +9,7 @@ use crate::{
     primitive_driver::{Deployment, Faults, Path, Record},
 };
 use anyhow::{ensure, Context as _, Result};
-use futures_util::future::BoxFuture;
+use futures_util::future::{select, BoxFuture, Either};
 use serde_json::{json, Value};
 use std::{num::NonZeroU64, sync::Mutex, time::Duration};
 
@@ -76,10 +76,13 @@ impl HeldChild {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        tokio::select! {
-            ended = &mut connection => anyhow::bail!("parent ended before the fault: {ended:?}"),
-            result = tokio::time::timeout(COMMAND_BUDGET, committed) => {
-                result.context("dependent SQL mutation did not commit within the original request budget")??;
+        let commit_window = Box::pin(tokio::time::timeout(COMMAND_BUDGET, committed));
+        match select(&mut connection, commit_window).await {
+            Either::Left((ended, _)) => anyhow::bail!("parent ended before the fault: {ended:?}"),
+            Either::Right((result, _)) => {
+                result.context(
+                    "dependent SQL mutation did not commit within the original request budget",
+                )??;
             }
         }
         faults.push(Path::Sdk, "dependent-commit-observed", &identity);
