@@ -22,6 +22,8 @@ enum Owner {
 pub(super) struct Reply {
     bytes: Vec<u8>,
     _owner: Option<Owner>,
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    sql_reply_loss: Option<crate::sql_reply_loss_probe::Candidate>,
 }
 
 impl Reply {
@@ -33,6 +35,8 @@ impl Reply {
         let bytes = wire::cell::encode_cell_result(&result, advice, limit)?;
         Ok(Self {
             bytes,
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            sql_reply_loss: None,
             _owner: result.ok().map(|response| Owner::Query {
                 _response: Box::new(response),
             }),
@@ -42,12 +46,29 @@ impl Reply {
     pub(super) fn plain(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            sql_reply_loss: None,
             _owner: None,
         }
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(super) fn with_sql_reply_loss(
+        mut self,
+        candidate: Option<crate::sql_reply_loss_probe::Candidate>,
+    ) -> Self {
+        self.sql_reply_loss = candidate;
+        self
+    }
+
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(super) fn should_drop_sql_reply(&self) -> bool {
+        self.sql_reply_loss
+            .is_some_and(crate::sql_reply_loss_probe::claim_drop)
     }
 
     pub(super) fn command(
@@ -65,6 +86,8 @@ impl Reply {
             });
         Ok(Self {
             bytes,
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            sql_reply_loss: None,
             _owner: owner,
         })
     }
@@ -93,6 +116,8 @@ impl Reply {
                 });
                 return Ok(Self {
                     bytes,
+                    #[cfg(feature = "qualification-sql-reply-loss")]
+                    sql_reply_loss: None,
                     _owner: owner,
                 });
             }
@@ -106,6 +131,8 @@ impl Reply {
             });
         Ok(Self {
             bytes,
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            sql_reply_loss: None,
             _owner: owner,
         })
     }
@@ -127,6 +154,8 @@ impl Reply {
             });
         Ok(Self {
             bytes,
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            sql_reply_loss: None,
             _owner: owner,
         })
     }
@@ -144,6 +173,8 @@ impl Reply {
             });
         Ok(Self {
             bytes,
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            sql_reply_loss: None,
             _owner: owner,
         })
     }

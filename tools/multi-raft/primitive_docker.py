@@ -56,6 +56,7 @@ GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES, "CPython": PY
 GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP, "CPython": PYTHON_APP}
 GUEST_DRIVER = "tools/multi-raft/primitive_node_storage_test.sh"
 MANIFEST = "primitive-source.sha256"
+SQL_REPLY_LOSS_LABEL = "io.cellar.primitive.qualification-sql-reply-loss"
 CLOCK_DIRECTORY = "/run/cellar-primitive-clock"
 CLOCK_SHIM = "/usr/local/lib/cellar-primitive-clock.so"
 STANDBY_ENTRYPOINT = '''
@@ -891,22 +892,29 @@ def image_binaries(feature, runtime, *, guest_storage_retry=False, voter_only=Fa
 
 
 def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node",
-              guest_storage_retry=False, voter_only=False):
+              guest_storage_retry=False, voter_only=False, sql_child_reply=False):
     """Check the lab and the image before any resource exists.
 
     The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
     and the CLI. No other execution's container is live. The image was built
-    from this committed source, and its embedded manifest matches it.
+    from this committed source, and its manifest and guest build mode match.
     Returns each role's executable digest inside the image.
     """
     binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
                                            voter_only=voter_only)
+    require(not sql_child_reply or (feature != "native" and guest_storage_retry),
+            "The SQL child reply probe requires compiled guest binaries")
     require_lab_capacity(lab, voter_slots)
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
     require(lab.docker("image", "inspect", "--format",
                        '{{index .Config.Labels "org.opencontainers.image.revision"}}', image) == revision,
             "The image was built from another source revision")
+    if feature != "native":
+        qualification = lab.docker("image", "inspect", "--format",
+                                   '{{index .Config.Labels "' + SQL_REPLY_LOSS_LABEL + '"}}', image)
+        require(qualification == ("1" if sql_child_reply else "0"),
+                "The guest image's SQL reply-loss build mode differs from this run")
     isolated = ("run", "--rm", "--network", "none", "--entrypoint")
     embedded = {}
     for line in lab.docker(*isolated, "cat", image, f"{binary_root}/{MANIFEST}").splitlines():

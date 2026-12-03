@@ -3,6 +3,8 @@
 //! Authenticated physical group observation for the guest storage voter.
 use crate::configuration::{Config, Mode, Namespace, TIMEOUT};
 use crate::guest_sql_receipt as sql_receipt;
+#[cfg(feature = "qualification-sql-reply-loss")]
+use crate::guest_sql_reply_loss as sql_fault;
 use crate::guest_storage_archive as archive;
 use crate::managed;
 use anyhow::Result;
@@ -45,6 +47,8 @@ struct Observer {
     service: RaftCells,
     authorization: String,
     sql_source: Option<CellId>,
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    sql_fault: sql_fault::Fault,
     archive: Option<ArchiveLocation>,
     domain: Arc<ExecutionDomain>,
     archive_admission: Arc<Mutex<()>>,
@@ -228,6 +232,79 @@ async fn observe_sql_receipt(
         })
 }
 
+#[cfg(feature = "qualification-sql-reply-loss")]
+impl Observer {
+    fn authorize_sql_fault(&self, headers: &HeaderMap) -> Result<CellId, StatusCode> {
+        self.authorize(headers)?;
+        self.local_identity()?;
+        if !sql_fault::supported(&self.config) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        self.sql_source.clone().ok_or(StatusCode::NOT_FOUND)
+    }
+}
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+fn sql_fault_error(error: anyhow::Error) -> StatusCode {
+    tracing::warn!(%error, "guest SQL fault control refused");
+    StatusCode::CONFLICT
+}
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn observe_sql_topology(
+    State(observer): State<Arc<Observer>>,
+    headers: HeaderMap,
+) -> Result<Json<sql_fault::Topology>, StatusCode> {
+    observer.authorize_sql_fault(&headers)?;
+    sql_fault::topology(&observer.config, &observer.service)
+        .await
+        .map(Json)
+        .map_err(sql_fault_error)
+}
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn transfer_sql_source(
+    State(observer): State<Arc<Observer>>,
+    headers: HeaderMap,
+    Json(request): Json<sql_fault::Transfer>,
+) -> Result<StatusCode, StatusCode> {
+    observer.authorize_sql_fault(&headers)?;
+    observer
+        .sql_fault
+        .transfer(&observer.config, &observer.service, request)
+        .await
+        .map_err(sql_fault_error)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn arm_sql_fault(
+    State(observer): State<Arc<Observer>>,
+    headers: HeaderMap,
+    Json(request): Json<sql_fault::Selection>,
+) -> Result<Json<sql_fault::Armed>, StatusCode> {
+    let source = observer.authorize_sql_fault(&headers)?;
+    observer
+        .sql_fault
+        .arm(&observer.config, &observer.service, source, request)
+        .await
+        .map(Json)
+        .map_err(sql_fault_error)
+}
+
+#[cfg(feature = "qualification-sql-reply-loss")]
+async fn observe_sql_fault(
+    State(observer): State<Arc<Observer>>,
+    headers: HeaderMap,
+) -> Result<Json<sql_fault::Evidence>, StatusCode> {
+    observer.authorize_sql_fault(&headers)?;
+    observer
+        .sql_fault
+        .evidence()
+        .map(Json)
+        .map_err(sql_fault_error)
+}
+
 async fn observe_archive(
     State(observer): State<Arc<Observer>>,
     Path(stage): Path<archive::Stage>,
@@ -337,6 +414,8 @@ impl Server {
                 service,
                 authorization,
                 sql_source,
+                #[cfg(feature = "qualification-sql-reply-loss")]
+                sql_fault: sql_fault::Fault::default(),
                 archive,
                 domain: service_domain,
                 archive_admission: archive_admission.clone(),
@@ -346,8 +425,19 @@ impl Server {
                 .route("/observe/lifecycle-owner", get(observe_lifecycle_owner))
                 .route("/observe/archive/{stage}", post(observe_archive))
                 .route("/observe/sql-retry/{stage}", get(observe_sql_receipt))
-                .route("/capacity", post(capacity))
-                .with_state(state.clone());
+                .route("/capacity", post(capacity));
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            let router = router.merge(
+                Router::new()
+                    .route("/observe/sql-fault/topology", get(observe_sql_topology))
+                    .route("/observe/sql-fault/transfer", post(transfer_sql_source))
+                    .route(
+                        "/observe/sql-fault",
+                        get(observe_sql_fault).post(arm_sql_fault),
+                    )
+                    .layer(axum::extract::DefaultBodyLimit::max(1024)),
+            );
+            let router = router.with_state(state.clone());
             let result = if let Some(admin_listener) = admin {
                 let operate = async {
                     let admin = state.config.admin.as_ref().ok_or_else(|| {

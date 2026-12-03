@@ -6,6 +6,8 @@
 pub mod configuration;
 pub mod controller_manifest;
 mod guest_sql_receipt;
+#[cfg(feature = "qualification-sql-reply-loss")]
+mod guest_sql_reply_loss;
 mod guest_storage_archive;
 pub mod guest_storage_observe;
 pub mod managed;

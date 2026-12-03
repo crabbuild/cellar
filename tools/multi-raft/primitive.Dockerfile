@@ -7,6 +7,7 @@
 # revision label, the embedded source manifest and every executable's digest.
 ARG NODE_IMAGE=node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2
 ARG PYTHON_IMAGE=python:3.14.5-slim-bookworm@sha256:a9bee15510a364124aa24692899d269835683b883de42f7ebec8c293cf679ccb
+ARG QUALIFICATION_SQL_REPLY_LOSS=0
 FROM rust:1.98.1-bookworm AS sources
 ARG BUILD_JOBS=1
 WORKDIR /src
@@ -45,7 +46,15 @@ RUN cc -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
     tools/multi-raft/primitive_realtime.c -o /cellar-primitive-clock.so -ldl -pthread
 
 FROM ${NODE_IMAGE} AS node-runtime
-FROM sources AS node-build
+FROM sources AS guest-qualification
+ARG QUALIFICATION_SQL_REPLY_LOSS
+RUN case "${QUALIFICATION_SQL_REPLY_LOSS}" in \
+      0) : ;; \
+      1) printf '%s' ',cellar-primitive-coverage/qualification-sql-reply-loss' ;; \
+      *) echo 'QUALIFICATION_SQL_REPLY_LOSS must be 0 or 1' >&2; exit 1 ;; \
+    esac > /guest-qualification-features
+
+FROM guest-qualification AS node-build
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=node-runtime /usr/local/bin/node /opt/cellar/primitive-node/bin/node
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
@@ -56,14 +65,17 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/regi
     python3 -B tools/multi-raft/primitive_node_inventory.py /opt/cellar/primitive-node > /out/node-inventory.json && \
     cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
     CELLAR_NODE_INVENTORY=/out/node-inventory.json cargo build -j "${BUILD_JOBS}" --locked \
-        -p cellar-javascript --features node --example cellar-primitive-node-storage && \
+        -p cellar-javascript --features "node$(cat /guest-qualification-features)" \
+        --example cellar-primitive-node-storage && \
     cp target/debug/cellar target/debug/examples/cellar-primitive-node-storage /out/ && \
     install -m 755 tools/multi-raft/primitive_node_storage_test.sh /out/primitive_node_storage_test && \
     cp /primitive-source.sha256 /out/
 
 FROM node-runtime AS primitive-node
 ARG SOURCE_REVISION=unspecified
+ARG QUALIFICATION_SQL_REPLY_LOSS
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+LABEL io.cellar.primitive.qualification-sql-reply-loss=${QUALIFICATION_SQL_REPLY_LOSS}
 COPY --from=node-build /out/ /usr/local/bin/
 COPY --from=build /out/native_cell_groups_primitives /usr/local/bin/
 COPY --from=node-build /opt/cellar/primitive-node/bin/node /opt/cellar/primitive-node/bin/node
@@ -83,7 +95,7 @@ RUN find tools/javascript examples/primitive-guest-storage packages/cellar-sdk \
     npm ci --prefix examples/primitive-guest-storage --ignore-scripts --no-audit --no-fund && \
     npm run --prefix examples/primitive-guest-storage build
 
-FROM sources AS v8-build
+FROM guest-qualification AS v8-build
 COPY --from=v8-bundle /src/examples/primitive-guest-storage/app.bundle.js \
     /src/examples/primitive-guest-storage/app.bundle.js.json /v8-source.sha256 /out/v8-package/
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
@@ -93,14 +105,17 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/regi
     cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
     bundle_sha256=$(sha256sum /out/v8-package/app.bundle.js | cut -d ' ' -f 1) && \
     CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$bundle_sha256" cargo build -j "${BUILD_JOBS}" --locked \
-        -p cellar-javascript --features embed --example cellar-primitive-v8-storage && \
+        -p cellar-javascript --features "embed$(cat /guest-qualification-features)" \
+        --example cellar-primitive-v8-storage && \
     cp target/debug/cellar target/debug/examples/cellar-primitive-v8-storage /out/ && \
     install -m 755 tools/multi-raft/primitive_node_storage_test.sh /out/primitive_node_storage_test && \
     cp /primitive-source.sha256 /out/
 
 FROM debian:bookworm-slim AS primitive-v8
 ARG SOURCE_REVISION=unspecified
+ARG QUALIFICATION_SQL_REPLY_LOSS
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+LABEL io.cellar.primitive.qualification-sql-reply-loss=${QUALIFICATION_SQL_REPLY_LOSS}
 COPY --from=v8-build /out/ /usr/local/bin/
 COPY --from=build /out/native_cell_groups_primitives /usr/local/bin/
 COPY LICENSE NOTICE /usr/share/doc/cellar/
@@ -125,6 +140,7 @@ COPY --from=sources /usr/local/rustup /opt/cellar-build/rustup
 COPY --from=sources /usr/local/cargo /opt/cellar-build/cargo
 COPY --from=sources /src /src
 COPY --from=sources /primitive-source.sha256 /primitive-source.sha256
+COPY --from=guest-qualification /guest-qualification-features /guest-qualification-features
 WORKDIR /src
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/opt/cellar-build/cargo/registry \
     --mount=type=cache,id=cellar-primitive-target,target=/src/target \
@@ -132,14 +148,17 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/opt/cellar-build/car
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     mkdir -p /out/python-package && \
     cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
-    cargo build -j "${BUILD_JOBS}" --locked -p cellar-python --features embed --example cellar-primitive-python-storage && \
+    guest_features="embed$(cat /guest-qualification-features)" && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-python --features "$guest_features" \
+        --example cellar-primitive-python-storage && \
     python3.14 -B tools/python/environment.py capture --python /usr/local/bin/python3.14 \
         --native-host target/debug/examples/cellar-primitive-python-storage \
         --source examples/primitive-guest-storage/app.py --filename app.py \
         --descriptor examples/primitive-guest-storage/python_descriptor.json \
         --target "$(rustc -vV | sed -n 's/^host: //p')" --output /out/python-package/python-inventory.json && \
     CELLAR_PYTHON_INVENTORY=/out/python-package/python-inventory.json \
-        cargo build -j "${BUILD_JOBS}" --locked -p cellar-python --features embed --example cellar-primitive-python-storage && \
+        cargo build -j "${BUILD_JOBS}" --locked -p cellar-python --features "$guest_features" \
+        --example cellar-primitive-python-storage && \
     cp examples/primitive-guest-storage/app.py examples/primitive-guest-storage/python_descriptor.json \
         examples/primitive-guest-storage/schema.sql /out/python-package/ && \
     cp target/debug/cellar target/debug/examples/cellar-primitive-python-storage /out/ && \
@@ -148,7 +167,9 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/opt/cellar-build/car
 
 FROM python-runtime AS primitive-python
 ARG SOURCE_REVISION=unspecified
+ARG QUALIFICATION_SQL_REPLY_LOSS
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+LABEL io.cellar.primitive.qualification-sql-reply-loss=${QUALIFICATION_SQL_REPLY_LOSS}
 COPY --from=python-build /out/ /opt/cellar/primitive-python/bin/
 COPY --from=build /out/native_cell_groups_primitives /opt/cellar/primitive-python/bin/
 COPY LICENSE NOTICE /usr/share/doc/cellar/

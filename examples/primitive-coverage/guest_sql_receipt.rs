@@ -10,8 +10,8 @@ use cellar::{
     },
     engine_api::{sql_cell_scope, RpcData},
     sdk::consensus::{
-        CellId, CellReceiptRequest, ClientId, CommandFailure, CommandId, Durability, QueryOptions,
-        RaftCells,
+        CellHistory, CellId, CellReceiptRequest, ClientId, CommandFailure, CommandId, Durability,
+        QueryOptions, RaftCells,
     },
 };
 use cellar_native::{clone::StructuredValue, sql::SqlPreparedResult};
@@ -34,20 +34,8 @@ pub(super) enum Stage {
 }
 
 pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -> Result<Value> {
-    let cluster = cluster()?;
-    let options = QueryOptions::default();
-    let source = service
-        .resolve_cell_history(cluster, Namespace::Probe.id()?, source, options.clone())
-        .await?;
-    let target = service
-        .resolve_cell_history(
-            cluster,
-            Namespace::Sql.id()?,
-            CellId::new(sql_cell_scope(DATABASE))?,
-            options,
-        )
-        .await?
-        .context("guest database history")?;
+    let source = source_history(service, source).await?;
+    let target = target_history(service).await?;
     let target_incarnation = hex::encode(target.incarnation.bytes());
     if matches!(stage, Stage::BeforeWrite) {
         ensure!(source.is_none(), "guest source cell already exists");
@@ -55,15 +43,7 @@ pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -
     }
 
     let source = source.context("guest source history")?;
-    // Setup and state reads are stateless. The first write in the fresh
-    // source owns its first binding lane and destination sequence.
-    let mut identity = Sha256::new();
-    identity.update(b"cellar-native-binding-client-1");
-    identity.update(cell_image_history_digest(&source));
-    identity.update(0_u64.to_be_bytes());
-    let mut client: [u8; 16] = identity.finalize()[..16].try_into()?;
-    client[..4].copy_from_slice(b"RCB1");
-    let id = CommandId::new(ClientId::new(client)?, 1)?;
+    let id = child_id(&source)?;
     let target = service.cell(target)?;
     let changed = matches!(stage, Stage::ChangedInput);
     let receipt = target
@@ -100,7 +80,7 @@ pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -
     let bytes = stored.result();
     let row = original_row(bytes)?;
     Ok(json!({
-        "client": hex::encode(client),
+        "client": hex::encode(id.client.bytes()),
         "sequence": id.sequence(),
         "source_incarnation": hex::encode(source.incarnation.bytes()),
         "target_incarnation": target_incarnation,
@@ -110,7 +90,46 @@ pub(super) async fn observe(service: &RaftCells, source: CellId, stage: Stage) -
     }))
 }
 
-fn insert_request(delta: u8) -> Result<Vec<u8>> {
+pub(super) async fn source_history(
+    service: &RaftCells,
+    source: CellId,
+) -> Result<Option<CellHistory>> {
+    Ok(service
+        .resolve_cell_history(
+            cluster()?,
+            Namespace::Probe.id()?,
+            source,
+            QueryOptions::default(),
+        )
+        .await?)
+}
+
+pub(super) async fn target_history(service: &RaftCells) -> Result<CellHistory> {
+    let cluster = cluster()?;
+    service
+        .resolve_cell_history(
+            cluster,
+            Namespace::Sql.id()?,
+            CellId::new(sql_cell_scope(DATABASE))?,
+            QueryOptions::default(),
+        )
+        .await?
+        .context("guest database history")
+}
+
+pub(super) fn child_id(source: &CellHistory) -> Result<CommandId> {
+    // Setup and state reads are stateless. The first write in the fresh
+    // source owns its first binding lane and destination sequence.
+    let mut identity = Sha256::new();
+    identity.update(b"cellar-native-binding-client-1");
+    identity.update(cell_image_history_digest(source));
+    identity.update(0_u64.to_be_bytes());
+    let mut client: [u8; 16] = identity.finalize()[..16].try_into()?;
+    client[..4].copy_from_slice(b"RCB1");
+    Ok(CommandId::new(ClientId::new(client)?, 1)?)
+}
+
+pub(super) fn insert_request(delta: u8) -> Result<Vec<u8>> {
     let args = StructuredValue::from_json(json!([[{
         "sql": INSERT, "params": ["original", delta, delta], "first": false,
     }]]))?;

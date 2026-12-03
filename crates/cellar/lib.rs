@@ -179,6 +179,11 @@ pub(crate) mod native_worker;
 mod object_multipart;
 #[path = "durability/raft/mod.rs"]
 mod raft;
+#[cfg(feature = "qualification-sql-reply-loss")]
+/// One-shot diagnostic for packaged SQL child reply-loss qualification.
+#[doc(hidden)]
+#[path = "durability/raft/sql_reply_loss_probe.rs"]
+pub mod sql_reply_loss_probe;
 #[path = "cli/supervise/mod.rs"]
 #[cfg(unix)]
 mod supervise;

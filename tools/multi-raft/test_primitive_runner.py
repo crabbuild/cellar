@@ -104,6 +104,8 @@ class NodeStorageTests(unittest.TestCase):
         files[executable] = {"sha256": "c" * 64, "executable": True}
         inventory = {"prefix": docker.NODE_PREFIX, "executable": executable,
                      "entry": f"{docker.NODE_APP}/app.mjs", "working_directory": docker.NODE_APP, "files": files}
+        qualification = "0"
+        compiled_digest = "e" * 64
 
         def image(*args):
             if args[0] == "info":
@@ -111,7 +113,7 @@ class NodeStorageTests(unittest.TestCase):
             if args[0] == "ps":
                 return ""
             if args[0] == "image":
-                return revision
+                return qualification if docker.SQL_REPLY_LOSS_LABEL in args[-2] else revision
             path = args[-1]
             if path.endswith(docker.MANIFEST):
                 return "\n".join(f"{digest}  {name}" for name, digest in sources.items())
@@ -119,6 +121,8 @@ class NodeStorageTests(unittest.TestCase):
                 return json.dumps(inventory)
             if path == executable:
                 return f"{'c' * 64}  {executable}"
+            if path.endswith("/" + docker.BINARIES["test"]):
+                return f"{compiled_digest}  {path}"
             role = next(role for role, name in docker.NODE_BINARIES.items() if path.endswith("/" + name))
             return f"{digests[role]}  {path}"
 
@@ -126,6 +130,14 @@ class NodeStorageTests(unittest.TestCase):
         lab_image.docker.side_effect = image
         options = (lab_image, "sha256:" + "1" * 64, revision, sources)
         self.assertEqual(docker.preflight(*options, feature="javascript"), digests)
+        compiled = {"feature": "javascript", "guest_storage_retry": True, "sql_child_reply": True}
+        with self.assertRaisesRegex(lab.RunnerError, "SQL reply-loss build mode"):
+            docker.preflight(*options, **compiled)
+        qualification = "1"
+        self.assertEqual(docker.preflight(*options, **compiled), {**digests, "test": compiled_digest})
+        with self.assertRaisesRegex(lab.RunnerError, "SQL reply-loss build mode"):
+            docker.preflight(*options, feature="javascript")
+        qualification = "0"
         files[f"{docker.NODE_APP}/app.mjs"]["sha256"] = "e" * 64
         with self.assertRaisesRegex(lab.RunnerError, "inventory differs from committed source"):
             docker.preflight(*options, feature="javascript")
@@ -324,7 +336,7 @@ class V8StorageTests(unittest.TestCase):
             if args[0] == "ps":
                 return ""
             if args[0] == "image":
-                return revision
+                return "0" if docker.SQL_REPLY_LOSS_LABEL in args[-2] else revision
             if args[0] in {"create", "rm"}:
                 return "container"
             if args[0] == "cp":
@@ -412,7 +424,7 @@ class PythonStorageTests(unittest.TestCase):
             if action == "ps":
                 return ""
             if action == "image":
-                return revision
+                return "0" if docker.SQL_REPLY_LOSS_LABEL in args[-2] else revision
             if action in {"create", "rm"}:
                 return "container"
             if action == "run":
@@ -545,16 +557,45 @@ class PlanningTests(unittest.TestCase):
             entry = f"{feature}-sql-binding"
             plans = runner.plan(self.inventory, [entry], ["retry"])
             allowed = next(plan for plan in plans if plan["name"] == f"{entry}-retry-umq1")
-            with self.subTest(runtime=runtime):
-                probe = runner.guest_sql_probe(allowed, runtime)
-                self.assertTrue(probe["diagnostic"])
-                self.assertEqual(probe["case"], runner.GUEST_SQL_PROBE)
-                self.assertEqual(runner.execution_slots(probe), (3, 3))
-                self.assertTrue(runner.voter_deployment(probe)["guest_sql_binding"])
-                for plan in plans:
-                    if plan != allowed:
-                        with self.assertRaisesRegex(lab.RunnerError, "exact unmanaged materialized Quorum"):
-                            runner.guest_sql_probe(plan, runtime)
+            for child_reply, case in ((False, runner.GUEST_SQL_PROBE), (True, runner.GUEST_SQL_CHILD_REPLY_PROBE)):
+                with self.subTest(runtime=runtime, child_reply=child_reply):
+                    probe = runner.guest_sql_probe(allowed, runtime, child_reply=child_reply)
+                    self.assertTrue(probe["diagnostic"])
+                    self.assertEqual(probe["case"], case)
+                    self.assertEqual(runner.execution_slots(probe), (3, 3))
+                    self.assertTrue(runner.voter_deployment(probe)["guest_sql_binding"])
+                    for plan in plans:
+                        if plan != allowed:
+                            with self.assertRaisesRegex(lab.RunnerError, "exact unmanaged materialized Quorum"):
+                                runner.guest_sql_probe(plan, runtime, child_reply=child_reply)
+
+    def test_guest_sql_child_reply_requires_its_own_marker_and_joined_voters(self):
+        plans = runner.plan(self.inventory, ["javascript-sql-binding"], ["retry"])
+        plan = next(plan for plan in plans if plan["name"].endswith("-umq1"))
+        probe = runner.guest_sql_probe(plan, "Node", child_reply=True)
+        case = probe["case"]
+        output = (f"running 1 test\ntest {case} ... ok\n"
+                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+        digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+        processes = [{"id": str(slot) * 64, "voter_sha256": digests["voter"]} for slot in range(3)]
+        slots = [{"slot": slot, "process": process["id"]} for slot, process in enumerate(processes)]
+        platform = mock.Mock(name="docker")
+        platform.name, platform.ident, platform.restarts, platform.journal_path = "docker", "guest-sql-1", {}, None
+        platform.deploy.return_value = (processes, slots, {})
+        platform.secret_values.return_value = []
+        joined = {slot: 0 for slot in range(3)}
+        marker = runner.PROBE_COMPLETION[case]
+        outer_reply_marker = runner.PROBE_COMPLETION[runner.GUEST_SQL_PROBE]
+        for observed, exits, passed in ((marker, joined, True), (outer_reply_marker, joined, False),
+                                        (marker, {**joined, 1: 137}, False)):
+            with self.subTest(observed=observed, exits=exits), tempfile.TemporaryDirectory() as directory:
+                platform.run_test.return_value = (output.encode(), observed.encode(), 0)
+                platform.stop.return_value = exits
+                attempt = runner.run_execution(platform, Path(directory), probe, digests, "a" * 40, False, 30)
+                self.assertEqual(attempt["passed"], passed)
+                self.assertFalse(attempt["evidence"])
+                self.assertEqual(attempt["argv"],
+                                 ["binaries/javascript/test", case, "--exact", "--test-threads=1", "--nocapture"])
 
     def test_guest_storage_retry_selects_compiled_test_binaries(self):
         for runtime, feature in docker.GUEST_FEATURES.items():

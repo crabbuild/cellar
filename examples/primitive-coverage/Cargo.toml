@@ -23,6 +23,7 @@ required-features = ["port-controller"]
 
 [features]
 port-controller = ["dep:rcgen"]
+qualification-sql-reply-loss = ["cellar/qualification-sql-reply-loss"]
 
 [dependencies]
 anyhow.workspace = true

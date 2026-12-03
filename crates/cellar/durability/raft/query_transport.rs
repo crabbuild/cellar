@@ -485,6 +485,11 @@ impl State {
                 stream,
                 reply: body,
             };
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            if writing.reply.should_drop_sql_reply() {
+                drop(writing);
+                return Err(TransportError::Closed);
+            }
             let observation = self
                 .performance
                 .timer(crate::raft::performance::Operation::QueryReplyWrite);

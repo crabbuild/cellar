@@ -616,6 +616,17 @@ JavaScript and 592 Python cells.
    The Docker SQL diagnostic now waits on its authenticated group observer
    so startup cannot enroll the named guest source before the driver proves
    it absent. Runner controls cover all three guest runtimes.
+   The independent driver is available as `--probe guest-sql-child-reply`
+   with `--runtime Node`, `V8` or `CPython`. Build the corresponding
+   `primitive-node`, `primitive-v8` or `primitive-python` image from the
+   same committed revision with `QUALIFICATION_SQL_REPLY_LOSS=1` and pass
+   its immutable ID to the runner. Select `javascript-sql-binding-retry-umq1`
+   for Node or V8 and `python-sql-binding-retry-umq1` for CPython. The
+   authenticated fixture arms both processes on a matching plan, sends
+   one public request and compares the target's discarded result with the
+   source's recovered receipt before a third voter reads the exact child.
+   This driver records diagnostic results. Independent RustFS runs remain
+   due before adding this fault to the acceptance matrix.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
