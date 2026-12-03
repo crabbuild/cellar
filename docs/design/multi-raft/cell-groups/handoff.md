@@ -79,7 +79,15 @@ JavaScript and 592 Python cells.
    128 KiB, committed one checkpoint and attempted a valid 32 KiB result.
    After retained restart, public receipts proved the original parent and
    exact one-checkpoint child interruption. The committed counter and image
-   size both survived. Independent voter loss still needs coverage.
+   size both survived. The local RustFS leader-stop fixture also exercised
+   orderly shutdown of the original leader host at both minima. It required
+   the same surviving voters to prove a higher term and settle the exact
+   original parent and one-checkpoint child. Quorum passed on repeat. One
+   S3 repeat reached the source arm and tentative target receipt but timed
+   out before the child's first committed checkpoint. The exact S3 case
+   passed in isolation on rerun with the original five-second deadline.
+   The fixture shares one host process.
+   Independent voter loss still needs coverage.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -146,6 +154,14 @@ JavaScript and 592 Python cells.
    profile is materialized Quorum.
    The driver supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
+   The hosted port fixture now drops an actual completed WebSocket upgrade
+   reply. It compares the exact recovered receipt and requires one provider
+   handshake, no published application socket and no pending operation after
+   a higher-term claim. The fixture passed a Rust metadata check. The
+   independent generation probe now checks that replacing start and destroy
+   each remove the old Engine resource, listener and relay and commit exactly
+   one abnormal close. Its focused runner checks passed. Both new cases still
+   need real Engine runs from their source revision.
    The outbound probe has dedicated image targets for the Linux egress helper
    and curl scaffold. The probe configures the remote controller and checks
    HTTP and HTTPS through the public SDK before and
@@ -211,9 +227,14 @@ JavaScript and 592 Python cells.
    `sync` results. The one-cell materialized S3 Node and V8 plans passed
    the report verifier against local fixture voters, with the driver's relay
    dropping the successful reply. The planner and verifier checks cover
-   all four S3 profiles. Constrained Docker executions, managed guest
-   profiles, other language fault drivers and
-   forwarded Queue at extent/S3 remain due. The original hosted Node
+   all four S3 profiles. The same runner now selects managed materialized
+   Quorum with one cell per group for Node, V8 and CPython. It measures the
+   three live guest voters and provisions both groups through the normal
+   Fleet CLI before retrying public requests. The voter targets passed
+   metadata checks and the compiled driver passed loopback reply-loss
+   checks for all three runtimes. This profile still needs Docker/RustFS
+   evidence. Seven other managed profiles, the remaining language fault
+   drivers and forwarded Queue at extent/S3 remain due. The original hosted Node
    extent/S3 diagnostic at `bf85192ce`
    stopped in SQL setup. With the unrelated setup, cron and fetch checks
    isolated, the diagnostic started the `queue.send` source checkpoint with
@@ -240,6 +261,13 @@ JavaScript and 592 Python cells.
    the broker and DLQ, and confirmed one delivery on both public reads.
    The named CPython test passed the same checks with a 1,321 ms enqueue.
    Pinned independent voters with real RustFS remain due.
+   A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
+   cell to a guest provider in a separate RF3 group. After the target advanced
+   to a higher term and accepted a later write, replay returned the original
+   64-bit result, changed input returned the typed conflict and a separate
+   read confirmed the current value. It passed on materialized Quorum with
+   the development store and separately with owned local RustFS. The
+   `python-dependent-typed-rpc` suite selects the RustFS case.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
