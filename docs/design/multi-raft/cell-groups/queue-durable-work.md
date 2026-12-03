@@ -109,6 +109,12 @@ its own transaction. The host's consensus batching remains available; Fleet's
 timer-based aggregation cannot combine Storage authority from separate Raft
 invocations. Enqueue and its next due-work installation publish together.
 
+Purging an active delivery marks the row until its callback settles or the
+lease expires. A paused broker still schedules that expiry. Its normal sweep
+removes expired purged rows under the existing row budget, including when
+message retention is disabled. A successor can finish the purge while the
+queue stays paused, even if the original callback lost ownership.
+
 A Raft callback leases at most one batch; remaining readiness schedules another
 turn. A stalled handler cannot consume attempts for batches it never received.
 Raft leases use the callback's remaining monotonic budget plus settlement time;

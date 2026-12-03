@@ -651,6 +651,10 @@ failed baseline so each family drill can establish that it reached its fault.
    Compare exact message IDs, lease generations and DLQ contents through
    independent reads before and after receipt expiry. Include the constrained
    clock case under the same lease and delay policy.
+   Paused queues now keep the cleanup wake for a purged delivery whose callback
+   loses ownership before settlement. The focused successor test checks that
+   the row is reclaimed at the original lease expiry with the queue still
+   paused and no delivery or DLQ effect. Native and RustFS results are pending.
 2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
    At `d6d1b1664`, the standalone Ack drill passed three of four in-memory
    Quorum profiles. Materialized live transfer failed during initial catalog
