@@ -98,6 +98,11 @@ JavaScript and 592 Python cells.
    second uses owned RustFS. Both select materialized images. The offline
    replay verified the retained catalog images and rejected an early-upload
    control. Run each named diagnostic separately to capture its phase logs.
+   On `004aacbdc`, the Quorum fixture first failed host assembly because
+   three 4 MiB directory caches left too little of the 16 MiB namespace
+   bank for binding recovery. Three 3 MiB directory caches fit that same
+   bank. The corrected fixture passed cold node-0 activation in 467 ms of
+   the original three seconds. The corrected S3 fixture still needs a run.
 3. Use the Docker bridge and independent voter kill driver from #306 to
    exercise leased port owner loss and invocation relay revocation across a
    term change. The driver now stages only the voter executable for these

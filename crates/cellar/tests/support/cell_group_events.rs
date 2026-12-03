@@ -376,6 +376,9 @@ async fn qualify_host(
             Fixture::with_definition_policies(rooted, definitions, application, store).await?;
         fixture.configuration = Some(declared);
         fixture.event_streams = vec![definition()];
+        // The producer, broker and catalog share a 16-MiB namespace bank.
+        // Reserve space for binding recovery alongside their directory caches.
+        fixture.directory_cache_bytes = Some(3 << 20);
         fixture.sql_workers = 1;
         // The unchanged 1-MiB invocation bank holds two input copies plus
         // framing. This profile also fits the maximum definition envelope.

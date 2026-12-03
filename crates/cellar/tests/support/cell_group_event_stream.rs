@@ -910,6 +910,9 @@ async fn qualify_profiles(real_rustfs: bool, external: bool, cold_only: bool) ->
         fixture.configuration = Some(options);
         let http = external.then(|| Arc::new(managed_fixture::http::Owner::default()));
         fixture.external_http = http.clone();
+        // The producer, broker and catalog share a 16-MiB namespace bank.
+        // Reserve space for binding recovery alongside their directory caches.
+        fixture.directory_cache_bytes = Some(3 << 20);
         fixture.sql_workers = 1;
         fixture.max_input_bytes = 16 * 1024;
         fixture.effects = Some(RaftEffectOptions {
