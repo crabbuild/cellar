@@ -596,8 +596,23 @@ JavaScript and 592 Python cells.
    development store and host `004aacbdc`. The relay dropped the completed
    public HTTP response in each run. The selected receipt retained its
    original result after a later write and refused the changed-input
-   read. Independent voters, RustFS and a lost response at the framework
-   child boundary remain due for the updated fixture.
+   read.
+   A separate hosted Node 24.13.1 probe built from `21d729087` with an
+   isolated test overlay exercised loss at the framework child boundary.
+   Three hosted voters used materialized Quorum and the development store.
+   The guest and SQL groups had different leaders. The target matched the
+   original `__sqlQuery` child by command, input digest, source node, target
+   replica and cell history. After proving its committed terminal receipt,
+   it closed the authenticated connection before sending reply bytes. The
+   original public request returned the committed result. The source's
+   positive receipt lookup matched the dropped reply's result hash before
+   the independent observer ran. That observer confirmed one row, an
+   unchanged receipt after a later write and `CommandConflict` for changed
+   input under the original child ID. The exact selector passed in 7.30
+   seconds. A mismatched digest produced no matching command reply or
+   receipt observation and the original SQL request succeeded in 8.59
+   seconds. The independent RustFS fixture still needs the child reply
+   fault for Node, V8 and CPython.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
