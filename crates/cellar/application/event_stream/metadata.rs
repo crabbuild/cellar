@@ -28,6 +28,10 @@ pub(crate) fn read(
             store::validate_authority(scope, caller, Action::Configure)?;
             catalog::configuration_ready_read(db, caller)
         }
+        ("__catalogRetirementStatus", Authority::Event(caller)) => {
+            store::validate_authority(scope, caller, Action::Administer)?;
+            catalog::retirement_status_read(db, caller, body)
+        }
         ("__catalogConfigureReceipt", Authority::Event(caller)) => {
             store::validate_authority(scope, caller, Action::Configure)?;
             catalog::configuration_receipt_read(db, caller, body)

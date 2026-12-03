@@ -374,6 +374,46 @@ async fn catalog_configuration_join_refuses_changed_body_caller_grant_and_operat
 }
 
 #[tokio::test]
+async fn retirement_status_reads_pending_and_terminal_receipts_with_admin_authority() -> Result<()>
+{
+    run_case(|db, definition| {
+        let (mut caller, body) = catalog_configuration_fixture(&db, &definition)?;
+        caller.action = Action::Administer;
+        let scope = super::super::catalog_scope(&definition.resource)?;
+        db.system_sql("UPDATE __sys_event_catalog SET lifecycle='retiring',definition=pending_definition,accepted_revision=1", &[])?;
+        db.system_sql("UPDATE __sys_event_catalog_receipts SET kind='retire'", &[])?;
+        let read = |caller: &Authority, body: &Value| {
+            super::super::metadata::read(
+                &db, &scope, "__catalogRetirementStatus",
+                &crate::application::consensus::native_event_rpc::Authority::Event(caller.clone()),
+                body, usize::MAX,
+            )
+        };
+        let before = db.system_sql_read("SELECT * FROM __sys_event_catalog", &[])?;
+        let receipts = db.system_sql_read("SELECT * FROM __sys_event_catalog_receipts", &[])?;
+        let pending = read(&caller, &body)?;
+        assert_eq!(pending["state"], "retiring");
+        assert_eq!(pending["operation"], body["operation"]);
+        assert_eq!(read(&caller, &body)?, pending);
+        assert_eq!(db.system_sql_read("SELECT * FROM __sys_event_catalog", &[])?, before);
+        assert_eq!(db.system_sql_read("SELECT * FROM __sys_event_catalog_receipts", &[])?, receipts);
+
+        let mut other = caller.clone();
+        other.action = Action::Read;
+        let denied = read(&other, &body).unwrap_err();
+        assert_eq!(denied.downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::Forbidden);
+        let missing = read(&caller, &json!({"operation":"f".repeat(32)})).unwrap_err();
+        assert_eq!(missing.downcast_ref::<super::super::DeliveryError>().unwrap().code, ErrorCode::OperationUnknown);
+
+        let terminal = json!({"state":"deleted","operation":body["operation"],"affected":{"first":3,"last":3}});
+        db.system_sql("UPDATE __sys_event_catalog_receipts SET result=?", &[serde_json::to_string(&terminal)?.into()])?;
+        db.system_sql("UPDATE __sys_event_catalog SET lifecycle='deleted',operation=?", &["a".repeat(32).into()])?;
+        assert_eq!(read(&caller, &body)?, terminal);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
 async fn retained_read_uses_verified_immutable_frame_without_command_capability() -> Result<()> {
     use cellar_ltx::generation::{GenerationLimits, GenerationStore, ImageId, ReadServices};
     use cellar_ltx::host::{DirectFileSystem, FileSystem};
