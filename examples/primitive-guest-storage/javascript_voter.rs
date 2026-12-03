@@ -2,7 +2,8 @@
 
 use crate::voter::{CLASS, INITIALIZER, PEER_CLASS};
 use anyhow::Result;
-use cellar_javascript::{EventKind, Options, SharedCell, Source};
+use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
+use cellar_primitive_coverage::guest_storage_observe::AdmissionUsage;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -28,9 +29,21 @@ pub fn register(source: Source) -> Result<Source> {
     Ok(source)
 }
 
-pub fn options() -> Options {
-    Options {
+pub fn options(admission_limit: Option<usize>) -> Options {
+    let mut options = Options {
         turn_timeout: Duration::from_secs(2),
         ..Options::default()
+    };
+    if let Some(limit) = admission_limit {
+        options.max_invocations = limit;
+    }
+    options
+}
+
+pub fn admission_usage(application: &JavaScriptApplication) -> AdmissionUsage {
+    let usage = application.bridge_usage();
+    AdmissionUsage {
+        active_invocations: usage.active_invocations,
+        retained_bytes: usage.retained_bytes,
     }
 }

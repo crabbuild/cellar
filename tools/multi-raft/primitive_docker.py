@@ -350,6 +350,8 @@ class Docker:
                 environment[variable] = "1"
         if self.deployment.get("guest_alarm_probe"):
             environment["CELLAR_PRIMITIVE_GUEST_ALARM"] = "1"
+        if self.deployment.get("guest_admission_probe"):
+            environment["CELLAR_PRIMITIVE_GUEST_ADMISSION_PROBE"] = "1"
         if self.runtime == "V8":
             environment["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
         elif self.runtime == "CPython":

@@ -48,6 +48,28 @@ pub struct Ready {
     pub declarations: Option<Vec<RaftNamespaceRegistration>>,
 }
 
+/// Counts held by the runtime's native admission bridge.
+#[derive(Serialize)]
+pub struct AdmissionUsage {
+    pub active_invocations: usize,
+    pub retained_bytes: usize,
+}
+
+/// A live native bridge sample for the opted-in fixture.
+pub struct AdmissionProbe {
+    limit: usize,
+    sample: Box<dyn Fn() -> AdmissionUsage + Send + Sync>,
+}
+
+impl AdmissionProbe {
+    pub fn new(limit: usize, sample: impl Fn() -> AdmissionUsage + Send + Sync + 'static) -> Self {
+        Self {
+            limit,
+            sample: Box::new(sample),
+        }
+    }
+}
+
 struct Observer {
     config: Arc<Config>,
     service: RaftCells,
@@ -55,6 +77,7 @@ struct Observer {
     sql_source: Option<CellId>,
     named_cells: Option<named_receipt::Cells>,
     alarm: Option<alarm::Collector>,
+    admission: Option<AdmissionProbe>,
     #[cfg(feature = "qualification-sql-reply-loss")]
     reply_loss: reply_loss::Fault,
     archive: Option<ArchiveLocation>,
@@ -119,6 +142,26 @@ impl Observer {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
         Ok(Json(evidence))
     }
+}
+
+#[derive(Serialize)]
+struct AdmissionObservation {
+    limit: usize,
+    #[serde(flatten)]
+    usage: AdmissionUsage,
+}
+
+async fn observe_guest_admission(
+    State(observer): State<Arc<Observer>>,
+    headers: HeaderMap,
+) -> Result<Json<AdmissionObservation>, StatusCode> {
+    observer.authorize(&headers)?;
+    observer.local_identity()?;
+    let probe = observer.admission.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(AdmissionObservation {
+        limit: probe.limit,
+        usage: (probe.sample)(),
+    }))
 }
 
 #[derive(Serialize)]
@@ -497,6 +540,7 @@ impl Server {
     pub fn prepare(
         config: Arc<Config>,
         binding: Option<BindingObservation<'_>>,
+        admission: Option<AdmissionProbe>,
     ) -> Result<(Self, oneshot::Sender<Ready>)> {
         let alarm = match binding {
             Some(BindingObservation::Alarm) if config.slot == 0 => {
@@ -556,6 +600,7 @@ impl Server {
                 sql_source,
                 named_cells,
                 alarm,
+                admission,
                 #[cfg(feature = "qualification-sql-reply-loss")]
                 reply_loss: reply_loss::Fault::default(),
                 archive,
@@ -593,6 +638,11 @@ impl Server {
             );
             let router = if state.alarm.is_some() {
                 router.merge(alarm::routes())
+            } else {
+                router
+            };
+            let router = if state.admission.is_some() {
+                router.route("/observe/guest-admission", get(observe_guest_admission))
             } else {
                 router
             };

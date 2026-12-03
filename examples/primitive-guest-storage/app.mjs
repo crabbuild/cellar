@@ -389,6 +389,12 @@ export const cells = { StorageProbe, StoragePeer: StorageProbe };
  */
 export async function fetch(req, ctx) {
   const path = pathOf(req.url);
+  if (path === "/lifecycle/admission-hold" || path === "/lifecycle/admission-ready") {
+    if (req.method !== "GET") return jsonResponse({ error: "method not allowed" }, { status: 405 });
+    if (path === "/lifecycle/admission-ready") return jsonResponse(true);
+    await new Promise(() => {});
+    throw new Error("admission hold completed without cancellation");
+  }
   const alarm = /^\/alarm-probe\/(one|two)\/(arm|delete|state)$/.exec(path);
   if (alarm) return fetchCell(req, ctx, "PROBES", alarm[1], `/alarm-probe/${alarm[2]}`);
   if (path === "/lifecycle/ready" && req.method === "GET") return jsonResponse(parkedStorage !== undefined);

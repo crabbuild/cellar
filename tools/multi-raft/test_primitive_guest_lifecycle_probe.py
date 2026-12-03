@@ -2,6 +2,7 @@
 
 from itertools import product
 import json
+import subprocess
 import threading
 import unittest
 from pathlib import Path
@@ -190,6 +191,52 @@ class GuestLifecycleProbeTests(unittest.TestCase):
                 self.assertEqual(docker.call_args.kwargs, {"package_files": package, "runtime": runtime})
 
 
+class GuestAdmissionProbeTests(unittest.TestCase):
+    def report(self):
+        def usage(active, retained):
+            return json.dumps({"limit": 3, "active_invocations": active, "retained_bytes": retained})
+
+        return [usage(0, 0), usage(3, 120), "503 application",
+                '{"error":"application admission refused","code":"Overloaded","outcome":"unknown"}',
+                "143", usage(2, 80), "143", "143", usage(0, 0), "true 200", "514",
+                "123 234 345", "joined"]
+
+    def test_requires_live_saturation_a_controlled_disconnect_and_fresh_admission(self):
+        transcript = "\n".join(self.report())
+        platform = MagicMock()
+        platform.address.return_value = "127.0.0.1:8080"
+        platform.root = "/tmp/owned-run"
+        platform.secrets = {"token": "example"}
+        platform.lab.run.return_value = transcript
+        with patch.object(probe, "request", return_value=(0, 200, True)) as public:
+            record = probe.exercise_guest_admission(platform, "a" * 64, 2)
+        public.assert_called_once_with(platform, 2, "/lifecycle/admission-ready")
+        script, = platform.lab.run.call_args.args
+        subprocess.run(["sh", "-n"], input=script, text=True, check=True)
+        self.assertEqual(record["clients"], [123, 234, 345])
+        self.assertEqual(record["full"]["active_invocations"], 3)
+        self.assertEqual(record["after_first_disconnect"]["active_invocations"], 2)
+        self.assertEqual(record["disconnected_client_exit_codes"], [143, 143, 143])
+        self.assertEqual(record["drained"]["retained_bytes"], 0)
+
+    def test_rejects_non_application_overload_a_timeout_a_late_drain_and_ambiguous_ownership(self):
+        for index, changed, message in (
+            (1, '{"limit":3,"active_invocations":2,"retained_bytes":0}', "configured limit"),
+            (2, "503 cell", "typed application overload"),
+            (4, "28", "controlled disconnect"),
+            (5, '{"limit":3,"active_invocations":0,"retained_bytes":0}', "configured limit"),
+            (8, '{"limit":3,"active_invocations":0,"retained_bytes":1}', "original reservations"),
+            (9, "false 200", "Fresh public ingress"),
+            (10, "5000", "after the ingress deadline"),
+            (11, "123 123 345", "distinct client transports"),
+            (12, "unknown", "did not join"),
+        ):
+            with self.subTest(index=index), self.assertRaisesRegex(probe.RunnerError, message):
+                report = self.report()
+                report[index] = changed
+                probe.admission_result("\n".join(report), "a" * 64, 0)
+
+
 class GuestNamedShutdownTests(unittest.TestCase):
     PROCESSES = [{"id": f"{slot + 1}" * 64} for slot in range(3)]
     IDENTITY = {"client": "52434231" + "a" * 24, "sequence": 1,
@@ -267,6 +314,7 @@ class GuestNamedShutdownTests(unittest.TestCase):
         platform.control_voter.side_effect = control
         record = {}
         with (patch.object(probe, "request", request),
+              patch.object(probe, "exercise_guest_admission", return_value={"limit": 3}) as admission,
               patch.object(probe, "observe_profiles", return_value=groups) as profiles,
               patch.object(probe, "named_owners",
                            side_effect=[{"probe": source, "sql": target}, {"probe": source, "sql": successor}])
@@ -275,6 +323,8 @@ class GuestNamedShutdownTests(unittest.TestCase):
         self.assertEqual(owners.call_args.args, (platform, (0, 1)))
         self.assertEqual(owners.call_args.kwargs, {"after_term": 2})
         self.assertEqual(profiles.call_args.kwargs, {"expected": groups})
+        admission.assert_called_once_with(platform, self.PROCESSES[0]["id"], 0)
+        self.assertEqual(record["ingress_admission"], {"limit": 3})
         self.assertEqual(journal, ["stop", "start", "receipt", "neighbor"])
         return record
 

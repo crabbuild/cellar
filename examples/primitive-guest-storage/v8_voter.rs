@@ -29,10 +29,14 @@ fn source() -> Result<Source> {
 
 fn main() -> Result<()> {
     let voter = voter::Voter::from_env("V8")?;
-    JavaScriptRuntime::run(javascript_voter::options(), source()?, move |application| {
-        let stop = application.clone();
-        voter.run(application, |host| {
-            host.run_until(async move { stop.stopped().await })
-        })
-    })
+    JavaScriptRuntime::run(
+        javascript_voter::options(voter.admission_limit()),
+        source()?,
+        move |application| {
+            let stop = application.clone();
+            voter.run(application, javascript_voter::admission_usage, |host| {
+                host.run_until(async move { stop.stopped().await })
+            })
+        },
+    )
 }

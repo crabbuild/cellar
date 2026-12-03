@@ -409,6 +409,13 @@ StoragePeer = StorageProbe
 
 
 async def fetch(request, ctx):
+    if request.path in ("/lifecycle/admission-hold", "/lifecycle/admission-ready"):
+        if request.method != "GET":
+            return Response.json({"error": "method not allowed"}, status=405)
+        if request.path == "/lifecycle/admission-ready":
+            return Response.json(True)
+        await asyncio.Event().wait()
+        raise RuntimeError("admission hold completed without cancellation")
     alarm = re.fullmatch(r"/alarm-probe/(one|two)/(arm|delete|state)", request.path)
     if alarm is not None:
         return await ctx.namespace("PROBES").get_by_name(alarm[1]).fetch(Request(

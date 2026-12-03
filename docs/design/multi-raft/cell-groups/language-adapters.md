@@ -893,18 +893,25 @@ descriptor refuses a write with zero bytes completed. All three hosted
 materialized Quorum cases passed with owned RustFS and the development
 store on host `004aacbdc`.
 
-The packaged `--named-shutdown` diagnostic uses the normal named Fetch SDK
-to park a target after one explicit storage sync. The driver records the
-lane-zero child identity, stops the selected target cleanly, and restarts
-the same voter and disk. The restarted ingress must return the exact
-`Interrupted` receipt at the configured minimum and refuse changed input.
-A new writer and an independent read verify the checkpoint and unchanged
-original enrollment. The Docker journal must record the clean stop,
-retained restart and final joins. Use
+The packaged `--named-shutdown` diagnostic first fills three guest
+invocation permits through stateless public HTTP requests. The next request
+must return HTTP 503 with the application overload header and typed
+failure. The driver closes one held connection, observes its permit release
+while the other two clients stay connected, then closes and joins the
+remaining clients. It verifies that all ingress permits and retained bytes
+are released within five seconds and admits a fresh request.
+
+The diagnostic then uses the normal named Fetch SDK to park a target after
+one explicit storage sync. The driver records the lane-zero child identity,
+stops the selected target cleanly, and restarts the same voter and disk.
+The restarted ingress must return the exact `Interrupted` receipt at the
+configured minimum and refuse changed input. A new writer and an independent
+read verify the checkpoint and unchanged original enrollment. The Docker
+journal must record the clean stop, retained restart and final joins. Use
 `tools/multi-raft/primitive_guest_lifecycle_probe.py --named-shutdown`
 with the runtime and an image built with `QUALIFICATION_SQL_REPLY_LOSS=1`.
-Physical runs remain due. Canonical shutdown also requires cancellation
-and saturation across the declared budgets.
+Physical runs remain due. Canonical shutdown still needs coverage of the
+remaining declared budgets.
 
 ## Qualification
 

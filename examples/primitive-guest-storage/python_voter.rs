@@ -7,7 +7,8 @@ mod voter;
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::protocol::FEATURE_EMBEDDED_PYTHON_V1;
-use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
+use cellar_primitive_coverage::guest_storage_observe::AdmissionUsage;
+use cellar_python::{EventKind, Options, PythonApplication, PythonRuntime, SharedCell, Source};
 use sha2::{Digest, Sha256};
 
 fn source() -> Result<Source> {
@@ -33,8 +34,20 @@ fn source() -> Result<Source> {
     Ok(source)
 }
 
+fn admission_usage(application: &PythonApplication) -> AdmissionUsage {
+    let usage = application.bridge_report();
+    AdmissionUsage {
+        active_invocations: usage.native_invocations,
+        retained_bytes: usage.queued_bytes,
+    }
+}
+
 fn main() -> Result<()> {
     let voter = voter::Voter::from_env("CPython")?;
+    let mut options = Options::default();
+    if let Some(limit) = voter.admission_limit() {
+        options.max_invocations = limit;
+    }
     let inventory = cellar_python::verified_inventory_sha256()
         .context("CPython storage voter requires a build-bound CELLAR_PYTHON_INVENTORY")?;
     if let Some(expected) = std::env::var_os("CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256") {
@@ -46,8 +59,8 @@ fn main() -> Result<()> {
     // SAFETY: The process main thread owns initialization. No Python API or
     // host worker starts before PythonRuntime finishes its bootstrap.
     unsafe {
-        PythonRuntime::run(Options::default(), source()?, move |application, stop| {
-            voter.run(application, move |host| {
+        PythonRuntime::run(options, source()?, move |application, stop| {
+            voter.run(application, admission_usage, move |host| {
                 let monitor = stop.clone();
                 host.runtime_inventory(FEATURE_EMBEDDED_PYTHON_V1, inventory)?
                     .run_until_observed(stop.cancelled(), move |outcome| {

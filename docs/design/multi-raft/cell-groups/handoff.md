@@ -51,14 +51,15 @@ in their existing plans. Keep the closeout changes together in
    The recreated Colima guest used 2 GiB and killed the Node and V8
    compilers during alarm image builds. The dedicated profile now uses
    8 CPUs and 16 GiB. The alarm rerun is queued at the original revision.
-   The packaged named shutdown diagnostic parks a child after its first
-   checkpoint. It records the child identity before stopping the target,
-   checks a clean stop and retained restart, then reads the original
+   The packaged named shutdown diagnostic fills three guest ingress permits,
+   checks typed HTTP 503 overload, then closes and joins the exact held
+   connections. It verifies permit and byte release and fresh admission.
+   It also parks a named child after its first checkpoint, records its
+   identity, stops and restarts the retained target, then reads the original
    interruption and proves fresh target admission. The Node/RustFS
-   materialized Quorum run is queued at `eedd634d5`. Canonical guest
-   leader needs the five-fault schedule and a
-   measured guest standby. Canonical shutdown also needs ingress
-   cancellation and saturation of the declared budgets.
+   materialized Quorum run is queued. Canonical guest leader still needs the
+   five-fault schedule and a measured guest standby. Canonical shutdown
+   still needs coverage of the remaining declared budgets.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported

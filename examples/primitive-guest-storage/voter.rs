@@ -11,7 +11,7 @@ use cellar::{
 };
 use cellar_primitive_coverage::{
     configuration::{Config, Mode, Namespace, Target, INITIAL_VOTERS},
-    guest_storage_observe::{self, BindingObservation},
+    guest_storage_observe::{self, AdmissionProbe, AdmissionUsage, BindingObservation},
     managed, unmanaged,
 };
 use std::{
@@ -24,6 +24,7 @@ const VERSION: &str = "1";
 pub const CLASS: &str = "StorageProbe";
 pub const PEER_CLASS: &str = "StoragePeer";
 const BINDING: &str = "PROBES";
+const ADMISSION_PROBE_LIMIT: usize = 3;
 pub const INITIALIZER: &str = include_str!("schema.sql");
 
 fn deployment(peer_class: &str, sql_binding: bool, vars: Vec<(String, String)>) -> DeploymentGraph {
@@ -113,6 +114,7 @@ pub struct Voter {
     sql_binding: bool,
     named_binding: bool,
     alarm: bool,
+    admission_probe: bool,
 }
 
 impl Voter {
@@ -122,6 +124,11 @@ impl Voter {
         let sql_binding = probe_enabled("CELLAR_PRIMITIVE_GUEST_SQL_BINDING")?;
         let named_binding = probe_enabled("CELLAR_PRIMITIVE_GUEST_NAMED_BINDING")?;
         let alarm = probe_enabled("CELLAR_PRIMITIVE_GUEST_ALARM")?;
+        let admission_probe = probe_enabled("CELLAR_PRIMITIVE_GUEST_ADMISSION_PROBE")?;
+        ensure!(
+            !admission_probe || named_binding,
+            "the guest admission probe requires the named binding diagnostic"
+        );
         ensure!(
             [sql_binding, named_binding, alarm]
                 .into_iter()
@@ -159,14 +166,25 @@ impl Voter {
             sql_binding,
             named_binding,
             alarm,
+            admission_probe,
         })
     }
 
-    pub fn run(
+    pub fn admission_limit(&self) -> Option<usize> {
+        self.admission_probe.then_some(ADMISSION_PROBE_LIMIT)
+    }
+
+    pub fn run<A: Application>(
         self,
-        application: Arc<dyn Application>,
+        application: Arc<A>,
+        admission_usage: fn(&A) -> AdmissionUsage,
         start_host: impl FnOnce(Host) -> Result<()>,
     ) -> Result<()> {
+        let admission = self.admission_limit().map(|limit| {
+            let application = application.clone();
+            AdmissionProbe::new(limit, move || admission_usage(&application))
+        });
+        let application: Arc<dyn Application> = application;
         let peer = if self.sql_binding {
             Namespace::Sql.class()
         } else {
@@ -225,7 +243,8 @@ impl Voter {
         } else {
             None
         };
-        let (server, bind) = guest_storage_observe::Server::prepare(config.clone(), binding)?;
+        let (server, bind) =
+            guest_storage_observe::Server::prepare(config.clone(), binding, admission)?;
         let domain = server.domain();
         let prepared = Arc::new(OnceLock::new());
         let result = (|| {

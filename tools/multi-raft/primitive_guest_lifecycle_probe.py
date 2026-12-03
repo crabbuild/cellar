@@ -24,7 +24,7 @@ from primitive_runner import source_manifest, source_revision, stage_verified_gu
 DEPLOYMENT = {"target": "sql", "image": "materialized", "minimum": "quorum",
               "namespace": "unmanaged", "occupancy": 1, "guest_storage_retry": True}
 ALARM_DEPLOYMENT = {**DEPLOYMENT, "occupancy": 2, "guest_alarm_probe": True}
-NAMED_SHUTDOWN_DEPLOYMENT = {**DEPLOYMENT, "guest_named_binding": True}
+NAMED_SHUTDOWN_DEPLOYMENT = {**DEPLOYMENT, "guest_named_binding": True, "guest_admission_probe": True}
 NAMED_SHUTDOWN_DIGEST = "2cbc4b52aef1c75a9945cdc7bc914d1a80183038628c44f86b5a3548dd3ba76b"
 EMPTY = {"checkpoint": None, "neighbor": None, "forbidden_present": False}
 PARKED = {"checkpoint": "held", "neighbor": "published", "forbidden_present": False}
@@ -36,6 +36,157 @@ TRANSPORT_LOSS = {52, 55, 56}  # Connected, then the owner stopped the exchange.
 PUBLIC_REQUEST_SECONDS = 30  # Same client bound as the packaged storage retry.
 OWNER_SAMPLE_SECONDS = 5
 OBSERVATION_SECONDS = 90
+ADMISSION_LIMIT = 3
+ADMISSION_INGRESS_MS = 5_000
+
+
+def admission_usage(raw, expected, *, drained=False):
+    usage = json.loads(raw)
+    require(isinstance(usage, dict) and set(usage) == {"limit", "active_invocations", "retained_bytes"}
+            and all(type(value) is int and value >= 0 for value in usage.values())
+            and usage["limit"] == ADMISSION_LIMIT and usage["active_invocations"] == expected
+            and (not drained or usage["retained_bytes"] == 0),
+            "Guest admission did not prove the configured limit or release the original reservations")
+    return usage
+
+
+def admission_result(output, process, slot):
+    lines = output.splitlines()
+    require(len(lines) == 13, "Incomplete guest admission cancellation evidence")
+    (baseline, full, refusal, refusal_body, first, remaining, second, third, drained,
+     fresh, elapsed, clients, marker) = lines
+    require(marker == "joined", "Guest admission clients did not join their supervisor")
+    baseline = admission_usage(baseline, 0, drained=True)
+    full = admission_usage(full, ADMISSION_LIMIT)
+    remaining = admission_usage(remaining, ADMISSION_LIMIT - 1)
+    drained = admission_usage(drained, 0, drained=True)
+    body = json.loads(refusal_body)
+    require(refusal == "503 application"
+            and body == {"error": "application admission refused", "code": "Overloaded", "outcome": "unknown"},
+            "Saturated guest ingress did not return the typed application overload")
+    require([first, second, third] == ["143"] * ADMISSION_LIMIT,
+            "The original held clients did not exit by the controlled disconnect")
+    pids = clients.split()
+    require(len(set(pids)) == len(pids) == ADMISSION_LIMIT
+            and all(re.fullmatch(r"[1-9][0-9]*", pid) is not None for pid in pids),
+            "The admission phase did not own three distinct client transports")
+    require(re.fullmatch(r"[0-9]+", elapsed) is not None and int(elapsed) < ADMISSION_INGRESS_MS,
+            "Guest admission release was observed after the ingress deadline")
+    require(fresh == "true 200", "Fresh public ingress did not recover its admission")
+    return {"process": process, "slot": slot, "clients": list(map(int, pids)), "baseline": baseline,
+            "full": full, "refusal": {"status": 503, "overload": "application", "body": body},
+            "disconnected_client_exit_codes": [143] * ADMISSION_LIMIT,
+            "after_first_disconnect": remaining, "drained": drained, "fresh_status": 200,
+            "elapsed_ms": int(elapsed)}
+
+
+def exercise_guest_admission(platform, process, slot):
+    """Own all held curl clients in one guest shell across the ingress cut."""
+    token = secrets.token_hex(16)
+    settings = {
+        "directory": f"{platform.root}/admission-{token}",
+        "marker": f"X-Cellar-Qualification-Hold: {token}",
+        "observer": f"http://{platform.address(slot, 'ingress')}/observe/guest-admission",
+        "authorization": f"Authorization: Bearer {platform.secrets['token']}",
+        "public": f"http://{platform.address(slot, 'public')}/lifecycle",
+        "limit": str(ADMISSION_LIMIT),
+        "budget": str(ADMISSION_INGRESS_MS),
+    }
+    script = "".join(f"{key}={shlex.quote(value)}\n" for key, value in settings.items())
+    script += r'''
+set -eu
+umask 077
+mkdir "$directory"
+pids=
+owned() {
+    [ -r "/proc/$1/status" ] &&
+        grep -Eq "^PPid:[[:space:]]+$$\$" "/proc/$1/status" &&
+        tr '\000' '\n' < "/proc/$1/cmdline" | grep -Fxq -- "$marker"
+}
+cleanup() {
+    for pid in $pids; do
+        if owned "$pid"; then kill -TERM "$pid" 2>/dev/null || :; fi
+    done
+    for pid in $pids; do wait "$pid" 2>/dev/null || :; done
+    rm -f -- "$directory/refusal"
+    rmdir -- "$directory"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+usage() {
+    curl --noproxy '*' --silent --show-error --fail --max-time "$1" --config - "$observer" <<END_CONFIG
+header = "$authorization"
+END_CONFIG
+}
+monotonic_ms() {
+    awk '{printf "%.0f", $1 * 1000}' /proc/uptime
+}
+await_active() {
+    while [ "$(monotonic_ms)" -lt "$deadline" ]; do
+        if sample=$(usage 0.5) &&
+            printf '%s\n' "$sample" | grep -Eq "\"active_invocations\":[[:space:]]*$1([,}])"; then
+            if [ "$1" -ne 0 ] ||
+                printf '%s\n' "$sample" | grep -Eq '"retained_bytes":[[:space:]]*0([,}])'; then
+                printf '%s\n' "$sample"
+                return 0
+            fi
+        fi
+        sleep 0.02
+    done
+    echo "Guest admission did not reach $1 active invocations before the ingress deadline" >&2
+    return 1
+}
+disconnect() {
+    owned "$1"
+    kill -TERM "$1"
+    if wait "$1"; then return 1; else client_exit=$?; fi
+    [ "$client_exit" -eq 143 ]
+}
+deadline=$(($(monotonic_ms) + budget))
+baseline=$(await_active 0)
+started=$(monotonic_ms)
+deadline=$((started + budget))
+index=0
+while [ "$index" -lt "$limit" ]; do
+    curl --noproxy '*' --silent --show-error --max-time 10 --header "$marker" \
+        "$public/admission-hold" >/dev/null &
+    pids="$pids $!"
+    index=$((index + 1))
+done
+set -- $pids
+full=$(await_active "$limit")
+for pid in $pids; do owned "$pid"; done
+left=$((deadline - $(monotonic_ms)))
+[ "$left" -gt 0 ]
+timeout=$(awk -v ms="$left" 'BEGIN {printf "%.3f", ms / 1000}')
+refusal=$(curl --noproxy '*' --silent --show-error --max-time "$timeout" \
+    --output "$directory/refusal" --write-out '%{http_code} %header{x-cellar-overload}' \
+    "$public/admission-ready")
+[ "$refusal" = '503 application' ]
+disconnect "$1"
+first=$client_exit
+remaining=$(await_active "$((limit - 1))")
+owned "$2"
+owned "$3"
+disconnect "$2"
+second=$client_exit
+disconnect "$3"
+third=$client_exit
+drained=$(await_active 0)
+elapsed=$(($(monotonic_ms) - started))
+[ "$elapsed" -lt "$budget" ]
+fresh=$(curl --noproxy '*' --silent --show-error --max-time 5 \
+    --write-out ' %{http_code}' "$public/admission-ready")
+trap - EXIT
+refusal_body=$(cat "$directory/refusal")
+cleanup
+printf '%s\n' "$baseline" "$full" "$refusal" "$refusal_body" "$first" "$remaining" \
+    "$second" "$third" "$drained" "$fresh" "$elapsed" "$1 $2 $3" 'joined'
+'''
+    require(request(platform, slot, "/lifecycle/admission-ready") == (0, 200, True),
+            "The public admission readiness test did not warm its voter")
+    return admission_result(platform.lab.run(script, timeout=20), process, slot)
 
 
 def request(platform, slot, path, *, method="GET", observer=False, payload=None, deadline=None):
@@ -230,6 +381,7 @@ def named_shutdown_receipt(platform, slot, identity):
 
 def exercise_named_shutdown(platform, processes, record, deployment):
     slots = tuple(range(INITIAL_VOTERS))
+    record["ingress_admission"] = exercise_guest_admission(platform, processes[0]["id"], 0)
     require(request(platform, 0, "/named-shutdown/state") == (0, 200, EMPTY),
             "The named shutdown peer must start without a checkpoint")
     code, status, before = request(platform, 1, "/observe/named-retry/before-write", observer=True)
