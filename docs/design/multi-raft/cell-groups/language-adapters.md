@@ -713,8 +713,12 @@ exact committed result for lane-zero sequences one and two, then checks
 both original receipts after a later write. Changed input under either
 identity must return `CommandConflict`. The independent verifier requires
 one loss and recovery per symbol, three distinct voter roles, the same
-source lane and terms across both calls, and the final peer state. Physical
-Docker and RustFS runs remain due.
+source lane and terms across both calls, and the final peer state.
+Node passed both cuts on three Docker voters and RustFS at `a3f603f2b`.
+The 19.9-second attempt joined all three voters with exit zero. The
+source-pinned independent verifier checked two ledger records, two groups
+and four fault events for the one JavaScript inventory cell. The CPython
+runtime rerun remains due.
 
 #### Exact guest SQL retry
 
