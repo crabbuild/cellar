@@ -2,11 +2,13 @@
 
 //! Recover a dependent call with the exact receipts of its source transitions.
 use super::{turn, Registration, Shared};
+use crate::raft::budget::Permit;
 use crate::raft::cell_groups::{
     CellCommandResponse, CellEffectAuthority, CellExecutionAuthority, CellReadConsistency,
     CellReceiptRequest, CellRoutingLimits, CellSqlOptions,
 };
 use crate::raft::completion::RuntimeError;
+use crate::raft::host_sql::cell_groups::ReadRetention;
 use crate::storage::raft_binding_recovery::{
     self as recovery, Confirmation, Pending, ReceiptReference, RecoveryReceipt, Settlement,
     SourceDecision,
@@ -76,8 +78,8 @@ pub(super) async fn resume(
     cell: &CellHistory,
     options: CellSqlOptions,
     execution: CellExecutionAuthority,
-    pending: &Pending,
-    receipt: &RecoveryReceipt,
+    (pending, receipt): (&Pending, &RecoveryReceipt),
+    metadata: Arc<Permit>,
 ) -> Result<(), turn::Error> {
     let route = execution.route().clone();
     let version = execution.cell().version.clone();
@@ -175,6 +177,7 @@ pub(super) async fn resume(
             options,
             (route, authority),
             (claimed, receipt.clone()),
+            metadata,
         )
         .await;
     }
@@ -203,6 +206,7 @@ pub(super) async fn retire_claim(
     options: CellSqlOptions,
     (route, authority): (GroupRoute, CellEffectAuthority),
     (pending, proven_claim): (Pending, ReceiptReference),
+    metadata: Arc<Permit>,
 ) -> Result<(), turn::Error> {
     authority.check().map_err(turn::Error::Runtime)?;
     let deadline = turn::clock(shared)?
@@ -236,6 +240,7 @@ pub(super) async fn retire_claim(
                 SourceDecision::Claimed(proven_claim),
             ),
             minimum,
+            ReadRetention::new(metadata.clone()),
         )
         .await
         .map_err(turn::Error::Execution)?;

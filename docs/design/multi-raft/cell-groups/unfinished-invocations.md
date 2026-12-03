@@ -291,9 +291,11 @@ child identities, including after the normal receipt retry horizon.
 Before retirement, a separate bounded read checks the source intent under a
 fresh quorum grant. It requires the same intent digest, busy lane and exact
 claim reference as the proven receipt. The original command receipt supplies
-the durability proof at the recorded minimum. Release the source read before
-dispatching retirement so a same-group target can acquire the same SQL credit.
-The read and retirement share the existing retirement deadline.
+the durability proof at the recorded minimum. The reader shares the effect
+turn's metadata reservation until its SQL work joins, including after a
+deadline. Release the source read before dispatching retirement so a same-group
+target can acquire the same SQL credit. The read and retirement share the
+existing retirement deadline.
 
 The claim command binds the intent key and the digest of its immutable body
 and selected target. The source writer compares both with its current row

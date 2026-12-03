@@ -298,12 +298,14 @@ impl CellGroupSqlPool {
 
     /// Read the exact bound intent under a fresh quorum grant on the source.
     /// The selected image remains attached to the result for proof checking.
+    /// The effect owner's metadata reservation covers reading the intent body.
     pub(crate) async fn observe_binding_source(
         &self,
         options: CellSqlOptions,
         authority: CellReadAuthority,
         (request, expected): (binding::Claim, binding::SourceDecision),
         minimum: Durability,
+        retention: ReadRetention,
     ) -> Result<CellSqlQueryResult, ExecutionError> {
         if authority.barrier().is_none() {
             return Err(ExecutionError::Invalid(
@@ -311,7 +313,7 @@ impl CellGroupSqlPool {
             ));
         }
         match self
-            .query_callback(
+            .query_callback_retained(
                 options,
                 authority,
                 Callback::BindingSource {
@@ -319,6 +321,7 @@ impl CellGroupSqlPool {
                     expected,
                     minimum,
                 },
+                Some(retention),
             )
             .await?
         {
@@ -500,8 +503,7 @@ impl CellGroupSqlPool {
                 source_claim,
             } => (request.operation.len() + source_claim.len(), 1),
             Callback::BindingSource { .. } => (
-                binding::MAX_METADATA
-                    + std::mem::size_of::<(binding::Claim, binding::SourceDecision)>(),
+                std::mem::size_of::<(binding::Claim, binding::SourceDecision)>(),
                 1,
             ),
         };
