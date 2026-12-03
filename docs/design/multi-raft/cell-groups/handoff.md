@@ -64,7 +64,11 @@ JavaScript and 592 Python cells.
    The native fixture reached public preflight and panicked while the route
    check read the caller's ambient clock. The SDK now runs that directory
    lookup under the receiving node's execution domain and original deadline.
-   The complete promotion and retained restart sequence needs a rerun.
+   The pinned native fixture then reached joint consensus with exactly the
+   expected members in a different order. The fixture compares exact
+   sorted rosters and passed promotion, finish, replay and retained restart
+   with the same disk, engine identity and bookmark. Independent Linux
+   voters and RustFS still need this replacement run.
    The independent Docker/RustFS run at `18d379fe3` reached standby
    replacement in the materialized Quorum and extent S3 cases. Retained KV
    access then failed on a get and a delete, respectively. The next physical

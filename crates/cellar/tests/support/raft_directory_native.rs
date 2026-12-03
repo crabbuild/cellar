@@ -880,6 +880,12 @@ async fn native_unmanaged_replacement_seeds_and_catches_up_the_exact_learner() -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() -> Result<()> {
+    fn sorted_members(members: &[u64]) -> Vec<u64> {
+        let mut ordered = members.to_vec();
+        ordered.sort_unstable();
+        ordered
+    }
+
     let mut cluster = Cluster::open_with_standby(false, true).await?;
     let result = async {
         let before_seed = cluster.write(0, 1, 7).await?;
@@ -1030,8 +1036,8 @@ async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() ->
         ensure!(
             phase.plan == plan && phase.phase == RepairPhase::Joint && phase.changed_at > through
         );
-        ensure!(joint.configuration().voters == voters);
-        ensure!(joint.configuration().voters_outgoing == vec![1, 2, 3]);
+        ensure!(sorted_members(&joint.configuration().voters) == voters);
+        ensure!(sorted_members(&joint.configuration().voters_outgoing) == [1, 2, 3]);
         ensure!(joint.configuration().learners.is_empty() && !joint.configuration().auto_leave);
         drop(joint);
         ensure!(matches!(
@@ -1055,7 +1061,7 @@ async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() ->
                 && proof.changed_at > phase.changed_at
         );
         ensure!(
-            complete.configuration().voters == voters
+            sorted_members(&complete.configuration().voters) == voters
                 && complete.configuration().voters_outgoing.is_empty()
         );
         ensure!(complete.configuration().learners.is_empty());
@@ -1112,7 +1118,7 @@ async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() ->
         );
         ensure!(resumed.membership().repair_status()? == Some(proof));
         ensure!(
-            resumed.configuration().voters == voters
+            sorted_members(&resumed.configuration().voters) == voters
                 && resumed.configuration().voters_outgoing.is_empty()
         );
         let expected = resumed.replica().node_identity();
