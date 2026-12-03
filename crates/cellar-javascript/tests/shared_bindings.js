@@ -30,6 +30,10 @@ class BindingProbe {
       }
       return json(ctx, { ready: true });
     }
+    if (path === "/setup/warm-kv") {
+      await ctx.kv("CACHE").put("warmup", { value: "warmup" });
+      return json(ctx, { ready: true });
+    }
     if (path === "/children") {
       const child = ctx.cell("PROBES", "child");
       const buffered = await child.fetch(requestFor("/value"));

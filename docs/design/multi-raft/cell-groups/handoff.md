@@ -394,6 +394,15 @@ JavaScript and 592 Python cells.
    reply. Missing and altered bytes refused. Cellar metadata passed.
    The full archive publication test and compound Node S3 rerun remain
    due.
+   The Node fixture now has separate
+   `rustfs_node_first_compound_round_materialized_s3_trace` and
+   `rustfs_node_first_compound_round_materialized_s3_warmed_trace`
+   selectors. In the warmed control, the public guest paths enroll KV
+   and settle one separate Queue message before issuing the same compound
+   write under its five-second deadline. The two runs compare the effect
+   of warming these bindings. Both selectors linked and listed on the
+   pinned host `cf0e63611`. The paired runtime measurement waits for the
+   active Linux campaign.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
    cell to a guest provider in a separate RF3 group. After the target advanced
    to a higher term and accepted a later write, replay returned the original

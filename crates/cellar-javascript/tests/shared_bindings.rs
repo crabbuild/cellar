@@ -61,7 +61,10 @@ fn qualify(
             .build()?;
         if let Some((image, minimum, round)) = first_queue_round {
             eprintln!("{backend:?} first Queue round image={image:?} minimum={minimum:?}");
-            let case = format!("javascript-queue-{backend:?}-{minimum:?}").to_lowercase();
+            let mut case = format!("javascript-queue-{backend:?}-{minimum:?}").to_lowercase();
+            if round == QueueRound::BindingsWarmed {
+                case.push_str("-warm");
+            }
             let store = real_rustfs
                 .then(|| rustfs::store(&case, image == RaftImageStorage::Extents))
                 .transpose()?;
@@ -254,6 +257,36 @@ fn rustfs_node_shared_queue_isolated_extents_s3() -> Result<()> {
             RaftImageStorage::Extents,
             Durability::S3,
             QueueRound::Isolated,
+        )),
+    )
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "local first-round diagnostic"]
+fn rustfs_node_first_compound_round_materialized_s3_trace() -> Result<()> {
+    qualify(
+        Backend::Node,
+        true,
+        Some((
+            RaftImageStorage::Materialized,
+            Durability::S3,
+            QueueRound::Bindings,
+        )),
+    )
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "local warmed first-round diagnostic"]
+fn rustfs_node_first_compound_round_materialized_s3_warmed_trace() -> Result<()> {
+    qualify(
+        Backend::Node,
+        true,
+        Some((
+            RaftImageStorage::Materialized,
+            Durability::S3,
+            QueueRound::BindingsWarmed,
         )),
     )
 }

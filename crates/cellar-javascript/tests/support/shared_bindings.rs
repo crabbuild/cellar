@@ -161,6 +161,7 @@ async fn check_children(client: &reqwest::Client, cluster: &Cluster, voter: usiz
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QueueRound {
     Bindings,
+    BindingsWarmed,
     Isolated,
 }
 
@@ -172,7 +173,7 @@ async fn round(
     round: QueueRound,
 ) -> Result<()> {
     let (write_route, state_route) = match round {
-        QueueRound::Bindings => ("write", "state"),
+        QueueRound::Bindings | QueueRound::BindingsWarmed => ("write", "state"),
         QueueRound::Isolated => ("only-queue", "delivery-count"),
     };
     let written = send(
@@ -201,7 +202,7 @@ async fn round(
                 return Err(error.context(diagnostics));
             }
         };
-        if round == QueueRound::Bindings {
+        if round != QueueRound::Isolated {
             ensure!(
                 state["writes"] == 1 && state["kv"] == json!({"value": key}),
                 "binding state: {state}"
@@ -363,7 +364,9 @@ async fn run_scenario(
             .timeout(TIMEOUT)
             .build()?;
         let setup_paths: &[&str] = match first_queue_round {
-            Some(QueueRound::Bindings) => &["/setup/writes", "/setup/deliveries"],
+            Some(QueueRound::Bindings | QueueRound::BindingsWarmed) => {
+                &["/setup/writes", "/setup/deliveries"]
+            }
             Some(QueueRound::Isolated) => &["/setup/deliveries"],
             None => &["/setup"],
         };
@@ -376,6 +379,22 @@ async fn run_scenario(
         }
         let follower = (leader + 1) % cluster.urls.len();
         if let Some(first) = first_queue_round {
+            if first == QueueRound::BindingsWarmed {
+                // Enroll the same KV and Queue through normal guest calls
+                // before timing the unchanged compound request. Use separate
+                // data keys and complete the warmup delivery before measuring.
+                let ready = send(
+                    &client,
+                    &cluster,
+                    follower,
+                    reqwest::Method::POST,
+                    "/setup/warm-kv",
+                )
+                .await?;
+                ensure!(ready == json!({"ready": true}), "KV warmup: {ready}");
+                round(&client, &cluster, follower, "warmup", QueueRound::Isolated).await?;
+                eprintln!("warm diagnostic finished KV and Queue pre-enrollment");
+            }
             return round(&client, &cluster, follower, "before", first).await;
         }
         check_children(&client, &cluster, follower).await?;
