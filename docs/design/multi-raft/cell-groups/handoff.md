@@ -99,6 +99,15 @@ JavaScript and 592 Python cells.
    commitments in the new term for the extent case. The target preserved the
    full 128 KiB image and protected receipt bytes, refused a fresh client,
    reused one released settlement slot and refused the next ordinary receipt.
+   A separate direct SDK test now exercises the WAL capture limit. It
+   rewrites already allocated SQLite pages against a 32-page fixture
+   limit, with a small command result and unchanged image size. A bundled
+   SQLite control measured 44 dirty pages for that rewrite. Capture
+   refused the final mutation before proposal. The original checkpoint
+   and stored bytes remained identical, and a same-ID retry observed
+   definitive `Interrupted` with one checkpoint. Hosted materialized and
+   extent Quorum cases passed with the development store. The routed
+   dependent path still needs this cut.
    Independent voter loss still needs coverage.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
