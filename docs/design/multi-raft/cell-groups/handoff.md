@@ -179,8 +179,8 @@ entry marker is still present. An operation whose entry was admitted retains
 its pending outcome until authority can reconcile it. The focused reopened
 journal and callback receipt gate tests passed. A live provider also seals the
 original operation when its policy or resource inspection fails before the
-helper entry barrier. The new component case checks a failed Engine inspection,
-exact replay and the independent pending receipt. It still needs its Rust run.
+helper entry barrier. The focused Rust component case passed with a failed
+Engine inspection, exact replay and the independent pending receipt.
 The standalone Docker owner-kill case kills a
 separate process that holds the controller and backend journals. It withholds
 the provider response after the backend commits it and checks that the
@@ -305,10 +305,14 @@ Ordinary command and Event entry refuse a binding client identity, and the
 authorized immutable receipt path is still available. A private target command
 can now allocate a tentative child receipt and any new client row in the same
 transaction as its own proof receipt. The fixed-width terminal transition has
-an owning storage oracle at the receipt, client and page caps. Production
-binding traffic still needs a live source prepare proof, a durable source arm
-and a dedicated target proposal that can publish the terminal transition
-without another receipt.
+an owning storage oracle at the receipt, client and page caps. Recovery now
+checks a fresh source quorum image before target retirement. The exact intent
+must still hold its lane and reference the previously proven claim receipt.
+The same bounded reader distinguishes a prepared intent from a reselection,
+expired intent or completed settlement. A focused SQLite test exercised these
+transitions. Production binding traffic still needs the authenticated prepare
+read at target reservation, a durable source arm and a dedicated target
+proposal that can publish the terminal transition without another receipt.
 
 ### Language adapter bindings and services checkpoint
 
@@ -414,6 +418,8 @@ needs its physical run. The public unmanaged replacement preflight reads the
 current quorum roster, checks the requested membership revision and validates
 the standby against the selected route. Durable standby admission, seeding,
 catch-up, promotion and retained restart remain open.
+The native directory and public primitive targets type-checked with the
+replacement preflight and target reservation.
 
 The SQL probe reopens the actual returned primary bookmark through a
 different voter and checks it again after catch-up and retained restart.

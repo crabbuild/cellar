@@ -100,6 +100,12 @@ pub(crate) struct Claim {
     digest: [u8; 32],
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SourceDecision {
+    Prepared,
+    Claimed(ReceiptReference),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settlement {
@@ -299,6 +305,57 @@ pub(crate) fn validate_source(
         CommandFailure::UnsupportedCapability
     );
     Ok(())
+}
+
+/// Inspect an exact intent on the caller's selected source image. A positive
+/// decision describes that image. The read owner establishes its freshness,
+/// achieved durability, and authority to pass the decision to another group.
+pub(crate) fn observe_source_decision(
+    connection: &Connection,
+    history: &CellHistory,
+    origin: Origin,
+    now: u64,
+    policy: Durability,
+    request: &Claim,
+) -> Result<Option<SourceDecision>> {
+    as_framework_sql(|| {
+        if !present(connection)? {
+            return Ok(None);
+        }
+        let Some((pending, phase)) = read(connection, &request.key)? else {
+            return Ok(None);
+        };
+        if pending.digest != request.digest {
+            return Ok(None);
+        }
+        validate_source(&pending, history, origin, policy)?;
+        let decision = match (phase, pending.recovery) {
+            (0 | 2, None)
+                if now < pending.body.deadline_unix_ms && now < pending.body.retry_until_ms =>
+            {
+                ensure!(
+                    (phase == 2) == pending.selected.is_some(),
+                    CommandFailure::CorruptState
+                );
+                SourceDecision::Prepared
+            }
+            (4, Some(RecoveryReceipt::Claim(reference))) => SourceDecision::Claimed(reference),
+            _ => return Ok(None),
+        };
+        let body = pending.body;
+        let busy = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_lanes
+             WHERE epoch=?1 AND lane=?2 AND sequence=?3 AND busy=1)",
+            params![
+                body.epoch.as_slice(),
+                body.lane,
+                body.serial.to_be_bytes().as_slice()
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+        ensure!(busy, CommandFailure::CorruptState);
+        Ok(Some(decision))
+    })
 }
 
 /// Called by a private system command only after the SQL worker has excluded
