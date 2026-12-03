@@ -79,7 +79,12 @@ JavaScript and 592 Python cells.
    focused lease readback tests pass on the current revision. The older
    physical evidence is in `cellar-cg17-kv-rearm-lab-V5Vann/report`.
    Repeat those cases on a current revision. Bookmarks, sessions, TTL and
-   large values still need physical coverage.
+   large values still need physical coverage. A retained real RustFS
+   EventStream activation trace reached native work and captured the exact
+   active catalog at index 5 before the caller deadline. Upload, independent
+   verification and publication followed the deadline. The immutable catalog
+   images distinguish this S3 readiness wait from the earlier Quorum
+   preparation-only failure.
 3. Use the Docker bridge and independent voter kill driver from #306 to
    exercise leased port owner loss and invocation relay revocation across a
    term change. The driver now stages only the voter executable for these
@@ -161,8 +166,14 @@ JavaScript and 592 Python cells.
    Queue send returned in 4.071 seconds. The forwarded guest SQL callback
    ran, and the broker's terminal receipt reached S3. The public delivery
    count still timed out. The shared bindings test target now uses the
-   recursion limit required by the Axum service bound. The guard and public
-   readback still need a runtime check on a pinned host.
+   recursion limit required by the Axum service bound. The pinned `004aacbdc`
+   host took the reservation guard. The compound write still exhausted its
+   deadline after proving the KV reservation and before Queue submission.
+   The isolated Node extent/S3 run on that host returned the public send
+   in 3.699 seconds, acknowledged one delivery attempt, drained both queues
+   and observed the same single SQL delivery on two public reads. It used
+   the development store. Pinned independent voters with real RustFS remain
+   due.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
