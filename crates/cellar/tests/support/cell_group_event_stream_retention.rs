@@ -65,7 +65,7 @@ async fn configure(
     definition: &events::Definition,
     operation: &str,
 ) -> Result<()> {
-    invoke(
+    let mut status = invoke(
         cluster,
         consumer,
         sequence,
@@ -73,22 +73,32 @@ async fn configure(
         json!({"definition":definition,"operation":operation}),
     )
     .await?;
-    cellar::asyncrt::timeout(Duration::from_secs(20), async {
+    let reconciled = cellar::asyncrt::timeout(Duration::from_secs(20), async {
         loop {
-            let status = invoke(cluster, consumer, sequence, "Configuration", Value::Null).await?;
             ensure!(
-                status["last_error"].is_null(),
-                "configuration failed: {status}"
+                status["resource"] == definition.resource.id && status["operation"] == operation,
+                "configuration changed its original identity: {status}"
             );
-            if status["state"] == "active" && status["operation"] == operation {
-                ensure!(status["resource"] == definition.resource.id);
+            if status["state"] == "active" {
+                ensure!(
+                    status["last_error"].is_null(),
+                    "active configuration reports failure: {status}"
+                );
                 return Ok::<_, anyhow::Error>(());
             }
+            ensure!(
+                status["state"] == "updating",
+                "unexpected configuration state: {status}"
+            );
+            // The catalog records failed attempts on the pending intent while
+            // maintenance retains responsibility for the same operation.
             cellar::asyncrt::sleep(Duration::from_millis(50)).await;
+            status = invoke(cluster, consumer, sequence, "Configuration", Value::Null).await?;
         }
     })
-    .await
-    .context("wait for the catalog and broker configuration to agree")?
+    .await;
+    reconciled
+        .with_context(|| format!("catalog and broker configuration did not agree: {status}"))?
 }
 
 async fn recreate_subscription(
