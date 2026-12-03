@@ -7,9 +7,15 @@
 mod bindings;
 mod capabilities;
 mod child_executor;
+pub mod cloudflare;
 pub mod controller;
+pub mod daytona;
 pub mod e2b;
 mod files;
+mod gateway;
+mod linux_helper;
+pub mod modal;
+mod named_remote;
 mod native;
 mod native_profile;
 mod outbound;
@@ -18,6 +24,7 @@ mod reconciliation;
 mod remote_http;
 mod response;
 mod results;
+pub mod runloop;
 mod values;
 pub mod vercel;
 
