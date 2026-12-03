@@ -98,12 +98,18 @@ a typed refusal while its outcome remains unknown.
 
 The controller journals the closed write admission with the checkpoint
 operation before quiescing the volume. The mount must be exclusive to the
-controller's execution profile, including its file helpers. Recovery of the
-controller starts with write admission closed and verifies the same physical
-volume and that all writers have stopped before resuming capture. A missing
-journal, an unmanaged mount, or an unverified writer keeps the binding
-unavailable. A partial capture can restart from the same quiesced bytes and
-operation while its upload hold remains durable.
+controller's execution profile, including its file helpers. Verify the
+provider's full attachment inventory, including stopped containers that could
+restart. The ownership-filtered Docker inventory does not establish exclusivity.
+The provider must control admission of new attachments and host-side writers
+throughout the cut. On restart, closed admission stays in force while the
+controller verifies that the same physical volume is present and all writers
+have stopped. Bind the physical identity to the accepted engine and to a
+provider attestation kept outside the application-writable mount. A Docker
+name and labels do not prove physical identity after delete and recreate.
+A missing journal, an unmanaged mount, or an unverifiable identity or writer
+keeps the binding unavailable. A partial capture can restart from the same
+quiesced bytes and operation while its upload hold remains durable.
 
 The checkpoint operation first reconciles earlier unresolved provider
 mutations for the binding. A failed reconciliation keeps the cut unavailable.
@@ -196,8 +202,11 @@ Before creating the replacement mount, durably bind a restore operation to the
 selected archive cut, manifest, old binding and destination history. Retries
 inspect or continue that same isolated mount. Snapshot pins remain in force
 until the destination install is durable or the controller fences and disposes
-of the isolated mount. Record the mount identity and verified manifest in the
-provider journal before committing the replacement binding. A lost install
+of the isolated mount. Verify the reconstructed files and metadata and sync
+them and their containing directories to the destination volume. Record the
+mount identity and verified manifest in the provider journal before committing
+the replacement binding. On restart, reopen the same isolated mount and verify
+its identity and durable install record before admitting writes. A lost install
 reply leaves the mount isolated until reconciliation proves both the binding
 and the provider journal agree. The replacement must also reassert the old-host
 fence on restart. These steps reuse the controller's
@@ -235,6 +244,10 @@ affected binding unavailable.
   entries before publication.
 - Lose the replacement install reply. Verify the isolated mount only opens
   after replay of the original install and corroborating fresh binding state.
+- Kill the replacement provider on each side of its durable install record.
+  Reopen from the retained disk and verify that every reported file and its
+  metadata survive. Recreate a mount under the same Docker name and labels
+  and verify that the stale install record cannot authorize it.
 - With independent provider and RF3 voters, erase the original voter and
   provider volumes, restore from RustFS, and verify public `read_file`,
   a newly acknowledged `write_file`, and a joined stop in both image modes.

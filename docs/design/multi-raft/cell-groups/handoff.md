@@ -472,11 +472,10 @@ diagnostics preserve the journals outside the acceptance report.
      `CELLAR_EGRESS_ENGINE_IMAGE` and `CELLAR_DOCKER_OUTBOUND_APP_IMAGE`.
      The application image must provide `/bin/sleep`, `/bin/sh` and
      `/usr/bin/curl`.
-   - review and finish the proposed
-     [provider-volume recovery design](provider-volume-recovery.md) from #273
-     against the provider, archive and collection contracts. The P0 deliverable
-     is the design. Its implementation and qualification gates belong to its
-     delivery sequence.
+   - The [provider-volume recovery design](provider-volume-recovery.md) now
+     specifies exclusive capture, archive retention and a durable install
+     bound to the actual replacement mount. Implementation and recovery
+     qualification remain in its delivery sequence.
 2. Unfinished invocations, in the order of their
    [increments](unfinished-invocations.md#increments):
    1. Qualify the original-identity retries merged in #273. Inject both a
