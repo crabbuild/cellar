@@ -71,26 +71,26 @@ pub(super) async fn observe(deployment: &Deployment, base: &str, key: &str) -> R
 }
 
 async fn observe_path(deployment: &Deployment, base: &str, path: Path, key: &str) -> Result<Value> {
-    let read = value(
-        call(
-            deployment,
-            base,
-            path,
-            "KV0",
-            json!({"name":"get", "key":key}),
-        )
-        .await?,
-    )?;
-    let listed = value(
-        call(
-            deployment,
-            base,
-            path,
-            "KV0",
-            json!({"name":"list", "prefix":key}),
-        )
-        .await?,
-    )?;
+    let read = call(
+        deployment,
+        base,
+        path,
+        "KV0",
+        json!({"name":"get", "key":key}),
+    )
+    .await
+    .and_then(value)
+    .with_context(|| format!("{} KV get readback for {key}", path.name()))?;
+    let listed = call(
+        deployment,
+        base,
+        path,
+        "KV0",
+        json!({"name":"list", "prefix":key}),
+    )
+    .await
+    .and_then(value)
+    .with_context(|| format!("{} KV list readback for {key}", path.name()))?;
     Ok(json!({"value": read, "list": listed}))
 }
 

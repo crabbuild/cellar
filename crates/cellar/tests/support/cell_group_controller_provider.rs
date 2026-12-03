@@ -308,6 +308,14 @@ impl ExecutionFenceAuthority for Authority {
         self.provider.read().unwrap().identity()
     }
 
+    fn operation_timeout_ms(&self) -> Option<u64> {
+        self.provider
+            .read()
+            .unwrap()
+            .authority()
+            .operation_timeout_ms()
+    }
+
     fn activate(self: Arc<Self>, claim: ExecutionClaim) -> HandlerFuture<()> {
         let authority = self.provider.read().unwrap().authority();
         match self.inspection.as_ref().filter(|gate| gate.hold(&claim)) {

@@ -12,17 +12,20 @@
 // The runner's configuration and private files live on the host filesystem.
 #![allow(clippy::disallowed_methods)]
 mod application;
+mod binding_capacity;
+mod container_outbound;
 mod container_port;
 mod ingress;
 mod kv;
-mod managed;
-mod replacement;
 mod replacement_diagnostic;
 mod sql;
 
 use anyhow::{Context as _, Result};
-use cellar::sdk::{ExecutionDomain, Host};
-use cellar_primitive_coverage::{configuration, queue, unmanaged};
+use cellar::sdk::{
+    containers::{ContainerAdapter, ContainerOutboundProtocol},
+    ExecutionDomain, Host,
+};
+use cellar_primitive_coverage::{configuration, managed, queue, replacement, unmanaged};
 use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
@@ -57,14 +60,32 @@ fn provision(directory: PathBuf) -> Result<()> {
     runtime.block_on(async {
         let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
         let result = async {
-            let adapter = config
+            let ports = config
                 .container_controller
                 .as_deref()
-                .map(|path| container_port::adapter(domain.clone(), path))
+                .map(|path| {
+                    container_port::fixture(
+                        domain.clone(),
+                        path,
+                        config.container_port_supervision,
+                        config.holds_port_maintenance(),
+                    )
+                })
                 .transpose()?;
+            let outbound = ports.as_ref().is_some_and(|ports| {
+                ports
+                    .adapter
+                    .outbound_authority(ContainerOutboundProtocol::Http)
+                    .is_some()
+            });
+            let cut = config.binding_capacity.then(|| {
+                Arc::new(binding_capacity::Cut::new(
+                    config.binding_capacity_forwarded,
+                ))
+            });
             let application =
-                application::application(config.token()?.into(), config.target, adapter)?;
-            application.validate_deployment(&application::deployment(config.target).primary)?;
+                application::application(config.token()?.into(), config.target, ports, cut)?;
+            application.validate_deployment(&application::deployment(&config, outbound).primary)?;
             match config.mode {
                 Mode::Managed => managed::provision(&config, application).await,
                 Mode::Unmanaged => unmanaged::provision(&config, application, &directory).await,
@@ -88,21 +109,51 @@ fn serve() -> Result<()> {
         .enable_all()
         .build()?;
     let domain = Arc::new(ExecutionDomain::new(runtime.handle().clone()));
-    let adapter = config
+    let ports = config
         .container_controller
         .as_deref()
-        .map(|path| container_port::adapter(domain.clone(), path))
+        .map(|path| {
+            container_port::fixture(
+                domain.clone(),
+                path,
+                config.container_port_supervision,
+                config.holds_port_maintenance(),
+            )
+        })
         .transpose()?;
-    let ingress = ingress::Ingress::new(&config, &domain, token.clone(), observed.clone())?;
+    let outbound = ports.as_ref().is_some_and(|ports| {
+        ports
+            .adapter
+            .outbound_authority(ContainerOutboundProtocol::Http)
+            .is_some()
+    });
+    let cut = config.binding_capacity.then(|| {
+        Arc::new(binding_capacity::Cut::new(
+            config.binding_capacity_forwarded,
+        ))
+    });
+    let ingress = ingress::Ingress::new(
+        &config,
+        &domain,
+        token.clone(),
+        observed.clone(),
+        cut.clone(),
+    )?;
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let servers = Arc::new(Mutex::new(Vec::new()));
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
     let target = config.target;
-    let mut host =
-        Host::local(application::deployment(target)).register(SCRIPT, VERSION, move || {
-            application::application(factory.clone(), target, adapter.clone())
+    let mut host = Host::local(application::deployment(&config, outbound)).register(
+        SCRIPT,
+        VERSION,
+        move || application::application(factory.clone(), target, ports.clone(), cut.clone()),
+    )?;
+    if outbound {
+        host = host.register(container_outbound::SERVICE, VERSION, || {
+            Ok(container_outbound::application())
         })?;
+    }
     if let Some(observed) = observed {
         for script in [queue::SOURCE_SCRIPT, queue::DESTINATION_SCRIPT] {
             let observed = observed.clone();
@@ -163,8 +214,29 @@ fn serve() -> Result<()> {
                     .map_err(|_| anyhow::anyhow!("startup state poisoned"))?
                     .clone();
                 if let Some(admin) = &config.admin {
-                    let operator =
+                    let mut operator =
                         managed::operator(&config, admin, &domain, &service, &declarations).await?;
+                    operator = operator.merge(
+                        replacement::router(
+                            &config,
+                            config.token()?,
+                            &domain,
+                            &service,
+                            &declarations,
+                        )
+                        .await?,
+                    );
+                    if config.voters.len() > configuration::INITIAL_VOTERS {
+                        operator = operator.merge(
+                            replacement_diagnostic::router(
+                                &config,
+                                &domain,
+                                &service,
+                                &declarations,
+                            )
+                            .await?,
+                        );
+                    }
                     serve(admin.listen, operator)?;
                 }
                 managed::start(&config, &domain, &service).await?;

@@ -13,15 +13,18 @@ pub(super) fn observe(storage: &Storage, sampled: i64) -> Result<i64> {
         "SELECT value FROM __sys_kv_meta WHERE name='expiry-cutoff'",
         &[],
     )?;
-    let Some(row) = rows.first() else {
-        return Ok(sampled);
-    };
-    let cutoff = integer(row, "value")?;
+    let cutoff = rows.first().map(|row| integer(row, "value")).transpose()?;
     ensure!(
-        cutoff >= 0,
-        super::super::consensus::CommandFailure::CorruptState
+        cutoff.is_none_or(|cutoff| cutoff >= 0),
+        super::super::consensus::CommandFailure::CorruptState,
     );
-    Ok(sampled.max(cutoff))
+    tracing::trace!(
+        target: "cellar::raft::kv_expiry",
+        stage = "cutoff-selected",
+        sampled_wall_ms = sampled,
+        stored_cutoff_ms = ?cutoff,
+    );
+    Ok(cutoff.map_or(sampled, |cutoff| sampled.max(cutoff)))
 }
 
 /// Called from the transaction deleting the expired references.

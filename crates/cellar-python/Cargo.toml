@@ -152,6 +152,18 @@ path = "tests/shared_typed_rpc.rs"
 harness = false
 required-features = ["embed"]
 
+[[test]]
+name = "shared_named_service"
+path = "tests/shared_named_service.rs"
+harness = false
+required-features = ["embed"]
+
+[[test]]
+name = "shared_cron"
+path = "tests/shared_cron.rs"
+harness = false
+required-features = ["embed"]
+
 [[bin]]
 name = "cellar-streaming-python"
 path = "../../examples/streaming/python.rs"
@@ -177,5 +189,17 @@ required-features = ["embed"]
 [[test]]
 name = "sandboxes"
 path = "tests/sandboxes.rs"
+harness = false
+required-features = ["embed"]
+
+[[test]]
+name = "shared_alarm"
+path = "tests/shared_alarm.rs"
+harness = false
+required-features = ["embed"]
+
+[[test]]
+name = "shared_filesystem"
+path = "tests/shared_filesystem.rs"
 harness = false
 required-features = ["embed"]

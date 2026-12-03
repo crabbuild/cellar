@@ -369,13 +369,130 @@ pub(super) struct KvTtlReadback {
     pub mono_after_ms: u64,
     pub old_expiry_floor_ms: i64,
     pub new_expiry_floor_ms: Option<i64>,
+    pub committed_expiry: Option<KvTtlExpiry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct KvTtlExpiry {
+    pub history: String,
+    pub prior_index: u64,
+    pub observed_wall_ms: i64,
+    pub observed_mono_ms: u64,
+    pub witness: cellar::application::consensus::verification::cell_groups::KvExpiryWitness,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestArchiveCut {
+    pub slot: usize,
+    pub stage: String,
+    pub cell: String,
+    pub group: String,
+    pub incarnation: String,
+    pub index: u64,
+    pub term: u64,
+    pub membership_revision: u64,
+    pub cut_sha256: String,
+    pub image: String,
+    pub cells: u32,
+    pub count: i64,
+    pub writes: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestArchiveEvidence {
+    pub observer: String,
+    pub operation: &'static str,
+    pub cut: GuestArchiveCut,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestChildArchiveWitness {
+    pub covered_index: u64,
+    pub covered_term: u64,
+    pub cell_sequence: u64,
+    pub cell_proposal: [u8; 16],
+    pub archive_index: u64,
+    pub archive_term: u64,
+    pub membership_revision: u64,
+    pub manifest_sha256: [u8; 32],
+    pub result_sha256: [u8; 32],
+    pub token_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
+    pub target_history_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestChildRestore {
+    pub slot: usize,
+    pub history: String,
+    pub cell: String,
+    pub cell_incarnation: String,
+    pub cell_sequence: u64,
+    pub cell_proposal: [u8; 16],
+    pub index: u64,
+    pub term: u64,
+    pub membership_revision: u64,
+    pub manifest_sha256: [u8; 32],
+    pub image: String,
+    pub cells: u32,
+    pub client: String,
+    pub sequence: u64,
+    pub result_sha256: String,
+    pub request_sha256: [u8; 32],
+    pub target_history_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestChildS3Evidence {
+    pub observer: String,
+    pub origin_token_sha256: [u8; 32],
+    pub drop: GuestChildArchiveWitness,
+    pub receipt: GuestChildArchiveWitness,
+    pub restored: GuestChildRestore,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestBindingChildEvidence {
+    pub client: String,
+    pub sequence: u64,
+    pub source: String,
+    pub target: String,
+    pub plan_sha256: String,
+    pub result_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s3: Option<Box<GuestChildS3Evidence>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct GuestNamedChildEvidence {
+    #[serde(flatten)]
+    pub child: GuestBindingChildEvidence,
+    pub observer: String,
+    pub source_term: u64,
+    pub target_term: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub(super) enum EventEvidence {
-    Clock { clock: ClockCut },
-    KvTtl { kv_ttl: KvTtlReadback },
+    Clock {
+        clock: ClockCut,
+    },
+    KvTtl {
+        kv_ttl: KvTtlReadback,
+    },
+    GuestArchive {
+        guest_archive: GuestArchiveEvidence,
+    },
+    GuestSqlChild {
+        guest_sql_child: GuestBindingChildEvidence,
+    },
+    GuestNamedChild {
+        guest_named_child: GuestNamedChildEvidence,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -759,7 +876,7 @@ pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn is_sha256(value: &str) -> bool {
+pub(super) fn is_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

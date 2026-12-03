@@ -2172,15 +2172,23 @@ impl CellGroupOwner {
         {
             return Err(RuntimeError::Overloaded);
         }
+        let committed = if next.unmanaged_repair {
+            // Promotion must cover the actual current committed frontier, even
+            // if a commit-only metadata publication is still catching up.
+            self.node
+                .raft
+                .raft_log
+                .committed
+                .max(cache.hard_state.commit)
+        } else {
+            cache.hard_state.commit
+        };
         for item in &change.change.changes {
             if item.get_change_type() == ConfChangeType::AddNode
                 && !cache.conf_state.voters.contains(&item.node_id)
-                && self
-                    .node
-                    .raft
-                    .prs()
-                    .get(item.node_id)
-                    .is_none_or(|p| p.matched < cache.hard_state.commit)
+                && self.node.raft.prs().get(item.node_id).is_none_or(|p| {
+                    p.matched < committed || (next.unmanaged_repair && !p.recent_active)
+                })
             {
                 return Err(RuntimeError::NotReady);
             }

@@ -5,38 +5,67 @@
 
 use super::{call, client_id, listing, observe, outcome, record, value, Command, TEXT};
 use crate::{
-    evidence::{KvTtlReadback, OutcomeKind, Plan, Platform},
+    evidence::{KvTtlExpiry, KvTtlReadback, OutcomeKind, Plan, Platform},
     primitive_driver::{Deployment, Faults, Path, Record, Slot},
     primitive_lab::{observe_clock, shift_clock, shift_voter_clocks, Action, Lab},
     primitive_leader::{select_leader, settled, view},
 };
 use anyhow::{ensure, Context as _, Result};
-use futures_util::future::try_join_all;
+use cellar::application::consensus::verification::cell_groups::{KvExpiryRow, KvExpiryWitness};
+use futures_util::future::{join_all, try_join_all};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 const GROUP: &str = "kv";
 const VOTERS: &[usize] = &[0, 1, 2];
 const TTL_SECONDS: i64 = 120;
 const REWIND_WINDOW_MS: i64 = 2_500;
 
-// Leave room under the runner's default 10-second node lease. Fail before
-// injection if setup makes the positive readback require a larger step.
+// Keep the backward step within the measured clock profile's lease budget.
 const MAX_REWIND_MS: i64 = 5_500;
 const REARMED: &str = "rearmed";
+
+#[derive(Debug)]
+struct RewindWindowElapsed {
+    expiry_ms: i64,
+    wall_ms: i64,
+}
+
+impl fmt::Display for RewindWindowElapsed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "KV expiry readback has no rewind window before {}: sampled {}",
+            self.expiry_ms, self.wall_ms
+        )
+    }
+}
+
+impl std::error::Error for RewindWindowElapsed {}
+
+fn before_expiry(wall_ms: i64, expiry_ms: i64) -> Result<()> {
+    ensure!(
+        wall_ms < expiry_ms,
+        RewindWindowElapsed { expiry_ms, wall_ms }
+    );
+    Ok(())
+}
 
 fn rewind_offset(offset_ms: i64, expired_at: i64, first_expiry: i64) -> Result<i64> {
     let elapsed = expired_at
         .checked_sub(first_expiry)
         .filter(|elapsed| *elapsed >= 0)
         .context("KV expiry recovery wall clock preceded the first expiry")?;
+    // Late recovery can still leave time to read without exceeding the lease budget.
     let step = elapsed
         .checked_add(REWIND_WINDOW_MS)
-        .context("KV clock rewind overflow")?;
-    ensure!(
-        step <= MAX_REWIND_MS,
-        "KV expiry recovery needs a {step} ms rewind to cover all original TTLs; test budget is {MAX_REWIND_MS} ms"
-    );
+        .context("KV clock rewind overflow")?
+        .min(MAX_REWIND_MS);
+    let rewound = expired_at
+        .checked_sub(step)
+        .context("KV rewound wall clock overflow")?;
+    before_expiry(rewound, first_expiry)
+        .context("KV expiry exhausted the 5500 ms rewind budget")?;
     offset_ms
         .checked_sub(step)
         .context("KV clock offset overflow")
@@ -161,7 +190,7 @@ impl ExpiringKey {
         })?;
         ensure!(
             reply.is_null(),
-            "{} resurrected after the wall-clock rewind: {reply}",
+            "{} returned a value after the wall-clock rewind: {reply}",
             self.key
         );
         Ok(reply)
@@ -256,21 +285,80 @@ pub(super) async fn exercise(
         observe_clock(deployment, successor).await?.wall_ms < first_expiry,
         "TTL elapsed before the idle interval"
     );
-    // Poll only group metadata until autonomous expiry has advanced the same history.
-    let expired_at = tokio::time::timeout(Duration::from_secs(150), async {
+    // Wait without KV requests. Group progress only starts the committed-image
+    // check, since an earlier sweep can leave a later key eligible to reappear.
+    let witness_url = format!("{}/observe-kv-expiry", successor.command);
+    let rewind_limit = first_expiry
+        .checked_add(MAX_REWIND_MS)
+        .context("KV clock rewind limit overflow")?;
+    let committed_expiry = tokio::time::timeout(Duration::from_secs(150), async {
+        let mut last_witness = String::from("no committed-image observation");
         loop {
             let leader = view(deployment, successor.index, GROUP).await?;
             ensure!(
-                leader.term == before.term && leader.history() == before.history(),
+                leader.member == before.member
+                    && leader.term == before.term
+                    && leader.history() == before.history(),
                 "KV group changed during idle expiry"
             );
             let now = observe_clock(deployment, successor).await?.wall_ms;
+            ensure!(
+                now < rewind_limit,
+                "KV expiry witness ran out of the 5500 ms rewind budget; last result: {last_witness}"
+            );
             if now >= idle_until && leader.applied > before.applied {
-                break Ok::<_, anyhow::Error>(now);
+                let budget = u64::try_from(rewind_limit - now)?;
+                let (status, body) = tokio::time::timeout(
+                    Duration::from_millis(budget),
+                    deployment.get(&witness_url),
+                )
+                .await
+                .with_context(|| {
+                    format!("KV committed-image check exhausted the rewind budget; last result: {last_witness}")
+                })??;
+                if status == 200 {
+                    let witness: KvExpiryWitness = serde_json::from_value(body)?;
+                    ensure!(
+                        witness.term == before.term && witness.index > before.applied,
+                        "KV expiry witness returned a different term or older index"
+                    );
+                    let mut expired = true;
+                    for (key, row) in keys.iter().zip(&witness.rows) {
+                        match *row {
+                            KvExpiryRow::Absent => (),
+                            KvExpiryRow::ExpiresAt(at) => {
+                                ensure!(
+                                    (key.expiry_floor_ms..=key.expiry_ceiling_ms).contains(&at),
+                                    "KV witness found a changed expiry for {}",
+                                    key.key
+                                );
+                                expired &= witness.cutoff_ms.is_some_and(|cutoff| cutoff >= at);
+                            }
+                            KvExpiryRow::Permanent => {
+                                anyhow::bail!("KV witness found a missing expiry for {}", key.key)
+                            }
+                        }
+                    }
+                    if expired {
+                        let observed = observe_clock(deployment, successor).await?;
+                        let (namespace, group, incarnation) = leader.history();
+                        break Ok::<_, anyhow::Error>(KvTtlExpiry {
+                            history: format!("{namespace}/{group}/{incarnation}"),
+                            witness,
+                            prior_index: before.applied,
+                            observed_wall_ms: observed.wall_ms,
+                            observed_mono_ms: observed.monotonic_ms,
+                        });
+                    }
+                    last_witness = format!("{witness:?}");
+                } else {
+                    ensure!(status == 503, "KV expiry witness refused: {status} {body}");
+                    last_witness = format!("HTTP {status}: {body}");
+                }
             }
             let remaining = u64::try_from(idle_until - now).unwrap_or(0);
             let delay = if remaining == 0 {
-                250
+                50
             } else {
                 remaining.min(250)
             };
@@ -278,11 +366,11 @@ pub(super) async fn exercise(
         }
     })
     .await
-    .context("KV expiry did not advance the group while idle")??;
+    .context("KV expiry did not cover the original keys while idle")??;
     faults.physical("timer-recovered", &[successor]);
 
     // Read before the old TTL can filter anything. A stored row would reappear.
-    let rewind_ms = rewind_offset(200, expired_at, first_expiry)?;
+    let rewind_ms = rewind_offset(200, committed_expiry.observed_wall_ms, first_expiry)?;
     shift_voter_clocks(
         deployment,
         &mut lab,
@@ -293,24 +381,37 @@ pub(super) async fn exercise(
     .await?;
     // One pair of samples bounds all of the concurrent public requests.
     let before_read = observe_clock(deployment, successor).await?;
-    ensure!(
-        before_read.wall_ms < first_expiry,
-        "clock installation missed the rewind window: before={} earliest_expiry={first_expiry}",
-        before_read.wall_ms
-    );
-    let absent = try_join_all(
+    before_expiry(before_read.wall_ms, first_expiry)
+        .context("clock installation missed the rewind window")?;
+    // Join every public read even if one path fails. A fast value or refusal
+    // must not cancel a sibling's independent observation of the same rewind.
+    let absent = join_all(
         keys.iter()
             .map(|key| key.read_expired(deployment, successor)),
     )
-    .await?;
+    .await;
     let after_read = observe_clock(deployment, successor).await?;
+    let failures: Vec<_> = absent
+        .iter()
+        .filter_map(|reply| reply.as_ref().err())
+        .map(|error| format!("{error:#}"))
+        .collect();
     ensure!(
-        after_read.wall_ms < first_expiry,
-        "absent readbacks missed the rewind window: before={} after={} earliest_expiry={first_expiry}",
+        failures.is_empty(),
+        "KV absence readbacks in wall interval [{}, {}] before expiry {} failed:\n{}",
         before_read.wall_ms,
-        after_read.wall_ms
+        after_read.wall_ms,
+        first_expiry,
+        failures.join("\n"),
     );
+    before_expiry(after_read.wall_ms, first_expiry).with_context(|| {
+        format!(
+            "absent readbacks missed the rewind window starting at {}",
+            before_read.wall_ms
+        )
+    })?;
     for (key, reply) in keys.iter().zip(absent) {
+        let reply = reply?;
         faults.kv_ttl(
             key.path,
             "kv-ttl-absent",
@@ -323,6 +424,7 @@ pub(super) async fn exercise(
                 mono_after_ms: after_read.monotonic_ms,
                 old_expiry_floor_ms: key.expiry_floor_ms,
                 new_expiry_floor_ms: None,
+                committed_expiry: Some(committed_expiry.clone()),
             },
         );
         let absent = outcome(OutcomeKind::Observed, &Value::Null, &Value::Null)?;
@@ -413,6 +515,7 @@ pub(super) async fn exercise(
                 mono_after_ms: readback.monotonic_ms,
                 old_expiry_floor_ms,
                 new_expiry_floor_ms: Some(key.expiry_floor_ms),
+                committed_expiry: None,
             },
         );
         records
@@ -433,8 +536,8 @@ pub(super) async fn exercise(
 fn rewind_covers_original_ttls_within_the_test_budget() -> Result<()> {
     let first_expiry = 120_000;
     let offset = 200;
-    let allowed_elapsed = MAX_REWIND_MS - REWIND_WINDOW_MS;
-    for elapsed in [0, 1_000, allowed_elapsed] {
+    let target_elapsed = MAX_REWIND_MS - REWIND_WINDOW_MS;
+    for elapsed in [0, 1_000, target_elapsed] {
         let recovered_at = first_expiry + elapsed;
         let rewind = rewind_offset(offset, recovered_at, first_expiry)?;
         assert_eq!(
@@ -442,7 +545,15 @@ fn rewind_covers_original_ttls_within_the_test_budget() -> Result<()> {
             first_expiry - REWIND_WINDOW_MS
         );
     }
+    // Recovered 3064 ms after the first expiration in the extent/S3 run.
+    // This gives 2436 ms before mailbox and read costs inside the 5500 ms step.
+    let rewind = rewind_offset(offset, first_expiry + 3_064, first_expiry)?;
+    assert_eq!(rewind, -5_300);
+    assert_eq!(first_expiry + 3_064 + rewind - offset, first_expiry - 2_436);
     assert!(rewind_offset(offset, first_expiry - 1, first_expiry).is_err());
-    assert!(rewind_offset(offset, first_expiry + allowed_elapsed + 1, first_expiry).is_err());
+    assert!(rewind_offset(offset, first_expiry + MAX_REWIND_MS - 1, first_expiry).is_ok());
+    let expired = rewind_offset(offset, first_expiry + MAX_REWIND_MS, first_expiry).unwrap_err();
+    assert!(expired.downcast_ref::<RewindWindowElapsed>().is_some());
+    assert!(before_expiry(first_expiry, first_expiry).is_err());
     Ok(())
 }

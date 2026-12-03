@@ -7,6 +7,7 @@ use rusqlite::types::Value;
 
 fn scan_operation(operation: Value) -> Result<()> {
     let database = rusqlite::Connection::open_in_memory()?;
+    source_receipt_bank::install(&database)?;
     database.execute_batch(
         "CREATE TABLE __sys_raft_clients(client_id BLOB, last_sequence BLOB);
          CREATE TABLE __sys_raft_receipts(client_id BLOB, sequence BLOB, operation);",
@@ -34,7 +35,7 @@ fn scan_operation(operation: Value) -> Result<()> {
         &RaftClass::new("Counter", 1, [4; 32])?,
         1,
         true,
-        false,
+        RecoveryScanPreference::PreviousOperation,
         memory.acquire(64 * 1024).unwrap(),
     );
     match result {
@@ -204,14 +205,18 @@ fn due_invocation_needs_no_system_command_sequence() -> Result<()> {
         .initializer([2; 32], |_, _| Ok(()))?
         .json_cell_rpc("Run", [3; 32])?;
     let memory = Budget::new(64 * 1024, 1);
-    for prefer_invocation in [false, true] {
+    for preference in [
+        RecoveryScanPreference::PreviousOperation,
+        RecoveryScanPreference::Invocation,
+        RecoveryScanPreference::Binding,
+    ] {
         let scan = scan_connection_fair(
             &database,
             &scope,
             &class,
             1000,
             true,
-            prefer_invocation,
+            preference,
             memory.acquire(64 * 1024).unwrap(),
         )?;
         let Some(DueEffect::Invocation(staged)) = scan.due else {
@@ -220,6 +225,26 @@ fn due_invocation_needs_no_system_command_sequence() -> Result<()> {
         assert!(scan.next.is_none());
         assert_eq!(staged.original().id, parent.id);
         assert_eq!(staged.original().durability, Durability::S3);
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_preference_rotates_even_without_a_new_system_receipt() -> Result<()> {
+    let mut preference = RecoveryScanPreference::default();
+    for expected in [
+        None,
+        Some("invocation"),
+        Some("binding"),
+        None,
+        Some("invocation"),
+        Some("binding"),
+    ] {
+        assert_eq!(
+            preference.first_due(|| Ok(Some("invocation")), || Ok(Some("binding")))?,
+            expected
+        );
+        preference = preference.next();
     }
     Ok(())
 }

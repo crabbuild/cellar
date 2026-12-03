@@ -80,7 +80,17 @@ command printed a marker for each of them.
 In native feature modes, the application compiles into its own daemon, so the
 application and voter roles name one executable. Python and JavaScript modes
 separate them: there, the application is the package that the native voter
-loads.
+loads. Assembly pairs each passing context with the staged roles for its
+feature and rechecks the executable and package digests. For cell storage,
+the verifier checks the Node source package, V8 bundle and build inputs, or
+CPython source and runtime inventory against the report's verified inputs.
+The packaged single-group storage probes remain diagnostics.
+
+The guest images copy the native CLI and test executable from the shared
+build stage. Each runtime builds its own voter and package. Build stages
+hold the shared target cache through source timestamp updates, Cargo and
+artifact copying. The native stage streams build output and records the
+test executable path for packaging.
 
 The representative application is a new example, `examples/primitive-coverage/`.
 It is an ordinary native daemon that uses the normal SDK registration, and it
@@ -688,6 +698,15 @@ resumed writer's confirmed dependency. Compare the final command result with
 archive publication to identify a remaining proof wait. Keep the original
 stateless request deadline and durable pin protocol.
 
+For a canonical SDK SQL or KV request that fails after retained restart, add
+`cellar::primitive::sdk_binding=debug` to `--voter-log`. Find the request's
+command ID in the originating voter's `dispatch` event and correlate its
+operation and body digest across the voter logs. Trace one request at a time
+when identical bodies are possible. `callback_entered` places
+the request at the probe binding. `callback_finished` records whether the
+binding returned successfully. A successful callback followed by a failed
+`dispatch_finished` places the remaining wait after the binding returned.
+
 The local managed extent/Quorum SQL retry run reached the case without voter
 restarts. The independent state read caught that the lost SDK HTTP 200 had
 recorded a typed SQL refusal. The voter now returns HTTP 422 with the original
@@ -802,16 +821,41 @@ with one confirmation in the runner journal. The verifier checks continuity
 from each voter's previous offset and refuses unobserved offsets in the journal.
 It rejects an absent read after the original expiry, a
 rearmed read before the old expiry or after the new one, and a deadline that
-differs from the public list result. The expanded clock run still needs
-constrained Docker and RustFS results.
+differs from the public list result. At `3fbadecee`, the coordinated clock
+run passed SDK, native and Axum on Docker and RustFS in managed materialized
+Quorum with one occupied cell per group. Managed extent S3 reached the
+rearm after the rewind and its absent readbacks, then a native readback
+returned an ambiguous deadline refusal before the second clock step. The
+partial report cites the three passing materialized cells. The wider clock
+matrix remains due.
+
+The retained extent S3 logs show a nearby immutable KV read finishing in
+39 ms and the failing request carrying a command sequence. They lack a
+method identifier for the failed request. The driver now identifies get and
+list failures separately. A bounded stateless list can use the same
+linearizable read path as get. It uses the current leader's list limits and
+clock, the retained expiry cutoff, and the same prefix and cursor rules as
+the command. It requires archive coverage at S3. The command path still
+serves cold schema and pages that exceed the read result reservation. The
+two focused hosted RF3 tests passed at `b8f0e90a9` with the development
+store. Pagination preserved prefix, cursor and metadata without advancing
+the Raft group. Get and list refused independently during missing archive
+coverage and lost quorum. The extent S3 clock rerun remains due.
+
+The traced extent S3 repeat at `a3f603f2b` stopped at the earlier absent
+readbacks. The coordinated rewind left 570 ms before the first original
+expiry. The public readbacks returned absence in 793 ms, and the final
+sample was 223 ms beyond that expiry. The original rewind bound refused the
+evidence before rearm. A repeat at `b8f0e90a9` is queued with the bounded list
+change and the same clock bounds.
 
 The positive TTL drill runs the three setup writes, absent readbacks and
 rearm writes concurrently within their respective phases. The original
 owner's post-commit clock and the public list's rounded expiration both bound
 the wait for idle expiry. The successor samples its wall and monotonic clocks
-before and after the entire batch of concurrent absent readbacks. For the rewind it
-targets 2,500 ms before the earliest recorded original deadline. If expiry
-recovery arrives too late and would require a step greater than 5,500 ms,
+before and after the entire batch of concurrent absent readbacks. The rewind
+targets 2,500 ms before the earliest recorded original deadline and caps the
+step at 5,500 ms. If the capped step would leave no time before that deadline,
 the test refuses before changing those clocks. The runner keeps the production
 node lease configuration and the original request and enrollment deadlines.
 The readback still has to finish before the captured expiry. A separate

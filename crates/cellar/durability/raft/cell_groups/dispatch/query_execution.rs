@@ -186,8 +186,10 @@ impl CellQueryExecution {
     ) -> Result<CellQueryResponse, CellDispatchError> {
         let cell = &attempt.request().cell;
         let schema = self.dispatcher.class.schema_digest();
-        let kv_inline_read = self.dispatcher.class.kv_inline_read_contract().as_ref()
-            == Some(&self.request.contract);
+        let kv_inline_read = self
+            .dispatcher
+            .class
+            .is_kv_inline_read_contract(&self.request.contract);
         let trace_kv_stage = |phase| {
             if kv_inline_read {
                 tracing::debug!(
@@ -236,13 +238,15 @@ impl CellQueryExecution {
                 .await
                 .map_err(CellDispatchError::Runtime)?;
         }
-        // Queue metadata uses the leader's retention policy, just
-        // like its mutating RPCs. A follower's node-local limits may differ.
-        // This role check does not replace the fresh quorum authority below.
-        let queue_term = if matches!(
+        // Queue metadata and KV lists use the leader's local policy, as
+        // their commands do. A list also samples expiry on that leader.
+        // Fresh quorum authority is still required below.
+        let requires_leader_policy = matches!(
             self.admission,
             QueryAdmission::QueueOperator(_) | QueryAdmission::QueueMetrics(_)
-        ) {
+        ) || (kv_inline_read
+            && self.request.contract.operation == crate::application::kv::read::LIST_OPERATION);
+        let policy_term = if requires_leader_policy {
             let observation = runtime
                 .observe(attempt.route().history)
                 .await
@@ -325,7 +329,7 @@ impl CellQueryExecution {
                 Ok(selected) => break selected,
             }
         };
-        if let Some(term) = queue_term {
+        if let Some(term) = policy_term {
             let observation = runtime
                 .observe(attempt.route().history)
                 .await

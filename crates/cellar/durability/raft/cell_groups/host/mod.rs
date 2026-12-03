@@ -389,6 +389,14 @@ pub struct CellGroupCellHandle {
 }
 
 impl CellGroupCellHandle {
+    pub(crate) fn kv_expiry_witness_options(&self) -> Result<CellSqlOptions, CellDispatchError> {
+        self.host.check_open()?;
+        if self.binding.class.name() != crate::deploy::KV_CLASS {
+            return Err(CellDispatchError::Invalid("KV expiry witness class"));
+        }
+        self.binding.options(&self.history)
+    }
+
     pub(crate) fn definition_digest(&self) -> [u8; 32] {
         self.binding.class.definition_digest()
     }

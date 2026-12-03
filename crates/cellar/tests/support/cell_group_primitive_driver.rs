@@ -290,26 +290,34 @@ impl Deployment {
         let cells = self.configuration.occupancy;
         ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
         for cell in 0..cells {
-            let mut enrolled = false;
-            for attempt in 0..30 {
-                let slot = &self.slots[attempt % 3];
-                let response = self
-                    .client
-                    .post(format!("{}/enroll/p{cell}", slot.command))
-                    .bearer_auth(&self.token)
-                    .header("x-creation-id", hex::encode([0x30 + cell as u8; 16]))
-                    .header("x-command-timeout-ms", timeout.as_millis().to_string())
-                    .send()
-                    .await?;
-                if response.status() == 200 {
-                    enrolled = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            ensure!(enrolled, "probe cell p{cell} did not enroll");
+            self.enroll_probe(&format!("p{cell}"), 0x30 + cell as u8, timeout)
+                .await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn enroll_probe(
+        &self,
+        name: &str,
+        creation: u8,
+        timeout: Duration,
+    ) -> Result<()> {
+        for attempt in 0..30 {
+            let slot = &self.slots[attempt % 3];
+            let response = self
+                .client
+                .post(format!("{}/enroll/{name}", slot.command))
+                .bearer_auth(&self.token)
+                .header("x-creation-id", hex::encode([creation; 16]))
+                .header("x-command-timeout-ms", timeout.as_millis().to_string())
+                .send()
+                .await?;
+            if response.status() == 200 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        anyhow::bail!("probe cell {name} did not enroll");
     }
 
     pub(super) async fn open(
@@ -714,8 +722,16 @@ fn settled(
 }
 
 /// Run one case over its family drivers.
-pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Result<()> {
-    let Some(mut execution) = evidence::Execution::from_env(case)? else {
+pub async fn run_case(case: &str, drivers: Vec<Box<dyn FamilyDriver>>) -> Result<()> {
+    run_execution(case, drivers, evidence::Execution::from_env(case)?).await
+}
+
+pub(super) async fn run_execution(
+    case: &str,
+    mut drivers: Vec<Box<dyn FamilyDriver>>,
+    execution: Option<evidence::Execution>,
+) -> Result<()> {
+    let Some(mut execution) = execution else {
         // Not evidence: no marker is printed.
         for driver in &drivers {
             check_coverage(driver.as_ref())?;

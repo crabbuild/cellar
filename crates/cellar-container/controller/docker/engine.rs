@@ -4,7 +4,7 @@
 use super::{
     journal, network, relay,
     session::{self, Reservation},
-    upgrade, DockerBackend, DockerOptions, Reply, Request,
+    upgrade, DockerBackend, DockerOptions, FencePurpose, Reply, Request,
 };
 use crate::Operation;
 use anyhow::{ensure, Context as _, Result};
@@ -359,11 +359,12 @@ impl Engine {
         super::validate_parameters(Operation::parse(&request.operation)?, &request.input)
     }
 
-    pub async fn resume_scaffold(
+    pub(super) async fn resume_scaffold(
         &self,
         backend: &DockerBackend,
         claim: &ExecutionClaim,
         preserve_running: bool,
+        purpose: FencePurpose,
     ) -> Result<()> {
         let record = &claim.checkpoint().record;
         if record.resource_id.is_none()
@@ -391,6 +392,12 @@ impl Engine {
             );
             Ok(())
         })?;
+        // Preserve the verified resource and volume after reopen without
+        // restarting its stopped scaffold or opening its network. An actual
+        // successor activation may start the fixed scaffold.
+        if !running && matches!(purpose, FencePurpose::Restore) {
+            return Ok(());
+        }
         if self.options.outbound.is_some() {
             self.resume_network(claim, &id, &state, running).await?;
         }
@@ -997,7 +1004,7 @@ impl Engine {
             let mut token = [0; 32];
             rng.fill_bytes(&mut token);
             head["lease_token"] = json!(super::hex(&token));
-            session::Custody::leased(token, session::LEASE_MS)
+            session::Custody::leased(token)
         } else {
             session::Custody::InvocationRelay(deadline)
         };

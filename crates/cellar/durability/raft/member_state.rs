@@ -327,19 +327,9 @@ impl GroupMembership {
         history: &cellar_logic::cell_group::GroupHistory,
     ) -> Result<bool, LogError> {
         let intent = self.intent(change)?;
-        // Static whole-group repair only admits and aborts a nonvoting learner.
-        // The committed entry replays without its live owner admission fence.
-        let unmanaged_repair = if self.fleet.is_none() {
-            match intent.repair {
-                Some(RepairIntent::Start { .. } | RepairIntent::Abort { .. }) => true,
-                Some(RepairIntent::Promote { .. } | RepairIntent::Finish { .. }) => {
-                    return Err(invalid());
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
+        // Committed static repair entries replay without a live owner fence.
+        // The owner independently requires that fence before local admission.
+        let unmanaged_repair = self.fleet.is_none() && intent.repair.is_some();
         self.admit_scoped(change, conf, history)?;
         Ok(unmanaged_repair)
     }

@@ -3,7 +3,7 @@
 //! The private client manifest for the external Docker fixture.
 
 use cellar::sdk::containers::{BackendIdentity, ExecutionControllerLimits};
-use cellar_container::controller::remote::RemoteOptions;
+use cellar_container::controller::{docker::DockerOptions, remote::RemoteOptions};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
@@ -24,6 +24,8 @@ pub struct ControllerEndpoint {
     pub server_pin: [u8; 32],
     pub client_certificate: Vec<u8>,
     pub client_key: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<DockerOptions>,
 }
 
 pub fn transport_options(address: SocketAddr) -> RemoteOptions {

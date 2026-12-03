@@ -28,10 +28,20 @@ mod dispatch_reply;
 mod acceptance;
 #[path = "support/cell_group_primitive_evidence.rs"]
 mod evidence;
+#[path = "support/cell_group_primitive_binding_capacity.rs"]
+mod primitive_binding_capacity;
 #[path = "support/cell_group_primitive_docker_lab.rs"]
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
 mod primitive_driver;
+#[path = "support/cell_group_primitive_guest_named.rs"]
+mod primitive_guest_named;
+#[path = "support/cell_group_primitive_guest_sql.rs"]
+mod primitive_guest_sql;
+#[path = "support/cell_group_primitive_guest_sql_child.rs"]
+mod primitive_guest_sql_child;
+#[path = "support/cell_group_primitive_guest_storage.rs"]
+mod primitive_guest_storage;
 #[path = "support/cell_group_primitive_kv.rs"]
 mod primitive_kv;
 #[path = "support/cell_group_primitive_kv_identity.rs"]
@@ -398,16 +408,55 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
 /// Without a plan it checks every delivered driver's inventory coverage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_sql_sessions_kv_ttl_and_revision_conditions() -> Result<()> {
-    primitive_driver::run_case(
-        "primitives_sql_sessions_kv_ttl_and_revision_conditions",
+    let case = "primitives_sql_sessions_kv_ttl_and_revision_conditions";
+    let execution = match evidence::Execution::from_env(case)? {
+        Some(execution) if primitive_guest_sql::targets(&execution) => {
+            return primitive_guest_sql::run_acceptance(execution).await;
+        }
+        execution => execution,
+    };
+    primitive_driver::run_execution(
+        case,
         vec![
             Box::new(primitive_sql::SqlBinding::default()),
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_kv_operator::KvOperator::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
         ],
+        execution,
     )
     .await
+}
+
+/// Guest storage retry through packaged V8 and CPython voters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primitives_storage_sql_kv_atomicity() -> Result<()> {
+    primitive_guest_storage::run().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primitive_guest_sql_binding_probe() -> Result<()> {
+    primitive_guest_sql::run().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primitive_guest_sql_child_reply_probe() -> Result<()> {
+    primitive_guest_sql::run_child_reply().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primitive_guest_named_retry_probe() -> Result<()> {
+    primitive_guest_named::run().await
+}
+
+/// Named guest fetch retries through the inventory's HTTP and RPC case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primitives_http_rpc_and_cross_cell_effects() -> Result<()> {
+    let case = "primitives_http_rpc_and_cross_cell_effects";
+    if let Some(execution) = evidence::Execution::from_env(case)? {
+        primitive_guest_named::run_acceptance(execution).await?;
+    }
+    Ok(())
 }
 
 /// CG-17 case 4's Queue retry execution through all three public producer paths.
@@ -452,6 +501,24 @@ async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitive_kv_public_binding_probe() -> Result<()> {
     primitive_kv::probe("primitive_kv_public_binding_probe").await
+}
+
+/// Development-only capacity probe using the runner's separate voters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_binding_capacity_leader_probe() -> Result<()> {
+    primitive_binding_capacity::run(primitive_binding_capacity::OwnerLoss::SameGroup).await
+}
+
+/// Kill the source leader while the full target runs under a separate leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_binding_capacity_forwarded_source_probe() -> Result<()> {
+    primitive_binding_capacity::run(primitive_binding_capacity::OwnerLoss::Source).await
+}
+
+/// Kill the full target's leader while the original source leader survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_binding_capacity_forwarded_target_probe() -> Result<()> {
+    primitive_binding_capacity::run(primitive_binding_capacity::OwnerLoss::Target).await
 }
 
 /// Develop the leader slice through minority refusal and follower catch-up.
@@ -719,6 +786,42 @@ async fn rustfs_s3_settles_binding_at_receipt_and_client_capacity() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_quorum_settles_binding_at_full_image() -> Result<()> {
+    binding_recovery::qualify_at_full_image_on_rustfs(Durability::Quorum).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_s3_settles_binding_at_full_image() -> Result<()> {
+    binding_recovery::qualify_at_full_image_on_rustfs(Durability::S3).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_quorum_settles_full_image_binding_after_leader_stop() -> Result<()> {
+    binding_recovery::qualify_full_image_after_leader_stop(Durability::Quorum).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_s3_settles_full_image_binding_after_leader_stop() -> Result<()> {
+    binding_recovery::qualify_full_image_after_leader_stop(Durability::S3).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_s3_target_settles_full_image_binding_after_leader_stop() -> Result<()> {
+    binding_recovery::qualify_s3_target_full_image_after_leader_stop(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_extent_s3_target_settles_full_image_binding_after_leader_stop() -> Result<()> {
+    binding_recovery::qualify_s3_target_full_image_after_leader_stop(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_extent_binding_recovers_without_host_restart() -> Result<()> {
     live_binding_recovery::qualify(true, false, live_binding_recovery::Cut::Checkpoint).await
 }
@@ -945,6 +1048,24 @@ mod rpc_progress;
 
 #[path = "support/cell_group_checkpoint_admission.rs"]
 mod checkpoint_admission;
+
+#[path = "support/cell_group_capture_ceiling.rs"]
+mod capture_ceiling;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_capture_ceiling_preserves_the_original_checkpoint() -> Result<()> {
+    capture_ceiling::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extent_wal_capture_ceiling_preserves_the_original_checkpoint() -> Result<()> {
+    capture_ceiling::qualify(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dependent_wal_capture_ceiling_preserves_the_original_child() -> Result<()> {
+    capture_ceiling::qualify_binding().await
+}
 
 #[path = "support/cell_group_s3_foreground.rs"]
 mod s3_foreground;
@@ -1278,6 +1399,28 @@ async fn trace_event_stream_target_publication() -> Result<()> {
         .try_init()
         .map_err(|error| anyhow::anyhow!("trace subscriber: {error}"))?;
     Box::pin(events::qualify(false)).await
+}
+
+fn trace_event_stream_activation_phases() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter("cellar::raft::sql_ingress=debug,cellar::raft::enrollment=debug,cellar::raft::enrollment_timing=trace,cellar::raft::name_discovery=debug,cellar::raft::startup_election=debug,cellar::raft::execution_readiness=debug,cellar::raft::checkpoint=debug,cellar::raft::resource_read=debug,cellar::raft::group_archive=debug")
+        .with_test_writer()
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("trace subscriber: {error}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic: cold materialized Quorum EventStream activation only"]
+async fn trace_cold_event_stream_quorum_activation() -> Result<()> {
+    trace_event_stream_activation_phases()?;
+    Box::pin(events::trace_cold_activation()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic: cold materialized EventStream activation with S3 targets on owned RustFS"]
+async fn trace_cold_event_stream_s3_activation() -> Result<()> {
+    trace_event_stream_activation_phases()?;
+    Box::pin(event_streams::trace_cold_s3_activation()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

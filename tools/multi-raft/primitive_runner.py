@@ -35,7 +35,7 @@ import time
 
 import primitive_coverage as coverage
 from primitive_docker import (
-    GUEST_FEATURES, Colima, Docker, allocate_guest_run, preflight, read_python_package,
+    GUEST_FEATURES, LABEL, Colima, Docker, allocate_guest_run, preflight, read_python_package,
     read_v8_package, stage_image,
 )
 from primitive_lab import Development, RunnerError, redact, require, write_json
@@ -49,14 +49,37 @@ V8_STORAGE_PROBE = "primitive_v8_storage_probe"
 PYTHON_STORAGE_PROBE = "primitive_python_storage_probe"
 STORAGE_PROBES = {"Node": NODE_STORAGE_PROBE, "V8": V8_STORAGE_PROBE, "CPython": PYTHON_STORAGE_PROBE}
 STORAGE_OPTIONS = {"node-storage": "Node", "v8-storage": "V8", "python-storage": "CPython"}
+GUEST_SQL_PROBE = "primitive_guest_sql_binding_probe"
+GUEST_SQL_CHILD_REPLY_PROBE = "primitive_guest_sql_child_reply_probe"
+GUEST_SQL_PROBES = (GUEST_SQL_PROBE, GUEST_SQL_CHILD_REPLY_PROBE)
+GUEST_SQL_CHILD_REPLY_OPTION = "guest-sql-child-reply"
+GUEST_SQL_OPTIONS = {"node-sql-binding": "Node", "v8-sql-binding": "V8", "python-sql-binding": "CPython"}
+GUEST_NAMED_PROBE = "primitive_guest_named_retry_probe"
+GUEST_NAMED_OPTION = "guest-named-retry"
+GUEST_RUNTIME_OPTIONS = (GUEST_SQL_CHILD_REPLY_OPTION, GUEST_NAMED_OPTION)
+BINDING_PROBES = (*GUEST_SQL_PROBES, GUEST_NAMED_PROBE)
 SQL_MINORITY_PROBE = "primitive_sql_leader_minority_probe"
+BINDING_CAPACITY_PROBE = "primitive_binding_capacity_leader_probe"
+BINDING_CAPACITY_FORWARD_SOURCE = "primitive_binding_capacity_forwarded_source_probe"
+BINDING_CAPACITY_FORWARD_TARGET = "primitive_binding_capacity_forwarded_target_probe"
+BINDING_CAPACITY_OPTIONS = {
+    "binding-capacity": BINDING_CAPACITY_PROBE,
+    "binding-capacity-forwarded-source": BINDING_CAPACITY_FORWARD_SOURCE,
+    "binding-capacity-forwarded-target": BINDING_CAPACITY_FORWARD_TARGET,
+}
+BINDING_CAPACITY_FORWARD_KILLS = {BINDING_CAPACITY_FORWARD_SOURCE: 2, BINDING_CAPACITY_FORWARD_TARGET: 1}
 SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
     KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
     **{case: f"{runtime} storage checked writes, independent cells and original results across voters"
        for runtime, case in STORAGE_PROBES.items()},
+    GUEST_SQL_PROBE: "guest SQL binding probe checked lost reply, keyed replay, exact child receipt, and distinct RF3 groups",
+    GUEST_SQL_CHILD_REPLY_PROBE: "guest SQL child reply probe recovered the exact committed result",
+    GUEST_NAMED_PROBE: "guest named retry probe checked exact buffered and streamed child receipts",
     SQL_MINORITY_PROBE: "SQL probe observed minority refusal on all paths and recovered the original state after catch-up",
     SQL_REPLACEMENT_PROBE: "managed SQL replacement preserved both groups and their original state",
+    **dict.fromkeys(BINDING_CAPACITY_OPTIONS.values(),
+                    "original dependent receipts settled after an RF3 process kill at all target limits"),
 }
 # Process slots and initial voters per scenario. A standby has an observed
 # container identity before the test starts its daemon.
@@ -169,6 +192,17 @@ def voter_deployment(planned):
         deployment["target"] = "queue"
     if planned["scenario"] == "clock":
         deployment["clock_control"] = True
+    if planned.get("guest_storage_retry"):
+        deployment["guest_storage_retry"] = True
+    if planned.get("case") in GUEST_SQL_PROBES or planned.get("guest_sql_retry"):
+        deployment["guest_sql_binding"] = True
+    if planned.get("case") == GUEST_NAMED_PROBE or planned.get("guest_named_retry"):
+        deployment["guest_named_binding"] = True
+    case = planned.get("case")
+    if case in BINDING_CAPACITY_OPTIONS.values():
+        deployment.update(binding_capacity=True, physical_controls=True)
+        if case in BINDING_CAPACITY_FORWARD_KILLS:
+            deployment["binding_capacity_forwarded"] = True
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
     if queue_retry:
         deployment["physical_controls"] = True
@@ -184,15 +218,89 @@ def kv_probe(execution):
     return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
 
 
-def storage_probe(execution, runtime="Node"):
+def is_storage_retry(execution, runtime):
     deployment = execution["deployment"]
     entry = coverage.PYTHON_STORAGE_ENTRY if runtime == "CPython" else coverage.NODE_STORAGE_ENTRY
-    require(execution["entry"] == entry and execution["scenario"] == "retry"
-            and deployment["feature"] == GUEST_FEATURES[runtime] and deployment["namespace"] == "unmanaged"
-            and deployment["image"] == "materialized" and deployment["minimum"] == "quorum"
-            and deployment["occupancy"] == 1,
+    return (execution["entry"] == entry and execution["scenario"] == "retry"
+            and deployment["feature"] == GUEST_FEATURES[runtime])
+
+
+def storage_probe(execution, runtime="Node"):
+    deployment = execution["deployment"]
+    require(is_storage_retry(execution, runtime) and deployment["namespace"] == "unmanaged"
+            and deployment["minimum"] == "quorum"
+            and deployment["image"] == "materialized" and deployment["occupancy"] == 1,
             f"The {runtime} storage probe needs the unmanaged materialized Quorum storage retry deployment")
     return {**execution, "case": STORAGE_PROBES[runtime], "diagnostic": True}
+
+
+def guest_storage_retry(execution, runtime="V8"):
+    require(runtime in GUEST_FEATURES, "Unknown guest storage retry runtime")
+    require(execution["case"] == "primitives_storage_sql_kv_atomicity"
+            and len(execution["cells"]) == 1 and execution["cells"][0]["configuration"]["path"] == "sdk",
+            f"The {runtime} storage retry driver requires the exact SDK storage cell")
+    deployment = execution["deployment"]
+    quorum = (deployment["minimum"] == "quorum" and deployment["image"] in {"materialized", "extents"}
+              and deployment["occupancy"] in {1, 2})
+    configuration = execution["cells"][0]["configuration"]
+    s3 = coverage.guest_archive_retry_profile(execution["entry"], execution["scenario"], configuration)
+    namespace = deployment["namespace"]
+    require(is_storage_retry(execution, runtime) and namespace in {"managed", "unmanaged"} and (quorum or s3)
+            and all(deployment[key] == configuration[key] for key in SHARED),
+            f"The {runtime} storage retry driver needs a managed or unmanaged Quorum or S3 deployment "
+            "with one or two cells per group")
+    return {**execution, "guest_storage_retry": runtime}
+
+
+def require_guest_sql_retry_profile(execution, runtime, *, diagnostic=False):
+    require(runtime in GUEST_FEATURES, "Unknown guest SQL retry runtime")
+    feature = GUEST_FEATURES[runtime]
+    entry, cells, deployment = execution["entry"], execution["cells"], execution["deployment"]
+    require(execution["case"] == "primitives_sql_sessions_kv_ttl_and_revision_conditions"
+            and deployment["feature"] == feature and len(cells) == 1
+            and coverage.guest_sql_child_retry_profile(entry, execution["scenario"], cells[0]["configuration"])
+            and coverage.same_config(deployment, {key: cells[0]["configuration"][key] for key in SHARED})
+            and (not diagnostic or (deployment["namespace"] == "unmanaged" and deployment["minimum"] == "quorum"
+                                    and deployment["image"] == "materialized" and deployment["occupancy"] == 1)),
+            f"The {runtime} SQL probe needs the exact unmanaged materialized Quorum SQL retry cell"
+            if diagnostic else f"The {runtime} SQL retry driver needs a managed or unmanaged Quorum or S3 SDK SQL-binding retry cell")
+
+
+def guest_sql_probe(execution, runtime, *, child_reply=False):
+    require_guest_sql_retry_profile(execution, runtime, diagnostic=True)
+    case = GUEST_SQL_CHILD_REPLY_PROBE if child_reply else GUEST_SQL_PROBE
+    return {**execution, "case": case, "diagnostic": True}
+
+
+def guest_sql_retry(execution, runtime):
+    require_guest_sql_retry_profile(execution, runtime)
+    return {**execution, "guest_sql_retry": runtime}
+
+
+def guest_named_probe(execution, runtime):
+    feature = GUEST_FEATURES[runtime]
+    deployment = execution["deployment"]
+    require(execution["entry"] == f"{feature}-named-cell-bindings" and execution["scenario"] == "retry"
+            and execution["case"] == "primitives_http_rpc_and_cross_cell_effects"
+            and deployment["backend"] == "cell-group-raft" and deployment["feature"] == feature
+            and deployment["namespace"] in {"managed", "unmanaged"}
+            and deployment["image"] in {"materialized", "extents"}
+            and deployment["minimum"] in {"quorum", "s3"} and deployment["occupancy"] in {1, 2}
+            and deployment["provider"] == "none" and len(execution["cells"]) == 1
+            and coverage.same_config(execution["cells"][0]["configuration"], {**deployment, "path": "sdk"}),
+            f"The {runtime} named retry probe needs the exact SDK named-cell retry cell")
+    return {**execution, "case": GUEST_NAMED_PROBE, "diagnostic": True}
+
+
+def guest_named_retry(execution, runtime):
+    require(runtime in GUEST_FEATURES, "Unknown guest named retry runtime")
+    entry, cells, deployment = execution["entry"], execution["cells"], execution["deployment"]
+    require(execution["case"] == "primitives_http_rpc_and_cross_cell_effects"
+            and deployment["feature"] == GUEST_FEATURES[runtime] and len(cells) == 1
+            and coverage.guest_named_child_retry_profile(entry, execution["scenario"], cells[0]["configuration"])
+            and coverage.same_config(deployment, {key: cells[0]["configuration"][key] for key in SHARED}),
+            f"The {runtime} named retry driver needs a managed or unmanaged Quorum or S3 SDK named-cell retry cell")
+    return {**execution, "guest_named_retry": runtime}
 
 
 def sql_probe(execution, replace):
@@ -204,10 +312,20 @@ def sql_probe(execution, replace):
     return {**execution, "case": case, "diagnostic": True}
 
 
+def binding_capacity_probe(execution, option="binding-capacity"):
+    require((execution["entry"], execution["scenario"]) == ("sql-binding", "leader"),
+            "The dependent capacity probe needs a SQL leader deployment")
+    deployment = execution["deployment"]
+    require((deployment["namespace"], deployment["feature"], deployment["image"],
+             deployment["minimum"], deployment["occupancy"]) == ("managed", "native", "materialized", "quorum", 2),
+            "The dependent capacity probe requires managed native materialized Quorum occupancy two")
+    return {**execution, "case": BINDING_CAPACITY_OPTIONS[option], "diagnostic": True}
+
+
 def execution_slots(planned):
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     slots, initial = SLOTS[planned["scenario"]]
-    if planned.get("diagnostic") and planned["case"] == SQL_MINORITY_PROBE:
+    if planned.get("diagnostic") and planned["case"] in (SQL_MINORITY_PROBE, *BINDING_CAPACITY_OPTIONS.values()):
         return initial, initial
     managed_leader = (planned["scenario"] == "leader"
                       and planned["deployment"]["namespace"] == "managed"
@@ -354,6 +472,23 @@ def stage_python_guest(lab, image, report, revision, manifest):
     return stage_guest_package(report, revision, package, feature="python", runtime="cpython", provenance=provenance)
 
 
+def stage_verified_guest(lab, image, report, revision, manifest, runtime):
+    """Stage the source-bound application and return its verified mount files."""
+    if runtime == "V8":
+        guest = stage_v8_guest(lab, image, report, revision, manifest)
+        verify = coverage.verify_v8_storage
+    elif runtime == "CPython":
+        guest = stage_python_guest(lab, image, report, revision, manifest)
+        verify = coverage.verify_python_storage
+    else:
+        require(runtime == "Node", "Unknown guest storage runtime")
+        guest = stage_guest(report)
+        verify = coverage.verify_node_storage
+    require(guest["source_revision"] == revision, "The staged package comes from another revision")
+    artifact = guest["artifact"]
+    return artifact, verify(coverage.Artifacts(report).bytes(artifact), manifest)
+
+
 def record_attempt(report, attempt):
     path = report / "attempts.json"
     attempts = json.loads(path.read_text()) if path.exists() else []
@@ -384,7 +519,23 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     retry = scenario == "retry" and entry in RETRY_ENTRIES
     leader = scenario == "leader" and slots == 4 and entry in MANAGED_LEADER_ENTRIES
     clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
-    require(diagnostic or retry or leader or clock, f"No deployed driver for {planned['name']}")
+    guest_retry = planned.get("guest_storage_retry")
+    sql_retry = planned.get("guest_sql_retry")
+    named_retry = planned.get("guest_named_retry")
+    binding_capacity = planned["case"] in BINDING_CAPACITY_OPTIONS.values()
+    if binding_capacity:
+        require(platform.name == "development", "The dependent capacity probe requires the development platform")
+    if guest_retry:
+        require(platform.name == "docker", f"The {guest_retry} storage retry driver requires Docker")
+        guest_storage_retry(planned, guest_retry)
+    if sql_retry:
+        require(platform.name == "docker", f"The {sql_retry} SQL retry driver requires Docker")
+        require_guest_sql_retry_profile(planned, sql_retry)
+    if named_retry:
+        require(platform.name == "docker", f"The {named_retry} named retry driver requires Docker")
+        guest_named_retry(planned, named_retry)
+    require(diagnostic or retry or leader or clock or guest_retry or sql_retry or named_retry,
+            f"No deployed driver for {planned['name']}")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,
@@ -400,6 +551,10 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         argv = [f"binaries/{feature}/test", planned["case"]]
         if planned["case"] in STORAGE_PROBES.values():
             argv.extend(slot["endpoints"]["public"] for slot in slot_records)
+        elif binding_capacity:
+            # This prebuilt diagnostic prints its completion to stdout. Keep
+            # libtest's captured output separate from the exact status line.
+            argv.extend(("--exact", "--test-threads=1", "--show-output"))
         else:
             argv.extend(("--exact", "--test-threads=1", "--nocapture"))
         # libtest's status lines and the evidence markers are the command's
@@ -423,11 +578,18 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
                 output = (directory / "output.log").read_text()
                 if planned["case"] in STORAGE_PROBES.values():
                     require(output.splitlines() == [planned["case"]], "The storage driver did not complete its exact probe")
-                    require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
-                            "The storage probe's voters did not exit cleanly")
                 else:
                     coverage.exact_test(output, planned["case"], None)
-                require(PROBE_COMPLETION[planned["case"]] in (directory / "stderr.log").read_text().splitlines(),
+                if planned["case"] in (*STORAGE_PROBES.values(), *BINDING_PROBES):
+                    require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
+                            "The guest probe's voters did not exit cleanly")
+                killed = BINDING_CAPACITY_FORWARD_KILLS.get(planned["case"])
+                if killed is not None:
+                    expected_exits = {slot: -signal.SIGKILL if slot == killed else 0 for slot in range(slots)}
+                    require(attempt["voter_exits"] == expected_exits,
+                            f"The forwarded capacity probe requires SIGKILL of slot {killed} and clean survivor exits")
+                completion = output if binding_capacity else (directory / "stderr.log").read_text()
+                require(PROBE_COMPLETION[planned["case"]] in completion.splitlines(),
                         "The probe did not exercise its deployment")
                 attempt["passed"] = True
             except (OSError, ValueError, RunnerError) as error:
@@ -435,6 +597,12 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         else:
             attempt["checks"] = check_cells(report, directory, contexts, platform.name)
             attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
+            if guest_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
+                attempt.update(passed=False, error=f"The {guest_retry} storage retry voters did not exit cleanly")
+            if sql_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
+                attempt.update(passed=False, error=f"The {sql_retry} SQL retry voters did not exit cleanly")
+            if named_retry and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
+                attempt.update(passed=False, error=f"The {named_retry} named retry voters did not exit cleanly")
     attempt["evidence"] = attempt["passed"] and not diagnostic and platform.name == "docker" and not dirty
     if directory.exists():
         write_json(directory / "attempt.json", attempt)
@@ -444,6 +612,27 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
 
 def artifact(report, path):
     return {"path": str(path.relative_to(report)), "sha256": sha_file(path)}
+
+
+def report_binaries(report, feature, revision):
+    require(feature in coverage.FEATURES, f"Unknown report feature {feature}")
+    directory = report / "binaries" / feature
+    binaries = {role: {"id": f"{feature}-{role}", "role": role, "source_revision": revision,
+                       "feature": feature, "artifact": artifact(report, directory / role)}
+                for role in ("voter", "cli", "test")}
+    if feature == "native":
+        application = {**binaries["voter"], "id": "native-application", "role": "application"}
+    else:
+        staged = coverage.read_json((directory / "application.json").read_bytes())
+        require(isinstance(staged, dict) and staged.get("feature") == feature and staged.get("role") == "application"
+                and staged.get("source_revision") == revision and coverage.matches(staged.get("id"), coverage.ID),
+                f"Staged {feature} application role or source revision differs")
+        package = artifact(report, directory / "application.tar")
+        require(staged.get("artifact") == package and package["sha256"] != binaries["voter"]["artifact"]["sha256"],
+                f"Staged {feature} application package differs")
+        application = {"id": staged["id"], "role": "application", "source_revision": revision,
+                       "feature": feature, "artifact": package}
+    return {**binaries, "application": application}
 
 
 def assemble(report, repository=ROOT):
@@ -461,12 +650,10 @@ def assemble(report, repository=ROOT):
     require(len(revisions) <= 1, "Passing runs come from more than one source revision")
     inventory = load_inventory(repository)
     expected = dict(coverage.cells(inventory))
-    binaries = []
-    if passing or (report / "binaries/native").is_dir():
-        binaries = [{"id": f"native-{role}", "role": role, "source_revision": next(iter(revisions), None),
-                     "feature": "native", "artifact": artifact(report, report / "binaries/native" / role)}
-                    for role in ("voter", "cli", "test")]
-        binaries.append({**binaries[0], "id": "native-application", "role": "application"})
+    revision = next(iter(revisions), None)
+    binaries_by_feature = {}
+    if (report / "binaries/native").is_dir():
+        binaries_by_feature["native"] = report_binaries(report, "native", revision)
     runs, cited = [], set()
     for attempt in passing:
         directory = report / "executions" / attempt["execution"]
@@ -476,9 +663,15 @@ def assemble(report, repository=ROOT):
             if context["cell"] in cited:
                 continue
             cited.add(context["cell"])
+            feature = context["configuration"]["feature"]
+            if feature not in binaries_by_feature:
+                binaries_by_feature[feature] = report_binaries(report, feature, revision)
+            binaries = binaries_by_feature[feature]
+            require(context.get("binaries") == {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
+                    f"The staged {feature} binaries differ from {context_path}")
             artifacts = report / context["artifact_prefix"]
             runs.append({"cell": context["cell"], "case": context["case"], "configuration": context["configuration"],
-                         "binaries": {binary["role"]: binary["id"] for binary in binaries},
+                         "binaries": {role: binary["id"] for role, binary in binaries.items()},
                          "command": {"argv": attempt["argv"], "exit_code": attempt["exit_code"],
                                      "output": artifact(report, directory / "output.log")},
                          "journal": journal,
@@ -493,7 +686,6 @@ def assemble(report, repository=ROOT):
         status = "diagnostic"
     # The source inputs are the image's embedded manifest, which preflight
     # matched to this checkout; a task evidence record carries the same list.
-    revision = next(iter(revisions), None)
     manifest = source_manifest(repository, revision or "HEAD")
     inputs = [{"path": path, "sha256": digest} for path, digest in sorted(manifest.items())]
     write_json(report / "source-inputs.json", inputs)
@@ -501,7 +693,9 @@ def assemble(report, repository=ROOT):
     value = {"format": 1, "status": status, "source_revision": revision,
              "source_inputs_sha256": coverage.source_digest(inputs),
              "contracts": {name: coverage.sha((package / name).read_bytes()) for name in coverage.CONTRACTS},
-             "binaries": binaries, "runs": sorted(runs, key=lambda run: run["cell"])}
+             "binaries": [binary for feature in sorted(binaries_by_feature)
+                          for binary in binaries_by_feature[feature].values()],
+             "runs": sorted(runs, key=lambda run: run["cell"])}
     write_json(report / "report.json", value)
     return {"status": status, "inventory_cells": len(expected), "cited_cells": len(cited),
             "attempted_cells": len(attempted), "attempts": len(attempts)}
@@ -522,8 +716,23 @@ def main():
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
-    parser.add_argument("--probe", choices=("kv-public-binding", *STORAGE_OPTIONS, "sql-minority", "sql-managed-replacement"),
+    parser.add_argument("--probe", choices=("kv-public-binding", *STORAGE_OPTIONS, *GUEST_SQL_OPTIONS,
+                                          *GUEST_RUNTIME_OPTIONS, "sql-minority", "sql-managed-replacement",
+                                          *BINDING_CAPACITY_OPTIONS),
                         help="run: diagnose one selected execution without recording acceptance evidence")
+    parser.add_argument("--runtime", choices=GUEST_FEATURES,
+                        help="select the packaged runtime for the SQL child reply or named retry probe")
+    retry = parser.add_mutually_exclusive_group()
+    retry.add_argument("--node-storage-retry", action="store_const", const="Node", dest="guest_retry_runtime",
+                       help="run: use the compiled driver for selected Node storage retry profiles")
+    retry.add_argument("--v8-storage-retry", action="store_const", const="V8", dest="guest_retry_runtime",
+                       help="run: use the compiled driver for selected V8 storage retry profiles")
+    retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",
+                       help="run: use the compiled driver for selected CPython storage retry profiles")
+    retry.add_argument("--guest-sql-retry", choices=GUEST_FEATURES,
+                       help="run: exercise selected packaged SQL profiles with exact child reply loss")
+    retry.add_argument("--guest-named-retry", choices=GUEST_FEATURES,
+                       help="run: exercise selected packaged named Fetch profiles with exact child reply loss")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
@@ -541,6 +750,18 @@ def main():
     args = parser.parse_args()
     try:
         require(args.probe is None or args.command == "run", "--probe requires run")
+        sql_child_reply = args.probe == GUEST_SQL_CHILD_REPLY_OPTION
+        guest_named = args.probe == GUEST_NAMED_OPTION
+        runtime_probe = args.probe in GUEST_RUNTIME_OPTIONS
+        require(not runtime_probe or args.runtime is not None, f"--probe {args.probe} requires --runtime")
+        require(args.runtime is None or runtime_probe,
+                f"--runtime requires --probe {GUEST_SQL_CHILD_REPLY_OPTION} or {GUEST_NAMED_OPTION}")
+        require(args.guest_retry_runtime is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
+                "The compiled storage retry driver requires a Docker run without --probe")
+        require(args.guest_sql_retry is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
+                "The compiled guest SQL retry driver requires a Docker run without --probe")
+        require(args.guest_named_retry is None or (args.command == "run" and args.probe is None and args.platform == "docker"),
+                "The compiled guest named retry driver requires a Docker run without --probe")
         if args.command == "stage-guest":
             require(args.report is not None and args.entry == [coverage.NODE_STORAGE_ENTRY],
                     f"stage-guest needs --report and --entry {coverage.NODE_STORAGE_ENTRY}")
@@ -565,11 +786,32 @@ def main():
             executions = [execution for execution in executions if execution["name"] in args.only]
             require(len(executions) == len(set(args.only)), "Unknown planned execution name")
         require(executions, "No planned execution selected")
-        runtime = STORAGE_OPTIONS.get(args.probe)
+        runtime = args.runtime or STORAGE_OPTIONS.get(args.probe) or GUEST_SQL_OPTIONS.get(args.probe)
+        guest_sql = sql_child_reply or args.probe in GUEST_SQL_OPTIONS
+        guest_batch = any((args.guest_retry_runtime, args.guest_sql_retry, args.guest_named_retry))
+        compiled_guest = guest_batch or guest_sql or guest_named
+        if args.guest_retry_runtime is not None:
+            runtime = args.guest_retry_runtime
+            executions = [guest_storage_retry(execution, runtime) for execution in executions]
+        if args.guest_sql_retry is not None:
+            runtime = args.guest_sql_retry
+            executions = [guest_sql_retry(execution, runtime) for execution in executions]
+        if args.guest_named_retry is not None:
+            runtime = args.guest_named_retry
+            executions = [guest_named_retry(execution, runtime) for execution in executions]
         if args.probe is not None:
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
                 executions = [kv_probe(executions[0])]
+            elif args.probe in BINDING_CAPACITY_OPTIONS:
+                require(args.platform == "development", "The dependent capacity probe requires the development platform")
+                executions = [binding_capacity_probe(executions[0], args.probe)]
+            elif guest_sql:
+                require(args.platform == "docker", f"The {runtime} SQL probe requires Docker")
+                executions = [guest_sql_probe(executions[0], runtime, child_reply=sql_child_reply)]
+            elif guest_named:
+                require(args.platform == "docker", f"The {runtime} named retry probe requires Docker")
+                executions = [guest_named_probe(executions[0], runtime)]
             elif runtime is not None:
                 require(args.platform == "docker", f"The {runtime} storage probe requires Docker")
                 executions = [storage_probe(executions[0], runtime)]
@@ -591,24 +833,16 @@ def main():
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
             manifest = source_manifest(revision=revision)
             digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature,
-                                runtime=runtime)
+                                runtime=runtime, guest_storage_retry=compiled_guest,
+                                sql_child_reply=sql_child_reply or args.guest_sql_retry is not None
+                                or args.guest_named_retry is not None)
             package_files, application = None, None
             if feature != "native":
-                if runtime == "V8":
-                    guest_manifest = stage_v8_guest(lab, args.image, report, revision, manifest)
-                    verify = coverage.verify_v8_storage
-                elif runtime == "CPython":
-                    guest_manifest = stage_python_guest(lab, args.image, report, revision, manifest)
-                    verify = coverage.verify_python_storage
-                else:
-                    guest_manifest = stage_guest(report)
-                    verify = coverage.verify_node_storage
-                require(guest_manifest["source_revision"] == revision, "The staged package comes from another revision")
-                application = guest_manifest["artifact"]["sha256"]
-                data = coverage.Artifacts(report).bytes(guest_manifest["artifact"])
-                package_files = verify(data, manifest)
+                artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime)
+                application = artifact["sha256"]
             binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
-                                   feature=feature, application=application, runtime=runtime)
+                                   feature=feature, application=application, runtime=runtime,
+                                   guest_storage_retry=compiled_guest)
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
@@ -626,7 +860,10 @@ def main():
                 return Development(private / ident, staged, args.rustfs, planned["deployment"]["namespace"],
                                    deployment, args.voter_log)
         failed = 0
-        for planned in executions:
+        for index, planned in enumerate(executions):
+            if guest_batch and index:
+                require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"),
+                        "A previous execution left guest containers running")
             ident = execution_id(report, planned["name"], private)
             selected = platform(planned, ident)
             selected.ident = ident

@@ -361,6 +361,8 @@ pub(crate) struct CellSqlStageFailure {
     pub unresolved: bool,
     /// The request was refused before enqueue; no initializer/callback entered.
     pub before_enqueue: bool,
+    /// The SQL worker proved this RPC was refused before application entry.
+    pub refused_before_rpc_entry: bool,
     /// The writer lease refused before enqueue or application callback entry.
     pub writer_busy: bool,
     /// Only a received, fitting node/group reservation refusal grants this.
@@ -373,6 +375,7 @@ impl CellSqlStageFailure {
             error,
             unresolved: false,
             before_enqueue: false,
+            refused_before_rpc_entry: false,
             writer_busy: false,
             capacity_wait: None,
         }
@@ -392,6 +395,8 @@ type SqlReply = Result<CellSqlOutcome, ExecutionError>;
 pub enum CellSqlOutcome {
     Prepared(CellSqlPrepared),
     Receipt(Box<CellSqlReceipt>),
+    /// A received overload before starting the application RPC.
+    OverloadedBeforeRpcEntry,
     Submitted,
     Reconciled(CellSqlReconciliation),
     /// The exact producer is retained, with no receipt or non-commit proof.
@@ -1060,15 +1065,21 @@ impl CellGroupSqlPool {
         let wait = self
             .send_ordinary(cell, action)
             .map_err(|error| self.stage_failure(error, true))?;
-        wait.await
-            .map_err(|_| CellSqlStageFailure {
-                error: unavailable(),
-                unresolved: true,
-                before_enqueue: false,
-                writer_busy: false,
-                capacity_wait: None,
-            })?
-            .map_err(|error| self.stage_failure(error, false))
+        match wait.await.map_err(|_| CellSqlStageFailure {
+            error: unavailable(),
+            unresolved: true,
+            before_enqueue: false,
+            refused_before_rpc_entry: false,
+            writer_busy: false,
+            capacity_wait: None,
+        })? {
+            Ok(CellSqlOutcome::OverloadedBeforeRpcEntry) => {
+                let mut failure = self.stage_failure(overloaded(), false);
+                failure.refused_before_rpc_entry = true;
+                Err(failure)
+            }
+            result => result.map_err(|error| self.stage_failure(error, false)),
+        }
     }
 
     fn stage_failure(&self, error: ExecutionError, before_enqueue: bool) -> CellSqlStageFailure {
@@ -1249,6 +1260,7 @@ impl CellGroupSqlPool {
                 error: unavailable(),
                 unresolved: true,
                 before_enqueue: false,
+                refused_before_rpc_entry: false,
                 writer_busy: false,
                 capacity_wait: None,
             })?

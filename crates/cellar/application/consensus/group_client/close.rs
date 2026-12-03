@@ -139,7 +139,10 @@ pub(super) fn start(
                 });
             // Read after persistence/SQL/runtime joins, before closing the engine.
             // Include every durable group even if its detail row exceeds the cap.
-            let retained = core.controller.usage().retained_commands;
+            let usage = core.controller.usage();
+            let retained = usage.retained_commands
+                + usage.binding_proofs.items
+                + usage.forwarded_binding_proofs.items;
             let report = capture(&core, retained, quiesced && retained == 0);
             let log = core.log.close().await.err().map(Arc::new);
             let result = match (controller, log, report) {

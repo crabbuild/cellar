@@ -93,6 +93,13 @@ impl ExecutionClaim {
 pub trait ExecutionFenceAuthority: Send + Sync + 'static {
     fn identity(&self) -> BackendIdentity;
 
+    /// Maximum duration for a newly allocated operation under this authority.
+    /// The invocation's earlier deadline still applies. Authorities with no
+    /// separate operation limit can use the invocation deadline alone.
+    fn operation_timeout_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Authenticate the caller. Persist a high-water mark per resource_key;
     /// reject lower sequences and equal sequences with another owner/checkpoint.
     /// For a higher sequence, revoke older grants and join their invocation
@@ -198,14 +205,20 @@ impl ExecutionGrant {
         id.update(source.parent.sequence().to_be_bytes());
         id.update(ordinal.to_be_bytes());
         let id: [u8; 32] = id.finalize().into();
-        super::containers::ExecutionOperation::new(
-            id[..16].try_into()?,
-            kind,
-            payload,
-            source
-                .deadline_unix_ms
-                .ok_or(super::consensus::CommandFailure::Unavailable)?,
-        )
+        let invocation_deadline = source
+            .deadline_unix_ms
+            .ok_or(super::consensus::CommandFailure::Unavailable)?;
+        let expires = match self.authority.operation_timeout_ms() {
+            Some(timeout) => {
+                let now = u64::try_from(crate::asyncrt::wall_ms())?;
+                let authority_deadline = now
+                    .checked_add(timeout)
+                    .ok_or(super::consensus::CommandFailure::Overloaded)?;
+                invocation_deadline.min(authority_deadline)
+            }
+            None => invocation_deadline,
+        };
+        super::containers::ExecutionOperation::new(id[..16].try_into()?, kind, payload, expires)
     }
 
     /// Reconcile a fresh claim after checkpointing a binding change, retaining

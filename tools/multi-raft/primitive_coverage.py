@@ -10,6 +10,7 @@ producer's symbol list.
 import argparse
 from collections import Counter
 import hashlib
+import hmac
 import heapq
 import io
 import itertools
@@ -91,6 +92,17 @@ LANGUAGE_SYMBOL_ROOTS = {"javascript": ("@cellar/sdk::", "@cellar/sdk/rpc::"),
 MAX_UNCLASSIFIED = 32768
 NODE_STORAGE_ENTRY = "javascript-cell-storage"
 PYTHON_STORAGE_ENTRY = "python-cell-storage"
+GUEST_SQL_SYMBOLS = {"javascript-sql-binding": "@cellar/sdk::Context.sql().query",
+                     "python-sql-binding": "cellar.Context.sql().query"}
+GUEST_NAMED_SYMBOLS = {
+    "javascript-named-cell-bindings": ("@cellar/sdk::Context.cell().fetch", "@cellar/sdk::Context.cell().fetchStream"),
+    "python-named-cell-bindings": ("cellar.Context.namespace().get_by_name().fetch",
+                                   "cellar.Context.namespace().get_by_name().fetch_stream"),
+}
+GUEST_SQL_CLIENT = re.compile(r"52434231[0-9a-f]{24}")
+GUEST_ARCHIVE_CELL = re.compile(r"StorageProbe:[0-9a-f]{64}")
+GROUP_COMPONENT = re.compile(r"[0-9a-f]{32}")
+GUEST_CHILD_GROUP = re.compile(r"sql/[0-9a-f]{32}/[0-9a-f]{32}")
 NODE_STORAGE_FILES = {
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
     "package.json": "examples/primitive-guest-storage/package.json",
@@ -251,6 +263,19 @@ def verify_v8_storage(data, source_inputs):
     require(inventory["bundle_sha256"] == sha(files["app.bundle.js"]),
             "The V8 bundle SHA-256 differs from its build inventory")
     return files
+
+
+def verify_javascript_storage(data, source_inputs):
+    """Select the packaged runtime by its canonical archive layout."""
+    require(0 < len(data) <= MAX_PACKAGE_BYTES, "JavaScript storage package exceeds its size bound")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            first = archive.next()
+    except tarfile.TarError as error:
+        raise CoverageError("Invalid JavaScript storage package archive") from error
+    if first is not None and first.name == min(V8_STORAGE_FILES):
+        return verify_v8_storage(data, source_inputs)
+    return verify_node_storage(data, source_inputs)
 
 
 def verify_python_storage(data, source_inputs):
@@ -565,7 +590,44 @@ def check_clock_cut(event, voters):
             "Clock samples do not prove the requested jump relative to monotonic time")
 
 
-def check_observations(observation, config, binaries, revision, case, faults, development=False):
+def guest_archive_retry_profile(entry, scenario, config):
+    feature = {NODE_STORAGE_ENTRY: "javascript", PYTHON_STORAGE_ENTRY: "python"}.get(entry)
+    image = config.get("image")
+    namespace = config.get("namespace")
+    occupancy = config.get("occupancy")
+    return (feature is not None and scenario == "retry" and image in ("materialized", "extents")
+            and namespace in ("managed", "unmanaged")
+            and type(occupancy) is int and occupancy in (1, 2) and config == {
+                "backend": "cell-group-raft", "feature": feature, "image": image,
+                "namespace": namespace, "minimum": "s3", "occupancy": occupancy,
+                "path": "sdk", "provider": "none",
+            })
+
+
+def guest_binding_retry_profile(entry, scenario, config):
+    image = config.get("image")
+    occupancy = config.get("occupancy")
+    namespace = config.get("namespace")
+    minimum = config.get("minimum")
+    return (scenario == "retry" and image in ("materialized", "extents") and occupancy in (1, 2)
+            and namespace in ("managed", "unmanaged") and minimum in ("quorum", "s3")
+            and same_config(config, {
+                "backend": "cell-group-raft", "feature": entry.split("-", 1)[0], "image": image,
+                "minimum": minimum, "namespace": namespace, "occupancy": occupancy,
+                "path": "sdk", "provider": "none",
+            }))
+
+
+def guest_sql_child_retry_profile(entry, scenario, config):
+    return entry in GUEST_SQL_SYMBOLS and guest_binding_retry_profile(entry, scenario, config)
+
+
+def guest_named_child_retry_profile(entry, scenario, config):
+    return entry in GUEST_NAMED_SYMBOLS and guest_binding_retry_profile(entry, scenario, config)
+
+
+def check_observations(observation, config, binaries, revision, case, faults, development=False, *,
+                       guest_archive=False, guest_sql_child=False, guest_named_child=False):
     fields(observation, "format platform source_revision case configuration binaries groups processes events",
            "physical observations")
     require(observation["platform"] == "docker" or (development and observation["platform"] == "development"),
@@ -612,6 +674,12 @@ def check_observations(observation, config, binaries, revision, case, faults, de
         kind = event.get("kind") if isinstance(event, dict) else None
         require(isinstance(kind, str), "Invalid fault event kind")
         details = " clock" if kind in CLOCK_DIRECTIONS else " kv_ttl" if kind in KV_TTL_READBACKS else ""
+        if guest_archive and kind in ("commit-reply-lost", "same-id-reconciled"):
+            details = " guest_archive"
+        if guest_sql_child and kind in ("commit-reply-lost", "same-id-reconciled"):
+            details = " guest_sql_child"
+        if guest_named_child and kind in ("commit-reply-lost", "same-id-reconciled"):
+            details = " guest_named_child"
         fields(event, "sequence kind subjects" + details, "fault event")
         require(type(event["sequence"]) is int and event["sequence"] > previous
                 and matches(event["kind"], ID), "Invalid or unordered fault event")
@@ -738,6 +806,10 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
 
 def sql_kv_reply_record(entry, path):
     """Return the public operation which witnesses the replay for this cell."""
+    if entry == NODE_STORAGE_ENTRY and path == "sdk":
+        return "@cellar/sdk::Context.storage.apply", "committed"
+    if entry == PYTHON_STORAGE_ENTRY and path == "sdk":
+        return "cellar.Storage.apply", "committed"
     if entry == "sql-binding":
         return "cellar::sdk::sql::Database::batch", "committed"
     if entry == "kv-stateless-identity":
@@ -752,7 +824,9 @@ def sql_kv_reply_record(entry, path):
 
 
 def check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config):
-    operation = sql_kv_reply_record(entry["id"], config["path"])
+    guest_sql = guest_sql_child_retry_profile(entry["id"], scenario, config)
+    operation = ((GUEST_SQL_SYMBOLS[entry["id"]], "committed") if guest_sql
+                 else sql_kv_reply_record(entry["id"], config["path"]))
     if operation is None or scenario not in ("retry", "leader"):
         return
     symbol, outcome = operation
@@ -768,6 +842,289 @@ def check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config):
     require(any(row["symbol"] == symbol and row["identity"] == f"{identity[0]}/{symbol}"
                 and row["observed"]["outcome"] == outcome for row in ledger["records"]),
             "SQL/KV replay identity lacks its original committed write or public readback")
+    if guest_sql:
+        check_guest_sql_child_retry(ledger, observations, events, identity[0], symbol, config)
+    if scenario == "retry" and entry["id"] in (NODE_STORAGE_ENTRY, PYTHON_STORAGE_ENTRY):
+        python = entry["id"] == PYTHON_STORAGE_ENTRY
+        original_symbols = ("cellar.Storage.sync", "cellar.Storage.put_json") if python else ("@cellar/sdk::Context.storage.sync",)
+        for original in original_symbols:
+            require(any(row["symbol"] == original and row["identity"] == f"{identity[0]}/{original}"
+                        and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
+                    f"Guest storage replay lacks the original committed {original.rsplit('.', 1)[-1]}")
+        if python:
+            delete = "cellar.Storage.delete"
+            require(any(row["symbol"] == delete and row["identity"].endswith(f"/{delete}")
+                        and row["identity"] != f"{identity[0]}/{delete}"
+                        and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
+                    "Python storage replay lacks the later committed delete")
+        if guest_archive_retry_profile(entry["id"], scenario, config):
+            check_guest_archive_retry(ledger, observations, events, identity[0], config)
+
+
+def guest_child_retry_voters(observations, label):
+    voters = {process["id"] for process in observations["processes"]}
+    groups = observations["groups"]
+    require(len(voters) == 3 and len(groups) == 2
+            and all(set(group["voters"]) == voters for group in groups)
+            and {group["history"].split("/", 1)[0] for group in groups} == {"probe", "sql"},
+            f"{label} retry requires both exact RF3 groups")
+    return voters
+
+
+def guest_child_cell(named):
+    # The SQL and named Fetch fixtures use different classes in the same
+    # physical namespace. Recompute their public named IDs independently.
+    if named:
+        script, cell_class, name = "primitive-guest-storage", "StoragePeer", b"one"
+        namespace = f"cells:v1:{len(script)}:{script}:{cell_class}"
+    else:
+        cell_class, name = "__SQLDatabase", b"guest-db"
+        namespace = f"cells:v1:sql:{cell_class}"
+    key = hashlib.sha256(namespace.encode()).digest()
+    prefix = hmac.digest(key, name, "sha256")[:16]
+    return f"{cell_class}:{(prefix + hmac.digest(key, prefix, 'sha256')[:16]).hex()}"
+
+
+def guest_child_history_digest(cell, incarnation):
+    # Fixture cluster and SQL namespace identifiers, using the image history
+    # framing shared by materialized images and extent manifests.
+    cell = cell.encode()
+    return hashlib.sha256(
+        b"cellar-cell-image-history-1\0" + bytes([1] * 16) + bytes([3] * 16)
+        + bytes.fromhex(incarnation) + len(cell).to_bytes(4, "big") + cell
+    ).digest()
+
+
+def guest_child_proof_bytes(value, length):
+    return (isinstance(value, list) and len(value) == length
+            and all(type(byte) is int and 0 <= byte <= 255 for byte in value) and any(value))
+
+
+def check_guest_child_archive_witness(witness):
+    fields(witness, "covered_index covered_term cell_sequence cell_proposal archive_index archive_term "
+           "membership_revision manifest_sha256 result_sha256 token_sha256 request_sha256 target_history_sha256",
+           "guest S3 reply archive witness")
+    require(all(type(witness[key]) is int and 0 < witness[key] < 2**64
+                for key in ("covered_index", "covered_term", "cell_sequence",
+                            "archive_index", "archive_term", "membership_revision"))
+            and guest_child_proof_bytes(witness["cell_proposal"], 16)
+            and all(guest_child_proof_bytes(witness[key], 32)
+                    for key in ("manifest_sha256", "result_sha256", "token_sha256",
+                                "request_sha256", "target_history_sha256"))
+            and witness["membership_revision"] <= witness["archive_index"]
+            and witness["covered_index"] <= witness["archive_index"]
+            and witness["covered_term"] <= witness["archive_term"]
+            and (witness["covered_index"] != witness["archive_index"]
+                 or witness["covered_term"] == witness["archive_term"]),
+            "Guest S3 reply witness does not prove an archive covering the cell decision")
+
+
+def guest_child_archive_covers(cut, witness):
+    return (cut["index"] >= witness["archive_index"] and cut["term"] >= witness["archive_term"]
+            and cut["membership_revision"] >= witness["membership_revision"]
+            and cut["cell_sequence"] >= witness["cell_sequence"]
+            and (cut["cell_sequence"] != witness["cell_sequence"]
+                 or cut["cell_proposal"] == witness["cell_proposal"])
+            and (cut["index"] != witness["archive_index"]
+                 or (cut["term"] == witness["archive_term"]
+                     and cut["membership_revision"] == witness["membership_revision"]
+                     and cut["manifest_sha256"] == witness["manifest_sha256"])))
+
+
+def check_guest_child_archive(proof, observations, config, *, named):
+    s3 = proof["s3"]
+    fields(s3, "observer drop receipt restored origin_token_sha256", "guest S3 child evidence")
+    dropped, receipt, restored = s3["drop"], s3["receipt"], s3["restored"]
+    check_guest_child_archive_witness(dropped)
+    check_guest_child_archive_witness(receipt)
+    require(guest_child_proof_bytes(s3["origin_token_sha256"], 32)
+            and s3["origin_token_sha256"] == receipt["token_sha256"],
+            "Guest S3 origin did not authenticate the recorded target receipt")
+    fields(restored, "slot history cell cell_incarnation cell_sequence cell_proposal index term membership_revision "
+           "manifest_sha256 image cells client sequence result_sha256 request_sha256 target_history_sha256",
+           "guest S3 restored child")
+    processes = [process["id"] for process in observations["processes"]]
+    require(type(restored["slot"]) is int and 0 <= restored["slot"] < len(processes)
+            and s3["observer"] == processes[restored["slot"]]
+            and s3["observer"] not in {proof["source"], proof["target"]}
+            and (not named or s3["observer"] == proof["observer"]),
+            "Guest S3 child needs an independently measured third voter")
+    target = next(group for group in observations["groups"] if group["history"].startswith("sql/"))
+    require(matches(restored["history"], GUEST_CHILD_GROUP) and restored["history"] == target["history"]
+            and restored["cell"] == guest_child_cell(named)
+            and matches(restored["cell_incarnation"], GROUP_COMPONENT)
+            and restored["cell_incarnation"] != "0" * 32
+            and restored["image"] == config["image"]
+            and type(restored["cells"]) is int and restored["cells"] == target["cells"] == config["occupancy"],
+            "Guest S3 restored child does not identify the exact target cell, group and deployment")
+    require(all(type(restored[key]) is int and 0 < restored[key] < 2**64
+                for key in ("index", "term", "membership_revision", "cell_sequence"))
+            and restored["membership_revision"] <= restored["index"]
+            and guest_child_proof_bytes(restored["cell_proposal"], 16)
+            and all(guest_child_proof_bytes(restored[key], 32)
+                    for key in ("manifest_sha256", "request_sha256", "target_history_sha256")),
+            "Invalid guest S3 restored archive position or digest")
+    require(restored["client"] == proof["client"]
+            and type(restored["sequence"]) is int and restored["sequence"] == proof["sequence"]
+            and restored["result_sha256"] == proof["result_sha256"]
+            and all(bytes(witness["result_sha256"]).hex() == proof["result_sha256"]
+                    and witness["request_sha256"] == restored["request_sha256"]
+                    and witness["target_history_sha256"] == restored["target_history_sha256"]
+                    for witness in (dropped, receipt))
+            and bytes(restored["target_history_sha256"]) ==
+            guest_child_history_digest(restored["cell"], restored["cell_incarnation"]),
+            "Guest S3 archive proof does not preserve the original child identity, request and result")
+    receipt_cut = {**receipt, "index": receipt["archive_index"], "term": receipt["archive_term"]}
+    require(guest_child_archive_covers(receipt_cut, dropped)
+            and (not named or dropped["covered_term"] == proof["target_term"])
+            and receipt["covered_index"] >= dropped["covered_index"]
+            and receipt["covered_term"] >= dropped["covered_term"]
+            and (receipt["cell_sequence"] != dropped["cell_sequence"]
+                 or (receipt["covered_index"] == dropped["covered_index"]
+                     and receipt["covered_term"] == dropped["covered_term"]))
+            and guest_child_archive_covers(restored, dropped)
+            and (restored["index"] != receipt["archive_index"] or guest_child_archive_covers(restored, receipt)),
+            "Guest S3 restored or reconciled cut does not cover the original archive and cell decision")
+
+
+def check_guest_sql_child_retry(ledger, observations, events, identity, symbol, config):
+    voters = guest_child_retry_voters(observations, "Guest SQL child")
+    proofs = [event.get("guest_sql_child") for event in events]
+    for proof in proofs:
+        archive = " s3" if config["minimum"] == "s3" else ""
+        fields(proof, "client sequence source target plan_sha256 result_sha256" + archive,
+               "guest SQL child reply witness")
+        require(matches(proof["client"], GUEST_SQL_CLIENT) and type(proof["sequence"]) is int and proof["sequence"] == 1
+                and matches(proof["source"], SHA) and matches(proof["target"], SHA)
+                and proof["source"] != proof["target"] and {proof["source"], proof["target"]} <= voters
+                and matches(proof["plan_sha256"], SHA) and proof["plan_sha256"] != "0" * 64
+                and matches(proof["result_sha256"], SHA) and proof["result_sha256"] != "0" * 64,
+                "Invalid guest SQL child reply witness")
+    dropped, reconciled = proofs
+    require(dropped == reconciled and identity == f"named-child/{dropped['client']}/{dropped['sequence']}",
+            "The original guest SQL child reply and recovered receipt do not match")
+    if config["minimum"] == "s3":
+        check_guest_child_archive(dropped, observations, config, named=False)
+    records = ledger["records"]
+    require(len(records) == 1 and records[0]["symbol"] == symbol and records[0]["identity"] == f"{identity}/{symbol}"
+            and records[0]["proof"] == config["minimum"]
+            and records[0]["expected"]["result_sha256"] == dropped["result_sha256"]
+            and records[0]["observed"]["result_sha256"] == reconciled["result_sha256"],
+            "Guest SQL child recovery lacks the exact durable result in its public-operation ledger")
+
+
+def check_guest_named_child_retry(ledger, observations, entry, scenario, config):
+    if not guest_named_child_retry_profile(entry["id"], scenario, config):
+        return
+    voters = guest_child_retry_voters(observations, "Guest named child")
+    events = observations["events"]
+    require([event["kind"] for event in events] == ["commit-reply-lost", "same-id-reconciled"] * 2,
+            "Guest named child retry requires a separate loss and recovery for each Fetch")
+    records = ledger["records"]
+    final_state = sha(b'{"count":9,"writes":3}')
+    require(len(records) == 2, "Guest named child retry requires two public operation records")
+    accepted = []
+    for index, symbol in enumerate(GUEST_NAMED_SYMBOLS[entry["id"]]):
+        lost, recovered = events[index * 2:index * 2 + 2]
+        for event in (lost, recovered):
+            proof = event.get("guest_named_child")
+            archive = " s3" if config["minimum"] == "s3" else ""
+            fields(proof, "client sequence source target observer source_term target_term "
+                   "plan_sha256 result_sha256" + archive, "guest named child reply witness")
+            require(matches(proof["client"], GUEST_SQL_CLIENT)
+                    and type(proof["sequence"]) is int and proof["sequence"] == index + 1
+                    and all(matches(proof[role], SHA) for role in ("source", "target", "observer"))
+                    and {proof["source"], proof["target"], proof["observer"]} == voters
+                    and all(type(proof[term]) is int and proof[term] > 0 for term in ("source_term", "target_term"))
+                    and all(matches(proof[digest], SHA) and proof[digest] != "0" * 64
+                            for digest in ("plan_sha256", "result_sha256")),
+                    "Invalid guest named child reply witness")
+            identity = f"named-child/{proof['client']}/{proof['sequence']}"
+            require(event["subjects"] == [identity, symbol],
+                    "Guest named child reply witness must name the original identity and public Fetch symbol")
+        dropped = lost["guest_named_child"]
+        require(dropped == recovered["guest_named_child"],
+                "Original guest named child reply and recovered receipt differ")
+        if config["minimum"] == "s3":
+            check_guest_child_archive(dropped, observations, config, named=True)
+        matches_record = [row for row in records if row["identity"] == identity and row["symbol"] == symbol]
+        result = {"outcome": "committed", "result_sha256": dropped["result_sha256"],
+                  "state_sha256": final_state, "error_code": None}
+        require(len(matches_record) == 1 and matches_record[0]["proof"] == config["minimum"]
+                and type(matches_record[0]["duplicate_commits"]) is int and matches_record[0]["duplicate_commits"] == 0
+                and matches_record[0]["expected"] == result and matches_record[0]["observed"] == result,
+                "Guest named child recovery lacks the exact durable result and final peer state in its ledger")
+        accepted.append(dropped)
+    buffered, streamed = accepted
+    stable = ("client", "source", "target", "observer", "source_term", "target_term")
+    require(all(buffered[key] == streamed[key] for key in stable)
+            and all(buffered[key] != streamed[key] for key in ("plan_sha256", "result_sha256")),
+            "Guest named Fetches must reuse the same lane and voter terms with distinct plans and results")
+    if config["minimum"] == "s3":
+        first, second = (proof["s3"]["drop"] for proof in (buffered, streamed))
+        require(first["request_sha256"] != second["request_sha256"]
+                and first["target_history_sha256"] == second["target_history_sha256"]
+                and first["cell_sequence"] < second["cell_sequence"]
+                and first["covered_index"] < second["covered_index"]
+                and first["archive_index"] < second["archive_index"],
+                "Guest S3 named Fetches need two ordered archive decisions for the same target")
+
+
+def check_guest_archive_retry(ledger, observations, events, identity, config):
+    require(identity == "cells/one/original", "Guest archive retry must name the original named-cell write")
+    groups = observations["groups"]
+    processes = [process["id"] for process in observations["processes"]]
+    primary = [group for group in groups if group["history"].startswith("probe/")]
+    require(len(groups) == 2 and len(processes) == 3 and len(primary) == 1
+            and all(group["voters"] == processes for group in groups)
+            and any(group["history"].startswith("sql/") for group in groups),
+            "Guest archive retry requires both exact RF3 histories")
+    archive_cuts = []
+    observers = set()
+    if config["feature"] == "python":
+        original_symbols = ("cellar.Storage.apply", "cellar.Storage.sync", "cellar.Storage.put_json")
+        later_symbols = ("cellar.Storage.delete",)
+    else:
+        original_symbols = later_symbols = ("@cellar/sdk::Context.storage.apply", "@cellar/sdk::Context.storage.sync")
+    phases = (("original", identity, 2, 1, original_symbols),
+              ("later", "cells/one/next", 6, 2, later_symbols))
+    for event, (stage, operation, count, writes, symbols) in zip(events, phases, strict=True):
+        proof = event["guest_archive"]
+        fields(proof, "observer operation cut", "guest archive event")
+        cut = proof["cut"]
+        fields(cut, "slot stage cell group incarnation index term membership_revision cut_sha256 image cells count writes",
+               "guest archive cut")
+        require(type(cut["slot"]) is int and 0 <= cut["slot"] < len(processes)
+                and proof["observer"] == processes[cut["slot"]] and proof["observer"] not in observers,
+                "Guest archive stages require independently observed voters")
+        observers.add(proof["observer"])
+        require(proof["operation"] == operation and cut["stage"] == stage
+                and cut["image"] == config["image"]
+                and type(cut["cells"]) is int and cut["cells"] == config["occupancy"]
+                and type(cut["count"]) is int and cut["count"] == count
+                and type(cut["writes"]) is int and cut["writes"] == writes,
+                "Guest archive cut has the wrong stage, deployment or logical state")
+        require(matches(cut["cell"], GUEST_ARCHIVE_CELL)
+                and matches(cut["group"], GROUP_COMPONENT) and matches(cut["incarnation"], GROUP_COMPONENT)
+                and primary[0]["history"] == f'probe/{cut["group"]}/{cut["incarnation"]}'
+                and matches(cut["cut_sha256"], SHA) and cut["cut_sha256"] != "0" * 64
+                and all(type(cut[key]) is int and 0 < cut[key] < 2**64
+                        for key in ("index", "term", "membership_revision"))
+                and cut["membership_revision"] <= cut["index"],
+                "Guest archive cut does not bind the selected physical history")
+        archive_cuts.append(cut)
+        digest = sha(json.dumps({"count": count, "writes": writes}, separators=(",", ":")).encode())
+        for symbol in symbols:
+            rows = [row for row in ledger["records"] if row["identity"] == f"{operation}/{symbol}"]
+            require(len(rows) == 1 and rows[0]["symbol"] == symbol and rows[0]["proof"] == "s3"
+                    and rows[0]["observed"]["outcome"] == "committed"
+                    and rows[0]["observed"]["result_sha256"] == digest,
+                    f"Guest archive cut lacks its matching public {symbol.rsplit('.', 1)[-1]} result")
+    original, later = archive_cuts
+    require(original["cell"] == later["cell"] and original["index"] < later["index"]
+            and original["term"] <= later["term"] and original["membership_revision"] == later["membership_revision"]
+            and original["cut_sha256"] != later["cut_sha256"],
+            "Guest archive cuts must be distinct and ordered for the same named cell")
 
 
 def check_held_sql_child(ledger, observations, entry, scenario, config):
@@ -777,9 +1134,9 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
     require(len(interrupted) == 1, "SQL leader scenario needs one interrupted parent")
     parent = interrupted[0]
     require(parent["symbol"] == "cellar::sdk::sql::PreparedStatement::run"
-            and parent["expected"]["checkpoints"] == 3
+            and parent["expected"]["checkpoints"] == 2
             and parent["expected"]["state_sha256"] == sha(b"1"),
-            "Interrupted parent must retain prepare, reservation-open, and arm checkpoints plus one dependent SQL commit")
+            "Interrupted parent must retain the combined prepare/open and arm checkpoints plus one dependent SQL commit")
     required = ["dependent-commit-observed", "leader-killed", "parent-interrupted"]
     events = [event for event in observations["events"] if event["kind"] in required]
     require([event["kind"] for event in events] == required
@@ -874,6 +1231,40 @@ def kv_ttl_clock_windows(events, phases):
         yield kind, cuts, end
 
 
+def check_committed_kv_expiry(committed, cut, old_expiry, path, history):
+    fields(committed, "history prior_index observed_wall_ms observed_mono_ms witness", "committed KV expiry")
+    require(committed["history"] == history, "KV expiry witness changed the original group history")
+    witness = committed["witness"]
+    fields(witness, "index term cutoff_ms rows", "KV expiry witness")
+    before_wall, before_mono = committed["observed_wall_ms"], committed["observed_mono_ms"]
+    require(all(type(value) is int for value in (
+                committed["prior_index"], witness["index"], witness["term"], before_wall, before_mono))
+            and 0 < committed["prior_index"] < witness["index"]
+            and witness["term"] > 0
+            and old_expiry <= before_wall
+            and 0 <= before_mono <= cut["mono_before_ms"]
+            and abs((cut["wall_before_ms"] - before_wall)
+                    - (cut["mono_before_ms"] - before_mono)) <= 30
+            and 0 < cut["offset_before_ms"] - cut["offset_after_ms"] <= 5500,
+            "KV expiry witness must precede the bounded rewind on the same clock and advance the group")
+    cutoff, rows = witness["cutoff_ms"], witness["rows"]
+    require(cutoff is None or (type(cutoff) is int and 0 <= cutoff <= before_wall),
+            "Invalid committed KV expiry cutoff")
+    paths = ("sdk", "native", "axum")
+    require(isinstance(rows, list) and len(rows) == len(paths) and path in paths,
+            "KV expiry witness must cover every public path")
+    for surface, row in zip(paths, rows):
+        if row == "absent":
+            continue
+        require(isinstance(row, dict) and set(row) == {"expires_at"}
+                and type(row["expires_at"]) is int
+                and cutoff is not None and 0 < row["expires_at"] <= cutoff,
+                "KV expiry witness includes a key that survived its committed cutoff")
+        if surface == path:
+            require(old_expiry <= row["expires_at"] < old_expiry + 1000,
+                    "KV expiry witness changed the original key deadline")
+
+
 def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
     if (entry["id"], scenario, config["backend"]) != ("kv-binding", "clock", "cell-group-raft"):
         return
@@ -901,7 +1292,7 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
         cut = next(event["clock"] for event in cuts if event["subjects"] == [successor])
         sample = end.get("kv_ttl")
         fields(sample, "voter wall_before_ms wall_after_ms mono_before_ms mono_after_ms "
-               "old_expiry_floor_ms new_expiry_floor_ms", "KV TTL readback")
+               "old_expiry_floor_ms new_expiry_floor_ms committed_expiry", "KV TTL readback")
         require(sample["voter"] == successor
                 and all(type(sample[name]) is int for name in (
                     "wall_before_ms", "wall_after_ms", "mono_before_ms", "mono_after_ms", "old_expiry_floor_ms"))
@@ -912,6 +1303,12 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
                                 - (sample[f"mono_{bound}_ms"] - cut["mono_after_ms"])) <= 30
                         for bound in ("before", "after")),
                 "KV TTL readback must sample the successor around the read after its measured clock change")
+        if kind == "clock-backward":
+            check_committed_kv_expiry(sample["committed_expiry"], cut,
+                                      sample["old_expiry_floor_ms"], config["path"], groups[0]["history"])
+        else:
+            require(sample["committed_expiry"] is None,
+                    "The rearmed KV readback cannot reuse the original expiry witness")
         if readbacks:
             require(readbacks[-1]["mono_after_ms"] <= cut["mono_before_ms"],
                     "KV absent readback must precede the successor's second clock change")
@@ -1074,6 +1471,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         covered.add(cell)
     require(covered == set(expected), f"Missing {len(set(expected) - covered)} mandatory primitive coverage cells")
     verified_guests = set()
+    storage_verifiers = {NODE_STORAGE_ENTRY: verify_javascript_storage, PYTHON_STORAGE_ENTRY: verify_python_storage}
     for run in runs:
         entry, scenario, case, config, faults = expected[run["cell"]]
         require(run["case"] == case and same_config(run["configuration"], config),
@@ -1086,12 +1484,17 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
             selected[role] = binaries[ident]
         require(config["feature"] != "native" or selected["test"]["artifact"]["sha256"] == test_sha256,
                 "Native primitive test executable differs from task evidence")
-        if entry["id"] == NODE_STORAGE_ENTRY:
+        guest_sql = guest_sql_child_retry_profile(entry["id"], scenario, config)
+        guest_named = guest_named_child_retry_profile(entry["id"], scenario, config)
+        verify_storage = storage_verifiers.get(entry["id"])
+        if guest_sql or guest_named:
+            verify_storage = verify_javascript_storage if config["feature"] == "javascript" else verify_python_storage
+        if verify_storage:
             application = selected["application"]
             require(application["artifact"]["sha256"] != selected["voter"]["artifact"]["sha256"],
-                    "The Node storage application must be a separate voter package")
+                    "The guest application must be a separate voter package")
             if application["id"] not in verified_guests:
-                verify_node_storage(artifacts.bytes(application["artifact"]), inputs)
+                verify_storage(artifacts.bytes(application["artifact"]), inputs)
                 verified_guests.add(application["id"])
         command = run["command"]
         fields(command, "argv exit_code output", "primitive command")
@@ -1101,10 +1504,13 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         observations = artifacts.json(run["observations"])
         ledger = artifacts.json(run["ledger"])
         exact_test(artifacts.bytes(command["output"]).decode(), case, run_provenance(run, revision))
-        check_observations(observations, config, selected, revision, case, faults)
+        check_observations(observations, config, selected, revision, case, faults,
+                           guest_archive=guest_archive_retry_profile(entry["id"], scenario, config),
+                           guest_sql_child=guest_sql, guest_named_child=guest_named)
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
+        check_guest_named_child_retry(ledger, observations, entry, scenario, config)
         check_held_sql_child(ledger, observations, entry, scenario, config)
         check_kv_operator_recovery(ledger, observations, entry, scenario, config)
         check_kv_retained_readback(ledger, observations, entry, scenario)
@@ -1311,13 +1717,17 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     recorded = (directory / "ledger.json").read_bytes()
     observations, ledger = read_json(observed), read_json(recorded)
     binaries = {role: {"artifact": {"sha256": digest}} for role, digest in context["binaries"].items()}
-    check_observations(observations, config, binaries, revision, case, faults, development)
+    check_observations(observations, config, binaries, revision, case, faults, development,
+                       guest_archive=guest_archive_retry_profile(entry["id"], scenario, config),
+                       guest_sql_child=guest_sql_child_retry_profile(entry["id"], scenario, config),
+                       guest_named_child=guest_named_child_retry_profile(entry["id"], scenario, config))
     require(observations["platform"] == context["platform"], "Observations name another platform than the runner's")
     require(observations["processes"] == context["processes"], "Observations differ from the runner's processes")
     if journal_path is not None:
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
+    check_guest_named_child_retry(ledger, observations, entry, scenario, config)
     check_held_sql_child(ledger, observations, entry, scenario, config)
     check_kv_operator_recovery(ledger, observations, entry, scenario, config)
     check_kv_retained_readback(ledger, observations, entry, scenario)

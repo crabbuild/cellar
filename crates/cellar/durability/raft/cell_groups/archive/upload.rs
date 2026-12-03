@@ -118,7 +118,7 @@ impl CellGroupArchiveRegistry {
                 let pending = self.pending(ticket).await?;
                 let inherited = match pending.parent {
                     Some(root) => {
-                        Graph::load(
+                        let graph = Graph::load(
                             &self.archive,
                             domain,
                             &root,
@@ -127,12 +127,14 @@ impl CellGroupArchiveRegistry {
                             reservation.clone(),
                             pool.limits.max_objects,
                         )
-                        .await?
+                        .await?;
+                        // Recheck after inherited metadata I/O; an abort cannot
+                        // produce a new owner.
+                        self.pending(ticket).await?;
+                        graph
                     }
                     None => Graph::new(pool.limits.max_objects),
                 };
-                // Recheck after metadata I/O; an abort cannot produce a new owner.
-                self.pending(ticket).await?;
                 let reuse = inherited
                     .objects
                     .iter()

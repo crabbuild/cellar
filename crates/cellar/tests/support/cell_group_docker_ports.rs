@@ -32,12 +32,20 @@ printf x >> "/workspace/hits$(printf %s "$target" | tr / -)"
 case "$target" in
 /dir) printf 'HTTP/1.1 302 Found\r\nLocation: /dir/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' ;;
 /tcp) cat >/dev/null; printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello' ;;
-/upgrade|/ws|/poll)
+/upgrade|/ws|/lost-ws|/poll|/archive)
   accept=$(printf '%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11' "$key" | sha1sum | cut -d ' ' -f 1 | xxd -r -p | base64)
   printf 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: cellar.test\r\n\r\n' "$accept"
   case "$target" in
   /upgrade) printf hello; cat ;;
-  /ws) printf '\201\005hello'; cat >/dev/null ;;
+  /ws|/lost-ws) printf '\201\005hello'; cat >/dev/null ;;
+  /archive)
+    printf '\201\007archive'
+    set -- $(dd bs=1 count=11 2>/dev/null | od -An -tu1 -v)
+    [ "$#" = 11 ] && [ "$1" = 129 ] && [ "$2" = 133 ] || exit 1
+    [ "$(($3 ^ $7))" = 112 ] && [ "$(($4 ^ $8))" = 114 ] && [ "$(($5 ^ $9))" = 111 ] || exit 1
+    [ "$(($6 ^ ${10}))" = 111 ] && [ "$(($3 ^ ${11}))" = 102 ] || exit 1
+    printf '\201\011confirmed'
+    cat >/dev/null ;;
   /poll)
     printf '\211\001p\201\005hello'
     set -- $(dd bs=1 count=7 2>/dev/null | od -An -tu1 -v)
@@ -52,7 +60,7 @@ case "$target" in
 *) printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello' ;;
 esac
 EOF
-for target in index dir dir- lost; do
+for target in index dir dir- lost lost-ws; do
   [ -e "/workspace/hits-$target" ] || : > "/workspace/hits-$target"
 done
 setsid nc -lk -p 8080 -e /bin/sh /workspace/bin/http </dev/null >/dev/null 2>&1 &
@@ -60,20 +68,30 @@ setsid nc -lk -p 8080 -e /bin/sh /workspace/bin/http </dev/null >/dev/null 2>&1 
 
 const PORTS: Suite = Suite {
     script: "container-ports",
-    cell: |context| {
-        Ok(Arc::new(Ports {
-            storage: context.storage()?,
-            container: context.container()?,
-            transports: Mutex::new(None),
-        }))
-    },
+    cell: port_cell,
     exercise: |cluster, profile, minimum| Box::pin(exercise(cluster, profile, minimum)),
 };
+
+const PORT_ARCHIVE: Suite = Suite {
+    script: "container-port-archive",
+    cell: port_cell,
+    exercise: |cluster, profile, _| Box::pin(exercise_archive(cluster, profile)),
+};
+
+fn port_cell(context: Context, store: Arc<catalog_fault::Store>) -> Result<Arc<dyn Cell>> {
+    Ok(Arc::new(Ports {
+        storage: context.storage()?,
+        container: context.container()?,
+        transports: Mutex::new(None),
+        store,
+    }))
+}
 
 struct Ports {
     storage: Storage,
     container: Container,
     transports: Mutex<Option<(Socket, WebSocket)>>,
+    store: Arc<catalog_fault::Store>,
 }
 
 fn get(target: &str) -> OutboundRequest {
@@ -81,6 +99,30 @@ fn get(target: &str) -> OutboundRequest {
 }
 
 impl Ports {
+    fn archive_frame(&self, context: &Context, id: u64, text: &str) -> Result<()> {
+        match text {
+            "archive" => {
+                ensure!(
+                    self.storage.get_json("port-archive-received")?.is_none(),
+                    "the original inbound event ran twice"
+                );
+                self.storage.put_json("port-archive-received", &json!(1))?;
+                context.websocket(id)?.send_text(context, "proof")?;
+                // Open was proved before this callback. Block the actual
+                // archive writes for this new event before it can propose.
+                self.store.group_archive_writes.arm();
+            }
+            "confirmed" => {
+                ensure!(self.storage.get_json("port-archive-received")? == Some(json!(1)));
+                ensure!(self.storage.get_json("port-archive-confirmed")?.is_none());
+                self.storage
+                    .put_json("port-archive-confirmed", &json!(true))?;
+            }
+            _ => anyhow::bail!("unexpected archive fixture frame"),
+        }
+        Ok(())
+    }
+
     /// Requests the application recorded for `target`; `Serve` creates
     /// every file the suite reads, so an absent file is a failure.
     async fn hits(&self, context: &Context, target: &str) -> Result<usize> {
@@ -240,7 +282,11 @@ impl Cell for Ports {
                     data: cellar::application::websocket::Message::Text(text),
                 } => {
                     ensure!(self.storage.get_json("port-open")? == Some(json!(id)));
-                    self.storage.put_json("port-message", &json!(text))?;
+                    if self.storage.get_json("port-archive-dial")? == Some(json!(id)) {
+                        self.archive_frame(&context, id, &text)?;
+                    } else {
+                        self.storage.put_json("port-message", &json!(text))?;
+                    }
                     return Ok(Output::Done);
                 }
                 Invocation::WebSocketClose { .. } => return Ok(Output::Done),
@@ -298,6 +344,28 @@ impl Cell for Ports {
                     );
                 }
                 "UpgradeOnce" => ensure!(self.hits(&context, "upgrade").await? == 1),
+                "LostUpgradeOnce" => {
+                    let hits = self.hits(&context, "lost-ws").await?;
+                    ensure!(hits == 1, "expected one lost WebSocket upgrade, saw {hits}");
+                    ensure!(self.storage.get_json("port-dial")?.is_none());
+                }
+                "InvalidTags" => {
+                    let result = self
+                        .container
+                        .port(&context, HTTP)?
+                        .upgrade_websocket_with_tags(
+                            &context,
+                            "ws://container/ws",
+                            Headers::new(),
+                            vec![String::new()],
+                        )
+                        .await;
+                    let error = result.err().context("an empty port tag was accepted")?;
+                    ensure!(
+                        error.to_string().contains("WebSocket tag must contain"),
+                        "{error:#}"
+                    );
+                }
                 "InvocationPorts" => self.invocation_ports(&context).await?,
                 "RetiredPorts" => {
                     let (socket, websocket) = self
@@ -310,20 +378,28 @@ impl Cell for Ports {
                     ensure!(websocket.next(&context).await.is_err());
                     ensure!(websocket.send_text(&context, "retired").is_err());
                 }
-                "PublicUpgrade" => {
+                "PublicUpgrade" | "LostUpgrade" | "ArchiveUpgrade" => {
                     let headers = cellar::application::http::Headers::new();
                     headers.set("sec-websocket-protocol", "cellar.test")?;
                     let port = self.container.port(&context, HTTP)?;
-                    let response = port
-                        .upgrade_websocket(&context, "ws://container/ws", headers)
-                        .await?;
+                    let target = match operation.as_str() {
+                        "LostUpgrade" => "ws://container/lost-ws",
+                        "ArchiveUpgrade" => "ws://container/archive",
+                        _ => "ws://container/ws",
+                    };
+                    let response = port.upgrade_websocket(&context, target, headers).await?;
                     let cellar::application::websocket::UpgradeResponse::Upgraded(socket) =
                         response
                     else {
                         anyhow::bail!("public port upgrade declined");
                     };
                     ensure!(socket.protocol() == "cellar.test");
-                    self.storage.put_json("port-dial", &json!(socket.id()))?;
+                    let key = if operation == "ArchiveUpgrade" {
+                        "port-archive-dial"
+                    } else {
+                        "port-dial"
+                    };
+                    self.storage.put_json(key, &json!(socket.id()))?;
                 }
                 "Destroy" => self.container.destroy(&context).await?,
                 _ => anyhow::bail!("unknown container port operation"),
@@ -649,6 +725,13 @@ async fn exercise(
         "the lost fetch stayed pending after reconciliation"
     );
 
+    reconcile_lost_upgrade(cluster, profile, &mut calls).await?;
+    let upgrades = observed.count("container.port.connect_websocket");
+    calls.call(cluster, "InvalidTags").await?;
+    ensure!(
+        observed.count("container.port.connect_websocket") == upgrades,
+        "invalid session tags reached the provider"
+    );
     calls.call(cluster, "PublicUpgrade").await?;
     cellar::asyncrt::timeout(TIMEOUT, async {
         let mut sequence = 0u64;
@@ -708,9 +791,203 @@ async fn exercise(
     Ok(())
 }
 
+async fn reconcile_lost_upgrade(
+    cluster: &ManagedCluster,
+    profile: &Profile,
+    calls: &mut Calls,
+) -> Result<()> {
+    const OPERATION: &str = "container.port.connect_websocket";
+    let observed = &profile.observed;
+    let openings = observed.count(OPERATION);
+    *observed.lose.lock().unwrap() = Some(OPERATION);
+    let lost = calls
+        .call(cluster, "LostUpgrade")
+        .await
+        .err()
+        .context("the lost upgrade reply cut was not reached")?;
+    ensure!(
+        lost.downcast_ref::<Arc<CellCommandError>>()
+            .is_some_and(|error| error.ambiguous),
+        "a lost upgrade reply was not ambiguous: {lost:#}"
+    );
+    ensure!(observed.count(OPERATION) == openings + 1);
+    let original = observed.last_of(OPERATION)?;
+    let Some(receipt @ ExecutionOutcome::Completed(bytes)) = original.outcome.as_ref() else {
+        anyhow::bail!("the lost upgrade did not leave a completed provider receipt")
+    };
+    let head: Value = serde_json::from_slice(bytes)?;
+    ensure!(head["value"]["upgraded"] == true);
+    ensure!(head["value"]["id"] == hex::encode(original.operation.id));
+
+    let pending = profile
+        .domain
+        .run(profile.controller.pending(original.claim.clone()))
+        .await??;
+    let pending = pending
+        .iter()
+        .find(|pending| pending.operation == original.operation)
+        .cloned()
+        .context("controller did not keep the original upgrade pending")?;
+    let recovered = profile
+        .domain
+        .run(
+            profile
+                .backend
+                .clone()
+                .reconcile(original.claim.clone(), pending),
+        )
+        .await??;
+    ensure!(
+        recovered.as_ref() == Some(receipt),
+        "the backend changed the upgrade receipt"
+    );
+
+    calls.transfer_leadership(cluster).await?;
+    calls.call(cluster, "LostUpgradeOnce").await?;
+    calls.call(cluster, "RemoteFetch").await?;
+    let successor = observed.last_of("container.port.fetch")?;
+    ensure!(
+        successor.claim.sequence() > original.claim.sequence()
+            && successor.claim.checkpoint().record == original.claim.checkpoint().record,
+        "reconciliation did not reach a higher claim in the same container generation"
+    );
+    ensure!(
+        observed.count(OPERATION) == openings + 1,
+        "recovery resubmitted the upgrade"
+    );
+    let current = profile
+        .domain
+        .run(profile.controller.pending(successor.claim))
+        .await??;
+    ensure!(
+        current.is_empty(),
+        "the original upgrade stayed pending after reconciliation"
+    );
+    Ok(())
+}
+
 /// Both image modes and both durability minima, through normal SDK calls.
 pub(crate) async fn qualify(real_rustfs: bool) -> Result<()> {
     qualify_suite(&PORTS, "CG17_CONTAINER_PORT_PASS", real_rustfs).await
+}
+
+async fn archive_state(
+    cluster: &ManagedCluster,
+    calls: &Calls,
+    sequence: &mut u64,
+    confirmed: bool,
+) -> Result<()> {
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            *sequence += 1;
+            let mut request = [234; 16];
+            request[..8].copy_from_slice(&sequence.to_be_bytes());
+            let leader = calls.leader(cluster).await?;
+            let cell = cluster.hosts[leader].cell(calls.history.clone())?;
+            let receipt = cell
+                .query(
+                    ProposalId::new(request)?,
+                    &cell.contract("PortArchive")?,
+                    Vec::new(),
+                    QueryOptions {
+                        consistency: QueryConsistency::Linearizable,
+                        timeout: TIMEOUT,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let state: (Option<u64>, Option<bool>) = serde_json::from_slice(&receipt.result)?;
+            if state == (Some(1), confirmed.then_some(true)) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            ensure!(
+                state.0.is_none_or(|count| count == 1) && (confirmed || state.1.is_none()),
+                "the peer confirmed output before the archive was released: {state:?}"
+            );
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("leased port archive state did not reach the expected event")?
+}
+
+async fn exercise_archive(cluster: &mut ManagedCluster, profile: &Profile) -> Result<()> {
+    let history = CellHistory {
+        cluster: cluster.history.cluster,
+        namespace: cluster.history.namespace,
+        cell: CellId::new("Counter:archive-port")?,
+        incarnation: IncarnationId::new([234; 16])?,
+    };
+    let mut calls = Calls {
+        history,
+        minimum: Durability::S3,
+        sequence: 0,
+        members: (1..=cluster.hosts.len() as u64).collect(),
+    };
+    let leader = calls.leader(cluster).await?;
+    cluster.hosts[leader]
+        .cell(calls.history.clone())?
+        .enroll(
+            CellEnrollmentRequest {
+                creation: ProposalId::new([235; 16])?,
+                durability: Durability::S3,
+            },
+            TIMEOUT,
+        )
+        .await?;
+    calls.call(cluster, "Start").await?;
+    calls.call(cluster, "Serve").await?;
+    let store = cluster.fixtures[0].store.clone();
+    let entered = store.group_archive_writes.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let mut queries = 0;
+    let held = async {
+        calls.call(cluster, "ArchiveUpgrade").await?;
+        let opening = profile
+            .observed
+            .last_of("container.port.connect_websocket")?;
+        cellar::asyncrt::timeout(TIMEOUT, &mut entered)
+            .await
+            .context("the inbound event did not reach an archive PUT")?;
+        archive_state(cluster, &calls, &mut queries, false).await?;
+        ensure!(
+            !profile
+                .observed
+                .leased_writes
+                .lock()
+                .unwrap()
+                .contains(&opening.operation.id),
+            "the inbound event released a provider write before its S3 proof"
+        );
+        Ok::<_, anyhow::Error>(opening.operation.id)
+    }
+    .await;
+    store.group_archive_writes.release();
+    let opening = held?;
+    archive_state(cluster, &calls, &mut queries, true).await?;
+    ensure!(
+        profile
+            .observed
+            .leased_writes
+            .lock()
+            .unwrap()
+            .contains(&opening),
+        "the original opening had no provider write after its proof"
+    );
+    calls.call(cluster, "Destroy").await?;
+    ensure!(docker_execution::physical_resources(&profile.domain, &profile.policy).await? == 0);
+    Ok(())
+}
+
+pub(crate) async fn qualify_archive() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(run(rooted, Durability::S3, &PORT_ARCHIVE, true))
+            .await
+            .with_context(|| format!("leased port event S3 gate, extents={rooted}"))?;
+        eprintln!("CG17_CONTAINER_PORT_ARCHIVE_PASS extents={rooted} minimum=S3");
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]

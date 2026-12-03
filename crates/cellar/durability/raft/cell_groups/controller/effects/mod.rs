@@ -10,7 +10,7 @@ use super::*;
 use crate::application::consensus::RaftClass;
 use crate::raft::budget::Budget;
 use crate::raft::cell_groups::{CellGroupDispatcher, CellSqlOptions};
-use crate::raft::effects::RaftEffectOptions;
+use crate::raft::effects::{scan::RecoveryScanPreference, RaftEffectOptions};
 use cellar_logic::{
     cell_group::{CellHistory, CellId, GroupHistory},
     consensus::{ClusterId, LogIndex, NamespaceId},
@@ -164,7 +164,7 @@ impl CellGroupController {
 pub(super) struct Manager {
     group: Option<GroupHistory>,
     cells: BTreeMap<GroupHistory, CellId>,
-    invocation_first: BTreeSet<GroupHistory>,
+    recovery_preference: BTreeMap<GroupHistory, RecoveryScanPreference>,
     hints: BTreeMap<GroupHistory, (LogIndex, Option<u64>)>,
     waiting: BTreeSet<(u64, GroupHistory)>,
     /// Groups whose last turn found them not ready, and the wall time of their
@@ -181,7 +181,7 @@ pub(super) struct Manager {
 pub(super) struct Completed {
     pub(super) group: GroupHistory,
     cell: Option<CellId>,
-    invocation_first: bool,
+    recovery_preference: RecoveryScanPreference,
     interval: u64,
     result: Result<bool, turn::Error>,
 }
@@ -281,7 +281,7 @@ impl Manager {
 
     pub fn remove(&mut self, group: &GroupHistory) {
         self.cells.remove(group);
-        self.invocation_first.remove(group);
+        self.recovery_preference.remove(group);
         self.ready.remove(group);
         if let Some((_, Some(at))) = self.hints.remove(group) {
             self.waiting.remove(&(at, *group));
@@ -365,7 +365,11 @@ impl Manager {
             let work = admission.work.take();
             let group = *group;
             let after = self.cells.get(&group).cloned();
-            let mut invocation_first = self.invocation_first.contains(&group);
+            let mut recovery_preference = self
+                .recovery_preference
+                .get(&group)
+                .copied()
+                .unwrap_or_default();
             let registration = registration.clone();
             drop(admission);
             let shared = shared.clone();
@@ -380,7 +384,7 @@ impl Manager {
                     &shared,
                     reservation,
                     &mut cell,
-                    &mut invocation_first,
+                    &mut recovery_preference,
                 ))
                 .catch_unwind()
                 .await
@@ -388,7 +392,7 @@ impl Manager {
                 Completed {
                     group,
                     cell,
-                    invocation_first,
+                    recovery_preference,
                     interval: registration.options.interval_ms,
                     result,
                 }
@@ -451,10 +455,11 @@ impl Manager {
             && next != turn::AfterTurn::Defer
             && self.hints.contains_key(&completed.group)
         {
-            if completed.invocation_first {
-                self.invocation_first.insert(completed.group);
+            if completed.recovery_preference == RecoveryScanPreference::PreviousOperation {
+                self.recovery_preference.remove(&completed.group);
             } else {
-                self.invocation_first.remove(&completed.group);
+                self.recovery_preference
+                    .insert(completed.group, completed.recovery_preference);
             }
         }
         self.schedule(

@@ -1,32 +1,64 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! The application under test: one registered Raft class for the `sdk` path,
-//! a native fetch handler and an Axum router on the same public listener.
-use crate::configuration::{worker_options, Namespace, Target, PROBE, SCRIPT};
-use crate::container_port;
+//! The Raft SDK probe, native fetch handler, and Axum router share one public
+//! listener. The forwarded capacity diagnostic registers a second cell class.
+use crate::configuration::{
+    worker_options, Config, Namespace, Target, FORWARDED_CAPACITY_CLASS, PROBE, SCRIPT,
+};
 use crate::kv;
 use crate::queue;
 use crate::sql::{self, Request};
+use crate::{binding_capacity, container_outbound, container_port};
 use anyhow::{Context as _, Result};
 use cellar::engine_api::{HttpResponse, RpcData, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
 use cellar::sdk::{
-    consensus::*, Application, Cell, CellIdentity, Context, DeploymentGraph, HandlerFuture,
-    Invocation, Output, RaftClass, Registry,
+    consensus::*, containers::supervise, Application, Cell, CellIdentity, Context, DeploymentGraph,
+    HandlerFuture, Invocation, Output, RaftClass, Registry,
 };
 use cellar_container::controller::NativeContainerAdapter;
 use futures_util::TryStreamExt as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Instant};
 use subtle::ConstantTimeEq as _;
 
 /// Request bodies stay small; every operation is a short scripted step.
 const MAX_BODY: usize = 16 * 1024;
 
-pub fn deployment(target: Target) -> DeploymentGraph {
+pub(crate) fn binding_fingerprint(operation: &str, input: &[u8]) -> Option<String> {
+    (tracing::enabled!(target: "cellar::primitive::sdk_binding", tracing::Level::DEBUG)
+        && (sql::OPERATIONS.contains(&operation) || kv::OPERATIONS.contains(&operation)))
+    .then(|| hex::encode(Sha256::digest(input)))
+}
+
+async fn trace_binding<T, E>(
+    operation: &str,
+    input: &str,
+    work: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
+    let Some(body_sha256) = binding_fingerprint(operation, input.as_bytes()) else {
+        return work.await;
+    };
+    let started = Instant::now();
+    tracing::debug!(target: "cellar::primitive::sdk_binding",
+        phase = "callback_entered", %operation, %body_sha256);
+    let result = work.await;
+    tracing::debug!(target: "cellar::primitive::sdk_binding",
+        phase = "callback_finished", %operation, %body_sha256,
+        success = result.is_ok(), elapsed_ms = started.elapsed().as_millis() as u64);
+    result
+}
+
+pub fn deployment(config: &Config, outbound: bool) -> DeploymentGraph {
+    let target = config.target;
+    let target_class = if config.binding_capacity_forwarded {
+        FORWARDED_CAPACITY_CLASS
+    } else {
+        target.namespace().class()
+    };
     let (sql_bindings, kv_bindings) = match target {
-        Target::Sql => (
+        Target::Sql if !config.binding_capacity_forwarded => (
             vec![
                 ("DB0".into(), "primitive/d0".into()),
                 ("DB1".into(), "primitive/d1".into()),
@@ -40,7 +72,7 @@ pub fn deployment(target: Target) -> DeploymentGraph {
                 ("KV1".into(), "primitive/k1".into()),
             ],
         ),
-        Target::Queue => (vec![], vec![]),
+        Target::Sql | Target::Queue => (vec![], vec![]),
     };
     let mut graph = DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
@@ -49,7 +81,7 @@ pub fn deployment(target: Target) -> DeploymentGraph {
         version: crate::configuration::VERSION.into(),
         prefix: SCRIPT.into(),
         options: WorkerConfigOptions {
-            do_classes: vec![PROBE.into(), target.namespace().class().into()],
+            do_classes: vec![PROBE.into(), target_class.into()],
             sql_bindings,
             kv_bindings,
             queue_bindings: if target == Target::Queue {
@@ -69,11 +101,31 @@ pub fn deployment(target: Target) -> DeploymentGraph {
         fence_image: None,
         container_images: vec![],
     });
+    if config.binding_capacity {
+        let capacity_class = if config.binding_capacity_forwarded {
+            target_class
+        } else {
+            PROBE
+        };
+        graph
+            .primary
+            .options
+            .bindings
+            .push((binding_capacity::BINDING.into(), capacity_class.into()));
+    }
     if target == Target::Queue {
         graph.cohosted = [Namespace::Queue, Namespace::DeadLetter]
             .into_iter()
             .map(queue::deployment)
             .collect();
+    }
+    if outbound {
+        graph.primary.services.push((
+            container_outbound::SERVICE_BINDING.into(),
+            container_outbound::SERVICE.into(),
+            None,
+        ));
+        graph.cohosted.push(container_outbound::deployment());
     }
     graph
 }
@@ -82,9 +134,24 @@ fn digest(label: &str) -> [u8; 32] {
     Sha256::digest(format!("cellar-primitive-coverage/{label}").as_bytes()).into()
 }
 
+fn capacity_target_operations(class: RaftClass) -> Result<RaftClass> {
+    Ok(class
+        .json_cell_rpc(binding_capacity::SEED, digest(binding_capacity::SEED))?
+        .cell_rpc(binding_capacity::HOLD, digest(binding_capacity::HOLD))?
+        .query(
+            binding_capacity::STATE,
+            digest(binding_capacity::STATE),
+            |query, _| binding_capacity::state(&query.storage()),
+        )?)
+}
+
 /// The `sdk` path's class: each scripted operation is a JSON cell RPC,
 /// so its result is retained in the command receipt.
-fn probe(target: Target, adapter: Option<Arc<NativeContainerAdapter>>) -> Result<RaftClass> {
+fn probe(
+    target: Target,
+    adapter: Option<Arc<NativeContainerAdapter>>,
+    binding_capacity: Option<&binding_capacity::Cut>,
+) -> Result<RaftClass> {
     let mut class = RaftClass::new(PROBE, 1, digest("schema"))?
         .initializer(digest("initializer"), |_, _| Ok(()))?;
     let operations: &[&str] = match target {
@@ -95,46 +162,85 @@ fn probe(target: Target, adapter: Option<Arc<NativeContainerAdapter>>) -> Result
     for &operation in operations {
         class = class.json_cell_rpc(operation, digest(operation))?;
     }
+    if let Some(cut) = binding_capacity {
+        class = class.json_cell_rpc(binding_capacity::RELAY, digest(binding_capacity::RELAY))?;
+        if !cut.forwarded {
+            class = capacity_target_operations(class)?;
+        }
+    }
     if let Some(adapter) = adapter {
         class = class
             .container_adapter(adapter)?
-            .json_cell_rpc(container_port::OPERATION, digest(container_port::OPERATION))?;
+            .json_cell_rpc(container_port::OPERATION, digest(container_port::OPERATION))?
+            .cell_fetch(digest("container-cell-fetch"))?
+            .durable_callbacks()?
+            .cell_websockets()?
+            .query(
+                container_port::SOCKET_STATE,
+                digest(container_port::SOCKET_STATE),
+                |query, _| {
+                    Ok(serde_json::to_vec(
+                        &query.storage().get_json(container_port::SOCKET_STATE)?,
+                    )?)
+                },
+            )?;
     }
     Ok(class)
 }
 
 /// A probe cell runs the same operations as the stateless handlers.
-struct Probe(Target);
+struct Probe {
+    target: Target,
+    supervised_ports: bool,
+    binding_capacity: Option<Arc<binding_capacity::Cut>>,
+}
 
 impl Cell for Probe {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
-            let Invocation::CellRpc {
-                method,
-                args: RpcData::Json(input),
-            } = invocation
-            else {
-                anyhow::bail!("probe cells accept JSON cell RPC only")
+            let (method, input) = match invocation {
+                Invocation::CellRpc {
+                    method,
+                    args: RpcData::Json(input),
+                } => (method, input),
+                event @ (Invocation::WebSocketOpen { .. }
+                | Invocation::WebSocketMessage { .. }
+                | Invocation::WebSocketClose { .. }) => {
+                    return container_port::websocket_event(&context, event);
+                }
+                _ => anyhow::bail!("probe cells accept JSON cell RPC only"),
             };
+            if let Some(cut) = &self.binding_capacity {
+                if method == binding_capacity::RELAY
+                    || (!cut.forwarded
+                        && matches!(
+                            method.as_str(),
+                            binding_capacity::SEED | binding_capacity::HOLD
+                        ))
+                {
+                    return binding_capacity::invoke(cut, &context, &method, &input).await;
+                }
+            }
             if method == container_port::OPERATION {
-                let result = container_port::execute(&context, &input).await?;
+                let result =
+                    container_port::execute(&context, &input, self.supervised_ports).await?;
                 return Ok(Output::Rpc(RpcData::Json(
                     json!({"ok": result}).to_string(),
                 )));
             }
-            if self.0 == Target::Kv {
+            if self.target == Target::Kv {
                 let request: kv::Request = serde_json::from_str(&input)?;
                 anyhow::ensure!(
                     method.strip_prefix("kv-") == Some(request.operation())
                         && request.path == "sdk",
                     "probe request names another operation or path"
                 );
-                let result = kv::execute(&context, request).await?;
+                let result = trace_binding(&method, &input, kv::execute(&context, request)).await?;
                 return Ok(Output::Rpc(RpcData::Json(
                     json!({"ok": result}).to_string(),
                 )));
             }
-            if self.0 == Target::Queue {
+            if self.target == Target::Queue {
                 let request: queue::Request = serde_json::from_str(&input)?;
                 anyhow::ensure!(
                     method.strip_prefix("queue-") == Some(request.operation.as_str())
@@ -153,13 +259,14 @@ impl Cell for Probe {
             // a retry with the same command identity replays it. An unresolved
             // binding call fails the command, which the caller retries with
             // its original identity.
-            let result = match sql::execute(&context, &request).await {
-                Ok(value) => json!({"ok": value}),
-                Err(error) => match sql::classify(error) {
-                    sql::Failure::Refused(refusal) => json!({"refused": refusal}),
-                    sql::Failure::Unresolved(message) => anyhow::bail!(message),
-                },
-            };
+            let result =
+                match trace_binding(&method, &input, sql::execute(&context, &request)).await {
+                    Ok(value) => json!({"ok": value}),
+                    Err(error) => match sql::classify(error) {
+                        sql::Failure::Refused(refusal) => json!({"refused": refusal}),
+                        sql::Failure::Unresolved(message) => anyhow::bail!(message),
+                    },
+                };
             Ok(Output::Rpc(RpcData::Json(result.to_string())))
         })
     }
@@ -225,18 +332,45 @@ fn path(url: &str) -> String {
 pub fn application(
     token: Arc<str>,
     target: Target,
-    adapter: Option<Arc<NativeContainerAdapter>>,
+    ports: Option<container_port::Fixture>,
+    binding_capacity: Option<Arc<binding_capacity::Cut>>,
 ) -> Result<Arc<dyn Application>> {
     let bearer = token.clone();
-    let native = Arc::new(
-        Registry::new(move |context, invocation| {
-            Box::pin(native_request(context, invocation, bearer.clone(), target))
-        })
-        .raft_primitives()?
-        .raft_cell(probe(target, adapter)?, move |_, _| {
-            Ok(Arc::new(Probe(target)))
-        })?,
-    );
+    let adapter = ports.as_ref().map(|ports| ports.adapter.clone());
+    let supervision = ports.and_then(|ports| ports.supervision);
+    let supervised_ports = supervision.is_some();
+    let forwarded = binding_capacity
+        .as_ref()
+        .filter(|cut| cut.forwarded)
+        .cloned();
+    let native = Registry::new(move |context, invocation| {
+        Box::pin(native_request(context, invocation, bearer.clone(), target))
+    })
+    .raft_primitives()?
+    .raft_cell(
+        probe(target, adapter, binding_capacity.as_deref())?,
+        move |_, _| {
+            Ok(Arc::new(Probe {
+                target,
+                supervised_ports,
+                binding_capacity: binding_capacity.clone(),
+            }))
+        },
+    )?;
+    let native = Arc::new(match forwarded {
+        Some(cut) => {
+            let class = RaftClass::new(
+                FORWARDED_CAPACITY_CLASS,
+                1,
+                digest("capacity-target-schema"),
+            )?
+            .initializer(digest("capacity-target-initializer"), |_, _| Ok(()))?;
+            native.raft_cell(capacity_target_operations(class)?, move |_, _| {
+                Ok(Arc::new(binding_capacity::TargetCell(cut.clone())))
+            })?
+        }
+        None => native,
+    });
     let router = axum::Router::new()
         .fallback(axum_request)
         .layer(axum::Extension((token, target)));
@@ -244,7 +378,11 @@ pub fn application(
         router,
         native.clone(),
     ));
-    Ok(Arc::new(App { native, axum }))
+    let application: Arc<dyn Application> = Arc::new(App { native, axum });
+    Ok(match supervision {
+        Some(supervision) => supervise(application, supervision),
+        None => application,
+    })
 }
 
 fn authorized(headers: &[(String, String)], token: &str) -> bool {

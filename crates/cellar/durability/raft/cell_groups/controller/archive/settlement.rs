@@ -9,10 +9,14 @@ use crate::raft::cell_groups::{
 };
 use crate::raft::execution::{CommandRequest, ExecutionError, ExecutionLimits};
 use cellar_logic::cell_group::GroupRoute;
-use std::sync::{atomic::AtomicBool, Mutex, Weak};
+use std::sync::{atomic::AtomicBool, Mutex};
+
+// The SQL worker holds a client while the controller holds a weak SQL pool.
+// Erase the captured weak reference so worker auto-trait checks stop here.
+type UpgradeController = dyn Fn() -> Option<Arc<Shared>> + Send + Sync;
 
 #[derive(Clone)]
-pub(crate) struct Client(Weak<Shared>);
+pub(crate) struct Client(Arc<UpgradeController>);
 
 pub(crate) struct OutputProof {
     _coverage: CellGroupArchiveCoverage,
@@ -26,6 +30,11 @@ pub(crate) struct OutputProof {
 }
 
 impl OutputProof {
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(crate) fn qualification_archive_marker(&self) -> &GroupManifest {
+        self._coverage.marker()
+    }
+
     pub(crate) async fn require_current(
         &self,
         domain: &crate::asyncrt::DomainToken,
@@ -220,11 +229,16 @@ impl CellGroupController {
         if !self.handle.0.domain.same_owner(domain) {
             return Err(RuntimeError::Invalid("S3 controller domain".into()));
         }
-        Ok(Client(Arc::downgrade(&self.handle.0)))
+        let controller = Arc::downgrade(&self.handle.0);
+        Ok(Client(Arc::new(move || controller.upgrade())))
     }
 }
 
 impl Client {
+    fn controller(&self) -> std::result::Result<Arc<Shared>, CellDispatchError> {
+        (self.0)().ok_or(CellDispatchError::Runtime(RuntimeError::Closed))
+    }
+
     /// Coalesce background cuts while an admitted native callback creates its
     /// dependent checkpoints. This hint owns no proof, timer or I/O work. Only
     /// a successful final S3 proof can mark archive progress for its cohort.
@@ -237,10 +251,7 @@ impl Client {
     ) -> std::result::Result<super::foreground::Invocation, CellDispatchError> {
         self.require_runtime(runtime)?;
         self.require_group(route)?;
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         let now = shared
             .domain
             .mono_ms()
@@ -274,10 +285,7 @@ impl Client {
         &self,
         runtime: &CellGroupRuntime,
     ) -> std::result::Result<(), CellDispatchError> {
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         if !shared.runtime.same_owner(runtime) {
             return Err(CellDispatchError::Runtime(RuntimeError::Invalid(
                 "S3 runtime owner".into(),
@@ -290,10 +298,7 @@ impl Client {
         &self,
         route: &GroupRoute,
     ) -> std::result::Result<(), CellDispatchError> {
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         if shared.closing.load(Ordering::Acquire) {
             return Err(CellDispatchError::Runtime(RuntimeError::Closed));
         }
@@ -427,10 +432,7 @@ impl Client {
     ) -> std::result::Result<CommandSettled, CellDispatchError> {
         self.require_runtime(runtime)?;
         self.require_group(&route)?;
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         let output = Output::Command(receipt);
         let bytes = output.retained_bytes()?;
         let (max_bytes, max_items) = shared.s3.capacity();
@@ -545,10 +547,7 @@ impl Client {
     ) -> std::result::Result<Prepared, CellDispatchError> {
         self.require_runtime(runtime)?;
         self.require_group(&route)?;
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         let permit = shared
             .s3
             .acquire(output.retained_bytes()?)
@@ -564,10 +563,7 @@ impl Client {
         deadline: u64,
         permit: Permit,
     ) -> std::result::Result<Prepared, CellDispatchError> {
-        let shared = self
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = self.controller()?;
         if shared.closing.load(Ordering::Acquire) {
             return Err(CellDispatchError::Runtime(RuntimeError::Closed));
         }
@@ -628,10 +624,7 @@ impl Prepared {
             receiver,
             _cancel,
         } = self;
-        let shared = client
-            .0
-            .upgrade()
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        let shared = client.controller()?;
         let timer = shared
             .domain
             .sleep_until(request.deadline)

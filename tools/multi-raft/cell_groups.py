@@ -216,12 +216,14 @@ SUITES = {
         (
             "rustfs_docker_exec_sessions_fence_custody_and_reconcile_openings",
             "rustfs_docker_ports_relay_fence_and_reconcile_fetches",
+            "rustfs_docker_leased_port_event_waits_for_archive_proof",
         ),
         "Interactive exec and port sessions over a pinned Docker Engine and real RustFS.",
-        "Both image modes and Quorum/S3 namespace minima per case. The port case covers "
+        "Both image modes. The custody cases cover Quorum and S3 namespace minima. The port case covers "
         "bounded HTTP fetch, leased WebSocket openings and invocation-owned TCP and WebSockets. "
-        "It checks same-generation server continuity and stale-claim refusal. Voters share one "
-        "native process. Independent-voter "
+        "It checks same-generation server continuity and stale-claim refusal. The S3 event case holds "
+        "archive writes after an inbound callback and checks that the provider write waits for proof. "
+        "Voters share one native process. Independent-voter "
         "SIGKILL, complete WebSocket lifecycle and formal CG-17 evidence remain separate.",
     ),
     "controller-provider": (
@@ -291,6 +293,28 @@ SUITES = {
         "or turning an unknown parent into success. One SQL worker per native voter. "
         "No full primitive family, deployment/clock fault, independent voter process, "
         "load or all-voter disk loss is qualified by this suite.",
+    ),
+    "binding-capacity": (
+        "native_cell_groups_primitives",
+        (
+            "rustfs_quorum_settles_binding_at_receipt_and_client_capacity",
+            "rustfs_s3_settles_binding_at_receipt_and_client_capacity",
+            "rustfs_quorum_settles_binding_at_full_image",
+            "rustfs_s3_settles_binding_at_full_image",
+            "rustfs_quorum_settles_full_image_binding_after_leader_stop",
+            "rustfs_s3_settles_full_image_binding_after_leader_stop",
+            "rustfs_s3_target_settles_full_image_binding_after_leader_stop",
+            "rustfs_extent_s3_target_settles_full_image_binding_after_leader_stop",
+        ),
+        "exact interrupted binding settlement at target receipt, client and image capacity",
+        "Native RF3 with RustFS, one SQL worker per voter, and the original deadlines. "
+        "At both minima the receipt and client case holds a checkpointed child and rejoins the original voter disks. "
+        "The full-image case commits the first child checkpoint at the SQLite ceiling, rolls back its "
+        "final result transaction and proves the original parent and child receipts after retained restart "
+        "or an orderly shutdown of the leader host in a shared process. The S3 target profile also "
+        "proves the child's S3 namespace admission floor in both materialized and extent images. "
+        "Independent voter process loss remains "
+        "separate evidence.",
     ),
     "binding-ack-recovery": (
         "native_cell_groups_primitives",
@@ -442,6 +466,18 @@ SUITES = {
         "cells, Axum ingress, independent voter processes, owner partition or complete WebSocket "
         "family is qualified.",
     ),
+    "javascript-axum-websockets": (
+        "shared_websockets",
+        (
+            "rustfs_javascript_axum_websocket_sessions_survive_leader_moves",
+            "rustfs_node_axum_websocket_sessions_survive_leader_moves",
+        ),
+        "the V8 and Node Rooms over Axum on hosted shared RF3",
+        "Materialized Quorum through CellarService. Verify attachments, tags, auto-response "
+        "renewals and dialed frames across a leader move. Stop the leader and check survival "
+        "of the other owner's session, its peer's 1006 close callback, reconnect and typed "
+        "polled refusal. Each runtime hosts its three voters in one process.",
+    ),
     "python-websockets": (
         "shared_websockets",
         ("rustfs_python_websocket_sessions_survive_leader_moves",),
@@ -454,6 +490,15 @@ SUITES = {
         "uncommitted failures. One CPython application serves the four configurations in "
         "turn. No Axum ingress, independent voter processes, owner partition or complete "
         "WebSocket family is qualified.",
+    ),
+    "python-axum-websockets": (
+        "shared_websockets",
+        ("rustfs_python_axum_websocket_sessions_survive_leader_moves",),
+        "the CPython Room over Axum on hosted shared RF3",
+        "Materialized Quorum through CellarService. Verify attachments, tags, auto-response "
+        "renewals and dialed frames across a leader move. Stop the leader and check survival "
+        "of the other owner's session, its peer's 1006 close callback, reconnect and typed "
+        "polled refusal. The voters share one host process.",
     ),
     "javascript-bindings": (
         "shared_bindings",
@@ -476,6 +521,60 @@ SUITES = {
         "Observe the completed cron occurrence and its committed guest effect through different "
         "voters. Three voters share one host process. Typed RPC has a separate gate.",
     ),
+    "javascript-queue-s3": (
+        "shared_bindings",
+        ("rustfs_javascript_shared_queue_isolated_extents_s3",
+         "rustfs_node_shared_queue_isolated_extents_s3"),
+        "forwarded V8 and Node Queue delivery on shared RF3 with extent images and an S3 minimum",
+        "An ordinary guest publishes one message. Read the delivery through a separate SQL "
+        "group, verify broker settlement and an empty dead-letter queue, then repeat the SQL "
+        "read. Three voters share one host process.",
+    ),
+    "python-queue-s3": (
+        "shared_bindings",
+        ("rustfs_python_shared_queue_isolated_extents_s3",),
+        "forwarded CPython Queue delivery on shared RF3 with extent images and an S3 minimum",
+        "An ordinary guest publishes one message. Read the delivery through a separate SQL "
+        "group, verify broker settlement and an empty dead-letter queue, then repeat the SQL "
+        "read. Three voters share one host process.",
+    ),
+    "python-alarm-leader": (
+        "shared_alarm",
+        ("rustfs_python_shared_alarm_fires_after_its_leader_stops",),
+        "a CPython storage alarm retained after its group leader stops",
+        "Materialized Quorum. Set and read two alarms, delete one, and stop the owner "
+        "before their common deadline. The successor fires the original live alarm "
+        "without an application request and retains its callback effect. The deleted "
+        "alarm stays absent. The three voters start in one host process.",
+    ),
+    "python-cron-leader": (
+        "shared_cron",
+        ("rustfs_python_shared_cron_declines_retry_after_leader_stop",),
+        "a forwarded CPython scheduled callback after the cron-group leader stops",
+        "Materialized Quorum. Stop the voter that owns the armed cron occurrence. Observe "
+        "the same occurrence in a higher term, one committed guest SQL effect, the terminal "
+        "no-retry history and the next alarm. The three voters start in one host process.",
+    ),
+    "python-named-service-cancellation": (
+        "shared_named_service",
+        ("rustfs_python_shared_named_service_cancels_after_checkpoint",),
+        "a native Raft cell calls an ordinary CPython provider through a named service",
+        "Materialized Quorum through Axum. Read the committed source checkpoint while the "
+        "provider waits, check the caller's original abort reason and the provider's joined "
+        "callback, and verify a fresh service result. All three voters share one host process.",
+    ),
+    "javascript-named-service-cancellation": (
+        "shared_named_service",
+        (
+            "rustfs_javascript_shared_named_service_cancels_after_checkpoint",
+            "rustfs_node_axum_shared_named_service_cancels_after_checkpoint",
+        ),
+        "a native Raft cell calls ordinary V8 and Node providers through a named service",
+        "Materialized Quorum, native V8 ingress and Node through Axum. Check the committed "
+        "source checkpoint, original abort reason, expiry of the pending guest SDK operation "
+        "and closure of its live HTTP connection, then call the provider again. All three "
+        "voters share one host process.",
+    ),
     "javascript-typed-rpc": (
         "shared_typed_rpc",
         (
@@ -494,6 +593,35 @@ SUITES = {
         "Both image forms and Quorum/S3 minima. Check exact i64 counts, a replayed "
         "business receipt, operation conflict and an independent read after leader transfer. "
         "Three voters share one host process. Requires the pinned protobuf distribution.",
+    ),
+    "python-dependent-typed-rpc": (
+        "shared_typed_rpc",
+        ("rustfs_python_shared_dependent_typed_rpc_preserves_target_receipt",),
+        "CPython generated RPC between separate shared Raft groups",
+        "Materialized Quorum. A guest caller cell invokes a registered guest provider. "
+        "The target moves leaders, accepts a later write and returns the original receipt "
+        "on replay. Check a typed conflict and an independent read. Three voters share "
+        "one host process. Requires the pinned protobuf distribution.",
+    ),
+    "javascript-dependent-typed-rpc": (
+        "shared_typed_rpc",
+        (
+            "rustfs_javascript_shared_dependent_typed_rpc_preserves_target_receipt",
+            "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt",
+        ),
+        "V8 and Node generated RPC between separate shared Raft groups",
+        "Materialized Quorum through native V8 ingress and Node with Axum. The target "
+        "moves leaders, accepts a later write and returns the original receipt on replay. "
+        "Check a typed conflict and an independent read. Three voters share one host "
+        "process. Requires the built tools/rpc fixtures.",
+    ),
+    "javascript-dependent-typed-rpc-s3": (
+        "shared_typed_rpc",
+        ("rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3",),
+        "Node generated RPC between separate shared Raft groups",
+        "Extents and S3 through Axum. Check higher-term provider transfer, the original "
+        "receipt after a later mutation, changed-input conflict and independent readback. "
+        "Three voters share one host process. Requires the built tools/rpc fixtures.",
     ),
     "auxiliary-streams": (
         "native_cell_groups_primitives",
@@ -584,6 +712,47 @@ SUITES = {
         "bounded autonomous garbage collection, original receipt replay, retained "
         "restart, archive PUT refusal, RF3 voter replacement through a standby, park/wake and quorum refusal. Host-native TLS voters share a process; "
         "no HTTP/operator CLI, independent voter limits, sustained load or all-voter disk loss is qualified by this suite.",
+    ),
+    "python-filesystem-leader": (
+        "shared_filesystem",
+        ("rustfs_python_shared_filesystem_recovers_after_leader_stop",),
+        "CPython filesystem and Storage state after the shared-group leader stops",
+        "Materialized Quorum through Axum. Publish a checked file and cell-state batch, then "
+        "verify exact payload, inode and metadata after renaming the open file and stopping "
+        "the owner. A retired descriptor refuses a write with no completed bytes. The voters "
+        "share one host process.",
+    ),
+    "python-guest-deadline": (
+        "primitive_guest_storage",
+        ("rustfs_python_packaged_storage_retires_expired_context",),
+        "CPython context retirement after the public ingress deadline",
+        "Materialized Quorum. Keep a parked callback and its caller alive across the "
+        "five-second deadline. Check both committed writes, task cleanup, bridge admission "
+        "release, retired-context refusal and a fresh same-cell call. The owner stays "
+        "ready in the same term. Three voters share one host process.",
+    ),
+    "javascript-guest-deadline": (
+        "primitive_guest_storage",
+        (
+            "rustfs_v8_bundled_storage_retires_expired_context",
+            "rustfs_node_packaged_storage_retires_expired_context",
+        ),
+        "V8 and Node context retirement after the public ingress deadline",
+        "Materialized Quorum. Check both committed writes, bridge admission release, "
+        "retired-context refusal and a fresh same-cell call under the same owner and term. "
+        "Each runtime hosts three voters in one process. Requires the built guest bundle "
+        "at CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE and a supported Node executable.",
+    ),
+    "javascript-filesystem-leader": (
+        "shared_filesystem",
+        (
+            "rustfs_javascript_axum_shared_filesystem_recovers_after_leader_stop",
+            "rustfs_node_axum_shared_filesystem_recovers_after_leader_stop",
+        ),
+        "V8 and Node filesystem and Storage state after the shared-group leader stops",
+        "Materialized Quorum through Axum. Check exact bytes, inode and metadata after "
+        "renaming an open file and stopping the owner. The retired descriptor refuses a "
+        "write with no completed bytes. Each runtime hosts three voters in one process.",
     ),
     "filesystem-conformance": (
         "native_cell_groups_primitives",
@@ -1175,11 +1344,26 @@ SUITES = {
 # features its test target needs. Every other suite qualifies `cellar` itself.
 ADAPTER_PACKAGES = {
     "javascript-websockets": ("cellar-javascript", "embed,node"),
+    "javascript-axum-websockets": ("cellar-javascript", "embed,node"),
     "python-websockets": ("cellar-python", "embed"),
+    "python-axum-websockets": ("cellar-python", "embed"),
     "javascript-bindings": ("cellar-javascript", "embed,node"),
     "python-bindings": ("cellar-python", "embed"),
+    "python-cron-leader": ("cellar-python", "embed"),
+    "python-alarm-leader": ("cellar-python", "embed"),
+    "python-filesystem-leader": ("cellar-python", "embed"),
+    "python-guest-deadline": ("cellar-python", "embed"),
+    "javascript-guest-deadline": ("cellar-javascript", "embed,node"),
+    "javascript-filesystem-leader": ("cellar-javascript", "embed,node"),
+    "javascript-queue-s3": ("cellar-javascript", "embed,node"),
+    "python-queue-s3": ("cellar-python", "embed"),
+    "python-named-service-cancellation": ("cellar-python", "embed"),
+    "javascript-named-service-cancellation": ("cellar-javascript", "embed,node"),
     "javascript-typed-rpc": ("cellar-javascript", "embed,node"),
     "python-typed-rpc": ("cellar-python", "embed"),
+    "python-dependent-typed-rpc": ("cellar-python", "embed"),
+    "javascript-dependent-typed-rpc": ("cellar-javascript", "embed,node"),
+    "javascript-dependent-typed-rpc-s3": ("cellar-javascript", "node"),
 }
 
 ROUTING_SUITES = ("routing-range-repairs", "routing-authority", "routing-endpoint", "routing-advice", "routing-boot", "routing-removed", "routing-read-cohorts")
@@ -1501,7 +1685,7 @@ def main():
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
-    isolated_cases = docker_suite or args.suite in ("queue-primitives", KV_PAYLOAD_SUITE)
+    isolated_cases = docker_suite or args.suite in ("binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
     if args.keep_going and not isolated_cases and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
@@ -1542,6 +1726,9 @@ def main():
                                      + limitations)
         elif docker_suite:
             record["planned_configurations"] = dict.fromkeys(cases, 4)
+        elif args.suite in ("binding-capacity", "javascript-dependent-typed-rpc-s3"):
+            record["planned_configurations"] = dict.fromkeys(cases, 1)
+            record["limitations"] = limitations
         bucket = remote["owner"] + "-cg-" + secrets.token_hex(4)
         record["s3_probe"] = probe(remote["endpoint"], bucket,
                                    credentials["RUSTFS_ACCESS_KEY"], credentials["RUSTFS_SECRET_KEY"])
@@ -1577,7 +1764,7 @@ def main():
         if docker_suite:
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if docker_suite or args.suite in ADAPTER_PACKAGES or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets"):
+        if docker_suite or args.suite in ADAPTER_PACKAGES or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1610,7 +1797,7 @@ def main():
             elif number and (docker_suite or args.suite == KV_PAYLOAD_SUITE
                              or args.suite in ROUTING_SUITES or args.suite in ADAPTER_PACKAGES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
-                             or args.suite in ("controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
+                             or args.suite in ("controller-provider", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. One decision: libtest exits 101 on a repeated
                 # --show-output. The strict success verifier remains unchanged.
@@ -1782,7 +1969,21 @@ def main():
                                        if args.suite == "native-docker" else len(cases)),
                       "image_modes_per_case": (None if args.suite == "native-docker" else
                                                0 if args.suite == "immutable-payloads" else
-                                               1 if args.suite in ("binding-settlement-diagnostic", "managed-shutdown-retirement") else 2)}), flush=True)
+                                               1 if args.suite in (
+                                                   "binding-capacity", "binding-settlement-diagnostic",
+                                                   "managed-shutdown-retirement", "python-dependent-typed-rpc",
+                                                   "javascript-dependent-typed-rpc", "javascript-dependent-typed-rpc-s3",
+                                                   "python-named-service-cancellation",
+                                                   "javascript-named-service-cancellation",
+                                                   "python-cron-leader", "python-alarm-leader",
+                                                   "javascript-queue-s3", "python-queue-s3",
+                                                   "python-axum-websockets",
+                                                   "javascript-axum-websockets",
+                                                   "python-filesystem-leader",
+                                                   "javascript-filesystem-leader",
+                                                   "python-guest-deadline",
+                                                   "javascript-guest-deadline",
+                                               ) else 2)}), flush=True)
 
 
 if __name__ == "__main__":

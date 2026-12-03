@@ -70,7 +70,7 @@ Invariants: I01, I03, I09, I10, I13.
 
 ## 11. primitives_container_restart_and_fencing
 
-Public Container, supervision and sandbox bindings persist desired state and operation identity while the provider enforces current execution fencing. Block an external operation across leader loss, then attempt old-owner execution and restart: revoked execution is refused, the successor reconciles the original operation, and persistent volumes restore according to their declared contract. Process memory and untracked external I/O are not reported as quorum-replicated state.
+Public Container, supervision and sandbox bindings persist desired state and operation identity while the provider enforces current execution fencing. Block an external operation across leader loss, then attempt old-owner execution and restart: revoked execution is refused, the successor reconciles the original operation, and persistent volumes restore according to their declared contract. Process memory and untracked external I/O are not reported as quorum-replicated state. Reopen the provider and verify that reasserting the saved fence leaves the stopped scaffold stopped. Check the original Engine identity and verify that reconciliation and Delete still reach that resource.
 
 Invariants: I01, I09, I11, I12, I13.
 
