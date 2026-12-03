@@ -293,13 +293,14 @@ pub(super) fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending
             Some(RecoveryReceipt::Claim(reference) | RecoveryReceipt::Settlement(reference))
                 if reference.outcome == ClaimOutcome::RetireReservation
         );
-    let reservation_arm = match (armed, reservation_arm) {
-        (true, Some(bytes)) if selected.is_some() => Some(
+    let reservation_arm = match (phase, armed, reservation_arm) {
+        (7, false, Some(bytes)) if selected.is_some() && bytes.as_slice() == [0; 32] => None,
+        (_, true, Some(bytes)) if selected.is_some() && bytes.as_slice() != [0; 32] => Some(
             bytes
                 .try_into()
                 .map_err(|_| anyhow::anyhow!(CommandFailure::CorruptState))?,
         ),
-        (false, None) => None,
+        (_, false, None) if phase != 7 => None,
         _ => anyhow::bail!(CommandFailure::CorruptState),
     };
     let mut hash = Sha256::new();
@@ -308,17 +309,22 @@ pub(super) fn read(connection: &Connection, key: &Key) -> Result<Option<(Pending
     if let Some(selected) = selected {
         hash.update(selected);
     }
-    Ok(Some((
-        Pending {
-            key: key.clone(),
-            body,
-            selected,
-            digest: hash.finalize().into(),
-            recovery,
-            reservation_arm,
-        },
-        phase,
-    )))
+    let pending = Pending {
+        key: key.clone(),
+        body,
+        selected,
+        digest: hash.finalize().into(),
+        recovery,
+        reservation_arm,
+    };
+    if phase == 7 {
+        super::raft_bindings::reserved_destination(
+            connection,
+            &pending.body,
+            &pending.target_history()?,
+        )?;
+    }
+    Ok(Some((pending, phase)))
 }
 
 /// One indexed due row; payload arguments are never allocated by discovery.
@@ -551,7 +557,9 @@ pub(crate) fn claim(
         let reference = ReceiptReference::new(request, false, outcome);
         let encoded = serde_json::to_vec(&reference)?;
         ensure!(encoded.len() <= 1024, CommandFailure::CorruptState);
-        let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4,recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=?8",params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),key.fingerprint.as_slice(),encoded,reference.client.as_slice(),reference.sequence.to_be_bytes().as_slice(),phase])?;
+        let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4,recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7,
+            reservation_arm=CASE WHEN phase=7 THEN NULL ELSE reservation_arm END
+            WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=?8",params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),key.fingerprint.as_slice(),encoded,reference.client.as_slice(),reference.sequence.to_be_bytes().as_slice(),phase])?;
         ensure!(changed == 1, CommandFailure::CorruptState);
         Ok(outcome)
     })
@@ -596,6 +604,14 @@ pub(crate) fn settle(
             return Ok(());
         }
         let body = &pending.body;
+        if outcome == ClaimOutcome::AbortReservation {
+            super::raft_bindings::reserved_destination(
+                connection,
+                body,
+                &pending.target_history()?,
+            )?
+            .release_unarmed(connection)?;
+        }
         if settlement.candidate_lost {
             ensure!(
                 body.enroll && pending.selected.is_none() && body.child_sequence == 1,

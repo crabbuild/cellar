@@ -422,9 +422,13 @@ reply format. Silence or exhausted routing leaves the original reservation
 outcome unresolved.
 
 The ordinary sender proves the reservation-open state after preparing and
-selecting the exact target. Opening leaves the destination counter untouched.
-After the target reserves the child identity, the source verifies the exact
-target receipt and commits the arm and destination counter together. The
+selecting the exact target. Opening reserves a fixed-width arm field and, for a
+first destination, a row with a zero predecessor. It leaves the committed
+destination counter unchanged. After the target reserves the child identity,
+the source verifies the exact receipt and replaces the existing fields to
+commit the arm and destination counter together. A proved pre-arm abort removes
+a zero predecessor before releasing the source lane. Previously committed
+predecessors are retained. The source schema uses the format-1 hard cutover. The
 target proves that arm with a fresh source read before entering the business
 operation. Both hops use the original deadline. A business request carries the
 same identity, request digest, selected history and durability across retries.

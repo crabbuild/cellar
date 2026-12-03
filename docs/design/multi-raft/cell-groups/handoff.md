@@ -20,8 +20,11 @@ JavaScript and 592 Python cells.
    acquire its command slot while the route is retained. The retained-restart
    fixture uses two ordinary slots at both levels. Main includes opt-in
    RustFS checks at Quorum and S3 with full target receipt and client counts
-   (#313). Repeat the original deadline checks and exercise independent owner
-   loss and physical byte pressure.
+   (#313). The `binding-capacity` suite runs them with distinct prefixes.
+   The source now reserves the destination row and arm bytes before admitting
+   the target. At a fixed SQLite page cap, the arm updates both in place for
+   fresh and existing destinations. Physical funding for the later source
+   claim and settlement receipts and independent owner loss remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and

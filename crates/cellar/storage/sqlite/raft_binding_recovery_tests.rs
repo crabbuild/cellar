@@ -85,6 +85,27 @@ fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
     Ok((db, scope, origin, key))
 }
 
+fn open_fixture_reservation(db: &Connection, pending: &Pending) -> Result<()> {
+    let target = pending.target_history()?;
+    db.execute(
+        "UPDATE __sys_raft_binding_intents SET phase=7,selected=?1,reservation_arm=zeroblob(32)",
+        [target.incarnation.bytes().as_slice()],
+    )?;
+    db.execute(
+        "INSERT INTO __sys_raft_binding_sequences VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            pending.body.epoch.as_slice(),
+            pending.body.lane,
+            target.cluster.bytes().as_slice(),
+            target.namespace.bytes().as_slice(),
+            target.cell.as_str(),
+            target.incarnation.bytes().as_slice(),
+            (pending.body.child_sequence - 1).to_be_bytes().as_slice()
+        ],
+    )?;
+    Ok(())
+}
+
 fn maintenance() -> crate::raft::execution::CommandRequest {
     use cellar_logic::consensus::{ClientId, CommandId};
     crate::raft::execution::CommandRequest {
@@ -211,7 +232,17 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
         observe_target_source(&db, &scope, origin, now, policy, request)
     };
     assert!(!observe(&request, 999, Durability::S3)?);
+    assert!(db
+        .execute("UPDATE __sys_raft_binding_intents SET phase=7", [])
+        .is_err());
+    open_fixture_reservation(&db, &pending)?;
+    db.execute("UPDATE __sys_raft_binding_intents SET phase=8", [])?;
+    assert!(
+        read(&db, &key).is_err(),
+        "the reserved arm cannot prove dispatch"
+    );
     db.execute("UPDATE __sys_raft_binding_intents SET phase=7", [])?;
+    let request = PrepareRead::from_pending(&read(&db, &key)?.unwrap().0)?;
     assert!(observe(&request, 999, Durability::S3)?);
     assert!(!observe(&request, 1000, Durability::S3)?);
     assert_eq!(
@@ -244,15 +275,17 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
     changed.deadline_unix_ms += 1;
     assert!(!observe(&changed, 999, Durability::S3)?);
 
+    db.execute_batch("DELETE FROM __sys_raft_binding_sequences")?;
+    assert!(observe(&request, 999, Durability::S3).is_err());
     db.execute(
-        "UPDATE __sys_raft_binding_intents SET phase=2,selected=?1",
+        "UPDATE __sys_raft_binding_intents SET phase=2,selected=?1,reservation_arm=NULL",
         [[41_u8; 16].as_slice()],
     )?;
     assert!(!observe(&request, 999, Durability::S3)?);
     let replaced = read(&db, &key)?.unwrap().0;
     let mut reselected = PrepareRead::from_pending(&replaced)?;
     assert!(!observe(&reselected, 999, Durability::S3)?);
-    db.execute("UPDATE __sys_raft_binding_intents SET phase=7", [])?;
+    open_fixture_reservation(&db, &replaced)?;
     assert!(observe(&reselected, 999, Durability::S3)?);
     let opened = reselected.clone();
     let claim_command = claim_request(Durability::S3);
@@ -313,7 +346,7 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
         attempted_release.downcast_ref::<CommandFailure>(),
         Some(&CommandFailure::CommandConflict)
     );
-    assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 0);
+    assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 1);
     assert!(busy(&db)?);
     let mut proved_abort = maintenance();
     proved_abort.operation = SETTLE_ABORT.into();

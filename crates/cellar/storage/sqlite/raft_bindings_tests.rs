@@ -42,12 +42,14 @@ fn stale_tentative_destination_never_republishes_or_regresses_sequence() -> Resu
     );
 
     let tx = db.transaction()?;
-    first.advance(&tx)?;
-    let competing = competing_first.advance(&tx).unwrap_err();
+    first.reserve(&tx)?;
+    let competing = competing_first.reserve(&tx).unwrap_err();
     assert_eq!(
         competing.downcast_ref::<CommandFailure>(),
         Some(&CommandFailure::CommandConflict)
     );
+    assert!(DestinationSequence::tentative(&tx, epoch, 0, &target).is_err());
+    DestinationSequence::read(&tx, epoch, 0, &target)?.advance(&tx)?;
     let second = DestinationSequence::tentative(&tx, epoch, 0, &target)?;
     let stale_second = DestinationSequence::tentative(&tx, epoch, 0, &target)?;
     assert_eq!(second.next, 2);
@@ -86,11 +88,12 @@ fn destination_advance_rolls_back_with_its_source_savepoint() -> Result<()> {
     );
 
     db.execute_batch("BEGIN; SAVEPOINT prepare_intent")?;
-    DestinationSequence::tentative(&db, epoch, 0, &target)?.advance(&db)?;
+    advance_destination(&db, epoch, 0, &target)?;
     db.execute_batch("ROLLBACK TO prepare_intent; RELEASE prepare_intent")?;
     let first = DestinationSequence::tentative(&db, epoch, 0, &target)?;
     assert_eq!(first.next, 1);
-    first.advance(&db)?;
+    first.reserve(&db)?;
+    DestinationSequence::read(&db, epoch, 0, &target)?.advance(&db)?;
 
     db.execute_batch("SAVEPOINT select_intent")?;
     DestinationSequence::tentative(&db, epoch, 0, &target)?.advance(&db)?;
@@ -107,7 +110,7 @@ fn source_reservation_and_expired_claim_choose_one_outcome() -> Result<()> {
     let db = Connection::open_in_memory()?;
     let (intent, source, origin, maintenance) = source_intent(&db)?;
     let target = &intent.candidate;
-    let next = || DestinationSequence::tentative(&db, intent.epoch, intent.lane, target);
+    let next = || DestinationSequence::read(&db, intent.epoch, intent.lane, target);
     let claim = || {
         let pending = recovery::due(&db, 1000)?.unwrap();
         recovery::claim(
@@ -137,7 +140,7 @@ fn source_reservation_and_expired_claim_choose_one_outcome() -> Result<()> {
     assert_eq!(opened.deadline_unix_ms, 1000);
     assert!(check_source(&opened, 999)?);
     assert!(!check_source(&opened, 1000)?);
-    assert_eq!(next()?.previous, None);
+    assert_eq!(next()?.previous, Some([0; 8]));
     let pending = recovery::due(&db, 1000)?.unwrap();
     assert_eq!(pending.target_history()?, *target);
     assert_eq!(
@@ -159,7 +162,7 @@ fn source_reservation_and_expired_claim_choose_one_outcome() -> Result<()> {
         late_open.downcast_ref::<CommandFailure>(),
         Some(&CommandFailure::CommandConflict)
     );
-    assert_eq!(next()?.previous, None);
+    assert_eq!(next()?.previous, Some([0; 8]));
 
     db.execute_batch("ROLLBACK; BEGIN")?;
     assert_eq!(claim()?, ClaimOutcome::BeforeDispatch);
@@ -194,14 +197,13 @@ fn source_reservation_requires_exact_selection_and_predecessor() -> Result<()> {
     db.execute_batch("BEGIN")?;
     refuse(open_reservation_in(&db, &intent, &selected, 999));
 
-    DestinationSequence::tentative(&db, intent.epoch, intent.lane, &selected)?.advance(&db)?;
+    advance_destination(&db, intent.epoch, intent.lane, &selected)?;
     intent.child = CommandId::new(intent.child.client, 2)?;
     db.execute(
         "UPDATE __sys_raft_binding_intents SET phase=2,selected=?1,body=?2",
         rusqlite::params![selected.incarnation.bytes().as_slice(), wire(&intent)?],
     )?;
-    DestinationSequence::tentative(&db, intent.epoch, intent.lane, &intent.candidate)?
-        .advance(&db)?;
+    advance_destination(&db, intent.epoch, intent.lane, &intent.candidate)?;
     // Both histories have the same next sequence. Only the persisted selection opens.
     refuse(open_reservation_in(&db, &intent, &intent.candidate, 999));
     db.execute("UPDATE __sys_raft_binding_lanes SET busy=0", [])?;
@@ -209,7 +211,7 @@ fn source_reservation_requires_exact_selection_and_predecessor() -> Result<()> {
     db.execute("UPDATE __sys_raft_binding_lanes SET busy=1", [])?;
 
     db.execute_batch("SAVEPOINT interfere")?;
-    DestinationSequence::tentative(&db, intent.epoch, intent.lane, &selected)?.advance(&db)?;
+    advance_destination(&db, intent.epoch, intent.lane, &selected)?;
     refuse(open_reservation_in(&db, &intent, &selected, 999));
     db.execute_batch("ROLLBACK TO interfere; RELEASE interfere")?;
     let opened = open_reservation_in(&db, &intent, &selected, 999)?;
@@ -228,7 +230,14 @@ fn source_reservation_requires_exact_selection_and_predecessor() -> Result<()> {
 }
 
 #[test]
-fn source_arm_advances_only_the_proven_reservation() -> Result<()> {
+fn source_arm_advances_only_the_proven_reservation_at_full_page_capacity() -> Result<()> {
+    for predecessor in [0, 1] {
+        arm_at_page_capacity(predecessor)?;
+    }
+    Ok(())
+}
+
+fn arm_at_page_capacity(predecessor: u64) -> Result<()> {
     use crate::raft::execution::binding_seal::{
         ExpectedSourceDecision, TargetOperation, TargetRead,
     };
@@ -239,13 +248,40 @@ fn source_arm_advances_only_the_proven_reservation() -> Result<()> {
     use cellar_logic::consensus::{LogIndex, LogPosition, Term};
 
     let db = Connection::open_in_memory()?;
-    let (intent, source, origin, maintenance) = source_intent(&db)?;
+    let (mut intent, source, origin, maintenance) = source_intent(&db)?;
+    db.execute_batch("CREATE TABLE pressure(payload BLOB); BEGIN")?;
+    if predecessor != 0 {
+        advance_destination(&db, intent.epoch, intent.lane, &intent.candidate)?;
+        intent.child = CommandId::new(intent.child.client, predecessor + 1)?;
+        db.execute(
+            "UPDATE __sys_raft_binding_intents SET body=?1",
+            [wire(&intent)?],
+        )?;
+    }
     let target = &intent.candidate;
     let schema = [23; 32];
-    let next = || DestinationSequence::tentative(&db, intent.epoch, intent.lane, target);
-    db.execute_batch("BEGIN")?;
+    let next = || DestinationSequence::read(&db, intent.epoch, intent.lane, target);
     let opened = open_reservation_in(&db, &intent, target, 999)?;
-    db.execute_batch("COMMIT; BEGIN")?;
+    assert_eq!(next()?.previous, Some(predecessor.to_be_bytes()));
+    assert_eq!(
+        db.query_row(
+            "SELECT reservation_arm FROM __sys_raft_binding_intents",
+            [],
+            |row| row.get::<_, Vec<u8>>(0)
+        )?,
+        [0; 32],
+    );
+    db.execute_batch("COMMIT")?;
+    let original_limit: u64 = db.pragma_query_value(None, "max_page_count", |row| row.get(0))?;
+    let pages: u64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    db.pragma_update(None, "max_page_count", pages)?;
+    assert_eq!(
+        db.execute("INSERT INTO pressure VALUES(zeroblob(1048576))", [])
+            .unwrap_err()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull),
+    );
+    db.execute_batch("BEGIN")?;
     let reservation = TargetOperation::Reserve(Box::new(PrepareSource::new(
         &source,
         schema,
@@ -283,10 +319,10 @@ fn source_arm_advances_only_the_proven_reservation() -> Result<()> {
     };
     receipt.operation_digest[0] ^= 1;
     assert!(try_arm(999, &receipt).is_err());
-    assert_eq!(next()?.next, 1);
+    assert_eq!(next()?.next, predecessor + 1);
     receipt.operation_digest[0] ^= 1;
     assert!(try_arm(1000, &receipt).is_err());
-    assert_eq!(next()?.next, 1);
+    assert_eq!(next()?.next, predecessor + 1);
 
     let proved = try_arm(999, &receipt)?;
     let mut different = proved.clone();
@@ -299,19 +335,56 @@ fn source_arm_advances_only_the_proven_reservation() -> Result<()> {
     assert!(observe(&proved)?);
     assert!(!observe(&different)?);
     assert!(!observe(&opened)?);
-    assert_eq!(next()?.next, 2);
+    assert_eq!(next()?.next, predecessor + 2);
+    assert_eq!(
+        db.pragma_query_value(None, "page_count", |row| row.get::<_, u64>(0))?,
+        pages,
+    );
+    db.pragma_update(None, "max_page_count", original_limit)?;
     let claim = || recovery::claim(&db, &source, origin, 1000, &opened.intent, &maintenance);
     assert_eq!(claim()?, ClaimOutcome::RetireReservation);
     assert!(!observe(&proved)?);
-    assert_eq!(next()?.next, 2);
+    assert_eq!(next()?.next, predecessor + 2);
 
     db.execute_batch("ROLLBACK; BEGIN")?;
-    assert_eq!(next()?.next, 1);
+    assert_eq!(next()?.next, predecessor + 1);
     assert_eq!(claim()?, ClaimOutcome::AbortReservation);
     assert!(try_arm(999, &receipt).is_err());
-    assert_eq!(next()?.next, 1);
+    assert_eq!(next()?.next, predecessor + 1);
+    let pending = recovery::due(&db, 1000)?.unwrap();
+    let mut aborted = maintenance;
+    aborted.operation = recovery::SETTLE_ABORT.into();
+    recovery::settle(
+        &db,
+        &source,
+        origin,
+        Durability::Quorum,
+        &recovery::Settlement {
+            key: pending.key,
+            digest: pending.digest,
+            candidate_lost: false,
+        },
+        &aborted,
+    )?;
+    assert_eq!(
+        next()?.previous,
+        (predecessor != 0).then_some(predecessor.to_be_bytes())
+    );
     db.execute_batch("COMMIT")?;
     Ok(())
+}
+
+fn advance_destination(
+    db: &Connection,
+    epoch: [u8; 16],
+    lane: u64,
+    history: &CellHistory,
+) -> Result<()> {
+    let destination = DestinationSequence::tentative(db, epoch, lane, history)?;
+    if destination.previous.is_none() {
+        destination.reserve(db)?;
+    }
+    DestinationSequence::read(db, epoch, lane, history)?.advance(db)
 }
 
 fn source_intent(db: &Connection) -> Result<(Intent, CellHistory, Origin, CommandRequest)> {
