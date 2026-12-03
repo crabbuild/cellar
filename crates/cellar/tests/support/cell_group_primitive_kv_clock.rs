@@ -462,7 +462,7 @@ pub(super) async fn probe_lease_expiry(case: &str) -> Result<()> {
     let stale_put = json!({"name":"put-text", "key":key.key, "text":"stale writer"});
     let submitted = command.send(&deployment, &owner.command, &stale_put);
     tokio::pin!(submitted);
-    tokio::select! {
+    cellar::asyncrt::select! {
         reply = &mut submitted => anyhow::bail!("the suspended voter was not holding the request: {reply:?}"),
         _ = tokio::time::sleep(Duration::from_millis(150)) => (),
     }
