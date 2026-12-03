@@ -1004,7 +1004,7 @@ impl Engine {
             let mut token = [0; 32];
             rng.fill_bytes(&mut token);
             head["lease_token"] = json!(super::hex(&token));
-            session::Custody::leased(token, session::LEASE_MS)
+            session::Custody::leased(token)
         } else {
             session::Custody::InvocationRelay(deadline)
         };

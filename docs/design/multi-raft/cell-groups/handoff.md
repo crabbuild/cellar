@@ -16,17 +16,16 @@ paths. The full matrix, formal case acceptance and the release default stay
 in their existing plans. Keep the closeout changes together in
 [PR #314](https://github.com/crabbuild/cellar/pull/314).
 
-1. **Invocation settlement.** Exercise the existing split-leader probes on
-   independent RustFS voters. Kill the source and target leaders separately
-   while the exact child holds the full target checkpoint. Require the
-   original receipts, bounded admission and unchanged committed target data.
-   Use the same-group physical result and the existing S3 and WAL-focused
-   controls for the other recovery paths.
-2. **Container ownership.** Recheck supervised Destroy and the leased
-   WebSocket 1006 callback after a real owner kill. Check both materialized
-   Quorum and extent-backed S3, with the original deadlines. Retain the
-   existing generation, term transfer, invocation relay, provider restart
-   and outbound observations. Keep volume recovery at its design milestone.
+1. **Invocation settlement.** Both independent RustFS split-leader cuts
+   passed at materialized Quorum on `5fe54ea8b`. The separate source and
+   target kills proved the original receipts, definite capacity refusals
+   and unchanged committed target data. Use the same-group physical result
+   and the existing S3 and WAL-focused controls for the other recovery paths.
+2. **Container ownership.** Supervised Destroy passed at both materialized
+   Quorum and extent-backed S3. The leased WebSocket committed its 1006
+   callback in both profiles. Extent S3 also proved relay removal within the
+   lease window. Recheck both profiles with the relay join allowance inside
+   that window. Keep volume recovery at its design milestone.
 3. **Guest adapters.** Node and bundled V8 passed the exact SQL
    child-reply-loss cut on independent Docker voters and RustFS at
    `df736fd19`. Each run verified one ledger record across two groups.
@@ -182,8 +181,12 @@ source revisions.
    `binding-capacity-forwarded-source` and `binding-capacity-forwarded-target`
    in separate runs. Supply the same revision's CLI, primitive coverage voter
    and `native_cell_groups_primitives` binaries and an isolated RustFS.
-   The two forwarded physical runs, independent S3, receipt-byte and WAL
-   capture limits remain open.
+   Both corrected cuts at `5fe54ea8b` passed on three independent local
+   voters with RustFS in 31.8 seconds (source kill) and 30.5 seconds (target
+   kill). In each run the killed voter exited with SIGKILL and the two survivors
+   joined cleanly. The original parent and child receipts, 128 KiB image,
+   client and receipt refusals, and reuse of one freed receipt slot all passed.
+   Independent S3, receipt-byte and WAL capture limits remain open.
    A separate direct SDK test now exercises the WAL capture limit. It
    rewrites already allocated SQLite pages against a 32-page fixture
    limit, with a small command result and unchanged image size. A bundled
@@ -804,8 +807,18 @@ A regression gives the public maintenance call 45 seconds while retaining
 the controller's 30-second limit. It requires one Delete receipt for the
 exact staged resource and bounds its deadline. The hosted local and
 mutual-TLS controller regressions both passed at `c1088715a`, with each
-running both image forms and minima on the development store. The physical
-Destroy and leased WebSocket reruns remain due.
+running both image forms and minima on the development store.
+
+The independent Engine runs at `c1088715a` passed supervised Destroy at
+materialized Quorum and extent S3. The higher-term successor removed the
+original Engine resource 7.073 seconds and 6.904 seconds after Docker recorded
+the respective voter deaths. Both survivors joined cleanly in each run. The
+extent S3 leased WebSocket run committed one 1006 callback at 57,170 ms and
+observed the relay gone at 89,988 ms. Materialized Quorum committed the 1006
+callback at 57,873 ms, but its final relay sample was still positive at
+89,923 ms. The provider previously began its bounded join only when the lease
+expired. The join now has a three-second allowance inside the original
+90-second window. Physical reruns with the allowance remain due.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

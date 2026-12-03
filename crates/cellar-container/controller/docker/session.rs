@@ -34,7 +34,8 @@ use tokio_util::sync::CancellationToken;
 const CHUNK: usize = 64 * 1024;
 /// Engine polls for an exit whose streams a detached child may hold open.
 const EXIT_POLL_MS: u64 = 250;
-pub(super) const LEASE_MS: u64 = 90_000;
+const LEASE_MS: u64 = 90_000;
+const RELAY_JOIN_MS: u64 = 3_000;
 
 pub(super) enum Custody {
     Invocation(u64),
@@ -47,7 +48,13 @@ pub(super) enum Custody {
 }
 
 impl Custody {
-    pub fn leased(token: [u8; 32], lifetime_ms: u64) -> Self {
+    pub fn leased(token: [u8; 32]) -> Self {
+        // End byte custody early enough to join the original relay within
+        // the same inactivity window. A renewal refreshes both budgets.
+        Self::leased_with_lifetime(token, LEASE_MS - RELAY_JOIN_MS)
+    }
+
+    fn leased_with_lifetime(token: [u8; 32], lifetime_ms: u64) -> Self {
         Self::Leased {
             token,
             expires: AtomicU64::new(cellar::asyncrt::mono_ms().saturating_add(lifetime_ms)),
@@ -110,7 +117,7 @@ pub(super) trait Process: Send + Sync {
 
 /// Verify physical exit before acknowledging cleanup or admitting a new term.
 pub(super) async fn join_relay(process: &dyn Process) -> Result<()> {
-    cellar::asyncrt::timeout(Duration::from_secs(3), async {
+    cellar::asyncrt::timeout(Duration::from_millis(RELAY_JOIN_MS), async {
         if process.exit().await?.is_none() {
             process.close_relay().await?;
         }
