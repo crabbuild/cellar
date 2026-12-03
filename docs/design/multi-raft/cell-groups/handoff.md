@@ -963,6 +963,11 @@ and repeat both RustFS startup paths within their original deadlines.
    The same campaign then refused the signed retry entry before provisioning.
    The Python runner admits the signed retry entry and case 26 selects its
    registered native operator driver. The physical retries remain due.
+   A bounded KV expiry sweep now commits its cutoff with its deletions. A
+   rewound successor applies that cutoff to reads and revision conditions
+   while later maintenance reclaims the remaining rows. New relative TTLs
+   use the later of the owner clock and the committed cutoff. The shared KV
+   initializer digest binds the cutoff contract to a compatible deployment.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a

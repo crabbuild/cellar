@@ -10,7 +10,8 @@ use std::sync::Arc;
 pub(in crate::application) fn kv_service() -> Result<RaftClass, RegistrationError> {
     let mut class = RaftClass::kv_service()?
         .initializer(
-            Sha256::digest(b"cellar-raft-kv-initializer-1").into(),
+            // Readers must honor the retained cutoff committed by expiry sweeps.
+            Sha256::digest(b"cellar-raft-kv-initializer-expiry-cutoff-1").into(),
             |_, _| Ok(()),
         )?
         .durable_callbacks()?;
