@@ -122,7 +122,11 @@ pub(crate) fn inspect(context: &Context, body: &Value) -> Result<Value> {
             "retirement proof request names another resource",
         ));
     }
-    let db = context.storage()?;
+    let proof = read_terminal(&context.storage()?, resource)?;
+    Ok(serde_json::to_value(proof)?)
+}
+
+pub(super) fn read_terminal(db: &Storage, resource: &Resource) -> Result<RetirementProof> {
     let rows = db.system_sql_read(
         &format!(
             "SELECT c.id,c.name,c.tenant,c.application,c.family,c.lifecycle,c.accepted_revision,
@@ -170,5 +174,5 @@ pub(crate) fn inspect(context: &Context, body: &Value) -> Result<Value> {
         revision: store::number(row, "accepted_revision")?,
     };
     proof.validate(resource)?;
-    Ok(serde_json::to_value(proof)?)
+    Ok(proof)
 }

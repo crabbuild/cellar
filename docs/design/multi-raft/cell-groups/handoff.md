@@ -803,10 +803,16 @@ family fault drills.
    admitting a new ID under that name. A deleted row with no matching
    receipt refuses the name handoff. Isolated SQLite checks reproduced early
    admission under the old rule and verified the corrected refusal, reopen
-   and exact old receipt. Compiled provisioning still binds the full
-   definition list into the Raft namespace schema, and a registry refuses
-   two definitions for the same name. A replacement deployment needs a
-   compatible provisioning transition over the retained catalog contract.
+   and exact old receipt. A compiled registry can declare a revision-one
+   successor with `raft_event_stream_successor` before the first deployment.
+   The compiled declaration binds both incarnations into the namespace
+   contract. After retiring the predecessor, a fresh deployment selects the
+   exact successor in `event_streams`; a named binding can then resolve it
+   through the retained catalog. The successor requires the exact predecessor's
+   terminal receipt before any broker provisioning. Existing UUID-specific
+   bindings still address their original incarnation. Run the retained RF3
+   fixture on both image modes and RustFS, and verify freshness, stale cursor
+   and Ack refusals, and first publication through the new binding.
    Append capacity refusals now retain bounded pruning progress for a batch
    that can fit the stream. The focused SQLite test shows a one-row sweep
    surviving `StreamFull`, the producer prefix staying at its original

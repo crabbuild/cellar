@@ -157,6 +157,10 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
             };
             let mut replacement = first.clone();
             replacement.resource.id = "1".repeat(32);
+            let successor = Successor {
+                predecessor: first.resource.clone(),
+                definition: replacement.clone(),
+            };
             let first_caller = Authority::deployment("app", &first)?;
             let caller = Authority::deployment("app", &replacement)?;
             let first_operation = super::super::raft::operation("app", &first)?;
@@ -172,6 +176,13 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
             let mut database = crate::storage::CommandDatabase::open(&path, None, 4 << 20)?;
             let terminal = database.transaction(inputs, |tx| {
                 let db = tx.storage()?;
+                open(&db)?;
+                let refused = require_successor(&db, &caller, &replacement, &successor)
+                    .expect_err("a successor must have a retained predecessor");
+                assert_eq!(
+                    refused.downcast_ref::<super::super::DeliveryError>().unwrap().code,
+                    ErrorCode::NotInitialized
+                );
                 provision_storage(&db, &first_caller, &first, &first_operation, 1234)?;
                 db.system_sql(
                     ACCEPT_CONFIGURATION,
@@ -183,6 +194,12 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
                     &[retire.clone().into(), retirement_digest.clone().into(), first.resource.id.clone().into()],
                 )?;
                 insert_receipt(&db, &first_caller, &retire, "retire", &retirement_digest)?;
+                let refused = require_successor(&db, &caller, &replacement, &successor)
+                    .expect_err("a retiring predecessor cannot authorize a successor");
+                assert_eq!(
+                    refused.downcast_ref::<super::super::DeliveryError>().unwrap().code,
+                    ErrorCode::PendingDelivery
+                );
                 let before = db.system_sql_read("SELECT * FROM __sys_event_catalog_receipts", &[])?;
                 let refused = provision_storage(&db, &caller, &replacement, &create, 1234)
                     .expect_err("retiring incarnation must hold its name");
@@ -237,6 +254,15 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
             let mut database = crate::storage::CommandDatabase::open(&path, None, 4 << 20)?;
             database.transaction(inputs, |tx| {
                 let db = tx.storage()?;
+                let mut modified = replacement.clone();
+                modified.max_bytes += 1;
+                let refused = require_successor(&db, &caller, &modified, &successor)
+                    .expect_err("only the exact compiled successor can claim the name");
+                assert_eq!(
+                    refused.downcast_ref::<super::super::DeliveryError>().unwrap().code,
+                    ErrorCode::ConfigConflict
+                );
+                require_successor(&db, &caller, &replacement, &successor)?;
                 provision_storage(&db, &caller, &replacement, &create, 1234)?;
                 let mut binding = super::super::BindingConfig::from(super::super::Binding {
                     environment: "EVENTS".into(),

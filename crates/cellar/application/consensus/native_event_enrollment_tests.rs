@@ -135,7 +135,12 @@ fn one_catalog_can_hold_multiple_enrollment_intents_with_bounded_registration() 
     let options = NativeCellConfiguration::default().options("shop");
     let configuration = AdmittedCellConfiguration::from_options(&options)?;
     let definitions = [first, second];
-    let class = super::super::native_services::event_service(&configuration, &definitions, true)?;
+    let class = super::super::native_services::event_service(
+        &configuration,
+        &definitions,
+        &Default::default(),
+        true,
+    )?;
     let intents = class
         .event_enrollments
         .as_ref()
@@ -164,12 +169,18 @@ fn one_catalog_can_hold_multiple_enrollment_intents_with_bounded_registration() 
         configured.event_enrollments.as_ref().unwrap()
     ));
     assert_eq!(configured.event_enrollment_bytes(), charged);
-    let broker = super::super::native_services::event_service(&configuration, &definitions, false)?;
+    let broker = super::super::native_services::event_service(
+        &configuration,
+        &definitions,
+        &Default::default(),
+        false,
+    )?;
     assert!(broker.event_enrollments.is_none());
     assert_eq!(broker.event_enrollment_bytes(), 0);
     assert!(super::super::native_services::event_service(
         &configuration,
         &[definitions[0].clone(), definitions[0].clone()],
+        &Default::default(),
         true
     )
     .is_err());

@@ -109,6 +109,33 @@ pub fn registration() -> Result<()> {
             "admitted {fault}"
         );
     }
+    let mut replacement = definition();
+    replacement.resource.id = "02020202020202020202020202020202".into();
+    let original = definition();
+    let registry = || Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }));
+    let legacy = registry().raft_event_stream(original.clone())?;
+    let compatible = || {
+        registry()
+            .raft_event_stream(original.clone())?
+            .raft_event_stream_successor(&original.resource, replacement.clone())
+    };
+    let mut launch = configuration::deployment(declared);
+    legacy.validate_deployment(&launch)?;
+    let initial = compatible()?;
+    initial.validate_deployment(&launch)?;
+    launch.event_streams = vec![replacement.clone()];
+    let successor = compatible()?;
+    successor.validate_deployment(&launch)?;
+    for name in &launch.options.do_classes {
+        let schema = initial.resolve_raft_class(name)?.schema_digest();
+        ensure!(successor.resolve_raft_class(name)?.schema_digest() == schema);
+        ensure!(legacy.resolve_raft_class(name)?.schema_digest() != schema);
+    }
+    ensure!(legacy.validate_deployment(&launch).is_err());
+    launch.event_streams[0].max_bytes += 1;
+    ensure!(compatible()?.validate_deployment(&launch).is_err());
+    launch.event_streams = vec![original, replacement];
+    ensure!(successor.validate_deployment(&launch).is_err());
     Ok(())
 }
 
@@ -420,13 +447,13 @@ fn application() -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptio
 fn application_with_selector(
     named: bool,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    application_for_selector(named, None, None)
+    application_for_selector(named, None, None, None)
 }
 
 fn application_with_ack_cut(
     cut: Option<Arc<ack_recovery::AckCut>>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    let (app, options) = application_for_selector(false, cut, None)?;
+    let (app, options) = application_for_selector(false, cut, None, None)?;
     // Configuration validation installs the compiled stream/catalog classes,
     // exactly as in the ordinary application fixture, before resolving them.
     app.validate_configuration(&options)?;
@@ -437,6 +464,7 @@ fn application_for_selector(
     named: bool,
     cut: Option<Arc<ack_recovery::AckCut>>,
     retained_definition: Option<events::Definition>,
+    successor: Option<events::Definition>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let mut class =
         RaftClass::new("Counter", 1, [171; 32])?.initializer([172; 32], |_, _| Ok(()))?;
@@ -476,58 +504,62 @@ fn application_for_selector(
             .json_cell_rpc("HoldAck", [229; 32])?
             .json_cell_rpc("RecoveryReady", [230; 32])?;
     }
-    let app = Arc::new(
-        Registry::new(|context, invocation| {
-            Box::pin(async move {
-                let Invocation::Fetch(request) = invocation else {
-                    anyhow::bail!("HTTP required")
-                };
-                ensure!(context.identity().is_none());
-                let result: Result<serde_json::Value> = async {
-                    let stream = context.stream::<Order>("ORDERS")?;
-                    match request.url.rsplit('/').next().context("HTTP operation")? {
-                        "Read" => Ok(json!(stream
-                            .read(&context, None, events::ReadOptions::default())
-                            .await?
-                            .records
-                            .iter()
-                            .map(|record| &record.event)
-                            .collect::<Vec<_>>())),
-                        "Empty" => Ok(json!(stream
-                            .subscription("fulfillment")?
-                            .next(
-                                &context,
-                                BatchOptions {
-                                    wait_ms: 200,
-                                    ..Default::default()
-                                },
-                            )
-                            .await?
-                            .is_none())),
-                        _ => anyhow::bail!("unknown HTTP stream operation"),
-                    }
+    let primary = retained_definition.unwrap_or_else(definition);
+    let registry = Registry::new(|context, invocation| {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = invocation else {
+                anyhow::bail!("HTTP required")
+            };
+            ensure!(context.identity().is_none());
+            let result: Result<serde_json::Value> = async {
+                let stream = context.stream::<Order>("ORDERS")?;
+                match request.url.rsplit('/').next().context("HTTP operation")? {
+                    "Read" => Ok(json!(stream
+                        .read(&context, None, events::ReadOptions::default())
+                        .await?
+                        .records
+                        .iter()
+                        .map(|record| &record.event)
+                        .collect::<Vec<_>>())),
+                    "Empty" => Ok(json!(stream
+                        .subscription("fulfillment")?
+                        .next(
+                            &context,
+                            BatchOptions {
+                                wait_ms: 200,
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                        .is_none())),
+                    _ => anyhow::bail!("unknown HTTP stream operation"),
                 }
-                .await;
-                let (status, body) = match result {
-                    Ok(value) => (200, value.to_string().into_bytes()),
-                    Err(error) => (503, format!("{error:#}").into_bytes()),
-                };
-                Ok(Output::Http(cellar::engine_api::HttpResponse {
-                    status,
-                    headers: vec![],
-                    body,
-                    stream: None,
-                    websocket: None,
-                    write_position: None,
-                    observed_position: None,
-                }))
-            })
+            }
+            .await;
+            let (status, body) = match result {
+                Ok(value) => (200, value.to_string().into_bytes()),
+                Err(error) => (503, format!("{error:#}").into_bytes()),
+            };
+            Ok(Output::Http(cellar::engine_api::HttpResponse {
+                status,
+                headers: vec![],
+                body,
+                stream: None,
+                websocket: None,
+                write_position: None,
+                observed_position: None,
+            }))
         })
-        .raft_event_stream(retained_definition.unwrap_or_else(definition))?
-        .raft_cell(class, move |context, _| {
-            Ok(Arc::new(Caller(context.stream("ORDERS")?, cut.clone())))
-        })?,
-    );
+    })
+    .raft_event_stream(primary.clone())?;
+    let registry = if let Some(successor) = successor {
+        registry.raft_event_stream_successor(&primary.resource, successor)?
+    } else {
+        registry
+    };
+    let app = Arc::new(registry.raft_cell(class, move |context, _| {
+        Ok(Arc::new(Caller(context.stream("ORDERS")?, cut.clone())))
+    })?);
     let mut options = configuration::options(SCRIPT);
     options.do_classes = vec!["Counter".into()];
     options.stream_bindings = vec![binding().into()];

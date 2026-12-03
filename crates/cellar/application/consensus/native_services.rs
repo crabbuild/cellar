@@ -4,6 +4,7 @@
 
 use super::{AdmittedCellConfiguration, NativeCellConfiguration, RaftClass, RegistrationError};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(in crate::application) fn kv_service() -> Result<RaftClass, RegistrationError> {
@@ -180,6 +181,7 @@ pub(in crate::application) fn queue_service(
 pub(in crate::application) fn event_service(
     configuration: &AdmittedCellConfiguration,
     definitions: &[crate::application::event_stream::Definition],
+    successors: &BTreeMap<String, crate::application::event_stream::Successor>,
     catalog: bool,
 ) -> Result<RaftClass, RegistrationError> {
     use crate::application::event_stream as events;
@@ -193,6 +195,13 @@ pub(in crate::application) fn event_service(
         serde_json::to_vec(definitions)
             .map_err(|_| RegistrationError::Invalid("stream definitions"))?,
     );
+    if !successors.is_empty() {
+        identity.update(b"cellar-raft-event-successors-1");
+        identity.update(
+            serde_json::to_vec(successors)
+                .map_err(|_| RegistrationError::Invalid("stream successors"))?,
+        );
+    }
     let initial_definitions = definitions.to_vec();
     let initial_principal = configuration.script.clone();
     let mut class = RaftClass::event_service(catalog)?
@@ -212,15 +221,19 @@ pub(in crate::application) fn event_service(
         super::sql_ingress_identity::native_digest(),
         |query, input| query.sql_ingress_sequence(input),
     )?;
-    let mut enrollments = std::collections::BTreeMap::new();
-    for definition in definitions {
+    let mut enrollments = BTreeMap::new();
+    for (definition, initial) in definitions
+        .iter()
+        .map(|entry| (entry, true))
+        .chain(successors.values().map(|entry| (&entry.definition, false)))
+    {
         let intent = super::native_event_enrollment::CatalogEnrollment::new(
             &configuration.script,
             definition,
         )
         .map_err(|_| RegistrationError::Invalid("stream enrollment configuration"))?;
         class.event_configuration_bytes = class.event_configuration_bytes.max(intent.wire_bytes());
-        if catalog {
+        if catalog && initial {
             class.event_enrollment_bytes = class
                 .event_enrollment_bytes
                 .checked_add(
@@ -240,7 +253,10 @@ pub(in crate::application) fn event_service(
     let definitions: Arc<[events::Definition]> = definitions.to_vec().into();
     let principal = configuration.script.clone();
     let mut bindings = Vec::new();
-    for definition in definitions.iter() {
+    for definition in definitions
+        .iter()
+        .chain(successors.values().map(|entry| &entry.definition))
+    {
         events::Authority::deployment(&principal, definition)
             .map_err(|_| RegistrationError::Invalid("stream owner administration grant"))?;
         let grant = definition
@@ -262,9 +278,10 @@ pub(in crate::application) fn event_service(
             .into(),
         );
     }
+    let successors = Arc::new(successors.clone());
     class = class.with_cell_factory(Arc::new(move |context, _| {
         let cell = if catalog {
-            events::catalog::create_cell(&context)?
+            events::catalog::create_cell_with_successors(&context, successors.clone())?
         } else {
             events::broker::create_cell(&context)?
         };
