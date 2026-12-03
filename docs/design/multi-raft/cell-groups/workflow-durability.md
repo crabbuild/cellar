@@ -46,8 +46,21 @@ external operation can give each operation its own stable suffix.
 
 Sleep, event and retry deadlines become new committed alarm generations. They
 release the physical callback instead of retaining a per-instance idle task.
+An event wait uses the matching event's committed arrival time. A callback
+that resumes after its deadline can consume an event recorded before that
+deadline. An event recorded at or after the deadline remains queued and
+cannot satisfy that wait.
+The lookup reads one queued envelope at a time in journal order and stops
+at the first eligible match. Later inbox payloads stay unread in that turn.
+Resume shifts pending sleep, event and retry deadlines by the elapsed
+pause. It scans the current step and compensation journals one record at
+a time and writes only records whose deadlines change.
 Late completion cannot clear a replacement installation or write another
-Workflow generation's journal. Retained startup rediscovers work without client
+Workflow generation's journal. Step results recheck generation and control
+state before resuming the handler, including when a proof had yielded the
+writer. A compensation failure returned after a pause retains its attempt
+record. Resume settles that failure without running the attempt again.
+Retained startup rediscovers work without client
 traffic when the persisted installation becomes due. A claimed installation
 keeps its original lease across restart, and the pending Workflow journal
 entry keeps its logical attempt. Raft alarm visibility hides only the active
@@ -67,7 +80,15 @@ up to 256 KiB per proof, reduced by the admitted envelope
 and metadata headroom; every source read is flushed before waiting for more
 producer bytes. The producer still enforces the full encoded command limit and
 retains the same admission. A committed manifest exposes only completed stream
-capture. Readers remain invocation- and Workflow-generation-bound. Competing public commands join a bounded FIFO writer queue before application
+capture. Readers remain invocation- and Workflow-generation-bound.
+
+Restart retains the streams referenced by the steps it copies into the new
+generation. The Workflow alarm reclaims discarded chunks in bounded batches
+before entering the restarted handler. Each batch commits its deletions,
+remaining byte charge and scan cursor together. A replacement owner can resume
+from that cursor, and pausing an instance keeps its cleanup wake installed.
+
+Competing public commands join a bounded FIFO writer queue before application
 entry. A clean, proven callback root yields its writer when that queue is
 contended, even if the callback is immediately ready. Cancelled requests leave
 the queue, preserve their original deadline and refund only their own admission.
@@ -134,6 +155,14 @@ Delivery and callback execution are at least once after interruption. Completed
 step replay reuses its durable result. External effects still require their own
 idempotency or provider fence; a Workflow generation alone cannot stop an old
 physical host or make an external effect exactly once.
+
+`sleep_until` checks the future timestamp and configured horizon when the step
+first records its deadline. A successor uses that deadline on replay, even
+when its earlier wall clock would refuse a new sleep for the same timestamp.
+The shared-group clock drill transfers leadership, rewinds only the successor
+and wakes the pending step through the public Workflow binding. It checks the
+committed waiting state before restoring the clock and observing one completion
+without further client traffic.
 
 ## Qualification and remaining gates
 

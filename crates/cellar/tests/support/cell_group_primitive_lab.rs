@@ -26,6 +26,7 @@ pub(super) enum Action {
     Pause,
     Resume,
     ClockOffset(i64),
+    VoterClockOffset(i64),
 }
 
 impl Action {
@@ -39,6 +40,7 @@ impl Action {
             Self::Pause => ("pause", None),
             Self::Resume => ("resume", None),
             Self::ClockOffset(offset) => ("clock-offset", Some(offset)),
+            Self::VoterClockOffset(offset) => ("clock-offset-voters", Some(offset)),
         }
     }
 }
@@ -298,6 +300,10 @@ fn suspension_actions_use_the_runner_mailbox_protocol() {
         Action::ClockOffset(-2_501).fields(),
         ("clock-offset", Some(-2_501))
     );
+    assert_eq!(
+        Action::VoterClockOffset(-5_300).fields(),
+        ("clock-offset-voters", Some(-5_300))
+    );
 }
 
 #[derive(Deserialize)]
@@ -330,6 +336,46 @@ pub(super) async fn shift_clock(
     lab.action(Action::ClockOffset(new_ms), slot.index as u64)
         .await?;
     let after = observe_clock(deployment, slot).await?;
+    faults.clock(slot, clock_cut(slot, old_ms, new_ms, before, after)?);
+    Ok(())
+}
+
+pub(super) async fn shift_voter_clocks(
+    deployment: &Deployment,
+    lab: &mut Lab,
+    faults: &mut Faults,
+    mut voters: [(&Slot, i64); 3],
+    new_ms: i64,
+) -> Result<()> {
+    voters.sort_unstable_by_key(|(voter, _)| voter.index);
+    ensure!(
+        voters.map(|(voter, _)| voter.index) == [0, 1, 2],
+        "clock action must name the three original voters"
+    );
+    let sample = || {
+        futures_util::future::try_join_all(
+            voters
+                .iter()
+                .map(|(slot, _)| observe_clock(deployment, slot)),
+        )
+    };
+    let before = sample().await?;
+    lab.action(Action::VoterClockOffset(new_ms), voters[0].0.index as u64)
+        .await?;
+    let after = sample().await?;
+    for (((slot, old_ms), before), after) in voters.into_iter().zip(before).zip(after) {
+        faults.clock(slot, clock_cut(slot, old_ms, new_ms, before, after)?);
+    }
+    Ok(())
+}
+
+fn clock_cut(
+    slot: &Slot,
+    old_ms: i64,
+    new_ms: i64,
+    before: ClockSample,
+    after: ClockSample,
+) -> Result<ClockCut> {
     ensure!(
         before.node == after.node,
         "clock adjustment changed the voter"
@@ -345,16 +391,12 @@ pub(super) async fn shift_clock(
         slot.index,
         new_ms - old_ms
     );
-    faults.clock(
-        slot,
-        ClockCut {
-            offset_before_ms: old_ms,
-            offset_after_ms: new_ms,
-            wall_before_ms: before.wall_ms,
-            wall_after_ms: after.wall_ms,
-            mono_before_ms: before.monotonic_ms,
-            mono_after_ms: after.monotonic_ms,
-        },
-    );
-    Ok(())
+    Ok(ClockCut {
+        offset_before_ms: old_ms,
+        offset_after_ms: new_ms,
+        wall_before_ms: before.wall_ms,
+        wall_after_ms: after.wall_ms,
+        mono_before_ms: before.monotonic_ms,
+        mono_after_ms: after.monotonic_ms,
+    })
 }

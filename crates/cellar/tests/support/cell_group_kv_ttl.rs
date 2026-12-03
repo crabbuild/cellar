@@ -114,6 +114,8 @@ pub(super) async fn qualify() -> Result<()> {
     )
     .await?;
     fixture.configuration = Some(declared);
+    fixture.max_input_bytes = 16 * 1024;
+    fixture.payloads = Some(PAYLOAD_LIMITS);
     // Keep the simulated jump small relative to leases while exercising the
     // same public TTL validation and storage path.
     fixture.cell_limits.kv.min_expiration_ttl_ms = TTL_MS;

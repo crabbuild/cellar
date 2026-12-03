@@ -140,6 +140,7 @@ impl Schedule {
         occurrence: Option<i64>,
         failed: Vec<usize>,
         retried: bool,
+        settled_at: i64,
     ) -> Result<()> {
         state.retry = if failed.is_empty() {
             0
@@ -148,7 +149,13 @@ impl Schedule {
         } else {
             1
         };
-        let plan = policy::plan(&self.parsed, None, now(), state.retry, !failed.is_empty());
+        let plan = policy::plan(
+            &self.parsed,
+            occurrence,
+            settled_at,
+            state.retry,
+            !failed.is_empty(),
+        );
         state.owed = if plan.arm_is_retry {
             Some(Owed {
                 occurrence: occurrence.expect("a retry follows an occurrence"),
@@ -186,8 +193,9 @@ impl Schedule {
             let armed = self.storage.get_alarm()?;
             // Preserve a due occurrence after downtime. A pending retry
             // preserves both its deadline and its persisted owed set.
-            if armed.is_none_or(|at| at > now()) {
-                self.arm(state, None, Vec::new(), false)?;
+            let sampled = now();
+            if armed.is_none_or(|at| at > sampled) {
+                self.arm(state, None, Vec::new(), false, sampled)?;
             }
         }
         Ok(Output::Http(HttpResponse {
@@ -334,7 +342,7 @@ impl Schedule {
         }
         let failed =
             std::mem::take(&mut state.owed.as_mut().expect("running cron occurrence").failed);
-        self.arm(state, Some(occurrence), failed, retried)
+        self.arm(state, Some(occurrence), failed, retried, now().max(fired))
     }
 }
 

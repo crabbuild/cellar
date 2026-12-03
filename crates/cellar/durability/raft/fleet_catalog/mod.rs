@@ -250,7 +250,8 @@ struct Inner {
     prefix: String,
     cluster: [u8; 16],
     incarnation: [u8; 16],
-    // A bounded turn has at most one request, root and index path in memory.
+    // One bounded turn owns the request and root. A commit can retain one table
+    // index path and one journal path while preparing its immutable pages.
     // Contending callers receive backpressure rather than an unbounded queue.
     turn: Mutex<()>,
 }
@@ -570,6 +571,55 @@ impl FleetCatalog {
             .revision
             .checked_add(1)
             .ok_or(FleetCatalogError::Limit)?;
+        let record = CommitRecord {
+            request_digest: digest,
+            revision: next.revision,
+        };
+        let journal = self.inner.update(
+            next.journal,
+            &key,
+            Some(encode(COMMIT_KIND, &record, PAGE_LIMIT)?),
+            0,
+        );
+        // The journal describes the request and new revision. Its immutable
+        // path does not depend on the table pages. Both paths must complete
+        // before the current authority check and the one publishing CAS.
+        let tables =
+            Box::pin(self.apply_table_changes(snapshot, &mut next, mutation, release, movement));
+        let (tables, journal) = futures_util::future::join(tables, journal).await;
+        tables?;
+        next.journal = journal?;
+        let bytes = encode(HEAD_KIND, &next, ROOT_LIMIT)?;
+        check()?;
+        let result = self
+            .inner
+            .bucket
+            .put_cas(&self.inner.key("head"), bytes, Some(&snapshot.token))
+            .await;
+        // Always reconcile the journal, including a clean conflict caused by an
+        // earlier identical submission. Never retry a CAS internally.
+        let observed = self.inner.current().await?;
+        if let Some(applied_revision) = self.inner.committed(&observed.head, &key, digest).await? {
+            return Ok(FleetCommit {
+                snapshot: observed,
+                applied_revision,
+            });
+        }
+        match result {
+            Ok(None) => Err(FleetCatalogError::Conflict),
+            Err(error) => Err(FleetCatalogError::Storage(error)),
+            Ok(Some(_)) => Err(FleetCatalogError::Unconfirmed),
+        }
+    }
+
+    async fn apply_table_changes(
+        &self,
+        snapshot: &FleetSnapshot,
+        next: &mut Head,
+        mutation: &FleetMutation,
+        release: Option<[u8; 32]>,
+        movement: resources::Authority,
+    ) -> Result<()> {
         for change in &mutation.changes {
             let slot = change.table.slot();
             if change.table == FleetTable::Policy && change.key == evacuation::SLOT_KEY {
@@ -620,40 +670,7 @@ impl FleetCatalog {
                 .update(next.tables[slot], &change.key, change.value.clone(), 0)
                 .await?;
         }
-        let record = CommitRecord {
-            request_digest: digest,
-            revision: next.revision,
-        };
-        next.journal = self
-            .inner
-            .update(
-                next.journal,
-                &key,
-                Some(encode(COMMIT_KIND, &record, PAGE_LIMIT)?),
-                0,
-            )
-            .await?;
-        let bytes = encode(HEAD_KIND, &next, ROOT_LIMIT)?;
-        check()?;
-        let result = self
-            .inner
-            .bucket
-            .put_cas(&self.inner.key("head"), bytes, Some(&snapshot.token))
-            .await;
-        // Always reconcile the journal, including a clean conflict caused by an
-        // earlier identical submission. Never retry a CAS internally.
-        let observed = self.inner.current().await?;
-        if let Some(applied_revision) = self.inner.committed(&observed.head, &key, digest).await? {
-            return Ok(FleetCommit {
-                snapshot: observed,
-                applied_revision,
-            });
-        }
-        match result {
-            Ok(None) => Err(FleetCatalogError::Conflict),
-            Err(error) => Err(FleetCatalogError::Storage(error)),
-            Ok(Some(_)) => Err(FleetCatalogError::Unconfirmed),
-        }
+        Ok(())
     }
 }
 

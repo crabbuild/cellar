@@ -264,7 +264,7 @@ pub(super) fn page(
     storage: &crate::application::Storage,
     argument: &StructuredValue,
 ) -> Result<StructuredValue> {
-    let meta = required(storage)?;
+    let meta = required_retained(storage)?;
     let cursor = number(argument, "cursor")?;
     ensure!(
         cursor >= 0.0 && cursor.fract() == 0.0 && cursor <= 9_007_199_254_740_991.0,

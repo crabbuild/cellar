@@ -34,10 +34,14 @@ positions. A different cell or directory must refuse them.
 Each GC turn reads the current activation's pins and acts on the exact
 committed `filesystem-maintenance` installation. A discarded range carries
 a revision cutoff. Rewriting a chunk before the next turn gives it a newer
-revision, which the old turn must preserve. A bounded turn can schedule more
-work. Pending garbage stays charged to the cell until reclaimed. On owner
-replacement the successor discovers the pending installation without client
-traffic. [SQLite collector](../../../../crates/cellar/storage/sqlite/filesystem/gc.rs),
+revision, which the old turn must preserve. Unpinned orphan inodes with a
+version at or before the oldest range's cutoff can use the bounded turn.
+Newer orphans wait while that range advances. Exercise both paths with a
+one-chunk budget, an open unlinked file and truncation before each turn.
+A bounded turn can schedule more work. Pending garbage stays charged to the
+cell until reclaimed. On owner replacement the successor discovers the
+pending installation without client traffic.
+[SQLite collector](../../../../crates/cellar/storage/sqlite/filesystem/gc.rs),
 [filesystem maintenance entry point](../../../../crates/cellar/application/filesystem/mod.rs)
 
 The shared-group work invocation enters the retained storage authority and

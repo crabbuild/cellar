@@ -4,7 +4,10 @@
 
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
-use cell_groups::{CellGroupPayloadError as Error, CellGroupPayloadLimits, CellGroupPayloadPool};
+use cell_groups::{
+    CellGroupPayloadCollectionLimits, CellGroupPayloadError as Error, CellGroupPayloadLimits,
+    CellGroupPayloadPool, CellGroupPayloadStore,
+};
 use cellar::sdk::consensus::{verification::*, *};
 use futures_util::{stream::BoxStream, TryStreamExt};
 use object_store::{
@@ -12,9 +15,10 @@ use object_store::{
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -46,6 +50,7 @@ struct Faults {
     lost_control_put: AtomicBool,
     deny_delete: AtomicBool,
     puts: AtomicUsize,
+    deletes: Mutex<Vec<Path>>,
 }
 
 impl Faults {
@@ -65,6 +70,7 @@ impl Faults {
             lost_control_put: AtomicBool::new(false),
             deny_delete: AtomicBool::new(false),
             puts: AtomicUsize::new(0),
+            deletes: Mutex::new(Vec::new()),
         }
     }
 }
@@ -179,11 +185,14 @@ impl ObjectStore for Faults {
     }
 
     async fn delete(&self, path: &Path) -> object_store::Result<()> {
-        if payload_path(path) && self.deny_delete.load(Ordering::SeqCst) {
-            return Err(object_store::Error::Generic {
-                store: "payload-delete-denied",
-                source: std::io::Error::other("DELETE unavailable").into(),
-            });
+        if payload_path(path) {
+            self.deletes.lock().unwrap().push(path.clone());
+            if self.deny_delete.load(Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "payload-delete-denied",
+                    source: std::io::Error::other("DELETE unavailable").into(),
+                });
+            }
         }
         self.store.delete(path).await
     }
@@ -203,6 +212,63 @@ impl ObjectStore for Faults {
     async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
         self.store.copy_if_not_exists(from, to).await
     }
+}
+
+async fn qualify_collection_budget(
+    faults: &Faults,
+    payloads: &CellGroupPayloadStore,
+    history: &CellHistory,
+    prefix: &Path,
+) -> Result<()> {
+    let mut missing = BTreeMap::new();
+    for byte in [17, 18, 19] {
+        let body = Bytes::from(vec![byte]);
+        let orphan = payloads.publish(history, body.clone(), TIMEOUT).await?;
+        payloads.abort_upload(&orphan, TIMEOUT).await?;
+        let digest = hex::encode(orphan.reference().digest());
+        let objects: Vec<_> = faults.store.list(Some(prefix)).try_collect().await?;
+        let location = objects
+            .into_iter()
+            .find(|object| {
+                payload_path(&object.location) && object.location.as_ref().ends_with(&digest)
+            })
+            .context("missing-payload fault target")?
+            .location;
+        faults.store.delete(&location).await?;
+        missing.insert(location, body);
+    }
+    faults.deletes.lock().unwrap().clear();
+    let (late_path, late_body) = missing.first_key_value().context("late PUT target")?;
+    let (late_path, late_body) = (late_path.clone(), late_body.clone());
+    let limits = CellGroupPayloadCollectionLimits {
+        max_delete_objects: 1,
+        ..Default::default()
+    };
+    for _ in 0..missing.len() {
+        let report = payloads.collect(limits, TIMEOUT).await?;
+        ensure!(report.deleted_objects == 0);
+        let attempts = std::mem::take(&mut *faults.deletes.lock().unwrap());
+        let [attempt] = attempts.as_slice() else {
+            anyhow::bail!("expected one bounded DELETE for a missing allocation: {attempts:?}");
+        };
+        ensure!(
+            missing.remove(attempt).is_some(),
+            "DELETE repeated an empty tombstone"
+        );
+    }
+    ensure!(missing.is_empty());
+
+    faults.store.put(&late_path, late_body.into()).await?;
+    let report = payloads.collect(limits, TIMEOUT).await?;
+    ensure!(report.deleted_objects == 1 && report.deleted_bytes == 1);
+    ensure!(std::mem::take(&mut *faults.deletes.lock().unwrap()) == [late_path.clone()]);
+    ensure!(matches!(
+        faults.store.head(&late_path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    ensure!(payloads.collect(limits, TIMEOUT).await?.deleted_objects == 0);
+    ensure!(faults.deletes.lock().unwrap().is_empty());
+    Ok(())
 }
 
 async fn qualify_ownership(store: Arc<dyn ObjectStore>) -> Result<()> {
@@ -378,6 +444,7 @@ async fn qualify_ownership(store: Arc<dyn ObjectStore>) -> Result<()> {
             .as_ref()
             == b"interrupted upload"
     );
+    qualify_collection_budget(&faults, &other, &history, &Path::from(ns.data_prefix())).await?;
     ensure!(pool.usage().operations == 0 && pool.usage().retained_bytes == 0);
     eprintln!("payload GC retained recovery cuts, transfer roots, pending uploads and actual readers; lost CAS and DELETE interruption reconciled");
     Ok(())

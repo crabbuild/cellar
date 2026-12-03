@@ -625,18 +625,14 @@ impl Gateway {
     ) -> Result<crate::raft::cell_groups::CellQueryCall, Arc<CellDispatchError>> {
         let options = self.storage.for_cell(&cell);
         let queued = (|| {
-            let mut query = self.dispatcher.query_routed_admitted(
+            let query = self.dispatcher.forwarded_query(
                 cell,
                 call.request,
                 CellRoutingLimits {
                     timeout: Duration::from_millis(call.timeout_ms),
                     max_attempts: 1,
                 },
-                None,
-                crate::raft::cell_groups::CellQueryRouting::Local,
                 call.admission,
-            )?;
-            query.bind_remote_route(
                 crate::raft::cell_groups::RemoteMutationRoute {
                     group,
                     schema,

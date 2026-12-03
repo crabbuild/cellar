@@ -424,6 +424,49 @@ impl CellGroupHost {
         Ok(route)
     }
 
+    /// Admit broker redrive along the destination consumer's declared DLQ edge.
+    /// This capability is separate from ordinary application binding lookup.
+    pub(crate) fn queue_redrive_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+        log: &crate::raft::storage::ReplicaLog,
+    ) -> Result<Route, CellDispatchError> {
+        self.inner.check_lifecycle()?;
+        let namespaces = &self.inner.namespaces;
+        let (source_key, owner) =
+            select_queue(namespaces, Some(source.cluster), source.cell.as_str())?;
+        if source_key != (source.cluster, source.namespace)
+            || owner.class.cell_configuration_digest() != Some(configuration)
+        {
+            return Err(CellDispatchError::Registration(
+                RegistrationError::ContractMismatch,
+            ));
+        }
+        let (target_key, target) = select_queue(namespaces, Some(source.cluster), scope)?;
+        if !owner.class.allows_cell_binding(scope)
+            && !target
+                .class
+                .queue_redrives_from(scope, source.cell.as_str())
+        {
+            return Err(CellDispatchError::Execution(
+                crate::raft::execution::ExecutionError::Refused(
+                    cellar_logic::consensus::CommandFailure::UnsupportedCapability,
+                ),
+            ));
+        }
+        let mut route = route(
+            target_key,
+            target,
+            scope,
+            crate::application::queue::ACCEPT_TRANSFER,
+            Access::Binding,
+        )?;
+        route.history_hint = target.dispatcher.applied_history_hint(log, &route.cell)?;
+        Ok(route)
+    }
+
     /// A stateless native caller can select only its immutable deployment's
     /// declared factory. Multiple loaded namespaces remain ambiguous.
     pub(crate) fn native_ingress_route(

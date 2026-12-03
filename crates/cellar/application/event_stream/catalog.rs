@@ -4,12 +4,13 @@ use super::{
     authority::{Action, Authority},
     broker,
     error::{error, ErrorCode},
-    store, Definition, Resource,
+    store, Definition, Resource, Successor,
 };
 use crate::application::storage::{SqlRow, SqlValue};
 use crate::application::{Cell, Context, HandlerFuture, Invocation, Output, Result, Storage};
 use base64::Engine;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 // Multiple invocations can reconcile the same operation while its RPC is in
@@ -20,11 +21,20 @@ const RECORD_FAILURE: &str = "UPDATE __sys_event_catalog SET last_error=? WHERE 
 
 const REARM_RECONCILIATION: &str = "UPDATE __sys_event_catalog SET retry_at_ms=max(retry_at_ms,?1) WHERE id=?2 AND operation=?3 AND (pending_definition IS NOT NULL OR pending_retirement IS NOT NULL)";
 
-struct Catalog;
+struct Catalog {
+    successors: Arc<BTreeMap<String, Successor>>,
+}
 
 pub(crate) fn create_cell(context: &Context) -> Result<Arc<dyn Cell>> {
+    create_cell_with_successors(context, Arc::default())
+}
+
+pub(crate) fn create_cell_with_successors(
+    context: &Context,
+    successors: Arc<BTreeMap<String, Successor>>,
+) -> Result<Arc<dyn Cell>> {
     super::catalog_schema::open(&context.storage()?)?;
-    Ok(Arc::new(Catalog))
+    Ok(Arc::new(Catalog { successors }))
 }
 
 fn status(row: &SqlRow) -> Result<Value> {
@@ -608,6 +618,7 @@ fn create_configuration(
             "catalog creation requires revision one",
         ));
     }
+    super::retirement_proof::require_reusable_name(db, &definition.resource)?;
     let counts = db.system_sql("SELECT count(*) AS n FROM __sys_event_catalog", &[])?;
     if store::number(&counts[0], "n")? >= 100_000 {
         return Err(error(
@@ -672,7 +683,28 @@ pub(crate) fn provision_storage(
     })
 }
 
-async fn configure(context: &Context, body: &Value) -> Result<Value> {
+fn require_successor(
+    db: &Storage,
+    caller: &Authority,
+    desired: &Definition,
+    successor: &Successor,
+) -> Result<()> {
+    caller.require_provisioning()?;
+    if desired != &successor.definition {
+        return Err(error(
+            ErrorCode::ConfigConflict,
+            "successor definition differs from the compiled declaration",
+        ));
+    }
+    super::retirement_proof::read_terminal(db, &successor.predecessor)?;
+    Ok(())
+}
+
+async fn configure(
+    context: &Context,
+    body: &Value,
+    successors: &BTreeMap<String, Successor>,
+) -> Result<Value> {
     let caller = store::authority(context, Action::Configure)?;
     let encoded = body["definition"]
         .as_str()
@@ -692,13 +724,21 @@ async fn configure(context: &Context, body: &Value) -> Result<Value> {
     }
     let db = context.storage()?;
     open(&db)?;
+    // Shared deployment activation waits for the current result separately.
+    // Return its durable intent before broker enrollment so a live or
+    // unproven retired predecessor can refuse while the broker is still absent.
+    let prepare_only = db.is_raft() && caller.require_provisioning().is_ok();
     if let Some(prior) = receipt(&db, operation)? {
         authorize_resource(&db, &caller, Action::Configure)?;
         validate_receipt(&prior, &caller, "configure", Some(&digest))?;
         if let Some(SqlValue::Text(result)) = prior.get("result") {
             return Ok(serde_json::from_str(result)?);
         }
-        return reconcile(context, &desired.resource.id).await;
+        return if prepare_only {
+            operation_result(&db, &desired.resource.id, operation)
+        } else {
+            reconcile(context, &desired.resource.id).await
+        };
     }
     db.tx(|tx| {
         if let Some(prior)=configuration_resource(tx, &desired.resource)? {
@@ -723,11 +763,18 @@ async fn configure(context: &Context, body: &Value) -> Result<Value> {
                 &[serde_json::to_string(&desired)?.into(),desired.revision.into(),serde_json::to_string(&caller)?.into(),operation.into(),digest.clone().into(),serde_json::to_string(&caller)?.into(),crate::asyncrt::wall_ms().into(),desired.resource.id.clone().into()])?;
             insert_receipt(tx,&caller,operation,"configure",&digest)?;
         } else {
+            if let Some(successor) = successors.get(&desired.resource.id) {
+                require_successor(tx, &caller, &desired, successor)?;
+            }
             create_configuration(tx, &caller, &desired, operation, &digest, crate::asyncrt::wall_ms())?;
         }
         schedule(tx)
     })?;
-    reconcile(context, &desired.resource.id).await
+    if prepare_only {
+        operation_result(&db, &desired.resource.id, operation)
+    } else {
+        reconcile(context, &desired.resource.id).await
+    }
 }
 
 impl Cell for Catalog {
@@ -745,7 +792,7 @@ impl Cell for Catalog {
                 super::retirement_proof::METHOD => {
                     super::retirement_proof::inspect(&context, &body)
                 }
-                "__catalogConfigure" => configure(&context, &body).await,
+                "__catalogConfigure" => configure(&context, &body, &self.successors).await,
                 "__catalogRetire" => retire(&context, &body).await,
                 "__catalogRetirementStatus" => retirement_status(&context, &body),
                 "__catalogStatus" => configuration_status(&context),

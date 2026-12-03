@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Exercise authenticated KV conditional edits through managed replacement.
+//! Exercise authenticated KV conditional edits across reply loss and replacement.
 
 use super::{
     evidence::{Outcome, OutcomeKind},
@@ -30,7 +30,12 @@ pub(super) struct KvOperator {
     records: Vec<Record>,
     initial: Option<Entry>,
     committed: Option<Entry>,
-    edit: Option<Value>,
+    edit: Option<PendingEdit>,
+}
+
+struct PendingEdit {
+    request: Value,
+    receipt_identity: String,
 }
 
 struct Entry {
@@ -163,13 +168,14 @@ impl KvOperator {
         deployment: &Deployment,
         symbol: &'static str,
         entry: &Entry,
+        identity: &str,
     ) -> Result<()> {
         let state = serde_json::to_vec(&entry.state)?;
         let result = serde_json::to_vec(&applied())?;
         let outcome = Outcome::new(OutcomeKind::Committed, &result, &state, None);
         self.records.push(Record {
             symbol,
-            identity: entry.revision.clone(),
+            identity: identity.to_owned(),
             expected: outcome.clone(),
             observed: outcome,
             proof: deployment.configuration.minimum.clone(),
@@ -255,7 +261,7 @@ impl KvOperator {
             unchanged == before.state,
             "a refused edit changed KV state: {unchanged}"
         );
-        self.committed_record(deployment, CONDITION, &before)?;
+        self.committed_record(deployment, CONDITION, &before, &before.revision)?;
         self.records.push(Record {
             symbol: VALIDATE,
             identity: format!("invalid/{decimal}"),
@@ -281,9 +287,10 @@ impl KvOperator {
     async fn cut(
         &mut self,
         deployment: &Deployment,
-        leader: usize,
+        leader: Option<usize>,
         faults: &mut Faults,
     ) -> Result<()> {
+        let ingress = leader.unwrap_or(0);
         let before = self.initial.as_ref().context("operator baseline")?;
         let expected = external_value();
         let mut request = edit(Some(&before.revision), COMMITTED, EditExpiration::Preserve);
@@ -297,14 +304,14 @@ impl KvOperator {
             retry_until_ms: u64::try_from(cellar::asyncrt::wall_ms())? + 590_000,
         };
         request["op"] = json!("edit-identified");
-        request["request_identity"] = serde_json::to_value(identity)?;
+        request["request_identity"] = serde_json::to_value(&identity)?;
         let operator = deployment.operator()?;
-        let relay = Relay::start(operator.address(leader)?.parse()?).await?;
+        let relay = Relay::start(operator.address(ingress)?.parse()?).await?;
         relay.arm();
         let lost = operator
             .wire(
                 deployment,
-                leader,
+                ingress,
                 &relay.address().to_string(),
                 &cellar::engine_api::kv_cell_scope(PRIMARY, 0),
                 "primitive/k0/0",
@@ -316,39 +323,59 @@ impl KvOperator {
             "operator caller received the successful reply"
         );
         relay.settled(1)?;
-        let observed = call(deployment, (leader + 1) % 3, PRIMARY, &inspect()).await?;
+        let observed = call(deployment, (ingress + 1) % 3, PRIMARY, &inspect()).await?;
         let after = Entry::new(observed, COMMITTED, &expected, Some(before.expiry()?))?;
         ensure!(
             after.history == before.history && after.number == before.number + 1,
             "lost operator reply did not leave exactly one conditional edit"
         );
+        let receipt_identity = format!(
+            "kv-edit/{}/{}/{}/{}",
+            hex::encode(identity.history),
+            hex::encode(identity.client),
+            identity.sequence,
+            after.revision,
+        );
+        let record_identity = if leader.is_none() {
+            faults.push(Path::Admin, "commit-reply-lost", &receipt_identity);
+            &receipt_identity
+        } else {
+            &after.revision
+        };
         faults.push(Path::Admin, "kv-edit-reply-lost", &after.proof_identity());
-        self.committed_record(deployment, EXPIRATION, &after)?;
+        self.committed_record(deployment, EXPIRATION, &after, record_identity)?;
         self.committed = Some(after);
-        self.edit = Some(request);
+        self.edit = Some(PendingEdit {
+            request,
+            receipt_identity,
+        });
         Ok(())
     }
 
-    async fn after_restart(
+    async fn reconcile(
         &mut self,
         deployment: &Deployment,
-        joined: usize,
+        joined: Option<usize>,
         faults: &mut Faults,
     ) -> Result<()> {
         let committed = self.committed.as_ref().context("lost conditional edit")?;
-        let request = self.edit.as_ref().context("original conditional request")?;
+        let edit_request = self.edit.as_ref().context("original conditional request")?;
+        let request = &edit_request.request;
+        // Retry through a different ingress from both the dropped reply and
+        // the independent read that observed its committed value.
+        let verifier = joined.unwrap_or(2);
         let retained = Entry::new(
-            call(deployment, joined, PRIMARY, &inspect()).await?,
+            call(deployment, verifier, PRIMARY, &inspect()).await?,
             COMMITTED,
             &external_value(),
             Some(committed.expiry()?),
         )?;
         ensure!(
             retained.state == committed.state,
-            "retained voter did not preserve the original revision and value"
+            "replaying voter did not observe the original revision and value"
         );
         ensure!(
-            call(deployment, joined, PRIMARY, request).await? == applied(),
+            call(deployment, verifier, PRIMARY, request).await? == applied(),
             "identified edit did not return the original success receipt"
         );
         let mut changed = request.clone();
@@ -357,8 +384,8 @@ impl KvOperator {
         let (status, reply) = operator
             .wire(
                 deployment,
-                joined,
-                operator.address(joined)?,
+                verifier,
+                operator.address(verifier)?,
                 &cellar::engine_api::kv_cell_scope(PRIMARY, 0),
                 "primitive/k0/0",
                 &changed,
@@ -370,7 +397,7 @@ impl KvOperator {
         );
         refusal(
             deployment,
-            joined,
+            verifier,
             self.initial.as_ref().map(|entry| entry.revision.as_str()),
         )
         .await?;
@@ -380,17 +407,31 @@ impl KvOperator {
             "kv-edit-receipt-replayed",
             &retained.proof_identity(),
         );
+        if joined.is_none() {
+            faults.push(
+                Path::Admin,
+                "kv-edit-conflict-refused",
+                &edit_request.receipt_identity,
+            );
+        }
         faults.push(
             Path::Admin,
             "kv-revision-recovered",
             &retained.proof_identity(),
         );
+        if joined.is_none() {
+            faults.push(
+                Path::Admin,
+                "same-id-reconciled",
+                &edit_request.receipt_identity,
+            );
+        }
         let clear = edit(
             Some(&committed.revision),
             "unexpiring",
             EditExpiration::Never,
         );
-        ensure!(call(deployment, joined, PRIMARY, &clear).await? == applied());
+        ensure!(call(deployment, verifier, PRIMARY, &clear).await? == applied());
         let cleared = Entry::new(
             call(deployment, 1, PRIMARY, &inspect()).await?,
             "unexpiring",
@@ -398,7 +439,7 @@ impl KvOperator {
             None,
         )?;
         ensure!(cleared.history == committed.history && cleared.number == committed.number + 1);
-        self.committed_record(deployment, EXPIRATION, &cleared)
+        self.committed_record(deployment, EXPIRATION, &cleared, &cleared.revision)
     }
 }
 
@@ -427,9 +468,7 @@ impl FamilyDriver for KvOperator {
         Box::pin(async move {
             match phase {
                 Phase::Baseline => self.baseline(deployment).await,
-                Phase::LoseReplies {
-                    leader: Some(leader),
-                } => self.cut(deployment, leader, faults).await,
+                Phase::LoseReplies { leader } => self.cut(deployment, leader, faults).await,
                 Phase::Minority { survivor } => {
                     let operator = deployment.operator()?;
                     let committed = self
@@ -458,10 +497,7 @@ impl FamilyDriver for KvOperator {
                     }
                     Ok(())
                 }
-                Phase::Reconcile {
-                    joined: Some(joined),
-                } => self.after_restart(deployment, joined, faults).await,
-                _ => anyhow::bail!("operator revision driver requires the managed leader scenario"),
+                Phase::Reconcile { joined } => self.reconcile(deployment, joined, faults).await,
             }
         })
     }

@@ -301,10 +301,12 @@ impl RaftGroupHandle {
                 CellDispatchError::Runtime(error) => error,
                 _ => RuntimeError::Invalid("unmanaged replacement namespace".into()),
             })?;
-        super::drain::within(&self.owner.handle.domain, deadline, async {
-            directory
-                .require_unmanaged_selected_route(route)
+        let domain = &self.owner.handle.domain;
+        super::drain::within(domain, deadline, async {
+            domain
+                .run(Box::pin(directory.require_unmanaged_selected_route(route)))
                 .await
+                .map_err(|_| RuntimeError::Closed)?
                 .map_err(|error| match error {
                     CatalogError::Fenced => RuntimeError::StaleCompletion,
                     CatalogError::ManagedAdmissionRequired => {

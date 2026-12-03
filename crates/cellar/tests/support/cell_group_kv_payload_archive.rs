@@ -4,7 +4,8 @@
 
 use super::*;
 use cellar::application::consensus::verification::cell_groups::{
-    CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellGroupPayloadError,
+    CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool,
+    CellGroupPayloadCollectionLimits, CellGroupPayloadCollectionProgress, CellGroupPayloadError,
     CellGroupPayloadPool, CellGroupPayloadReference, CellImagePin, RangeDirectory,
 };
 use cellar_ltx::{
@@ -142,12 +143,30 @@ pub(super) async fn qualify(
             current > old.marker().position().index,
             "archive did not advance after the public replacement"
         );
-        let collected = registry
-            .collect_payloads(domain, Default::default())
-            .await?;
+        let mut scan = registry
+            .begin_payload_collection(
+                domain,
+                group.cluster,
+                group.namespace,
+                CellGroupPayloadCollectionLimits {
+                    max_scan_objects: 1,
+                    max_delete_objects: 1,
+                },
+            )
+            .await?
+            .context("KV payload namespace was not tracked by the archive")?;
+        let collected = loop {
+            match domain
+                .run(scan.scan_next(Duration::from_secs(10)))
+                .await??
+            {
+                CellGroupPayloadCollectionProgress::Pending(next) => scan = next,
+                CellGroupPayloadCollectionProgress::Complete(report) => break report,
+            }
+        };
         ensure!(
-            collected.scanned_objects > 0 && collected.protected_objects > 0,
-            "collection did not examine the archived payload roots"
+            collected.scanned_objects > 1 && collected.protected_objects > 0,
+            "continued collection did not examine the archived payload roots"
         );
         ensure!(
             fixture.store.head(original).await?.size == cellar_logic::kv::MAX_VALUE_BYTES as u64

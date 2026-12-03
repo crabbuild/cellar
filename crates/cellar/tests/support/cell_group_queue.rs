@@ -795,14 +795,19 @@ async fn install_group(
     let standby = fixture
         .catalog
         .observe_managed_standby(&adapter, declaration, DirectoryLimits::default(), TIMEOUT)
-        .await?;
+        .await
+        .context("observe the Queue namespace standby")?;
     let history = GroupHistory {
         cluster: declaration.namespace.cluster,
         namespace: declaration.namespace.namespace,
         group: GroupId::new([marker; 16])?,
         incarnation: IncarnationId::new([marker + 1; 16])?,
     };
-    let cut = fixture.catalog.read(TIMEOUT).await?;
+    let cut = fixture
+        .catalog
+        .read(TIMEOUT)
+        .await
+        .context("read Fleet state before reserving the Queue group")?;
     let reserved = fixture
         .catalog
         .reserve_managed_first_group(
@@ -834,8 +839,13 @@ async fn install_group(
             DirectoryLimits::default(),
             TIMEOUT,
         )
-        .await?;
-    let cut = fixture.catalog.read(TIMEOUT).await?;
+        .await
+        .context("reserve the Queue group in the Fleet catalog")?;
+    let cut = fixture
+        .catalog
+        .read(TIMEOUT)
+        .await
+        .context("read Fleet state before publishing the Queue group")?;
     let authorization = fixture
         .catalog
         .publish_managed_first_group(
@@ -843,7 +853,8 @@ async fn install_group(
             &managed_fixture::request(211 + (namespace as u8 * 2), cut.revision()),
             TIMEOUT,
         )
-        .await?;
+        .await
+        .context("publish the reserved Queue group")?;
     let mut database_fixture = fixture.clone();
     database_fixture.declaration = declaration.clone();
     let intent_root = cluster.roots[0]
@@ -858,13 +869,33 @@ async fn install_group(
         })?
         .await??;
     managed_fixture::archives::initialize(&database_fixture, &adapter, history, &intent_root)
-        .await?;
-    for host in &cluster.hosts {
-        host.activate_managed_initial_group(authorization.clone(), TIMEOUT)
-            .await?;
+        .await
+        .context("initialize the Queue group archive")?;
+    let activation = async {
+        for (index, host) in cluster.hosts.iter().enumerate() {
+            host.activate_managed_initial_group(authorization.clone(), TIMEOUT)
+                .await
+                .with_context(|| {
+                    format!("activate Queue group {history:?} on voter {}", index + 1)
+                })?;
+        }
+        grant_bindings(cluster)
+            .await
+            .context("grant Queue binding origins after group activation")?;
+        managed_fixture::leader(&cluster.hosts, history).await?;
+        Ok::<_, anyhow::Error>(())
     }
-    grant_bindings(cluster).await?;
-    managed_fixture::leader(&cluster.hosts, history).await?;
+    .await;
+    if activation.is_err() {
+        managed_fixture::diagnostics::record_parts(
+            &cluster.hosts,
+            &cluster.fixtures,
+            history,
+            "queue-group-activation",
+        )
+        .await;
+    }
+    activation?;
     Ok(history)
 }
 
@@ -1095,9 +1126,9 @@ async fn cli(cluster: &ManagedCluster, backend: &rustfs::StoreConfig) -> Result<
 #[path = "cell_group_queue_qualification.rs"]
 mod qualification;
 pub use qualification::{
-    qualify_batch_proof, qualify_cold_metadata, qualify_extent_load, qualify_faults,
-    qualify_idle_successor, qualify_load, qualify_load_mode, qualify_long, qualify_metadata_reads,
-    qualify_metadata_s3, qualify_operator_read_boundaries, qualify_operator_reads,
-    qualify_owned_callback_scans, qualify_paused_purge, qualify_perf, qualify_receipt_expiry,
-    qualify_sdk_metadata, qualify_transfer_identity,
+    qualify_batch_proof, qualify_bounded_redrive, qualify_cold_metadata, qualify_extent_load,
+    qualify_faults, qualify_idle_successor, qualify_load, qualify_load_mode, qualify_long,
+    qualify_metadata_reads, qualify_metadata_s3, qualify_operator_read_boundaries,
+    qualify_operator_reads, qualify_owned_callback_scans, qualify_paused_purge, qualify_perf,
+    qualify_receipt_expiry, qualify_sdk_metadata, qualify_transfer_identity,
 };

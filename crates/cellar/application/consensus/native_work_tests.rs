@@ -30,6 +30,47 @@ fn callback_claims_recover_without_consuming_other_generations() -> Result<()> {
 }
 
 #[test]
+fn retained_alarm_distinguishes_its_occurrence_backoff_and_lease() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("alarm.sqlite");
+    let occurrence = 60_000;
+    let db = Connection::open(&path)?;
+    arm(&db, "alarm", occurrence as i64)?;
+    let original = due(&db, occurrence)?.unwrap();
+    assert!(claim(&db, &original, occurrence)?);
+    drop(db);
+
+    let db = Connection::open(&path)?;
+    let expired_lease = occurrence + original.lease_ms;
+    let mut resumed = due(&db, expired_lease)?.unwrap();
+    assert_eq!(resumed.generation, original.generation);
+    assert_eq!(resumed.due, expired_lease);
+    assert_eq!(resumed.scheduled_ms, occurrence);
+    assert_eq!(resumed.installed_ms, occurrence);
+    resumed.installed_ms = expired_lease;
+    assert!(!claim(&db, &resumed, expired_lease)?);
+    resumed.installed_ms = occurrence;
+    resumed.scheduled_ms = expired_lease;
+    assert!(!claim(&db, &resumed, expired_lease)?);
+    resumed.scheduled_ms = occurrence;
+    assert!(claim(&db, &resumed, expired_lease)?);
+
+    let current_lease = expired_lease + resumed.lease_ms;
+    let rewound = expired_lease as i64 - 4_000;
+    assert!(retry_failed(&db, &resumed, current_lease, rewound, true)?);
+    let backoff = expired_lease + 2_000;
+    assert!(due(&db, backoff - 1)?.is_none());
+    let retry = due(&db, backoff)?.unwrap();
+    assert_eq!(retry.generation, original.generation);
+    assert_eq!(retry.due, backoff);
+    assert_eq!(retry.scheduled_ms, backoff);
+    assert_eq!(retry.installed_ms, occurrence);
+    complete(&db, &resumed, current_lease)?;
+    assert!(claim(&db, &retry, backoff)?);
+    Ok(())
+}
+
+#[test]
 fn callback_installation_and_claim_follow_transaction_rollback() -> Result<()> {
     let db = Connection::open_in_memory()?;
     arm(&db, "alarm", 10)?;
@@ -340,6 +381,8 @@ fn resource_cleanup_admission_requires_framework_provenance_and_exact_work() -> 
         reason: "resource-reconciliation".into(),
         generation: [1; 16],
         due: 0,
+        scheduled_ms: 0,
+        installed_ms: 0,
         attempts: 0,
         lease_ms: LEASE_MS,
     };
@@ -391,6 +434,8 @@ fn event_catalog_cleanup_keeps_dependency_progress_admission() -> Result<()> {
         reason: "resource-reconciliation".into(),
         generation: [1; 16],
         due: 0,
+        scheduled_ms: 0,
+        installed_ms: 0,
         attempts: 0,
         lease_ms: LEASE_MS,
     })?;

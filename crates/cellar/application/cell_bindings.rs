@@ -93,6 +93,13 @@ pub(crate) trait Host: Send + Sync {
         method: &str,
     ) -> Result<Route>;
 
+    fn queue_redrive_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+    ) -> Result<Route>;
+
     fn read_route(
         &self,
         source: &CellHistory,
@@ -699,6 +706,7 @@ enum BindingInput {
         args: RpcData,
         event: Option<super::consensus::native_event_rpc::Authority>,
     },
+    QueueRedrive(RpcData),
     Fetch(super::Request),
 }
 
@@ -752,6 +760,52 @@ pub(crate) fn fetch(
         )
         .await
     })
+}
+
+/// Use the transfer's admitted route and ordinary RPC framing before staging it.
+pub(super) fn queue_transfer_argument_limit(
+    scope: &str,
+    name: &str,
+    redrive: bool,
+) -> Result<usize> {
+    let dispatch =
+        crate::storage::capture_raft_dispatch()?.ok_or(CommandFailure::UnsupportedCapability)?;
+    let source = dispatch.binding_source()?;
+    let route = if redrive {
+        source
+            .host
+            .queue_redrive_route(&source.history, source.configuration, scope)?
+    } else {
+        source.host.route(
+            &source.history,
+            source.configuration,
+            scope,
+            super::queue::ACCEPT_TRANSFER,
+        )?
+    };
+    super::consensus::native_rpc::request_argument_limit(Some(name), route.max_input_bytes)
+}
+
+/// Only the broker can send an outgoing transfer using the reverse DLQ edge.
+pub(super) fn queue_redrive(
+    context: &Context,
+    name: String,
+    args: RpcData,
+) -> HandlerFuture<RpcData> {
+    admitted(
+        context,
+        crate::engine_api::queue_cell_scope(&name),
+        Some(name),
+        super::queue::ACCEPT_TRANSFER.into(),
+        BindingInput::QueueRedrive(args),
+        crate::host_rpc::CallScope::in_context(
+            context,
+            context.io.rpc_deadline_ms.get().copied(),
+            None,
+        ),
+        super::consensus::native_rpc::decode_response,
+        None,
+    )
 }
 
 fn rpc_admitted(
@@ -811,12 +865,11 @@ fn admitted<T: Send + 'static>(
             dispatch = dispatch.limit_source(Duration::from_millis(remaining))?;
         }
         let source = dispatch.binding_source()?;
-        let event = match &input {
-            BindingInput::Rpc { event, .. } => event.as_ref(),
-            BindingInput::Fetch(_) => None,
-        };
-        let mut route = match event {
-            Some(authority) => {
+        let mut route = match &input {
+            BindingInput::Rpc {
+                event: Some(authority),
+                ..
+            } => {
                 authority.validate_target(&scope, name.as_deref(), &method)?;
                 source.host.event_route(
                     &source.history,
@@ -826,7 +879,12 @@ fn admitted<T: Send + 'static>(
                     authority,
                 )?
             }
-            None => source
+            BindingInput::QueueRedrive(_) => {
+                source
+                    .host
+                    .queue_redrive_route(&source.history, source.configuration, &scope)?
+            }
+            _ => source
                 .host
                 .route(&source.history, source.configuration, &scope, &method)?,
         };
@@ -878,7 +936,7 @@ fn admitted<T: Send + 'static>(
                 &args,
                 route.max_input_bytes,
             )?,
-            BindingInput::Rpc { args, event: None } => {
+            BindingInput::Rpc { args, event: None } | BindingInput::QueueRedrive(args) => {
                 super::consensus::native_rpc::encode_request(
                     name.as_deref(),
                     &args,

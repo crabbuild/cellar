@@ -167,7 +167,7 @@ pub(super) fn next_from(
         .as_str()
         .ok_or_else(|| error(ErrorCode::InvalidRequest, "fetch identity is missing"))?;
     store::validate_id(fetch_id)?;
-    let (count, budget) = store::budgets(body)?;
+    let budget = store::budgets(body)?;
     let now = store::clock(db)?;
     db.tx(|tx| {
         let sub = subscription(tx,&name)?;
@@ -195,7 +195,7 @@ pub(super) fn next_from(
                     failure.data = json!({"expires_ms":lease.expires_at_ms.to_string()});
                     return Err(failure.into());
                 }
-                let records = store::records(tx,receipt.first,receipt.last,count,budget)?;
+                let records = store::records(tx,receipt.first,receipt.last,budget)?;
                 if records.len() != usize::try_from(receipt.last-receipt.first+1)? {
                     return Err(error(ErrorCode::BatchTooSmall,"retry budgets cannot contain the original batch"));
                 }
@@ -207,7 +207,7 @@ pub(super) fn next_from(
         policy::cursor(earliest,end,first).map_err(failure)?;
         let retry_at = store::number(&sub,"retry_at_ms")?;
         if retry_at>now { return Ok(Fetch{identity,value:None,retry_at_ms:Some(retry_at)}); }
-        let records = store::records(tx,first,end-1,count,budget)?;
+        let records = store::records(tx,first,end-1,budget)?;
         if records.is_empty() {
             store::schedule(tx,definition)?;
             return Ok(Fetch{identity,value:None,retry_at_ms:None});

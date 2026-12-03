@@ -48,14 +48,7 @@ pub(super) fn status_value(meta: &StructuredValue) -> Result<StructuredValue> {
 /// Expiration is observable without a write. The committed retention alarm owns
 /// physical cleanup; querying must not create a new command/receipt or alarm.
 pub(super) fn read_status(storage: &Storage) -> Result<StructuredValue> {
-    let meta = required(storage)?;
-    ensure!(
-        !(terminal(&meta)?
-            && property(&meta, "expiresMs")?.is_some()
-            && number(&meta, "expiresMs")? <= now() as f64),
-        "WORKFLOW_ERROR: instance does not exist"
-    );
-    status_value(&meta)
+    status_value(&required_retained(storage)?)
 }
 
 pub(super) fn now() -> i64 {
@@ -121,6 +114,37 @@ pub(super) fn list(storage: &Storage, prefix: &str) -> Result<Vec<(String, Struc
         .collect())
 }
 
+fn resume_timers(storage: &Storage, generation: &str, offset: f64) -> Result<()> {
+    if offset == 0.0 {
+        return Ok(());
+    }
+    let ledger = prefix(generation);
+    for journal in ["step", "rollback"] {
+        // Completed steps may hold large results. Read one journal row at a
+        // time and keep event payloads and other generation data out of the scan.
+        let mut options = ListOptions {
+            prefix: Some(format!("{ledger}{journal}.")),
+            limit: Some(1),
+            ..Default::default()
+        };
+        while let Some((key, stored)) = storage.list_clone(&options)?.pop() {
+            let mut record = stored.value;
+            let timestamp = match text(&record, "status")?.as_str() {
+                "retrying" => Some("nextAt"),
+                "sleeping" | "waiting" => Some("deadline"),
+                _ => None,
+            };
+            if let Some(timestamp) = timestamp {
+                let at = number(&record, timestamp)?;
+                put_number(&mut record, timestamp, at + offset)?;
+                storage.put_clone(&key, &record)?;
+            }
+            options.start_after = Some(key);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn required(storage: &Storage) -> Result<StructuredValue> {
     read(storage, META)?.ok_or_else(|| error("instance does not exist"))
 }
@@ -130,6 +154,20 @@ pub(super) fn terminal(meta: &StructuredValue) -> Result<bool> {
         text(meta, "status")?.as_str(),
         "complete" | "errored" | "terminated"
     ))
+}
+
+pub(super) fn retention_expired(meta: &StructuredValue, at: i64) -> Result<bool> {
+    Ok(terminal(meta)?
+        && property(meta, "expiresMs")?.is_some()
+        && number(meta, "expiresMs")? <= at as f64)
+}
+
+pub(super) fn required_retained(storage: &Storage) -> Result<StructuredValue> {
+    let meta = required(storage)?;
+    if retention_expired(&meta, now())? {
+        return Err(error("instance does not exist"));
+    }
+    Ok(meta)
 }
 
 pub(super) fn prefix(generation: &str) -> String {
@@ -159,7 +197,11 @@ pub(super) fn finish_retention(meta: &mut StructuredValue, storage: &Storage) ->
     put_field(meta, "endedMs", json!(ended))?;
     let expires = ended as f64 + ms;
     put_number(meta, "expiresMs", expires)?;
-    storage.set_alarm(expires as i64)
+    if super::stream_gc::pending(meta)? {
+        storage.set_alarm(ended)
+    } else {
+        storage.set_alarm(expires as i64)
+    }
 }
 
 fn expire(storage: &Storage, meta: &mut StructuredValue) -> Result<bool> {
@@ -170,7 +212,7 @@ fn expire(storage: &Storage, meta: &mut StructuredValue) -> Result<bool> {
         finish_retention(meta, storage)?;
         storage.put_clone(META, meta)?;
     }
-    if number(meta, "expiresMs")? > now() as f64 {
+    if !retention_expired(meta, now())? {
         return Ok(false);
     }
     clear(storage)?;
@@ -354,7 +396,7 @@ impl InstanceCell {
             }
             "__wfPause" | "__wfResume" | "__wfTerminate" => {
                 storage.transaction_sync(|transaction| {
-                    let mut meta = required(transaction)?;
+                    let mut meta = required_retained(transaction)?;
                     let before = meta.clone();
                     let status = text(&meta, "status")?;
                     match method {
@@ -368,7 +410,9 @@ impl InstanceCell {
                             } else {
                                 put_field(&mut meta, "status", json!("paused"))?;
                                 put_field(&mut meta, "pausedMs", json!(now()))?;
-                                transaction.delete_alarm()?;
+                                if !super::stream_gc::pending(&meta)? {
+                                    transaction.delete_alarm()?;
+                                }
                             }
                         }
                         "__wfResume" => {
@@ -378,30 +422,17 @@ impl InstanceCell {
                                 transaction.set_alarm(now())?;
                             } else {
                                 ensure!(status == "paused", "WORKFLOW_ERROR: cannot resume an instance with status {status:?}");
+                                let resumed_at = now();
                                 let paused = property(&meta, "pausedMs")?
                                     .map(|value| match value.root {
                                         CloneValue::Number(value) => Ok(value),
                                         _ => Err(error("invalid paused timestamp")),
-                                    }).transpose()?.unwrap_or(now() as f64);
-                                let offset = (now() as f64 - paused).max(0.0);
-                                let ledger = prefix(&text(&meta, "generation")?);
-                                for (key, mut record) in list(transaction, &ledger)?.into_iter().filter(|(key,_)| key.starts_with(&format!("{ledger}step.")) || key.starts_with(&format!("{ledger}rollback."))) {
-                                    match text(&record, "status")?.as_str() {
-                                        "retrying" => {
-                                            let at = number(&record, "nextAt")?;
-                                            put_number(&mut record, "nextAt", at + offset)?;
-                                        }
-                                        "sleeping" | "waiting" => {
-                                            let at = number(&record, "deadline")?;
-                                            put_number(&mut record, "deadline", at + offset)?;
-                                        }
-                                        _ => {}
-                                    }
-                                    transaction.put_clone(&key, &record)?;
-                                }
+                                    }).transpose()?.unwrap_or(resumed_at as f64);
+                                let offset = (resumed_at as f64 - paused).max(0.0);
+                                resume_timers(transaction, &text(&meta, "generation")?, offset)?;
                                 remove(&mut meta, "pausedMs")?;
                                 put_field(&mut meta, "status", json!("queued"))?;
-                                transaction.set_alarm(now())?;
+                                transaction.set_alarm(resumed_at)?;
                             }
                         }
                         _ => {
@@ -425,82 +456,17 @@ impl InstanceCell {
             }
             "__wfRestart" => {
                 storage.transaction_sync(|transaction| {
-                    let mut meta = required(transaction)?;
-                    let old = prefix(&text(&meta, "generation")?);
-                    let history = list(transaction, &format!("{old}step."))?;
-                    let mut ordinal = None;
-                    if let Some(from) = property(&argument, "from")? {
-                        let name = property(&from, "name")?
-                            .ok_or_else(|| error("invalid restart name"))?;
-                        let CloneValue::String(name) = name.root else {
-                            return Err(error("invalid restart name"));
-                        };
-                        check_step_name(&name)?;
-                        let name = super::journal_key::JournalName::new(&name);
-                        let count = number(&from, "count")?;
-                        ensure!(
-                            count >= 1.0 && count.fract() == 0.0,
-                            "WORKFLOW_ERROR: restart count must be positive integer"
-                        );
-                        let kind = text(&from, "type")?;
-                        let kind = if kind == "waitForEvent" {
-                            "event"
-                        } else {
-                            kind.as_str()
-                        };
-                        ensure!(
-                            ["do", "event", "sleep"].contains(&kind),
-                            "WORKFLOW_ERROR: invalid restart type"
-                        );
-                        let mut ordered = history
-                            .iter()
-                            .filter_map(|(key, record)| {
-                                number(record, "ordinal")
-                                    .ok()
-                                    .filter(|number| number.fract() == 0.0)
-                                    .map(|ordinal| (key, record, ordinal))
-                            })
-                            .collect::<Vec<_>>();
-                        ordered.sort_by(|left, right| left.2.total_cmp(&right.2));
-                        let mut occurrence = 0.0;
-                        for (key, record, at) in ordered {
-                            let key_name = key
-                                .strip_prefix(&format!("{old}step."))
-                                .and_then(|suffix| suffix.split_once('.'))
-                                .map(|(_, name)| name)
-                                .unwrap_or("");
-                            if text(record, "kind")? == kind && name.matches(key_name)? {
-                                occurrence += 1.0;
-                                if occurrence == count {
-                                    ordinal = Some(at);
-                                    break;
-                                }
-                            }
-                        }
-                        ensure!(
-                            ordinal.is_some(),
-                            "WORKFLOW_ERROR: restart() could not find the selected step occurrence"
-                        );
-                    }
+                    let mut meta = required_retained(transaction)?;
+                    let old = text(&meta, "generation")?;
+                    let ordinal = property(&argument, "from")?
+                        .as_ref()
+                        .map(|from| super::restart::target(transaction, &old, from))
+                        .transpose()?;
                     let generation = cellar_native::crypto::random_uuid()?;
-                    let new = prefix(&generation);
-                    if let Some(target) = ordinal {
-                        for (key, record) in &history {
-                            if number(record, "ordinal")
-                                .is_ok_and(|ordinal| ordinal.fract() == 0.0 && ordinal < target)
-                            {
-                                transaction.put_clone(
-                                    &format!("{new}{}", key.strip_prefix(&old).unwrap()),
-                                    record,
-                                )?;
-                            }
-                        }
-                    }
-                    for (key, _) in list(transaction, &old)? {
-                        transaction.delete(&key)?;
-                    }
+                    super::restart::retire(transaction, &old, &generation, ordinal)?;
                     put_field(&mut meta, "generation", json!(generation))?;
                     put_field(&mut meta, "status", json!("queued"))?;
+                    super::stream_gc::begin(&mut meta)?;
                     for key in [
                         "pausedMs",
                         "output",
@@ -510,6 +476,8 @@ impl InstanceCell {
                         "rollbackError",
                         "rollbackStarted",
                         "started",
+                        "endedMs",
+                        "expiresMs",
                     ] {
                         remove(&mut meta, key)?;
                     }
@@ -533,7 +501,7 @@ impl InstanceCell {
                     check_value(payload, "the event payload")?;
                 }
                 storage.transaction_sync(|transaction| {
-                    let meta = required(transaction)?;
+                    let meta = required_retained(transaction)?;
                     ensure!(
                         !terminal(&meta)?,
                         "WORKFLOW_ERROR: cannot send an event to a terminal instance"
@@ -581,6 +549,18 @@ impl InstanceCell {
             self.storage.delete_alarm()?;
             return Ok(None);
         };
+        if super::stream_gc::pending(&meta)? {
+            self.storage.transaction_sync(|transaction| {
+                super::stream_gc::collect(transaction, &mut meta)?;
+                transaction.put_clone(META, &meta)?;
+                if text(&meta, "status")? == "paused" && !super::stream_gc::pending(&meta)? {
+                    transaction.delete_alarm()
+                } else {
+                    transaction.set_alarm(now())
+                }
+            })?;
+            return Ok(None);
+        }
         if terminal(&meta)? {
             self.storage.transaction_sync(|transaction| {
                 if !expire(transaction, &mut meta)? {

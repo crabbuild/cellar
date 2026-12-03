@@ -32,6 +32,7 @@ pub(crate) mod catalog_inventory;
 mod catalog_schema;
 mod client;
 mod config;
+pub(crate) use config::Successor;
 pub(crate) mod decimal;
 pub(crate) mod encoding;
 mod error;
@@ -48,6 +49,7 @@ pub(crate) mod retirement_proof;
 mod retirement_store;
 pub(crate) use retirement_store::acceptance as validate_retirement_acceptance;
 mod schema;
+pub(crate) use schema::BROKER_SCHEMA;
 pub(crate) mod service;
 pub(crate) mod source_inventory;
 pub(crate) mod statistics;
@@ -219,6 +221,12 @@ pub struct Resource {
 }
 
 impl Resource {
+    pub(crate) fn same_name(&self, other: &Self) -> bool {
+        self.tenant == other.tenant
+            && self.application == other.application
+            && self.name == other.name
+    }
+
     pub fn same_identity(&self, other: &Self) -> bool {
         self.tenant == other.tenant
             && self.application == other.application

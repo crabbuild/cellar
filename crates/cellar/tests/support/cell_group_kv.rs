@@ -38,6 +38,12 @@ mod inline_read;
 
 const SCRIPT: &str = "kv-binding-service";
 const NAMESPACE: &str = "shared/cache";
+const PAYLOAD_LIMITS: CellGroupPayloadLimits = CellGroupPayloadLimits {
+    max_operations: 2,
+    max_retained_bytes: 600 * 1024 * 1024,
+    max_payload_bytes: 64 * 1024 * 1024 + 4096,
+    io_timeout: Duration::from_secs(10),
+};
 
 /// Restore injected outages before managed shutdown, including early errors.
 struct StoreFault<'a> {
@@ -730,12 +736,7 @@ async fn run(
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
     fixture.max_client_identities = 4;
-    fixture.payloads = Some(CellGroupPayloadLimits {
-        max_operations: 2,
-        max_retained_bytes: 600 * 1024 * 1024,
-        max_payload_bytes: 64 * 1024 * 1024 + 4096,
-        io_timeout: Duration::from_secs(10),
-    });
+    fixture.payloads = Some(PAYLOAD_LIMITS);
     let domain = fixture.domain.clone();
     let started = async {
         let mut roots = Vec::new();

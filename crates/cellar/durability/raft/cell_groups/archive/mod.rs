@@ -35,7 +35,10 @@ mod object_reuse;
 mod objects;
 mod payloads;
 mod publication;
-pub use collection::{CellGroupArchiveCollectionLimits, CellGroupArchiveCollectionReport};
+pub use collection::{
+    CellGroupArchiveCollectionLimits, CellGroupArchiveCollectionProgress,
+    CellGroupArchiveCollectionReport, CellGroupArchiveCollectionScan,
+};
 pub(in crate::raft::cell_groups) use object_reuse::ObjectReuse;
 pub use publication::{CellGroupArchiveCoverage, PreparedCellGroupArchivePublication};
 pub(in crate::raft::cell_groups) use publication::{CoverageIdentity, CoverageUse};

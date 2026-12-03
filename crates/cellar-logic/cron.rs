@@ -626,12 +626,15 @@ pub struct Plan {
 /// `failed` says whether any expression of it is still owed.
 pub fn plan(crons: &[Cron], fired_ms: Option<Ms>, now_ms: Ms, retry: i64, failed: bool) -> Plan {
     let matching = fired_ms.map(|at| matching(crons, at)).unwrap_or_default();
-    let next = next_across(crons, now_ms);
+    // A wall-clock rewind during a callback must not replay its calendar
+    // occurrence or schedule its retry before that occurrence.
+    let after = fired_ms.map_or(now_ms, |fired| fired.max(now_ms));
+    let next = next_across(crons, after);
     // The retry backoff is `alarm::alarm_retry`'s, not a second schedule:
     // a cron that fails behaves like any other failing alarm, except that
     // `cron_rearm` never lets the backoff outlast the next occurrence.
     let retry_at = failed
-        .then(|| crate::alarm::alarm_retry(now_ms, retry, retry, true))
+        .then(|| crate::alarm::alarm_retry(after, retry, retry, true))
         .flatten();
     let arm_at = cron_rearm(next, retry_at);
     let arm_is_retry = match (arm_at, next) {
@@ -643,5 +646,26 @@ pub fn plan(crons: &[Cron], fired_ms: Option<Ms>, now_ms: Ms, retry: i64, failed
         matching,
         arm_at,
         arm_is_retry,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rewound_clock_cannot_rearm_the_finished_cron_occurrence() {
+        let crons = [parse("* * * * *").unwrap()];
+        let fired = 120_000;
+        let rewound = fired - 61_000;
+        let completed = plan(&crons, Some(fired), rewound, 0, false);
+        assert_eq!(completed.matching, [0]);
+        assert_eq!(completed.arm_at, Some(180_000));
+        assert!(!completed.arm_is_retry);
+        let retry = plan(&crons, Some(fired), rewound, 1, true);
+        assert_eq!(retry.arm_at, Some(124_000));
+        assert!(retry.arm_is_retry);
+        let advanced = plan(&crons, Some(fired), 185_000, 0, false);
+        assert_eq!(advanced.arm_at, Some(240_000));
     }
 }

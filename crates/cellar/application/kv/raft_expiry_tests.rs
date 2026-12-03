@@ -71,6 +71,14 @@ fn expiry_and_work_completion_rollback_together() -> Result<()> {
         1
     );
     assert_eq!(
+        database.framework().query_row(
+            "SELECT count(*) FROM __sys_kv_meta WHERE name='expiry-cutoff'",
+            [],
+            |row| row.get::<_, u64>(0),
+        )?,
+        0
+    );
+    assert_eq!(
         serde_json::to_value(native_work::due(database.framework(), AT)?)?,
         serde_json::to_value(Some(&work))?
     );
@@ -173,6 +181,48 @@ fn expiry_is_bounded_and_old_completion_cannot_erase_its_continuation() -> Resul
         Some(1_001)
     );
     Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn bounded_expiry_cutoff_hides_unswept_rows_after_reopen_and_rewind() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("kv.sqlite");
+    let mut database = CommandDatabase::open(&path, None, 16 << 20)?;
+    let work = seed(&mut database, cellar_logic::sweep::BATCH_ROWS + 1, true)?;
+    database.transaction(inputs(), |tx| {
+        assert!(run(tx, &work, AT)?);
+        Ok(())
+    })?;
+    drop(database);
+    let mut database = CommandDatabase::open(&path, None, 16 << 20)?;
+    assert_eq!(
+        database.framework().query_row(
+            "SELECT count(*) FROM __sys_kv WHERE expires_at=1000",
+            [],
+            |row| row.get::<_, u64>(0),
+        )?,
+        1,
+        "bounded sweep must leave one expired row on disk"
+    );
+    let rewind = AT as i64 - 1;
+    database.transaction(inputs(), |tx| {
+        let cell = cell(tx)?;
+        assert_eq!(cell.expiration_base(rewind)?, AT as i64);
+        assert_eq!(cell.metrics(rewind)?, json!({"count":1,"bytes":1}));
+        let keys = cell.list(String::new(), 100, String::new(), rewind)?;
+        assert_eq!(
+            keys["keys"],
+            json!([{"name":"future","metadata":null,"expiration":2000}])
+        );
+        let leftover = cell.exec("SELECT name FROM __sys_kv WHERE expires_at=1000", &[])?;
+        let name = text(&leftover[0], "name")?;
+        let at = observe(&cell.storage, rewind)?;
+        assert_eq!(cell.observed_revision(&name, at)?, (None, None));
+        assert_eq!(cell.sweep(rewind, 1)?, 1);
+        assert_eq!(observe(&cell.storage, rewind)?, AT as i64);
+        Ok(())
+    })
 }
 
 #[test]

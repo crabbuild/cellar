@@ -40,10 +40,10 @@ fn committed_transfer_claim_survives_cancel_and_reopen_then_expires() -> Result<
         let storage = tx.storage()?;
         let rows = pending(&storage, 0, 1000, 100)?;
         assert_eq!(rows.len(), 1);
-        assert_eq!(claim(&storage, &[&rows[0]], 1000, 4000)?.len(), 1);
+        assert_eq!(claim(&storage, &[&rows[0]], 0, 1000, 4000)?.len(), 1);
         assert_eq!(next_retry(&storage, 1000)?, Some(4000));
         // A resumed competing writer cannot claim an already selected row.
-        assert!(claim(&storage, &[&rows[0]], 1001, 4001)?.is_empty());
+        assert!(claim(&storage, &[&rows[0]], 0, 1001, 4001)?.is_empty());
         Ok(rows)
     })?;
     // Exercise the actual SQL checkpoint/park/cancel boundary. Consensus proof
@@ -64,7 +64,7 @@ fn committed_transfer_claim_survives_cancel_and_reopen_then_expires() -> Result<
             rows, original,
             "claim must preserve the transfer and payload"
         );
-        assert_eq!(claim(&storage, &[&rows[0]], 4000, 7000)?.len(), 1);
+        assert_eq!(claim(&storage, &[&rows[0]], 0, 4000, 7000)?.len(), 1);
         // A late successful response still names this exact same transfer.
         delivered(&storage, &[&original[0]])?;
         assert_eq!(next_retry(&storage, 4000)?, None);
@@ -85,7 +85,7 @@ fn rolled_back_and_stale_transfer_claims_cannot_hide_or_delete_successors() -> R
     let original = active.turn(|tx| {
         let storage = tx.storage()?;
         let rows = pending(&storage, 0, 1000, 100)?;
-        assert_eq!(claim(&storage, &[&rows[0]], 1000, 4000)?.len(), 1);
+        assert_eq!(claim(&storage, &[&rows[0]], 0, 1000, 4000)?.len(), 1);
         Ok(rows)
     })?;
     database.abort(active)?;
@@ -98,11 +98,62 @@ fn rolled_back_and_stale_transfer_claims_cannot_hide_or_delete_successors() -> R
             "UPDATE __sys_queue_messages SET dlq_target='destination',transfer_kind='dead-letter'",
         ] {
             storage.system_sql(update, &[])?;
-            assert!(claim(&storage, &[&original[0]], 1000, 4000)?.is_empty());
+            assert!(claim(&storage, &[&original[0]], 0, 1000, 4000)?.is_empty());
             delivered(&storage, &[&original[0]])?;
             assert_eq!(pending(&storage, 0, 1000, 100)?.len(), 1);
         }
         assert_eq!(next_retry(&storage, 1000)?, Some(1000));
+        Ok(())
+    })
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn transfer_claim_rechecks_retention_after_selecting_rows() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut database =
+        CommandDatabase::open(&root.path().join("ttl.sqlite"), None, 16 * 1024 * 1024)?;
+    setup(&mut database)?;
+    let staged = database.transaction(INPUTS, |tx| {
+        let storage = tx.storage()?;
+        storage.system_sql(
+            "INSERT INTO __sys_queue_messages
+             (id,body,content_type,size,enqueued_at,visible_at,dlq_target,dlq_transfer_id,transfer_kind)
+             VALUES ('live-message',X'03','bytes',1,1001,1001,'destination','live-transfer','redrive')",
+            &[],
+        )?;
+        pending(&storage, 999, 1999, 2)
+    })?;
+    assert_eq!(staged.len(), 2);
+    database.transaction(INPUTS, |tx| {
+        let storage = tx.storage()?;
+        let captured = claim(&storage, &[&staged[0], &staged[1]], 1000, 2000, 4000)?;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(text(captured[0], "dlq_transfer_id")?, "live-transfer");
+        let expired = storage.system_sql(
+            "SELECT leased_until FROM __sys_queue_messages WHERE dlq_transfer_id='original-transfer'",
+            &[],
+        )?;
+        assert!(optional_number(&expired[0], "leased_until")?.is_none());
+        Ok(())
+    })
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn moving_retention_keeps_its_earlier_wake_during_a_held_retry() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut database =
+        CommandDatabase::open(&root.path().join("wake.sqlite"), None, 16 * 1024 * 1024)?;
+    setup(&mut database)?;
+    database.transaction(INPUTS, |tx| {
+        let storage = tx.storage()?;
+        let rows = pending(&storage, 0, 1000, 1)?;
+        claim(&storage, &[&rows[0]], 0, 1000, 4000)?;
+        assert_eq!(next_retry(&storage, 1000)?, Some(4000));
+        assert_eq!(retention_deadline(&storage, 1000)?, Some(2000));
+        delivered(&storage, &[&rows[0]])?;
+        assert_eq!(retention_deadline(&storage, 1000)?, None);
         Ok(())
     })
 }

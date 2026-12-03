@@ -68,7 +68,7 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertEqual("--nocapture" in argv,
                                      selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                                                    "rustfs_queue_four_in_flight_preserves_acknowledged_messages"))
-                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "filesystem-conformance", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
+                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "filesystem-conformance", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets", cell_groups.KV_PAYLOAD_SUITE):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
                 if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
@@ -99,6 +99,13 @@ class SqlCampaignTests(unittest.TestCase):
                         "real_rustfs=true callbacks=6 cells=2 PASSED\n"
                         for mode in ("false", "true") for minimum in ("Quorum", "S3")
                     ) + body
+                if suite == cell_groups.KV_PAYLOAD_SUITE and fault != "zero":
+                    profiles = [
+                        f"KV {profile} RustFS=true extents={extents} Axum=false: PASS\n"
+                        for profile in cell_groups.KV_PAYLOAD_PROFILES[selection]
+                        for extents in ("false", "true")
+                    ]
+                    body = "".join(profiles[:-1] if fault == "profile" else profiles) + body
                 return subprocess.CompletedProcess(argv, 0, prefix + body)
 
             def git(argv, **kwargs):
@@ -131,13 +138,18 @@ class SqlCampaignTests(unittest.TestCase):
                 else:
                     cell_groups.main()
             record = json.loads((output / "record.json").read_text())
-            if suite in ("native-docker", "queue-primitives"):
+            if suite in ("native-docker", "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
                 self.assertEqual(observed_prefixes, expected)
                 self.assertEqual(len(set(observed_prefixes)), len(executed))
                 self.assertEqual([entry["store_prefix"] for entry in record["commands"]],
                                  [record["prefix"], *expected])
+            if suite == cell_groups.KV_PAYLOAD_SUITE:
+                if fault == "profile":
+                    self.assertEqual([entry["case"] for entry in record["evidence_failures"]], list(cases))
+                elif not fault:
+                    self.assertEqual([len(record["kv_payload_profiles"][case]) for case in cases], [2, 4])
             if fault:
                 self.assertEqual(record["status"], "FAILED")
                 self.assertEqual(len(executed), len(cases) if keep_going else 1)
@@ -423,6 +435,17 @@ class ProviderJournalCampaignTests(unittest.TestCase):
 
 class PayloadLifecycleCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
+
+    def test_public_kv_payload_cases_use_independent_prefixes(self):
+        _, cases, _, _ = cell_groups.SUITES[cell_groups.KV_PAYLOAD_SUITE]
+        self.assertEqual(cases, (
+            "rustfs_kv_payload_reads_resume_after_outage_and_retained_restart",
+            "rustfs_kv_payload_survives_collection_and_replay_from_an_older_cut",
+        ))
+        self.campaign(suite=cell_groups.KV_PAYLOAD_SUITE)
+
+    def test_public_kv_payload_requires_all_profiles_even_after_exact_case_success(self):
+        self.campaign("profile", suite=cell_groups.KV_PAYLOAD_SUITE, keep_going=True)
 
     def test_payload_and_filesystem_campaigns_capture_exact_cases(self):
         for suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "shared-websockets"):

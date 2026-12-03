@@ -127,11 +127,7 @@ impl InstanceCell {
                 }
                 result.insert(
                     "retention_expired".into(),
-                    json!(
-                        terminal(&meta)?
-                            && property(&meta, "expiresMs")?.is_some()
-                            && number(&meta, "expiresMs")? <= now() as f64
-                    ),
+                    json!(retention_expired(&meta, now())?),
                 );
                 Ok(serde_json::Value::Object(result))
             }

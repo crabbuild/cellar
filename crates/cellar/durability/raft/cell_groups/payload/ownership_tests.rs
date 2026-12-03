@@ -146,6 +146,18 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
         .run(async {
             let pool = CellGroupPayloadPool::new(Default::default())?;
             let remote = Arc::new(object_store::memory::InMemory::new());
+            let metrics = crate::raft::performance::Registry::new(
+                crate::asyncrt::services().domain_token().unwrap(),
+            );
+            let reads = || {
+                metrics
+                    .snapshot()
+                    .operations
+                    .into_iter()
+                    .find(|operation| operation.name == "object_get")
+                    .unwrap()
+                    .started
+            };
             let history = CellHistory {
                 cluster: ClusterId::new([2; 16])?,
                 namespace: NamespaceId::new([3; 16])?,
@@ -153,7 +165,7 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
                 incarnation: IncarnationId::new([4; 16])?,
             };
             let store = pool.bind(
-                remote.clone(),
+                crate::raft::object_metrics::wrap(remote.clone(), metrics.clone()),
                 Path::from("namespace"),
                 history.cluster,
                 history.namespace,
@@ -210,6 +222,7 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
             store
                 .adopt_command(published.reference(), [6; 32], timeout)
                 .await?;
+            let before_pending = reads();
             store
                 .retire_archive_roots(
                     root.scope,
@@ -221,12 +234,18 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
                 )
                 .await?;
             assert_eq!(
+                reads() - before_pending,
+                1,
+                "pending root should need only the inventory read"
+            );
+            assert_eq!(
                 store
                     .collect(Default::default(), timeout)
                     .await?
                     .protected_objects,
                 1
             );
+            let before_retirement = reads();
             store
                 .retire_archive_roots(
                     root.scope,
@@ -237,6 +256,11 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
                     timeout,
                 )
                 .await?;
+            assert_eq!(
+                reads() - before_retirement,
+                2,
+                "eligible root must be read again before its conditional update"
+            );
             assert_eq!(
                 store
                     .collect(Default::default(), timeout)
@@ -303,6 +327,19 @@ async fn incomplete_inventory_and_corrupt_protected_bytes_refuse_before_delete(
             store.retain(&protected, [5; 32], timeout).await?;
             assert!(matches!(
                 store
+                    .retire_archive_roots(
+                        [7; 32],
+                        3,
+                        &BTreeSet::new(),
+                        &BTreeSet::new(),
+                        1,
+                        timeout,
+                    )
+                    .await,
+                Err(CellGroupPayloadError::Overloaded)
+            ));
+            assert!(matches!(
+                store
                     .collect(
                         CellGroupPayloadCollectionLimits {
                             max_scan_objects: 1,
@@ -325,18 +362,110 @@ async fn incomplete_inventory_and_corrupt_protected_bytes_refuse_before_delete(
                 Err(CellGroupPayloadError::Invalid(_))
             ));
             assert!(remote.head(&store.path(garbage.reference())).await.is_ok());
+            let limits = CellGroupPayloadCollectionLimits {
+                max_scan_objects: 1,
+                max_delete_objects: 1,
+            };
+            let mut scan = store.begin_collection(limits)?;
+            loop {
+                match scan.scan_next(timeout).await {
+                    Ok(CellGroupPayloadCollectionProgress::Pending(next)) => {
+                        assert_eq!(pool.usage().operations, 0);
+                        assert!(remote.head(&store.path(garbage.reference())).await.is_ok());
+                        scan = next;
+                    }
+                    Err(CellGroupPayloadError::Invalid(_)) => break,
+                    _ => anyhow::bail!("corrupt protected bytes must refuse the continued scan"),
+                }
+            }
+            assert!(remote.head(&store.path(garbage.reference())).await.is_ok());
             remote
                 .put(
                     &store.path(protected.reference()),
                     bytes::Bytes::from_static(b"protected").into(),
                 )
                 .await?;
+            let scan = store.begin_collection(limits)?;
+            let CellGroupPayloadCollectionProgress::Pending(scan) = scan.scan_next(timeout).await?
+            else {
+                anyhow::bail!("two ownership records must take two turns");
+            };
+            assert_eq!(pool.usage().operations, 0);
+            assert!(pool.usage().retained_bytes > 0);
+            assert!(remote.head(&store.path(garbage.reference())).await.is_ok());
+            let CellGroupPayloadCollectionProgress::Complete(report) =
+                scan.scan_next(timeout).await?
+            else {
+                anyhow::bail!("the second turn must finish the inventory");
+            };
+            assert_eq!((report.scanned_objects, report.deleted_objects), (2, 1));
+            assert_eq!(pool.usage().retained_bytes, 0);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    domain.shutdown().await;
+    outcome
+}
+
+#[tokio::test]
+async fn collection_requires_exact_retirement_to_accept_a_missing_scanned_payload(
+) -> anyhow::Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let outcome = domain
+        .run(async {
+            let pool = CellGroupPayloadPool::new(Default::default())?;
+            let remote = Arc::new(object_store::memory::InMemory::new());
+            let history = CellHistory {
+                cluster: ClusterId::new([2; 16])?,
+                namespace: NamespaceId::new([3; 16])?,
+                cell: CellId::new("Counter:collection-race")?,
+                incarnation: IncarnationId::new([4; 16])?,
+            };
+            let store = pool.bind(
+                remote.clone(),
+                Path::from("namespace"),
+                history.cluster,
+                history.namespace,
+            )?;
+            let timeout = Duration::from_secs(3);
+            let bytes = bytes::Bytes::from_static(b"retained until its final owner retires");
+            let published = store.publish(&history, bytes.clone(), timeout).await?;
+            let hold = store.retain(&published, [5; 32], timeout).await?;
+            let (scanned, _) = store.load_ownership(published.reference()).await?;
+            assert!(scanned.roots.iter().any(|root| root.confirmed));
+            let object = store.path(&scanned.reference);
+
+            // The first scan's observation is current and requires the body.
+            remote.delete(&object).await?;
+            assert!(matches!(
+                store.collect(Default::default(), timeout).await,
+                Err(CellGroupPayloadError::Missing)
+            ));
+            remote.put(&object, bytes.clone().into()).await?;
+
+            // A separate pass removes the exact allocation between observing
+            // its live owner and getting its body.
+            store.release(&hold, timeout).await?;
             assert_eq!(
                 store
                     .collect(Default::default(), timeout)
                     .await?
                     .deleted_objects,
                 1
+            );
+            assert!(store.load_ownership(&scanned.reference).await?.0.retired);
+            store
+                .verify_collection_pin(&scanned.reference, store.deadline(timeout)?)
+                .await?;
+
+            let replacement = store.publish(&history, bytes, timeout).await?;
+            assert_ne!(store.path(replacement.reference()), object);
+            assert_eq!(
+                store
+                    .collect(Default::default(), timeout)
+                    .await?
+                    .deleted_objects,
+                0
             );
             Ok::<_, anyhow::Error>(())
         })

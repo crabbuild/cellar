@@ -24,6 +24,7 @@ pub(crate) const COMPENSATION_BINDING: &str = "COMPENSATION";
 pub(crate) const COMPENSATION_BUCKET: &str = "workflow-compensation-effects";
 pub(crate) const UTF16_INSTANCE: &str = "utf16-step-identity";
 pub(crate) const UTF16_NAMES: [u16; 3] = [0xd800, 0xd801, 0xfffd];
+pub(crate) const EXPIRING_STREAM_INSTANCE: &str = "expiring-stream";
 
 pub(crate) fn sink_scope() -> String {
     cellar_native::cell_id::Namespace::new(
@@ -49,6 +50,8 @@ pub(crate) struct Signals {
     pub(crate) race_started: Notify,
     pub(crate) release_race: Notify,
     pub(crate) race_calls: AtomicUsize,
+    pub(crate) race_continuations: AtomicUsize,
+    pub(crate) race_exits: AtomicUsize,
     pub(crate) hung_started: Notify,
     pub(crate) hung_dropped: AtomicBool,
     pub(crate) v2_forward: AtomicUsize,
@@ -66,6 +69,10 @@ pub(crate) struct Signals {
     pub(crate) stream_compensations: AtomicUsize,
     pub(crate) bad_delay_calls: AtomicUsize,
     pub(crate) utf16_steps: Mutex<Vec<(Vec<u16>, String)>>,
+    pub(crate) absolute_sleep_deadline: std::sync::atomic::AtomicI64,
+    pub(crate) absolute_sleep_sample: std::sync::atomic::AtomicI64,
+    pub(crate) absolute_sleep_woke_ms: std::sync::atomic::AtomicI64,
+    pub(crate) event_wait_started_ms: std::sync::atomic::AtomicI64,
 }
 
 async fn reconcile_compensation(context: &Context, key: &str) -> Result<bool> {
@@ -281,12 +288,17 @@ pub(crate) async fn workflow(
             assert!(failure.to_string().contains("duration"));
             steps.wait_for_event("continue", "approve").await
         }
-        "rollback" | "terminate-rollback" | "rollback-failed" | "rollback-held"
+        "rollback"
+        | "terminate-rollback"
+        | "rollback-failed"
+        | "rollback-held"
+        | "rollback-held-failure"
         | "cancel-restart" => {
             let restarting = event.instance_id == "cancel-restart";
             let terminating = event.instance_id == "terminate-rollback" || restarting;
             let failing = event.instance_id == "rollback-failed";
-            let held = event.instance_id == "rollback-held";
+            let held_failure = event.instance_id == "rollback-held-failure";
+            let held = event.instance_id == "rollback-held" || held_failure;
             for name in ["reserve", "charge"] {
                 let forward = signals.clone();
                 let reverse = signals.clone();
@@ -344,6 +356,12 @@ pub(crate) async fn workflow(
                                 } else if held && name == "charge" {
                                     reverse.rollback_started.notify_one();
                                     reverse.release_rollback.notified().await;
+                                    if held_failure {
+                                        return Err(StepFailure::non_retryable(
+                                            "held refund failed",
+                                        )
+                                        .into());
+                                    }
                                 } else if name == "charge" && rollback.ctx.attempt == 1 {
                                     return Err(anyhow!("retry refund"));
                                 }
@@ -422,7 +440,12 @@ pub(crate) async fn workflow(
             }
             StructuredValue::from_json(json!({"bytes":output.size()}))
         }
-        "stream" => {
+        "stream" | EXPIRING_STREAM_INSTANCE => {
+            let length = if event.instance_id == EXPIRING_STREAM_INSTANCE {
+                3
+            } else {
+                2 * 1024 * 1024 + 17
+            };
             let captured = signals.clone();
             let producer_context = context.clone();
             let mut output = steps
@@ -431,7 +454,7 @@ pub(crate) async fn workflow(
                     let pipe = cellar::sdk::streams::IdentityTransformStream::new();
                     let writer = pipe.writable.get_writer()?;
                     producer_context.wait_until_byte_stream(&pipe.readable, async move {
-                        writer.write(vec![7; 2 * 1024 * 1024 + 17]).await?;
+                        writer.write(vec![7; length]).await?;
                         writer.close().await?;
                         Ok(())
                     })?;
@@ -443,7 +466,7 @@ pub(crate) async fn workflow(
                 assert!(bytes.iter().all(|byte| *byte == 7));
                 total += bytes.len();
             }
-            assert_eq!(total, 2 * 1024 * 1024 + 17);
+            assert_eq!(total, length);
             steps.wait_for_event("finish", "approve").await?;
             StructuredValue::from_json(json!({"bytes":total}))
         }
@@ -592,6 +615,14 @@ pub(crate) async fn workflow(
             StructuredValue::from_json(json!("timeout caught"))
         }
         "race" => {
+            struct RecordExit(Arc<Signals>);
+
+            impl Drop for RecordExit {
+                fn drop(&mut self) {
+                    self.0.race_exits.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let _exit = RecordExit(signals.clone());
             let counted = signals.clone();
             steps
                 .run("held", move |_| async move {
@@ -601,6 +632,7 @@ pub(crate) async fn workflow(
                     Ok(StructuredValue::undefined())
                 })
                 .await?;
+            signals.race_continuations.fetch_add(1, Ordering::SeqCst);
             steps.wait_for_event("gate", "approve").await
         }
         "hung" => {
@@ -701,13 +733,16 @@ pub(crate) async fn worker(
                 CreateOptions {
                     id: Some(id.into()),
                     params: Some(complex()),
-                    retention: if id == "terminate-rollback" {
-                        Retention {
+                    retention: match id {
+                        "terminate-rollback" => Retention {
                             success: None,
                             error: Some(WfDuration::Milliseconds(1.0)),
-                        }
-                    } else {
-                        Default::default()
+                        },
+                        EXPIRING_STREAM_INSTANCE => Retention {
+                            success: Some(WfDuration::Milliseconds(0.0)),
+                            error: None,
+                        },
+                        _ => Default::default(),
                     },
                     ..Default::default()
                 },
@@ -881,6 +916,21 @@ pub(crate) async fn worker(
                             },
                             count: 1,
                             kind: StepKind::Do,
+                        }),
+                    },
+                )
+                .await?;
+            json!("restarted")
+        }
+        "select-stream-wait" => {
+            instance
+                .restart(
+                    &context,
+                    RestartOptions {
+                        from: Some(RestartFrom {
+                            name: "finish".encode_utf16().collect(),
+                            count: 1,
+                            kind: StepKind::WaitForEvent,
                         }),
                     },
                 )

@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::sql::*;
 use super::*;
+use super::{sql::*, transfer};
 use crate::application::storage::{SqlRow, SqlValue};
 use crate::application::{decode_rpc, Cell, Invocation, Storage};
 use crate::engine_api::{HttpResponse, RpcData};
@@ -217,7 +217,19 @@ impl Broker {
             .map(|row| number(row, "leased_until"))
             .transpose()?;
         let sweep = if let Some(retention) = self.config.limits.retention_ms {
-            self.exec("SELECT enqueued_at AS enqueued FROM __sys_queue_messages INDEXED BY __sys_queue_messages_retained WHERE dlq_target IS NULL AND purge_on_settle=0 ORDER BY enqueued_at,seq LIMIT 1", &[])?.first().map(|row| number(row, "enqueued").map(|at| at.saturating_add(retention))).transpose()?
+            let delivery = self
+                .exec(
+                    "SELECT enqueued_at FROM __sys_queue_messages
+                     INDEXED BY __sys_queue_messages_retained
+                     WHERE dlq_target IS NULL AND purge_on_settle=0
+                     ORDER BY enqueued_at,seq LIMIT 1",
+                    &[],
+                )?
+                .first()
+                .map(|row| number(row, "enqueued_at").map(|at| at.saturating_add(retention)))
+                .transpose()?;
+            let transfer = super::transfers::retention_deadline(&self.storage, retention)?;
+            delivery.into_iter().chain(transfer).min()
         } else {
             None
         };
@@ -288,8 +300,8 @@ impl Broker {
         if self.storage.is_raft() {
             // One admitted Raft invocation owns this transaction. Cross-call
             // timer batching would retain another invocation's Storage authority.
-            let at = now();
             self.open()?;
+            let at = clock::capture(&self.storage, now())?;
             self.storage.transaction_sync(|_| {
                 for entry in &entries { self.exec("INSERT INTO __sys_queue_messages(id,body,content_type,size,enqueued_at,visible_at) VALUES (?,?,?,?,?,?)",&[message_id(at)?.into(),SqlValue::Blob(entry.body.clone()),entry.content_type.clone().into(),(entry.body.len() as i64).into(),at.into(),at.saturating_add(i64::from(entry.delay)*1000).into()])?; }
                 Ok(())
@@ -564,8 +576,8 @@ impl Broker {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let at = now();
         self.open()?;
+        let at = clock::capture(&self.storage, now())?;
         // Validate the entire batch before its first write, in the same
         // transaction on both backends. A known refusal is returned only after
         // that read-only transaction closes successfully. SQL/rollback/proof
@@ -618,7 +630,8 @@ impl Broker {
 
     async fn drive_dlq(&self, context: &Context, limit: usize) -> Result<usize> {
         self.open()?;
-        let at = now();
+        let at = clock::observe(&self.storage, now())?;
+        let limit = limit.min(usize::from(self.config.limits.max_batch_messages));
         let pending =
             super::transfers::pending(&self.storage, self.retention_cutoff(at), at, limit)?;
         let mut groups = IndexMap::<String, Vec<&SqlRow>>::new();
@@ -630,43 +643,85 @@ impl Broker {
         }
         let mut delivered = 0;
         for (target, rows) in groups {
-            let rows = if self.storage.is_raft() {
-                let dispatch = crate::storage::capture_raft_dispatch()?
-                    .ok_or(crate::application::consensus::CommandFailure::UnsupportedCapability)?;
-                let remaining = i64::try_from(dispatch.remaining_timeout()?.as_millis())?;
-                let at = now();
-                let until = at.saturating_add(remaining).min(9_007_199_254_740_991);
-                let rows = super::transfers::claim(&self.storage, &rows, at, until)?;
-                if rows.is_empty() {
+            let scope = crate::engine_api::queue_cell_scope(&target);
+            let shared = self.storage.is_raft();
+            let mut remaining = rows.as_slice();
+            while !remaining.is_empty() {
+                let redrive = shared && text(remaining[0], "transfer_kind")? == "redrive";
+                let (count, args) = if shared {
+                    // Authorization differs by kind. Keep the selected order
+                    // even when one destination has both kinds of work.
+                    let kind = remaining[0].get("transfer_kind");
+                    let end = remaining
+                        .iter()
+                        .position(|row| row.get("transfer_kind") != kind)
+                        .unwrap_or(remaining.len());
+                    let limit = super::super::cell_bindings::queue_transfer_argument_limit(
+                        &scope, &target, redrive,
+                    )?;
+                    match transfer::fit_batch(&remaining[..end], &self.queue, limit)? {
+                        Some((count, args)) => (count, Some(args)),
+                        // Keep an unsendable row eligible at the next retry
+                        // window so it does not block other pending transfers.
+                        None => (1, None),
+                    }
+                } else {
+                    (
+                        remaining.len(),
+                        Some(transfer::encode_batch(remaining, &self.queue)?),
+                    )
+                };
+                let (selected, rest) = remaining.split_at(count);
+                remaining = rest;
+                let claimed = if shared {
+                    let dispatch = crate::storage::capture_raft_dispatch()?.ok_or(
+                        crate::application::consensus::CommandFailure::UnsupportedCapability,
+                    )?;
+                    let remaining = i64::try_from(dispatch.remaining_timeout()?.as_millis())?;
+                    let at = clock::capture(&self.storage, now())?;
+                    let until = at.saturating_add(remaining).min(9_007_199_254_740_991);
+                    let claimed = super::transfers::claim(
+                        &self.storage,
+                        selected,
+                        self.retention_cutoff(at),
+                        at,
+                        until,
+                    )?;
+                    if claimed.is_empty() {
+                        continue;
+                    }
+                    // The source checkpoint retains both the claim and wake.
+                    self.rearm(context, at, false).await?;
+                    claimed
+                } else {
+                    selected.to_vec()
+                };
+                let Some(mut args) = args else {
+                    tracing::warn!(queue = %self.queue, %target, "Queue transfer does not fit its target wire limit");
                     continue;
+                };
+                if claimed.len() != selected.len() {
+                    // A competing writer can take ownership while an earlier
+                    // batch is dispatched. Send just the rows still claimed.
+                    args = transfer::encode_batch(&claimed, &self.queue)?;
                 }
-                // Persist both the claim and its retry wake in the binding's
-                // source checkpoint. A crash/lost reply can then retry the same
-                // transfer after this original deadline; no live flag owns it.
-                self.rearm(context, at, false).await?;
-                rows
-            } else {
-                rows
-            };
-            let transfers=rows.iter().map(|row|Ok(json!({"transferId":text(row,"dlq_transfer_id")?,"deadLetterSource":if text(row,"transfer_kind")?=="dead-letter"{Some(self.queue.clone())}else{None},"entry":{"id":text(row,"id")?,"body":null,"contentType":text(row,"content_type")?,"size":number(row,"size")?}}))).collect::<Result<Vec<_>>>()?;
-            let mut graph = StructuredValue::from_json(json!([{ "transfers":transfers }]))?;
-            let body = wire::array(&graph, &graph.root)?[0].clone();
-            let objects = wire::array(&graph, wire::field(&graph, &body, "transfers"))?;
-            for (object, row) in objects.iter().zip(&rows) {
-                let entry = wire::field(&graph, object, "entry").clone();
-                wire::set_buffer(&mut graph, &entry, "body", blob(row, "body")?)?;
+                let result = if redrive {
+                    super::super::cell_bindings::queue_redrive(context, target.clone(), args)
+                        .await?
+                } else {
+                    context
+                        .rpc_cell(
+                            scope.clone(),
+                            Some(target.clone()),
+                            transfer::ACCEPT.into(),
+                            args,
+                        )
+                        .await?
+                };
+                decode_rpc_result(&result)?;
+                super::transfers::delivered(&self.storage, &claimed)?;
+                delivered += claimed.len();
             }
-            let result = context
-                .rpc_cell(
-                    crate::engine_api::queue_cell_scope(&target),
-                    Some(target.clone()),
-                    "__queueDlqAcceptBatch".into(),
-                    encode_rpc(&graph)?,
-                )
-                .await?;
-            decode_rpc_result(&result)?;
-            super::transfers::delivered(&self.storage, &rows)?;
-            delivered += rows.len();
         }
         Ok(delivered)
     }
@@ -684,7 +739,10 @@ impl Broker {
                 .ok_or(crate::application::consensus::CommandFailure::UnsupportedCapability)?;
             let remaining = i64::try_from(dispatch.remaining_timeout()?.as_millis())?;
             let settle = i64::try_from(crate::asyncrt::services().operation_deadline_ms()?)?;
-            (now(), policy::lease_duration_ms(0, remaining, settle))
+            (
+                clock::capture(&self.storage, now())?,
+                policy::lease_duration_ms(0, remaining, settle),
+            )
         } else {
             (at, self.config.lease_duration_ms)
         };
@@ -818,7 +876,7 @@ impl Broker {
 
     async fn settle(&self, context: &Context, body: &Value) -> Result<bool> {
         self.open()?;
-        let at = now();
+        let at = clock::capture(&self.storage, now())?;
         let Some(rows) = self.matching(body, at)? else {
             return Ok(false);
         };
@@ -857,13 +915,14 @@ impl Broker {
         if let Err(error) = self.drive_dlq(context, 100).await {
             tracing::error!(%error,"Queue DLQ transfer deferred");
         }
-        self.rearm(context, now(), false).await?;
+        let rearm_at = clock::capture(&self.storage, now())?;
+        self.rearm(context, rearm_at, false).await?;
         Ok(true)
     }
 
     async fn purge(&self, context: &Context) -> Result<Value> {
         self.open()?;
-        let at = now();
+        let at = clock::capture(&self.storage, now())?;
         let (deleted,leased)=self.storage.transaction_sync(|_| {let mut after=0;let mut deleted=0;let mut leased=0;loop {
             let rows=self.exec("SELECT seq,lease_id,leased_until FROM __sys_queue_messages WHERE seq>? ORDER BY seq LIMIT 256",&[after.into()])?;if rows.is_empty(){break;}after=number(rows.last().unwrap(),"seq")?;
             let facts=rows.iter().map(|row|Ok(policy::PurgeRow{seq:number(row,"seq")?,lease_id_present:optional_text(row,"lease_id")?.is_some(),leased_until:optional_number(row,"leased_until")?})).collect::<Result<Vec<_>>>()?;let plan=policy::purge_plan(at,&facts);
@@ -876,7 +935,7 @@ impl Broker {
 
     async fn redrive(&self, context: &Context, limit: i64) -> Result<Value> {
         self.drive_dlq(context, 100).await?;
-        let at = now();
+        let at = clock::capture(&self.storage, now())?;
         let rows=self.exec("SELECT seq,dead_letter_source FROM __sys_queue_messages WHERE dead_letter_source IS NOT NULL AND dlq_target IS NULL AND purge_on_settle=0 AND enqueued_at>? AND (lease_id IS NULL OR leased_until<=?) ORDER BY visible_at,seq LIMIT ?",&[self.retention_cutoff(at).into(),at.into(),limit.into()])?;
         self.storage.transaction_sync(|_| {for row in &rows {let source=text(row,"dead_letter_source")?;self.exec("UPDATE __sys_queue_messages SET dlq_target=?,dlq_transfer_id=?,transfer_kind='redrive',lease_id=NULL,leased_until=? WHERE seq=? AND dead_letter_source=? AND dlq_target IS NULL AND purge_on_settle=0 AND (lease_id IS NULL OR leased_until<=?)",&[source.clone().into(),uuid(4,None)?.into(),super::transfers::ready_at(&self.storage,at),number(row,"seq")?.into(),source.into(),at.into()])?;}Ok(())})?;
         if !self.storage.is_raft() {
@@ -887,8 +946,9 @@ impl Broker {
         // the final rearm below covers paths with no external I/O. An earlier
         // immediate unclaimed wake would compete with the live transfer.
         self.drive_dlq(context, 100).await?;
-        self.rearm(context, now(), false).await?;
-        Ok(json!({"redriven":rows.len(),"metrics":self.metrics(now(),false)?}))
+        let rearm_at = clock::capture(&self.storage, now())?;
+        self.rearm(context, rearm_at, false).await?;
+        Ok(json!({"redriven":rows.len(),"metrics":self.metrics(rearm_at,false)?}))
     }
 
     async fn rpc(
@@ -901,7 +961,10 @@ impl Broker {
         let arguments = wire::array(&graph, &graph.root)?;
         let body = arguments.first().unwrap_or(&CloneValue::Undefined);
         let result = match method {
-            "__queueMetrics" => self.metrics(now(), false)?,
+            "__queueMetrics" => {
+                self.open()?;
+                self.metrics(clock::observe(&self.storage, now())?, false)?
+            }
             "__queueSend" => {
                 let entries = wire::array(&graph, wire::field(&graph, body, "entries"))?
                     .iter()
@@ -920,11 +983,12 @@ impl Broker {
                     .map_err(|_| error("Queue producer group was retired"))?
                     .map_err(anyhow::Error::msg)?;
                 if self.storage.is_raft() {
-                    self.rearm(context, now(), false).await?;
+                    let at = clock::capture(&self.storage, now())?;
+                    self.rearm(context, at, false).await?;
                 }
                 result
             }
-            "__queueDlqAcceptBatch" => self.accept(context, &graph, body).await?,
+            transfer::ACCEPT => self.accept(context, &graph, body).await?,
             super::OPERATOR => {
                 let input = graph.to_json()?;
                 self.control(
@@ -948,14 +1012,16 @@ impl Broker {
         Ok(match body["op"].as_str() {
             Some("info" | "peek") => {
                 self.open()?;
-                self.metadata().read(body, now())?
+                self.metadata()
+                    .read(body, clock::observe(&self.storage, now())?)?
             }
             Some("purge") => self.purge(context).await?,
             Some(op @ ("pause" | "resume")) => {
                 let paused = op == "pause";
                 self.set_meta("paused", paused.then(|| "1".into()))?;
-                self.rearm(context, now(), false).await?;
-                let mut metrics = self.metrics(now(), false)?;
+                let at = clock::capture(&self.storage, now())?;
+                self.rearm(context, at, false).await?;
+                let mut metrics = self.metrics(at, false)?;
                 metrics["paused"] = json!(paused);
                 metrics
             }

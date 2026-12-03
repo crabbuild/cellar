@@ -568,7 +568,7 @@ impl RaftClass {
         Self::definition(
             crate::deploy::QUEUE_CLASS.into(),
             1,
-            Sha256::digest(b"cellar-raft-queue-service-1").into(),
+            Sha256::digest(b"cellar-raft-queue-service-clock-1").into(),
         )
     }
 
@@ -1258,7 +1258,7 @@ impl RaftClass {
         self.system_commands.insert(
             super::native_work::OPERATION.into(),
             Command {
-                digest: Sha256::digest(b"cellar-native-work-alarm-failure-retry-1").into(),
+                digest: Sha256::digest(b"cellar-native-work-alarm-deadlines-1").into(),
                 handler: CommandHandler::NativeWork,
             },
         );
@@ -1538,6 +1538,14 @@ impl RaftClass {
         self.cell_factory
             .as_ref()
             .and_then(|factory| factory.queue_ownership(scope))
+    }
+
+    pub(crate) fn queue_redrives_from(&self, queue: &str, dead_letter: &str) -> bool {
+        self.name == crate::deploy::QUEUE_CLASS
+            && self
+                .cell_factory
+                .as_ref()
+                .is_some_and(|factory| factory.queue_redrives_from(queue, dead_letter))
     }
 
     pub(crate) fn allows_cell_binding(&self, scope: &str) -> bool {

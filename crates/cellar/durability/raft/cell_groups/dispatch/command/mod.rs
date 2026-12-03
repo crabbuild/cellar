@@ -691,11 +691,6 @@ impl CellCommandInvocation {
                 "binding command requires an arm",
             ));
         };
-        let host = self
-            .dispatcher
-            .bindings
-            .get()
-            .ok_or(CellDispatchError::Invalid("binding source host"))?;
         let now = self.dispatcher.domain.mono_ms().map_err(|_| closed())?;
         let remaining = deadline
             .checked_sub(now)
@@ -703,20 +698,9 @@ impl CellCommandInvocation {
             .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))?;
         let timeout =
             std::time::Duration::from_millis(remaining.min(binding_seal::MAX_PREPARE_WAIT_MS));
-        let proved = host
-            .prove_binding_source(source.clone(), timeout)
-            .await
-            .map_err(|error| {
-                error.downcast_ref::<CommandFailure>().cloned().map_or(
-                    CellDispatchError::Runtime(RuntimeError::NotReady),
-                    |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
-                )
-            })?;
-        if !proved {
-            return Err(CellDispatchError::Execution(ExecutionError::Refused(
-                CommandFailure::Unavailable,
-            )));
-        }
+        self.dispatcher
+            .require_binding_source(source, timeout)
+            .await?;
         authority.check().map_err(CellDispatchError::Runtime)?;
         // The worker's activation fence carries this same target term across
         // writer acquisition. Receipt admission then checks the exact row.
