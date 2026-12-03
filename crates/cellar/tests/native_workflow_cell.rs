@@ -163,9 +163,9 @@ async fn expiry_refuses_history_streams_and_restart(runtime: &RuntimeManager) ->
     state(runtime, id, State::Waiting).await?;
     assert_eq!(call(runtime, "read-stream", id).await?, 3);
     let history = rpc(runtime, "__wfHistory", json!({"cursor":0}))
-        .await?
-        .to_json()?;
-    assert!(history["count"].as_u64().is_some_and(|count| count > 0));
+        .await
+        .context("read Workflow history before its retention deadline")?;
+    assert!(matches!(field(&history, "count").root, CloneValue::Number(count) if count > 0.0));
     let selector = json!({"name":"bytes","count":1});
     let manifest = rpc(runtime, "__wfStreamOpen", selector.clone())
         .await?
