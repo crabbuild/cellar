@@ -77,11 +77,15 @@ class StorageProbe:
         return Response.json(result)
 
 
+StoragePeer = StorageProbe
+
+
 async def fetch(request, ctx):
-    route = re.fullmatch(r"https?://[^/]+/cells/([a-z0-9-]{1,32})", request.url)
+    route = re.fullmatch(r"https?://[^/]+/(cells|peer-cells)/([a-z0-9-]{1,32})", request.url)
     if route is None:
         return Response.json({"error": "unknown cell route"}, status=404)
-    cell = ctx.namespace("PROBES").get_by_name(route[1])
+    group, name = route.groups()
+    cell = ctx.namespace("PROBES" if group == "cells" else "PEERS").get_by_name(name)
     forwarded = Request(
         "http://storage-probe/",
         method=request.method,

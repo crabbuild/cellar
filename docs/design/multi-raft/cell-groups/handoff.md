@@ -58,8 +58,9 @@ JavaScript and 592 Python cells.
    checks. The hosted Node test used two independent Raft groups and passed
    after dropping a committed response, verifying the target state through
    another voter, moving leadership and replaying the original receipt.
-   The Node and V8 storage probes now provision two groups. The CPython
-   storage probe still uses one. The compiled V8 driver for the single
+   The Node, V8 and CPython storage probes now provision two groups. The
+   hosted CPython 3.14 run also passed the lost-reply, cross-voter readback,
+   leader transfer and original-result checks. The compiled V8 driver for the single
    `javascript-cell-storage-retry-umq1` execution checks authenticated
    quorum membership for both groups and records all four storage symbols.
    Its local verifier run passed, including rejection of a changed replay

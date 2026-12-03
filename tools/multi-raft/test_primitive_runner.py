@@ -231,12 +231,12 @@ class NodeStorageTests(unittest.TestCase):
     def test_the_driver_checks_exact_http_results_on_three_public_listeners(self):
         expected = [
             (0, "/cells/one", {"id": "original", "delta": 2}, 200, {"count": 2, "writes": 1}),
-            (1, "/cells/two", {"id": "original", "delta": 5}, 200, {"count": 5, "writes": 1}),
+            (1, "/peer-cells/one", {"id": "original", "delta": 5}, 200, {"count": 5, "writes": 1}),
             (2, "/cells/one", {"id": "next", "delta": 4}, 200, {"count": 6, "writes": 2}),
             (1, "/cells/one", {"id": "original", "delta": 2}, 200, {"count": 2, "writes": 1}),
             (2, "/cells/one", {"id": "original", "delta": 3}, 409, {"error": "operation identity conflict"}),
             (0, "/cells/one", None, 200, {"count": 6, "writes": 2}),
-            (2, "/cells/two", None, 200, {"count": 5, "writes": 1}),
+            (2, "/peer-cells/one", None, 200, {"count": 5, "writes": 1}),
         ]
         seen = []
 
@@ -270,9 +270,6 @@ class NodeStorageTests(unittest.TestCase):
         for runtime, case in runner.STORAGE_PROBES.items():
             with self.subTest(runtime=runtime):
                 seen.clear()
-                peer = "/cells/two" if runtime == "CPython" else "/peer-cells/one"
-                expected[1] = (1, peer, {"id": "original", "delta": 5}, 200, {"count": 5, "writes": 1})
-                expected[6] = (2, peer, None, 200, {"count": 5, "writes": 1})
                 result = subprocess.run(["sh", script, case, *urls], check=True, capture_output=True,
                                         text=True, timeout=10)
                 self.assertEqual(seen, [row[:3] for row in expected])
@@ -390,10 +387,8 @@ class V8StorageTests(unittest.TestCase):
 
 class PythonStorageTests(unittest.TestCase):
     def test_python_package_binds_the_inventory_to_the_committed_application(self):
-        descriptor = {"handlers": {"events": ["fetch"], "cells": {"StorageProbe": ["fetch"]}},
-                      "distributions": []}
-        package = {"app.py": b"pass\n", "python_descriptor.json": json.dumps(descriptor).encode(),
-                   "schema.sql": b"CREATE TABLE sample(value);\n"}
+        package = {name: (coverage.ROOT / path).read_bytes() for name, path in coverage.PYTHON_STORAGE_INPUTS.items()}
+        descriptor = json.loads(package["python_descriptor.json"])
         sources = {path: coverage.sha(package[name]) for name, path in coverage.PYTHON_STORAGE_INPUTS.items()}
         sources[docker.GUEST_DRIVER] = coverage.sha(b"committed driver")
         inventory = {"format": 1, "target": "aarch64-unknown-linux-gnu", "version": "3.14.5",
@@ -446,6 +441,11 @@ class PythonStorageTests(unittest.TestCase):
 
             with self.assertRaisesRegex(coverage.CoverageError, "differs from committed source"):
                 coverage.verify_python_storage(archive, {**sources, coverage.PYTHON_STORAGE_INPUTS["app.py"]: "c" * 64})
+            del inventory["source"]["descriptor"]["cells"]["StoragePeer"]
+            package["python-inventory.json"] = json.dumps(inventory).encode()
+            with self.assertRaisesRegex(coverage.CoverageError, "inventory describes a different application"):
+                runner.stage_python_guest(instance, immutable_image, report, revision, sources)
+            inventory["source"]["descriptor"]["cells"]["StoragePeer"] = ["fetch"]
             inventory["soabi"] = "cpython-314-x86_64-linux-gnu"
             package["python-inventory.json"] = json.dumps(inventory).encode()
             with self.assertRaisesRegex(coverage.CoverageError, "Unexpected CPython storage inventory layout"):

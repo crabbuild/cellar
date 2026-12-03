@@ -69,7 +69,7 @@ fn node_packaged_storage_survives_leader_transfer() -> Result<()> {
         node.executable = executable.into();
     }
     cellar_javascript::NodeRuntime::run(options(), node, registration(Source::module())?, |app| {
-        storage_fixture::run(app, true)
+        storage_fixture::run(app)
     })
 }
 
@@ -85,6 +85,6 @@ fn v8_bundled_storage_survives_leader_transfer() -> Result<()> {
     cellar_javascript::JavaScriptRuntime::run(
         options(),
         registration(Source::new(code, "primitive-guest-storage.bundle.js"))?,
-        |app| storage_fixture::run(app, true),
+        |app| storage_fixture::run(app),
     )
 }

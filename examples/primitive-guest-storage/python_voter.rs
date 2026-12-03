@@ -11,21 +11,22 @@ use cellar_python::{EventKind, Options, PythonRuntime, SharedCell, Source};
 use sha2::{Digest, Sha256};
 
 fn source() -> Result<Source> {
-    Source::new(include_str!("app.py"), "app.py")
-        .events([EventKind::Fetch])
-        .cell_events(voter::CLASS, [EventKind::Fetch])
-        .shared_cell(
-            voter::CLASS,
+    let mut source = Source::new(include_str!("app.py"), "app.py").events([EventKind::Fetch]);
+    for class in [voter::CLASS, voter::PEER_CLASS] {
+        source = source.cell_events(class, [EventKind::Fetch]).shared_cell(
+            class,
             SharedCell {
                 schema_version: 1,
                 schema_digest: Sha256::digest(voter::INITIALIZER.as_bytes()).into(),
                 initializer: voter::INITIALIZER.into(),
             },
-        )
+        )?;
+    }
+    Ok(source)
 }
 
 fn main() -> Result<()> {
-    let voter = voter::Voter::from_env("CPython", false)?;
+    let voter = voter::Voter::from_env("CPython")?;
     let inventory = cellar_python::verified_inventory_sha256()
         .context("CPython storage voter requires a build-bound CELLAR_PYTHON_INVENTORY")?;
     if let Some(expected) = std::env::var_os("CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256") {

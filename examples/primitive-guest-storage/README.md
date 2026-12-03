@@ -201,13 +201,12 @@ python3 tools/multi-raft/primitive_runner.py run --platform docker \
   --report /absolute/python-report --private /absolute/python-private
 ```
 
-The JavaScript probes route `/cells/one` and `/peer-cells/one` to distinct
-shared classes and groups on three constrained voters. The CPython probe uses
-two cells in its single group. Every probe checks SDK storage and original
-operation-ID replay through each voter's public listener, then checks that the
-voters exit cleanly. The hosted JavaScript test additionally drops one
-successful response, observes the commit before replay and checks one cell
-under fresh quorum membership in each group.
+Every probe routes `/cells/one` and `/peer-cells/one` to distinct shared classes
+and groups on three constrained voters. The probes check SDK storage and
+original operation-ID replay through each voter's public listener, then check
+that the voters exit cleanly. The hosted tests additionally drop one successful
+response, observe the commit before replay and check one cell under fresh
+quorum membership in each group.
 
 For the exact unmanaged, materialized Quorum retry cell on V8, repeat the
 V8 Docker command with `--v8-storage-retry` in place of `--probe v8-storage`

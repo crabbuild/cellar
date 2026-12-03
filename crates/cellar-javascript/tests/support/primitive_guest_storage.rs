@@ -32,7 +32,7 @@ async fn expect(request: RequestBuilder, status: StatusCode, expected: Value) ->
     Ok(())
 }
 
-async fn exercise_cluster(cluster: &shared_cluster::Cluster, with_peer: bool) -> Result<()> {
+async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
     let initial = cluster.leader().await?;
     let follower = (initial + 1) % cluster.urls.len();
     let observer = (initial + 2) % cluster.urls.len();
@@ -48,11 +48,7 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster, with_peer: bool) ->
             .json(&json!({"id": id, "delta": delta}))
     };
     let primary = "cells/one";
-    let peer = if with_peer {
-        "peer-cells/one"
-    } else {
-        "cells/two"
-    };
+    let peer = "peer-cells/one";
 
     let first = json!({"count": 2, "writes": 1});
     let other = json!({"count": 5, "writes": 1});
@@ -108,26 +104,24 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster, with_peer: bool) ->
     .await?;
     expect(read(successor, primary), StatusCode::OK, final_state).await?;
     expect(read(initial, peer), StatusCode::OK, other).await?;
-    if with_peer {
-        for slot in 0..2 {
-            let history = shared_cluster::history_at(slot)?;
-            let proof = cluster.cells[observer]
-                .group(history)?
-                .quorum_membership(shared_cluster::TIMEOUT)
-                .await?;
-            ensure!(
-                proof.replica().scope == history
-                    && proof.root().route().history == history
-                    && proof.root().root().cells() == 1
-                    && proof.configuration().get_voters() == [1, 2, 3],
-                "guest storage did not exercise one cell on each RF3 history"
-            );
-        }
+    for slot in 0..2 {
+        let history = shared_cluster::history_at(slot)?;
+        let proof = cluster.cells[observer]
+            .group(history)?
+            .quorum_membership(shared_cluster::TIMEOUT)
+            .await?;
+        ensure!(
+            proof.replica().scope == history
+                && proof.root().route().history == history
+                && proof.root().root().cells() == 1
+                && proof.configuration().get_voters() == [1, 2, 3],
+            "guest storage did not exercise one cell on each RF3 history"
+        );
     }
     Ok(())
 }
 
-pub fn run(application: Arc<dyn Application>, with_peer: bool) -> Result<()> {
+pub fn run(application: Arc<dyn Application>) -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -142,24 +136,20 @@ pub fn run(application: Arc<dyn Application>, with_peer: bool) -> Result<()> {
                 ingress: shared_cluster::Ingress::Native,
                 store: None,
             };
-            let cluster = if with_peer {
-                shared_cluster::start_with_bindings(
-                    application,
-                    deployment,
-                    &["StoragePeer"],
-                    |graph| {
-                        graph.options.do_classes.push("StoragePeer".into());
-                        graph
-                            .options
-                            .bindings
-                            .push(("PEERS".into(), "StoragePeer".into()));
-                    },
-                )
-                .await?
-            } else {
-                shared_cluster::start(application, deployment).await?
-            };
-            let checked = exercise_cluster(&cluster, with_peer).await;
+            let cluster = shared_cluster::start_with_bindings(
+                application,
+                deployment,
+                &["StoragePeer"],
+                |graph| {
+                    graph.options.do_classes.push("StoragePeer".into());
+                    graph
+                        .options
+                        .bindings
+                        .push(("PEERS".into(), "StoragePeer".into()));
+                },
+            )
+            .await?;
+            let checked = exercise_cluster(&cluster).await;
             let closed = cluster.close().await;
             checked.and(closed)
         })

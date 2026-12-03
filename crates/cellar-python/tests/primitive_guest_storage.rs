@@ -16,24 +16,25 @@ mod shared_cluster;
 mod storage_fixture;
 
 fn qualify() -> Result<()> {
-    let source = Source::new(
+    let mut source = Source::new(
         include_str!("../../../examples/primitive-guest-storage/app.py"),
         "primitive_guest_storage.py",
     )
-    .events([EventKind::Fetch])
-    .cell_events("StorageProbe", [EventKind::Fetch])
-    .shared_cell(
-        "StorageProbe",
-        SharedCell {
-            schema_version: 1,
-            schema_digest: Sha256::digest(storage_fixture::INITIALIZER.as_bytes()).into(),
-            initializer: storage_fixture::INITIALIZER.into(),
-        },
-    )?;
+    .events([EventKind::Fetch]);
+    for class in ["StorageProbe", "StoragePeer"] {
+        source = source.cell_events(class, [EventKind::Fetch]).shared_cell(
+            class,
+            SharedCell {
+                schema_version: 1,
+                schema_digest: Sha256::digest(storage_fixture::INITIALIZER.as_bytes()).into(),
+                initializer: storage_fixture::INITIALIZER.into(),
+            },
+        )?;
+    }
     // SAFETY: This executable starts CPython once on its main thread.
     let report = unsafe {
         PythonRuntime::run(Options::default(), source, |application, _| {
-            storage_fixture::run(application, false)
+            storage_fixture::run(application)
         })
     }?;
     ensure!(report.complete(), "Python guest storage did not join");

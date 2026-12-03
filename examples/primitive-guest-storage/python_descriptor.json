@@ -1,7 +1,7 @@
 {
   "handlers": {
     "events": ["fetch"],
-    "cells": {"StorageProbe": ["fetch"]}
+    "cells": {"StoragePeer": ["fetch"], "StorageProbe": ["fetch"]}
   },
   "distributions": []
 }

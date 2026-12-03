@@ -22,21 +22,18 @@ pub const INITIALIZER: &str = include_str!("schema.sql");
 const NAMESPACES: [(Namespace, &str); 2] =
     [(Namespace::Probe, CLASS), (Namespace::Sql, PEER_CLASS)];
 
-fn deployment(with_peer: bool) -> DeploymentGraph {
-    let mut classes = vec![CLASS.into()];
-    let mut bindings = vec![(BINDING.into(), CLASS.into())];
-    if with_peer {
-        classes.push(PEER_CLASS.into());
-        bindings.push(("PEERS".into(), PEER_CLASS.into()));
-    }
+fn deployment() -> DeploymentGraph {
     DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
         native: None,
         options: WorkerConfigOptions {
             src: String::new(),
             script_name: SCRIPT.into(),
-            do_classes: classes,
-            bindings,
+            do_classes: vec![CLASS.into(), PEER_CLASS.into()],
+            bindings: vec![
+                (BINDING.into(), CLASS.into()),
+                ("PEERS".into(), PEER_CLASS.into()),
+            ],
             blob_bindings: vec![],
             sql_bindings: vec![],
             kv_bindings: vec![],
@@ -82,11 +79,10 @@ fn provision_directory() -> Result<Option<PathBuf>> {
 pub struct Voter {
     config: Arc<Config>,
     provision_directory: Option<PathBuf>,
-    with_peer: bool,
 }
 
 impl Voter {
-    pub fn from_env(backend: &str, with_peer: bool) -> Result<Self> {
+    pub fn from_env(backend: &str) -> Result<Self> {
         let provision_directory = provision_directory()?;
         let config = Arc::new(Config::from_env()?);
         ensure!(
@@ -96,7 +92,6 @@ impl Voter {
         Ok(Self {
             config,
             provision_directory,
-            with_peer,
         })
     }
 
@@ -105,12 +100,7 @@ impl Voter {
         application: Arc<dyn Application>,
         start_host: impl FnOnce(Host) -> Result<()>,
     ) -> Result<()> {
-        let graph = deployment(self.with_peer);
-        let namespaces = if self.with_peer {
-            &NAMESPACES[..]
-        } else {
-            &NAMESPACES[..1]
-        };
+        let graph = deployment();
         let config = self.config;
         if let Some(directory) = self.provision_directory {
             application.validate_deployment(&graph.primary)?;
@@ -122,35 +112,24 @@ impl Voter {
                     &config,
                     application,
                     &directory,
-                    namespaces,
+                    &NAMESPACES,
                 ));
         }
-        let (server, observer) = if self.with_peer {
-            let (server, bind) = guest_storage_observe::Server::prepare(config.clone())?;
-            (Some(server), Some(bind))
-        } else {
-            (None, None)
-        };
+        let (server, bind) = guest_storage_observe::Server::prepare(config.clone())?;
         let host = Host::local(graph)
             .register(SCRIPT, VERSION, move || Ok(application.clone()))?
             .raft_cells(
                 SCRIPT,
                 move |native| async move {
-                    unmanaged::prepare_namespaces(config, native, namespaces).await
+                    unmanaged::prepare_namespaces(config, native, &NAMESPACES).await
                 },
                 move |service| {
-                    if let Some(bind) = observer {
-                        bind.send(service).map_err(|_| {
-                            anyhow::anyhow!("guest storage observer stopped during startup")
-                        })?;
-                    }
-                    Ok(())
+                    bind.send(service).map_err(|_| {
+                        anyhow::anyhow!("guest storage observer stopped during startup")
+                    })
                 },
             )?;
         let result = start_host(host);
-        if let Some(server) = server {
-            return result.and(server.shutdown());
-        }
-        result
+        result.and(server.shutdown())
     }
 }
