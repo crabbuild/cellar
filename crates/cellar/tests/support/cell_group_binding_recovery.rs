@@ -78,6 +78,23 @@ pub(super) async fn qualify_at_capacity() -> Result<()> {
     .await
 }
 
+pub(super) async fn qualify_at_capacity_on_rustfs(durability: Durability) -> Result<()> {
+    let case = match durability {
+        Durability::Quorum => "binding-capacity-quorum",
+        Durability::S3 => "binding-capacity-s3",
+    };
+    run_case(
+        false,
+        durability,
+        Arc::new(catalog_fault::Store::around(rustfs::store(case, false)?)),
+        Some(bindings::RecoveryCapacity {
+            retained_receipts: 12,
+            clients: 3,
+        }),
+    )
+    .await
+}
+
 async fn run_case(
     rooted: bool,
     durability: Durability,
@@ -202,6 +219,7 @@ async fn run_case(
                     probe.result == b"true",
                     "settlement left a source obligation"
                 );
+                ensure!(probe.durability >= durability, "missing source durability proof");
                 return verify_target_at_capacity(&target, last, expected_result).await;
             }
             drop((target, value));
