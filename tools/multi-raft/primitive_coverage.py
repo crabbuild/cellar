@@ -560,14 +560,51 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
             "SQL owner loss must fall between the child's commit and the same parent interruption")
 
 
-def check_queue_retry_groups(observations, entry, scenario, config):
-    if (entry["id"], scenario, config["backend"]) != ("queue", "retry", "cell-group-raft"):
+def check_queue_groups(observations, entry, scenario, config):
+    if entry["id"] != "queue" or scenario not in {"retry", "clock"} or config["backend"] != "cell-group-raft":
         return
     groups = [group["history"].split("/") for group in observations["groups"]]
     require(len(groups) == 3 and all(len(group) == 3 and all(group) for group in groups)
             and {group[0] for group in groups} == {"probe", "queue", "dlq"}
             and len({group[1] for group in groups}) == 3,
-            "Queue retry needs separate probe, source and dead-letter histories")
+            "Queue coverage needs separate probe, source and dead-letter histories")
+
+
+def check_queue_clock(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["backend"]) != ("queue", "clock", "cell-group-raft"):
+        return
+    kinds = {"queue-delayed-delivered", "clock-leader-changed", "timer-recovered"}
+    sdk = config["path"] == "sdk"
+    if sdk:
+        kinds |= {"queue-lease-observed", "queue-lease-recovered"}
+    events = [event for event in observations["events"] if event["kind"] in kinds]
+    expected = ["clock-leader-changed", "queue-delayed-delivered", "timer-recovered"]
+    if sdk:
+        expected.insert(0, "queue-lease-observed")
+        expected.insert(-1, "queue-lease-recovered")
+    require([event["kind"] for event in events] == expected, "Missing or unordered Queue timer evidence")
+    subjects = {event["kind"]: event["subjects"] for event in events}
+    leaders = subjects["clock-leader-changed"]
+    queue = next(group for group in observations["groups"] if group["history"].startswith("queue/"))
+    require(len(leaders) == 2 and len(set(leaders)) == 2 and set(leaders) <= set(queue["voters"])
+            and subjects["timer-recovered"] == leaders[1:],
+            "Queue timers must recover under the successor of the original source group")
+
+    def bind(event, prefix, symbol, state):
+        ids = subjects[event]
+        require(len(ids) == 1, "Queue timer event needs one message ID")
+        rows = [row for row in ledger["records"] if row["identity"] == f"{prefix}/{ids[0]}/{symbol}"]
+        require(len(rows) == 1 and rows[0]["symbol"] == symbol
+                and rows[0]["expected"]["outcome"] == "observed"
+                and rows[0]["expected"]["state_sha256"] == sha(state),
+                "Queue timer event lacks the matching message outcome")
+
+    bind("queue-delayed-delivered", "clock-delay", "cellar::sdk::queue::Producer::send", b"1")
+    if sdk:
+        require(subjects["queue-lease-observed"] == subjects["queue-lease-recovered"],
+                "Queue recovery changed the original lease message ID")
+        bind("queue-lease-recovered", "clock-lease", "cellar::sdk::queue::Event::ack_all",
+             b'{"attempts":2,"generation":2,"stale_refused":true}')
 
 
 def verify_report(root, report_item, contract_bytes, cases, revision, source_inputs, test_sha256):
@@ -628,7 +665,8 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_held_sql_child(ledger, observations, entry, scenario, config)
-        check_queue_retry_groups(observations, entry, scenario, config)
+        check_queue_groups(observations, entry, scenario, config)
+        check_queue_clock(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
@@ -774,7 +812,8 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_held_sql_child(ledger, observations, entry, scenario, config)
-    check_queue_retry_groups(observations, entry, scenario, config)
+    check_queue_groups(observations, entry, scenario, config)
+    check_queue_clock(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
         "cell": context["cell"], "source_revision": revision, "configuration": config,

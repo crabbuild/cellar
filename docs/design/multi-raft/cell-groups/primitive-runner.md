@@ -325,7 +325,15 @@ and voter samples that show the jump relative to monotonic elapsed time.
 
 The clock scenario plans 64 executions and 192 cells for KV, Queue, Workflow
 and alarms/cron. It selects the case 30 test and enables the wall-clock
-controls in its voter deployment. The exact family drivers are still open.
+controls in its voter deployment. The Queue driver observes persisted due
+times and lease generations through the signed operator entrance. After a
+leadership transfer to an earlier clock, the original due times must remain
+unchanged. With no Queue traffic, three delayed messages must arrive once and
+the held message must be redelivered under its original ID and the next lease
+generation. The driver checks the retired SDK event before releasing the
+successor's acknowledgement. The verifier binds the delivered IDs to their
+ledger rows. Constrained Queue results and the Workflow and cron drivers
+remain open.
 
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
@@ -642,6 +650,12 @@ exited zero.
 
 The retained attempt manifest has SHA-256
 `ae8eaaac92237a6b133a5b7045fd5848e6b886d0fb677f5f6999fd612d26c6f1`.
+
+The first constrained KV clock pilot at `6dff61e55` stopped before the
+clock schedule when its three-voter run had no physical-control mailbox.
+The retained attempt manifest has SHA-256
+`2efd222f244838d2dca2ed1a1ec7f6ca4d2948f827368de13117b3a518127dda`.
+The runner now opens the mailbox for clock executions with three voters.
 
 ## Decisions for review
 

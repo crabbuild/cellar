@@ -101,7 +101,8 @@ class CoverageTests(unittest.TestCase):
                     if event["kind"] in coverage.CLOCK_DIRECTIONS:
                         event["subjects"] = process_ids[:1]
                         event["clock"] = clock_cut(0, -200) if event["kind"] == "clock-backward" else clock_cut(-200, 0)
-            if (entry["id"], scenario, config["backend"]) == ("queue", "retry", "cell-group-raft"):
+            queue = entry["id"] == "queue" and raft
+            if queue and scenario in {"retry", "clock"}:
                 observations["groups"] = [
                     {"history": f"{name}/group-{index}/initial", "voters": process_ids[:3],
                      "cells": config["occupancy"]}
@@ -120,6 +121,28 @@ class CoverageTests(unittest.TestCase):
                 records.append({"symbol": symbol, "identity": f"original-{index}-{number}",
                                 "expected": recorded, "observed": recorded,
                                 "proof": config["minimum"] if durable else "none", "duplicate_commits": 0})
+            if queue and scenario == "clock":
+                delayed, lease = f"delayed-{index}", f"lease-{index}"
+                clock_rows = [("clock-delay", delayed, "cellar::sdk::queue::Producer::send", b"1")]
+                ordered = observations["events"]
+                transfer = next(n for n, event in enumerate(ordered) if event["kind"] == "clock-leader-changed")
+                complete = next(n for n, event in enumerate(ordered) if event["kind"] == "timer-recovered")
+                ordered[transfer]["subjects"] = process_ids[:2]
+                ordered[complete]["subjects"] = process_ids[1:2]
+                ordered.insert(complete, {"kind": "queue-delayed-delivered", "subjects": [delayed]})
+                if config["path"] == "sdk":
+                    ordered.insert(complete + 1, {"kind": "queue-lease-recovered", "subjects": [lease]})
+                    ordered.insert(transfer, {"kind": "queue-lease-observed", "subjects": [lease]})
+                    clock_rows.append(("clock-lease", lease, "cellar::sdk::queue::Event::ack_all",
+                                       b'{"attempts":2,"generation":2,"stale_refused":true}'))
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
+                for prefix, identity, symbol, state in clock_rows:
+                    outcome = {"outcome": "observed", "result_sha256": coverage.sha(state),
+                               "state_sha256": coverage.sha(state), "error_code": None}
+                    records.append({"symbol": symbol, "identity": f"{prefix}/{identity}/{symbol}",
+                                    "expected": outcome, "observed": outcome,
+                                    "proof": "none", "duplicate_commits": 0})
             if (entry["id"], scenario, config["path"]) == ("sql-binding", "leader", "sdk"):
                 parent = f"held-sql-parent-{index}"
                 interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 1,
@@ -869,13 +892,49 @@ class RunCheckTests(unittest.TestCase):
         observations = {"groups": [{"history": name} for name in
                                    ("probe/a/1", "queue/b/1", "dlq/c/1")]}
         entry, config = {"id": "queue"}, {"backend": "cell-group-raft"}
-        coverage.check_queue_retry_groups(observations, entry, "retry", config)
+        coverage.check_queue_groups(observations, entry, "retry", config)
+        coverage.check_queue_groups(observations, entry, "clock", config)
         observations["groups"][2]["history"] = "dlq/b/2"
         with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
-            coverage.check_queue_retry_groups(observations, entry, "retry", config)
+            coverage.check_queue_groups(observations, entry, "clock", config)
         observations["groups"].pop()
         with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
-            coverage.check_queue_retry_groups(observations, entry, "retry", config)
+            coverage.check_queue_groups(observations, entry, "retry", config)
+
+    def test_queue_clock_binds_original_lease_and_delayed_delivery(self):
+        def event(kind, *subjects):
+            return {"kind": kind, "subjects": list(subjects)}
+
+        def row(identity, symbol, state):
+            return {"identity": f"{identity}/{symbol}", "symbol": symbol,
+                    "expected": {"outcome": "observed", "state_sha256": coverage.sha(state)}}
+
+        submit = row("clock-delay/delayed-one", "cellar::sdk::queue::Producer::send", b"1")
+        lease = row("clock-lease/original", "cellar::sdk::queue::Event::ack_all",
+                    b'{"attempts":2,"generation":2,"stale_refused":true}')
+        seen = event("queue-lease-observed", "original")
+        elected = event("clock-leader-changed", "old", "new")
+        delayed = event("queue-delayed-delivered", "delayed-one")
+        recovered = event("queue-lease-recovered", "original")
+        complete = event("timer-recovered", "new")
+        entry = {"id": "queue"}
+        config = {"backend": "cell-group-raft", "path": "sdk"}
+
+        def check(records, events, path="sdk"):
+            groups = [{"history": "queue/b/1", "voters": ["old", "new", "third"]}]
+            coverage.check_queue_clock({"records": records}, {"events": events, "groups": groups}, entry, "clock",
+                                       {**config, "path": path})
+
+        check([submit, lease], [seen, elected, delayed, recovered, complete])
+        check([submit], [elected, delayed, complete], path="axum")
+        with self.assertRaisesRegex(coverage.CoverageError, "original lease message ID"):
+            check([submit, lease], [seen, elected, delayed, event("queue-lease-recovered", "new"), complete])
+        with self.assertRaisesRegex(coverage.CoverageError, "unordered Queue timer evidence"):
+            check([submit, lease], [elected, seen, delayed, recovered, complete])
+        with self.assertRaisesRegex(coverage.CoverageError, "matching message outcome"):
+            check([lease], [seen, elected, delayed, recovered, complete])
+        with self.assertRaisesRegex(coverage.CoverageError, "successor of the original source group"):
+            check([submit, lease], [seen, elected, delayed, recovered, event("timer-recovered", "old")])
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
         outcome = {"outcome": "interrupted", "checkpoints": 1, "state_sha256": coverage.sha(b"1")}

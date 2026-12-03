@@ -253,6 +253,9 @@ class Docker:
             for name in ("ca.der", "server.der", "key.der"):
                 files[f"{prefix}/{name}"] = ((TLS / name).read_bytes(), 0o600)
         files["secrets/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
+        if self.deployment.get("clock_control") and self.deployment.get("target") == "queue":
+            for key in ("access", "secret"):
+                files[f"secrets/rustfs-{key}"] = ((self.secrets[key] + "\n").encode(), 0o600)
         self.lab.push(self.root, files)
         self.lab.run(f"mkdir -p {' '.join(shlex.quote(voter['disk'] + '/node') for voter in voters)} "
                      f"{shlex.quote(self.root + '/cli')} && chmod 700 {shlex.quote(self.root)}/*")

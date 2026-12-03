@@ -23,6 +23,7 @@ pub const SOURCE_SCRIPT: &str = "primitive-queue-consumer";
 pub const DESTINATION_SCRIPT: &str = "primitive-queue-dlq";
 const SOURCE: [&str; 2] = ["primitive-q0", "primitive-q1"];
 const DEAD: [&str; 2] = ["primitive-dlq0", "primitive-dlq1"];
+const CLOCK_LEASE: &str = "clock-lease";
 pub const OPERATIONS: &[&str] = &[
     "queue-send",
     "queue-send-value",
@@ -104,7 +105,11 @@ pub fn deployment(namespace: Namespace) -> LoadedDeployment {
 }
 
 #[derive(Default)]
-pub struct Observations(Mutex<Vec<DeliveredBatch>>);
+pub struct Observations {
+    batches: Mutex<Vec<DeliveredBatch>>,
+    first_clock_event: Mutex<Option<Event>>,
+    release_clock: tokio::sync::Notify,
+}
 
 #[derive(Serialize)]
 struct DeliveredBatch {
@@ -128,7 +133,7 @@ struct DeliveredMessage {
 impl Observations {
     pub fn snapshot(&self) -> Result<Value> {
         let batches = self
-            .0
+            .batches
             .lock()
             .map_err(|_| anyhow::anyhow!("Queue observation lock poisoned"))?;
         Ok(serde_json::to_value(&*batches)?)
@@ -136,7 +141,7 @@ impl Observations {
 
     fn record(&self, batch: DeliveredBatch) -> Result<()> {
         let mut batches = self
-            .0
+            .batches
             .lock()
             .map_err(|_| anyhow::anyhow!("Queue observation lock poisoned"))?;
         ensure!(
@@ -145,6 +150,23 @@ impl Observations {
         );
         batches.push(batch);
         Ok(())
+    }
+
+    pub fn clock_action(&self, action: &str) -> Result<Value> {
+        match action {
+            "check-retired" => {
+                let event = self.first_clock_event.lock().unwrap();
+                let event = event
+                    .as_ref()
+                    .context("missing original Clock Queue event")?;
+                Ok(json!({"stale_refused":event.ack_all().is_err()}))
+            }
+            "finish" => {
+                self.release_clock.notify_one();
+                Ok(json!({"released":true}))
+            }
+            _ => anyhow::bail!("unknown Queue clock action"),
+        }
     }
 }
 
@@ -192,7 +214,31 @@ async fn dispatch(invocation: Invocation, observed: Arc<Observations>) -> Result
         .collect();
     let wall_ms = cellar::asyncrt::wall_ms();
     let (report, delivered) = tokio::sync::oneshot::channel();
-    let output = queue::dispatch(batch, |event| async move {
+    let callback = observed.clone();
+    let callback_types = types.clone();
+    let output = queue::dispatch(batch, move |event| async move {
+        if let Some(message) = event
+            .messages()
+            .iter()
+            .find(|message| text(&message.body) == Some(CLOCK_LEASE))
+        {
+            record_batch(
+                &callback,
+                &event,
+                callback_types,
+                wall_ms,
+                "clock-held",
+                false,
+            )?;
+            match message.attempts {
+                1 => {
+                    *callback.first_clock_event.lock().unwrap() = Some(event);
+                    return std::future::pending().await;
+                }
+                2 => callback.release_clock.notified().await,
+                other => anyhow::bail!("clock lease reached unexpected attempt {other}"),
+            }
+        }
         let decision = settle(&event)?;
         ensure!(
             report.send((event, decision)).is_ok(),
@@ -203,6 +249,18 @@ async fn dispatch(invocation: Invocation, observed: Arc<Observations>) -> Result
     .await?;
     let (event, settlement) = delivered.await.context("Queue handler did not settle")?;
     let stale_refused = event.ack_all().is_err();
+    record_batch(&observed, &event, types, wall_ms, settlement, stale_refused)?;
+    Ok(output)
+}
+
+fn record_batch(
+    observed: &Observations,
+    event: &Event,
+    types: Vec<&'static str>,
+    wall_ms: i64,
+    settlement: &'static str,
+    stale_refused: bool,
+) -> Result<()> {
     let messages = event
         .messages()
         .iter()
@@ -230,8 +288,7 @@ async fn dispatch(invocation: Invocation, observed: Arc<Observations>) -> Result
         messages,
         settlement,
         stale_refused,
-    })?;
-    Ok(output)
+    })
 }
 
 pub fn broker(observed: Arc<Observations>) -> Result<Registry> {
