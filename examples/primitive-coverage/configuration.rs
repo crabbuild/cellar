@@ -118,6 +118,9 @@ pub struct Config {
     pub target: Target,
     pub image: String,
     pub minimum: String,
+    /// Opt-in to the separate-process dependent-call capacity diagnostic.
+    #[serde(default)]
+    pub binding_capacity: bool,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -138,6 +141,10 @@ pub struct Config {
     pub voters: Vec<Voter>,
 }
 
+pub const BINDING_IMAGE_BYTES: u64 = 128 * 1024;
+pub const BINDING_RECEIPTS: usize = 12;
+pub const BINDING_CLIENTS: usize = 3;
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).context("read the primitive coverage configuration")?;
@@ -155,6 +162,16 @@ impl Config {
         );
         config.image_storage()?;
         config.durability()?;
+        ensure!(
+            !config.binding_capacity
+                || (config.mode == Mode::Managed
+                    && config.target == Target::Sql
+                    && config.minimum == "quorum"
+                    && config.image == "materialized"
+                    && config.container_controller.is_none()
+                    && slots == INITIAL_VOTERS),
+            "binding capacity diagnostic requires three managed materialized Quorum voters"
+        );
         for voter in &config.voters {
             id(&voter.node)?;
             id(&voter.disk)?;

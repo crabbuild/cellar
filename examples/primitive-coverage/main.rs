@@ -12,6 +12,7 @@
 // The runner's configuration and private files live on the host filesystem.
 #![allow(clippy::disallowed_methods)]
 mod application;
+mod binding_capacity;
 mod container_outbound;
 mod container_port;
 mod ingress;
@@ -78,10 +79,14 @@ fn provision(directory: PathBuf) -> Result<()> {
                     .outbound_authority(ContainerOutboundProtocol::Http)
                     .is_some()
             });
+            let cut = config
+                .binding_capacity
+                .then(|| Arc::new(binding_capacity::Cut::default()));
             let application =
-                application::application(config.token()?.into(), config.target, ports)?;
-            application
-                .validate_deployment(&application::deployment(config.target, outbound).primary)?;
+                application::application(config.token()?.into(), config.target, ports, cut)?;
+            application.validate_deployment(
+                &application::deployment(config.target, outbound, config.binding_capacity).primary,
+            )?;
             match config.mode {
                 Mode::Managed => managed::provision(&config, application).await,
                 Mode::Unmanaged => unmanaged::provision(&config, application, &directory).await,
@@ -123,17 +128,29 @@ fn serve() -> Result<()> {
             .outbound_authority(ContainerOutboundProtocol::Http)
             .is_some()
     });
-    let ingress = ingress::Ingress::new(&config, &domain, token.clone(), observed.clone())?;
+    let cut = config
+        .binding_capacity
+        .then(|| Arc::new(binding_capacity::Cut::default()));
+    let ingress = ingress::Ingress::new(
+        &config,
+        &domain,
+        token.clone(),
+        observed.clone(),
+        cut.clone(),
+    )?;
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let servers = Arc::new(Mutex::new(Vec::new()));
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
     let target = config.target;
-    let mut host = Host::local(application::deployment(target, outbound)).register(
-        SCRIPT,
-        VERSION,
-        move || application::application(factory.clone(), target, ports.clone()),
-    )?;
+    let mut host = Host::local(application::deployment(
+        target,
+        outbound,
+        config.binding_capacity,
+    ))
+    .register(SCRIPT, VERSION, move || {
+        application::application(factory.clone(), target, ports.clone(), cut.clone())
+    })?;
     if outbound {
         host = host.register(container_outbound::SERVICE, VERSION, || {
             Ok(container_outbound::application())

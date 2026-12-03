@@ -842,6 +842,51 @@ class PlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "diagnostic must not emit evidence"):
             coverage.exact_test(f"{output}cellar_primitive_evidence {json.dumps(marker)}\n", probe["case"], None)
 
+    def test_binding_capacity_is_opt_in_and_has_only_three_owned_voters(self):
+        executions = runner.plan(self.inventory, ["sql-binding"], ["leader"], ["managed"])
+        selected = next(plan for plan in executions if plan["name"].endswith("-mmq2"))
+        probe = runner.binding_capacity_probe(selected)
+        self.assertEqual(probe["case"], runner.BINDING_CAPACITY_PROBE)
+        self.assertTrue(probe["diagnostic"])
+        self.assertEqual(probe["cells"], selected["cells"])
+        self.assertEqual(runner.execution_slots(probe), (3, 3))
+        self.assertEqual(runner.execution_slots(selected), (4, 3))
+        paths = dict.fromkeys(("token", "version_key", "ca", "certificate", "key"), "/fixture")
+        deployment = runner.voter_deployment(probe)
+        self.assertTrue(deployment["physical_controls"])
+        self.assertTrue(lab.slot_configuration(0, "managed", deployment, paths, {}, "ingress", None, [])["binding_capacity"])
+        ordinary = runner.voter_deployment(selected)
+        self.assertNotIn("binding_capacity", lab.slot_configuration(0, "managed", ordinary, paths, {}, "ingress", None, []))
+        for wrong in (plan for plan in executions if plan != selected):
+            with self.assertRaisesRegex(lab.RunnerError, "requires managed native"):
+                runner.binding_capacity_probe(wrong)
+
+    def test_binding_capacity_requires_captured_stdout_after_the_exact_test(self):
+        execution = next(plan for plan in runner.plan(self.inventory, ["sql-binding"], ["leader"], ["managed"])
+                         if plan["name"].endswith("-mmq2"))
+        probe = runner.binding_capacity_probe(execution)
+        case = probe["case"]
+        marker = runner.PROBE_COMPLETION[case]
+        platform = mock.Mock(name="development")
+        platform.name, platform.ident, platform.restarts, platform.journal_path = "development", "capacity-1", {}, None
+        platform.deploy.return_value = ([], [], {})
+        platform.stop.return_value = {0: 0, 1: 0, 2: -9}
+        platform.secret_values.return_value = []
+        for selected, stdout, stderr, passed in ((case, marker, "", True), (case, "", marker, False),
+                                                 ("otro", marker, "", False)):
+            with self.subTest(selected=selected, stdout=stdout), tempfile.TemporaryDirectory() as directory:
+                report = Path(directory)
+                (report / "executions" / platform.ident).mkdir(parents=True)
+                output = (f"running 1 test\ntest {selected} ... ok\n\nsuccesses:\n\n"
+                          f"---- {selected} stdout ----\n{stdout}\n\nsuccesses:\n    {selected}\n\n"
+                          "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+                platform.run_test.return_value = (output.encode(), stderr.encode(), 0)
+                with mock.patch.object(runner, "write_plan", return_value=(None, ["cell.json"])):
+                    attempt = runner.run_execution(platform, report, probe, {"voter": "test"}, "a" * 40, False, 30)
+                self.assertEqual(attempt["passed"], passed)
+                self.assertFalse(attempt["evidence"])
+                self.assertEqual(attempt["argv"], ["binaries/native/test", case, "--exact", "--test-threads=1", "--show-output"])
+
     def test_sql_diagnostics_select_only_their_owned_fault_steps(self):
         executions = runner.plan(self.inventory, ["sql-binding"], ["leader"])
         managed = next(plan for plan in executions if plan["deployment"]["namespace"] == "managed")

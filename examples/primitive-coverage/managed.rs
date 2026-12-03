@@ -198,6 +198,11 @@ pub async fn prepare_namespaces(
         }),
         ..Default::default()
     };
+    if config.binding_capacity {
+        host.execution.max_image_bytes = crate::configuration::BINDING_IMAGE_BYTES;
+        host.execution.max_retained_receipts = crate::configuration::BINDING_RECEIPTS;
+        host.execution.max_client_identities = crate::configuration::BINDING_CLIENTS;
+    }
     if config.image_storage()? == RaftImageStorage::Extents {
         host.extents = Some(Default::default());
     }

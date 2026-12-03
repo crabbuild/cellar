@@ -124,8 +124,15 @@ source revisions.
    128 KiB target and replayed an original prefill receipt. The next
    fresh-client probe received HTTP 504 with an ambiguous flag around
    the typed overload. The refused admission and released-slot checks
-   remain open. Independent S3, receipt-byte and WAL capture limits
-   also remain open.
+   remain open. The worker now reports an overload as definite when it
+   can prove the RPC never entered. The dispatcher still retains any
+   ambiguity from earlier attempts, including after a committed checkpoint.
+   The independent fixture is part of the runner as
+   `--probe binding-capacity --platform development --entry sql-binding
+   --scenario leader --namespace managed --only sql-binding-leader-mmq2`.
+   Supply the same revision's CLI, primitive coverage voter and
+   `native_cell_groups_primitives` binaries and an isolated RustFS.
+   Independent S3, receipt-byte and WAL capture limits remain open.
    A separate direct SDK test now exercises the WAL capture limit. It
    rewrites already allocated SQLite pages against a 32-page fixture
    limit, with a small command result and unchanged image size. A bundled

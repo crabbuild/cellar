@@ -28,6 +28,8 @@ mod dispatch_reply;
 mod acceptance;
 #[path = "support/cell_group_primitive_evidence.rs"]
 mod evidence;
+#[path = "support/cell_group_primitive_binding_capacity.rs"]
+mod primitive_binding_capacity;
 #[path = "support/cell_group_primitive_docker_lab.rs"]
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
@@ -489,6 +491,12 @@ async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitive_kv_public_binding_probe() -> Result<()> {
     primitive_kv::probe("primitive_kv_public_binding_probe").await
+}
+
+/// Development-only capacity probe using the runner's separate voters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_binding_capacity_leader_probe() -> Result<()> {
+    primitive_binding_capacity::run().await
 }
 
 /// Develop the leader slice through minority refusal and follower catch-up.

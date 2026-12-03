@@ -11,14 +11,16 @@
 //! `POST /capacity` returns this voter's capacity attestation for the limits
 //! the runner verified. `POST /transfer/{namespace}` requests leadership
 //! transfer in the observed term. The caller confirms the election separately.
+use crate::binding_capacity;
 use crate::configuration::{Config, Mode, Namespace, INITIAL_VOTERS, PROBE, TIMEOUT};
 use anyhow::Context as _;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
+use cellar::application::consensus::verification::cell_groups::CellImageCommitment;
 use cellar::sdk::consensus::*;
 use cellar::sdk::ExecutionDomain;
 use serde_json::{json, Value};
@@ -40,6 +42,7 @@ pub struct Ingress {
     deployment: Value,
     started_at: Instant,
     queue: Option<Arc<crate::queue::Observations>>,
+    binding_capacity: Option<Arc<binding_capacity::Cut>>,
     standby_origin: Option<(NodeId, FleetCatalog)>,
 }
 
@@ -61,6 +64,7 @@ impl Ingress {
         domain: &ExecutionDomain,
         token: Arc<str>,
         queue: Option<Arc<crate::queue::Observations>>,
+        binding_capacity: Option<Arc<binding_capacity::Cut>>,
     ) -> anyhow::Result<Arc<Self>> {
         let standby_origin = if config.mode == Mode::Managed
             && !config.is_standby()
@@ -94,9 +98,18 @@ impl Ingress {
             namespaces: config.target.namespaces(),
             started_at: Instant::now(),
             queue,
+            binding_capacity,
             standby_origin,
             deployment,
         }))
+    }
+
+    fn probe(&self, name: &str) -> anyhow::Result<CellHistory> {
+        if self.binding_capacity.is_some() && name == "p1" {
+            binding_capacity::target()
+        } else {
+            probe(name)
+        }
     }
 
     fn authorized(&self, headers: &HeaderMap) -> Result<(), Reply> {
@@ -249,7 +262,7 @@ async fn command(
         Err(reply) => return reply,
     };
     let prepared = (|| -> anyhow::Result<_> {
-        let cell = service.cell(probe(&name)?)?;
+        let cell = service.cell(ingress.probe(&name)?)?;
         let contract = cell.contract(&operation)?;
         let (id, retry) = command_id(&headers)?;
         let mut options = CommandOptions::new(id, retry);
@@ -306,6 +319,9 @@ async fn command(
             Err(error) => failure(StatusCode::BAD_GATEWAY, &error.to_string(), false),
         },
         Err(error) => match error.cause.refusal() {
+            Some(CommandFailure::Overloaded) if !error.ambiguous => {
+                failure(StatusCode::SERVICE_UNAVAILABLE, "Overloaded", false)
+            }
             Some(CommandFailure::Interrupted {
                 command,
                 checkpoints,
@@ -388,7 +404,7 @@ async fn enroll(
         hex::decode_to_slice(creation, &mut bytes)?;
         let timeout = budget(&headers)?.unwrap_or(TIMEOUT);
         Ok((
-            service.cell(probe(&name)?)?,
+            service.cell(ingress.probe(&name)?)?,
             ProposalId::new(bytes)?,
             timeout,
         ))
@@ -677,8 +693,101 @@ async fn grant_standby_origin(State(ingress): State<Arc<Ingress>>, headers: Head
     }
 }
 
+#[derive(serde::Deserialize)]
+struct CapacityObservation {
+    challenge: Option<String>,
+}
+
+async fn capacity_observation(
+    State(ingress): State<Arc<Ingress>>,
+    Path(operation): Path<String>,
+    Query(observation): Query<CapacityObservation>,
+    headers: HeaderMap,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let Some(cut) = &ingress.binding_capacity else {
+        return failure(StatusCode::NOT_FOUND, "capacity fixture disabled", false);
+    };
+    let observed = async {
+        if operation == "cut" {
+            return Ok(json!({
+                "checkpoint": cut.observation()?,
+                "node": hex::encode(service.identity().node.bytes()),
+                "process": hex::encode(service.identity().process.bytes()),
+            }));
+        }
+        let target = service.cell(binding_capacity::target()?)?;
+        match operation.as_str() {
+            "local-state" | "state" => {
+                let mut options = QueryOptions::default();
+                if operation == "local-state" {
+                    // The requested follower independently exposes its applied
+                    // image. Cut authority comes from the owner's synced latch.
+                    options.routing = QueryRouting::Local;
+                    options.consistency = QueryConsistency::Stale;
+                }
+                let read = target
+                    .query(
+                        ProposalId::new([136; 16])?,
+                        &target.contract(binding_capacity::STATE)?,
+                        vec![],
+                        options,
+                    )
+                    .await?;
+                Ok(json!({
+                    "state": serde_json::from_slice::<Value>(&read.result)?,
+                    "sequence": read.version.sequence.get(),
+                    "materialized": matches!(read.version.image.commitment, CellImageCommitment::Materialized(_)),
+                    "term": read.witness.position.term.get(),
+                    "node": hex::encode(read.served_by_node.node.bytes()),
+                    "process": hex::encode(read.served_by_node.process.bytes()),
+                }))
+            }
+            "receipt" => {
+                let challenge = observation.challenge.as_deref().context("original parent challenge")?;
+                let request = binding_capacity::receipt(&target, ingress.durability, challenge)?;
+                let expected = request.id;
+                let error = target
+                    .receipt(request, TIMEOUT)
+                    .await
+                    .err()
+                    .context("original child returned a successful receipt")?;
+                match error.refusal() {
+                    Some(CommandFailure::Interrupted { command, checkpoints }) if *command == expected => {
+                        Ok(json!({
+                            "command": format!("{}:{}", hex::encode(command.client.bytes()), command.sequence()),
+                            "checkpoints": checkpoints,
+                        }))
+                    }
+                    _ => Err(anyhow::Error::from(error)),
+                }
+            }
+            _ => anyhow::bail!("unknown capacity observation"),
+        }
+    }
+    .await;
+    match observed {
+        Ok(body) => (StatusCode::OK, Json(body)),
+        Err(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{error:#}"),
+            false,
+        ),
+    }
+}
+
 pub fn router(ingress: Arc<Ingress>) -> Router {
-    Router::new()
+    let mut router = Router::new();
+    if ingress.binding_capacity.is_some() {
+        router = router.route(
+            "/fixture/binding-capacity/{operation}",
+            get(capacity_observation),
+        );
+    }
+    router
         .route("/sdk/{cell}/{operation}", post(command))
         .route(
             "/sdk/{cell}/container-port-socket-state",

@@ -6,7 +6,7 @@ use crate::configuration::{worker_options, Namespace, Target, PROBE, SCRIPT};
 use crate::kv;
 use crate::queue;
 use crate::sql::{self, Request};
-use crate::{container_outbound, container_port};
+use crate::{binding_capacity, container_outbound, container_port};
 use anyhow::{Context as _, Result};
 use cellar::engine_api::{HttpResponse, RpcData, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
@@ -48,7 +48,7 @@ async fn trace_binding<T, E>(
     result
 }
 
-pub fn deployment(target: Target, outbound: bool) -> DeploymentGraph {
+pub fn deployment(target: Target, outbound: bool, binding_capacity: bool) -> DeploymentGraph {
     let (sql_bindings, kv_bindings) = match target {
         Target::Sql => (
             vec![
@@ -93,6 +93,13 @@ pub fn deployment(target: Target, outbound: bool) -> DeploymentGraph {
         fence_image: None,
         container_images: vec![],
     });
+    if binding_capacity {
+        graph
+            .primary
+            .options
+            .bindings
+            .push((binding_capacity::BINDING.into(), PROBE.into()));
+    }
     if target == Target::Queue {
         graph.cohosted = [Namespace::Queue, Namespace::DeadLetter]
             .into_iter()
@@ -116,7 +123,11 @@ fn digest(label: &str) -> [u8; 32] {
 
 /// The `sdk` path's class: each scripted operation is a JSON cell RPC,
 /// so its result is retained in the command receipt.
-fn probe(target: Target, adapter: Option<Arc<NativeContainerAdapter>>) -> Result<RaftClass> {
+fn probe(
+    target: Target,
+    adapter: Option<Arc<NativeContainerAdapter>>,
+    binding_capacity: bool,
+) -> Result<RaftClass> {
     let mut class = RaftClass::new(PROBE, 1, digest("schema"))?
         .initializer(digest("initializer"), |_, _| Ok(()))?;
     let operations: &[&str] = match target {
@@ -126,6 +137,17 @@ fn probe(target: Target, adapter: Option<Arc<NativeContainerAdapter>>) -> Result
     };
     for &operation in operations {
         class = class.json_cell_rpc(operation, digest(operation))?;
+    }
+    if binding_capacity {
+        class = class
+            .json_cell_rpc(binding_capacity::SEED, digest(binding_capacity::SEED))?
+            .json_cell_rpc(binding_capacity::RELAY, digest(binding_capacity::RELAY))?
+            .cell_rpc(binding_capacity::HOLD, digest(binding_capacity::HOLD))?
+            .query(
+                binding_capacity::STATE,
+                digest(binding_capacity::STATE),
+                |query, _| binding_capacity::state(&query.storage()),
+            )?;
     }
     if let Some(adapter) = adapter {
         class = class
@@ -151,6 +173,7 @@ fn probe(target: Target, adapter: Option<Arc<NativeContainerAdapter>>) -> Result
 struct Probe {
     target: Target,
     supervised_ports: bool,
+    binding_capacity: Option<Arc<binding_capacity::Cut>>,
 }
 
 impl Cell for Probe {
@@ -168,6 +191,14 @@ impl Cell for Probe {
                 }
                 _ => anyhow::bail!("probe cells accept JSON cell RPC only"),
             };
+            if let Some(cut) = &self.binding_capacity {
+                if matches!(
+                    method.as_str(),
+                    binding_capacity::SEED | binding_capacity::HOLD | binding_capacity::RELAY
+                ) {
+                    return binding_capacity::invoke(cut, &context, &method, &input).await;
+                }
+            }
             if method == container_port::OPERATION {
                 let result =
                     container_port::execute(&context, &input, self.supervised_ports).await?;
@@ -280,6 +311,7 @@ pub fn application(
     token: Arc<str>,
     target: Target,
     ports: Option<container_port::Fixture>,
+    binding_capacity: Option<Arc<binding_capacity::Cut>>,
 ) -> Result<Arc<dyn Application>> {
     let bearer = token.clone();
     let adapter = ports.as_ref().map(|ports| ports.adapter.clone());
@@ -290,12 +322,16 @@ pub fn application(
             Box::pin(native_request(context, invocation, bearer.clone(), target))
         })
         .raft_primitives()?
-        .raft_cell(probe(target, adapter)?, move |_, _| {
-            Ok(Arc::new(Probe {
-                target,
-                supervised_ports,
-            }))
-        })?,
+        .raft_cell(
+            probe(target, adapter, binding_capacity.is_some())?,
+            move |_, _| {
+                Ok(Arc::new(Probe {
+                    target,
+                    supervised_ports,
+                    binding_capacity: binding_capacity.clone(),
+                }))
+            },
+        )?,
     );
     let router = axum::Router::new()
         .fallback(axum_request)
