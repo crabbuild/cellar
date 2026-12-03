@@ -71,11 +71,11 @@ JavaScript and 592 Python cells.
    lifecycle fixture checks same-cell writes after the guest parks and context
    revocation on cancellation. The hosted V8 fixture passed the same-cell
    writer check and retired the parked context after a higher-term election.
-   An earlier retained V8 host returned `Ambiguous` at the five-second
-   ingress deadline through both follower and leader entry. Its adapter
-   reported capacity refusal with all three permits occupied. That binary
-   predates the host's typed overload mapping, so the current host still
-   needs a runtime check through public ingress.
+   The hosted V8 shared-group overload test passed with the original
+   follower-ingress deadline and joined shutdown. It observed the typed
+   nested refusal and HTTP 503 with `x-cellar-overload`, then verified no
+   active invocations after shutdown. The fixture needed the same Rust
+   recursion limit as the adapter library for the Axum service bound.
    Report assembly verifies feature-specific
    executable and package digests, with Node, V8 and CPython storage package
    checks. The hosted Node test used two independent Raft groups and passed

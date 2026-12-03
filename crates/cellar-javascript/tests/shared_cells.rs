@@ -5,6 +5,7 @@
 //! initializer, durable alarms and a typed refusal survive the move.
 //! See `docs/design/multi-raft/cell-groups/language-adapters.md`, increment 1.
 #![cfg(feature = "embed")]
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::Result;
