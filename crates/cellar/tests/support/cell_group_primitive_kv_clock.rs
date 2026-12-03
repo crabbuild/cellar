@@ -30,13 +30,12 @@ fn rewind_offset(offset_ms: i64, expired_at: i64, first_expiry: i64) -> Result<i
         .checked_sub(first_expiry)
         .filter(|elapsed| *elapsed >= 0)
         .context("KV expiry recovery wall clock preceded the first expiry")?;
-    let step = elapsed
-        .checked_add(REWIND_WINDOW_MS)
-        .context("KV clock rewind overflow")?;
+    let remaining = MAX_REWIND_MS - elapsed;
     ensure!(
-        step <= MAX_REWIND_MS,
-        "KV expiry recovery needs a {step} ms rewind to cover all original TTLs; test budget is {MAX_REWIND_MS} ms"
+        remaining > 0,
+        "KV expiry recovery left no time before the earliest original expiry within the {MAX_REWIND_MS} ms rewind budget"
     );
+    let step = elapsed + remaining.min(REWIND_WINDOW_MS);
     offset_ms
         .checked_sub(step)
         .context("KV clock offset overflow")
@@ -530,6 +529,15 @@ fn rewind_covers_original_ttls_within_the_test_budget() -> Result<()> {
         );
     }
     assert!(rewind_offset(offset, first_expiry - 1, first_expiry).is_err());
-    assert!(rewind_offset(offset, first_expiry + allowed_elapsed + 1, first_expiry).is_err());
+    for elapsed in [4_001, MAX_REWIND_MS - 1] {
+        let recovered_at = first_expiry + elapsed;
+        let rewind = rewind_offset(offset, recovered_at, first_expiry)?;
+        assert_eq!(offset - rewind, MAX_REWIND_MS);
+        assert_eq!(
+            recovered_at - offset + rewind,
+            first_expiry + elapsed - MAX_REWIND_MS
+        );
+    }
+    assert!(rewind_offset(offset, first_expiry + MAX_REWIND_MS, first_expiry).is_err());
     Ok(())
 }

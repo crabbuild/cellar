@@ -810,9 +810,9 @@ rearm writes concurrently within their respective phases. The original
 owner's post-commit clock and the public list's rounded expiration both bound
 the wait for idle expiry. The successor samples its wall and monotonic clocks
 before and after the entire batch of concurrent absent readbacks. For the rewind it
-targets 2,500 ms before the earliest recorded original deadline. If expiry
-recovery arrives too late and would require a step greater than 5,500 ms,
-the test refuses before changing those clocks. The runner keeps the production
+targets up to 2,500 ms before the earliest recorded original deadline, within
+its 5,500 ms step limit. If no time remains before that deadline within the
+limit, the test refuses before changing those clocks. The runner keeps the production
 node lease configuration and the original request and enrollment deadlines.
 The readback still has to finish before the captured expiry. The separate
 Docker diagnostic `--probe kv-lease-expiry` uses one KV clock deployment.
