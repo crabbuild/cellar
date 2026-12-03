@@ -640,6 +640,25 @@ impl CellGroupPayloadStore {
         }
     }
 
+    /// A confirmed pin in the scan requires the exact payload unless a newer
+    /// observation proves the allocation was retired before the read.
+    async fn verify_collection_pin(
+        &self,
+        reference: &CellGroupPayloadReference,
+        deadline: u64,
+    ) -> Result<()> {
+        if reference.length > self.pool.limits.max_payload_bytes as u64 {
+            return Err(CellGroupPayloadError::Invalid("collector payload limit"));
+        }
+        if self.read(reference, deadline).await?.is_none() {
+            let (current, _) = self.load_ownership(reference).await?;
+            if !current.retired {
+                return Err(CellGroupPayloadError::Missing);
+            }
+        }
+        Ok(())
+    }
+
     /// Bounded collection against persistent upload, root and reader pins.
     /// Mark retirement by CAS before DELETE; no later acquire or publish can
     /// reuse that allocation. Unknown owners never expire by wall-clock time.
@@ -691,12 +710,8 @@ impl CellGroupPayloadStore {
                 if candidate.upload || !candidate.roots.is_empty() || !candidate.readers.is_empty()
                 {
                     if candidate.roots.iter().any(|root| root.confirmed) {
-                        if candidate.reference.length > self.pool.limits.max_payload_bytes as u64 {
-                            return Err(CellGroupPayloadError::Invalid("collector payload limit"));
-                        }
-                        self.read(&candidate.reference, deadline)
-                            .await?
-                            .ok_or(CellGroupPayloadError::Missing)?;
+                        self.verify_collection_pin(&candidate.reference, deadline)
+                            .await?;
                     }
                     report.protected_objects += 1;
                     continue;

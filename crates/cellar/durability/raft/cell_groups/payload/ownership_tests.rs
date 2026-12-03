@@ -381,3 +381,70 @@ async fn incomplete_inventory_and_corrupt_protected_bytes_refuse_before_delete(
     domain.shutdown().await;
     outcome
 }
+
+#[tokio::test]
+async fn collection_requires_exact_retirement_to_accept_a_missing_scanned_payload(
+) -> anyhow::Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let outcome = domain
+        .run(async {
+            let pool = CellGroupPayloadPool::new(Default::default())?;
+            let remote = Arc::new(object_store::memory::InMemory::new());
+            let history = CellHistory {
+                cluster: ClusterId::new([2; 16])?,
+                namespace: NamespaceId::new([3; 16])?,
+                cell: CellId::new("Counter:collection-race")?,
+                incarnation: IncarnationId::new([4; 16])?,
+            };
+            let store = pool.bind(
+                remote.clone(),
+                Path::from("namespace"),
+                history.cluster,
+                history.namespace,
+            )?;
+            let timeout = Duration::from_secs(3);
+            let bytes = bytes::Bytes::from_static(b"retained until its final owner retires");
+            let published = store.publish(&history, bytes.clone(), timeout).await?;
+            let hold = store.retain(&published, [5; 32], timeout).await?;
+            let (scanned, _) = store.load_ownership(published.reference()).await?;
+            assert!(scanned.roots.iter().any(|root| root.confirmed));
+            let object = store.path(&scanned.reference);
+
+            // The first scan's observation is current and requires the body.
+            remote.delete(&object).await?;
+            assert!(matches!(
+                store.collect(Default::default(), timeout).await,
+                Err(CellGroupPayloadError::Missing)
+            ));
+            remote.put(&object, bytes.clone().into()).await?;
+
+            // A separate pass removes the exact allocation between observing
+            // its live owner and getting its body.
+            store.release(&hold, timeout).await?;
+            assert_eq!(
+                store
+                    .collect(Default::default(), timeout)
+                    .await?
+                    .deleted_objects,
+                1
+            );
+            assert!(store.load_ownership(&scanned.reference).await?.0.retired);
+            store
+                .verify_collection_pin(&scanned.reference, store.deadline(timeout)?)
+                .await?;
+
+            let replacement = store.publish(&history, bytes, timeout).await?;
+            assert_ne!(store.path(replacement.reference()), object);
+            assert_eq!(
+                store
+                    .collect(Default::default(), timeout)
+                    .await?
+                    .deleted_objects,
+                0
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    domain.shutdown().await;
+    outcome
+}

@@ -1090,7 +1090,11 @@ and repeat both RustFS startup paths within their original deadlines.
    PUT. The archive collector now carries the same retirement limit across
    its indexed payload namespaces. Its regression puts a missing allocation
    first and requires the second namespace's body to remain until the next
-   pass. The public native and RustFS protocol runs remain due.
+   pass. A scan that observes a confirmed pin now rechecks the exact
+   ownership record if its payload read sees a missing object. A durable
+   retirement means another pass released the allocation after the scan
+   began. A missing payload for a live allocation still refuses.
+   The public native and RustFS protocol runs remain due.
    Filesystem collection now uses the persisted inode version and oldest
    truncate cutoff to give both orphan cleanup and discarded ranges a turn.
    The direct SQLite regression reproduced a stalled 64 KiB orphan on the
