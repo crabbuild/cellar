@@ -176,6 +176,10 @@ async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &
                     settled == state,
                     "binding state after Queue drainage: {settled}"
                 );
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "Queue settlement exceeded the original observation deadline"
+                );
                 return Ok(());
             }
         }
