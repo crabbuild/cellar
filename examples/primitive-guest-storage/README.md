@@ -51,9 +51,22 @@ PYO3_PYTHON="$(command -v python3.14)" \
 
 ## Physical runner
 
-Physical qualification still needs separate voter executables and guest artifact
-staging in the [primitive runner](../../tools/multi-raft/README.md). The runner
-must identify the executable and package from the same revision and exercise a
-lost response to the original committed invocation with the Docker fault
-journal. These development fixtures exercise application operation-ID replay
-after a leadership transfer in one process.
+Stage the Node storage package from the current Git commit into a runner
+report directory.
+
+```sh
+python3 tools/multi-raft/primitive_runner.py stage-guest \
+  --entry javascript-cell-storage --report /absolute/report
+```
+
+The command writes `binaries/javascript/application.tar` and its application
+role manifest, `binaries/javascript/application.json`. The manifest records the
+commit and the archive hash. The final report verifier checks the archive's
+runtime files against the verified inputs for that commit and requires a
+separate voter executable for the Node storage case.
+
+The [primitive runner](../../tools/multi-raft/README.md) still needs a language
+voter that loads the staged Node package, V8 and CPython staging, and the Docker
+fault driver that loses a response to the original committed invocation. These
+development fixtures exercise application operation-ID replay after a leadership
+transfer in one process.

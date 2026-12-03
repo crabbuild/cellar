@@ -10,6 +10,7 @@ producer's symbol list.
 import argparse
 import hashlib
 import heapq
+import io
 import itertools
 import json
 import os
@@ -19,8 +20,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
-
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path("docs/design/multi-raft/cell-groups")
@@ -80,6 +81,14 @@ SYMBOL_ROOTS = ("cellar::sdk::", "cellar_container::")
 LANGUAGE_SYMBOL_ROOTS = {"javascript": ("@cellar/sdk::", "@cellar/sdk/rpc::"),
                          "python": ("cellar.", "cellar_rpc.")}
 MAX_UNCLASSIFIED = 32768
+NODE_STORAGE_ENTRY = "javascript-cell-storage"
+NODE_STORAGE_FILES = {
+    "app.mjs": "examples/primitive-guest-storage/app.mjs",
+    "package.json": "examples/primitive-guest-storage/package.json",
+    "node_modules/@cellar/sdk/index.js": "packages/cellar-sdk/index.js",
+    "node_modules/@cellar/sdk/package.json": "packages/cellar-sdk/package.json",
+}
+MAX_PACKAGE_BYTES = 1024 * 1024
 
 # The compiled export audit. Rustdoc JSON is unstable; the pinned toolchain's
 # format is accepted only after the walker below is reviewed against it.
@@ -149,6 +158,45 @@ def read_json(data):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def pack_node_storage(files):
+    """Encode the runtime files in a reproducible, regular-file-only tar."""
+    require(set(files) == set(NODE_STORAGE_FILES), "Unexpected Node storage package members")
+    require(sum(len(data) for data in files.values()) <= MAX_PACKAGE_BYTES,
+            "Node storage package exceeds its size bound")
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as package:
+        for name, data in sorted(files.items()):
+            member = tarfile.TarInfo(name)
+            member.size, member.mode = len(data), 0o644
+            package.addfile(member, io.BytesIO(data))
+    archive = output.getvalue()
+    require(len(archive) <= MAX_PACKAGE_BYTES, "Node storage package exceeds its size bound")
+    return archive
+
+
+def verify_node_storage(data, source_inputs):
+    """Check the archive and every member against verified source-input digests."""
+    require(0 < len(data) <= MAX_PACKAGE_BYTES, "Node storage package exceeds its size bound")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            members = archive.getmembers()
+            require([member.name for member in members] == sorted(NODE_STORAGE_FILES),
+                    "Unexpected or duplicate Node storage package member")
+            files = {}
+            for member in members:
+                name = member.name
+                source = NODE_STORAGE_FILES[name]
+                require(member.isfile() and 0 < member.size <= MAX_PACKAGE_BYTES,
+                        f"Expected a bounded regular package member at {name}")
+                contents = archive.extractfile(member).read()
+                require(sha(contents) == source_inputs.get(source),
+                        f"Node storage package differs from committed source at {source}")
+                files[name] = contents
+    except tarfile.TarError as error:
+        raise CoverageError("Invalid Node storage package archive") from error
+    require(data == pack_node_storage(files), "Noncanonical Node storage package archive")
 
 
 def source_digest(source_inputs):
@@ -547,6 +595,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         require(text(cell) and cell in expected and cell not in covered, "Unknown/duplicate primitive coverage cell")
         covered.add(cell)
     require(covered == set(expected), f"Missing {len(set(expected) - covered)} mandatory primitive coverage cells")
+    verified_guests = set()
     for run in runs:
         entry, scenario, case, config, faults = expected[run["cell"]]
         require(run["case"] == case and same_config(run["configuration"], config),
@@ -559,6 +608,13 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
             selected[role] = binaries[ident]
         require(config["feature"] != "native" or selected["test"]["artifact"]["sha256"] == test_sha256,
                 "Native primitive test executable differs from task evidence")
+        if entry["id"] == NODE_STORAGE_ENTRY:
+            application = selected["application"]
+            require(application["artifact"]["sha256"] != selected["voter"]["artifact"]["sha256"],
+                    "The Node storage application must be a separate voter package")
+            if application["id"] not in verified_guests:
+                verify_node_storage(artifacts.bytes(application["artifact"]), inputs)
+                verified_guests.add(application["id"])
         command = run["command"]
         fields(command, "argv exit_code output", "primitive command")
         require(type(command["exit_code"]) is int and command["exit_code"] == 0 and command["argv"] == [

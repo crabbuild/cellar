@@ -42,15 +42,20 @@ class CoverageTests(unittest.TestCase):
         cls.inventory["unclassified"] = []
         cls.contracts["primitive-inventory.json"] = cls.encode(cls.inventory)
         cls.inputs = [{"path": path, "sha256": digest} for path, digest in cls.inventory["sdk_roots"].items()]
+        cls.guest_files = {name: source.encode() for name, source in coverage.NODE_STORAGE_FILES.items()}
+        cls.inputs.extend({"path": source, "sha256": coverage.sha(cls.guest_files[name])}
+                          for name, source in coverage.NODE_STORAGE_FILES.items())
         cls.expected = dict(coverage.cells(cls.inventory))
         cls.binaries = {}
         for feature in coverage.FEATURES:
             cls.binaries[feature] = {}
             for role in ("application", "voter", "cli", "test"):
                 ident = f"{feature}-{role}"
+                data = (coverage.pack_node_storage(cls.guest_files) if ident == "javascript-application"
+                        else f"synthetic {feature} {role}".encode())
                 cls.binaries[feature][role] = {
                     "id": ident, "role": role, "source_revision": cls.revision, "feature": feature,
-                    "artifact": cls.put(f"bin/{ident}", f"synthetic {feature} {role}".encode()),
+                    "artifact": cls.put(f"bin/{ident}", data),
                 }
         cls.test_sha = cls.binaries["native"]["test"]["artifact"]["sha256"]
         cls.runs = []
@@ -233,6 +238,24 @@ class CoverageTests(unittest.TestCase):
         report = self.report()
         report["binaries"][0]["artifact"]["sha256"] = "0" * 64
         with self.assertRaisesRegex(coverage.CoverageError, "artifact hash mismatch"):
+            self.verify(report)
+
+    def test_node_storage_report_checks_package_bytes_against_source(self):
+        report = self.report()
+        self.edit_run(report, lambda run: run["cell"].startswith(coverage.NODE_STORAGE_ENTRY + "/"))
+        application = next(binary for binary in report["binaries"] if binary["id"] == "javascript-application")
+        altered = coverage.pack_node_storage({**self.guest_files, "app.mjs": b"different program"})
+        application["artifact"] = self.put("bin/altered-application.tar", altered)
+        with self.assertRaisesRegex(coverage.CoverageError, "package differs from committed source"):
+            self.verify(report)
+
+        application["artifact"] = self.binaries["javascript"]["voter"]["artifact"]
+        with self.assertRaisesRegex(coverage.CoverageError, "must be a separate voter package"):
+            self.verify(report)
+
+        canonical = coverage.pack_node_storage(self.guest_files)
+        application["artifact"] = self.put("bin/noncanonical-application.tar", canonical + b"extra")
+        with self.assertRaisesRegex(coverage.CoverageError, "Noncanonical Node storage package archive"):
             self.verify(report)
 
     def test_skipped_failed_and_zero_selected_tests_refuse(self):

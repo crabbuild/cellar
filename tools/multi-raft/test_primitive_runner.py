@@ -45,6 +45,46 @@ class SourceManifestTests(unittest.TestCase):
             self.assertNotIn("examples/generated.bundle.js", manifest)
 
 
+class GuestStagingTests(unittest.TestCase):
+    def test_staging_binds_committed_runtime_files_and_refuses_reuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory) / "source"
+            repository.mkdir()
+            report = Path(directory) / "report"
+            subprocess.run(["git", "init", "-q"], cwd=repository, check=True)
+            sources = {}
+            for source in coverage.NODE_STORAGE_FILES.values():
+                path = repository / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(source.encode())
+                sources[source] = coverage.sha(source.encode())
+            subprocess.run(["git", "add", "."], cwd=repository, check=True)
+            commit = ["git", "-c", "user.name=Cellar Test", "-c", "user.email=cellar-test@example.invalid",
+                      "-c", "commit.gpgsign=false", "commit", "-qm"]
+            subprocess.run([*commit, "storage source"], cwd=repository, check=True)
+            revision, _ = runner.source_revision(repository)
+            (repository / coverage.NODE_STORAGE_FILES["app.mjs"]).write_bytes(b"local change")
+
+            manifest = runner.stage_guest(report, repository)
+            self.assertEqual((manifest["role"], manifest["feature"], manifest["source_revision"]),
+                             ("application", "javascript", revision))
+            archive = report / manifest["artifact"]["path"]
+            self.assertEqual(coverage.sha(archive.read_bytes()), manifest["artifact"]["sha256"])
+            coverage.verify_node_storage(archive.read_bytes(), sources)
+            self.assertEqual(json.loads(archive.with_suffix(".json").read_text()), manifest)
+            self.assertEqual(runner.stage_guest(report, repository), manifest)
+
+            archive.write_bytes(b"tampered")
+            with self.assertRaisesRegex(lab.RunnerError, "different guest artifact"):
+                runner.stage_guest(report, repository)
+            self.assertEqual(archive.read_bytes(), b"tampered")
+
+            subprocess.run(["git", "add", "."], cwd=repository, check=True)
+            subprocess.run([*commit, "new revision"], cwd=repository, check=True)
+            with self.assertRaisesRegex(lab.RunnerError, "different guest manifest"):
+                runner.stage_guest(report, repository)
+
+
 class PlanningTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

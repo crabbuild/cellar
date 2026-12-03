@@ -20,6 +20,7 @@ which acceptance refuses, so a development run is never primitive evidence.
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 import primitive_coverage as coverage
@@ -215,6 +217,54 @@ def source_revision(repository=ROOT):
     return revision, dirty
 
 
+def node_storage_from_revision(repository, revision):
+    """Stage only the app and runtime SDK files recorded by the selected commit."""
+    raw = subprocess.check_output(
+        ["git", "archive", revision, "--", *coverage.NODE_STORAGE_FILES.values()], cwd=repository)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        files = {}
+        for name, source in coverage.NODE_STORAGE_FILES.items():
+            member = archive.getmember(source)
+            require(member.isfile() and 0 < member.size <= coverage.MAX_PACKAGE_BYTES,
+                    f"Expected a bounded regular source file at {source}")
+            files[name] = archive.extractfile(member).read()
+    return coverage.pack_node_storage(files)
+
+
+def write_guest_artifact(path, data):
+    """Publish a complete file once and refuse incompatible reuse of the report."""
+    with tempfile.NamedTemporaryFile(dir=path.parent) as pending:
+        pending.write(data)
+        pending.flush()
+        try:
+            os.link(pending.name, path)
+        except FileExistsError:
+            require(not path.is_symlink() and path.read_bytes() == data,
+                    f"The report binds a different guest artifact at {path.name}. Use a new report.")
+
+
+def stage_guest(report, repository=ROOT):
+    """Prepare the Node storage application role for a source-bound physical run."""
+    revision, _ = source_revision(repository)
+    try:
+        package = node_storage_from_revision(repository, revision)
+    except (coverage.CoverageError, KeyError, tarfile.TarError) as error:
+        raise RunnerError(str(error)) from error
+    directory = report / "binaries/javascript"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "application.tar"
+    manifest = {"id": "javascript-node-storage-application", "role": "application", "feature": "javascript",
+                "source_revision": revision,
+                "artifact": {"path": str(target.relative_to(report)), "sha256": coverage.sha(package)}}
+    record = directory / "application.json"
+    encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    if record.exists():
+        require(record.read_bytes() == encoded, "The report binds a different guest manifest. Use a new report.")
+    write_guest_artifact(target, package)
+    write_guest_artifact(record, encoded)
+    return manifest
+
+
 def record_attempt(report, attempt):
     path = report / "attempts.json"
     attempts = json.loads(path.read_text()) if path.exists() else []
@@ -362,7 +412,7 @@ def main():
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, interrupted)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("plan", "run", "assemble"))
+    parser.add_argument("command", choices=("plan", "run", "assemble", "stage-guest"))
     parser.add_argument("--entry", action="append", help="limit to these inventory entries")
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
@@ -386,6 +436,11 @@ def main():
     args = parser.parse_args()
     try:
         require(args.probe is None or args.command == "run", "--probe requires run")
+        if args.command == "stage-guest":
+            require(args.report is not None and args.entry == [coverage.NODE_STORAGE_ENTRY],
+                    f"stage-guest needs --report and --entry {coverage.NODE_STORAGE_ENTRY}")
+            print(json.dumps(stage_guest(args.report.resolve()), indent=2))
+            return 0
         if args.command == "assemble":
             require(args.report is not None, "assemble needs --report")
             print(json.dumps(assemble(args.report.resolve()), indent=2))
