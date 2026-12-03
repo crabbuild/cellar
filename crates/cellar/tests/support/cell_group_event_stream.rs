@@ -1058,11 +1058,11 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
                     "unproved destination settled the source"
                 );
                 // Retain the original source obligation across a complete node restart.
-                named_service::restart_after_close(&mut cluster, || {
+                Box::pin(named_service::restart_after_close(&mut cluster, || {
                     store
                         .deny_group_archive_writes
                         .store(false, Ordering::Release)
-                })
+                }))
                 .await?;
                 for (index, node) in cluster.nodes.iter().enumerate() {
                     node.activate_event_resources().await.with_context(|| format!("outbox recovery event activation node={index}"))?;
@@ -1190,7 +1190,7 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
                     "retry did not issue a new lease over deduplicated effects"
                 );
                 let mut first = redelivered;
-                named_service::restart(&mut cluster).await?;
+                Box::pin(named_service::restart(&mut cluster)).await?;
                 for (index, node) in cluster.nodes.iter().enumerate() {
                     node.activate_event_resources().await.with_context(|| format!("inbox recovery event activation node={index}"))?;
                 }
