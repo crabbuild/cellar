@@ -327,6 +327,13 @@ prepare reader distinguishes this ordinary preparation from an open
 reservation attempt. Connecting the sender, durable reservation arm and
 abort, and the dedicated target terminal proposal are still due.
 
+The #281 dispatch-checkpoint runtime probe failed both selected native tests
+with `GroupQuarantined`. The retained materialized images on all three
+voters contain the exact dispatch row and its second unfinished receipt
+checkpoint. Investigate the transition from that applied checkpoint to the
+child call before qualifying the source change. The target SQL settlement
+work is separate from these public runtime results.
+
 ### Language adapter bindings and services checkpoint
 
 JavaScript and Python now accept a stateless Raft service declaration through
