@@ -176,7 +176,7 @@ impl Change {
     }
 }
 
-fn admission_error(error: CommandFailure) -> RuntimeError {
+pub(super) fn admission_error(error: CommandFailure) -> RuntimeError {
     match error {
         CommandFailure::Overloaded => RuntimeError::Overloaded,
         CommandFailure::VersionUnavailable => RuntimeError::DeadlineExceeded,

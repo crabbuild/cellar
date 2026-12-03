@@ -81,7 +81,6 @@ fn serve() -> Result<()> {
     let token: Arc<str> = config.token()?.into();
     let observed =
         (config.target == Target::Queue).then(|| Arc::new(queue::Observations::default()));
-    let ingress = ingress::Ingress::new(&config, token.clone(), observed.clone())?;
     // Fleet operator work and the ingress server outlive the daemon's own
     // runtime, which `run_until` owns, so they run on this one.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -94,6 +93,7 @@ fn serve() -> Result<()> {
         .as_deref()
         .map(|path| container_port::adapter(domain.clone(), path))
         .transpose()?;
+    let ingress = ingress::Ingress::new(&config, &domain, token.clone(), observed.clone())?;
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let servers = Arc::new(Mutex::new(Vec::new()));
     let declarations = Arc::new(Mutex::new(Vec::new()));

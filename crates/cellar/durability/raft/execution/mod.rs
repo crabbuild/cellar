@@ -11,11 +11,11 @@ mod cell;
 mod prepared_image;
 mod submission;
 pub(crate) use cell::{
-    authority_failure, BindingSettlement, BindingSettlementCapture,
-    BindingSettlementReconciliation, CellBindingSettlement, CellCheckpointGrant,
-    CellCheckpointPrepared, CellCheckpointRetired, CellCheckpointRetirement, CellPrivateCleanup,
-    CellPrivatePreparation, CellPrivatePrepared, CellPrivateRetirement, CellRpcDispatch,
-    CellRpcEnvironment, CellRpcStart, CellRpcTurn, CellStageCapture,
+    authority_failure, CellCheckpointGrant, CellCheckpointPrepared, CellCheckpointRetired,
+    CellCheckpointRetirement, CellPrivateCleanup, CellPrivatePreparation, CellPrivatePrepared,
+    CellPrivateRetirement, CellReceiptSettlement, CellRpcDispatch, CellRpcEnvironment,
+    CellRpcStart, CellRpcTurn, CellStageCapture, ReceiptSettlement, ReceiptSettlementCapture,
+    ReceiptSettlementReconciliation, ReceiptSettlementWork, ReservedBinding,
 };
 pub(crate) use prepared_image::CellPreparedImage;
 pub use submission::{CellPreparedCommand, CellProposalRejection, CellSubmissionOutcome};

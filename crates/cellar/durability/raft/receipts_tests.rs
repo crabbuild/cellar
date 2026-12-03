@@ -327,6 +327,87 @@ fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
 }
 
 #[test]
+fn staged_invocation_expires_in_place_at_the_page_cap() -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "page_size", 4096)?;
+    install(&connection)?;
+    let mut invocation = request(1, 60_000);
+    invocation.operation = "Add".into();
+    invocation.retry_until_ms = 60_000;
+    let limits = ExecutionLimits::default();
+    record_rpc_step(&connection, &invocation, &limits, 1, 1000)?;
+    let owner = ClientId::new([255; 16])?;
+    for sequence in 1..=31 {
+        let mut retained = request(sequence, 60_000);
+        retained.id = CommandId::new(owner, sequence)?;
+        retained.operation = "__sys_existing".into();
+        record(&connection, &retained, Vec::new())?;
+    }
+    let pages: u64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    connection.pragma_update(None, "max_page_count", pages)?;
+    let (selection, minimum) = due_invocation(&connection, 1000)?.unwrap();
+    let staged = stage_invocation_expiry(&connection, selection, minimum, 1000)?.unwrap();
+    assert_eq!(staged.original.request_digest, invocation.request_digest);
+    assert_eq!(staged.original.retry_until_ms, invocation.retry_until_ms);
+    assert_eq!(staged.original.id, invocation.id);
+    assert_eq!(staged.observe(&connection)?, None);
+
+    connection.execute_batch("BEGIN")?;
+    connection.execute(
+        "UPDATE __sys_raft_receipts SET request_digest=?3 WHERE client_id=?1 AND sequence=?2",
+        params![
+            invocation.id.client.bytes().as_slice(),
+            1_u64.to_be_bytes().as_slice(),
+            [99_u8; 32].as_slice()
+        ],
+    )?;
+    assert!(!staged.apply(&connection, 1000)?);
+    assert!(matches!(
+        staged.observe(&connection),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert!(lookup_rpc_identity(&connection, &invocation, &limits).is_err());
+    connection.execute_batch("ROLLBACK")?;
+
+    let staged = stage_invocation_expiry(&connection, selection, minimum, 1000)?.unwrap();
+    connection.execute_batch("BEGIN")?;
+    assert!(!staged.apply(&connection, 999)?);
+    let staged = stage_invocation_expiry(&connection, selection, minimum, 1000)?.unwrap();
+    assert!(staged.apply(&connection, 1000)?);
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(
+        staged.observe(&connection)?,
+        Some(BindingSettlementOutcome::Interrupted)
+    );
+    let receipt = lookup_identity(&connection, &invocation, &limits)?.unwrap();
+    assert_eq!(receipt.rpc, RpcReceiptState::Interrupted { step: 1 });
+    assert_eq!(retained_count(&connection)?, 32);
+    assert_eq!(client_count(&connection)?, 2);
+    assert_eq!(client(&connection, owner)?, Some((31, 0)));
+    assert_eq!(
+        connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))?,
+        pages
+    );
+    assert!(stage_invocation_expiry(&connection, selection, minimum, 1000)?.is_none());
+
+    prune(&connection, invocation.id.client, 1, 60_001)?;
+    assert_eq!(
+        staged.observe(&connection)?,
+        Some(BindingSettlementOutcome::Expired)
+    );
+    assert!(matches!(
+        observe_invocation(&connection, invocation.id)?,
+        InvocationObservation::Expired
+    ));
+    let untouched = CommandId::new(invocation.id.client, 2)?;
+    assert!(matches!(
+        observe_invocation(&connection, untouched)?,
+        InvocationObservation::Absent
+    ));
+    Ok(())
+}
+
+#[test]
 fn expired_invocation_prunes_completed_children_and_preserves_pending_work() -> anyhow::Result<()> {
     let mut connection = Connection::open_in_memory()?;
     install(&connection)?;
@@ -428,6 +509,7 @@ fn settlement_observes_deadline_step_child_phase_and_original_minimum() -> anyho
 }
 
 const SOURCE_CLAIM: [u8; 32] = [32; 32];
+const RESERVATION_DUE: u64 = 900;
 
 fn binding(sequence: u64) -> CommandRequest {
     let mut request = request(sequence, 1000);
@@ -435,6 +517,92 @@ fn binding(sequence: u64) -> CommandRequest {
     client[..4].copy_from_slice(b"RCB1");
     request.id = CommandId::new(ClientId::new(client).unwrap(), sequence).unwrap();
     request
+}
+
+#[test]
+fn reserved_checkpoint_reuses_the_due_index_key_at_the_page_limit() -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "page_size", 4096)?;
+    install(&connection)?;
+    let limits = ExecutionLimits::default();
+    let first_due = 1_800_000_000_000;
+    let reserved_due = first_due + 1_000_000;
+    let retry_until = reserved_due + 100;
+    let mut target = binding(1);
+    target.retry_until_ms = retry_until;
+    let maintenance = request(1, retry_until);
+
+    connection.execute_batch("BEGIN")?;
+    assert!(reserve_binding_sequence(
+        &connection,
+        &target,
+        SOURCE_CLAIM,
+        reserved_due,
+        maintenance.id.client,
+        &limits,
+    )?);
+    record(&connection, &maintenance, vec![1])?;
+    assert_eq!(invocation_summary(&connection, 120)?, (0, None));
+    assert!(due_invocation(&connection, reserved_due)?.is_none());
+    assert!(matches!(
+        reserve_binding_sequence(
+            &connection,
+            &target,
+            SOURCE_CLAIM,
+            reserved_due + 1,
+            maintenance.id.client,
+            &limits,
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    // A full leaf of six-byte deadlines would split when adding a new key.
+    let other_owners = 110;
+    for offset in 0..other_owners {
+        let mut other = request(1, retry_until);
+        let client = ClientId::new(u128::from(offset + 1).to_be_bytes())?;
+        other.id = CommandId::new(client, 1)?;
+        record_rpc_step(&connection, &other, &limits, 1, first_due + offset)?;
+    }
+    connection.execute_batch("COMMIT")?;
+    let page_count = || connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0));
+    assert_eq!(
+        connection.query_row("PRAGMA freelist_count", [], |row| row.get::<_, u64>(0))?,
+        0
+    );
+    let pages = page_count()?;
+    connection.pragma_update(None, "max_page_count", pages)?;
+    assert_eq!(
+        invocation_summary(&connection, 120)?,
+        (other_owners, Some(first_due))
+    );
+
+    connection.execute_batch("BEGIN")?;
+    assert!(matches!(
+        record_reserved_rpc_step(
+            &connection,
+            &target,
+            SOURCE_CLAIM,
+            &limits,
+            reserved_due + 1
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    record_reserved_rpc_step(&connection, &target, SOURCE_CLAIM, &limits, reserved_due)?;
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(page_count()?, pages);
+    assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+    assert_eq!(
+        invocation_summary(&connection, 120)?,
+        (other_owners + 1, Some(first_due))
+    );
+    assert_eq!(
+        rpc_receipt(&connection, &target, &limits, 1)?.rpc,
+        RpcReceiptState::Unfinished {
+            step: 1,
+            due: reserved_due
+        }
+    );
+    Ok(())
 }
 
 #[test]
@@ -458,6 +626,7 @@ fn reserved_rpc_reuses_a_full_receipt_bank_and_rolls_back_with_business_sql() ->
         &connection,
         &target,
         SOURCE_CLAIM,
+        RESERVATION_DUE,
         maintenance.id.client,
         &limits
     )?);
@@ -548,6 +717,7 @@ fn reserved_rpc_checkpoint_can_only_reuse_its_slot_once() -> anyhow::Result<()> 
         &connection,
         &target,
         SOURCE_CLAIM,
+        RESERVATION_DUE,
         maintenance.id.client,
         &limits
     )?);
@@ -924,7 +1094,14 @@ fn binding_reservation_accounts_for_both_receipts_owner_slot_and_clients_before_
             ..Default::default()
         };
         assert!(matches!(
-            reserve_binding_sequence(&connection, &target, [71; 32], maintenance, &limits),
+            reserve_binding_sequence(
+                &connection,
+                &target,
+                [71; 32],
+                RESERVATION_DUE,
+                maintenance,
+                &limits
+            ),
             Err(ExecutionError::Refused(CommandFailure::Overloaded))
         ));
         assert_eq!(client_count(&connection)?, 0);
@@ -940,7 +1117,14 @@ fn binding_reservation_accounts_for_both_receipts_owner_slot_and_clients_before_
         ..Default::default()
     };
     assert!(matches!(
-        reserve_binding_sequence(&connection, &binding(2), [71; 32], maintenance, &limits),
+        reserve_binding_sequence(
+            &connection,
+            &binding(2),
+            [71; 32],
+            RESERVATION_DUE,
+            maintenance,
+            &limits
+        ),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
@@ -968,6 +1152,7 @@ fn armed_binding_seals_resident_rows_at_full_client_receipt_and_page_capacity() 
         &connection,
         &target,
         claim,
+        RESERVATION_DUE,
         maintenance,
         &limits
     )?);
@@ -975,6 +1160,7 @@ fn armed_binding_seals_resident_rows_at_full_client_receipt_and_page_capacity() 
         &connection,
         &target,
         claim,
+        RESERVATION_DUE,
         maintenance,
         &limits
     )?);
@@ -992,7 +1178,14 @@ fn armed_binding_seals_resident_rows_at_full_client_receipt_and_page_capacity() 
     record(&connection, &outer, vec![7])?;
     let changed_claim = [72; 32];
     assert!(matches!(
-        reserve_binding_sequence(&connection, &target, changed_claim, maintenance, &limits),
+        reserve_binding_sequence(
+            &connection,
+            &target,
+            changed_claim,
+            RESERVATION_DUE,
+            maintenance,
+            &limits
+        ),
         Err(ExecutionError::Refused(CommandFailure::CommandConflict))
     ));
     assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
@@ -1169,6 +1362,7 @@ fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyh
         &connection,
         &target,
         claim,
+        RESERVATION_DUE,
         maintenance,
         &limits
     )?);
@@ -1215,6 +1409,7 @@ fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyh
         &connection,
         &target,
         replacement,
+        RESERVATION_DUE,
         maintenance,
         &limits
     )?);
@@ -1243,6 +1438,7 @@ fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyh
         &connection,
         &second,
         claim,
+        RESERVATION_DUE,
         maintenance,
         &limits
     )?);

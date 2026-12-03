@@ -13,6 +13,7 @@
 #![allow(clippy::disallowed_methods)]
 use super::evidence::{Outcome, OutcomeKind};
 use super::primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record};
+use super::primitive_leader::{check_forwarded_bookmark_target, place_forwarded_bookmark_target};
 use super::primitive_relay::Relay;
 use anyhow::{bail, ensure, Context as _, Result};
 use futures_util::future::BoxFuture;
@@ -953,6 +954,13 @@ impl SqlBinding {
             },
         )?;
         if joined.is_some() {
+            // Send the Axum bookmark to the restarted replacement while a
+            // surviving original voter owns the SQL group.
+            let target = if path == Path::Axum {
+                Some(place_forwarded_bookmark_target(deployment).await?)
+            } else {
+                None
+            };
             let bookmark = self.paths[index]
                 .bookmark
                 .as_deref()
@@ -960,6 +968,9 @@ impl SqlBinding {
             let input = json!({"bookmark":bookmark});
             self.operation(deployment, index, slot, "session_resume", input)
                 .await?;
+            if let Some(target) = target {
+                check_forwarded_bookmark_target(deployment, &target).await?;
+            }
         }
         Ok(())
     }

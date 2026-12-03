@@ -305,12 +305,12 @@ pub enum CellSqlSubmission {
     Rejected(CellSqlRejection),
 }
 
-pub(crate) enum CellSqlBindingSettlement {
+pub(crate) enum CellSqlReceiptSettlement {
     Prepared(CellSqlPrepared),
     Observed(Box<CellSqlQueryResult>),
 }
 
-pub(crate) enum CellSqlBindingReconciliation {
+pub(crate) enum CellSqlReceiptReconciliation {
     Observed(Box<CellSqlQueryResult>),
     Excluded,
     Pending,
@@ -979,27 +979,27 @@ impl CellGroupSqlPool {
         .await
     }
 
-    pub(crate) async fn stage_binding_settlement(
+    pub(crate) async fn stage_receipt_settlement(
         &self,
         options: CellSqlOptions,
         authority: CellExecutionAuthority,
         attempt: CommandAttempt,
-        settlement: crate::raft::execution::BindingSettlement,
+        settlement: crate::raft::execution::ReceiptSettlement,
         deadline: u64,
-    ) -> Result<CellSqlBindingSettlement, CellSqlStageFailure> {
+    ) -> Result<CellSqlReceiptSettlement, CellSqlStageFailure> {
         match self
             .stage_owned(
                 options,
                 authority,
                 attempt,
                 CellSqlStageMode::InvokeBefore(deadline),
-                worker::Callback::BindingSettlement(settlement),
+                worker::Callback::ReceiptSettlement(settlement),
             )
             .await?
         {
-            CellSqlOutcome::Prepared(prepared) => Ok(CellSqlBindingSettlement::Prepared(prepared)),
+            CellSqlOutcome::Prepared(prepared) => Ok(CellSqlReceiptSettlement::Prepared(prepared)),
             CellSqlOutcome::Queried(result) => {
-                Ok(CellSqlBindingSettlement::Observed(Box::new(result)))
+                Ok(CellSqlReceiptSettlement::Observed(Box::new(result)))
             }
             _ => Err(CellSqlStageFailure::known(ExecutionError::Invalid(
                 "binding settlement stage response",
@@ -1116,7 +1116,7 @@ impl CellGroupSqlPool {
             .validate()
             .map_err(|error| self.stage_failure(error, true))?;
         let input_bytes = match &callback {
-            worker::Callback::Verification(_) | worker::Callback::BindingSettlement(_) => 0,
+            worker::Callback::Verification(_) | worker::Callback::ReceiptSettlement(_) => 0,
             worker::Callback::Registered { input, .. } => input.len(),
         };
         // Bound simultaneous encoded capture, entry, preview verification and
@@ -1385,7 +1385,7 @@ impl CellGroupSqlPool {
         }
     }
 
-    pub(crate) async fn finish_binding_settlement(
+    pub(crate) async fn finish_receipt_settlement(
         &self,
         authority: CellExecutionAuthority,
     ) -> Result<CellSqlQueryResult, ExecutionError> {
@@ -1394,7 +1394,10 @@ impl CellGroupSqlPool {
         }
         let cell = authority.cell().version.history.clone();
         match self
-            .call(cell, worker::Action::FinishBinding(Box::new(authority)))
+            .call(
+                cell,
+                worker::Action::FinishReceiptSettlement(Box::new(authority)),
+            )
             .await?
         {
             CellSqlOutcome::Queried(result) => Ok(result),
@@ -1404,11 +1407,11 @@ impl CellGroupSqlPool {
         }
     }
 
-    pub(crate) async fn reconcile_binding_settlement(
+    pub(crate) async fn reconcile_receipt_settlement(
         &self,
         proposal: ProposalId,
         authority: CellReconciliationAuthority,
-    ) -> Result<CellSqlBindingReconciliation, ExecutionError> {
+    ) -> Result<CellSqlReceiptReconciliation, ExecutionError> {
         if !authority.belongs_to_engine(&self.inner.engine_owner) {
             return Err(ExecutionError::Invalid("cell SQL engine owner"));
         }
@@ -1416,18 +1419,18 @@ impl CellGroupSqlPool {
         match self
             .call(
                 cell,
-                worker::Action::ReconcileBinding(proposal, Box::new(authority)),
+                worker::Action::ReconcileReceiptSettlement(proposal, Box::new(authority)),
             )
             .await?
         {
             CellSqlOutcome::Queried(result) => {
-                Ok(CellSqlBindingReconciliation::Observed(Box::new(result)))
+                Ok(CellSqlReceiptReconciliation::Observed(Box::new(result)))
             }
             CellSqlOutcome::Reconciled(CellSqlReconciliation::NotCommitted) => {
-                Ok(CellSqlBindingReconciliation::Excluded)
+                Ok(CellSqlReceiptReconciliation::Excluded)
             }
             CellSqlOutcome::ReconciliationPending | CellSqlOutcome::ReconciliationRetained => {
-                Ok(CellSqlBindingReconciliation::Pending)
+                Ok(CellSqlReceiptReconciliation::Pending)
             }
             _ => Err(ExecutionError::Invalid(
                 "binding settlement reconciliation response",

@@ -325,12 +325,23 @@ impl GroupMembership {
         change: &ConfChangeV2,
         conf: &ConfState,
         history: &cellar_logic::cell_group::GroupHistory,
-    ) -> Result<(), LogError> {
+    ) -> Result<bool, LogError> {
         let intent = self.intent(change)?;
-        if self.fleet.is_none() && (self.repair.is_some() || intent.repair.is_some()) {
-            return Err(invalid());
-        }
-        self.admit_scoped(change, conf, history)
+        // Static whole-group repair only admits and aborts a nonvoting learner.
+        // The committed entry replays without its live owner admission fence.
+        let unmanaged_repair = if self.fleet.is_none() {
+            match intent.repair {
+                Some(RepairIntent::Start { .. } | RepairIntent::Abort { .. }) => true,
+                Some(RepairIntent::Promote { .. } | RepairIntent::Finish { .. }) => {
+                    return Err(invalid());
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        self.admit_scoped(change, conf, history)?;
+        Ok(unmanaged_repair)
     }
 
     pub(crate) fn admit(&self, change: &ConfChangeV2, conf: &ConfState) -> Result<(), LogError> {

@@ -4,6 +4,20 @@ use super::error;
 use crate::application::storage::{SqlRow, SqlValue};
 use anyhow::Result;
 
+pub(super) const NEXT_CONSUMER_LEASE: &str = "SELECT leased_until
+    FROM __sys_queue_messages INDEXED BY __sys_queue_messages_lease
+    WHERE lease_id IS NOT NULL AND leased_until>?
+    ORDER BY leased_until,seq LIMIT 1";
+
+pub(super) const NEXT_PURGE_LEASE: &str = "SELECT leased_until
+    FROM __sys_queue_messages INDEXED BY __sys_queue_messages_purge_due
+    WHERE purge_on_settle=1 AND lease_id IS NOT NULL AND leased_until IS NOT NULL
+    ORDER BY leased_until,seq LIMIT 1";
+
+pub(super) const SETTLEMENT_MEMBERS: &str = "SELECT seq,id,attempts,lease_generation,
+    purge_on_settle,CASE WHEN leased_until>? THEN 1 ELSE 0 END AS lease_live
+    FROM __sys_queue_messages WHERE lease_id=? ORDER BY seq";
+
 pub(super) fn text(row: &SqlRow, key: &str) -> Result<String> {
     match row.get(key) {
         Some(SqlValue::Text(value)) => Ok(value.clone()),

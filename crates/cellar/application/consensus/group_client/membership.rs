@@ -7,8 +7,9 @@ use crate::raft::{
     completion::RuntimeError,
     fleet_catalog::{FleetGroupAuthorization, FleetPermitAuthorization},
     member_state::FleetPermitPhase,
+    transport::RaftTransport,
 };
-use cellar_logic::consensus::LogIndex;
+use cellar_logic::consensus::{LogIndex, LogPosition};
 
 /// Refused means this invocation submitted no configuration change. It does not
 /// resolve an earlier lost response. Unconfirmed may follow actual commitment;
@@ -43,10 +44,15 @@ pub(super) enum Change {
     },
     Fence(Box<FleetPermitAuthorization>),
     Repair(Box<super::repair::Change>),
+    UnmanagedRepair(Box<super::unmanaged_repair::Change>),
 }
 
 impl Change {
-    fn satisfied(&self, observed: &CellGroupQuorumMembership) -> Result<bool, RuntimeError> {
+    fn satisfied(
+        &self,
+        observed: &CellGroupQuorumMembership,
+        admitted: Option<LogPosition>,
+    ) -> Result<bool, RuntimeError> {
         let status = observed.membership().fleet_status();
         match self {
             Self::Enroll { authorization, .. } => {
@@ -90,12 +96,15 @@ impl Change {
                 Err(RuntimeError::StaleCompletion)
             }
             Self::Repair(change) => change.satisfied(observed),
+            Self::UnmanagedRepair(change) => change.satisfied(observed, admitted),
         }
     }
 
     fn prepare(
         &self,
         observed: &CellGroupQuorumMembership,
+        transport: &RaftTransport,
+        deadline: u64,
     ) -> Result<CellGroupMembershipChange, RuntimeError> {
         let route = observed.root().route();
         let membership = observed.membership();
@@ -122,6 +131,7 @@ impl Change {
                 authorization,
             )?,
             Self::Repair(change) => change.prepare(observed)?,
+            Self::UnmanagedRepair(change) => change.prepare(observed, transport, deadline)?,
         })
     }
 }
@@ -269,7 +279,12 @@ impl RaftGroupHandle {
             .quorum_membership(self.history, deadline)
             .await
             .map_err(Refused)?;
-        if change.satisfied(&observed).map_err(Refused)? {
+        if matches!(change, Change::UnmanagedRepair(_)) {
+            self.require_unmanaged_repair_route(observed.root().route(), deadline)
+                .await
+                .map_err(Refused)?;
+        }
+        if change.satisfied(&observed, None).map_err(Refused)? {
             return Ok(observed);
         }
         if let Change::Repair(repair) = &change {
@@ -277,7 +292,9 @@ impl RaftGroupHandle {
                 .check_placement(&core.transport, &observed)
                 .map_err(Refused)?;
         }
-        let proposal = change.prepare(&observed).map_err(Refused)?;
+        let proposal = change
+            .prepare(&observed, &core.transport, deadline)
+            .map_err(Refused)?;
         drop(observed);
         // Runtime owns an accepted configuration independently of this waiter.
         // A timed-out send/response is conservatively uncertain, never aborted.
@@ -293,7 +310,13 @@ impl RaftGroupHandle {
             .quorum_membership_after(self.history, admitted.position.index, deadline)
             .await
             .map_err(Unconfirmed)?;
-        if !change.satisfied(&observed).map_err(Unconfirmed)? {
+        if matches!(change, Change::UnmanagedRepair(_)) {
+            self.control_live(deadline).map_err(Unconfirmed)?;
+        }
+        if !change
+            .satisfied(&observed, Some(admitted.position))
+            .map_err(Unconfirmed)?
+        {
             return Err(Unconfirmed(RuntimeError::StaleCompletion));
         }
         Ok(observed)

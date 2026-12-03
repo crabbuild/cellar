@@ -6,6 +6,7 @@
 # source. Build it from `git archive` of that revision; the runner checks the
 # revision label, the embedded source manifest and every executable's digest.
 ARG NODE_IMAGE=node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2
+ARG PYTHON_IMAGE=python:3.14.5-slim-bookworm@sha256:a9bee15510a364124aa24692899d269835683b883de42f7ebec8c293cf679ccb
 FROM rust:1.98.1-bookworm AS sources
 ARG BUILD_JOBS=1
 WORKDIR /src
@@ -69,6 +70,88 @@ COPY LICENSE NOTICE /usr/share/doc/cellar/
 RUN mkdir -p /opt/cellar/primitive-node/app
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/cellar-primitive-node-storage"]
+
+FROM node-runtime AS v8-bundle
+WORKDIR /src
+COPY --from=sources /src/tools/javascript ./tools/javascript
+COPY --from=sources /src/examples/primitive-guest-storage ./examples/primitive-guest-storage
+COPY --from=sources /src/packages/cellar-sdk ./packages/cellar-sdk
+RUN find tools/javascript examples/primitive-guest-storage packages/cellar-sdk \
+    \( -type f -o -type l \) -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > /v8-source.sha256 && \
+    npm ci --prefix tools/javascript --ignore-scripts --no-audit --no-fund && \
+    npm ci --prefix examples/primitive-guest-storage --ignore-scripts --no-audit --no-fund && \
+    npm run --prefix examples/primitive-guest-storage build
+
+FROM sources AS v8-build
+COPY --from=v8-bundle /src/examples/primitive-guest-storage/app.bundle.js \
+    /src/examples/primitive-guest-storage/app.bundle.js.json /v8-source.sha256 /out/v8-package/
+RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
+    bundle_sha256=$(sha256sum /out/v8-package/app.bundle.js | cut -d ' ' -f 1) && \
+    CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$bundle_sha256" cargo build -j "${BUILD_JOBS}" --locked \
+        -p cellar-javascript --features embed --example cellar-primitive-v8-storage && \
+    cp target/debug/cellar target/debug/examples/cellar-primitive-v8-storage /out/ && \
+    install -m 755 tools/multi-raft/primitive_node_storage_test.sh /out/primitive_node_storage_test && \
+    cp /primitive-source.sha256 /out/
+
+FROM debian:bookworm-slim AS primitive-v8
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+COPY --from=v8-build /out/ /usr/local/bin/
+COPY LICENSE NOTICE /usr/share/doc/cellar/
+RUN mkdir -p /opt/cellar/primitive-v8/app
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/cellar-primitive-v8-storage"]
+
+FROM ${PYTHON_IMAGE} AS python-runtime
+# Both stages use this OS layer so every native dependency captured for the
+# voter has the same identity at runtime. Keep CPython's /usr/local pristine.
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM python-runtime AS python-build
+ARG BUILD_JOBS=1
+ENV RUSTUP_HOME=/opt/cellar-build/rustup \
+    CARGO_HOME=/opt/cellar-build/cargo \
+    PATH=/opt/cellar-build/cargo/bin:$PATH \
+    PYO3_PYTHON=/usr/local/bin/python3.14 \
+    PYTHONDONTWRITEBYTECODE=1
+COPY --from=sources /usr/local/rustup /opt/cellar-build/rustup
+COPY --from=sources /usr/local/cargo /opt/cellar-build/cargo
+COPY --from=sources /src /src
+COPY --from=sources /primitive-source.sha256 /primitive-source.sha256
+WORKDIR /src
+RUN --mount=type=cache,id=cellar-primitive-registry,target=/opt/cellar-build/cargo/registry \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
+    mkdir -p /out/python-package && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-python --features embed --example cellar-primitive-python-storage && \
+    python3.14 -B tools/python/environment.py capture --python /usr/local/bin/python3.14 \
+        --native-host target/debug/examples/cellar-primitive-python-storage \
+        --source examples/primitive-guest-storage/app.py --filename app.py \
+        --descriptor examples/primitive-guest-storage/python_descriptor.json \
+        --target "$(rustc -vV | sed -n 's/^host: //p')" --output /out/python-package/python-inventory.json && \
+    CELLAR_PYTHON_INVENTORY=/out/python-package/python-inventory.json \
+        cargo build -j "${BUILD_JOBS}" --locked -p cellar-python --features embed --example cellar-primitive-python-storage && \
+    cp examples/primitive-guest-storage/app.py examples/primitive-guest-storage/python_descriptor.json \
+        examples/primitive-guest-storage/schema.sql /out/python-package/ && \
+    cp target/debug/cellar target/debug/examples/cellar-primitive-python-storage /out/ && \
+    install -m 755 tools/multi-raft/primitive_node_storage_test.sh /out/primitive_node_storage_test && \
+    cp /primitive-source.sha256 /out/
+
+FROM python-runtime AS primitive-python
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+COPY --from=python-build /out/ /opt/cellar/primitive-python/bin/
+COPY LICENSE NOTICE /usr/share/doc/cellar/
+RUN mkdir -p /opt/cellar/primitive-python/app
+WORKDIR /data
+ENTRYPOINT ["/opt/cellar/primitive-python/bin/cellar-primitive-python-storage"]
 
 FROM debian:bookworm-slim
 ARG SOURCE_REVISION=unspecified

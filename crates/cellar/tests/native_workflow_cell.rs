@@ -406,6 +406,20 @@ async fn run() -> Result<()> {
     assert_eq!(cron_journal["result"]["items"][0]["workflow_binding"], "WF");
     runtime.swap_out_cell(&cron_scope, 1).await?;
     call(&runtime, "batch", "unused").await?;
+    call(&runtime, "create", UTF16_INSTANCE).await?;
+    fire(&runtime, UTF16_INSTANCE, 261).await?;
+    state(&runtime, UTF16_INSTANCE, State::Waiting).await?;
+    assert_eq!(
+        call(&runtime, "read-stream", UTF16_INSTANCE).await?,
+        json!(3)
+    );
+    call(&runtime, "event", UTF16_INSTANCE).await?;
+    fire(&runtime, UTF16_INSTANCE, 262).await?;
+    state(&runtime, UTF16_INSTANCE, State::Complete).await?;
+    assert_eq!(
+        call(&runtime, "utf16-history", UTF16_INSTANCE).await?,
+        json!(UTF16_NAMES.map(|name| [name]))
+    );
     call(&runtime, "create", "rollback").await?;
     fire(&runtime, "rollback", 100).await?;
     state(&runtime, "rollback", State::Running).await?;

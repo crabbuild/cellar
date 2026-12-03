@@ -549,11 +549,12 @@ impl Cluster {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn native_unmanaged_replacement_preflight_reads_the_existing_roster() -> Result<()> {
+async fn native_unmanaged_replacement_admits_and_aborts_the_exact_learner() -> Result<()> {
     let cluster = Cluster::open_with_standby(false, true).await?;
     let result = async {
-        let group = cluster.service(0)?.group(cluster.births[0].history)?;
         let receipt = cluster.write(0, 1, 7).await?;
+        let leader = cluster.leader(0).await?;
+        let group = cluster.service(leader)?.group(cluster.births[0].history)?;
         let before = group.quorum_membership(TIMEOUT).await?;
         let route = before.root().route().clone();
         let position = before.barrier();
@@ -629,9 +630,9 @@ async fn native_unmanaged_replacement_preflight_reads_the_existing_roster() -> R
         let wrong_disk = RepairPlan {
             replacement: JoiningMember {
                 disk: DiskLineage::new([97; 16])?,
-                ..plan.replacement
+                ..plan.replacement.clone()
             },
-            ..plan
+            ..plan.clone()
         };
         ensure!(matches!(
             group
@@ -648,6 +649,79 @@ async fn native_unmanaged_replacement_preflight_reads_the_existing_roster() -> R
             after.configuration().voters == vec![1, 2, 3]
                 && after.configuration().learners.is_empty()
         );
+        drop(after);
+
+        let mut old_term = observed.clone();
+        old_term.barrier.term = Term::new(observed.barrier.term.get() - 1);
+        ensure!(matches!(
+            group.begin_unmanaged_repair(old_term, TIMEOUT).await,
+            Err(CellGroupControlError::Refused(
+                RuntimeError::StaleCompletion
+            ))
+        ));
+        let mut old_process = observed.clone();
+        old_process.standby.process = cluster.peers[0].process;
+        ensure!(matches!(
+            group.begin_unmanaged_repair(old_process, TIMEOUT).await,
+            Err(CellGroupControlError::Refused(
+                RuntimeError::StaleCompletion
+            ))
+        ));
+        let competing_plan = RepairPlan {
+            id: ProposalId::new([95; 16])?,
+            ..plan.clone()
+        };
+        let competing = group
+            .preflight_unmanaged_replacement(competing_plan.clone(), TIMEOUT)
+            .await?;
+        ensure!(competing.plan.expected_revision == observed.plan.expected_revision);
+        let admitted = group
+            .begin_unmanaged_repair(observed.clone(), TIMEOUT)
+            .await?;
+        let repair = admitted
+            .membership()
+            .repair_status()?
+            .context("learner repair")?;
+        ensure!(repair.plan == plan && repair.phase == RepairPhase::Seeding);
+        let started_at = repair.started_at;
+        ensure!(started_at == admitted.membership().revision());
+        ensure!(admitted.barrier().index >= started_at && started_at > revision);
+        ensure!(admitted.configuration().voters == vec![1, 2, 3]);
+        ensure!(admitted.configuration().learners == vec![4]);
+        drop(admitted);
+        ensure!(matches!(
+            group.begin_unmanaged_repair(competing, TIMEOUT).await,
+            Err(CellGroupControlError::Refused(
+                RuntimeError::StaleCompletion
+            ))
+        ));
+        let replayed = group.begin_unmanaged_repair(observed, TIMEOUT).await?;
+        ensure!(replayed.membership().repair_status()? == Some(repair));
+        drop(replayed);
+
+        ensure!(matches!(
+            group
+                .abort_unmanaged_repair(competing_plan, started_at, TIMEOUT)
+                .await,
+            Err(CellGroupControlError::Refused(_))
+        ));
+        let aborted = group
+            .abort_unmanaged_repair(plan.clone(), started_at, TIMEOUT)
+            .await?;
+        let proof = aborted
+            .membership()
+            .repair_status()?
+            .context("aborted repair")?;
+        ensure!(proof.plan == plan && proof.phase == RepairPhase::Aborted);
+        ensure!(proof.started_at == started_at && proof.changed_at > started_at);
+        ensure!(aborted.barrier().index >= proof.changed_at);
+        ensure!(aborted.configuration().voters == vec![1, 2, 3]);
+        ensure!(aborted.configuration().learners.is_empty());
+        drop(aborted);
+        let replayed = group
+            .abort_unmanaged_repair(plan, started_at, TIMEOUT)
+            .await?;
+        ensure!(replayed.membership().repair_status()? == Some(proof));
         ensure!(cluster.read(1, 0, &receipt).await?.result == 7i64.to_be_bytes());
         Ok(())
     }

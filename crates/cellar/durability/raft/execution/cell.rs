@@ -11,7 +11,9 @@ use crate::raft::cell_groups::{
     cell_image_history_digest, CellExecutionAuthority, CellReconciliationAuthority,
 };
 use crate::raft::completion::RuntimeError;
-use crate::raft::receipts::{BindingReservationDecision, BindingSettlementOutcome};
+use crate::raft::receipts::{
+    BindingReservationDecision, BindingSettlementOutcome, StagedInvocationExpiry,
+};
 use cellar_logic::cell_group::{CellVersion, MutationSequence};
 
 #[path = "cell_preparation.rs"]
@@ -26,7 +28,7 @@ pub(crate) use checkpoint::{CellCheckpointGrant, CellCheckpointPrepared};
 mod rpc;
 pub(crate) use rpc::{
     CellCheckpointRetired, CellCheckpointRetirement, CellRpcDispatch, CellRpcEnvironment,
-    CellRpcStart, CellRpcTurn,
+    CellRpcStart, CellRpcTurn, ReservedBinding,
 };
 
 /// A receipt proven against the exact committed cell image. This is not S3 coverage.
@@ -38,35 +40,98 @@ pub struct CellCommittedReceipt {
     pub witness: cellar_logic::cell_group::CommitWitness,
 }
 
-/// Target-owner admission for a receipt-free reservation mutation. The caller
-/// has verified the exact source decision while holding the target turn.
-#[derive(Clone, Copy)]
-pub(crate) struct BindingSettlement {
+/// Private admission for a receipt-free receipt transition at one cell owner.
+#[derive(Clone)]
+pub(crate) struct ReceiptSettlement {
     pub target_history: [u8; 32],
     pub target_term: Term,
-    pub source_claim: [u8; 32],
-    pub decision: BindingReservationDecision,
+    pub work: ReceiptSettlementWork,
+}
+
+#[derive(Clone)]
+pub(crate) enum ReceiptSettlementWork {
+    Binding {
+        source_claim: [u8; 32],
+        decision: BindingReservationDecision,
+    },
+    Invocation(StagedInvocationExpiry),
+}
+
+impl ReceiptSettlementWork {
+    fn observe(
+        &self,
+        connection: &rusqlite::Connection,
+        request: &CommandRequest,
+        limits: &ExecutionLimits,
+        cell_sequence: u64,
+    ) -> Result<Option<BindingSettlementOutcome>, ExecutionError> {
+        match self {
+            Self::Binding {
+                source_claim,
+                decision,
+            } => receipts::observe_binding_settlement(
+                connection,
+                request,
+                *source_claim,
+                *decision,
+                limits,
+                cell_sequence,
+            ),
+            Self::Invocation(staged) => staged.observe(connection),
+        }
+    }
+
+    fn apply(
+        &self,
+        connection: &rusqlite::Connection,
+        attempt: &CommandAttempt,
+        limits: &ExecutionLimits,
+    ) -> anyhow::Result<()> {
+        let now = attempt.inputs.now_unix_millis;
+        match self {
+            Self::Binding {
+                source_claim,
+                decision,
+            } => {
+                anyhow::ensure!(
+                    receipts::settle_binding_reservation(
+                        connection,
+                        &attempt.request,
+                        *source_claim,
+                        *decision,
+                        limits,
+                        now,
+                    )?,
+                    CommandFailure::CorruptState
+                );
+            }
+            Self::Invocation(staged) => {
+                anyhow::ensure!(staged.apply(connection, now)?, ExecutionError::Busy);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The exact result of an applied private mutation at Quorum. S3 callers must
 /// prove independent archive coverage before releasing this output.
-pub(crate) struct CellBindingSettlement {
+pub(crate) struct CellReceiptSettlement {
     pub replica: cellar_logic::consensus::ReplicaIdentity<cellar_logic::cell_group::GroupHistory>,
     pub observation: crate::raft::version::CellVersionObservation,
     pub outcome: BindingSettlementOutcome,
 }
 
-pub(crate) enum BindingSettlementCapture {
+pub(crate) enum ReceiptSettlementCapture {
     Captured(Box<CellPrivatePreparation>),
-    Observed(Box<CellBindingSettlement>),
+    Observed(Box<CellReceiptSettlement>),
 }
 
-pub(crate) enum BindingSettlementReconciliation {
-    Observed(Box<CellBindingSettlement>),
+pub(crate) enum ReceiptSettlementReconciliation {
+    Observed(Box<CellReceiptSettlement>),
     Excluded,
 }
 
-impl CellBindingSettlement {
+impl CellReceiptSettlement {
     fn new(authority: &CellExecutionAuthority, outcome: BindingSettlementOutcome) -> Self {
         Self {
             replica: authority.activation_fence().replica().clone(),
@@ -114,7 +179,7 @@ struct PendingCell {
     submitted: bool,
     rpc_step: Option<u64>,
     rpc_prior_steps: u64,
-    binding_settlement: Option<BindingSettlement>,
+    receipt_settlement: Option<ReceiptSettlement>,
 }
 
 struct StagePreparation {
@@ -527,11 +592,11 @@ impl CellPrivateExecutor {
     /// Capture the dedicated in-place proposal on the target writer. A
     /// terminal observation is handled on the private read path, without
     /// proposing an empty update or starting an ordinary command.
-    pub(crate) fn capture_binding_settlement(
+    pub(crate) fn capture_receipt_settlement(
         &mut self,
         attempt: CommandAttempt,
-        settlement: BindingSettlement,
-    ) -> Result<BindingSettlementCapture, ExecutionError> {
+        settlement: ReceiptSettlement,
+    ) -> Result<ReceiptSettlementCapture, ExecutionError> {
         self.check_stage_ready()?;
         let cell = self.authority.cell();
         if settlement.target_history != cell_image_history_digest(&cell.version.history) {
@@ -545,17 +610,15 @@ impl CellPrivateExecutor {
             .working
             .as_ref()
             .ok_or(ExecutionError::RebuildRequired)?;
-        if let Some(outcome) = receipts::observe_binding_settlement(
+        if let Some(outcome) = settlement.work.observe(
             working.database().framework(),
             &attempt.request,
-            settlement.source_claim,
-            settlement.decision,
             &limits,
             cell.version.sequence.get(),
         )? {
             self.authority.check().map_err(authority_failure)?;
-            return Ok(BindingSettlementCapture::Observed(Box::new(
-                CellBindingSettlement::new(&self.authority, outcome),
+            return Ok(ReceiptSettlementCapture::Observed(Box::new(
+                CellReceiptSettlement::new(&self.authority, outcome),
             )));
         }
         let preparation = self.begin_stage(None)?;
@@ -565,20 +628,12 @@ impl CellPrivateExecutor {
             .database_mut()
             .transaction(attempt.inputs, |transaction| {
                 let connection = transaction.framework()?;
-                let applied = receipts::settle_binding_reservation(
-                    &connection,
-                    &attempt.request,
-                    settlement.source_claim,
-                    settlement.decision,
-                    &limits,
-                    attempt.inputs.now_unix_millis,
-                )?;
-                anyhow::ensure!(applied, CommandFailure::CorruptState);
+                settlement.work.apply(&connection, &attempt, &limits)?;
                 command::check_capacity(limits, &connection)
             })
             .map_err(private_failure)?;
         self.capture_stage_input(attempt, preparation).map(|input| {
-            BindingSettlementCapture::Captured(Box::new(input.binding_settlement(settlement)))
+            ReceiptSettlementCapture::Captured(Box::new(input.receipt_settlement(settlement)))
         })
     }
 
@@ -625,7 +680,7 @@ impl CellPrivateExecutor {
         committed: &CellExecutionAuthority,
     ) -> Result<CellCommittedReceipt, ExecutionError> {
         let pending = self.exact_commit(committed)?;
-        if pending.binding_settlement.is_some() {
+        if pending.receipt_settlement.is_some() {
             return Err(ExecutionError::Invalid(
                 "binding settlement is not a command receipt",
             ));
@@ -680,43 +735,51 @@ impl CellPrivateExecutor {
         Ok(connection)
     }
 
-    pub(crate) fn finish_binding_for_cleanup(
+    pub(crate) fn finish_receipt_settlement(
         &mut self,
         committed: CellExecutionAuthority,
-    ) -> Result<(CellBindingSettlement, CellPrivateRetirement), ExecutionError> {
+    ) -> Result<(CellReceiptSettlement, CellPrivateRetirement), ExecutionError> {
         let pending = self.exact_commit(&committed)?;
-        let settlement = pending.binding_settlement.ok_or(ExecutionError::Invalid(
-            "binding settlement producer required",
-        ))?;
+        let settlement = pending
+            .receipt_settlement
+            .as_ref()
+            .ok_or(ExecutionError::Invalid(
+                "binding settlement producer required",
+            ))?;
         let cell = committed.cell();
-        let outcome = receipts::observe_binding_settlement(
-            self.frozen_connection()?,
-            &pending.request,
-            settlement.source_claim,
-            settlement.decision,
-            &self.options.limits,
-            cell.version.sequence.get(),
-        )?
-        .ok_or(ExecutionError::Invalid(
-            "committed binding settlement missing",
-        ))?;
-        if matches!(outcome, BindingSettlementOutcome::OriginalReceipt) {
+        let outcome = settlement
+            .work
+            .observe(
+                self.frozen_connection()?,
+                &pending.request,
+                &self.options.limits,
+                cell.version.sequence.get(),
+            )?
+            .ok_or(ExecutionError::Invalid(
+                "committed binding settlement missing",
+            ))?;
+        if matches!(
+            outcome,
+            BindingSettlementOutcome::OriginalReceipt | BindingSettlementOutcome::Expired
+        ) || (matches!(settlement.work, ReceiptSettlementWork::Invocation(_))
+            && outcome != BindingSettlementOutcome::Interrupted)
+        {
             return Err(ExecutionError::Invalid(
                 "binding settlement image contains a business receipt",
             ));
         }
         committed.check().map_err(authority_failure)?;
-        let proof = CellBindingSettlement::new(&committed, outcome);
+        let proof = CellReceiptSettlement::new(&committed, outcome);
         Ok((proof, self.defer_retirement()?))
     }
 
     /// Reconcile an admitted maintenance proposal by the exact reservation
     /// state. Only a newer applied barrier can exclude an absent transition.
-    pub(crate) fn reconcile_binding_for_cleanup(
+    pub(crate) fn reconcile_receipt_settlement(
         &mut self,
         proposal: ProposalId,
         authority: CellReconciliationAuthority,
-    ) -> Result<Option<(BindingSettlementReconciliation, CellPrivateRetirement)>, ExecutionError>
+    ) -> Result<Option<(ReceiptSettlementReconciliation, CellPrivateRetirement)>, ExecutionError>
     {
         let pending = self.pending.as_ref().ok_or(ExecutionError::Uncertain)?;
         if pending.prepared.proposal() != proposal
@@ -726,17 +789,18 @@ impl CellPrivateExecutor {
                 "binding settlement reconciliation identity",
             ));
         }
-        let settlement = pending.binding_settlement.ok_or(ExecutionError::Invalid(
-            "binding settlement producer required",
-        ))?;
+        let settlement = pending
+            .receipt_settlement
+            .as_ref()
+            .ok_or(ExecutionError::Invalid(
+                "binding settlement producer required",
+            ))?;
         authority.check().map_err(authority_failure)?;
         let cell = authority.cell();
         let inspect = |connection: &rusqlite::Connection| {
-            receipts::observe_binding_settlement(
+            settlement.work.observe(
                 connection,
                 &pending.request,
-                settlement.source_claim,
-                settlement.decision,
                 &self.options.limits,
                 cell.version.sequence.get(),
             )
@@ -759,7 +823,7 @@ impl CellPrivateExecutor {
         authority.check().map_err(authority_failure)?;
         let resolution = match observed {
             Some(outcome) => {
-                BindingSettlementReconciliation::Observed(Box::new(CellBindingSettlement {
+                ReceiptSettlementReconciliation::Observed(Box::new(CellReceiptSettlement {
                     replica: self.authority.activation_fence().replica().clone(),
                     observation: crate::raft::version::CellVersionObservation {
                         version: cell.version.clone(),
@@ -769,7 +833,7 @@ impl CellPrivateExecutor {
                 }))
             }
             None if authority.term() > self.authority.term() => {
-                BindingSettlementReconciliation::Excluded
+                ReceiptSettlementReconciliation::Excluded
             }
             None => return Ok(None),
         };
@@ -781,7 +845,7 @@ impl CellPrivateExecutor {
     pub(crate) fn prepared_final_version(&self) -> Option<CellVersion> {
         self.pending
             .as_ref()
-            .filter(|pending| pending.rpc_step.is_none() && pending.binding_settlement.is_none())
+            .filter(|pending| pending.rpc_step.is_none() && pending.receipt_settlement.is_none())
             .map(|pending| pending.result.clone())
     }
 
@@ -819,7 +883,7 @@ impl CellPrivateExecutor {
         authority: CellReconciliationAuthority,
     ) -> Result<Option<CellReconciliation>, ExecutionError> {
         let pending = self.pending.as_ref().ok_or(ExecutionError::Uncertain)?;
-        if pending.binding_settlement.is_some() {
+        if pending.receipt_settlement.is_some() {
             return Err(ExecutionError::Invalid(
                 "binding settlement requires its private observer",
             ));

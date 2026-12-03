@@ -7,10 +7,36 @@ use crate::raft::catalog::NodeView;
 use crate::raft::cell_groups::{CellGroupQuorumMembership, CellGroupRuntime};
 use crate::raft::group_host::{RouterRefreshClient, RouterRefreshKey};
 use crate::raft::member_state::{members, JoiningMember};
-use cellar_logic::consensus::{MemberId, NodeIdentity};
+use cellar_logic::consensus::{DiskLineage, EngineInstanceId, MemberId, NodeIdentity};
+use std::sync::Weak;
 
 type PhysicalRoute = GroupRoute<GroupHistory>;
 type PhysicalPeer = RaftPeer<GroupHistory>;
+
+pub(super) fn joined_physical_peer(
+    history: GroupHistory,
+    joined: &JoiningMember,
+    view: &NodeView,
+) -> Option<PhysicalPeer> {
+    let node = view.peer();
+    if view.cluster() != history.cluster || node.node != joined.node || node.disk != joined.disk {
+        return None;
+    }
+    Some(RaftPeer {
+        replica: ReplicaIdentity {
+            scope: history,
+            member: joined.member,
+            node: joined.node,
+            disk: joined.disk,
+            process: node.process,
+        },
+        label: node.label.clone(),
+        server_name: node.server_name.clone(),
+        control_address: node.control_address,
+        data_address: node.data_address,
+        query_address: node.query_address,
+    })
+}
 
 fn endpoint_request(
     registry: &Registry,
@@ -78,12 +104,139 @@ pub(super) fn permitted(
     Ok(())
 }
 
+/// The exact routing and standby observations stamped on one local proposal.
+#[derive(Clone, Debug)]
+pub(crate) struct UnmanagedStandby {
+    pub(crate) history: GroupHistory,
+    pub(crate) identity: NodeIdentity,
+    pub(crate) engine: EngineInstanceId,
+    pub(crate) revision: u64,
+    route: Weak<PhysicalRoute>,
+    local_engine: EngineInstanceId,
+}
+
+fn unmanaged_replacement_view<'a>(
+    registry: &'a Registry,
+    route: &PhysicalRoute,
+    engine: EngineInstanceId,
+    node: NodeId,
+    disk: DiskLineage,
+) -> Result<&'a NodeView, RuntimeError> {
+    if route
+        .peers
+        .iter()
+        .any(|peer| peer.replica.node == node || peer.replica.disk == disk)
+    {
+        return Err(RuntimeError::Invalid(
+            "replacement reuses a roster node or disk".into(),
+        ));
+    }
+    let standby = registry
+        .node_views
+        .get(&node)
+        .ok_or(RuntimeError::NotReady)?;
+    if standby.cluster() != route.scope.cluster
+        || standby.peer().node != node
+        || standby.peer().disk != disk
+    {
+        return Err(RuntimeError::Invalid(
+            "unmanaged replacement standby identity".into(),
+        ));
+    }
+    if route
+        .peers
+        .iter()
+        .any(|peer| peer.replica.process == standby.peer().process)
+    {
+        return Err(RuntimeError::Invalid(
+            "replacement reuses a roster process".into(),
+        ));
+    }
+    if standby.storage_instance() == engine
+        || route.peers.iter().any(|peer| {
+            registry
+                .node_views
+                .get(&peer.replica.node)
+                .is_some_and(|view| {
+                    view.cluster() == route.scope.cluster
+                        && view.storage_instance() == standby.storage_instance()
+                })
+        })
+    {
+        return Err(RuntimeError::Invalid(
+            "replacement reuses a roster engine".into(),
+        ));
+    }
+    Ok(standby)
+}
+
 impl RaftTransport {
     pub(crate) fn unmanaged_replacement_endpoints(
         &self,
         observed: &CellGroupQuorumMembership,
         replacement: &JoiningMember,
-    ) -> Result<(Arc<PhysicalRoute>, NodeView), RuntimeError> {
+    ) -> Result<(Arc<PhysicalRoute>, UnmanagedStandby), RuntimeError> {
+        self.with_unmanaged_repair(None, |registry| {
+            let route = registry
+                .physical_groups
+                .get(&observed.replica().scope)
+                .ok_or(RuntimeError::NotReady)?;
+            let roster = members(observed.configuration());
+            if route.schema_digest != observed.root().route().schema_digest
+                || route.peers.len() != roster.len()
+                || route.peers.iter().any(|peer| {
+                    !roster.contains(&peer.replica.member.get())
+                        || !observed.membership().permits_group(&peer.replica)
+                })
+                || !route
+                    .peers
+                    .iter()
+                    .any(|peer| &peer.replica == observed.replica())
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
+            let local_engine = observed.engine();
+            let standby = unmanaged_replacement_view(
+                registry,
+                route,
+                local_engine,
+                replacement.node,
+                replacement.disk,
+            )?;
+            Ok((
+                route.clone(),
+                UnmanagedStandby {
+                    history: route.scope,
+                    identity: NodeIdentity {
+                        node: standby.peer().node,
+                        disk: standby.peer().disk,
+                        process: standby.peer().process,
+                    },
+                    engine: standby.storage_instance(),
+                    revision: standby.revision(),
+                    // A queued change must not retain a superseded peer roster.
+                    route: Arc::downgrade(route),
+                    local_engine,
+                },
+            ))
+        })
+    }
+
+    /// Keep a checked standby view from changing until the owner appends. The
+    /// callback must stay synchronous and must not call back into transport.
+    pub(crate) fn with_unmanaged_repair_append<T>(
+        &self,
+        expected: Option<&UnmanagedStandby>,
+        append: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        self.with_unmanaged_repair(expected, |_| append())
+    }
+
+    fn with_unmanaged_repair<T>(
+        &self,
+        expected: Option<&UnmanagedStandby>,
+        operation: impl FnOnce(&Registry) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
         let state = &self.handle.0;
         let registry = state.registry.lock().map_err(|_| RuntimeError::Closed)?;
         state.admit(&registry).map_err(|_| RuntimeError::Closed)?;
@@ -92,66 +245,27 @@ impl RaftTransport {
                 "unmanaged replacement transport".into(),
             ));
         }
-        let scope = observed.replica().scope;
-        let route = registry
-            .physical_groups
-            .get(&scope)
-            .ok_or(RuntimeError::NotReady)?;
-        let roster = members(observed.configuration());
-        if route.schema_digest != observed.root().route().schema_digest
-            || route.peers.len() != roster.len()
-            || route.peers.iter().any(|peer| {
-                !roster.contains(&peer.replica.member.get())
-                    || !observed.membership().permits_group(&peer.replica)
-            })
-            || !route
-                .peers
-                .iter()
-                .any(|peer| &peer.replica == observed.replica())
-        {
-            return Err(RuntimeError::StaleCompletion);
+        if let Some(expected) = expected {
+            let route = registry
+                .physical_groups
+                .get(&expected.history)
+                .filter(|route| std::ptr::eq(Arc::as_ptr(*route), expected.route.as_ptr()))
+                .ok_or(RuntimeError::StaleCompletion)?;
+            let standby = unmanaged_replacement_view(
+                &registry,
+                route,
+                expected.local_engine,
+                expected.identity.node,
+                expected.identity.disk,
+            )?;
+            if standby.peer().process != expected.identity.process
+                || standby.storage_instance() != expected.engine
+                || standby.revision() != expected.revision
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
         }
-        if route.peers.iter().any(|peer| {
-            peer.replica.node == replacement.node || peer.replica.disk == replacement.disk
-        }) {
-            return Err(RuntimeError::Invalid(
-                "replacement reuses a roster node or disk".into(),
-            ));
-        }
-        let standby = registry
-            .node_views
-            .get(&replacement.node)
-            .ok_or(RuntimeError::NotReady)?;
-        if standby.cluster() != scope.cluster || standby.peer().disk != replacement.disk {
-            return Err(RuntimeError::Invalid(
-                "unmanaged replacement standby identity".into(),
-            ));
-        }
-        if route
-            .peers
-            .iter()
-            .any(|peer| peer.replica.process == standby.peer().process)
-        {
-            return Err(RuntimeError::Invalid(
-                "replacement reuses a roster process".into(),
-            ));
-        }
-        if standby.storage_instance() == observed.engine()
-            || route.peers.iter().any(|peer| {
-                registry
-                    .node_views
-                    .get(&peer.replica.node)
-                    .is_some_and(|view| {
-                        view.cluster() == scope.cluster
-                            && view.storage_instance() == standby.storage_instance()
-                    })
-            })
-        {
-            return Err(RuntimeError::Invalid(
-                "replacement reuses a roster engine".into(),
-            ));
-        }
-        Ok((route.clone(), standby.clone()))
+        operation(&registry)
     }
 
     pub(crate) fn uses_shared_runtime(&self, runtime: &CellGroupRuntime) -> bool {
@@ -504,10 +618,10 @@ impl RaftTransport {
         Ok((route, owner))
     }
 
-    /// Refresh only advisory managed peer routes. Committed membership supplies
-    /// member/disk bindings; a current rooted node view supplies the endpoint.
-    /// Missing discovery keeps known voters usable and never removes Raft debt.
-    pub(crate) fn reconcile_managed_physical(
+    /// Rebuild advisory peer routes from committed membership. The roster
+    /// supplies member and disk bindings, and accepted node views supply their
+    /// current endpoints. Managed groups also require the rooted fleet cut.
+    pub(crate) fn reconcile_physical_roster(
         &self,
         history: &GroupHistory,
     ) -> Result<(), TransportError> {
@@ -545,9 +659,16 @@ impl RaftTransport {
             let cache = group
                 .read()
                 .map_err(|e| TransportError::Runtime(e.into()))?;
-            let Some(fleet) = cache.membership.fleet_status() else {
+            let fleet = cache.membership.fleet_status();
+            if fleet.is_none()
+                && cache
+                    .membership
+                    .repair_status()
+                    .map_err(|error| TransportError::Runtime(error.into()))?
+                    .is_none()
+            {
                 return Ok(());
-            };
+            }
             let current = crate::raft::member_state::members(&cache.conf_state);
             if !has_isolated_peer
                 && current.len() == old.peers.len()
@@ -573,7 +694,7 @@ impl RaftTransport {
                     Ok((member, joined.map(|(binding, _)| binding)))
                 })
                 .collect::<Result<Vec<_>, TransportError>>()?;
-            (fleet.binding, members)
+            (fleet.map(|fleet| fleet.binding), members)
         };
         let peers = {
             let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
@@ -585,17 +706,18 @@ impl RaftTransport {
             {
                 return Err(TransportError::StalePeer);
             }
-            // An advisory view by itself cannot expand a managed route. Until
-            // trust arrives, leave existing routing permissions unchanged.
-            let Some(trust) = &registry.fleet_trust else {
-                return Ok(());
+            let trust = match (&binding, &registry.fleet_trust) {
+                (Some(binding), Some(trust))
+                    if trust.fleet() == binding.fleet()
+                        && trust.catalog() == binding.catalog()
+                        && trust.cluster() == history.cluster =>
+                {
+                    Some(trust)
+                }
+                (Some(_), None) => return Ok(()),
+                (None, None) => None,
+                _ => return Err(TransportError::Refused),
             };
-            if trust.fleet() != binding.fleet()
-                || trust.catalog() != binding.catalog()
-                || trust.cluster() != history.cluster
-            {
-                return Err(TransportError::Refused);
-            }
             let mut peers = Vec::with_capacity(members.len());
             for (member, joined) in members {
                 let prior = old.peers.iter().find(|peer| peer.replica.member == member);
@@ -603,24 +725,13 @@ impl RaftTransport {
                     let Some(view) = registry.node_views.get(&joined.node) else {
                         continue;
                     };
-                    let node = view.peer();
-                    if node.disk != joined.disk || registry.check_node_view(node).is_err() {
+                    if registry.check_node_view(view.peer()).is_err() {
                         continue;
                     }
-                    RaftPeer {
-                        replica: ReplicaIdentity {
-                            scope: *history,
-                            member,
-                            node: node.node,
-                            disk: node.disk,
-                            process: node.process,
-                        },
-                        label: node.label.clone(),
-                        server_name: node.server_name.clone(),
-                        control_address: node.control_address,
-                        data_address: node.data_address,
-                        query_address: node.query_address,
-                    }
+                    let Some(peer) = joined_physical_peer(*history, &joined, view) else {
+                        continue;
+                    };
+                    peer
                 } else {
                     // Initial member identities come from the authorized birth
                     // route, never from guessing an ID from node discovery.
@@ -635,7 +746,7 @@ impl RaftTransport {
                 // its durable membership and seed-owner/resource debt intact.
                 if peer.replica.node != group.identity().node
                     && trust
-                        .node(peer.replica.node)
+                        .and_then(|trust| trust.node(peer.replica.node))
                         .is_some_and(|node| node.is_isolated())
                 {
                     continue;
@@ -716,7 +827,7 @@ impl RaftTransport {
         let state = &self.handle.0;
         let runtime = state.runtime.shared()?;
         if message.get_msg_type() == MessageType::MsgSnapshot {
-            self.reconcile_managed_physical(history)?;
+            self.reconcile_physical_roster(history)?;
             return self.submit_group_checkpoint(history, message, source);
         }
         let lane = frame::classify(&message)?;
@@ -749,7 +860,7 @@ impl RaftTransport {
                 // Only a missing route needs discovery on ordinary traffic.
                 // Retry once, before allocating/charging a serialized frame.
                 drop(registry);
-                self.reconcile_managed_physical(history)?;
+                self.reconcile_physical_roster(history)?;
                 return self.submit_physical_inner(history, message, false, source);
             }
             None => return Err(TransportError::StalePeer),

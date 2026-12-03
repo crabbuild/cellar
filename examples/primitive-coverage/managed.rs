@@ -6,7 +6,7 @@
 //! group. Every voter then starts both first groups and grants its peers their
 //! namespace origins.
 use crate::configuration::{
-    id, limits, Admin, Config, FLEET, INITIAL_VOTERS, PROVISIONING, STARTUP, TIMEOUT,
+    id, limits, Admin, Config, Namespace, FLEET, INITIAL_VOTERS, PROVISIONING, STARTUP, TIMEOUT,
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
@@ -345,15 +345,30 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
     // Origin grants are host policy, independent of group membership. The
     // standby must install them on each boot so the surviving voters can
     // forward ordinary binding calls if it becomes their new leader.
-    let cluster = crate::configuration::cluster()?;
     let revision = config.fleet(domain)?.read(TIMEOUT).await?.revision();
     for peer in (0..INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
-        let node = config.node(peer)?;
-        inspect(service, node, revision).await?;
-        for &namespace in config.target.namespaces() {
-            service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
-            service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
-        }
+        grant_origins(
+            service,
+            config.node(peer)?,
+            revision,
+            config.target.namespaces(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn grant_origins(
+    service: &RaftCells,
+    node: NodeId,
+    revision: u64,
+    namespaces: &[Namespace],
+) -> Result<()> {
+    inspect(service, node, revision).await?;
+    let cluster = crate::configuration::cluster()?;
+    for &namespace in namespaces {
+        service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
+        service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
     }
     Ok(())
 }
