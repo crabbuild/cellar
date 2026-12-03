@@ -32,6 +32,7 @@ ENGINE_SOCKET = "/var/run/docker.sock"
 OWNER_LABEL = "cellar.execution.owner"
 LISTENER = ("nc", "-lk", "-p", "8080", "-e", "/bin/sh", "/workspace/container-port-http")
 RELAY = ("/bin/busybox", "nc", "127.0.0.1", "8080")
+TCP_RELAY = ("/bin/busybox", "nc", "-v", "127.0.0.1", "8080")
 SOCKET_STATE = "/sdk/p0/container-port-socket-state"
 PROVIDER_LEASE_SECONDS = 90
 CONTROLLER_PORT = 7801
@@ -267,7 +268,7 @@ class PortLab(Docker):
         require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
         output = self.lab.docker("top", resource, "-eo", "pid,args", timeout=timeout)
         relays = []
-        for pid in sorted(matching_pids(output, RELAY)):
+        for pid in sorted(matching_pids(output, RELAY, TCP_RELAY)):
             path = f"/proc/{pid}/stat"
             stat = self.lab.run(f"if test -e {path}; then cat {path} || test ! -e {path}; fi",
                                 timeout=timeout).strip()
@@ -332,11 +333,11 @@ class PortLab(Docker):
         return report
 
 
-def matching_pids(output, command):
+def matching_pids(output, *commands):
     pids = []
     for row in output.splitlines()[1:]:
         fields = row.split()
-        if fields and tuple(fields[1:]) == command and fields[0].isdecimal() and int(fields[0]) > 0:
+        if fields and tuple(fields[1:]) in commands and fields[0].isdecimal() and int(fields[0]) > 0:
             pids.append(int(fields[0]))
     return pids
 

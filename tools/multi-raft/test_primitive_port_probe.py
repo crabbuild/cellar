@@ -925,6 +925,31 @@ class FakeInvocationRelayLab(FakeLeasedLab):
 
 
 class InvocationRelayTests(unittest.TestCase):
+    def test_counts_both_relay_commands_with_their_physical_start_times(self):
+        lab = probe.PortLab.__new__(probe.PortLab)
+        lab.lab = Mock()
+        lab.lab.docker.return_value = "\n".join([
+            "PID COMMAND",
+            "61 /bin/busybox nc 127.0.0.1 8080",
+            "70 /bin/busybox nc -v 127.0.0.1 8081",
+            "60 /bin/busybox nc -v 127.0.0.1 8080",
+            "71 /bin/busybox nc 127.0.0.1 8080 -w 5",
+        ])
+        def read_stat(command, *, timeout):
+            pid = int(command.split()[3].split("/")[2])
+            ticks = {60: 400, 61: 401}[pid]
+            return f"{pid} (busybox relay) S " + "0 " * 18 + f"{ticks} 0"
+
+        lab.lab.run.side_effect = read_stat
+        self.assertEqual(lab.relays("a" * 64, 3), [
+            {"pid": 60, "start_ticks": 400},
+            {"pid": 61, "start_ticks": 401},
+        ])
+        self.assertEqual(
+            [call.args[0].split()[3].removesuffix(";") for call in lab.lab.run.call_args_list],
+            ["/proc/60/stat", "/proc/61/stat"],
+        )
+
     def test_pending_relay_cut_preserves_an_early_public_refusal(self):
         pending = Future()
         pending.set_result((504, {"failure": "DeadlineExceeded", "ambiguous": True}))

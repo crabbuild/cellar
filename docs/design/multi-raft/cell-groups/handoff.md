@@ -696,6 +696,11 @@ the original pending intent through SIGKILL and successor election in
 both selected configurations without removing the original resource.
 The first three invocation-relay and outbound cases failed. The
 extent/S3 reports for those two cases were missing when the runner exited.
+The invocation-relay observer only counted the WebSocket relay's
+`nc` command line. The invocation TCP relay uses `nc -v` to report its
+connection acknowledgement. The observer now verifies the exact command
+line and start time for either process. A synthetic Engine process table
+reproduced the missing TCP relay and passed with the corrected observer.
 In the Destroy run, the successor reached its first failed maintenance
 attempt about 60 seconds after the held voter's refusal. The fixture now uses a
 two-second inspection interval so the successor can retry during the original
