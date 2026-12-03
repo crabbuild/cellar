@@ -67,6 +67,8 @@ pub(crate) struct Signals {
     pub(crate) stream_compensations: AtomicUsize,
     pub(crate) bad_delay_calls: AtomicUsize,
     pub(crate) utf16_steps: Mutex<Vec<(Vec<u16>, String)>>,
+    pub(crate) absolute_sleep_deadline: std::sync::atomic::AtomicI64,
+    pub(crate) absolute_sleep_sample: std::sync::atomic::AtomicI64,
 }
 
 async fn reconcile_compensation(context: &Context, key: &str) -> Result<bool> {

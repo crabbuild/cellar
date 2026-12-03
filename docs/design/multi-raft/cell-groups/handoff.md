@@ -925,6 +925,12 @@ and repeat both RustFS startup paths within their original deadlines.
    and exercise a supported deployment transition with the same durable work
    and stale-executor checks. Include undeploy/redeploy with pending queue,
    stream and cleanup obligations when qualifying the deployment contract.
+   Absolute sleep now checks its configured horizon only on first admission.
+   A focused replay probe reproduced the old refusal after a clock rewind and
+   verified that a pending step keeps its original deadline. A new sleep
+   beyond the limit still refuses. Run the RF3 successor clock drill on both
+   image modes and with RustFS, then extend case 30 to retries and independent
+   Docker voters.
 5. Prove public recovery of an older payload cut (cases 8, 25 and 27).
    The filesystem fixture at `0dbd70d78` restored file and business bytes
    from the older archive in both native image modes under the two-receipt

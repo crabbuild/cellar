@@ -664,7 +664,6 @@ impl Step {
                 timestamp_ms.is_finite() && timestamp_ms < i64::MAX as f64,
                 "WORKFLOW_ERROR: invalid sleepUntil timestamp"
             );
-            check_horizon((timestamp_ms - now() as f64).max(0.0), "sleepUntil")?;
             Ok((timestamp_ms, true))
         })();
         self.sleep_deadline(name, checked)
@@ -690,18 +689,28 @@ impl Step {
                     return Ok(StepResult::Value(StructuredValue::undefined()));
                 }
                 if shared.rollback_mode { return Err(StepFailure::non_retryable("Workflow is rolling back").into()); }
+                let sampled = now();
                 let (at, ordinal) = match &record {
                     Some(record) => (number(record, "deadline")?, number(record, "ordinal")?),
                     None => {
-                        let at = if absolute { deadline } else { now() as f64 + deadline };
-                        ensure!(!absolute || at >= now() as f64, "WORKFLOW_ERROR: sleepUntil needs a future timestamp");
+                        let at = if absolute {
+                            // Later owners resume the journaled deadline even
+                            // if their wall clock makes it fall outside the
+                            // horizon for new sleeps.
+                            let remaining = deadline - sampled as f64;
+                            ensure!(remaining >= 0.0, "WORKFLOW_ERROR: sleepUntil needs a future timestamp");
+                            check_horizon_at(remaining, "sleepUntil", sampled)?;
+                            deadline
+                        } else {
+                            sampled as f64 + deadline
+                        };
                         shared.put(&key, &data(json!({
                             "kind": "sleep", "status": "sleeping", "deadline": at, "ordinal": ordinal,
                         }))?)?;
                         (at, ordinal as f64)
                     }
                 };
-                if at <= now() as f64 {
+                if at <= sampled as f64 {
                     shared.put(&key, &data(json!({
                         "kind": "sleep", "status": "completed", "ordinal": ordinal,
                     }))?)?;

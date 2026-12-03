@@ -143,6 +143,14 @@ step replay reuses its durable result. External effects still require their own
 idempotency or provider fence; a Workflow generation alone cannot stop an old
 physical host or make an external effect exactly once.
 
+`sleep_until` checks the future timestamp and configured horizon when the step
+first records its deadline. A successor uses that deadline on replay, even
+when its earlier wall clock would refuse a new sleep for the same timestamp.
+The shared-group clock drill transfers leadership, rewinds only the successor
+and wakes the pending step through the public Workflow binding. It checks the
+committed waiting state before restoring the clock and observing one completion
+without further client traffic.
+
 ## Qualification and remaining gates
 
 Implementation and test sources alone establish no passing qualification. The

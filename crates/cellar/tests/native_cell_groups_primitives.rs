@@ -1572,6 +1572,17 @@ async fn rustfs_workflow_status_reads_progress_during_checkpoints_and_restart() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow_absolute_sleep_resumes_after_wall_clock_rewind() -> Result<()> {
+    workflows::absolute_sleep_replay(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the owned RustFS qualification backend"]
+async fn rustfs_workflow_absolute_sleep_resumes_after_wall_clock_rewind() -> Result<()> {
+    workflows::absolute_sleep_replay(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_alarm_failures_persist_backoff_and_rollback() -> Result<()> {
     alarms::qualify_failures(false, false).await
 }

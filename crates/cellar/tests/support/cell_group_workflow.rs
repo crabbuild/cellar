@@ -11,6 +11,8 @@ use cellar_native::clone::StructuredValue;
 mod lifecycle;
 pub use lifecycle::qualify as lifecycle;
 pub use lifecycle::qualify_removed_lookup as removed_lookup;
+#[path = "cell_group_workflow_clock.rs"]
+mod clock;
 #[path = "cell_group_workflow_compensation.rs"]
 mod compensation;
 #[path = "cell_group_workflow_deletion.rs"]
@@ -150,9 +152,10 @@ async fn worker(
     contract::worker(context, invocation, signals).await
 }
 
-async fn stream_version(
+async fn instance_version(
     cluster: &ManagedCluster,
     group: GroupHistory,
+    id: &str,
     invocation: u8,
 ) -> Result<CellVersion> {
     let leader = managed_fixture::leader(&cluster.hosts, group).await?;
@@ -163,15 +166,14 @@ async fn stream_version(
             CellId::new(cellar::engine_api::workflow_cell_scope(
                 contract::SCRIPT,
                 "orders",
-                "stream",
+                id,
             ))?,
             QueryOptions::default(),
         )
         .await?
-        .context("Workflow stream history")?;
+        .context("Workflow instance history")?;
     let cell = cluster.hosts[leader].cell(history)?;
-    // This existing read-only observation also carries the exact logical cell
-    // version. Check that downloading chunks does not append command receipts.
+    // The read-only observation carries the exact logical cell version.
     Ok(cell
         .query(
             ProposalId::new([invocation; 16])?,
@@ -246,6 +248,9 @@ async fn workflow(
 ) -> Result<StructuredValue> {
     if event.instance_id == "lifecycle" {
         return lifecycle::workflow(ctx, steps, signals).await;
+    }
+    if event.instance_id == clock::INSTANCE {
+        return clock::workflow(steps, signals).await;
     }
     if let Some(schedule) = event.schedule {
         let scheduled = signals.clone();
@@ -440,6 +445,7 @@ enum Scenario {
     Stream,
     Scheduled,
     Status,
+    Clock,
     Deletion,
     Compensation(compensation::Cut),
 }
@@ -509,6 +515,15 @@ pub async fn status_progress(real: bool) -> Result<()> {
         Box::pin(case(real, false, extents, Scenario::Status))
             .await
             .with_context(|| format!("Workflow status progress RustFS={real} extents={extents}"))?;
+    }
+    Ok(())
+}
+
+pub async fn absolute_sleep_replay(real: bool) -> Result<()> {
+    for extents in [false, true] {
+        Box::pin(case(real, false, extents, Scenario::Clock))
+            .await
+            .with_context(|| format!("Workflow absolute sleep RustFS={real} extents={extents}"))?;
     }
     Ok(())
 }
@@ -598,6 +613,8 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     }
                 } else if matches!(scenario, Scenario::Status) {
                     "workflow-status-progress"
+                } else if matches!(scenario, Scenario::Clock) {
+                    "workflow-absolute-sleep"
                 } else if let Scenario::Compensation(cut) = scenario {
                     match cut {
                         compensation::Cut::RetainedRestart => "workflow-compensation",
@@ -668,6 +685,18 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
     fixture.cell_limits.workflow.max_stream_bytes = 3 * 1024 * 1024;
+    let clock = if matches!(scenario, Scenario::Clock) {
+        let clock = fixture.domain.run(async { clock::Clock::new() }).await?;
+        for (index, id) in [4, 5, 6].into_iter().enumerate() {
+            fixture
+                .wall_clocks
+                .insert(NodeId::new([id; 16])?, clock.sampler(index));
+        }
+        fixture.cell_limits.workflow.max_sleep_ms = Some(clock::HORIZON_MS as u64);
+        Some(clock)
+    } else {
+        None
+    };
     fixture.effects = Some(RaftEffectOptions {
         callback_timeout_ms: CALLBACK_TIMEOUT_MS,
         ..Default::default()
@@ -705,6 +734,11 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
             managed_fixture::leader(&cluster.hosts, group)
                 .await
                 .context("Workflow initial quorum leader")?;
+            if let Some(clock) = &clock {
+                let result = clock::exercise(&cluster, group, &signals, clock).await;
+                clock.restore();
+                return result;
+            }
             if scheduled {
                 scheduled_case(&mut cluster, &signals).await?;
                 return Ok(());
@@ -751,13 +785,13 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 state(&cluster, "stream", "waiting")
                     .await
                     .context("observe the first stream checkpoint sequence")?;
-                let before = stream_version(&cluster, group, 96).await?;
+                let before = instance_version(&cluster, group, "stream", 96).await?;
                 ensure!(
                     call(&cluster, "read-stream", "stream").await? == json!(2 * 1024 * 1024 + 17)
                 );
                 source_download(&cluster).await?;
                 ensure!(
-                    stream_version(&cluster, group, 97).await? == before,
+                    instance_version(&cluster, group, "stream", 97).await? == before,
                     "resource reads changed the Workflow target version"
                 );
                 if matches!(scenario, Scenario::Status) {
@@ -939,12 +973,12 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
             call(&cluster, "create", "stream").await?;
             eprintln!("WORKFLOW_PHASE stream-capture");
             state(&cluster, "stream", "waiting").await?;
-            let before = stream_version(&cluster, group, 96).await?;
+            let before = instance_version(&cluster, group, "stream", 96).await?;
             ensure!(call(&cluster, "read-stream", "stream").await? == json!(2 * 1024 * 1024 + 17));
             source_download(&cluster).await?;
             eprintln!("WORKFLOW_PHASE stream-source-read");
             ensure!(
-                stream_version(&cluster, group, 97).await? == before,
+                instance_version(&cluster, group, "stream", 97).await? == before,
                 "Workflow chunk reads mutated the target journal"
             );
             call(&cluster, "event", "stream").await?;

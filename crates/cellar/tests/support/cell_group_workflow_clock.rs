@@ -1,0 +1,169 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Replay a committed absolute sleep on a successor with an earlier wall clock.
+
+use super::*;
+use std::{sync::atomic::AtomicI64, time::Instant};
+
+pub(super) const INSTANCE: &str = "absolute-sleep";
+pub(super) const HORIZON_MS: i64 = 15_000;
+const MAX_REWIND_MS: i64 = 5_500;
+const VOTER_CLOCK_PERIOD_MS: i64 = 10;
+
+pub(super) struct Clock {
+    wall_ms: i64,
+    started: Instant,
+    offsets_ms: [AtomicI64; 3],
+}
+
+impl Clock {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            wall_ms: cellar::asyncrt::wall_ms(),
+            started: cellar::asyncrt::instant(),
+            offsets_ms: std::array::from_fn(|_| AtomicI64::new(0)),
+        })
+    }
+
+    pub(super) fn sampler(self: &Arc<Self>, voter: usize) -> Arc<cellar::asyncrt::WallClock> {
+        let clock = self.clone();
+        Arc::new(move || clock.now(voter))
+    }
+
+    fn now(&self, voter: usize) -> i64 {
+        let wall = self.wall_ms
+            + self.started.elapsed().as_millis() as i64
+            + self.offsets_ms[voter].load(Ordering::SeqCst);
+        wall - wall.rem_euclid(VOTER_CLOCK_PERIOD_MS) + voter as i64
+    }
+
+    fn rewind_to(&self, voter: usize, wall_ms: i64) -> Result<()> {
+        let rewind = self.now(voter) - wall_ms;
+        ensure!(
+            (1..=MAX_REWIND_MS).contains(&rewind),
+            "Workflow clock cut needs a {rewind} ms rewind"
+        );
+        self.offsets_ms[voter].store(-rewind, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(super) fn restore(&self) {
+        for offset in &self.offsets_ms {
+            offset.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(super) async fn workflow(
+    steps: Step,
+    signals: Arc<contract::Signals>,
+) -> Result<StructuredValue> {
+    let sample = cellar::asyncrt::wall_ms();
+    let candidate = sample + HORIZON_MS - 50;
+    let deadline = match signals.absolute_sleep_deadline.compare_exchange(
+        0,
+        candidate,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        Ok(_) => candidate,
+        Err(retained) => retained,
+    };
+    signals
+        .absolute_sleep_sample
+        .store(sample, Ordering::SeqCst);
+    steps.sleep_until("wake", deadline as f64).await?;
+    steps
+        .run("after-wake", move |_| async move {
+            signals.first.fetch_add(1, Ordering::SeqCst);
+            StructuredValue::from_json(json!(deadline))
+        })
+        .await
+}
+
+pub(super) async fn exercise(
+    cluster: &ManagedCluster,
+    group: GroupHistory,
+    signals: &contract::Signals,
+    clock: &Clock,
+) -> Result<()> {
+    call(cluster, "create", INSTANCE).await?;
+    state(cluster, INSTANCE, "waiting").await?;
+    let original = managed_fixture::leader(&cluster.hosts, group).await?;
+    let deadline = signals.absolute_sleep_deadline.load(Ordering::SeqCst);
+    let initial_sample = signals.absolute_sleep_sample.load(Ordering::SeqCst);
+    ensure!(
+        deadline > clock.now(original),
+        "the initial sleep was not pending"
+    );
+    ensure!(initial_sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == original as i64);
+    let successor = (original + 1) % cluster.hosts.len();
+    let sender = cluster.hosts[original].group(group)?;
+    let receiver = cluster.hosts[successor].group(group)?;
+    let target = MemberId::new(successor as u64 + 1)?;
+    let before_transfer = sender.replication_status(TIMEOUT).await?;
+    sender
+        .transfer_leadership(
+            LeadershipTransfer {
+                target,
+                expected_term: before_transfer.term,
+                expected_revision: before_transfer.membership_revision,
+            },
+            TIMEOUT,
+        )
+        .await?;
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            let status = receiver.status().await?;
+            if status.ready
+                && status.leader == Some(target.get())
+                && status.term > before_transfer.term
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("elect the successor while the Workflow sleep is pending")??;
+    let before_wake = instance_version(cluster, group, INSTANCE, 190).await?;
+
+    // Sending an unrelated event makes the new leader replay the pending sleep
+    // before its due time. The retained alarm must still use the original cut.
+    clock.rewind_to(successor, deadline - HORIZON_MS - 2_000)?;
+    call_at(cluster, successor, "event", INSTANCE).await?;
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            let current = instance_version(cluster, group, INSTANCE, 191).await?;
+            ensure!(current.history == before_wake.history);
+            // The event and the alarm that restores the wake each mutate the cell.
+            if current.sequence.get() >= before_wake.sequence.get() + 2 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("commit the successor's replay of the pending sleep")??;
+    let replay_sample = signals.absolute_sleep_sample.load(Ordering::SeqCst);
+    ensure!(replay_sample.rem_euclid(VOTER_CLOCK_PERIOD_MS) == successor as i64);
+    ensure!(
+        deadline - replay_sample > HORIZON_MS,
+        "replay did not observe the rewind beyond the new sleep horizon"
+    );
+    let status = call_at(cluster, successor, "status", INSTANCE).await?;
+    ensure!(status["state"] == "waiting", "replayed Workflow: {status}");
+    ensure!(signals.first.load(Ordering::SeqCst) == 0);
+
+    clock.restore();
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        while signals.first.load(Ordering::SeqCst) == 0 {
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("rediscover the original sleep without client traffic")?;
+    state(cluster, INSTANCE, "complete").await?;
+    ensure!(signals.first.load(Ordering::SeqCst) == 1);
+    Ok(())
+}
