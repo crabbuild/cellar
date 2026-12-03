@@ -124,6 +124,7 @@ pub(crate) async fn invoke(
             && storage.get_json(VALUE)? == Some(json!(0))
     );
     storage.put_json(VALUE, &json!(1))?;
+
     const PAGE_BYTES: u64 = 4096;
     let remaining = BINDING_IMAGE_BYTES
         .checked_sub(storage.sql_database_size()?)

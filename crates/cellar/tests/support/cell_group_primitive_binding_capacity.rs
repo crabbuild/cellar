@@ -21,6 +21,7 @@ const FOLLOWER: usize = 1;
 const OWNER: usize = 2;
 const COMMAND: Duration = Duration::from_secs(5);
 const RECOVERY: Duration = Duration::from_secs(60);
+
 // The reservation command and unfinished child add two actual rows. The
 // unfinished child charges the twelfth slot until its in-place retirement.
 const SEEDS: u64 = 9;

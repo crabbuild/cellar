@@ -123,10 +123,17 @@ source revisions.
    receipts through both surviving voters. It verified the unchanged
    128 KiB target and replayed an original prefill receipt. The next
    fresh-client probe received HTTP 504 with an ambiguous flag around
-   the typed overload. The refused admission and released-slot checks
-   remain open. The worker now reports an overload as definite when it
-   can prove the RPC never entered. The dispatcher still retains any
+   the typed overload. The worker now reports an overload as definite when
+   it can prove the RPC never entered. The dispatcher still retains any
    ambiguity from earlier attempts, including after a committed checkpoint.
+   The next independent RustFS run at `4cb1e2966` passed with managed
+   materialized Quorum and two occupied cells. It verified the exact parent
+   and child receipts through both surviving endpoints, the unchanged 128 KiB
+   image, definite refusals at the client and receipt ceilings, and reuse of
+   exactly one released receipt slot. The killed voter exited with SIGKILL,
+   and both survivors joined with exit zero. This cut used the same-group
+   proof lane. Independent forwarded proof under the full limits still needs
+   distinct source and target leaders.
    The independent fixture is part of the runner as
    `--probe binding-capacity --platform development --entry sql-binding
    --scenario leader --namespace managed --only sql-binding-leader-mmq2`.
