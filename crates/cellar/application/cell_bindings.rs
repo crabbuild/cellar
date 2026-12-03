@@ -121,7 +121,7 @@ pub(crate) trait Host: Send + Sync {
         timeout: Duration,
     ) -> HandlerFuture<()>;
 
-    fn prove_prepare(
+    fn prove_binding_source(
         &self,
         source: crate::raft::execution::binding_seal::PrepareSource,
         timeout: Duration,

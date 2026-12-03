@@ -69,6 +69,10 @@ impl ReservationCall {
         if self.route_epoch == 0
             || self.birth_digest == [0; 32]
             || !(1..=binding_seal::MAX_PREPARE_WAIT_MS).contains(&self.timeout_ms)
+            || !matches!(
+                self.source.request.expected,
+                binding_seal::ExpectedSourceDecision::Prepared
+            )
             || self.source.schema == [0; 32]
             || !(1..=2).contains(&self.source.minimum)
             || self.source.request.target_schema == [0; 32]

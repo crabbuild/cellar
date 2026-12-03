@@ -364,9 +364,9 @@ pub(crate) fn observe_source_decision(
     )
 }
 
-/// Prove that the currently prepared source row authorizes the entire target
-/// request. A digest used with changed target fields gives no authority.
-pub(crate) fn observe_target_prepare(
+/// Prove the exact source decision for the original target request. Only a
+/// retained pre-arm claim may authorize cancelling a tentative reservation.
+pub(crate) fn observe_target_source(
     connection: &Connection,
     history: &CellHistory,
     origin: Origin,
@@ -374,15 +374,28 @@ pub(crate) fn observe_target_prepare(
     policy: Durability,
     request: &crate::raft::execution::binding_seal::PrepareRead,
 ) -> Result<bool> {
-    let Some((pending, SourceDecision::ReservationOpen)) =
+    use crate::raft::execution::binding_seal::ExpectedSourceDecision as Expected;
+    let Some((pending, decision)) =
         read_source_decision(connection, history, origin, now, policy, &request.intent)?
     else {
         return Ok(false);
     };
     let original = crate::raft::execution::binding_seal::PrepareRead::from_pending(&pending)?;
-    Ok(original.target == request.target
-        && original.target_schema == request.target_schema
-        && original.deadline_unix_ms == request.deadline_unix_ms)
+    if original.target != request.target
+        || original.target_schema != request.target_schema
+        || original.deadline_unix_ms != request.deadline_unix_ms
+    {
+        return Ok(false);
+    }
+    match (decision, &request.expected) {
+        (SourceDecision::ReservationOpen, Expected::Prepared) => Ok(true),
+        (SourceDecision::Claimed(reference), Expected::Aborted(expected))
+            if &reference == expected && reference.outcome == ClaimOutcome::AbortReservation =>
+        {
+            Ok(policy >= durability(reference.durability)?)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn read_source_decision(

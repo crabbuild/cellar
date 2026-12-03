@@ -202,13 +202,13 @@ fn source_decision_binds_the_current_selection_and_claim() -> Result<()> {
 
 #[test]
 fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
-    use crate::raft::execution::binding_seal::{PrepareRead, Request};
+    use crate::raft::execution::binding_seal::{ExpectedSourceDecision, PrepareRead, Request};
 
     let (db, scope, origin, key) = fixture(0)?;
     let pending = read(&db, &key)?.unwrap().0;
     let request = PrepareRead::from_pending(&pending)?;
     let observe = |request: &PrepareRead, now, policy| {
-        observe_target_prepare(&db, &scope, origin, now, policy, request)
+        observe_target_source(&db, &scope, origin, now, policy, request)
     };
     assert!(!observe(&request, 999, Durability::S3)?);
     db.execute("UPDATE __sys_raft_binding_intents SET phase=7", [])?;
@@ -255,10 +255,14 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
     db.execute("UPDATE __sys_raft_binding_intents SET phase=7", [])?;
     assert!(observe(&reselected, 999, Durability::S3)?);
     let opened = reselected.clone();
+    let claim_command = claim_request(Durability::S3);
+    let reference = ReceiptReference::new(&claim_command, false, ClaimOutcome::AbortReservation);
+    let mut aborted = opened.clone();
+    aborted.expected = ExpectedSourceDecision::Aborted(reference.clone());
+    assert!(!observe(&aborted, 999, Durability::S3)?);
     reselected.target = request.target;
     assert!(!observe(&reselected, 999, Durability::S3)?);
     db.execute_batch("BEGIN")?;
-    let claim_command = claim_request(Durability::S3);
     assert_eq!(
         claim(
             &db,
@@ -272,6 +276,14 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
     );
     db.execute_batch("COMMIT; BEGIN")?;
     assert!(!observe(&opened, 999, Durability::S3)?);
+    assert!(observe(&aborted, 1000, Durability::S3)?);
+    let mut other_receipt = reference.clone();
+    other_receipt.sequence += 1;
+    aborted.expected = ExpectedSourceDecision::Aborted(other_receipt);
+    assert!(!observe(&aborted, 1000, Durability::S3)?);
+    aborted.expected = ExpectedSourceDecision::Aborted(reference.clone());
+    aborted.target = reselected.target;
+    assert!(!observe(&aborted, 1000, Durability::S3)?);
     assert_eq!(
         observe_source_decision(
             &db,
@@ -281,11 +293,7 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
             Durability::S3,
             &replaced.claim_request()
         )?,
-        Some(SourceDecision::Claimed(ReceiptReference::new(
-            &claim_command,
-            false,
-            ClaimOutcome::AbortReservation
-        )))
+        Some(SourceDecision::Claimed(reference))
     );
     let attempted_release = settle(
         &db,

@@ -325,7 +325,10 @@ impl CellGroupController {
             .work
             .take();
         let (namespace, class, _) = dispatcher.host_binding()?;
-        if source.cluster != cell.cluster.bytes()
+        if !matches!(
+            source.request.expected,
+            binding_seal::ExpectedSourceDecision::Prepared
+        ) || source.cluster != cell.cluster.bytes()
             || source.request.target_schema != route.schema_digest
             || class.schema_digest() != route.schema_digest
         {
@@ -369,7 +372,7 @@ impl CellGroupController {
                 .ok_or(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded))
         };
         if !host
-            .prove_prepare(
+            .prove_binding_source(
                 source.clone(),
                 std::time::Duration::from_millis(remaining(deadline)?),
             )
