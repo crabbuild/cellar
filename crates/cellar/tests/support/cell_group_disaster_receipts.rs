@@ -13,6 +13,7 @@ pub(crate) use public::{
 use std::collections::BTreeMap;
 
 const FILE_CHUNK: usize = 64 * 1024;
+const RECEIPT_RETRY_MS: u64 = 300_000;
 
 fn sparse_bytes(tail: &[u8]) -> Vec<u8> {
     let mut bytes = vec![7; FILE_CHUNK];
@@ -113,7 +114,7 @@ impl ReceiptWorkload {
             contract: self.class.contract("Add").context("Add")?,
             input: input.to_vec(),
             durability: Durability::Quorum,
-            retry_until_ms: self.now + 300_000,
+            retry_until_ms: self.now + RECEIPT_RETRY_MS,
         })
     }
 
@@ -211,9 +212,21 @@ impl ReceiptWorkload {
         } else {
             Durability::Quorum
         };
-        if name == "alpha" && sequence == 1 {
-            request.retry_until_ms = self.now - 1000;
-        }
+        let captured_at_ms = match (name, sequence) {
+            ("alpha", 1) => {
+                request.retry_until_ms = self.now - 1000;
+                self.now - 2000
+            }
+            ("alpha", 2) => self.now - 2000,
+            ("alpha", 4) => {
+                // The old cut already holds both live receipts. Advance only
+                // the source write so it can reclaim a slot within the same limit.
+                let now = request.retry_until_ms + 1;
+                request.retry_until_ms = now + RECEIPT_RETRY_MS;
+                now
+            }
+            _ => self.now,
+        };
         let attempt = CommandAttempt {
             request: CommandRequest {
                 id: request.id,
@@ -226,11 +239,7 @@ impl ReceiptWorkload {
             proposal: ProposalId::new([100 + self.calls.load(Ordering::Acquire) as u8; 16])?,
             preview: ImageId::new([100 + self.calls.load(Ordering::Acquire) as u8; 16])?,
             inputs: CommandInputs {
-                now_unix_millis: if sequence <= 2 && name == "alpha" {
-                    self.now - 2000
-                } else {
-                    self.now
-                },
+                now_unix_millis: captured_at_ms,
                 random: [17; 32],
             },
         };
