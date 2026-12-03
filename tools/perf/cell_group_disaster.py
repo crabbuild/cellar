@@ -323,8 +323,9 @@ def authority(events, cohort):
             target = old if generation == 0 else new
             require(node not in {row['node'] for row in target.values()}, 'two launches share a node slot')
             if generation == 1 and gone is None:
-                # Only writers proven absent before the first new launch are fenced in time.
-                gone = {key for key, row in fenced.items() if row['container_absent'] and row['disk_absent']}
+                # Complete the erasure and refused restart proof before admitting a replacement.
+                gone = {key for key, row in fenced.items() if row['container_absent'] and row['disk_absent']
+                        and probes.get(key) is False}
             target[event['container']] = {'volume': event['volume'], 'node': node}
         elif kind == 'inventory':
             fields(event, 'event monotonic_ns generation containers', 'inventory')
@@ -684,7 +685,7 @@ def verify(root):
             if spec['namespace'] == 'managed':
                 observed = read_json(scenario / 'evidence.json')
                 capacities = verify_placement(scenario, settings, record['preflight'], spec,
-                                              authority(observed['authority'], cohort))
+                                              authority(observed['authority'], cohort), observed['resources'])
                 placements.append({'directory': scenario.relative_to(root).as_posix(), 'capacity': capacities})
         metrics = cohort_metrics(list(scenarios.values()))
         cohorts.append({**{key: cohort[key] for key in ('ordinal', 'repetition', 'image_mode', 'occupancy')},

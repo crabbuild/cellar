@@ -323,7 +323,7 @@ class ManagedDockerPlatform(DockerPlatform):
         require(not failures, 'managed Docker cleanup failed: ' + '; '.join(failures))
 
 
-def verify_placement(directory, settings, checked, scenario, witness):
+def verify_placement(directory, settings, checked, scenario, witness, resources):
     """Replay managed engine and boot observations against the fence inventory."""
     from cell_group_disaster import count, fields
 
@@ -368,6 +368,8 @@ def verify_placement(directory, settings, checked, scenario, witness):
             references = row['capacity']
             require(isinstance(references, list) and len(references) >= (1 if generation == 0 else 2)
                     and len(set(references)) == len(references), 'missing or reused managed boot measurements')
+            sample = fields(resources[container], 'memory_peak memory_max', 'memory observation')
+            sample_limit = count(sample['memory_max'], 'sampled memory limit')
             binding, epoch = None, 0
             for reference in references:
                 require(re.fullmatch(r'capacity-[0-9a-f]{64}\.json', reference), 'invalid capacity evidence reference')
@@ -397,15 +399,17 @@ def verify_placement(directory, settings, checked, scenario, witness):
                 seen_processes.add(process)
                 epoch = observed_epoch
                 cpu = capacity['cpu_max']
+                memory = count(capacity['memory_max'], 'cgroup memory')
                 require(isinstance(cpu, list) and len(cpu) == 2 and all(isinstance(item, str) and item.isdigit() for item in cpu)
                         and int(cpu[0]) == int(cpu[1]) > 0
-                        and count(capacity['memory_max'], 'cgroup memory') == 3 * GIB
+                        and memory == 3 * GIB
                         and count(capacity['swap_max'], 'cgroup swap') == 0
-                        and count(capacity['memory_current'], 'cgroup use') <= 3 * GIB
+                        and count(capacity['memory_current'], 'cgroup use') <= memory
                         and count(capacity['durable_bytes_used'], 'disk use')
                         <= count(capacity['durable_bytes'], 'disk capacity')
                         <= capacity['durable_bytes_used'] + count(capacity['durable_bytes_available'], 'disk available')
                         and re.fullmatch(r'[0-9a-f]{64}', capacity['profile_digest']),
                         'managed voter capacity differs from the physical measurements')
+                require(sample_limit == memory, 'sampled memory limit differs from managed boot cgroup')
                 capacity_files.append(reference)
     return capacity_files

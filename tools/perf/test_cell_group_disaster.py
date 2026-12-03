@@ -400,6 +400,13 @@ class Scenario(unittest.TestCase):
             for row, clock in zip(rows, clocks):
                 row['monotonic_ns'] = clock
 
+        def late_refusal(record, ledger):
+            rows = record['authority']
+            launch = next(index for index, row in enumerate(rows) if row['event'] == 'launch' and row['generation'] == 1)
+            self.assertEqual(rows[launch - 1]['event'], 'restart_probe')
+            rows.insert(launch, rows.pop(launch - 1))
+            rows[launch]['monotonic_ns'] = rows[launch - 1]['monotonic_ns']
+
         def old_history(record, ledger):
             self.acknowledged(ledger, 'write', 'restored')[0]['history'] = 'source-1'
 
@@ -430,7 +437,8 @@ class Scenario(unittest.TestCase):
             record['resources']['old-late'] = {'memory_peak': 1, 'memory_max': 2}
 
         cases = [(token, 'old_token_acceptances'), (restart, 'old_host_restart_acceptances'),
-                 (early, 'double_writers'), (old_history, 'double_writers'), (peer, 'peer_seed_bytes'),
+                 (early, 'double_writers'), (late_refusal, 'double_writers'),
+                 (old_history, 'double_writers'), (peer, 'peer_seed_bytes'),
                  (callback, 'restored_receipt_callbacks'), (unjoined, 'unjoined_owners'),
                  (downgraded, 'unexpected_errors'), (kept_disk, 'double_writers'), (escaped, 'double_writers')]
         for change, metric in cases:
@@ -499,12 +507,13 @@ class ManagedPlacement(unittest.TestCase):
         scenario = cohort['scenarios'][0]
         evidence, _ = Driver(cohort, scenario, docker_ids=True).build()
         witness = disaster.authority(evidence['authority'], cohort)
+        resources = evidence['resources']
         target = replacement_preflight(config)
         checked = {'replacement': target, 'build': target['build']}
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             placement = write_placement(directory, config, scenario, evidence)
-            capacity = verify_placement(directory, config, checked, scenario, witness)
+            capacity = verify_placement(directory, config, checked, scenario, witness, resources)
             self.assertEqual(len(capacity), 3 * cohort['nodes'])
             mutations = [
                 ('engine or physical host', lambda row: row['replacement'].update(row['source'])),
@@ -519,11 +528,11 @@ class ManagedPlacement(unittest.TestCase):
                     mutate(changed)
                     campaign.save(directory / 'managed-docker.json', changed)
                     with self.assertRaisesRegex(ValueError, error):
-                        verify_placement(directory, config, checked, scenario, witness)
+                        verify_placement(directory, config, checked, scenario, witness, resources)
             campaign.save(directory / 'managed-docker.json', placement)
             (directory / capacity[0]).write_text('{}')
             with self.assertRaisesRegex(ValueError, 'capacity evidence was changed'):
-                verify_placement(directory, config, checked, scenario, witness)
+                verify_placement(directory, config, checked, scenario, witness, resources)
 
 
 class Report(unittest.TestCase):
@@ -600,6 +609,55 @@ class Report(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not qualified: lost_acknowledged_effects$'):
             disaster.export(run, self.root / '.cellar/evidence/rustfs-disaster', self.root)
         self.assertFalse((self.root / '.cellar/evidence/rustfs-disaster').exists())
+
+    def test_plan_checker_refuses_missing_modified_or_incomplete_managed_evidence(self):
+        item = disaster.export(self.base, self.root / 'evidence', self.root)
+        report = read_json(self.root / item['path'])
+        topology_artifact = report['artifacts']['topology']
+        path = self.root / topology_artifact['path']
+        topology = read_json(path)
+        observations = topology['managed_deployments'][0]['observations']
+
+        def check():
+            self.plan.check_profile(report, self.profile, campaign.digest(CATALOG), REVISION, self.root, EXECUTABLE)
+
+        for item in observations[:2]:
+            witness = self.root / item['path']
+            original = witness.read_bytes()
+            with self.subTest(artifact=witness.name):
+                witness.unlink()
+                with self.assertRaisesRegex(self.plan.PlanError, 'Missing/empty artifact'):
+                    check()
+                witness.write_bytes(original + b' ')
+                with self.assertRaisesRegex(self.plan.PlanError, 'Artifact hash mismatch'):
+                    check()
+                witness.write_bytes(original)
+
+        incomplete = copy.deepcopy(topology)
+        incomplete['managed_deployments'][0]['observations'].pop(1)
+        campaign.save(path, incomplete)
+        topology_artifact['sha256'] = campaign.digest(path)
+        with self.assertRaisesRegex(self.plan.PlanError, 'Missing/duplicate managed Docker boot capacity'):
+            check()
+
+        topology['managed_deployments'].pop()
+        campaign.save(path, topology)
+        topology_artifact['sha256'] = campaign.digest(path)
+        with self.assertRaisesRegex(self.plan.PlanError, 'Incomplete managed Docker deployment matrix'):
+            check()
+
+    def test_managed_rss_limit_must_match_independent_boot_evidence(self):
+        run = self.root / 'data' / RUN
+        shutil.copytree(self.base, run)
+        scenario = run / 'cohort-000/scenario-managed-reclaimed/evidence.json'
+        record = read_json(scenario)
+        resource = next(iter(record['resources'].values()))
+        resource.update(memory_peak=3 * 1024**3, memory_max=12 * 1024**3)
+        campaign.save(scenario, record)
+        campaign.save(run / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(run)})
+        with self.assertRaisesRegex(ValueError, 'sampled memory limit differs from managed boot cgroup'):
+            disaster.export(run, self.root / 'evidence', self.root)
+        self.assertFalse((self.root / 'evidence').exists())
 
     def test_campaign_verify_routes_lifecycle_runs_to_the_disaster_verifier(self):
         (self.root / 'campaign.json').write_text(json.dumps({'profile': disaster.PROFILE}))

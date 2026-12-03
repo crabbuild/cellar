@@ -321,6 +321,51 @@ def metric(value, name):
     return value
 
 
+def check_managed_docker_witness(root, topology_path, topology, profile):
+    scenario_names = ("managed-reclaimed", "managed-unpublished", "managed-published")
+    expected = {f"cohort-{ordinal:03}/scenario-{name}"
+                for ordinal in range(profile["repetitions"] * len(profile["image_modes"]))
+                for name in scenario_names}
+    deployments = topology.get("managed_deployments")
+    require(isinstance(deployments, list), "Missing managed Docker deployments")
+    slots = {(generation, slot) for generation in (0, 1) for slot in range(profile["nodes"])}
+    for deployment in deployments:
+        directory = deployment.get("directory") if isinstance(deployment, dict) else None
+        require(isinstance(directory, str) and directory in expected, "Unknown/duplicate managed Docker deployment")
+        expected.remove(directory)
+        base = topology_path.parent / "managed-topology" / directory
+        files = {}
+        observations = deployment.get("observations")
+        require(isinstance(observations, list), "Missing managed Docker observations")
+        for item in observations:
+            path = artifact(root, item)
+            require(path.parent == base and item["path"] == path.relative_to(root.resolve()).as_posix()
+                    and path.name not in files, "Misplaced/duplicate managed Docker observation")
+            files[path.name] = item["sha256"]
+        require("managed-docker.json" in files, "Missing managed Docker placement")
+        placement = read_json(base / "managed-docker.json")
+        require(isinstance(placement, dict) and placement.get("format") == 1
+                and isinstance(placement.get("voters"), dict), "Invalid managed Docker placement")
+        missing_slots, capacities = slots.copy(), set()
+        for container, voter in placement["voters"].items():
+            require(SHA256.fullmatch(container) and isinstance(voter, dict), "Invalid managed Docker voter")
+            generation, slot = voter.get("generation"), voter.get("slot")
+            require(type(generation) is int and type(slot) is int and (generation, slot) in missing_slots,
+                    "Invalid/duplicate managed Docker voter slot")
+            missing_slots.remove((generation, slot))
+            references = voter.get("capacity")
+            require(isinstance(references, list) and len(references) >= 1 + generation,
+                    "Missing managed Docker boot capacities")
+            for name in references:
+                require(isinstance(name, str) and re.fullmatch(r"capacity-[0-9a-f]{64}\.json", name)
+                        and name not in capacities and files.get(name) == name[9:-5],
+                        "Missing/duplicate managed Docker boot capacity")
+                capacities.add(name)
+        require(not missing_slots and set(files) == capacities | {"managed-docker.json"},
+                "Incomplete managed Docker placement inventory")
+    require(not expected, "Incomplete managed Docker deployment matrix")
+
+
 def check_profile(report, profile, profile_digest, revision, root, executable):
     require(report.get("format") == 1 and report.get("profile_id") == profile["id"], "Wrong profile identity")
     require(report.get("source_revision") == revision, "Profile source differs from release source")
@@ -379,13 +424,16 @@ def check_profile(report, profile, profile_digest, revision, root, executable):
             require(metrics[name] == aggregate, f"Metric does not retain worst cohort: {name}")
             if op == "eq":
                 require(all(value == bound for value in values), f"Cohort equality gate failed: {name}")
-    topology = read_json(artifact(root, artifacts["topology"]))
+    topology_path = artifact(root, artifacts["topology"])
+    topology = read_json(topology_path)
     require(topology.get("kind") == profile["topology"], "Actual topology mismatch")
     nodes = topology.get("nodes", [])
     require(len(nodes) == profile["nodes"] and len({n["id"] for n in nodes}) == len(nodes), "Incomplete topology inventory")
     if profile["topology"] == "independent_hosts":
         require(len({n["physical_host"] for n in nodes}) == len(nodes), "Containers do not prove independent hosts")
         require(len({n["failure_domain"] for n in nodes}) >= profile["voters"], "Independent failure domains missing")
+    if profile["id"] == "rustfs_disaster":
+        check_managed_docker_witness(root, topology_path, topology, profile)
     verified = read_json(artifact(root, artifacts["verification"]))
     require(verified.get("source_revision") == revision and verified.get("complete") is True, "History verification incomplete")
     require(verified.get("ledger_sha256") == artifacts["ledger"]["sha256"], "History verification used another ledger")
