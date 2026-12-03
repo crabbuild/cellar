@@ -485,6 +485,13 @@ and roll back the entire transition. Releasing the stored input at claim
 helps when pages are available, but a completely full image can still
 refuse the claim.
 
+A control with 64 KiB pages used all sixteen pages of a 1 MiB image and
+retained all three ordinary recovery receipts without extending the file.
+The already allocated B-trees had room for those records. The three
+transitions still wrote four, five and five WAL frames, respectively.
+The capacity calculation has to account for B-tree headroom and the
+separate capture limits on dirty pages.
+
 Capacity admission must cover each transition's peak page use before
 publishing the first unresolved intent. Subsequent image writes must
 preserve the capacity promised to other unresolved intents. The check
