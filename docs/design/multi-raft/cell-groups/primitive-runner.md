@@ -821,8 +821,13 @@ with one confirmation in the runner journal. The verifier checks continuity
 from each voter's previous offset and refuses unobserved offsets in the journal.
 It rejects an absent read after the original expiry, a
 rearmed read before the old expiry or after the new one, and a deadline that
-differs from the public list result. The expanded clock run still needs
-constrained Docker and RustFS results.
+differs from the public list result. At `3fbadecee`, the coordinated clock
+run passed SDK, native and Axum on Docker and RustFS in managed materialized
+Quorum with one occupied cell per group. Managed extent S3 reached the
+rearm after the rewind and its absent readbacks, then a native readback
+returned an ambiguous deadline refusal before the second clock step. The
+partial report cites the three passing materialized cells. The wider clock
+matrix remains due.
 
 The positive TTL drill runs the three setup writes, absent readbacks and
 rearm writes concurrently within their respective phases. The original

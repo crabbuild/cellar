@@ -242,8 +242,14 @@ source revisions.
    clock step within 5,500 ms. It keeps separate before/after samples and
    checks each concurrent public read against its own original expiry. The
    original receipt replay and request deadlines still apply. Retained
-   timing shows serial peer confirmations consumed 2,051 ms. The corrected
-   Quorum and S3 reruns are pinned to `3fbadecee` on the same shared lab.
+   timing shows serial peer confirmations consumed 2,051 ms. The coordinated
+   rerun at `3fbadecee` passed managed materialized Quorum with one occupied
+   cell per group on Docker and RustFS. The pinned verifier independently
+   checked SDK, native and Axum, with 35 records and 16 events per
+   path. The extent S3 run completed the first coordinated rewind and
+   absent readbacks. A native readback of a rearmed key then returned an
+   ambiguous deadline refusal before the second clock step. The next
+   extent S3 run adds ingress and read phase traces under the same deadlines.
    A separate Linux run on `33531a087` missed the native absent read on
    extent S3 and completed a materialized Quorum read after the original
    expiry. The corrected fixture's source is still queued.
