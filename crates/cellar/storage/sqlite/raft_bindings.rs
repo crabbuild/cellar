@@ -79,13 +79,14 @@ pub(crate) struct IntentWire {
 }
 
 /// Prepare the durable intent and owned task admission in one synchronous
-/// savepoint. The callback may enqueue work, never poll or dispatch it.
+/// savepoint. A resolved target can open its reservation in this same source
+/// checkpoint. The callback may enqueue work, never poll or dispatch it.
 pub(crate) fn prepare<T>(
     source: &Source,
     route: Route,
     input: Vec<u8>,
     ordinal: u64,
-    schedule: impl FnOnce(Intent) -> Result<T>,
+    schedule: impl FnOnce(Intent, Option<PrepareRead>) -> Result<T>,
 ) -> Result<T> {
     command::with(|connection| as_framework_sql(|| {
         control(connection, "SAVEPOINT __sys_raft_binding_prepare")?;
@@ -118,13 +119,9 @@ pub(crate) fn prepare<T>(
             rusqlite::params![epoch.as_slice(), lane, sequence.to_be_bytes().as_slice()],
         )?;
         ensure!(claimed == 1, CommandFailure::CommandConflict);
-        let body = wire(&intent)?;
-            connection.execute(
-                "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,?6,0,NULL,NULL,?7)",
-                rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
-                    intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), body, intent.input.as_slice(), i64::try_from(intent.deadline_unix_ms)?],
-            )?;
-            schedule(intent)
+        let now = u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| CommandFailure::Unavailable)?;
+        let opened = stage_intent(connection, &intent, now)?;
+            schedule(intent, opened)
         })();
         if result.is_ok() {
             if let Err(error) = control(connection, "RELEASE __sys_raft_binding_prepare") {
@@ -137,6 +134,20 @@ pub(crate) fn prepare<T>(
         }
         result
     })).ok_or_else(|| anyhow::anyhow!("cell binding has no active command"))?
+}
+
+fn stage_intent(connection: &Connection, intent: &Intent, now: u64) -> Result<Option<PrepareRead>> {
+    let body = wire(intent)?;
+    connection.execute(
+        "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,?6,0,NULL,NULL,?7)",
+        rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
+            intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), body, intent.input.as_slice(), i64::try_from(intent.deadline_unix_ms)?],
+    )?;
+    if intent.enroll {
+        Ok(None)
+    } else {
+        open_reservation_in(connection, intent, &intent.candidate, now).map(Some)
+    }
 }
 
 pub(crate) fn select(intent: &mut Intent, history: &CellHistory) -> Result<()> {

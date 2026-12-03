@@ -106,6 +106,48 @@ fn destination_advance_rolls_back_with_its_source_savepoint() -> Result<()> {
 }
 
 #[test]
+fn prepare_opens_only_a_resolved_target_and_rolls_back_the_reservation() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    let (mut intent, source, origin, _) = source_intent(&db)?;
+    db.execute_batch("DELETE FROM __sys_raft_binding_intents; BEGIN; SAVEPOINT prepare_intent")?;
+
+    let key = recovery::Key {
+        client: intent.parent.client.bytes(),
+        sequence: intent.parent.sequence(),
+        ordinal: intent.ordinal,
+        fingerprint: intent.fingerprint,
+    };
+    let opened = stage_intent(&db, &intent, 999)?.expect("known history opens in prepare");
+    assert_eq!(opened.target.sequence, intent.child.sequence());
+    assert_eq!(opened.deadline_unix_ms, intent.deadline_unix_ms);
+    assert!(recovery::observe_target_source(
+        &db,
+        &source,
+        origin,
+        999,
+        intent.source_durability,
+        &opened,
+    )?);
+    let destination = DestinationSequence::read(&db, intent.epoch, intent.lane, &intent.candidate)?;
+    assert_eq!(destination.previous, Some([0; 8]));
+    assert_eq!(destination.next, intent.child.sequence());
+    db.execute_batch("ROLLBACK TO prepare_intent; RELEASE prepare_intent")?;
+    assert!(recovery::read(&db, &key)?.is_none());
+    let destination = DestinationSequence::read(&db, intent.epoch, intent.lane, &intent.candidate)?;
+    assert_eq!(destination.previous, None);
+
+    intent.enroll = true;
+    intent.route.history_hint = None;
+    assert!(stage_intent(&db, &intent, 999)?.is_none());
+    let (unresolved, phase) = recovery::read(&db, &key)?.unwrap();
+    assert_eq!(phase, 0);
+    assert!(unresolved.selected.is_none());
+    assert!(unresolved.reservation_arm.is_none());
+    db.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
 fn source_reservation_and_expired_claim_choose_one_outcome() -> Result<()> {
     let db = Connection::open_in_memory()?;
     let (intent, source, origin, maintenance) = source_intent(&db)?;
