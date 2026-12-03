@@ -627,6 +627,79 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
 }
 
 #[test]
+fn confirmation_removes_an_overflowed_intent_at_the_page_ceiling() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.pragma_update(None, "page_size", 1024)?;
+    crate::raft::receipts::install(&db)?;
+    super::super::raft_bindings::install(&db)?;
+
+    // The variable body widths exercised a page allocation when the old
+    // table had to promote a full intent into an interior B-tree cell.
+    let widths = [
+        768, 810, 890, 900, 920, 935, 990, 1015, 1200, 1500, 2100, 2960,
+    ];
+    let key_at = |index: usize| {
+        let mut client = (index as u128).to_be_bytes();
+        client[0] = b'S';
+        Key {
+            client,
+            sequence: 1,
+            ordinal: 1,
+            fingerprint: [b'F'; 32],
+        }
+    };
+    let reference = ReceiptReference::new(
+        &claim_request(Durability::S3),
+        false,
+        ClaimOutcome::RetireReservation,
+    )
+    .encode_storage();
+    db.execute_batch("BEGIN")?;
+    for index in 0..297 {
+        let key = key_at(index);
+        let width = widths[((index * 37) ^ (index / 3 + 12)) % widths.len()];
+        db.execute(
+            "INSERT INTO __sys_raft_binding_intents
+               (parent_client,parent_sequence,ordinal,format,fingerprint,body,phase,selected,
+                next_at,recovery_receipt,reservation_arm)
+             VALUES(?1,?2,?2,1,?3,zeroblob(?4),5,?5,1000,?6,?7)",
+            params![
+                key.client.as_slice(),
+                1_u64.to_be_bytes().as_slice(),
+                key.fingerprint.as_slice(),
+                width,
+                [b'H'; 16].as_slice(),
+                reference.as_slice(),
+                [b'A'; 32].as_slice()
+            ],
+        )?;
+    }
+    db.execute_batch("COMMIT")?;
+    let pages: u64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let free: u64 = db.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    assert_eq!(free, 0);
+    db.pragma_update(None, "max_page_count", pages)?;
+
+    let key = key_at(124);
+    let mut stale = key.clone();
+    stale.fingerprint = [0; 32];
+    assert!(remove(&db, &stale).is_err());
+    db.execute_batch("BEGIN")?;
+    remove(&db, &key)?;
+    assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 296);
+    db.execute_batch("ROLLBACK; BEGIN")?;
+    assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 297);
+    remove(&db, &key)?;
+    db.execute_batch("COMMIT")?;
+    assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 296);
+    assert_eq!(
+        db.pragma_query_value(None, "page_count", |row| row.get::<_, u64>(0))?,
+        pages
+    );
+    Ok(())
+}
+
+#[test]
 fn source_claim_reuses_the_exact_intent_record_at_the_page_ceiling() -> Result<()> {
     for page_size in [512, 4096, 65_536] {
         for phase in [0, 1, 2, 7, 8] {
@@ -635,8 +708,9 @@ fn source_claim_reuses_the_exact_intent_record_at_the_page_ceiling() -> Result<(
             let initial = if phase == 1 { 1 } else { 0 };
             let (db, scope, origin, key) = fixture_on(db, initial, 64)?;
             let mut padded_body = serde_json::to_vec(&read(&db, &key)?.unwrap().0.body)?;
-            // Exercise a physically overflowed record at each geometry.
-            let overflow_size = (page_size / 4 + 128).min(MAX_METADATA);
+            // Overflow the smaller pages. The metadata limit fits locally in
+            // a 64 KiB rowid-table leaf.
+            let overflow_size = (page_size + 128).min(MAX_METADATA);
             padded_body.resize(padded_body.len().max(overflow_size), b' ');
             db.execute(
                 "UPDATE __sys_raft_binding_intents SET body=?1",
@@ -670,11 +744,14 @@ fn source_claim_reuses_the_exact_intent_record_at_the_page_ceiling() -> Result<(
             let limit: u32 = db.pragma_query_value(None, "max_page_count", |row| row.get(0))?;
             db.execute_batch("VACUUM")?;
             assert_eq!(free()?, 0);
-            assert!(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM dbstat WHERE name='__sys_raft_binding_intents' AND pagetype='overflow')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )?);
+            assert_eq!(
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dbstat WHERE name='__sys_raft_binding_intents' AND pagetype='overflow')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                page_size < MAX_METADATA
+            );
             let capped_pages = pages()?;
             db.pragma_update(None, "max_page_count", capped_pages)?;
             db.execute_batch("BEGIN")?;

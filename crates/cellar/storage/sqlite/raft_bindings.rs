@@ -19,13 +19,17 @@ mod tests;
 pub(crate) const MAX_INTENT_PHASE: u8 = 8;
 
 pub(crate) fn install(connection: &Connection) -> Result<()> {
+    // The intent stays in a rowid table. Its large body lives on the table's
+    // leaf pages, and the parent identity and due indexes carry only keys.
     as_framework_sql(|| {
         connection.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS __sys_raft_binding_intents(
-          parent_client BLOB NOT NULL,parent_sequence BLOB NOT NULL,ordinal BLOB NOT NULL,
+          parent_client BLOB NOT NULL CHECK(typeof(parent_client)='blob' AND length(parent_client)=16),
+          parent_sequence BLOB NOT NULL CHECK(typeof(parent_sequence)='blob' AND length(parent_sequence)=8),
+          ordinal BLOB NOT NULL CHECK(typeof(ordinal)='blob' AND length(ordinal)=8),
           format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,
           phase INTEGER NOT NULL CHECK(typeof(phase)='integer' AND phase BETWEEN 0 AND {MAX_INTENT_PHASE}),selected BLOB,result_digest BLOB,
-          next_at INTEGER NOT NULL CHECK(next_at>=0),
+          next_at INTEGER NOT NULL CHECK(typeof(next_at)='integer' AND next_at>=0),
           recovery_receipt BLOB NOT NULL DEFAULT (zeroblob({RECOVERY_REFERENCE_SLOT})),reservation_arm BLOB,
           CHECK(typeof(recovery_receipt)='blob' AND
             ((phase IN(4,5) AND length(recovery_receipt) BETWEEN {RECOVERY_REFERENCE_BYTES} AND {RECOVERY_REFERENCE_SLOT})
@@ -33,7 +37,7 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
           CHECK((phase=7 AND typeof(reservation_arm)='blob' AND reservation_arm=zeroblob(32))
             OR (phase IN(4,5,8) AND typeof(reservation_arm)='blob' AND length(reservation_arm)=32)
             OR (phase NOT IN(7,8) AND reservation_arm IS NULL)),
-          PRIMARY KEY(parent_client,parent_sequence,ordinal)) WITHOUT ROWID;
+          PRIMARY KEY(parent_client,parent_sequence,ordinal));
          CREATE INDEX IF NOT EXISTS __sys_raft_binding_due ON __sys_raft_binding_intents(next_at,parent_client,parent_sequence,ordinal);
          CREATE TABLE IF NOT EXISTS __sys_raft_binding_lanes(
           epoch BLOB NOT NULL,lane INTEGER NOT NULL CHECK(lane BETWEEN 0 AND 63),

@@ -43,14 +43,17 @@ JavaScript and 592 Python cells.
    for private reconciliation. A fixed-width destination key also allows
    pre-arm cleanup to remove a zero predecessor without relocating overflow
    pages for a long cell name. The key retains the source epoch and lane and
-   uses the canonical target history digest. All 57 focused SQLite tests
-   pass. The destination deletion control passed 42,912 capped rollback
-   cases across supported page sizes and auto-vacuum modes. Capped expiry
-   and target entry and seal controls also pass. At a full 1 MiB image with
-   64 KiB pages, claim, settlement and confirmation retained their ordinary
-   receipts. Source intent confirmation can still require a free page.
-   Peak allocation for ordinary recovery receipts and business results,
-   vacant target seals and independent owner loss remain due.
+   uses the canonical target history digest. Source intent confirmation
+   keeps the variable-length body in a rowid table with bounded identity and
+   due indexes. Its exact deletion removes the row without promoting a
+   variable-width interior cell. All 58 focused SQLite tests pass. Bundled
+   SQLite controls passed 42,912 capped destination deletions and 32,184
+   capped intent confirmations across supported page sizes and auto-vacuum
+   modes. Capped expiry and target entry and seal controls also pass. At
+   a full 1 MiB image with 64 KiB pages, claim, settlement and confirmation
+   retained their ordinary receipts. Peak allocation for ordinary recovery
+   receipts and business results, vacant target seals and independent owner
+   loss remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and

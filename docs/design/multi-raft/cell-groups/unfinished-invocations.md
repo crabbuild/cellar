@@ -506,8 +506,11 @@ The compact reference removes claim and settlement growth in the intent row.
 Inserting the ordinary receipt can fail after the settlement update succeeds
 and roll back the entire transition. The first durable checkpoint reserves
 a real row for the history's system client while the command can still roll
-back. Ordinary recovery receipt insertion and cleanup rebalancing still need
-room to grow.
+back. Destination sequence rows and intent index keys now have bounded widths.
+The intent uses a rowid table so variable-length bodies stay out of interior
+cells during confirmation. Focused rollback controls confirm both deletions
+at capped page counts. The separate ordinary recovery receipt insertion
+still needs physical funding.
 
 A control with 64 KiB pages used all sixteen pages of a 1 MiB image and
 retained all three ordinary recovery receipts without extending the file.
