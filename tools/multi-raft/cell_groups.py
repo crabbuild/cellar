@@ -340,7 +340,8 @@ SUITES = {
          "rustfs_scheduled_workflows_use_shared_quorum",
          "rustfs_axum_scheduled_workflows_use_shared_quorum",
          "rustfs_workflow_status_reads_progress_during_checkpoints_and_restart",
-         "rustfs_workflow_cancellation_recovers_pending_compensation"),
+         "rustfs_workflow_cancellation_recovers_pending_compensation",
+         "rustfs_workflow_cancellation_compensation_survives_live_transfer"),
         "ordinary Workflow SDK/native/Axum execution over shared RF3 with real RustFS",
         "Both image forms with one SQL worker per node. Retained restart, durable "
         "step replay, retries, timeout continuations, compensation, stateless/stateful "
@@ -351,6 +352,8 @@ SUITES = {
         "readers, followed by stream completion, within the original budgets. "
         "The native compensation drill refuses a changed definition during retained "
         "startup and resumes pending compensation under the original definition. "
+        "A live election must drop the old compensation callback while keeping all voter boots "
+        "and resume the original attempt without rewriting its history prefix or repeating its effect. "
         "RF3 voters share a host process. No operator CLI, full-size boundary, clock faults, movement/wake, "
         "independent voter limits or disk-loss recovery is qualified by this suite.",
     ),

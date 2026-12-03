@@ -19,18 +19,12 @@ mod deletion;
 const CALLBACK_TIMEOUT_MS: u64 = 30_000;
 const WORKFLOW_DEFINITION: [u8; 32] = [94; 32];
 
-fn application(
-    signals: Arc<contract::Signals>,
-    scheduled: bool,
-) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    application_with_sink(signals, scheduled, !scheduled, WORKFLOW_DEFINITION)
-}
-
 fn application_with_sink(
     signals: Arc<contract::Signals>,
     scheduled: bool,
     include_sink: bool,
-    definition: [u8; 32],
+    code_digest: [u8; 32],
+    definition: Option<cellar::sdk::workflow::Definition>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let worker_signals = signals.clone();
     let workflow_signals = signals.clone();
@@ -57,7 +51,7 @@ fn application_with_sink(
         .raft_cell(sink, |ctx, _| {
             Ok(Arc::new(Sink(contract::Sink(ctx.storage()?))))
         })?
-        .raft_workflow("Orders", definition, move |ctx, event, step| {
+        .raft_workflow("Orders", code_digest, move |ctx, event, step| {
             Box::pin(workflow(ctx, event, step, workflow_signals.clone()))
         })?,
     );
@@ -71,7 +65,10 @@ fn application_with_sink(
         environment: "WF".into(),
         workflow: "orders".into(),
         class: "Orders".into(),
-        settings: Default::default(),
+        settings: cellar::application::workflow::BindingSettings {
+            definition,
+            ..Default::default()
+        },
     }];
     if scheduled {
         options.workflow_bindings[0].settings.schedules = vec!["* * * * *".into()];
@@ -440,7 +437,7 @@ enum Scenario {
     Scheduled,
     Status,
     Deletion,
-    Compensation,
+    Compensation(compensation::Cut),
 }
 
 pub async fn qualify(real: bool, external: bool) -> Result<()> {
@@ -468,11 +465,19 @@ pub async fn deletion_progress(real: bool, external: bool) -> Result<()> {
 }
 
 pub async fn compensation_recovery(real: bool) -> Result<()> {
+    compensation_case(real, compensation::Cut::RetainedRestart).await
+}
+
+pub async fn compensation_transfer(real: bool) -> Result<()> {
+    compensation_case(real, compensation::Cut::LiveTransfer).await
+}
+
+async fn compensation_case(real: bool, cut: compensation::Cut) -> Result<()> {
     for extents in [false, true] {
-        Box::pin(case(real, false, extents, Scenario::Compensation))
+        Box::pin(case(real, false, extents, Scenario::Compensation(cut)))
             .await
             .with_context(|| {
-                format!("Workflow compensation recovery RustFS={real} extents={extents}")
+                format!("Workflow compensation {cut:?} RustFS={real} extents={extents}")
             })?;
     }
     Ok(())
@@ -583,8 +588,11 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     }
                 } else if matches!(scenario, Scenario::Status) {
                     "workflow-status-progress"
-                } else if matches!(scenario, Scenario::Compensation) {
-                    "workflow-compensation"
+                } else if let Scenario::Compensation(cut) = scenario {
+                    match cut {
+                        compensation::Cut::RetainedRestart => "workflow-compensation",
+                        compensation::Cut::LiveTransfer => "workflow-compensation-transfer",
+                    }
                 } else if external {
                     if scheduled {
                         "workflow-scheduled-axum"
@@ -607,10 +615,15 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
         None => catalog_fault::Store::default(),
     });
     let signals = Arc::new(contract::Signals::default());
-    let (app, mut config) = application(signals.clone(), scheduled)?;
-    if matches!(scenario, Scenario::Compensation) {
-        config.workflow_bindings[0].settings.definition = Some(compensation::original_definition());
-    }
+    let definition =
+        matches!(scenario, Scenario::Compensation(_)).then(compensation::original_definition);
+    let (app, config) = application_with_sink(
+        signals.clone(),
+        scheduled,
+        !scheduled,
+        WORKFLOW_DEFINITION,
+        definition,
+    )?;
     let mut fixture = Fixture::with_namespaces(
         extents,
         &[
@@ -674,8 +687,8 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                 deletion::exercise(&mut cluster, &signals).await?;
                 return Ok(());
             }
-            if matches!(scenario, Scenario::Compensation) {
-                compensation::exercise(&mut cluster, &signals, group).await?;
+            if let Scenario::Compensation(cut) = scenario {
+                compensation::exercise(&mut cluster, &signals, group, cut).await?;
                 return Ok(());
             }
             if matches!(scenario, Scenario::Status) {
