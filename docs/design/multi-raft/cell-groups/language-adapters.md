@@ -686,7 +686,11 @@ using the [named RPC fixture instructions](../../../../tools/rpc/README.md).
 
 The `javascript-bindings`, `python-bindings`, `javascript-typed-rpc` and
 `python-typed-rpc` RustFS suites select the V8, Node and CPython fixtures in
-both image forms and at both namespace minima. Runtime evidence remains pending.
+both image forms and at both namespace minima. The full hosted Node binding
+test on local RustFS passed both Quorum configurations on host `004aacbdc`.
+Both S3 configurations stopped on the first combined write before leader
+transfer. The remaining binding and generated RPC configurations still need
+evidence.
 
 ### Increment 5 development fixtures
 

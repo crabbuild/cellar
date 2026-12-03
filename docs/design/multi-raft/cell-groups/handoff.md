@@ -336,7 +336,11 @@ JavaScript and 592 Python cells.
    and an empty DLQ within the original deadlines. Node finished in
    24.95 seconds, CPython in 18.03 seconds and V8 in 15.61 seconds.
    The three voters in each case started in one process. Independent
-   voter processes and the compound binding runs remain due.
+   voter process runs remain due. The full hosted Node binding fixture on
+   that host and RustFS passed both materialized and extent-backed Quorum
+   configurations. Both S3 configurations returned HTTP 500 on the first
+   combined SQL, KV and Queue write. Neither reached the leader transfer.
+   The public path keeps its original deadline.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
    cell to a guest provider in a separate RF3 group. After the target advanced
    to a higher term and accepted a later write, replay returned the original
