@@ -37,6 +37,7 @@ PROVIDER_LEASE_SECONDS = 90
 CONTROLLER_PORT = 7801
 SDK_TIMEOUT_MS = 5000
 HELD_INVOCATION_MS = 30_000
+OUTBOUND_TIMEOUT_MS = 15_000
 OBSERVE_SECONDS = 90
 DEPLOYMENT = {"feature": "native", "target": "sql", "image": "materialized",
               "minimum": "quorum", "namespace": "unmanaged", "occupancy": 1}
@@ -65,10 +66,12 @@ def controller_digest(lab, image, revision, manifest):
 class PortLab(Docker):
     """Attach the independent controller before the inherited voter provision."""
 
-    def __init__(self, lab, voter_image, controller_image, scaffold_image, guest, private, ident):
+    def __init__(self, lab, voter_image, controller_image, scaffold_image, guest, private, ident, *,
+                 helper_image=None):
         super().__init__(lab, voter_image, guest, private, DEPLOYMENT["namespace"], DEPLOYMENT, ident)
         self.controller_image = controller_image
         self.scaffold_image = scaffold_image
+        self.helper_image = helper_image
         self.provider_owner = secrets.token_hex(16)
         self.client = secrets.token_hex(16)
         self.command_sequence = 0
@@ -80,6 +83,8 @@ class PortLab(Docker):
         address = f"{self.prefix}.3"
         options = {"format": 1, "listen": f"{address}:{CONTROLLER_PORT}", "socket": ENGINE_SOCKET,
                    "image": self.scaffold_image, "owner": self.provider_owner, "state_dir": "/data/state"}
+        if self.helper_image is not None:
+            options["helper_image"] = self.helper_image
         self.lab.push(directory, {"controller.json": (json.dumps(options).encode(), 0o600)})
         engine_group = self.lab.run(f"stat -c %g -- {ENGINE_SOCKET}", timeout=15).strip()
         require(engine_group.isdecimal(), "The guest Engine socket group is invalid")
@@ -129,15 +134,18 @@ class PortLab(Docker):
         text, status = value.rsplit("\n", 1)
         return int(status), json.loads(text)
 
-    def action(self, slot, operation):
+    def action(self, slot, operation, *, timeout_ms=SDK_TIMEOUT_MS):
         self.command_sequence += 1
-        status, body = self.command(slot, operation, self.client, self.command_sequence, SDK_TIMEOUT_MS)
+        status, body = self.command(slot, operation, self.client, self.command_sequence, timeout_ms)
         require(status == 200 and body.get("durability") == "quorum"
                 and type(body.get("sequence")) is int,
                 f"Public container {operation} did not return a quorum receipt: {status} {body}")
         result = body.get("result", {}).get("ok")
         require(isinstance(result, dict), f"Public container {operation} did not return an outcome")
         return {"sequence": body["sequence"], **result}
+
+    def outbound(self, slot, operation):
+        return self.action(slot, {"outbound": operation}, timeout_ms=OUTBOUND_TIMEOUT_MS)
 
     def command(self, slot, operation, client, sequence, timeout_ms):
         expiry = int(self.lab.run("date +%s%3N", timeout=5)) + 60_000
@@ -160,6 +168,19 @@ class PortLab(Docker):
         require(meta == [resource, self.scaffold_image, "true", self.provider_owner],
                 "The Engine resource is not the running owned scaffold")
         pid = listener_pid(self.lab.docker("top", resource, "-eo", "pid,args", timeout=15))
+        stat = self.lab.run(f"cat /proc/{pid}/stat", timeout=10).strip()
+        return {"resource": resource, "pid": pid, "start_ticks": listener_start(stat, pid)}
+
+    def application_process(self, resource):
+        require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
+        meta = self.lab.docker(
+            "inspect", "--format",
+            '{{.Id}} {{.Image}} {{.State.Running}} {{index .Config.Labels "cellar.execution.owner"}} {{.State.Pid}}',
+            resource, timeout=15,
+        ).split()
+        require(len(meta) == 5 and meta[:4] == [resource, self.scaffold_image, "true", self.provider_owner]
+                and meta[4].isdecimal() and int(meta[4]) > 0, "The Engine resource is not the owned egress app")
+        pid = int(meta[4])
         stat = self.lab.run(f"cat /proc/{pid}/stat", timeout=10).strip()
         return {"resource": resource, "pid": pid, "start_ticks": listener_start(stat, pid)}
 
@@ -304,7 +325,7 @@ def verify_fetches(before, after, before_listener, after_listener):
             "The successor fetch changed the Docker resource, generation, or listener PID")
 
 
-def start_fixture(lab, processes, record):
+def start_fixture(lab, processes, record, *, initialize_listener=True):
     slots = list(range(INITIAL_VOTERS))
     controller = lab.containers["port-controller"]
     controller_state = lab.process_state(controller)
@@ -320,7 +341,8 @@ def start_fixture(lab, processes, record):
         "x-creation-id": secrets.token_hex(16), "x-command-timeout-ms": str(SDK_TIMEOUT_MS),
     })
     require(status == 200 and enrolled == {"enrolled": "p0"}, "The public probe cell did not enroll")
-    require(lab.action(leader, "start").get("started") is True, "The public port listener did not start")
+    if initialize_listener:
+        require(lab.action(leader, "start").get("started") is True, "The public port listener did not start")
     return controller_state, voters
 
 
@@ -618,6 +640,56 @@ def exercise_invocation_relays(lab, processes, record):
     record["destroyed"] = True
 
 
+def verify_outbound_generation(expected, latest):
+    require(type(expected["generation"]) is int and expected["generation"] > 0
+            and (latest["generation"], latest["resource"]) == (expected["generation"], expected["resource"]),
+            "The outbound operation changed the container resource or generation")
+
+
+def install_and_request(lab, leader, expected):
+    for operation in ("install-http", "http", "install-https", "https"):
+        result = lab.outbound(leader, operation)
+        verify_outbound_generation(expected, result)
+    ca = result["ca_sha256"]
+    require(isinstance(ca, str) and RESOURCE.fullmatch(ca), "The egress provider did not expose a CA digest")
+    return ca
+
+
+def exercise_outbound(lab, processes, record):
+    slots = list(range(INITIAL_VOTERS))
+    controller_state, voters = start_fixture(lab, processes, record, initialize_listener=False)
+    leader, opening = settled(lab, slots)
+    started = lab.outbound(leader, "start")
+    resource = started["resource"]
+    application = lab.application_process(resource)
+    old_ca = install_and_request(lab, leader, started)
+    owner, before = settled(lab, slots)
+    require(owner == leader and before[owner]["term"] == opening[leader]["term"],
+            "The rule owner's term changed before its SIGKILL")
+    record["before"] = {"voters": before, "application": application, "ca_sha256": old_ca,
+                        "generation": started["generation"]}
+    record["kill"] = kill_voter(lab, processes, voters, owner, before[owner]["term"])
+
+    survivors = [slot for slot in slots if slot != owner]
+    successor, after = settled(lab, survivors, previous=before[owner])
+    refused = lab.outbound(successor, "unconfigured")
+    verify_outbound_generation(started, refused)
+    new_ca = install_and_request(lab, successor, started)
+    require(new_ca != old_ca, "The new execution claim reused the old provider CA")
+    stable, views = settled(lab, survivors, previous=before[owner])
+    require(stable == successor and views[stable]["term"] == after[successor]["term"]
+            and lab.application_process(resource) == application,
+            "The successor did not preserve the running Engine application under one term")
+    require(lab.process_state(lab.containers["port-controller"]) == controller_state
+            and all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in survivors),
+            "A surviving voter or the controller process changed during the outbound cut")
+    record["after"] = {"voters": views, "application": application, "ca_sha256": new_ca,
+                       "unconfigured": refused}
+    require(lab.action(successor, "destroy").get("destroyed") is True, "The public container did not destroy")
+    lab.clean_provider()
+    record["destroyed"] = True
+
+
 def verify_journal(data, process, *, restarted=False):
     entries = read_journal(data)
     cut = journal_match(entries, 0, JOURNAL_RULES["leader-killed"][0], subject=process)
@@ -642,8 +714,13 @@ def main():
                        help="exercise public leased WebSocket leadership and socket-owner loss")
     cases.add_argument("--invocation-relays", action="store_const", dest="case", const="invocation-relays",
                        help="exercise public invocation TCP and WebSocket relays across a term change")
+    cases.add_argument("--outbound-interception", action="store_const", dest="case", const="outbound",
+                       help="exercise public outbound HTTP and HTTPS after loss of the installing voter")
+    parser.add_argument("--egress-helper-image", help="immutable offline egress helper image for outbound")
     parser.set_defaults(case="fetch")
     args = parser.parse_args()
+    if (args.case == "outbound") != (args.egress_helper_image is not None):
+        parser.error("--egress-helper-image is required only for --outbound-interception")
     report, private = args.report.resolve(), args.private.resolve()
     platform = None
     created_report = False
@@ -662,6 +739,8 @@ def main():
         digests = preflight(lab, args.voter_image, revision, manifest)
         digest = controller_digest(lab, args.controller_image, revision, manifest)
         immutable_image(lab, args.scaffold_image)
+        if args.egress_helper_image is not None:
+            immutable_image(lab, args.egress_helper_image)
         engine_format = "{{.ID}}"
         guest_engine = lab.run(f"docker info --format '{engine_format}'", timeout=10).strip()
         require(guest_engine and guest_engine == lab.docker("info", "--format", engine_format, timeout=10),
@@ -671,16 +750,18 @@ def main():
         record.update(source_revision=revision, images={"voter": args.voter_image,
                       "controller": args.controller_image, "scaffold": args.scaffold_image},
                       binaries={**digests, "controller": digest})
+        if args.egress_helper_image is not None:
+            record["images"]["egress_helper"] = args.egress_helper_image
         guest = allocate_guest_run(lab)
         ident = "port-owner-" + secrets.token_hex(6)
         stage_image(lab, args.voter_image, report, f"{guest}/report", digests)
         platform = PortLab(lab, args.voter_image, args.controller_image, args.scaffold_image,
-                           guest, private, ident)
+                           guest, private, ident, helper_image=args.egress_helper_image)
         record["run"] = ident
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, digests["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)
         probes = {"fetch": exercise, "leased-websocket": exercise_leased,
-                  "invocation-relays": exercise_invocation_relays}
+                  "invocation-relays": exercise_invocation_relays, "outbound": exercise_outbound}
         probes[args.case](platform, processes, record)
         record["status"] = "passed"
     except (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

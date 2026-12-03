@@ -3,10 +3,10 @@
 //! The application under test: one registered Raft class for the `sdk` path,
 //! a native fetch handler and an Axum router on the same public listener.
 use crate::configuration::{worker_options, Namespace, Target, PROBE, SCRIPT};
-use crate::container_port;
 use crate::kv;
 use crate::queue;
 use crate::sql::{self, Request};
+use crate::{container_outbound, container_port};
 use anyhow::{Context as _, Result};
 use cellar::engine_api::{HttpResponse, RpcData, WorkerConfigOptions};
 use cellar::fleet::LoadedDeployment;
@@ -24,7 +24,7 @@ use subtle::ConstantTimeEq as _;
 /// Request bodies stay small; every operation is a short scripted step.
 const MAX_BODY: usize = 16 * 1024;
 
-pub fn deployment(target: Target) -> DeploymentGraph {
+pub fn deployment(target: Target, outbound: bool) -> DeploymentGraph {
     let (sql_bindings, kv_bindings) = match target {
         Target::Sql => (
             vec![
@@ -74,6 +74,14 @@ pub fn deployment(target: Target) -> DeploymentGraph {
             .into_iter()
             .map(queue::deployment)
             .collect();
+    }
+    if outbound {
+        graph.primary.services.push((
+            container_outbound::SERVICE_BINDING.into(),
+            container_outbound::SERVICE.into(),
+            None,
+        ));
+        graph.cohosted.push(container_outbound::deployment());
     }
     graph
 }

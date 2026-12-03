@@ -225,6 +225,7 @@ class ManifestStagingTests(unittest.TestCase):
         lab.root, lab.prefix, lab.user = "/guest/run", "10.231.4", "1000:1000"
         lab.network_name, lab.ident, lab.labels = "owned-network", "port-owner-run", []
         lab.controller_image, lab.scaffold_image = "controller-image", "scaffold-image"
+        lab.helper_image = "sha256:" + "d" * 64
         lab.provider_owner, lab.containers = "owner", {}
         lab.voters = [{"slot": slot, "disk": f"/guest/slot-{slot}"} for slot in range(3)]
 
@@ -236,6 +237,9 @@ class ManifestStagingTests(unittest.TestCase):
         self.assertIn("type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock", create)
         self.assertIn("name=owned-network,ip=10.231.4.3", create)
         self.assertEqual(start, ("start", "c" * 64))
+        config, mode = lab.lab.files["/guest/run/port-controller"]["controller.json"]
+        self.assertEqual(json.loads(config)["helper_image"], lab.helper_image)
+        self.assertEqual(mode, 0o600)
         for slot in range(3):
             disk = f"/guest/slot-{slot}"
             self.assertIn(f"install -m 600 -- /guest/run/port-controller/state/clients/slot-{slot}.json "
@@ -459,3 +463,50 @@ class InvocationRelayTests(unittest.TestCase):
 
         lab = SlowTarget()
         probe.exercise_invocation_relays(lab, lab.processes, {})
+
+
+class FakeOutboundLab(FakeLab):
+    def __init__(self, *, stale_rule=False, reused_ca=False, replaced_app=False):
+        super().__init__()
+        self.stale_rule = stale_rule
+        self.reused_ca = reused_ca
+        self.replaced_app = replaced_app
+
+    def outbound(self, slot, operation):
+        assert slot == (2 if self.killed else 1)
+        self.calls.append(("outbound", operation, slot))
+        if operation == "unconfigured" and self.stale_rule:
+            raise RunnerError("an old outbound rule served after claim revocation")
+        ca = ("b" if self.killed and not self.reused_ca else "a") * 64
+        return {"generation": 1, "resource": "a" * 64,
+                "ca_sha256": ca if operation == "https" else None}
+
+    def application_process(self, resource):
+        return {"resource": resource, "pid": 51 + int(self.killed and self.replaced_app), "start_ticks": 300}
+
+
+class OutboundInterceptionTests(unittest.TestCase):
+    def test_old_rules_refuse_then_new_claim_intercepts_with_a_fresh_ca(self):
+        lab, record = FakeOutboundLab(), {}
+        probe.exercise_outbound(lab, lab.processes, record)
+        self.assertEqual([call for call in lab.calls if call[0] != "http"], [
+            ("outbound", "start", 1), ("outbound", "install-http", 1), ("outbound", "http", 1),
+            ("outbound", "install-https", 1), ("outbound", "https", 1), ("kill", 1),
+            ("outbound", "unconfigured", 2), ("outbound", "install-http", 2),
+            ("outbound", "http", 2), ("outbound", "install-https", 2), ("outbound", "https", 2),
+            ("destroy", 2), ("verified-provider-cleanup",),
+        ])
+        self.assertEqual(record["before"]["application"], record["after"]["application"])
+        self.assertNotEqual(record["before"]["ca_sha256"], record["after"]["ca_sha256"])
+
+    def test_probe_refuses_stale_authority_ca_reuse_and_changed_engine_process(self):
+        for overrides, error in (
+            ({"stale_rule": True}, "old outbound rule"),
+            ({"reused_ca": True}, "reused the old provider CA"),
+            ({"replaced_app": True}, "preserve the running Engine application"),
+        ):
+            with self.subTest(overrides=overrides):
+                lab, record = FakeOutboundLab(**overrides), {}
+                with self.assertRaisesRegex(RunnerError, error):
+                    probe.exercise_outbound(lab, lab.processes, record)
+                self.assertNotIn("destroyed", record)

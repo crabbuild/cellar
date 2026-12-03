@@ -57,19 +57,25 @@ pub(crate) fn adapter(
     );
     let mut server_roots = RootCertStore::empty();
     server_roots.add(CertificateDer::from(endpoint.ca))?;
-    let controller = RemoteController::new(
-        domain,
-        transport_options(endpoint.address),
-        endpoint.identity,
-        endpoint.limits,
-        ClientTls {
-            certificates: vec![CertificateDer::from(endpoint.client_certificate)],
-            key: PrivatePkcs8KeyDer::from(endpoint.client_key).into(),
-            server_roots,
-            server_name: TLS_NAME.try_into()?,
-            server_certificate_sha256: endpoint.server_pin,
-        },
-    )?;
+    let tls = ClientTls {
+        certificates: vec![CertificateDer::from(endpoint.client_certificate)],
+        key: PrivatePkcs8KeyDer::from(endpoint.client_key).into(),
+        server_roots,
+        server_name: TLS_NAME.try_into()?,
+        server_certificate_sha256: endpoint.server_pin,
+    };
+    let options = transport_options(endpoint.address);
+    let controller = match &endpoint.outbound {
+        Some(policy) => RemoteController::new_with_docker_outbound(
+            domain,
+            options,
+            endpoint.identity,
+            endpoint.limits,
+            tls,
+            policy,
+        ),
+        None => RemoteController::new(domain, options, endpoint.identity, endpoint.limits, tls),
+    }?;
     let provider = ControllerProvider::from_endpoint(controller)?;
     Ok(Arc::new(NativeContainerAdapter::new(
         Arc::new(provider),
@@ -90,6 +96,7 @@ enum Action {
     SocketEndpoint,
     InvocationRelays,
     HoldInvocationRelays,
+    Outbound(crate::container_outbound::Action),
     Destroy,
 }
 
@@ -346,6 +353,9 @@ pub(crate) async fn execute(context: &Context, input: &str) -> Result<Value> {
                 matches!(action, Action::HoldInvocationRelays),
             )
             .await
+        }
+        Action::Outbound(action) => {
+            crate::container_outbound::execute(context, &container, action).await
         }
         Action::Destroy => {
             container.destroy(context).await?;

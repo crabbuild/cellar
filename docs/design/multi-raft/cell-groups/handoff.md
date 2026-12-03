@@ -33,7 +33,11 @@ JavaScript and 592 Python cells.
    values.
 3. Use the Docker bridge and independent voter kill driver from #306 to
    exercise leased port owner loss and invocation relay revocation across a
-   term change. The volume design specifies how old-host fencing, physical
+   term change. The independent outbound probe now configures the remote
+   controller and checks HTTP and HTTPS through the public SDK before and
+   after killing the installing voter. It requires rejection of the old
+   rules, a fresh CA and the same running Engine application. The physical
+   run remains due. The volume design specifies how old-host fencing, physical
    mount identity and archive-cut selection survive retries and controller
    loss. Capture and restore implementation and fault evidence remain due.
    The V8 and CPython storage probes are in the runner. A focused CPython

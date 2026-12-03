@@ -12,6 +12,7 @@
 // The runner's configuration and private files live on the host filesystem.
 #![allow(clippy::disallowed_methods)]
 mod application;
+mod container_outbound;
 mod container_port;
 mod ingress;
 mod kv;
@@ -21,7 +22,10 @@ mod replacement_diagnostic;
 mod sql;
 
 use anyhow::{Context as _, Result};
-use cellar::sdk::{ExecutionDomain, Host};
+use cellar::sdk::{
+    containers::{ContainerAdapter, ContainerOutboundProtocol},
+    ExecutionDomain, Host,
+};
 use cellar_primitive_coverage::{configuration, queue, unmanaged};
 use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
@@ -62,9 +66,15 @@ fn provision(directory: PathBuf) -> Result<()> {
                 .as_deref()
                 .map(|path| container_port::adapter(domain.clone(), path))
                 .transpose()?;
+            let outbound = adapter.as_ref().is_some_and(|adapter| {
+                adapter
+                    .outbound_authority(ContainerOutboundProtocol::Http)
+                    .is_some()
+            });
             let application =
                 application::application(config.token()?.into(), config.target, adapter)?;
-            application.validate_deployment(&application::deployment(config.target).primary)?;
+            application
+                .validate_deployment(&application::deployment(config.target, outbound).primary)?;
             match config.mode {
                 Mode::Managed => managed::provision(&config, application).await,
                 Mode::Unmanaged => unmanaged::provision(&config, application, &directory).await,
@@ -93,16 +103,27 @@ fn serve() -> Result<()> {
         .as_deref()
         .map(|path| container_port::adapter(domain.clone(), path))
         .transpose()?;
+    let outbound = adapter.as_ref().is_some_and(|adapter| {
+        adapter
+            .outbound_authority(ContainerOutboundProtocol::Http)
+            .is_some()
+    });
     let ingress = ingress::Ingress::new(&config, &domain, token.clone(), observed.clone())?;
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let servers = Arc::new(Mutex::new(Vec::new()));
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
     let target = config.target;
-    let mut host =
-        Host::local(application::deployment(target)).register(SCRIPT, VERSION, move || {
-            application::application(factory.clone(), target, adapter.clone())
+    let mut host = Host::local(application::deployment(target, outbound)).register(
+        SCRIPT,
+        VERSION,
+        move || application::application(factory.clone(), target, adapter.clone()),
+    )?;
+    if outbound {
+        host = host.register(container_outbound::SERVICE, VERSION, || {
+            Ok(container_outbound::application())
         })?;
+    }
     if let Some(observed) = observed {
         for script in [queue::SOURCE_SCRIPT, queue::DESTINATION_SCRIPT] {
             let observed = observed.clone();

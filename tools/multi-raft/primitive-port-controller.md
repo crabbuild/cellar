@@ -105,3 +105,14 @@ invocation's deadline, and that invocation must return a refusal. The
 successor exchanges bytes through fresh relays on the same container
 generation and listener. The server records one WebSocket handshake per
 invocation.
+
+Add `--outbound-interception --egress-helper-image "$egress_helper_image"`
+to exercise HTTP and HTTPS through the public outbound interceptor. Use the
+pinned curl application image as `--scaffold-image` for this run. It must
+provide `/bin/sleep`, `/bin/sh` and `/usr/bin/curl`. Voters receive the exact
+outbound policy in their private controller manifests. The first leader
+installs both rules and sends requests to the cohosted service, then the
+driver kills that leader. The successor must fail closed with no rule
+installed, then intercept again under its new claim and a fresh CA. The
+same Engine application and controller processes must stay alive throughout
+the cut. The probe records only the public CA digest.

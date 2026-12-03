@@ -14,7 +14,7 @@ use cellar::sdk::{
     ExecutionDomain, HandlerFuture,
 };
 use cellar_container::controller::{
-    docker::{DockerBackend, DockerHistoryFence, DockerOptions},
+    docker::{DockerBackend, DockerHistoryFence, DockerOptions, DockerOutboundOptions},
     remote::{ControllerServer, Permission, ServerTls},
 };
 use cellar_primitive_coverage::{
@@ -52,6 +52,7 @@ struct Config {
     image: String,
     owner: String,
     state_dir: PathBuf,
+    helper_image: Option<String>,
 }
 
 impl Config {
@@ -93,7 +94,16 @@ impl Config {
             max_sessions: 4,
             max_body_bytes: 4096,
             max_operation_ms: 10_000,
-            outbound: None,
+            outbound: self
+                .helper_image
+                .as_ref()
+                .map(|image| DockerOutboundOptions {
+                    helper_image: image.clone(),
+                    executable: "/opt/cellar-egress/bin/cellar-egress".into(),
+                    nft_path: "/usr/sbin/nft".into(),
+                    dns: SocketAddr::from(([127, 0, 0, 11], 53)),
+                    https: true,
+                }),
         }
     }
 }
@@ -169,6 +179,7 @@ impl ClientManifests {
         state_dir: &Path,
         address: SocketAddr,
         controller: &ExecutionController,
+        outbound: Option<&DockerOptions>,
     ) -> Result<()> {
         let staging = state_dir.join("clients.pending");
         let ready = state_dir.join("clients");
@@ -182,6 +193,7 @@ impl ClientManifests {
                 server_pin: self.pin,
                 client_certificate: voter.certificate.to_vec(),
                 client_key: voter.key,
+                outbound: outbound.cloned(),
             })?;
             ensure!(
                 manifest.len() as u64 <= MAX_ENDPOINT_BYTES,
@@ -220,6 +232,7 @@ async fn main() -> Result<()> {
     let config = Config::load(Path::new(&path))?;
     let policy = config.policy();
     policy.identity()?;
+    let outbound = policy.outbound.is_some().then(|| policy.clone());
     let (tls, clients) = credentials()?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -265,7 +278,12 @@ async fn main() -> Result<()> {
                 )
                 .await?;
                 let result = async {
-                    clients.publish(&config.state_dir, server.address(), &controller)?;
+                    clients.publish(
+                        &config.state_dir,
+                        server.address(),
+                        &controller,
+                        outbound.as_ref(),
+                    )?;
                     eprintln!("Docker port controller listening on {}", server.address());
                     cellar::asyncrt::select_biased! {
                         "stop the Docker port controller on a process shutdown signal";
