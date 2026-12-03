@@ -174,15 +174,44 @@ pub(super) async fn exercise_event_wait(
         "the follower did not forward the committed Workflow status"
     );
 
+    // Public status can use another replica's fresh proof. Pin the issuer
+    // for the refusal check so a healthy alternate cannot win the query.
+    let expected = instance_version(cluster, group, EVENT_INSTANCE, 101).await?;
+    let cell = cluster.hosts[follower].cell(expected.history.clone())?;
+    let contract = cell.contract("__sqlIngressSequence")?;
+    let options = QueryOptions {
+        timeout: TIMEOUT,
+        routing: QueryRouting::Replicas {
+            members: vec![MemberId::new(owner as u64 + 1)?],
+            attempt_timeout: TIMEOUT,
+            leader_fallback: false,
+        },
+        ..Default::default()
+    };
+    let verified = cell
+        .query(
+            ProposalId::new([102; 16])?,
+            &contract,
+            0_u64.to_be_bytes().to_vec(),
+            options.clone(),
+        )
+        .await?;
+    ensure!(verified.version.covers(&expected)?);
+    let invocation = ProposalId::new([103; 16])?;
     clock.offsets_ms[owner].store(issuer_lead_limit * 2, Ordering::SeqCst);
     ensure!(clock.now(owner) - clock.now(follower) > issuer_lead_limit);
-    let rejected = call_at(cluster, follower, "status", EVENT_INSTANCE).await;
+    let rejected = cell
+        .query(invocation, &contract, 0_u64.to_be_bytes().to_vec(), options)
+        .await;
     clock.restore();
     let error = rejected
         .err()
-        .context("forwarded Workflow status accepted a version outside the signed allowance")?;
+        .context("the selected issuer returned a Workflow version outside the signed allowance")?;
     ensure!(
-        error.to_string().contains("Transport(Authentication)"),
+        matches!(
+            error.as_ref(),
+            CellDispatchError::Transport(TransportError::Authentication)
+        ),
         "over-limit issuer clock lead returned another error: {error:#}"
     );
     let recovered = call_at(cluster, follower, "status", EVENT_INSTANCE)
