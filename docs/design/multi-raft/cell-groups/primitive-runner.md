@@ -793,6 +793,15 @@ rearmed read before the old expiry or after the new one, and a deadline that
 differs from the public list result. The expanded clock run still needs
 constrained Docker and RustFS results.
 
+The positive TTL drill runs the three setup writes, absent readbacks and
+rearm writes concurrently within their respective phases. For the rewind it
+targets 2,500 ms before the earliest recorded original deadline. If expiry
+recovery arrives too late and would require a step greater than 5,500 ms,
+the test refuses before changing those clocks. The runner keeps the production
+node lease configuration and the original request and enrollment deadlines.
+The readback still has to finish before the captured expiry. A separate
+physical lease-expiry run must demonstrate refusal after authority is lost.
+
 The managed materialized/Quorum `c06bd071b` pilot on a fresh guest root
 completed the three voter clock rewinds to -31,807 ms. The SDK readback
 timed out, all three voters reported `NodeLeaseExpired`, and the report

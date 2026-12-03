@@ -11,14 +11,35 @@ use crate::{
     primitive_leader::{select_leader, settled, view},
 };
 use anyhow::{ensure, Context as _, Result};
+use futures_util::future::try_join_all;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
 
 const GROUP: &str = "kv";
 const VOTERS: &[usize] = &[0, 1, 2];
 const TTL_SECONDS: i64 = 120;
-const REWIND_WINDOW_MS: i64 = 30_000;
+const REWIND_WINDOW_MS: i64 = 2_500;
+// Leave room under the runner's default 10-second node lease. Fail before
+// injection if setup makes the positive readback require a larger step.
+const MAX_REWIND_MS: i64 = 5_500;
 const REARMED: &str = "rearmed";
+
+fn rewind_offset(offset_ms: i64, expired_at: i64, first_expiry: i64) -> Result<i64> {
+    let elapsed = expired_at
+        .checked_sub(first_expiry)
+        .filter(|elapsed| *elapsed >= 0)
+        .context("KV expiry recovery wall clock preceded the first expiry")?;
+    let step = elapsed
+        .checked_add(REWIND_WINDOW_MS)
+        .context("KV clock rewind overflow")?;
+    ensure!(
+        step <= MAX_REWIND_MS,
+        "KV expiry recovery needs a {step} ms rewind to cover all original TTLs; test budget is {MAX_REWIND_MS} ms"
+    );
+    offset_ms
+        .checked_sub(step)
+        .context("KV clock offset overflow")
+}
 
 async fn send(
     deployment: &Deployment,
@@ -113,6 +134,46 @@ impl ExpiringKey {
         );
         Ok(state)
     }
+
+    async fn verify_expired(
+        &self,
+        deployment: &Deployment,
+        successor: &Slot,
+        first_expiry: i64,
+    ) -> Result<(KvTtlReadback, Value)> {
+        let before = observe_clock(deployment, successor).await?;
+        let (reply, _) = send(
+            deployment,
+            successor,
+            self.path,
+            &Command::new(client_id()?, 1)?,
+            &json!({"name":"get","key":self.key}),
+        )
+        .await?;
+        let after = observe_clock(deployment, successor).await?;
+        ensure!(
+            before.wall_ms < first_expiry && after.wall_ms < first_expiry,
+            "rewind window elapsed before {} readback",
+            self.key
+        );
+        ensure!(
+            reply.is_null(),
+            "{} resurrected after the wall-clock rewind: {reply}",
+            self.key
+        );
+        Ok((
+            KvTtlReadback {
+                voter: successor.process.clone(),
+                wall_before_ms: before.wall_ms,
+                wall_after_ms: after.wall_ms,
+                mono_before_ms: before.monotonic_ms,
+                mono_after_ms: after.monotonic_ms,
+                old_expiry_floor_ms: self.expiry_floor_ms,
+                new_expiry_floor_ms: None,
+            },
+            reply,
+        ))
+    }
 }
 
 pub(super) async fn exercise(
@@ -133,10 +194,12 @@ pub(super) async fn exercise(
     shift_clock(deployment, &mut lab, faults, old, 0, 120).await?;
     shift_clock(deployment, &mut lab, faults, successor, 0, -120).await?;
 
-    let mut keys = Vec::new();
-    for path in Path::APPLICATION {
-        keys.push(ExpiringKey::create(deployment, old, path, TEXT).await?);
-    }
+    let keys = try_join_all(
+        Path::APPLICATION
+            .into_iter()
+            .map(|path| ExpiringKey::create(deployment, old, path, TEXT)),
+    )
+    .await?;
     let first_expiry = keys
         .iter()
         .map(|key| key.expiry_floor_ms)
@@ -209,45 +272,17 @@ pub(super) async fn exercise(
     faults.physical("timer-recovered", &[successor]);
 
     // Read before the old TTL can filter anything. A stored row would reappear.
-    let rewind_ms = 200 - (expired_at - first_expiry) - REWIND_WINDOW_MS;
+    let rewind_ms = rewind_offset(200, expired_at, first_expiry)?;
     for (slot, previous) in [(successor, 200), (old, 120), (follower, 0)] {
         shift_clock(deployment, &mut lab, faults, slot, previous, rewind_ms).await?;
     }
-    for key in &keys {
-        let before = observe_clock(deployment, successor).await?;
-        let (reply, _) = send(
-            deployment,
-            successor,
-            key.path,
-            &Command::new(client_id()?, 1)?,
-            &json!({"name":"get","key":key.key}),
-        )
-        .await?;
-        let readback = observe_clock(deployment, successor).await?;
-        ensure!(
-            readback.wall_ms < first_expiry,
-            "rewind window elapsed before {} readback",
-            key.key
-        );
-        ensure!(
-            reply.is_null(),
-            "{} resurrected after the wall-clock rewind: {reply}",
-            key.key
-        );
-        faults.kv_ttl(
-            key.path,
-            "kv-ttl-absent",
-            &key.key,
-            KvTtlReadback {
-                voter: successor.process.clone(),
-                wall_before_ms: before.wall_ms,
-                wall_after_ms: readback.wall_ms,
-                mono_before_ms: before.monotonic_ms,
-                mono_after_ms: readback.monotonic_ms,
-                old_expiry_floor_ms: key.expiry_floor_ms,
-                new_expiry_floor_ms: None,
-            },
-        );
+    let absent = try_join_all(
+        keys.iter()
+            .map(|key| key.verify_expired(deployment, successor, first_expiry)),
+    )
+    .await?;
+    for (key, (readback, reply)) in keys.iter().zip(absent) {
+        faults.kv_ttl(key.path, "kv-ttl-absent", &key.key, readback);
         let absent = outcome(OutcomeKind::Observed, &Value::Null, &Value::Null)?;
         records
             .get_mut(&key.path)
@@ -263,12 +298,14 @@ pub(super) async fn exercise(
 
     // A later value at the same key has its own expiry. Move past every old
     // expiry again while the new values are still inside their own lifetimes.
-    let mut rearmed = Vec::new();
-    for key in keys {
+    let rearmed = try_join_all(keys.iter().map(|key| async {
         let fresh = ExpiringKey::create(deployment, successor, key.path, REARMED).await?;
         ensure!(fresh.key == key.key && fresh.expiry_floor_ms > last_expiry);
-        faults.push(key.path, "kv-ttl-rearmed", &fresh.key);
-        rearmed.push((key.expiry_floor_ms, fresh));
+        Ok::<_, anyhow::Error>((key.expiry_floor_ms, fresh))
+    }))
+    .await?;
+    for (_, fresh) in &rearmed {
+        faults.push(fresh.path, "kv-ttl-rearmed", &fresh.key);
     }
     let now = observe_clock(deployment, successor).await?.wall_ms;
     let forward_ms = rewind_ms + (last_expiry + 1_000 - now).max(1_000);
@@ -329,5 +366,23 @@ pub(super) async fn exercise(
                 "none",
             ));
     }
+    Ok(())
+}
+
+#[test]
+fn rewind_covers_original_ttls_within_the_test_budget() -> Result<()> {
+    let first_expiry = 120_000;
+    let offset = 200;
+    let allowed_elapsed = MAX_REWIND_MS - REWIND_WINDOW_MS;
+    for elapsed in [0, 1_000, allowed_elapsed] {
+        let recovered_at = first_expiry + elapsed;
+        let rewind = rewind_offset(offset, recovered_at, first_expiry)?;
+        assert_eq!(
+            recovered_at - offset + rewind,
+            first_expiry - REWIND_WINDOW_MS
+        );
+    }
+    assert!(rewind_offset(offset, first_expiry - 1, first_expiry).is_err());
+    assert!(rewind_offset(offset, first_expiry + allowed_elapsed + 1, first_expiry).is_err());
     Ok(())
 }

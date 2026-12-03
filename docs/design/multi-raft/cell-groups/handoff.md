@@ -807,8 +807,12 @@ failed baseline so each family drill can establish that it reached its fault.
    clock offsets before attributing the failure to KV. The runner now
    brackets both public TTL readbacks with the successor's wall and monotonic
    samples and checks those windows against the original and rearmed public
-   list results. The signed operator path has an opt-in edit identity bound
-   to the target history, client,
+   list results. The positive drill now issues the three ingress paths in
+   parallel within each phase and refuses a rewind greater than 5,500 ms
+   before changing the clocks. It still requires all three absent readbacks
+   before their captured expiry. A constrained rerun and a separate
+   physical lease-expiry refusal remain due. The signed operator path has
+   an opt-in edit identity bound to the target history, client,
    sequence and retry horizon. It reconstructs the original input and checks
    for a durable receipt before publishing external bytes. The constrained
    Docker/RustFS `kv-operator-revisions-leader-mmq2` pilot at `d3d52fea6`
