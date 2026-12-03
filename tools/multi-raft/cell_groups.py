@@ -689,6 +689,15 @@ SUITES = {
         "restart, archive PUT refusal, RF3 voter replacement through a standby, park/wake and quorum refusal. Host-native TLS voters share a process; "
         "no HTTP/operator CLI, independent voter limits, sustained load or all-voter disk loss is qualified by this suite.",
     ),
+    "python-filesystem-leader": (
+        "shared_filesystem",
+        ("rustfs_python_shared_filesystem_recovers_after_leader_stop",),
+        "CPython filesystem and Storage state after the shared-group leader stops",
+        "Materialized Quorum through Axum. Publish a checked file and cell-state batch, then "
+        "verify exact payload, inode and metadata after renaming the open file and stopping "
+        "the owner. A retired descriptor refuses a write with no completed bytes. The voters "
+        "share one host process.",
+    ),
     "filesystem-conformance": (
         "native_cell_groups_primitives",
         ("rustfs_filesystem_native_conformance_uses_shared_group_storage",),
@@ -1286,6 +1295,7 @@ ADAPTER_PACKAGES = {
     "python-bindings": ("cellar-python", "embed"),
     "python-cron-leader": ("cellar-python", "embed"),
     "python-alarm-leader": ("cellar-python", "embed"),
+    "python-filesystem-leader": ("cellar-python", "embed"),
     "javascript-queue-s3": ("cellar-javascript", "embed,node"),
     "python-queue-s3": ("cellar-python", "embed"),
     "python-named-service-cancellation": ("cellar-python", "embed"),
@@ -1882,6 +1892,7 @@ def main():
                                                    "javascript-queue-s3", "python-queue-s3",
                                                    "python-axum-websockets",
                                                    "javascript-axum-websockets",
+                                                   "python-filesystem-leader",
                                                ) else 2)}), flush=True)
 
 

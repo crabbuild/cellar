@@ -357,8 +357,8 @@ JavaScript and 592 Python cells.
    before the parent fetch returned. Both runs used owned RustFS with the
    original five-second deadline. The byte-bounded variant was tested on
    host source `279f9eaae`. One run expired during the first combined
-   write and the repeat expired during initial SQL setup after its child
-   returned. Both used owned RustFS. These runs used different host
+   write. The repeat returned HTTP 500 during initial SQL setup after
+   the child returned. Both used owned RustFS. These runs used different host
    source from the first experiment. The variant stays outside the
    branch, and the full compound binding scenario remains open.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
@@ -399,6 +399,14 @@ JavaScript and 592 Python cells.
    reconnected. The three voters in each run started in one host process.
    The remaining Axum profiles and independent process faults still need
    evidence.
+   The hosted `python-filesystem-leader` check passed both the development
+   store and owned RustFS at materialized Quorum on host `004aacbdc`.
+   Through Axum, a CPython cell committed a checked file and Storage
+   batch, renamed the open file, and preserved its inode. After the
+   group leader stopped, both surviving ingresses returned the original
+   8,195 bytes, file and directory stat fields, cell history and business
+   marker. Writing through the retired descriptor returned
+   `ContextExpired/not_committed` with zero completed bytes.
    The hosted `python-cron-leader` suite passed on owned RustFS at
    materialized Quorum with host `004aacbdc`. It stopped the voter owning
    the armed cron occurrence. A successor held the same cron cell and

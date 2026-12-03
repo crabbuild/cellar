@@ -197,3 +197,9 @@ name = "shared_alarm"
 path = "tests/shared_alarm.rs"
 harness = false
 required-features = ["embed"]
+
+[[test]]
+name = "shared_filesystem"
+path = "tests/shared_filesystem.rs"
+harness = false
+required-features = ["embed"]

@@ -160,6 +160,7 @@ class SqlCampaignTests(unittest.TestCase):
                                      "javascript-queue-s3", "python-queue-s3",
                                      "python-axum-websockets",
                                      "javascript-axum-websockets",
+                                     "python-filesystem-leader",
                                  ) else 2)
                 if suite == "native-docker":
                     self.assertEqual(summary["rustfs_cases"], 7)
@@ -608,6 +609,14 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_named_service")
         self.assertEqual(cases, ("rustfs_python_shared_named_service_cancels_after_checkpoint",))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.campaign(suite=suite)
+
+    def test_filesystem_leader_selects_the_hosted_cpython_adapter(self):
+        suite = "python-filesystem-leader"
+        target, cases, _, _ = cell_groups.SUITES[suite]
+        self.assertEqual(target, "shared_filesystem")
+        self.assertEqual(cases, ("rustfs_python_shared_filesystem_recovers_after_leader_stop",))
         self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
         self.campaign(suite=suite)
 
