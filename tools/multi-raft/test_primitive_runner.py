@@ -323,10 +323,10 @@ class V8StorageTests(unittest.TestCase):
             self.assertEqual(role["source_revision"], revision)
             self.assertEqual(role["build"]["image"], immutable_image)
             archive = coverage.Artifacts(report).bytes(role["artifact"])
-            self.assertEqual(coverage.verify_v8_storage(archive, sources), package)
+            self.assertEqual(coverage.verify_javascript_storage(archive, sources), package)
             self.assertEqual(runner.stage_v8_guest(instance, immutable_image, report, revision, sources), role)
             with self.assertRaisesRegex(coverage.CoverageError, "build inputs differ from committed source"):
-                coverage.verify_v8_storage(archive, {**sources, coverage.V8_STORAGE_INPUTS["app.mjs"]: "c" * 64})
+                coverage.verify_javascript_storage(archive, {**sources, coverage.V8_STORAGE_INPUTS["app.mjs"]: "c" * 64})
             with self.assertRaisesRegex(coverage.CoverageError, "build inputs differ from committed source"):
                 coverage.verify_v8_storage(archive, {**sources, coverage.V8_STORAGE_LOCK: "c" * 64})
             package["app.bundle.js"] += b"tamper"
@@ -1270,6 +1270,8 @@ class AssemblyTests(unittest.TestCase):
             for role in ("voter", "cli", "test"):
                 (report / "binaries/native" / role).write_bytes(role.encode())
             planned = runner.plan(runner.load_inventory(), ["sql-binding"], ["retry"])[0]
+            binaries = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+            binaries["application"] = binaries["voter"]
             contexts = []
             for index, cell in enumerate(planned["cells"]):
                 prefix = f"executions/x-1/cells/{index}"
@@ -1277,6 +1279,7 @@ class AssemblyTests(unittest.TestCase):
                 for name in ("observations.json", "ledger.json"):
                     (report / prefix / "artifacts" / name).write_text("{}")
                 context = {"cell": cell["cell"], "case": planned["case"], "configuration": cell["configuration"],
+                           "binaries": binaries,
                            "artifact_prefix": f"{prefix}/artifacts"}
                 (report / prefix / "context.json").write_text(json.dumps(context))
                 contexts.append(f"{prefix}/context.json")
@@ -1304,6 +1307,55 @@ class AssemblyTests(unittest.TestCase):
             self.assertEqual(run["journal"]["path"], "executions/x-1/journal.jsonl")
             self.assertEqual(set(run["binaries"]), set(runner.ROLES))
         self.assertEqual({binary["role"] for binary in value["binaries"]}, set(runner.ROLES))
+
+    def test_report_uses_each_guest_feature_package_and_observed_executables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            inventory = runner.load_inventory()
+            revision = "a" * 40
+            attempts = []
+            for feature, runtime in (("javascript", "v8"), ("python", "cpython")):
+                planned = runner.plan(inventory, [f"{feature}-cell-storage"], ["retry"])[0]
+                package = runner.stage_guest_package(report, revision, f"{runtime} fixture".encode(),
+                                                    feature=feature, runtime=runtime)
+                binaries = {"application": package["artifact"]["sha256"]}
+                for role in ("voter", "cli", "test"):
+                    data = f"{feature} {role}".encode()
+                    (report / "binaries" / feature / role).write_bytes(data)
+                    binaries[role] = coverage.sha(data)
+                self.assertEqual(len(planned["cells"]), 1)
+                cell = planned["cells"][0]
+                execution = f"executions/{feature}-1"
+                prefix = f"{execution}/artifacts"
+                (report / prefix).mkdir(parents=True)
+                for name in ("observations.json", "ledger.json"):
+                    (report / prefix / name).write_text("{}")
+                for name in ("output.log", "journal.jsonl"):
+                    (report / execution / name).write_text("fixture\n")
+                context = {"cell": cell["cell"], "case": planned["case"], "configuration": cell["configuration"],
+                           "binaries": binaries, "artifact_prefix": prefix}
+                context_path = f"{execution}/context.json"
+                (report / context_path).write_text(json.dumps(context))
+                attempts.append({"execution": f"{feature}-1", "cells": [cell["cell"]], "passed": True, "evidence": True,
+                                 "source_revision": revision, "exit_code": 0, "argv": [f"binaries/{feature}/test"],
+                                 "checks": {context_path: {"passed": True}}})
+            (report / "attempts.json").write_text(json.dumps(attempts))
+            with mock.patch.object(runner, "source_manifest", return_value={}):
+                summary = runner.assemble(report)
+            self.assertEqual((summary["status"], summary["cited_cells"]), ("diagnostic", 2))
+            result = json.loads((report / "report.json").read_text())
+            manifests = {role["id"]: role for role in result["binaries"]}
+            for run in result["runs"]:
+                feature = run["configuration"]["feature"]
+                self.assertEqual(set(run["binaries"]), set(runner.ROLES))
+                for role, ident in run["binaries"].items():
+                    manifest = manifests[ident]
+                    name = "application.tar" if role == "application" else role
+                    self.assertEqual((manifest["role"], manifest["feature"]), (role, feature))
+                    self.assertEqual(manifest["artifact"]["path"], f"binaries/{feature}/{name}")
+            (report / "binaries/python/voter").write_bytes(b"replacement")
+            with self.assertRaisesRegex(lab.RunnerError, "staged python binaries differ"):
+                runner.assemble(report)
 
 
 if __name__ == "__main__":

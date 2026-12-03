@@ -38,8 +38,11 @@ JavaScript and 592 Python cells.
    loss. Capture and restore implementation and fault evidence remain due.
    The V8 and CPython storage probes are in the runner. A focused CPython
    lifecycle fixture checks same-cell writes after the guest parks and context
-   revocation on cancellation. Hosted execution, forwarded Queue at extent/S3
-   and the full language schedule remain due.
+   revocation on cancellation. Report assembly verifies feature-specific
+   executable and package digests, with Node, V8 and CPython storage package
+   checks. The single-group probes remain diagnostic. Hosted execution,
+   forwarded Queue at extent/S3 and the two-group language fault drivers and
+   per-symbol evidence remain due.
 
 CG-15 owns combined fault and load qualification. CG-16 owns the public
 default switch after CG-17 qualification.

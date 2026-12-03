@@ -253,6 +253,19 @@ def verify_v8_storage(data, source_inputs):
     return files
 
 
+def verify_javascript_storage(data, source_inputs):
+    """Select the packaged runtime by its canonical archive layout."""
+    require(0 < len(data) <= MAX_PACKAGE_BYTES, "JavaScript storage package exceeds its size bound")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            first = archive.next()
+    except tarfile.TarError as error:
+        raise CoverageError("Invalid JavaScript storage package archive") from error
+    if first is not None and first.name == min(V8_STORAGE_FILES):
+        return verify_v8_storage(data, source_inputs)
+    return verify_node_storage(data, source_inputs)
+
+
 def verify_python_storage(data, source_inputs):
     """Bind the packaged application and capture to the committed source."""
     files = unpack_storage(data, PYTHON_STORAGE_FILES, "CPython", limit=MAX_PYTHON_PACKAGE_BYTES)
@@ -1038,6 +1051,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         covered.add(cell)
     require(covered == set(expected), f"Missing {len(set(expected) - covered)} mandatory primitive coverage cells")
     verified_guests = set()
+    storage_verifiers = {NODE_STORAGE_ENTRY: verify_javascript_storage, PYTHON_STORAGE_ENTRY: verify_python_storage}
     for run in runs:
         entry, scenario, case, config, faults = expected[run["cell"]]
         require(run["case"] == case and same_config(run["configuration"], config),
@@ -1050,12 +1064,12 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
             selected[role] = binaries[ident]
         require(config["feature"] != "native" or selected["test"]["artifact"]["sha256"] == test_sha256,
                 "Native primitive test executable differs from task evidence")
-        if entry["id"] == NODE_STORAGE_ENTRY:
+        if verify_storage := storage_verifiers.get(entry["id"]):
             application = selected["application"]
             require(application["artifact"]["sha256"] != selected["voter"]["artifact"]["sha256"],
-                    "The Node storage application must be a separate voter package")
+                    "The guest storage application must be a separate voter package")
             if application["id"] not in verified_guests:
-                verify_node_storage(artifacts.bytes(application["artifact"]), inputs)
+                verify_storage(artifacts.bytes(application["artifact"]), inputs)
                 verified_guests.add(application["id"])
         command = run["command"]
         fields(command, "argv exit_code output", "primitive command")

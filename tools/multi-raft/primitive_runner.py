@@ -445,6 +445,27 @@ def artifact(report, path):
     return {"path": str(path.relative_to(report)), "sha256": sha_file(path)}
 
 
+def report_binaries(report, feature, revision):
+    require(feature in coverage.FEATURES, f"Unknown report feature {feature}")
+    directory = report / "binaries" / feature
+    binaries = {role: {"id": f"{feature}-{role}", "role": role, "source_revision": revision,
+                       "feature": feature, "artifact": artifact(report, directory / role)}
+                for role in ("voter", "cli", "test")}
+    if feature == "native":
+        application = {**binaries["voter"], "id": "native-application", "role": "application"}
+    else:
+        staged = coverage.read_json((directory / "application.json").read_bytes())
+        require(isinstance(staged, dict) and staged.get("feature") == feature and staged.get("role") == "application"
+                and staged.get("source_revision") == revision and coverage.matches(staged.get("id"), coverage.ID),
+                f"Staged {feature} application role or source revision differs")
+        package = artifact(report, directory / "application.tar")
+        require(staged.get("artifact") == package and package["sha256"] != binaries["voter"]["artifact"]["sha256"],
+                f"Staged {feature} application package differs")
+        application = {"id": staged["id"], "role": "application", "source_revision": revision,
+                       "feature": feature, "artifact": package}
+    return {**binaries, "application": application}
+
+
 def assemble(report, repository=ROOT):
     """Write the format-1 report from the passing Docker runs and return it.
 
@@ -460,12 +481,10 @@ def assemble(report, repository=ROOT):
     require(len(revisions) <= 1, "Passing runs come from more than one source revision")
     inventory = load_inventory(repository)
     expected = dict(coverage.cells(inventory))
-    binaries = []
-    if passing or (report / "binaries/native").is_dir():
-        binaries = [{"id": f"native-{role}", "role": role, "source_revision": next(iter(revisions), None),
-                     "feature": "native", "artifact": artifact(report, report / "binaries/native" / role)}
-                    for role in ("voter", "cli", "test")]
-        binaries.append({**binaries[0], "id": "native-application", "role": "application"})
+    revision = next(iter(revisions), None)
+    binaries_by_feature = {}
+    if (report / "binaries/native").is_dir():
+        binaries_by_feature["native"] = report_binaries(report, "native", revision)
     runs, cited = [], set()
     for attempt in passing:
         directory = report / "executions" / attempt["execution"]
@@ -475,9 +494,15 @@ def assemble(report, repository=ROOT):
             if context["cell"] in cited:
                 continue
             cited.add(context["cell"])
+            feature = context["configuration"]["feature"]
+            if feature not in binaries_by_feature:
+                binaries_by_feature[feature] = report_binaries(report, feature, revision)
+            binaries = binaries_by_feature[feature]
+            require(context.get("binaries") == {role: binary["artifact"]["sha256"] for role, binary in binaries.items()},
+                    f"The staged {feature} binaries differ from {context_path}")
             artifacts = report / context["artifact_prefix"]
             runs.append({"cell": context["cell"], "case": context["case"], "configuration": context["configuration"],
-                         "binaries": {binary["role"]: binary["id"] for binary in binaries},
+                         "binaries": {role: binary["id"] for role, binary in binaries.items()},
                          "command": {"argv": attempt["argv"], "exit_code": attempt["exit_code"],
                                      "output": artifact(report, directory / "output.log")},
                          "journal": journal,
@@ -492,7 +517,6 @@ def assemble(report, repository=ROOT):
         status = "diagnostic"
     # The source inputs are the image's embedded manifest, which preflight
     # matched to this checkout; a task evidence record carries the same list.
-    revision = next(iter(revisions), None)
     manifest = source_manifest(repository, revision or "HEAD")
     inputs = [{"path": path, "sha256": digest} for path, digest in sorted(manifest.items())]
     write_json(report / "source-inputs.json", inputs)
@@ -500,7 +524,9 @@ def assemble(report, repository=ROOT):
     value = {"format": 1, "status": status, "source_revision": revision,
              "source_inputs_sha256": coverage.source_digest(inputs),
              "contracts": {name: coverage.sha((package / name).read_bytes()) for name in coverage.CONTRACTS},
-             "binaries": binaries, "runs": sorted(runs, key=lambda run: run["cell"])}
+             "binaries": [binary for feature in sorted(binaries_by_feature)
+                          for binary in binaries_by_feature[feature].values()],
+             "runs": sorted(runs, key=lambda run: run["cell"])}
     write_json(report / "report.json", value)
     return {"status": status, "inventory_cells": len(expected), "cited_cells": len(cited),
             "attempted_cells": len(attempted), "attempts": len(attempts)}

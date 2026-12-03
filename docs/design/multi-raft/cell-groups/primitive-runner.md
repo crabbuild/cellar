@@ -80,7 +80,11 @@ command printed a marker for each of them.
 In native feature modes, the application compiles into its own daemon, so the
 application and voter roles name one executable. Python and JavaScript modes
 separate them: there, the application is the package that the native voter
-loads.
+loads. Assembly pairs each passing context with the staged roles for its
+feature and rechecks the executable and package digests. For cell storage,
+the verifier checks the Node source package, V8 bundle and build inputs, or
+CPython source and runtime inventory against the report's verified inputs.
+The packaged single-group storage probes remain diagnostics.
 
 The representative application is a new example, `examples/primitive-coverage/`.
 It is an ordinary native daemon that uses the normal SDK registration, and it

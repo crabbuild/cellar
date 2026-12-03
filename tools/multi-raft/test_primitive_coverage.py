@@ -149,14 +149,30 @@ class CoverageTests(unittest.TestCase):
         cls.guest_files = {name: source.encode() for name, source in coverage.NODE_STORAGE_FILES.items()}
         cls.inputs.extend({"path": source, "sha256": coverage.sha(cls.guest_files[name])}
                           for name, source in coverage.NODE_STORAGE_FILES.items())
+        descriptor = {"handlers": {}, "distributions": []}
+        cls.python_files = {"app.py": b"# simulated application\n", "schema.sql": b"-- simulated schema\n",
+                            "python_descriptor.json": cls.encode(descriptor)}
+        cls.inputs.extend({"path": source, "sha256": coverage.sha(cls.python_files[name])}
+                          for name, source in coverage.PYTHON_STORAGE_INPUTS.items())
+        cls.python_files["python-inventory.json"] = cls.encode({
+            "format": 1, "version": "3.14.5", "target": "aarch64-unknown-linux-gnu",
+            "soabi": "cpython-314-aarch64-linux-gnu", "home": "/usr/local",
+            "executable": "/usr/local/bin/python3.14", "module_paths": [],
+            "source": {"filename": "app.py", "sha256": coverage.sha(cls.python_files["app.py"]),
+                       "descriptor": descriptor["handlers"], "distributions": descriptor["distributions"]},
+            "files": {"python-runtime": "a" * 64}, "prerequisites": {"native-host": "b" * 64},
+        })
+        packages = {
+            "javascript-application": coverage.pack_node_storage(cls.guest_files),
+            "python-application": coverage.pack_storage(cls.python_files, coverage.PYTHON_STORAGE_FILES, "CPython"),
+        }
         cls.expected = dict(coverage.cells(cls.inventory))
         cls.binaries = {}
         for feature in coverage.FEATURES:
             cls.binaries[feature] = {}
             for role in ("application", "voter", "cli", "test"):
                 ident = f"{feature}-{role}"
-                data = (coverage.pack_node_storage(cls.guest_files) if ident == "javascript-application"
-                        else f"synthetic {feature} {role}".encode())
+                data = packages.get(ident, f"synthetic {feature} {role}".encode())
                 cls.binaries[feature][role] = {
                     "id": ident, "role": role, "source_revision": cls.revision, "feature": feature,
                     "artifact": cls.put(f"bin/{ident}", data),
@@ -529,6 +545,16 @@ class CoverageTests(unittest.TestCase):
         canonical = coverage.pack_node_storage(self.guest_files)
         application["artifact"] = self.put("bin/noncanonical-application.tar", canonical + b"extra")
         with self.assertRaisesRegex(coverage.CoverageError, "Noncanonical Node storage package archive"):
+            self.verify(report)
+
+    def test_python_storage_report_checks_package_bytes_against_source(self):
+        report = self.report()
+        self.edit_run(report, lambda run: run["cell"].startswith(coverage.PYTHON_STORAGE_ENTRY + "/"))
+        application = next(binary for binary in report["binaries"] if binary["id"] == "python-application")
+        altered = coverage.pack_storage({**self.python_files, "app.py": b"different program"},
+                                        coverage.PYTHON_STORAGE_FILES, "CPython")
+        application["artifact"] = self.put("bin/altered-python-application.tar", altered)
+        with self.assertRaisesRegex(coverage.CoverageError, "CPython storage package differs from committed source"):
             self.verify(report)
 
     def test_skipped_failed_and_zero_selected_tests_refuse(self):
