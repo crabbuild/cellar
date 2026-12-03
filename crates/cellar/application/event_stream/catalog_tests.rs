@@ -1,7 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use cellar_logic::work::Reason;
 use rusqlite::{params, Connection};
+use std::sync::atomic::Ordering;
 
 #[test]
 fn coalesced_catalog_work_keeps_monotonic_retry_and_operation_fences() -> Result<()> {
@@ -173,9 +175,17 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
                 now_unix_millis: 1234,
                 random: [9; 32],
             };
-            let mut database = crate::storage::CommandDatabase::open(&path, None, 4 << 20)?;
-            let terminal = database.transaction(inputs, |tx| {
+            let catalog_storage = |tx: &crate::storage::CommandTransaction<'_>| -> Result<Storage> {
                 let db = tx.storage()?;
+                db.raft_command_authority()?
+                    .resources
+                    .durable_callbacks
+                    .store(true, Ordering::Release);
+                Ok(db)
+            };
+            let mut database = crate::storage::CommandDatabase::open(&path, None, 4 << 20)?;
+            let (terminal, original_work) = database.transaction(inputs, |tx| {
+                let db = catalog_storage(tx)?;
                 open(&db)?;
                 let refused = require_successor(&db, &caller, &replacement, &successor)
                     .expect_err("a successor must have a retained predecessor");
@@ -184,6 +194,10 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
                     ErrorCode::NotInitialized
                 );
                 provision_storage(&db, &first_caller, &first, &first_operation, 1234)?;
+                let original_work = db
+                    .work_installation(Reason::ResourceReconciliation)?
+                    .expect("first catalog intent installs reconciliation");
+                assert_eq!(original_work.at_ms, 1234);
                 db.system_sql(
                     ACCEPT_CONFIGURATION,
                     &[first.resource.id.clone().into(), first_operation.clone().into()],
@@ -246,14 +260,17 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
                     db.system_sql_read("SELECT count(*) AS n FROM __sys_event_catalog WHERE id=?", &[replacement.resource.id.clone().into()])?[0]["n"],
                     SqlValue::Integer(0)
                 );
-                Ok::<_, anyhow::Error>(terminal)
+                schedule(&db)?;
+                assert!(db.work_installation(Reason::ResourceReconciliation)?.is_none());
+                Ok::<_, anyhow::Error>((terminal, original_work))
             })?;
             assert_eq!(terminal["state"], "deleted");
             drop(database);
 
             let mut database = crate::storage::CommandDatabase::open(&path, None, 4 << 20)?;
             database.transaction(inputs, |tx| {
-                let db = tx.storage()?;
+                let db = catalog_storage(tx)?;
+                assert!(db.work_installation(Reason::ResourceReconciliation)?.is_none());
                 let mut modified = replacement.clone();
                 modified.max_bytes += 1;
                 let refused = require_successor(&db, &caller, &modified, &successor)
@@ -263,7 +280,13 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
                     ErrorCode::ConfigConflict
                 );
                 require_successor(&db, &caller, &replacement, &successor)?;
-                provision_storage(&db, &caller, &replacement, &create, 1234)?;
+                provision_storage(&db, &caller, &replacement, &create, 2345)?;
+                let replacement_work = db
+                    .work_installation(Reason::ResourceReconciliation)?
+                    .expect("replacement intent installs reconciliation");
+                assert_eq!(replacement_work.at_ms, 2345);
+                assert!(replacement_work.generation > original_work.generation);
+                assert!(!db.clear_work(original_work)?);
                 let mut binding = super::super::BindingConfig::from(super::super::Binding {
                     environment: "EVENTS".into(),
                     resource: replacement.resource.clone(),
@@ -293,6 +316,8 @@ async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
                     &[replacement.resource.id.clone().into(), create.clone().into()],
                 )?;
                 finish_receipt(&db, &replacement.resource.id, &create, None)?;
+                schedule(&db)?;
+                assert!(db.work_installation(Reason::ResourceReconciliation)?.is_none());
                 assert_eq!(resolve()?["resource"]["id"], replacement.resource.id);
                 let retired = configuration_resource(&db, &first.resource)?
                     .expect("exact retired catalog row");

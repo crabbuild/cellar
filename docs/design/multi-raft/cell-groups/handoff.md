@@ -846,7 +846,12 @@ and repeat both RustFS startup paths within their original deadlines.
    admitting a new ID under that name. A deleted row with no matching
    receipt refuses the name handoff. Isolated SQLite checks reproduced early
    admission under the old rule and verified the corrected refusal, reopen
-   and exact old receipt. A compiled registry can declare a revision-one
+   and exact old receipt. The pinned Rust test at `3a4a4398b` failed on
+   `UnsupportedCapability` when its private SQLite fixture first scheduled
+   reconciliation. The fixture now installs the callback capability that
+   the native catalog class receives. It checks that the successor's retained
+   deadline has a new work generation and that the predecessor's work cannot
+   clear it. A compiled registry can declare a revision-one
    successor with `raft_event_stream_successor` before the first deployment.
    The compiled declaration binds both incarnations into the namespace
    contract. After retiring the predecessor, a fresh deployment selects the
