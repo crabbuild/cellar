@@ -231,17 +231,28 @@ JavaScript and 592 Python cells.
    the probe uses only peer and process controls and read-only observations.
    The ordinary Destroy case keeps its original deadline and success
    assertion. The supervised case still needs a physical run.
-   At both materialized minima, the leased WebSocket, generation, close and
-   provider-restart cases returned the public upgrade receipt after the
-   provider handshake. The separate framework Open callback then expired
-   with an ambiguous result. The retained generation logs show the original
-   Open ingress identity repeatedly received `Execution(Uncertain)` under
-   both minima. The Open error path closes the relay with 1012 before the
-   frame pump starts. The driver observed no successful Open and first-frame
-   pair before its original deadline. The Open receipt still needs
-   reconciliation against the retained cell image. The initial
-   invocation-scoped TCP and WebSocket exchange passed at both minima. The
-   held invocation finished before the transfer witness. The driver now
+   Eleven baseline leased WebSocket, generation, close and provider-restart
+   runs returned the public upgrade receipt after the provider handshake.
+   The separate framework Open callback then expired with an ambiguous
+   result. The materialized generation logs show the original Open ingress
+   identity repeatedly received `Execution(Uncertain)` at both minima.
+   On that error path, the relay attempts a 1012 close before returning
+   without starting the frame pump.
+   The selected archive heads on all three voters in 11 affected runs
+   retain the exact original Open as terminal `Interrupted` with one
+   checkpoint at its selected minimum. The original lease row remains,
+   and application state records no Open, frame or Close callback. The
+   immutable inspection checked each selected manifest page and file
+   digest or extent root before reading the framework receipt and
+   application state. Deriving the first provider operation from the
+   original command and binding identified its exact `container.running`
+   Inspect in each checksum-verified controller journal. Its deadline
+   matched the receipt's original due time. The controller marked every
+   Inspect submitted and unresolved. The last controller journal writes
+   were 14,448 to 14,933 ms before those deadlines. The Docker backend
+   recorded none of those operation identities. The initial invocation-scoped
+   TCP and WebSocket exchange passed at both minima. The held invocation
+   finished before the transfer witness. The driver now
    retains the early HTTP status and typed failure. At both minima,
    outbound Start returned HTTP 504 before the interception checks.
    Checksum-verified retained journals matched each original operation.
@@ -250,9 +261,8 @@ JavaScript and 592 Python cells.
    recorded neither operation. More than 14.6 seconds remained on each
    Create and more than 29.7 seconds on each held Inspect even after
    the public response and at the controller's SIGTERM. Both exceeded
-   the fixture's 10-second Docker cap. The leased Open runs also left
-   an Inspect in the controller journal with no Docker entry. Open
-   starts a new callback with the 15-second node policy.
+   the fixture's 10-second Docker cap. Open uses the 15-second node
+   callback policy for the equivalent provider inspection.
    The fixture now takes the Docker cap from the controller's existing
    30-second limit. The public operation deadlines and wire transport
    timeout still apply. The corrected controller linked against the
