@@ -79,9 +79,18 @@ def kv_clock_fixture(path, voters):
     original, successor, follower = voters
     key = f"case30/clock/{path}"
 
-    def clock(voter, before, after):
+    def clock(voter, before, after, elapsed=0):
+        cut = {name: sample + elapsed if name.startswith(("wall_", "mono_")) else sample
+               for name, sample in clock_cut(before, after).items()}
         return {"kind": "clock-forward" if after > before else "clock-backward",
-                "subjects": [voter], "clock": clock_cut(before, after)}
+                "subjects": [voter], "clock": cut}
+
+    def readback(kind, wall, mono, new_expiry=None):
+        return {"kind": kind, "subjects": [key], "kv_ttl": {
+            "voter": successor, "wall_before_ms": wall, "wall_after_ms": wall + 20,
+            "mono_before_ms": mono, "mono_after_ms": mono + 20,
+            "old_expiry_floor_ms": 24_000, "new_expiry_floor_ms": new_expiry,
+        }}
 
     events = [
         clock(original, 0, 120),
@@ -92,17 +101,26 @@ def kv_clock_fixture(path, voters):
         clock(successor, -120, 200),
         {"kind": "timer-recovered", "subjects": [successor]},
         *(clock(voter, offset, -2000) for voter, offset in zip(voters, (120, 200, 0))),
-        {"kind": "kv-ttl-absent", "subjects": [key]},
+        readback("kv-ttl-absent", 23_200, 1200),
         {"kind": "kv-ttl-rearmed", "subjects": [key]},
-        *(clock(voter, -2000, 250) for voter in voters),
-        {"kind": "kv-ttl-survived", "subjects": [key]},
+        *(clock(voter, -2000, 250, elapsed=5000) for voter in voters),
+        readback("kv-ttl-survived", 30_450, 6200, 120_000),
     ]
     for index, event in enumerate(events, 1):
         event["sequence"] = index
     symbol = "cellar::sdk::kv::Namespace::get"
     records = []
-    for prefix, result, state in (("", b"null", b"null"),
-                                  ("rearmed/", b'{"text":"rearmed"}', b"expired and rearmed state")):
+    original = r'{"title":"durable"}'
+
+    def stored(value, expiry):
+        item = {"expiration": expiry, "metadata": {"path": path, "value": value}, "name": key}
+        listing = {"cache_status": None, "cursor": None, "keys": [item], "list_complete": True}
+        result = {"text": value}
+        return tuple(json.dumps(document, separators=(",", ":")).encode()
+                     for document in (result, {"list": listing, "value": result}))
+
+    for prefix, (result, state) in (("original/", stored(original, 24)), ("", (b"null", b"null")),
+                                   ("rearmed/", stored("rearmed", 120))):
         outcome = {"outcome": "observed", "result_sha256": coverage.sha(result),
                    "state_sha256": coverage.sha(state), "error_code": None}
         records.append({"symbol": symbol, "identity": f"{prefix}{key}/{symbol}",
@@ -1290,8 +1308,29 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "changed the original key"):
             check()
         events[-1]["subjects"] = ["case30/clock/native"]
-        records[1]["observed"]["result_sha256"] = coverage.sha(b"null")
-        with self.assertRaisesRegex(coverage.CoverageError, "newer value"):
+        absent = next(event["kv_ttl"] for event in events if event["kind"] == "kv-ttl-absent")
+        survived = events[-1]["kv_ttl"]
+        for sample, changes, message in (
+            (survived, {"voter": "follower"}, "sample the successor"),
+            (survived, {"wall_after_ms": 54_000}, "measured clock change"),
+            (absent, {"wall_after_ms": 24_000, "mono_after_ms": 2000}, "precede the original expiry"),
+            (survived, {"old_expiry_floor_ms": 25_000}, "retain its deadline"),
+            (survived, {"new_expiry_floor_ms": 30_000}, "before the new expiry"),
+        ):
+            with self.subTest(changes=changes):
+                original = sample.copy()
+                sample.update(changes)
+                with self.assertRaisesRegex(coverage.CoverageError, message):
+                    check()
+                sample.update(original)
+        # An otherwise valid time window cannot substitute an expiry that
+        # differs from the one on the ordinary public list read.
+        survived["new_expiry_floor_ms"] += 1000
+        with self.assertRaisesRegex(coverage.CoverageError, "rearmed value, metadata or reported expiry"):
+            check()
+        survived["new_expiry_floor_ms"] -= 1000
+        records[-1]["observed"]["result_sha256"] = coverage.sha(b"null")
+        with self.assertRaisesRegex(coverage.CoverageError, "rearmed value"):
             check()
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):

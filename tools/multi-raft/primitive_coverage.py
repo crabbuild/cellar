@@ -40,6 +40,7 @@ FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron"
 STATEFUL_FAMILIES = FAMILIES - {"http-rpc", "websocket", "other"}
 CLOCK_ENTRIES = {"kv-binding", "queue", "workflow", "alarms-cron"}
 CLOCK_DIRECTIONS = {"clock-forward", "clock-backward"}
+KV_TTL_READBACKS = {"kv-ttl-absent", "kv-ttl-survived"}
 KV_OPERATOR_VALUE_BYTES = 1024 * 1024 + 1
 FEATURES = ("native", "native-no-default", "python", "javascript", "mixed")
 AXES = {"image": ["materialized", "extents"], "namespace": ["managed", "unmanaged"],
@@ -533,14 +534,16 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     leader_faults = []
     previous = 0
     for event in events:
-        is_clock = isinstance(event, dict) and isinstance(event.get("kind"), str) and event["kind"] in CLOCK_DIRECTIONS
-        fields(event, "sequence kind subjects clock" if is_clock else "sequence kind subjects", "fault event")
+        kind = event.get("kind") if isinstance(event, dict) else None
+        require(isinstance(kind, str), "Invalid fault event kind")
+        details = " clock" if kind in CLOCK_DIRECTIONS else " kv_ttl" if kind in KV_TTL_READBACKS else ""
+        fields(event, "sequence kind subjects" + details, "fault event")
         require(type(event["sequence"]) is int and event["sequence"] > previous
                 and matches(event["kind"], ID), "Invalid or unordered fault event")
         previous = event["sequence"]
         subjects = unique(array(event["subjects"], 1024, "fault subjects"), "fault subject")
         require(all(text(subject) for subject in subjects), "Empty fault subject")
-        if is_clock:
+        if kind in CLOCK_DIRECTIONS:
             check_clock_cut(event, voters)
         if event["kind"] in ("leader-killed", "voter-disk-erased", "old-writers-fenced"):
             require(subjects <= voters, "Fault targets an unobserved voter process")
@@ -784,24 +787,63 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
     key = f"case30/clock/{config['path']}"
     require(all(event["subjects"] == [key] for event in phases[2:]),
             "KV clock recovery changed the original key")
+    successor = leaders[1]
+    readbacks = []
     for kind, start, end in (("clock-backward", phases[1], phases[2]),
                              ("clock-forward", phases[3], phases[4])):
-        changed = [event["subjects"][0] for event in events
-                   if event["kind"] == kind and start["sequence"] < event["sequence"] < end["sequence"]]
+        cuts = [event for event in events
+                if event["kind"] == kind and start["sequence"] < event["sequence"] < end["sequence"]]
+        changed = [event["subjects"][0] for event in cuts]
         require(len(changed) == len(voters) and set(changed) == voters,
                 "KV TTL recovery requires measured clock changes on all voters")
+        cut = next(event["clock"] for event in cuts if event["subjects"] == [successor])
+        sample = end.get("kv_ttl")
+        fields(sample, "voter wall_before_ms wall_after_ms mono_before_ms mono_after_ms "
+               "old_expiry_floor_ms new_expiry_floor_ms", "KV TTL readback")
+        require(sample["voter"] == successor
+                and all(type(sample[name]) is int for name in (
+                    "wall_before_ms", "wall_after_ms", "mono_before_ms", "mono_after_ms", "old_expiry_floor_ms"))
+                and 0 < sample["old_expiry_floor_ms"] and sample["old_expiry_floor_ms"] % 1000 == 0
+                and cut["mono_after_ms"] <= sample["mono_before_ms"] <= sample["mono_after_ms"]
+                and all(sample[f"wall_{bound}_ms"] > 0
+                        and abs((sample[f"wall_{bound}_ms"] - cut["wall_after_ms"])
+                                - (sample[f"mono_{bound}_ms"] - cut["mono_after_ms"])) <= 30
+                        for bound in ("before", "after")),
+                "KV TTL readback must sample the successor around the read after its measured clock change")
+        if readbacks:
+            require(readbacks[-1]["mono_after_ms"] <= cut["mono_before_ms"],
+                    "KV absent readback must precede the successor's second clock change")
+        readbacks.append(sample)
+
+    absent, survived = readbacks
+    old_expiry = absent["old_expiry_floor_ms"]
+    new_expiry = survived["new_expiry_floor_ms"]
+    require(absent["new_expiry_floor_ms"] is None
+            and max(absent["wall_before_ms"], absent["wall_after_ms"]) < old_expiry
+            and old_expiry == survived["old_expiry_floor_ms"],
+            "KV absent readback must precede the original expiry and retain its deadline")
+    require(type(new_expiry) is int and new_expiry % 1000 == 0
+            and all(old_expiry + 1000 <= survived[f"wall_{bound}_ms"] < new_expiry
+                    for bound in ("before", "after")),
+            "KV rearmed readback must fall after the old expiry and before the new expiry")
 
     symbol = "cellar::sdk::kv::Namespace::get"
     rows = {row["identity"]: row["observed"] for row in ledger["records"] if row["symbol"] == symbol}
     expired = rows.get(f"{key}/{symbol}", {})
-    fresh = rows.get(f"rearmed/{key}/{symbol}", {})
     require(expired.get("outcome") == "observed"
             and expired["result_sha256"] == expired["state_sha256"] == sha(b"null"),
             "KV expiry lacks its absent readback during the rewind")
-    require(fresh.get("outcome") == "observed"
-            and fresh["result_sha256"] == sha(b'{"text":"rearmed"}')
-            and fresh["state_sha256"] != expired["state_sha256"],
-            "KV timer recovery lacks the newer value after crossing the old expiry")
+    for prefix, value, expiry in (("original", '{"title":"durable"}', old_expiry),
+                                  ("rearmed", "rearmed", new_expiry)):
+        row = rows.get(f"{prefix}/{key}/{symbol}", {})
+        result = {"text": value}
+        listed = {"name": key, "expiration": expiry // 1000, "metadata": {"path": config["path"], "value": value}}
+        state = {"value": result, "list": {"keys": [listed], "list_complete": True, "cursor": None,
+                                           "cache_status": None}}
+        require(row.get("outcome") == "observed"
+                and row["result_sha256"] == sha(json.dumps(result, separators=(",", ":")).encode())
+                and row["state_sha256"] == sha(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()),
+                f"KV TTL readback lacks the {prefix} value, metadata or reported expiry")
 
 
 def check_queue_groups(observations, entry, scenario, config):

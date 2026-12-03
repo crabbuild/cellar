@@ -88,7 +88,7 @@ struct Fault {
     path: Option<Path>,
     kind: &'static str,
     subjects: Vec<String>,
-    clock: Option<evidence::ClockCut>,
+    evidence: Option<evidence::EventEvidence>,
 }
 
 impl Faults {
@@ -97,7 +97,7 @@ impl Faults {
             path: Some(path),
             kind,
             subjects: vec![subject.to_owned()],
-            clock: None,
+            evidence: None,
         });
     }
 
@@ -106,7 +106,7 @@ impl Faults {
             path: None,
             kind,
             subjects: subjects.iter().map(|slot| slot.process.clone()).collect(),
-            clock: None,
+            evidence: None,
         });
     }
 
@@ -120,7 +120,22 @@ impl Faults {
             path: None,
             kind,
             subjects: vec![slot.process.clone()],
-            clock: Some(cut),
+            evidence: Some(evidence::EventEvidence::Clock { clock: cut }),
+        });
+    }
+
+    pub(super) fn kv_ttl(
+        &mut self,
+        path: Path,
+        kind: &'static str,
+        key: &str,
+        kv_ttl: evidence::KvTtlReadback,
+    ) {
+        self.events.push(Fault {
+            path: Some(path),
+            kind,
+            subjects: vec![key.to_owned()],
+            evidence: Some(evidence::EventEvidence::KvTtl { kv_ttl }),
         });
     }
 }
@@ -809,7 +824,7 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
             .filter(|event| event.path.is_none_or(|other| other == path))
         {
             let subjects: Vec<_> = event.subjects.iter().map(String::as_str).collect();
-            cell.event_with_clock(event.kind, &subjects, event.clock)?;
+            cell.event_with_evidence(event.kind, &subjects, event.evidence.clone())?;
         }
         let entry = cell.context().entry.clone();
         let driver = drivers

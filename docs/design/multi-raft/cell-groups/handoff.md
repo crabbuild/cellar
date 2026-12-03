@@ -4,6 +4,7 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
+## Current CG-17 handoff through main `fe32495d9`
 ## Reserved dependent-call dispatch checkpoint
 
 The local follow-up to #281 on main `34b210fbb` connects the
@@ -39,13 +40,11 @@ Written on 2026-12-02 for the next session. Next focus: finish CG-17, then
 CG-13, CG-15 and CG-16.
 
 Main includes the family changes in #275 and #276, private binding
-reservations in #278, and qualification fixture repairs in #280. The
-[full family priorities](#priorities-after-pr-280) account for the latest
-scoped checks. The records below retain each run's original source.
-Main includes #275 and #276 plus the private binding reservation follow-up
-in #278 at `6cf5dbcba`. The
-[current priorities](remaining-work.md#priorities-after-276) incorporate those
-changes. The scoped records below retain each run's original source.
+reservations in #278, qualification fixture repairs in #280, and the source
+dispatch checkpoint in #281. The [full family priorities](#full-family-priorities)
+and [remaining work](remaining-work.md#priorities-after-276) cover the next
+implementation and qualification cuts. Each scoped record retains its
+original source.
 
 - The invocation-port campaign stopped its lab VM and released its lock. The
   VM's disk and Docker build cache were kept.
@@ -679,16 +678,15 @@ park and wake, clock jumps, retention expiry and deployment changes. The
 oracles are in [primitive-acceptance-cases.md](primitive-acceptance-cases.md),
 and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 
-#### Priorities after PR #280
+#### Full family priorities
 
 The shared implementation gap is the ordinary binding handoff. #278 landed
-reservation and recovery infrastructure. #281 proposes the source dispatch
+reservation and recovery infrastructure. #281 landed the source dispatch
 checkpoint and pre-dispatch expiry decision. The next shared implementation
-slice for cases 21, 22 and 24 is to reserve on the target from the source's
-prepared proof, commit a source arm referencing that reservation, and settle
-through the dedicated target terminal proposal.
-The Queue and EventStream pilots can establish where their deadlines fail
-while that work proceeds.
+slice for cases 21, 22 and 24 is to make ordinary calls reserve on the target
+from the source's prepared proof, commit a source arm referencing that
+reservation, and settle through the dedicated target terminal proposal.
+Keep pre-arm abort evidence until the target proves cleanup.
 See the [vacant target sequence design](unfinished-invocations.md#vacant-target-sequence-admission).
 
 Two gaps should drive the next work. The missing reservation-gated binding
@@ -747,8 +745,11 @@ failed baseline so each family drill can establish that it reached its fault.
    replacement and retained restart. The managed materialized/Quorum clock
    pilot at `c06bd071b` stopped with all three voters self-fenced on node lease
    expiry and produced no TTL result. Isolate lease renewal and the effect of
-   clock offsets before attributing the failure to KV. The signed operator
-   path has an opt-in edit identity bound to the target history, client,
+   clock offsets before attributing the failure to KV. The runner now
+   brackets both public TTL readbacks with the successor's wall and monotonic
+   samples and checks those windows against the original and rearmed public
+   list results. The signed operator path has an opt-in edit identity bound
+   to the target history, client,
    sequence and retry horizon. It reconstructs the original input and checks
    for a durable receipt before publishing external bytes. Qualify the
    same-identity response and conflicting-input refusal after a lost reply

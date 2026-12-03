@@ -305,7 +305,7 @@ pub(super) struct ClockSample {
     slot: usize,
     node: String,
     pub(super) wall_ms: i64,
-    monotonic_ms: u64,
+    pub(super) monotonic_ms: u64,
 }
 
 pub(super) async fn observe_clock(deployment: &Deployment, slot: &Slot) -> Result<ClockSample> {

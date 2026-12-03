@@ -784,9 +784,14 @@ The expanded physical leader run is pending.
 The clock driver rewinds all voters after autonomous expiry and reads the
 original key before its captured deadline to prove the row was removed. It
 then writes a new value at the same key and advances all clocks beyond the
-old deadline while the newer value's TTL is still live. The verifier checks
-the original key, both sets of voter clock readings and the two readbacks.
-This expanded clock run still needs constrained Docker and RustFS results.
+old deadline while the newer value's TTL is still live. Each readback
+records the successor's wall and monotonic clocks immediately before and
+after the public request. The verifier ties those samples to the measured
+clock changes and reconstructs the original and rearmed value, metadata and
+list expiry hashes. It rejects an absent read after the original expiry, a
+rearmed read before the old expiry or after the new one, and a deadline that
+differs from the public list result. The expanded clock run still needs
+constrained Docker and RustFS results.
 
 The managed materialized/Quorum `c06bd071b` pilot on a fresh guest root
 completed the three voter clock rewinds to -31,807 ms. The SDK readback
