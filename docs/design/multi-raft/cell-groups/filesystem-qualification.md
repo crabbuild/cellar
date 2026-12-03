@@ -99,7 +99,12 @@ the destination serves. Restore the object before running subsequent controls.
    The `filesystem-conformance` RustFS suite now invokes the same assertions
    in shared RF3 commands under both minima, then reconciles the I/O receipt
    and reads its files and business rows through another voter after retained
-   restart. Runtime qualification of the new suite remains open.
+   restart. The authority check now holds the opening invocation across the
+   foreign call and requires `ESTALE`. After that invocation joins, the same
+   descriptor must refuse with `EBADF`. Both cuts exercise relative and
+   absolute paths, transaction rollback, and unchanged data in both cells.
+   All four native RF3 profiles and the Fleet control passed at `c19b2e74c`.
+   The combined-source and RustFS conformance runs remain open.
    The S3 profiles also hold real archive writes until the file checkpoint
    applies, require file `fsync` to wait for proof, and let the unchanged
    invocation deadline cut its final response. The test requires an ambiguous
