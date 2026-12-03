@@ -17,7 +17,9 @@ from unittest.mock import Mock, patch
 import cell_group_campaign as campaign
 import cell_group_disaster as disaster
 import cell_group_disaster_driver as driver
-from test_cell_group_disaster import Driver, EXECUTABLE, RUN, frozen, settings, small, write
+import cell_group_disaster_managed_docker as managed_docker
+from test_cell_group_disaster import (Driver, EXECUTABLE, RUN, frozen, paired_config, replacement_preflight,
+                                      settings, small, write, write_placement)
 
 
 class Memory:
@@ -268,13 +270,13 @@ class Campaign(unittest.TestCase):
         self.root = Path(temporary.name)
         self.catalog = self.root / 'profiles.json'
         self.catalog.write_text(json.dumps({'format': 1, 'profiles': [small()]}))
-        self.settings = settings('10.246.0.0/20', self.catalog)
-        self.settings.update(context='colima-cellar-multi-raft-test', image='sha256:' + 'c' * 64)
+        self.settings = paired_config(settings('10.246.0.0/20', self.catalog))
 
     def checked(self):
         profile = small()
         return {'profile': profile, 'cohorts': disaster.plan(self.settings, profile),
                 'build': {'binary_sha256': EXECUTABLE}, 'vm': {'os': 'linux', 'cpus': 8, 'memory': 21 * 2**30},
+                'replacement': replacement_preflight(self.settings),
                 'source_manifest': {'Cargo.toml': '0' * 64}, 'profiles_sha256': self.settings['profiles_sha256']}
 
     def drivers(self, fail=None, platform='docker'):
@@ -283,9 +285,11 @@ class Campaign(unittest.TestCase):
                 if name == fail:
                     (context.directory / 'evidence.json').write_text('{"partial": true}\n')
                     raise RuntimeError('deployment refused')
-                record, ledger = Driver(context.cohort, context.scenario).build()
+                record, ledger = Driver(context.cohort, context.scenario, docker_ids=True).build()
                 context.directory.rmdir()
                 write(context.directory, record, ledger)
+                if context.scenario['namespace'] == 'managed':
+                    write_placement(context.directory, self.settings, context.scenario, record)
             run.platform = platform
             return run
         return {spec['name']: make(spec['name']) for spec in disaster.SCENARIOS}
@@ -331,13 +335,14 @@ class Campaign(unittest.TestCase):
         calls = []
 
         class Engine:
-            identity = 'engine'
+            def __init__(self, context, identity):
+                self.context, self.identity = context, identity
 
             def bind(self):
-                calls.append(('bind',))
+                calls.append((self.identity, 'bind'))
 
             def invoke(self, *args):
-                calls.append(args)
+                calls.append((self.identity, *args))
                 if args[0] == 'info':
                     return json.dumps({'os': 'linux', 'cpus': 8, 'memory': 21 * 2**30,
                                        'memory_limit': True, 'cpu_quota': True})
@@ -348,14 +353,31 @@ class Campaign(unittest.TestCase):
         build = {'image_id': 'sha256:' + 'c' * 64, 'binary_sha256': EXECUTABLE,
                  'source_manifest_sha256': 'd' * 64, 'build_profile': 'lab'}
         with patch.dict(disaster.DRIVERS, self.drivers(), clear=True), \
+                patch.object(managed_docker, 'Engine', Engine), \
                 patch.object(campaign, 'image_build', return_value=build) as image, \
                 patch.object(campaign, 'source_manifest', return_value={'a': 'b'}):
-            checked = disaster.preflight(self.settings, small(), Engine())
-        self.assertEqual(image.call_args.args[2], 'cellar-perf-cell-group')
+            checked = disaster.preflight(self.settings, small(),
+                                          Engine(self.settings['context'], self.settings['engine_id']))
+        self.assertEqual([(call.args[1].identity, call.args[2]) for call in image.call_args_list],
+                         [('engine-source', 'cellar-perf-cell-group'), ('engine-target', 'cellar-perf-cell-group')])
         self.assertEqual(checked['build'], build)
         self.assertEqual(checked['vm']['cpus'], 8)
         self.assertEqual(checked['cohorts'], disaster.plan(self.settings, small()))
-        self.assertIn(('ps', '-q', '--filter', 'label=' + disaster.DRIVER_LABEL), calls)
+        self.assertIn(('engine-source', 'ps', '-q', '--filter', 'label=' + disaster.DRIVER_LABEL), calls)
+        self.assertIn(('engine-target', 'ps', '-q', '--filter', 'label=' + disaster.DRIVER_LABEL), calls)
+
+    def test_preflight_refuses_drifted_replacement_build(self):
+        source, target = Mock(), Mock()
+        target.context = self.settings['disaster_replacement']['context']
+        target.identity = self.settings['disaster_replacement']['engine_id']
+        engine_vm = {'os': 'linux', 'cpus': 8, 'memory': 21 * 2**30}
+        with patch.dict(disaster.DRIVERS, self.drivers(), clear=True), \
+                patch.object(managed_docker, 'replacement_engine', return_value=target), \
+                patch.object(campaign, 'engine_info', return_value=engine_vm), \
+                patch.object(campaign, 'image_build', side_effect=(
+                    {'binary_sha256': 'a' * 64}, {'binary_sha256': 'b' * 64})), \
+                self.assertRaisesRegex(ValueError, 'image differs'):
+            disaster.preflight(self.settings, small(), source)
 
     def test_preflight_refuses_drivers_that_do_not_deploy_on_docker(self):
         engine = Mock()

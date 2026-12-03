@@ -5,6 +5,8 @@ import copy
 import importlib.util
 import itertools
 import json
+import hashlib
+import ipaddress
 from pathlib import Path
 import shutil
 import tempfile
@@ -13,6 +15,8 @@ from unittest.mock import Mock, patch
 
 import cell_group_campaign as campaign
 import cell_group_disaster as disaster
+from cell_group_disaster_managed_docker import physical_host, replacement_engine, verify_placement
+from cell_group_resources import Engine
 from raft_run import read_json
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +36,61 @@ def settings(cidr='10.246.0.0/18', profiles=CATALOG):
             'image': 'sha256:' + 'c' * 64, 'rustfs_image': campaign.RUSTFS}
 
 
+def paired_config(frozen_settings):
+    return {**frozen_settings, 'context': 'colima-cellar-multi-raft-source', 'engine_id': 'engine-source',
+            'port_base': 17800, 'disaster_replacement': {
+                'context': 'colima-cellar-multi-raft-target', 'engine_id': 'engine-target',
+                'rustfs_host': '192.168.5.2'}}
+
+
+def replacement_preflight(settings):
+    vm = {'os': 'linux', 'cpus': 8, 'memory': 32 * 1024**3}
+    target = settings['disaster_replacement']
+    return {'context': target['context'], 'engine_id': target['engine_id'],
+            'vm': vm, 'build': {'binary_sha256': EXECUTABLE}}
+
+
+def write_placement(directory, configuration, scenario, record):
+    source = Engine(configuration['context'], configuration['engine_id'])
+    target = replacement_engine(configuration)
+    voters, process = {}, 0
+    for row in record['authority']:
+        if row['event'] != 'launch':
+            continue
+        generation = row['generation']
+        slot, container, volume = row['node'] - 1, row['container'], row['volume']
+        host = str(ipaddress.ip_network(scenario['subnet'])[11 + 10 * generation + slot])
+        retained = []
+        for epoch in range(1, 2 + generation):
+            process += 1
+            identity = generation * 10 + slot
+            boot = {'node': [identity + 1] * 16, 'disk': [identity + 6] * 16,
+                    'process': [process] * 16, 'epoch': epoch}
+            value = {'container': container, 'volume': volume, 'boot': boot,
+                     'process': bytes(boot['process']).hex(), 'cpu_max': ['100000', '100000'],
+                     'memory_max': 3 * 1024**3, 'swap_max': 0, 'memory_current': 32,
+                     'durable_bytes_used': 64, 'durable_bytes_available': 1024, 'durable_bytes': 512,
+                     'profile_digest': 'c' * 64}
+            data = json.dumps(value, sort_keys=True).encode()
+            name = f'capacity-{hashlib.sha256(data).hexdigest()}.json'
+            (directory / name).write_bytes(data)
+            retained.append(name)
+        voters[container] = {'generation': generation, 'slot': slot, 'volume': volume, 'name': volume,
+                             'host': host, 'capacity': retained}
+
+    def engine_record(engine, network):
+        return {'context': engine.context, 'engine_id': engine.identity,
+                'physical_host': physical_host(engine), 'network': network * 64}
+
+    observed = {'observed_revision': 1}
+    placement = {'format': 1, 'owner': scenario['owner'], 'relay': 'e' * 64,
+                 'store_probe': {'source': observed, 'replacement': observed},
+                 'source': engine_record(source, 'a'), 'replacement': engine_record(target, 'b'),
+                 'voters': voters}
+    campaign.save(directory / 'managed-docker.json', placement)
+    return placement
+
+
 def small():
     """A structurally valid reduced profile for focused oracle cases."""
     profile = frozen()
@@ -43,8 +102,9 @@ def small():
 class Driver:
     """Deterministic stand-in for a correct scenario driver's raw evidence."""
 
-    def __init__(self, cohort, scenario):
+    def __init__(self, cohort, scenario, *, docker_ids=False):
         self.cohort, self.scenario = cohort, scenario
+        self.docker_ids = docker_ids
         self.cells = disaster.cell_names(cohort['cells'])
         self.clock = itertools.count(10**9, 10**6)
         self.ledger, self.authority, self.state, self.tokens, self.last = [], [], {}, {}, {}
@@ -57,6 +117,9 @@ class Driver:
     def witness(self, **row):
         row['monotonic_ns'] = next(self.clock)
         self.authority.append(row)
+
+    def container(self, name):
+        return hashlib.sha256(name.encode()).hexdigest() if self.docker_ids else name
 
     def build(self):
         cohort, scenario, cells = self.cohort, self.scenario, self.cells
@@ -80,7 +143,7 @@ class Driver:
             self.event(event='enroll', cell=cell, outcome='acknowledged', value=0)
             self.state[cell] = 0
         for index in range(1, nodes + 1):
-            self.witness(event='launch', generation=0, container=f'old-{index}', volume=f'old-disk-{index}', node=index)
+            self.witness(event='launch', generation=0, container=self.container(f'old-{index}'), volume=f'old-disk-{index}', node=index)
         self.event(event='window', edge='start')
         for index, (cell, operation) in enumerate(disaster.trace(scenario['seed'], scenario['name'], scenario['arrivals'], cells)):
             identifier = f'load-{index}'
@@ -100,14 +163,14 @@ class Driver:
         self.clock = itertools.count(self.ledger[-1]['monotonic_ns'] + scenario['load_seconds'] * 10**9, 10**6)
         self.event(event='window', edge='stop')
         self.witness(event='inventory', generation=0,
-                     containers=[{'container': f'old-{n}', 'volume': f'old-disk-{n}'} for n in range(1, nodes + 1)])
+                     containers=[{'container': self.container(f'old-{n}'), 'volume': f'old-disk-{n}'} for n in range(1, nodes + 1)])
         for index in range(1, nodes + 1):
-            self.witness(event='fenced', container=f'old-{index}', volume=f'old-disk-{index}',
+            self.witness(event='fenced', container=self.container(f'old-{index}'), volume=f'old-disk-{index}',
                          container_absent=True, disk_absent=True)
         for index in range(1, nodes + 1):
-            self.witness(event='restart_probe', container=f'old-{index}', accepted=False)
+            self.witness(event='restart_probe', container=self.container(f'old-{index}'), accepted=False)
         for index in range(1, nodes + 1):
-            self.witness(event='launch', generation=1, container=f'new-{index}', volume=f'new-disk-{index}', node=index)
+            self.witness(event='launch', generation=1, container=self.container(f'new-{index}'), volume=f'new-disk-{index}', node=index)
         histories = [{'history': 'restored-' + row['history'], 'source': row['history'], 'cells': row['cells'],
                       'voters': row['voters']} for row in sources]
         restored = {cell: row for row in histories for cell in row['cells']}
@@ -130,8 +193,8 @@ class Driver:
             self.event(event='complete', id=f'read-{cell}', outcome='acknowledged', value=self.state[cell],
                        version=self.state[cell] + 1, history=row['history'])
         for index in range(1, nodes + 1):
-            self.witness(event='restart', container=f'new-{index}')
-        new = [f'new-{n}' for n in range(1, nodes + 1)]
+            self.witness(event='restart', container=self.container(f'new-{index}'))
+        new = [self.container(f'new-{n}') for n in range(1, nodes + 1)]
         record = {
             'format': 1, 'platform': 'docker', 'scenario': scenario['name'], 'namespace': scenario['namespace'],
             'publication': scenario['publication'], 'image_mode': cohort['image_mode'], 'owner': scenario['owner'],
@@ -144,7 +207,7 @@ class Driver:
                                        for cell, token in self.tokens.items()],
                         'callbacks': dict.fromkeys(new, 0), 'peer_seed_bytes': dict.fromkeys(new, 0)},
             'resources': {name: {'memory_peak': 1024**3, 'memory_max': 3 * 1024**3}
-                          for name in [f'old-{n}' for n in range(1, nodes + 1)] + new},
+                          for name in [self.container(f'old-{n}') for n in range(1, nodes + 1)] + new},
             'stops': [{'container': name, 'joined': True, 'exit_code': 0, 'oom_killed': False}
                       for name in new + new],
             'errors': []}
@@ -179,16 +242,21 @@ class Plan(unittest.TestCase):
         self.assertNotEqual(ordered[:64], disaster.cell_names(64))
         self.assertEqual(sum(spec['reclaimed'] for spec in rows[0]['scenarios']), 2)
 
-    def test_unfinished_drivers_refuse_after_planning_without_any_engine_call(self):
+    def test_missing_replacement_refuses_after_planning_without_any_engine_call(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'profiles.json'
             path.write_text(json.dumps({'format': 1, 'profiles': [frozen()]}))
             engine = Mock()
-            with self.assertRaisesRegex(ValueError, 'unfinished'):
+            with self.assertRaisesRegex(ValueError, 'explicit replacement engine'):
                 campaign.preflight(settings(profiles=path), disaster.PROFILE, engine)
             with self.assertRaisesRegex(ValueError, 'every fresh scenario'):
                 campaign.preflight(settings('10.246.0.0/19', path), disaster.PROFILE, engine)
             self.assertEqual(engine.mock_calls, [])
+
+    def test_paired_docker_engines_never_prove_independent_domains(self):
+        profile = {**frozen(), 'topology': 'independent_hosts'}
+        with self.assertRaisesRegex(ValueError, 'cannot prove independent failure domains'):
+            disaster.plan(paired_config(settings()), profile)
 
     def test_structural_profile_changes_refuse_before_planning(self):
         for change in ({'occupancies': [32, 64], 'gate_occupancies': [32, 64]}, {'cells': 250},
@@ -424,6 +492,40 @@ class Scenario(unittest.TestCase):
                 self.verify(change)
 
 
+class ManagedPlacement(unittest.TestCase):
+    def test_managed_placement_refuses_engine_store_and_capacity_substitution(self):
+        config = paired_config(settings())
+        cohort = disaster.plan(config, small())[0]
+        scenario = cohort['scenarios'][0]
+        evidence, _ = Driver(cohort, scenario, docker_ids=True).build()
+        witness = disaster.authority(evidence['authority'], cohort)
+        target = replacement_preflight(config)
+        checked = {'replacement': target, 'build': target['build']}
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            placement = write_placement(directory, config, scenario, evidence)
+            capacity = verify_placement(directory, config, checked, scenario, witness)
+            self.assertEqual(len(capacity), 3 * cohort['nodes'])
+            mutations = [
+                ('engine or physical host', lambda row: row['replacement'].update(row['source'])),
+                ('did not read the source', lambda row: row['store_probe']['replacement'].update(observed_revision=2)),
+                ('pinned slot and generation', lambda row: next(iter(row['voters'].values())).update(generation=1)),
+            ]
+            for error, mutate in mutations:
+                with self.subTest(error=error):
+                    changed = copy.deepcopy(placement)
+                    # The fixture's initial matching observations share a value before serialization.
+                    changed['store_probe']['replacement'] = dict(placement['store_probe']['replacement'])
+                    mutate(changed)
+                    campaign.save(directory / 'managed-docker.json', changed)
+                    with self.assertRaisesRegex(ValueError, error):
+                        verify_placement(directory, config, checked, scenario, witness)
+            campaign.save(directory / 'managed-docker.json', placement)
+            (directory / capacity[0]).write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'capacity evidence was changed'):
+                verify_placement(directory, config, checked, scenario, witness)
+
+
 class Report(unittest.TestCase):
     """Full-size synthetic run through export and the actual acceptance checker."""
 
@@ -433,17 +535,21 @@ class Report(unittest.TestCase):
         cls.plan = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.plan)
         cls.temporary = tempfile.TemporaryDirectory()
-        frozen_settings = settings()
+        frozen_settings = paired_config(settings())
         cls.profile = campaign.selected_profile(frozen_settings, disaster.PROFILE)
         planned = disaster.plan(frozen_settings, cls.profile)
         cls.base = Path(cls.temporary.name).resolve() / 'base' / RUN
         for cohort in planned:
             for scenario in cohort['scenarios']:
-                write(cls.base / f"cohort-{cohort['ordinal']:03}/scenario-{scenario['name']}",
-                      *Driver(cohort, scenario).build())
+                directory = cls.base / f"cohort-{cohort['ordinal']:03}/scenario-{scenario['name']}"
+                record, ledger = Driver(cohort, scenario, docker_ids=True).build()
+                write(directory, record, ledger)
+                if scenario['namespace'] == 'managed':
+                    write_placement(directory, frozen_settings, scenario, record)
         campaign.save(cls.base / 'campaign.json', {
             'format': 1, 'settings': frozen_settings, 'profile': disaster.PROFILE, 'completed': True,
             'preflight': {'profile': cls.profile, 'cohorts': planned, 'build': {'binary_sha256': EXECUTABLE},
+                          'replacement': replacement_preflight(frozen_settings),
                           'vm': {'os': 'linux', 'cpus': 8, 'memory': 32 * 1024**3},
                           'source_manifest': {'fixture': 'source'}},
             'cohorts': [{'plan': cohort, 'completed': True} for cohort in planned]})

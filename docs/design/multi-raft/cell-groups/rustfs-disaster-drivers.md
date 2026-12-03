@@ -96,15 +96,29 @@ disk is deleted before any new voter launches, which is the order that
 `authority` checks. The `cellar-perf-cell-group` voter hosts every group whose
 voter roster includes its slot.
 
-**Managed.** The SDK derives a voter's physical host from its Docker daemon
-(`docker-daemon/<ID>`) and refuses a replacement on a fenced old host.
-Inventing a host identity is forbidden. Replacement voters therefore run on a
-second engine, as in the existing
+**Managed.** The launcher derives each deployment's host identity by hashing
+`docker-daemon/<ID>` from its bound Docker engine. The SDK refuses a replacement
+on a fenced old host. The hash distinguishes local Engine instances and says
+nothing about independent machines or failure domains. Replacement voters use
+a second engine, as in the
 [managed transition drill](../../../../tools/multi-raft/README.md#managed-transition-disaster-driver).
-RustFS stays reachable through the existing S3 relay. The campaign
-configuration gains an explicit replacement context and engine ID for these
-scenarios. The source engine's voters are fenced and erased before the
-replacement engine launches any voter.
+Both engines carry the exact same immutable source-built image. RustFS stays on
+the source engine and the existing S3 relay serves the replacement network.
+The driver reads the same Fleet catalog through both paths before it starts
+any voter. After permanent launch revocation, it checks every old container
+and disk is absent and every old-container restart refuses before it launches
+a replacement voter.
+
+In the [campaign configuration](../../../../tools/perf/cell_groups.md#private-configuration),
+set `disaster_replacement` to an object with `context`, `engine_id` and
+`rustfs_host`. Both contexts and Engine IDs must differ. `rustfs_host` is the
+private IPv4 address through which the replacement VM reaches the source
+RustFS loopback forward at `port_base`. On Colima this is the replacement
+VM's concrete IPv4 address for `host.lima.internal` as seen by its relay.
+Reserve `port_base` through `port_base + 10` for the source RustFS and both
+voter generations. Read-only preflight checks both Engine IDs, limits, active
+driver ownership, pool overlaps and the pinned build. It does not start,
+stop, resize or reconfigure either VM.
 
 ## Scenario flow
 
@@ -193,8 +207,13 @@ occupancy campaign before any resource exists:
 - the image's embedded manifest, its `cellar-perf-cell-group` digest and its
   pinned compiler.
 
-The record keeps `build`, `vm` and `source_manifest`, as `verify` and `export`
-read them. `run` creates `cohort-NNN/scenario-NAME` for every planned scenario,
+The record keeps `build`, `vm`, `replacement` and `source_manifest` for
+`verify` and `export`. Each managed scenario retains the bound engines and
+networks, the relay's catalog observations, every voter's owned container and
+volume, and cgroup, backing storage and process measurements at boot.
+The campaign verifier binds those measurements to the fence and retained
+restarts and exports their digests with the topology. `run` creates
+`cohort-NNN/scenario-NAME` for every planned scenario,
 calls its driver and stops at the first failure. That failed cohort is kept and
 the campaign stays incomplete.
 
@@ -245,14 +264,14 @@ their logs compact.
 
 ## Open decisions
 
-- **Managed replacement engine.** A managed Docker scenario needs the second
-  engine described under [Deployment](#deployment). The campaign settings need
-  its context and engine ID, and RustFS must stay reachable through the S3
-  relay. The Docker steps for it are not yet written, so preflight still
-  reports the managed drivers as unfinished.
-- **Run capacity.** No Docker run fits on the shared Mac while other
-  sessions' VMs hold their memory. Managed scenarios need more than the 20-GiB
-  headroom; see [Resources](#resources).
+- **Managed Docker trial.** Run a reduced trial in each image mode with both
+  engines and the private RustFS relay. Check the Engine reports, old-writer
+  erasure and retained boot observations before committing the full lab
+  window. Host-free tests cover the setup and verifier. The Docker trial
+  remains pending.
+- **Run capacity.** The campaign keeps both Engines up. A shared host needs
+  room for both preflight budgets. A staged VM handoff would need separate
+  qualification.
 
 ## Restore rounds
 
@@ -298,10 +317,10 @@ enforces the distinct-host rule for replacements.
 
 `vm_requirements(5)` asks for eight CPUs and 20 GiB: five voters at one CPU
 and 3 GiB each, RustFS and a spare. Unmanaged scenarios use one such engine.
-Managed scenarios also need the replacement engine, sized for five more voters,
-while RustFS stays up. On the shared 32-GiB development Mac that needs about
-28 GiB of guest memory at once, more than the 20 GiB of headroom the user set
-for these runs. A full campaign is 36 deployments. Each needs setup, 256
+Managed scenarios use a replacement Engine with seven CPUs and 17 GiB for
+five voters, the relay and the same spare reserve while the source RustFS
+stays up. Running both fully sized VMs exceeds the shared 32-GiB development
+Mac's capacity. A full campaign is 36 deployments. Each needs setup, 256
 enrollments, the 150-second window, the drain, fence and restores, 512 replays
 and probes, and a retained restart. The estimate is 6–9 hours, plus the managed
 engine switches.
@@ -322,6 +341,7 @@ replacement engine is a second VM on the same physical machine.
    native development run.
 3. Managed voter capacity and protocol, and the three managed drivers on the
    native development platform. Each passes the verifier's development measure
-   in a native run. The Docker replacement engine remains open.
-4. Development runs on a reduced catalog in both image modes, then the
-   campaign, its verification and export, and the CG-13 evidence record.
+   in a native run. The same scenarios now have the paired Docker Engine
+   adapter and placement verifier.
+4. Reduced Docker trials in both image modes, then the full campaign, its
+   verification and export, and the CG-13 evidence record.
