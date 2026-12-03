@@ -1,16 +1,17 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Managed learners keep one physical preparation through grant, install and
+//! Learners keep one physical preparation through grant, install and
 //! attachment. Neither a reservation nor a staged mapping can create genesis.
 use super::*;
 use crate::application::consensus::LearnerActivation;
 use crate::raft::{
     cache::GroupLog,
-    cell_groups::CellGroupBirth,
+    cell_groups::{checkpoint::UnmanagedRepairSeed, CellGroupBirth},
     fleet_catalog::{FleetHostAuthorization, FleetPermitAuthorization},
     member_state::{members, FleetPermitPhase},
-    storage::LogError,
+    storage::{LogError, ReplicaLog},
     transport::{CellGroupSeedError, CellGroupSeedSession, GroupRoute as PhysicalRoute, RaftPeer},
+    transport_options::RaftPeerNode,
 };
 use cellar_logic::{
     cell_group::GroupHistory,
@@ -113,13 +114,110 @@ pub(super) fn same_admission(a: Option<&Admission>, b: Option<&Admission>) -> bo
     }
 }
 
+#[derive(Clone)]
+pub(super) struct UnmanagedAdmission {
+    pub seed: UnmanagedRepairSeed,
+    pub deadline: u64,
+    source: MemberId,
+    source_node: NodeId,
+}
+
+impl UnmanagedAdmission {
+    pub fn new(
+        seed: UnmanagedRepairSeed,
+        activation: LearnerActivation,
+        deadline: u64,
+    ) -> Result<Self, CellGroupControllerError> {
+        let replacement = &seed.plan.replacement;
+        if activation.from_s3
+            || replacement.member != activation.member
+            || replacement.node != seed.standby.node
+            || replacement.disk != seed.standby.disk
+            || activation.member == activation.source
+            || activation.source_node == seed.standby.node
+            || seed.started_at <= seed.plan.expected_revision
+        {
+            return Err(CellGroupControllerError::Invalid(
+                "unmanaged learner admission",
+            ));
+        }
+        Ok(Self {
+            seed,
+            deadline,
+            source: activation.source,
+            source_node: activation.source_node,
+        })
+    }
+
+    pub fn check_live(&self, log: &ReplicaLog) -> Result<(), CellGroupControllerError> {
+        let now = log
+            .domain()
+            .mono_ms()
+            .map_err(|_| CellGroupControllerError::Closed)?;
+        if now >= self.deadline {
+            return Err(RuntimeError::DeadlineExceeded.into());
+        }
+        let local = log.limits();
+        if self.deadline - now > 60_000
+            || self.seed.standby.node != local.node
+            || self.seed.standby.disk != local.disk
+            || self.seed.standby.process != local.process
+            || self.seed.engine != log.storage_instance().map_err(RuntimeError::from)?
+        {
+            return Err(CellGroupControllerError::Invalid("unmanaged learner boot"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum SeedReceipt {
+    Managed(Admission),
+    Unmanaged(UnmanagedRepairSeed),
+}
+
+impl SeedReceipt {
+    fn check_installed(
+        &self,
+        group: &GroupLog<GroupHistory>,
+    ) -> Result<(), CellGroupControllerError> {
+        match self {
+            Self::Managed(admission) => admission.check_installed(group),
+            Self::Unmanaged(seed) => {
+                let cache = group.read().map_err(RuntimeError::from)?;
+                let local = group.identity();
+                if local.member != seed.plan.replacement.member
+                    || local.node_identity() != seed.standby
+                    || cache
+                        .group_seed
+                        .is_none_or(|index| index < seed.started_at.get())
+                    || !cache.conf_state.learners.contains(&local.member.get())
+                {
+                    return Err(CellGroupControllerError::Invalid(
+                        "installed unmanaged learner",
+                    ));
+                }
+                seed.check_membership(&cache.membership)
+                    .map_err(|error| CellGroupControllerError::Checkpoint(Arc::new(error)))
+            }
+        }
+    }
+
+    fn trust_revision(&self) -> Option<u64> {
+        match self {
+            Self::Managed(admission) => Some(admission.authorization.minimum_trust_revision()),
+            Self::Unmanaged(_) => None,
+        }
+    }
+}
+
 pub(super) struct Staged {
     pub prepared: prepare::Prepared,
     session: CellGroupSeedSession,
     birth: CellGroupBirth,
     config: Arc<Config>,
     transport: RaftTransport,
-    admission: Admission,
+    receipt: SeedReceipt,
     _parallel: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -130,13 +228,13 @@ impl Staged {
             .install(self.prepared.applier.clone())
             .await
             .map_err(seed_error)?;
-        self.admission.check_installed(permit.group())?;
+        self.receipt.check_installed(permit.group())?;
         let route = physical_route(
             &self.birth,
             permit.group(),
             &self.config,
             &self.transport,
-            self.admission.authorization.minimum_trust_revision(),
+            self.receipt.trust_revision(),
         )?;
         Ok(CellGroupRegistration {
             permit,
@@ -147,14 +245,70 @@ impl Staged {
     }
 }
 
+pub(super) enum Selection<'a> {
+    Managed {
+        host: &'a FleetHostAuthorization,
+        admission: &'a Admission,
+    },
+    Unmanaged(&'a UnmanagedAdmission),
+}
+
+impl Selection<'_> {
+    fn receipt(&self) -> SeedReceipt {
+        match self {
+            Self::Managed { admission, .. } => SeedReceipt::Managed((*admission).clone()),
+            Self::Unmanaged(admission) => SeedReceipt::Unmanaged(admission.seed.clone()),
+        }
+    }
+
+    pub(super) async fn bootstrap(
+        &self,
+        directory: &RangeDirectory,
+        birth: &CellGroupBirth,
+        log: &ReplicaLog,
+    ) -> Result<crate::raft::cell_groups::CellGroupBootstrapPermit, CellGroupControllerError> {
+        let permit = match self {
+            Self::Managed { host, admission } => {
+                directory
+                    .bootstrap_managed_joined_group_member(birth, admission.member, log, host)
+                    .await
+            }
+            Self::Unmanaged(admission) => {
+                directory
+                    .bootstrap_joined_group_member(
+                        birth,
+                        admission.seed.plan.replacement.member,
+                        log,
+                    )
+                    .await
+            }
+        }
+        .map_err(catalog_error)?;
+        self.receipt().check_installed(permit.group())?;
+        Ok(permit)
+    }
+
+    fn members(&self) -> (MemberId, MemberId, NodeId) {
+        match self {
+            Self::Managed { admission, .. } => {
+                (admission.member, admission.source, admission.source_node)
+            }
+            Self::Unmanaged(admission) => (
+                admission.seed.plan.replacement.member,
+                admission.source,
+                admission.source_node,
+            ),
+        }
+    }
+}
+
 pub(super) struct Recovery<'a> {
     pub directory: &'a RangeDirectory,
     pub birth: &'a CellGroupBirth,
     pub config: &'a Arc<Config>,
     pub runtime: &'a CellGroupRuntime,
     pub transport: &'a RaftTransport,
-    pub host: &'a FleetHostAuthorization,
-    pub admission: &'a Admission,
+    pub selection: Selection<'a>,
     pub deadline: u64,
 }
 
@@ -170,8 +324,7 @@ impl Recovery<'_> {
             config,
             runtime,
             transport,
-            host,
-            admission,
+            selection,
             deadline,
         } = self;
         let prepare::Resources { existing, archive } = resources;
@@ -186,14 +339,10 @@ impl Recovery<'_> {
             Err(error) => return Err(RuntimeError::from(error).into()),
         };
         let images = config.images(directory)?;
+        let receipt = selection.receipt();
         if installed {
-            // A lost install response cannot authorize downloading/reinitializing a
-            // different cut. The durable receipt and permanent claim select restart.
-            let permit = directory
-                .bootstrap_managed_joined_group_member(birth, admission.member, log, host)
-                .await
-                .map_err(catalog_error)?;
-            admission.check_installed(permit.group())?;
+            // A lost install response selects this same durable receipt and claim.
+            let permit = selection.bootstrap(directory, birth, log).await?;
             let prepared =
                 prepare::recover_pages(config, runtime, permit.group().clone(), images, existing)
                     .await?;
@@ -202,7 +351,7 @@ impl Recovery<'_> {
                 permit.group(),
                 config,
                 transport,
-                admission.authorization.minimum_trust_revision(),
+                receipt.trust_revision(),
             )?;
             return Ok(prepare::Recovery::Ready(CellGroupRegistration {
                 permit,
@@ -211,17 +360,37 @@ impl Recovery<'_> {
                 transport: route,
             }));
         }
-        let peer = transport
-            .managed_group_peer(
-                &birth.route().history,
-                admission.source_node,
-                admission.authorization.minimum_trust_revision(),
-            )
-            .map_err(CellGroupControllerError::Transport)?;
+        let (member, source_member, source_node) = selection.members();
+        let peer = match &selection {
+            Selection::Managed { admission, .. } => transport
+                .managed_group_peer(
+                    &birth.route().history,
+                    source_node,
+                    admission.authorization.minimum_trust_revision(),
+                )
+                .map_err(CellGroupControllerError::Transport)?,
+            Selection::Unmanaged(_) => {
+                // Birth IDs get their physical binding from the catalog.
+                // The authenticated checkpoint binds any subsequently joined
+                // source and proves that it is currently a voter.
+                if birth
+                    .voters()
+                    .iter()
+                    .chain(birth.learners())
+                    .find(|member| member.member == source_member)
+                    .is_some_and(|member| member.node != source_node)
+                {
+                    return Err(CellGroupControllerError::Invalid(
+                        "unmanaged seed source birth binding",
+                    ));
+                }
+                unmanaged_peer(config, transport, source_node)?
+            }
+        };
         let local = log.limits();
         let target = ReplicaIdentity {
             scope: birth.route().history,
-            member: admission.member,
+            member,
             node: local.node,
             disk: local.disk,
             process: local.process,
@@ -229,7 +398,7 @@ impl Recovery<'_> {
         let source = RaftPeer {
             replica: ReplicaIdentity {
                 scope: target.scope,
-                member: admission.source,
+                member: source_member,
                 node: peer.node,
                 disk: peer.disk,
                 process: peer.process,
@@ -240,38 +409,52 @@ impl Recovery<'_> {
             data_address: peer.data_address,
             query_address: peer.query_address,
         };
-        let session = if admission.from_s3 {
-            let archive = archive.ok_or(CellGroupControllerError::Invalid(
-                "S3 learner resources unavailable",
-            ))?;
-            transport
-                .prepare_managed_group_archive_seed(
+        let session = match selection {
+            Selection::Managed { host, admission } if admission.from_s3 => {
+                let archive = archive.ok_or(CellGroupControllerError::Invalid(
+                    "S3 learner resources unavailable",
+                ))?;
+                transport
+                    .prepare_managed_group_archive_seed(
+                        target,
+                        source,
+                        directory.clone(),
+                        birth.clone(),
+                        deadline,
+                        crate::raft::transport::ManagedArchiveSeed {
+                            host: host.clone(),
+                            authorization: admission.authorization.clone(),
+                            archive,
+                        },
+                    )
+                    .await
+            }
+            Selection::Managed { host, admission } => {
+                transport
+                    .prepare_managed_group_seed(
+                        target,
+                        source,
+                        directory.clone(),
+                        birth.clone(),
+                        deadline,
+                        crate::raft::transport::ManagedPeerSeed {
+                            host: host.clone(),
+                            authorization: admission.authorization.clone(),
+                        },
+                    )
+                    .await
+            }
+            Selection::Unmanaged(admission) => {
+                Box::pin(transport.prepare_unmanaged_repair_seed(
                     target,
                     source,
                     directory.clone(),
                     birth.clone(),
                     deadline,
-                    crate::raft::transport::ManagedArchiveSeed {
-                        host: host.clone(),
-                        authorization: admission.authorization.clone(),
-                        archive,
-                    },
-                )
+                    &admission.seed,
+                ))
                 .await
-        } else {
-            transport
-                .prepare_managed_group_seed(
-                    target,
-                    source,
-                    directory.clone(),
-                    birth.clone(),
-                    deadline,
-                    crate::raft::transport::ManagedPeerSeed {
-                        host: host.clone(),
-                        authorization: admission.authorization.clone(),
-                    },
-                )
-                .await
+            }
         }
         .map_err(seed_error)?;
         let prepared =
@@ -283,10 +466,29 @@ impl Recovery<'_> {
             birth: birth.clone(),
             config: config.clone(),
             transport: transport.clone(),
-            admission: admission.clone(),
+            receipt,
             _parallel: parallel,
         }))
     }
+}
+
+fn unmanaged_peer(
+    config: &Config,
+    transport: &RaftTransport,
+    node: NodeId,
+) -> Result<RaftPeerNode, CellGroupControllerError> {
+    let configured = config
+        .settings
+        .peers
+        .iter()
+        .find(|peer| peer.node == node)
+        .ok_or(CellGroupControllerError::Invalid(
+            "unconfigured unmanaged seed peer",
+        ))?;
+    let observed = transport
+        .observed_peer(node)
+        .map_err(CellGroupControllerError::Transport)?;
+    Ok(observed.unwrap_or_else(|| configured.clone()))
 }
 
 fn physical_route(
@@ -294,7 +496,7 @@ fn physical_route(
     group: &GroupLog<GroupHistory>,
     config: &Config,
     transport: &RaftTransport,
-    minimum_revision: u64,
+    minimum_revision: Option<u64>,
 ) -> Result<PhysicalRoute<GroupHistory>, CellGroupControllerError> {
     let bindings = {
         let cache = group.read().map_err(RuntimeError::from)?;
@@ -327,7 +529,7 @@ fn physical_route(
     // checked against rooted trust again by physical registration.
     let mut peers = Vec::new();
     for (member, node, disk) in bindings {
-        let peer =
+        let peer = if let Some(minimum_revision) = minimum_revision {
             match transport.managed_group_peer(&birth.route().history, node, minimum_revision) {
                 Ok(peer) => peer,
                 Err(TransportError::StalePeer | TransportError::Refused)
@@ -336,7 +538,10 @@ fn physical_route(
                     continue
                 }
                 Err(error) => return Err(CellGroupControllerError::Transport(error)),
-            };
+            }
+        } else {
+            unmanaged_peer(config, transport, node)?
+        };
         if disk.is_some_and(|disk| disk != peer.disk) {
             return Err(CellGroupControllerError::Invalid(
                 "joined member disk changed",

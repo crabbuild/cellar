@@ -1,5 +1,12 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 use super::*;
+use crate::raft::cell_groups::checkpoint::UnmanagedRepairSeed;
+
+enum SeedProfile<'a> {
+    Verification,
+    Managed(Box<ManagedSeed>),
+    Unmanaged(&'a UnmanagedRepairSeed),
+}
 
 impl RaftTransport {
     /// Authenticate a live-quorum source, then reconcile a non-serving staging
@@ -13,8 +20,36 @@ impl RaftTransport {
         birth: CellGroupBirth,
         deadline: u64,
     ) -> Result<CellGroupSeedSession, CellGroupSeedError> {
-        self.prepare_seed(local, source, directory, birth, deadline, None)
-            .await
+        self.prepare_seed(
+            local,
+            source,
+            directory,
+            birth,
+            deadline,
+            SeedProfile::Verification,
+        )
+        .await
+    }
+
+    /// Seed only the exact committed static repair and the original standby boot.
+    pub(crate) async fn prepare_unmanaged_repair_seed(
+        &self,
+        local: ReplicaIdentity<GroupHistory>,
+        source: RaftPeer<GroupHistory>,
+        directory: RangeDirectory,
+        birth: CellGroupBirth,
+        deadline: u64,
+        expected: &UnmanagedRepairSeed,
+    ) -> Result<CellGroupSeedSession, CellGroupSeedError> {
+        self.prepare_seed(
+            local,
+            source,
+            directory,
+            birth,
+            deadline,
+            SeedProfile::Unmanaged(expected),
+        )
+        .await
     }
 
     /// Seed an admitted managed learner under this exact installed physical
@@ -34,11 +69,11 @@ impl RaftTransport {
             directory,
             birth,
             deadline,
-            Some(ManagedSeed {
+            SeedProfile::Managed(Box::new(ManagedSeed {
                 host: authority.host,
                 expected: authority.authorization,
                 archive: None,
-            }),
+            })),
         )
         .await
     }
@@ -58,11 +93,11 @@ impl RaftTransport {
             directory,
             birth,
             deadline,
-            Some(ManagedSeed {
+            SeedProfile::Managed(Box::new(ManagedSeed {
                 host: managed.host,
                 expected: managed.authorization,
                 archive: Some(managed.archive),
-            }),
+            })),
         )
         .await
     }
@@ -74,11 +109,17 @@ impl RaftTransport {
         directory: RangeDirectory,
         birth: CellGroupBirth,
         deadline: u64,
-        managed_options: Option<ManagedSeed>,
+        profile: SeedProfile<'_>,
     ) -> Result<CellGroupSeedSession, CellGroupSeedError> {
-        let (host, expected, archive) = match managed_options {
-            Some(managed) => (Some(managed.host), Some(managed.expected), managed.archive),
-            None => (None, None, None),
+        let (host, expected, archive, repair) = match profile {
+            SeedProfile::Verification => (None, None, None, None),
+            SeedProfile::Managed(managed) => (
+                Some(managed.host),
+                Some(managed.expected),
+                managed.archive,
+                None,
+            ),
+            SeedProfile::Unmanaged(expected) => (None, None, None, Some(expected)),
         };
         let state = self.handle.0.clone();
         let log = state.runtime.shared()?.log().clone();
@@ -92,6 +133,17 @@ impl RaftTransport {
             || local.member == source.replica.member
         {
             return Err(TransportError::Identity.into());
+        }
+        if let Some(repair) = repair {
+            let replacement = &repair.plan.replacement;
+            if local.member != replacement.member
+                || local.node != replacement.node
+                || local.disk != replacement.disk
+                || local.node_identity() != repair.standby
+                || log.storage_instance()? != repair.engine
+            {
+                return Err(TransportError::Identity.into());
+            }
         }
         let deadline = deadline.min(self.seed_deadline()?);
         let guard = state.reserve_task()?;
@@ -238,10 +290,14 @@ impl RaftTransport {
             return Err(TransportError::Protocol.into());
         }
         let root = checkpoint::seed_marker(&snapshot, &local, barrier)?;
-        checkpoint::seed_profile(
-            &snapshot,
-            managed.as_ref().map(|m| m.authorization.permit()),
-        )?;
+        if let Some(repair) = repair {
+            checkpoint::seed_unmanaged_repair(&snapshot, repair)?;
+        } else {
+            checkpoint::seed_profile(
+                &snapshot,
+                managed.as_ref().map(|m| m.authorization.permit()),
+            )?;
+        }
         checkpoint::seed_source(&snapshot, &source.replica)?;
         let archive = match (reply.data, archive) {
             (SeedData::Archive { descriptor }, Some(registration)) => {

@@ -3,6 +3,9 @@
 //! Shared advertised endpoints and process fences across two physical groups.
 use super::{public_node, store};
 use anyhow::{ensure, Context as _, Result};
+use cellar::application::consensus::verification::{
+    cell_groups::CellGroupCheckpointError, TransportError,
+};
 use cellar::sdk::{consensus::*, *};
 use std::{
     sync::{
@@ -298,7 +301,16 @@ impl Cluster {
         );
         log.max_groups = GROUPS;
         let storage = RaftHostOptions::default().images.max_bytes;
-        let shared = limits();
+        let mut shared = limits();
+        if managed.is_none() && self.peers.len() > VOTERS {
+            shared.checkpoints = Some(CellGroupCheckpointLimits {
+                max_sources: 2,
+                max_retained_bytes: 32 * 1024 * 1024,
+                max_cells: 32,
+                max_transfer_bytes: 32 * 1024 * 1024,
+                max_chunk_bytes: 4093,
+            });
+        }
         self.services[index] = Some(
             node.start_raft_cells(
                 RaftCellsConfig {
@@ -548,8 +560,42 @@ impl Cluster {
     }
 }
 
+async fn activate_static_learner(
+    standby: &RaftCells,
+    preflight: &UnmanagedReplacementPreflight,
+    started_at: LogIndex,
+    mut activation: LearnerActivation,
+) -> Result<(), CellGroupStartupError> {
+    let deadline = Instant::now() + activation.timeout;
+    loop {
+        let result = standby
+            .activate_unmanaged_learner_group(preflight.clone(), started_at, activation.clone())
+            .await;
+        if !matches!(
+            result,
+            Err(CellGroupStartupError::Unconfirmed(
+                CellGroupControllerError::Transport(
+                    TransportError::Io(_)
+                        | TransportError::StalePeer
+                        | TransportError::Refused
+                        | TransportError::Runtime(RuntimeError::NotReady | RuntimeError::NotLeader)
+                )
+            ))
+        ) {
+            return result;
+        }
+        // The fresh admission can reach the caller before the physical advice
+        // has been used by a sender. Retry the same repair while it propagates.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        activation.timeout = deadline.saturating_duration_since(Instant::now());
+        if activation.timeout.as_millis() == 0 {
+            return result;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn native_unmanaged_replacement_admits_and_aborts_the_exact_learner() -> Result<()> {
+async fn native_unmanaged_replacement_seeds_and_catches_up_the_exact_learner() -> Result<()> {
     let cluster = Cluster::open_with_standby(false, true).await?;
     let result = async {
         let receipt = cluster.write(0, 1, 7).await?;
@@ -695,9 +741,94 @@ async fn native_unmanaged_replacement_admits_and_aborts_the_exact_learner() -> R
                 RuntimeError::StaleCompletion
             ))
         ));
-        let replayed = group.begin_unmanaged_repair(observed, TIMEOUT).await?;
-        ensure!(replayed.membership().repair_status()? == Some(repair));
+        let replayed = group
+            .begin_unmanaged_repair(observed.clone(), TIMEOUT)
+            .await?;
+        ensure!(replayed.membership().repair_status()? == Some(repair.clone()));
         drop(replayed);
+
+        let standby = cluster.service(VOTERS)?;
+        let activation = LearnerActivation {
+            member: plan.replacement.member,
+            source: MemberId::new(leader as u64 + 1)?,
+            source_node: cluster.peers[leader].node,
+            from_s3: false,
+            timeout: TIMEOUT,
+        };
+        let wrong_owner = cluster.service((leader + 1) % VOTERS)?;
+        ensure!(matches!(
+            wrong_owner
+                .activate_unmanaged_learner_group(observed.clone(), started_at, activation.clone())
+                .await,
+            Err(CellGroupStartupError::Refused(
+                CellGroupControllerError::Invalid("unmanaged learner owner")
+            ))
+        ));
+        let mut wrong_receipt = observed.clone();
+        wrong_receipt.plan = competing_plan.clone();
+        let rejected = activate_static_learner(standby, &wrong_receipt, started_at, activation.clone()).await;
+        ensure!(matches!(
+            &rejected,
+            Err(CellGroupStartupError::Unconfirmed(CellGroupControllerError::Checkpoint(error)))
+                if matches!(error.as_ref(), CellGroupCheckpointError::Invalid("seed unmanaged repair"))
+        ), "seed admitted an unrelated repair: {rejected:?}");
+        ensure!(standby.observe_node(TIMEOUT).await?.registered_histories == 0);
+        activate_static_learner(standby, &observed, started_at, activation.clone()).await?;
+        activate_static_learner(standby, &observed, started_at, activation).await?;
+        let learner = standby.group(route.history)?;
+        let seeded = learner.quorum_membership_after(started_at, TIMEOUT).await?;
+        ensure!(seeded.replica().member == plan.replacement.member);
+        ensure!(seeded.replica().node_identity() == observed.standby);
+        ensure!(seeded.engine() == observed.standby_engine && seeded.root().route() == &route);
+        ensure!(seeded.membership().repair_status()? == Some(repair.clone()));
+        ensure!(seeded.configuration().voters == vec![1, 2, 3]);
+        ensure!(seeded.configuration().learners == vec![4]);
+        drop(seeded);
+
+        // This command is admitted only after the seed was installed. Matching
+        // its physical index requires actual suffix replication to this learner.
+        let after_seed = cluster.write(0, 2, 5).await?;
+        let through = after_seed.witness.position.index;
+        ensure!(after_seed.witness.group == route.history && through > started_at);
+        let caught_up = learner.quorum_membership_after(through, TIMEOUT).await?;
+        ensure!(caught_up.replica().node_identity() == observed.standby);
+        ensure!(caught_up.replica().member == plan.replacement.member);
+        ensure!(caught_up.membership().repair_status()? == Some(repair));
+        ensure!(caught_up.status().applied.index >= through);
+        let term = caught_up.barrier().term;
+        drop(caught_up);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(remaining.as_millis() > 0, "leader did not match the learner through {through:?}");
+            let progress = group.replication_status(remaining).await?;
+            ensure!(progress.term == term && progress.membership_revision == started_at);
+            ensure!(progress.committed >= through);
+            let learner = progress.members.iter().find(|member| member.member == plan.replacement.member)
+                .context("admitted nonvoting learner progress")?;
+            ensure!(!learner.voter);
+            if learner.matched >= through {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let local = cluster.cell(VOTERS, 0)?;
+        let value = local
+            .query(
+                ProposalId::new([99; 16])?,
+                &local.contract("Get")?,
+                vec![],
+                QueryOptions {
+                    consistency: QueryConsistency::AtLeast(after_seed.version_token.clone()),
+                    routing: QueryRouting::Local,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(
+            value.served_by == plan.replacement.member && value.served_by_node == observed.standby
+        );
+        ensure!(value.result == 12i64.to_be_bytes());
 
         ensure!(matches!(
             group
@@ -722,7 +853,8 @@ async fn native_unmanaged_replacement_admits_and_aborts_the_exact_learner() -> R
             .abort_unmanaged_repair(plan, started_at, TIMEOUT)
             .await?;
         ensure!(replayed.membership().repair_status()? == Some(proof));
-        ensure!(cluster.read(1, 0, &receipt).await?.result == 7i64.to_be_bytes());
+        ensure!(receipt.result == 7i64.to_be_bytes());
+        ensure!(cluster.read(1, 0, &after_seed).await?.result == 12i64.to_be_bytes());
         Ok(())
     }
     .await;
