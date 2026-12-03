@@ -34,6 +34,7 @@ fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
     };
     let mut child_client = [8; 16];
     child_client[..4].copy_from_slice(b"RCB1");
+    let args = vec![0x91; 256 * 1024];
     let body = IntentWire {
         epoch: scope.incarnation.bytes(),
         lane: 0,
@@ -57,10 +58,10 @@ fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
         creation: [12; 16],
         child_client,
         child_sequence: 1,
-        request_digest: [13; 32],
+        request_digest: crate::application::consensus::command_request_digest(&args),
         retry_until_ms: 60_000,
     };
-    db.execute("INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,zeroblob(262144),?6,NULL,NULL,1000)",params![key.client.as_slice(),1_u64.to_be_bytes().as_slice(),1_u64.to_be_bytes().as_slice(),key.fingerprint.as_slice(),serde_json::to_vec(&body)?,phase])?;
+    db.execute("INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,?6,?7,NULL,NULL,1000)",params![key.client.as_slice(),1_u64.to_be_bytes().as_slice(),1_u64.to_be_bytes().as_slice(),key.fingerprint.as_slice(),serde_json::to_vec(&body)?,args,phase])?;
     db.execute(
         "INSERT INTO __sys_raft_binding_lanes VALUES(?1,0,?2,?3)",
         params![
@@ -310,6 +311,10 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
     db.execute_batch("COMMIT; BEGIN")?;
     assert!(!observe(&opened, 999, Durability::S3)?);
     assert!(observe(&aborted, 1000, Durability::S3)?);
+    assert!(db
+        .query_row("SELECT args FROM __sys_raft_binding_intents", [], |row| row
+            .get::<_, Vec<u8>>(0))?
+        .is_empty());
     let mut other_receipt = reference.clone();
     other_receipt.sequence += 1;
     aborted.expected = ExpectedSourceDecision::Aborted(other_receipt);
@@ -370,12 +375,35 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
 }
 
 #[test]
-fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> Result<()> {
+fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity() -> Result<()> {
     let (db, scope, origin, key) = fixture(0)?;
+    let input = || {
+        db.query_row("SELECT args FROM __sys_raft_binding_intents", [], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+    };
+    let original_input = input()?;
+    assert!(!original_input.is_empty());
+    let pages: u64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    assert_eq!(
+        db.pragma_query_value(None, "freelist_count", |row| row.get::<_, u64>(0))?,
+        0,
+    );
+    // Give the bounded claim metadata one new page in this fixture. A
+    // replacement copy of the original argument blob cannot fit.
+    db.pragma_update(None, "max_page_count", pages + 1)?;
     assert!(due(&db, 999)?.is_none());
     let discovered = due(&db, 1000)?.unwrap();
     assert!(serde_json::to_vec(&discovered)?.len() < MAX_METADATA);
     let claim_input = discovered.claim_request();
+    let original_target = crate::raft::execution::binding_seal::Request::for_claim(
+        &discovered,
+        &discovered.target_history()?,
+    )?;
+    assert_eq!(
+        original_target.request_digest,
+        crate::application::consensus::command_request_digest(&original_input)
+    );
     let command =
         crate::raft::effects::scan::DueEffect::Binding(Box::new(discovered.clone())).command()?;
     assert_eq!(command.0, CLAIM);
@@ -397,6 +425,16 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     changed.digest[0] ^= 1;
     assert!(claim(&db, &scope, origin, 1000, &changed, &request).is_err());
     assert!(due(&db, 1000)?.unwrap().recovery.is_none());
+    assert_eq!(input()?, original_input);
+    assert_eq!(
+        claim(&db, &scope, origin, 1000, &claim_input, &request)?,
+        ClaimOutcome::BeforeDispatch
+    );
+    assert!(input()?.is_empty());
+    assert!(db.pragma_query_value(None, "freelist_count", |row| row.get::<_, u64>(0))? > 0);
+    db.execute_batch("ROLLBACK; BEGIN")?;
+    assert_eq!(input()?, original_input);
+    assert!(due(&db, 1000)?.unwrap().recovery.is_none());
     assert_eq!(
         claim(&db, &scope, origin, 1000, &claim_input, &request)?,
         ClaimOutcome::BeforeDispatch
@@ -408,6 +446,7 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     );
     db.execute_batch("COMMIT; BEGIN")?;
     let rediscovered = due(&db, 3000)?.unwrap();
+    assert!(input()?.is_empty());
     assert_eq!(rediscovered.digest, discovered.digest);
     assert_eq!(
         serde_json::to_vec(&rediscovered.claim_request())?,
@@ -424,8 +463,7 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
         retirement.source_claim,
         crate::application::consensus::command_request_digest(&command.1)
     );
-    assert_eq!(retirement.durability, rediscovered.body.durability);
-    assert_eq!(retirement.retry_until_ms, rediscovered.body.retry_until_ms);
+    assert!(retirement == original_target);
     assert!(
         crate::raft::execution::binding_seal::Request::for_claim(&rediscovered, &scope).is_err()
     );

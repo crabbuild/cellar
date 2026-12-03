@@ -446,9 +446,11 @@ slot forward, and completion, seal or abort releases it. A rollback preserves
 the row, slot and previous watermark.
 
 Recovery claims an open reservation as a pre-arm abort and an armed
-reservation as retirement. The respective target requests prove the exact
-source claim while holding the target turn. Pre-arm abort deletes the tentative
-row and releases a virgin client slot. Armed retirement seals a tentative
+reservation as retirement. The claim discards the stored input in the same
+transaction that fences dispatch. The original identity and request digest
+remain available for recovery proof. The target requests prove the exact source
+claim while holding the target turn. Pre-arm abort deletes the tentative row
+and releases a virgin client slot. Armed retirement seals a tentative
 row in place. For an unfinished child, the joined target writer can settle
 the original due checkpoint in place after checking for unfinished descendants.
 An already-terminal child supplies its existing receipt. Target mutations

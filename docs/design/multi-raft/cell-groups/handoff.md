@@ -23,8 +23,12 @@ JavaScript and 592 Python cells.
    (#313). The `binding-capacity` suite runs them with distinct prefixes.
    The source now reserves the destination row and arm bytes before admitting
    the target. At a fixed SQLite page cap, the arm updates both in place for
-   fresh and existing destinations. Physical funding for the later source
-   claim and settlement receipts and independent owner loss remain due.
+   fresh and existing destinations. A successor now releases stored input
+   in the transaction that claims an invocation and preserves the exact
+   target proof. The fixed-cap SQLite check passed with one spare page for
+   a 256 KiB input. With no spare pages the claim still fails. Physical
+   funding for the source claim and settlement receipts and independent
+   owner loss remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and

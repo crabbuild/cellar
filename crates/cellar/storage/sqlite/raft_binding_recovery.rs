@@ -557,7 +557,9 @@ pub(crate) fn claim(
         let reference = ReceiptReference::new(request, false, outcome);
         let encoded = serde_json::to_vec(&reference)?;
         ensure!(encoded.len() <= 1024, CommandFailure::CorruptState);
-        let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4,recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7,
+        // The claim fences further dispatch. Recovery uses the original
+        // identity and request digest in the intent body.
+        let changed=connection.execute("UPDATE __sys_raft_binding_intents SET phase=4,args=X'',recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7,
             reservation_arm=CASE WHEN phase=7 THEN NULL ELSE reservation_arm END
             WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=?8",params![key.client.as_slice(),key.sequence.to_be_bytes().as_slice(),key.ordinal.to_be_bytes().as_slice(),key.fingerprint.as_slice(),encoded,reference.client.as_slice(),reference.sequence.to_be_bytes().as_slice(),phase])?;
         ensure!(changed == 1, CommandFailure::CorruptState);
