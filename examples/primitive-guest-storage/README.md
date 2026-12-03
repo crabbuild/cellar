@@ -237,8 +237,8 @@ same-ID result and all four storage symbols under both observed group histories.
 For the corresponding CPython cell, use `--python-storage-retry` in place of
 `--probe python-storage`. The compiled driver records all nine classified
 symbols and checks the independent marker before replay and after deletion.
-The compiled driver accepts the `umq1`, `umq2`, `ueq1`, and `ueq2` suffixes
-for their runtime's `--only` argument. The two-cell profiles write a distinct
+The compiled driver accepts `umq1`, `umq2`, `ueq1`, and `ueq2` at Quorum and
+`ums1`, `ums2`, `ues1`, and `ues2` at S3. The two-cell profiles write a distinct
 value to a second cell in each group and read both values through different
 voters before and after replay. The driver verifies the requested occupancy
 in both roots through each voter's authenticated quorum observer.
@@ -247,8 +247,9 @@ Use `--only javascript-cell-storage-retry-ums1` for Node or V8 and
 `--only python-cell-storage-retry-ums1` for CPython to select unmanaged,
 materialized S3 with one cell per group. The compiled driver checks the
 original and later archive cuts through distinct voters and binds both
-observations to the exact SDK results in the report. Extent and two-cell
-S3 profiles and managed guest profiles still need their own retry evidence.
+observations to the exact SDK results in the report. Each S3 cut must match
+the selected image form and occupancy. The configured profiles still need
+independent Docker/RustFS evidence. Managed guest profiles need a runner path.
 
 An unmanaged S3 guest voter has a private authenticated archive observer at
 `POST /observe/archive/original` and `POST /observe/archive/later`. Call the

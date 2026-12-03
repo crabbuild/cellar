@@ -521,7 +521,8 @@ class PlanningTests(unittest.TestCase):
     def test_guest_storage_retry_selects_supported_unmanaged_profiles(self):
         for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-cell-storage"
-            expected = {f"{entry}-retry-{suffix}" for suffix in ("umq1", "umq2", "ueq1", "ueq2", "ums1")}
+            expected = {f"{entry}-retry-u{image}{minimum}{occupancy}"
+                        for image in ("m", "e") for minimum in ("q", "s") for occupancy in (1, 2)}
             plans = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(plans), 16)
             selected = set()

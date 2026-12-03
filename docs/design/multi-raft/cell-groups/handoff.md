@@ -110,7 +110,7 @@ JavaScript and 592 Python cells.
    checks each concurrent public read against its own original expiry. The
    original receipt replay and request deadlines still apply. Retained
    timing shows serial peer confirmations consumed 2,051 ms. The corrected
-   Quorum and S3 reruns share the port build's `cellar-container` dependency.
+   Quorum and S3 reruns are pinned to `3fbadecee` behind the port campaign.
    Bookmarks, sessions, TTL and large values still need physical coverage.
    A retained real RustFS EventStream activation trace reached native work
    and captured the exact active catalog at index 5 before the caller
@@ -141,8 +141,9 @@ JavaScript and 592 Python cells.
    start. The queued unmanaged repair now holds a transport guard interface.
    The original routing mutex still covers standby validation, the deadline
    check and the append. On macOS, the failing downstream Axum mount and
-   `cellar-container` passed at their existing recursion limits. The sixteen
-   physical diagnostics start with materialized Quorum.
+   `cellar-container` passed at their existing recursion limits. The Linux
+   rebuild and sixteen diagnostics are queued on `3fbadecee`. The first
+   profile is materialized Quorum.
    The driver supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
    The outbound probe has dedicated image targets for the Linux egress helper
@@ -203,14 +204,15 @@ JavaScript and 592 Python cells.
    before the terminal receipt reached its separate S3 proof. The terminal
    foreground archive job captured the cut with about 210 ms left of the
    original five seconds. Public ingress returned the typed unknown outcome.
-   The compiled retry driver accepts the unmanaged materialized S3 profile
-   with one cell per group for CPython, Node and V8. It binds the original
-   and later archive observations to distinct voters and the matching public
-   results. In JavaScript, each cut needs both `apply` and `sync` results.
-   The compiled Node and V8 plans passed the report verifier against local
-   fixture voters, with the driver's relay dropping the successful reply.
-   Constrained Docker executions, other
-   S3 profiles, other language fault drivers and
+   The compiled retry driver supports unmanaged Quorum and S3 with either
+   image form and one or two cells per group for CPython, Node and V8. It
+   binds the original and later S3 observations to distinct voters and the
+   matching public results. In JavaScript, each cut needs both `apply` and
+   `sync` results. The one-cell materialized S3 Node and V8 plans passed
+   the report verifier against local fixture voters, with the driver's relay
+   dropping the successful reply. The planner and verifier checks cover
+   all four S3 profiles. Constrained Docker executions, managed guest
+   profiles, other language fault drivers and
    forwarded Queue at extent/S3 remain due. The original hosted Node
    extent/S3 diagnostic at `bf85192ce`
    stopped in SQL setup. With the unrelated setup, cron and fetch checks

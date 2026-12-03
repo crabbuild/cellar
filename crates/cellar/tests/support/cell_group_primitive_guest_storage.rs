@@ -151,10 +151,7 @@ pub async fn run() -> Result<()> {
             && config.backend == "cell-group-raft"
             && config.namespace == "unmanaged"
             && matches!(config.image.as_str(), "materialized" | "extents")
-            && (config.minimum == "quorum"
-                || (config.minimum == "s3"
-                    && config.image == "materialized"
-                    && config.occupancy == 1))
+            && matches!(config.minimum.as_str(), "quorum" | "s3")
             && matches!(config.occupancy, 1 | 2)
             && config.path == "sdk"
             && config.provider == "none",

@@ -132,12 +132,12 @@ GUEST_PRIMARY = f"probe/{'5' * 32}/{'4' * 32}"
 GUEST_PEER = f"sql/{'6' * 32}/{'7' * 32}"
 
 
-def guest_archive_cut(stage, voters, slot, count, writes):
+def guest_archive_cut(stage, voters, slot, count, writes, config):
     return {"observer": voters[slot], "operation": "cells/one/" + ("original" if stage == "original" else "next"),
             "cut": {"slot": slot, "stage": stage, "cell": f"StorageProbe:{'a' * 64}",
                     "group": "5" * 32, "incarnation": "4" * 32, "index": writes * 4 + 2, "term": 2,
-                    "membership_revision": 1, "cut_sha256": f"{writes:064x}", "image": "materialized",
-                    "cells": 1, "count": count, "writes": writes}}
+                    "membership_revision": 1, "cut_sha256": f"{writes:064x}", "image": config["image"],
+                    "cells": config["occupancy"], "count": count, "writes": writes}}
 
 
 def guest_result(count, writes):
@@ -163,7 +163,7 @@ class GuestArchiveRetryTests(unittest.TestCase):
                            "cpu_millis": 1000, "memory_bytes": 1024**3, "voter_sha256": "b" * 64}
                           for process in voters],
             "events": [{"sequence": seq, "kind": kind, "subjects": ["cells/one/original"],
-                        "guest_archive": guest_archive_cut(stage, voters, slot, count, writes)}
+                        "guest_archive": guest_archive_cut(stage, voters, slot, count, writes, self.config)}
                        for seq, kind, stage, slot, count, writes in (
                            (1, "commit-reply-lost", "original", 2, 2, 1),
                            (2, "same-id-reconciled", "later", 1, 6, 2))],
@@ -371,8 +371,8 @@ class CoverageTests(unittest.TestCase):
                 ordered.insert(0, {"kind": "commit-reply-lost", "subjects": [command]})
                 ordered.append({"kind": "same-id-reconciled", "subjects": [command]})
                 if guest_archive:
-                    ordered[0]["guest_archive"] = guest_archive_cut("original", process_ids, 2, 2, 1)
-                    ordered[-1]["guest_archive"] = guest_archive_cut("later", process_ids, 1, 6, 2)
+                    ordered[0]["guest_archive"] = guest_archive_cut("original", process_ids, 2, 2, 1, config)
+                    ordered[-1]["guest_archive"] = guest_archive_cut("later", process_ids, 1, 6, 2, config)
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
                 observations["events"] = ordered

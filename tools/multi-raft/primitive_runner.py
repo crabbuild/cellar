@@ -212,8 +212,8 @@ def guest_storage_retry(execution, runtime="V8"):
     s3 = (coverage.guest_archive_retry_profile(execution["entry"], execution["scenario"], configuration)
           and all(deployment[key] == configuration[key] for key in SHARED))
     require(is_unmanaged_storage_retry(execution, runtime) and (quorum or s3),
-            f"The {runtime} storage retry driver needs an unmanaged Quorum deployment "
-            "or the unmanaged materialized S3 deployment with one cell per group")
+            f"The {runtime} storage retry driver needs an unmanaged Quorum or S3 deployment "
+            "with one or two cells per group")
     return {**execution, "guest_storage_retry": runtime}
 
 
