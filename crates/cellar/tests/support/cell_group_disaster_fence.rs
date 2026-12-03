@@ -237,6 +237,64 @@ impl Scenario {
             .await?;
         let hold = coverage.hold().clone();
         drop(coverage);
+        if let Some(workload) = workload.filter(|workload| workload.has_filesystem()) {
+            let (overwritten, overwrite_index) =
+                Box::pin(workload.overwrite_after_archive(&mut cluster)).await?;
+            anyhow::ensure!(
+                overwritten != expected["alpha"]
+                    && overwrite_index > hold.marker().position().index,
+                "the source did not advance beyond the selected filesystem archive"
+            );
+            let newer_intent = registry.prepare_upload(&cluster.domain).await?;
+            let ticket = registry.reserve(&cluster.domain, &newer_intent).await?;
+            let newer = registry
+                .open_upload(&cluster.domain, &owners, &ticket, &tails)
+                .await?;
+            let base = newer
+                .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
+                .await?;
+            let group = cluster.voters[0]
+                .log
+                .cell_group(&cluster.birth.route().history)?;
+            let tail = newer
+                .upload_tail(
+                    &cluster.domain,
+                    &tails,
+                    &base,
+                    &group,
+                    cluster.voters[0]
+                        .owner
+                        .as_ref()
+                        .context("source owner")?
+                        .manifest(),
+                )
+                .await?;
+            let verification = destination_at(
+                &cluster,
+                rooted,
+                Arc::new(DirectFileSystem),
+                cluster._root.path().join("newer-filesystem-cut"),
+                cluster.birth.route().clone(),
+            )
+            .await?;
+            let newer = newer
+                .prepare_publication(
+                    &cluster.domain,
+                    &tails,
+                    &tail,
+                    receiver(&receivers, &verification, &cluster)?,
+                )
+                .await?
+                .commit(&cluster.domain)
+                .await?;
+            anyhow::ensure!(
+                newer.marker().position().index >= overwrite_index && newer.hold() != &hold,
+                "archive verification did not cover the later filesystem write"
+            );
+            let mut current = expected.clone();
+            current.insert("alpha".into(), overwritten);
+            tail_fixture::check_images(&cluster, newer.recovery().manifest(), &current).await?;
+        }
         let route = cluster.birth.route();
         let target = cluster.directory.prepare_group_birth(CellGroupBirthSpec {
             history: GroupHistory {
