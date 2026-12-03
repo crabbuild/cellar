@@ -142,8 +142,10 @@ The [current handoff](handoff.md#current-cg-17-handoff-through-main-f10a22fbf940
 records the scoped development passes. The formal count remains **0/32**.
 The inventory lists 6,056 required cells across 2,920 default executions. It
 includes 592 shared-group cells for each language, using reviewed scenarios
-and guest SDK declarations pinned to the verified source. The language
-application and driver packages are still needed. The native export audit
+and guest SDK declarations pinned to the verified source. The storage
+examples now exercise the guest SDK, and the Node archive can be staged
+from the pinned source. Physical language voter and driver packages are
+still needed. The native export audit
 still has 2,795 unclassified compiled exports.
 Prioritize the issues that could prevent a committed operation from settling
 and the infrastructure needed to prove it.
@@ -152,8 +154,8 @@ and the infrastructure needed to prove it.
 | --- | --- | --- |
 | 1 | The first checkpoint reserves a receipt slot and the private owner identity for parent settlement. The source reserves the remaining claim, settlement and confirmation slots for each pending child. A target-side sequence seal may add both the sealed original and the maintenance receipt. Recovery also needs room under the byte quota. | Fill the receipt and client budgets, including protected latest receipts, and prove recovery still settles the original parent and retires the exact child identity. Cover a lost reply after child commit, a target leader move before commit, and Quorum and S3 proof after recovery. |
 | 2 | The Docker SQL `retry` campaign passed all 16 configurations on `8c0b576d3`. The launcher stages a constrained standby, and the verifier binds replacement to its start. The scoped leader probes need their physical runs. Unmanaged replacement also needs a durable public operator path to seed and promote a standby on the existing group history. | Repeat the retry slice with the integrated owner. Drive leader loss, quorum refusal, catch-up, replacement and a separate retained restart in both namespace modes. Reuse the independent Docker journal and SQL ledgers for KV and language fixtures. |
-| 3 | A crash between Docker `Configure` admission and its recorded outcome can leave the backend unable to reopen. The follow-up joins old processes and gates callbacks on the synced `Configure` receipt. The original outcome still needs provider proof, and the container lease and owner lifecycle needs independent voters. | Kill the owner after durable admission and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
-| 4 | The rebuilt five-namespace fixture exposes a forwarded Queue delivery failure and intermittent extent/S3 handler errors. The V8 diagnostic traced broker callback completion in each image/minimum and observed an empty broker with zero SQL deliveries in three profiles. Extent/S3 instead returned HTTP 500 on the state read. JavaScript already exposes a typed runtime admission refusal. Guest lifecycle and the language runner packages still need qualification. | Trace guest entry, the consumer's original SQL binding receipt and broker settlement for the same message. Repeat V8, Node and CPython against RustFS after the native control passes. Prove guest expiry, cancellation, overload, leader loss and joined shutdown. Run the 1,184 planned language cells after the representative cases pass. |
+| 3 | Reopen can settle a Docker `Configure` reserved before helper entry. Once the helper can have entered, the original outcome still needs provider proof. The standalone owner-kill case holds an original command pending across controller and backend restart. The container lease and owner lifecycle still needs independent voters. | Kill the owner before helper entry and after helper acknowledgement. Recover under a successor term, reconcile the original configuration without resubmission, and test stale callbacks, lease expiry and WebSocket abnormal close. Review the provider-volume design independently of its implementation. |
+| 4 | The rebuilt five-namespace fixture exposed a forwarded Queue delivery failure and intermittent extent/S3 handler errors. Callback routing now caps the window at the target's one-minute limit. JavaScript's focused follower-routed overload and joined-shutdown test passed. The binding reruns, other guest lifecycle conditions and physical guest packaging are still due. | Trace guest entry, the consumer's original SQL binding receipt and broker settlement for the same message. Repeat V8, Node and CPython against RustFS after the native control passes. Prove guest expiry, cancellation, overload, leader loss and joined shutdown. Run the 1,184 planned language cells after the representative cases pass. |
 | 5 | Formal closure still depends on classifying the remaining compiled exports, the broader native family drivers, CG-13's disaster gate and restoration of prior evidence custody. | A single source passes the reviewed inventory, every required cell and the unchanged prerequisite gates. |
 
 The capacity fix must account for work on both groups. A reservation on the
@@ -181,7 +183,9 @@ minimum. That path consumes no receipt or client slot. Unfinished checkpoints
 and expired-through floors still go through writer exclusion. An untouched
 sequence needs a durable seal so a delayed request can never enter. That
 transition needs space for its receipt and any client row, including when a
-dependent request was delayed before target admission.
+dependent request was delayed before target admission. The retirement request
+now binds the target cell history and the exact source claim input. That
+identity is a prerequisite for carrying the reservation across group movement.
 Test full count and byte quotas with independent source and target outages
 before accepting the owner.
 

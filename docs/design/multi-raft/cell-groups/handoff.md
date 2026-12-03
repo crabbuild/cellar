@@ -178,10 +178,13 @@ have reached the helper. Reopen durably refuses the original operation if its
 entry marker is still present. An operation whose entry was admitted retains
 its pending outcome until authority can reconcile it. The focused journal
 test covers both durable cuts. The standalone Docker owner-kill case kills a
-separate process that holds the controller and backend journals. It checks
-that the exact Engine process survives the owner kill, that reopen joins it,
-and that replay returns the original receipt without a second file mutation.
-The physical case still needs its isolated Docker run.
+separate process that holds the controller and backend journals. It withholds
+the provider response after the backend commits it and checks that the
+controller still lists the original operation as pending before the kill.
+The exact Engine process must survive the owner kill. Backend reopen joins
+it, controller reopen settles the original receipt, and replay returns its
+exact bytes without a second file mutation. The revised case still needs
+its Rust check and isolated Docker run.
 
 The [volume recovery design](provider-volume-recovery.md#transferring-the-retention-hold)
 now specifies when the provider can release an upload hold to the archive
@@ -327,8 +330,8 @@ minute, while the default durable callback can have five minutes remaining.
 In the old executable, the debugger observed a 296-second KV binding window
 at the routing layer's 60-second rejection branch. The follow-up caps the
 child's original dispatch window before resolution or submission. The binding
-fixtures are queued against that change. RustFS, lifecycle
-and the physical language campaigns remain open. The inventory and verifier
+reruns remain open. The first JavaScript rerun hit a compiler incremental
+fingerprint failure during the build. The inventory and verifier
 now plan 1,184 language cells, 592 per language, using guest-facing SDK symbols
 and hashed language SDK sources. The full listed matrix has 6,056 required
 cells across 2,920 executions. Deploying the language packages and producing
@@ -336,14 +339,18 @@ their ledgers remain open.
 
 Follower-routed adapter admission now preserves a typed overload through
 the command wire. An overloaded command keeps its unknown mutation outcome,
-including after earlier checkpoints. The V8 fixture holds the guest permits
-across the follower route and observes joined close. The standalone
+including after earlier checkpoints. The V8 fixture passed with the guest
+permits held across the follower route and verified joined close. The standalone
 [guest storage packages](../../../../examples/primitive-guest-storage/README.md)
 exercise two independently named cells, application operation-ID replay, and
 leader transfer through a shared RF3 fixture. JavaScript type checking and
-local behavior smokes passed for Node and bundled V8. The CPython package
-passed a local SDK smoke using a stubbed host backed by SQLite. The RF3 runs
-and physical runner integration are still due for all three runtimes.
+local behavior smokes passed for Node and bundled V8. The shared JavaScript
+fixture type-checked with both features. The CPython package passed a local SDK
+smoke using a stubbed host backed by SQLite. The runner can stage the Node
+archive from the committed application and runtime SDK. The verifier checks
+the archive contents against the verified source and requires a separate voter
+executable. The guest RF3 storage runs, V8 and CPython staging, and physical
+voter and driver integration are still due.
 
 ### Runner verification checkpoint
 
@@ -389,6 +396,10 @@ including pagination, metadata, a streamed value over 1 MiB and the declared
 TTL window. The diagnostic checks are excluded from acceptance assembly.
 The focused planning and verifier tests passed. The native probe target and
 coverage binary type-checked. The SQL and KV runtime results are still due.
+The KV revision fixture seeds both namespaces through public `Namespace`
+writes and independently checks their bytes after accepted and refused
+operator edits, leader transfer, and retained restart. It keeps the existing
+request deadline and still needs its runtime result.
 
 ### Remaining work, in the user's order
 
