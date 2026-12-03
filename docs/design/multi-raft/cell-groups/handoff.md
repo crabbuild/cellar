@@ -220,6 +220,12 @@ JavaScript and 592 Python cells.
    the terminal interruption at cell mutation index 14. The extent-S3
    rerun captures the archive controller and SQL publication phases
    under the same deadline.
+   Both retained heads had zero provider maintenance tasks. The port
+   fixture registers the container adapter alone. A separate
+   supervised case needs to prove the pending intent before owner loss
+   and observe the original resource disappear before any fresh
+   application command. The ordinary Destroy case keeps its original
+   deadline and success assertion.
    At both materialized minima, the leased WebSocket, generation, close and
    provider-restart cases stopped before the first callback committed.
    The SDK returned an upgraded socket. The owner then logged an
