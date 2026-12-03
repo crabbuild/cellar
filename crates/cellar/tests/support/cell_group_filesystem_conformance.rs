@@ -64,7 +64,6 @@ struct Retained {
     directory: Directory,
 }
 
-#[derive(Default)]
 struct Observed {
     retained: Mutex<Option<Arc<Retained>>>,
     capture_ready: Notify,
@@ -241,7 +240,13 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
         catalog_fault::Store::default()
     });
     let clock = Arc::new(Clock::new());
-    let observed = Arc::new(Observed::default());
+    let observed = Arc::new(Observed {
+        retained: Mutex::default(),
+        capture_ready: Notify::new(),
+        capture_release: Notify::new(),
+        calls: AtomicUsize::new(0),
+        sync: sync_cut::Signals::new(store.clone()),
+    });
     let app = application(clock.clone(), observed.clone())?;
     let declared = configuration::options("quorum-filesystem-conformance");
     app.validate_configuration(&declared)?;
@@ -374,7 +379,7 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
             check_state(&cluster, &first, &original).await?;
             let sync = if minimum == Durability::S3 {
                 Some(
-                    sync_cut::lose_response(&cluster, &second, &store, &observed.sync, horizon)
+                    sync_cut::lose_response(&cluster, &second, &observed.sync, horizon)
                         .await
                         .context("filesystem fsync archive proof and response loss")?,
                 )

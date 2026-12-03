@@ -105,12 +105,13 @@ the destination serves. Restore the object before running subsequent controls.
    absolute paths, transaction rollback, and unchanged data in both cells.
    All four native RF3 profiles and the Fleet control passed at `c19b2e74c`.
    The combined-source and RustFS conformance runs remain open.
-   The S3 profiles also hold real archive writes until the file checkpoint
-   applies, require file `fsync` to wait for proof, and let the unchanged
-   invocation deadline cut its final response. The test requires an ambiguous
-   initial outcome followed by a proved interruption for the original command
-   and one checkpoint. A follower reads the exact file and business row before
-   and after retained restart.
+   The S3 profiles arm the archive-write hold after the invocation opens the
+   staged file. Earlier admission proofs can complete before the fixture holds
+   the file checkpoint publication. The fixture requires `fsync` to wait for
+   proof and lets the unchanged invocation deadline cut the final response.
+   It checks the original command's ambiguous response, then its proved
+   interruption with one checkpoint. A follower reads the exact file and
+   business row before and after retained restart.
 2. Exercise the same public surfaces after losing a successful reply, after
    losing the leader and current quorum, and through retained restart,
    movement, park/wake and archive recovery. The successor must observe the
