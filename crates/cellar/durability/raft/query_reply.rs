@@ -19,11 +19,17 @@ enum Owner {
     Receipt { _response: Box<CellReceiptResponse> },
 }
 
+#[cfg(feature = "qualification-sql-reply-loss")]
+enum Qualification {
+    Drop(crate::sql_reply_loss_probe::Candidate),
+    Receipt(crate::sql_reply_loss_probe::ReceiptWrite),
+}
+
 pub(super) struct Reply {
     bytes: Vec<u8>,
     _owner: Option<Owner>,
     #[cfg(feature = "qualification-sql-reply-loss")]
-    reply_loss: Option<crate::sql_reply_loss_probe::Candidate>,
+    qualification: Option<Qualification>,
 }
 
 impl Reply {
@@ -36,7 +42,7 @@ impl Reply {
         Ok(Self {
             bytes,
             #[cfg(feature = "qualification-sql-reply-loss")]
-            reply_loss: None,
+            qualification: None,
             _owner: result.ok().map(|response| Owner::Query {
                 _response: Box::new(response),
             }),
@@ -47,7 +53,7 @@ impl Reply {
         Self {
             bytes,
             #[cfg(feature = "qualification-sql-reply-loss")]
-            reply_loss: None,
+            qualification: None,
             _owner: None,
         }
     }
@@ -61,14 +67,30 @@ impl Reply {
         mut self,
         candidate: Option<crate::sql_reply_loss_probe::Candidate>,
     ) -> Self {
-        self.reply_loss = candidate;
+        self.qualification = candidate.map(Qualification::Drop);
+        self
+    }
+
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(super) fn with_qualification_receipt(
+        mut self,
+        witness: Option<crate::sql_reply_loss_probe::ReceiptWrite>,
+    ) -> Self {
+        self.qualification = witness.map(Qualification::Receipt);
         self
     }
 
     #[cfg(feature = "qualification-sql-reply-loss")]
     pub(super) fn should_drop_qualification_reply(&self) -> bool {
-        self.reply_loss
-            .is_some_and(crate::sql_reply_loss_probe::claim_drop)
+        matches!(self.qualification, Some(Qualification::Drop(candidate))
+            if crate::sql_reply_loss_probe::claim_drop(candidate))
+    }
+
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(super) fn observe_qualification_reply_written(&mut self) {
+        if let Some(Qualification::Receipt(witness)) = self.qualification.take() {
+            crate::sql_reply_loss_probe::observe_receipt_write(witness);
+        }
     }
 
     pub(super) fn command(
@@ -87,7 +109,7 @@ impl Reply {
         Ok(Self {
             bytes,
             #[cfg(feature = "qualification-sql-reply-loss")]
-            reply_loss: None,
+            qualification: None,
             _owner: owner,
         })
     }
@@ -117,7 +139,7 @@ impl Reply {
                 return Ok(Self {
                     bytes,
                     #[cfg(feature = "qualification-sql-reply-loss")]
-                    reply_loss: None,
+                    qualification: None,
                     _owner: owner,
                 });
             }
@@ -132,7 +154,7 @@ impl Reply {
         Ok(Self {
             bytes,
             #[cfg(feature = "qualification-sql-reply-loss")]
-            reply_loss: None,
+            qualification: None,
             _owner: owner,
         })
     }
@@ -155,7 +177,7 @@ impl Reply {
         Ok(Self {
             bytes,
             #[cfg(feature = "qualification-sql-reply-loss")]
-            reply_loss: None,
+            qualification: None,
             _owner: owner,
         })
     }
@@ -174,7 +196,7 @@ impl Reply {
         Ok(Self {
             bytes,
             #[cfg(feature = "qualification-sql-reply-loss")]
-            reply_loss: None,
+            qualification: None,
             _owner: owner,
         })
     }

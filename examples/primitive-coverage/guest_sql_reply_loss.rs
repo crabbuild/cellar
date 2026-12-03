@@ -126,6 +126,12 @@ pub(super) struct Evidence {
     reconciled: Option<String>,
     matching_committed_replies: u64,
     matching_positive_receipts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_at_drop: Option<sql_reply_loss_probe::ArchiveWitness>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    receipt_archive_writes: Vec<sql_reply_loss_probe::ArchiveWitness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received_receipt_token_sha256: Option<String>,
 }
 
 pub(super) fn supported(config: &Config) -> bool {
@@ -386,6 +392,7 @@ impl Fault {
             target: target_replica,
             history: target_history,
             input_digest: command_request_digest(&input),
+            durability: config.durability()?,
         };
         let armed = Armed {
             attempt: selection.attempt,
@@ -419,6 +426,13 @@ impl Fault {
             reconciled: snapshot.reconciled.map(hex::encode),
             matching_committed_replies: snapshot.matching_committed_replies,
             matching_positive_receipts: snapshot.matching_positive_receipts,
+            archive_at_drop: snapshot.archive_at_drop,
+            receipt_archive_writes: snapshot
+                .receipt_archive_writes
+                .into_iter()
+                .flatten()
+                .collect(),
+            received_receipt_token_sha256: snapshot.received_receipt_token_sha256.map(hex::encode),
         })
     }
 }

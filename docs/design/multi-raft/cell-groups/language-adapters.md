@@ -774,6 +774,13 @@ the captured `StorageProbe` descriptor omitted its registered alarm handler.
 The descriptor now declares both Fetch and Alarm in voter registration order.
 The CPython reruns remain due.
 
+The qualification transport can also arm an exact S3 child. It records the
+held archive cut at the target's dropped command reply and at the flushed
+receipt reply. The origin hashes the authenticated receipt token so the
+driver can match the target's receipt to that read. The S3 runner still
+requires a third voter to restore a covering archive cut and verify the
+exact retained child receipt before it can select these profiles.
+
 #### Packaged alarm owner loss
 
 The packaged Node, bundled V8 and CPython storage applications now arm two

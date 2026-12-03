@@ -4,9 +4,10 @@
 use crate::application::consensus::{command_request_digest, OperationContract, OperationKind};
 use crate::raft::cell_groups::{
     cell_image_history_digest, CellCommandRequest, CellCommandResponse, CellReceiptRequest,
+    CellReceiptResponse, GroupManifest,
 };
 use cellar_logic::{
-    cell_group::{CellHistory, GroupHistory},
+    cell_group::{CellHistory, CommitWitness, GroupHistory},
     consensus::{CommandId, Durability, NodeIdentity, ReplicaIdentity},
 };
 use sha2::{Digest, Sha256};
@@ -55,6 +56,7 @@ pub struct Arm {
     pub target: ReplicaIdentity<GroupHistory>,
     pub history: CellHistory,
     pub input_digest: [u8; 32],
+    pub durability: Durability,
 }
 
 /// Result hashes and bounded counters from one local probe slot.
@@ -64,6 +66,61 @@ pub struct Snapshot {
     pub reconciled: Option<[u8; 32]>,
     pub matching_committed_replies: u64,
     pub matching_positive_receipts: u64,
+    pub archive_at_drop: Option<ArchiveWitness>,
+    pub receipt_archive_writes: [Option<ArchiveWitness>; 8],
+    pub received_receipt_token_sha256: Option<[u8; 32]>,
+}
+
+/// A local S3 proof retained at the physical reply boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ArchiveWitness {
+    pub covered_index: u64,
+    pub covered_term: u64,
+    pub cell_sequence: u64,
+    pub cell_proposal: [u8; 16],
+    pub archive_index: u64,
+    pub archive_term: u64,
+    pub membership_revision: u64,
+    pub manifest_sha256: [u8; 32],
+    pub result_sha256: [u8; 32],
+    pub token_sha256: [u8; 32],
+}
+
+impl ArchiveWitness {
+    fn new(
+        marker: &GroupManifest,
+        plan: &Arm,
+        decision: CommitWitness,
+        cell_sequence: u64,
+        result_sha256: [u8; 32],
+        token: &str,
+    ) -> Option<Self> {
+        let position = marker.position();
+        let covered = decision.position;
+        if covered.index.get() == 0
+            || covered.term.get() == 0
+            || cell_sequence == 0
+            || decision.group != plan.target.scope
+            || marker.route().history != plan.target.scope
+            || position.index < covered.index
+            || position.term < covered.term
+            || (position.index == covered.index && position.term != covered.term)
+        {
+            return None;
+        }
+        Some(Self {
+            covered_index: covered.index.get(),
+            covered_term: covered.term.get(),
+            cell_sequence,
+            cell_proposal: decision.proposal.bytes(),
+            archive_index: position.index.get(),
+            archive_term: position.term.get(),
+            membership_revision: marker.membership_revision(),
+            manifest_sha256: Sha256::digest(serde_json::to_vec(marker).ok()?).into(),
+            result_sha256,
+            token_sha256: Sha256::digest(token.as_bytes()).into(),
+        })
+    }
 }
 
 struct State {
@@ -110,14 +167,15 @@ impl Slots {
         input: &[u8],
         durability: Durability,
     ) -> Option<Probe> {
-        if contract.kind != OperationKind::Command || durability != Durability::Quorum {
+        if contract.kind != OperationKind::Command {
             return None;
         }
         Probe::ALL.into_iter().find(|probe| {
             contract.operation == probe.operation()
-                && self.0[probe.slot()]
-                    .as_ref()
-                    .is_some_and(|armed| armed.plan.matches(endpoints, command, input))
+                && self.0[probe.slot()].as_ref().is_some_and(|armed| {
+                    armed.plan.durability == durability
+                        && armed.plan.matches(endpoints, command, input)
+                })
         })
     }
 
@@ -125,23 +183,48 @@ impl Slots {
         let Some(state) = self.0[candidate.probe.slot()].as_mut() else {
             return false;
         };
+        if candidate.archive.is_some() != (state.plan.durability == Durability::S3) {
+            return false;
+        }
         state.snapshot.matching_committed_replies =
             state.snapshot.matching_committed_replies.saturating_add(1);
         if state.snapshot.dropped.is_some() {
             return false;
         }
         state.snapshot.dropped = Some(candidate.result_hash);
+        state.snapshot.archive_at_drop = candidate.archive;
         true
+    }
+
+    fn observe_receipt_write(&mut self, receipt: ReceiptWrite) {
+        let Some(state) = self.0[receipt.probe.slot()].as_mut() else {
+            return;
+        };
+        if state.snapshot.dropped != Some(receipt.archive.result_sha256) {
+            return;
+        }
+        // A flushed response can be lost in transit. Keep recent distinct
+        // tokens so the origin can identify the response it actually read.
+        let writes = &mut state.snapshot.receipt_archive_writes;
+        if writes.contains(&Some(receipt.archive)) {
+            return;
+        }
+        if let Some(slot) = writes.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(receipt.archive);
+        } else {
+            writes.rotate_left(1);
+            let [.., last] = writes;
+            *last = Some(receipt.archive);
+        }
     }
 
     fn observe_receipt(
         &mut self,
         endpoints: Endpoints<'_>,
         request: &CellReceiptRequest,
-        durability: Durability,
-        result: &[u8],
+        reply: ReceivedReceipt<'_>,
     ) {
-        if durability != Durability::Quorum {
+        if reply.durability != request.durability || reply.minimum != Some(request.durability) {
             return;
         }
         let Some(probe) = self.matching(
@@ -157,7 +240,11 @@ impl Slots {
             state.snapshot.matching_positive_receipts =
                 state.snapshot.matching_positive_receipts.saturating_add(1);
             if state.snapshot.reconciled.is_none() {
-                state.snapshot.reconciled = Some(Sha256::digest(result).into());
+                state.snapshot.reconciled = Some(Sha256::digest(reply.result).into());
+                if reply.durability == Durability::S3 {
+                    state.snapshot.received_receipt_token_sha256 =
+                        Some(Sha256::digest(reply.token.as_bytes()).into());
+                }
             }
         }
     }
@@ -216,6 +303,10 @@ impl Arm {
         hash.update(self.target.member.get().to_be_bytes());
         hash.update(cell_image_history_digest(&self.history));
         hash.update(self.input_digest);
+        // The pre-existing Quorum fingerprint is also used by pinned reports.
+        if self.durability == Durability::S3 {
+            hash.update(b"s3");
+        }
         hash.finalize().into()
     }
 
@@ -251,6 +342,7 @@ pub(crate) fn matches_command(
 pub(crate) struct Candidate {
     probe: Probe,
     result_hash: [u8; 32],
+    archive: Option<ArchiveWitness>,
 }
 
 pub(crate) fn completed(
@@ -262,16 +354,30 @@ pub(crate) fn completed(
     let state = slots.0[probe.slot()].as_ref()?;
     let proof = reply.local_receipt()?;
     if command != state.plan.command
-        || reply.durability() != Durability::Quorum
+        || reply.durability() != state.plan.durability
+        || proof.receipt.minimum_durability() != state.plan.durability
         || proof.version.history != state.plan.history
         || proof.receipt.interruption().is_some()
         || proof.receipt.final_request_identity() != Some((command, state.plan.input_digest))
     {
         return None;
     }
+    let result_hash = Sha256::digest(reply.result()).into();
+    let archive = match state.plan.durability {
+        Durability::Quorum => None,
+        Durability::S3 => Some(ArchiveWitness::new(
+            reply.qualification_archive_marker()?,
+            &state.plan,
+            proof.witness,
+            proof.version.sequence.get(),
+            result_hash,
+            reply.token().as_str(),
+        )?),
+    };
     Some(Candidate {
         probe,
-        result_hash: Sha256::digest(reply.result()).into(),
+        result_hash,
+        archive,
     })
 }
 
@@ -283,16 +389,77 @@ pub(crate) fn claim_drop(candidate: Candidate) -> bool {
         .is_ok_and(|mut slots| slots.claim_drop(candidate))
 }
 
+pub(crate) struct ReceivedReceipt<'a> {
+    pub durability: Durability,
+    pub minimum: Option<Durability>,
+    pub result: &'a [u8],
+    pub token: &'a str,
+}
+
 /// Called only for a retained, authenticated successful receipt at the origin,
 /// before delivering that exact result back to the recovery dispatcher.
 pub(crate) fn observe_receipt(
     endpoints: Endpoints<'_>,
     request: &CellReceiptRequest,
-    durability: Durability,
-    result: &[u8],
+    reply: ReceivedReceipt<'_>,
 ) {
     if let Ok(mut slots) = PROBES.lock() {
-        slots.observe_receipt(endpoints, request, durability, result);
+        slots.observe_receipt(endpoints, request, reply);
+    }
+}
+
+pub(crate) fn matches_receipt(
+    endpoints: Endpoints<'_>,
+    request: &CellReceiptRequest,
+) -> Option<Probe> {
+    if request.durability != Durability::S3 {
+        return None;
+    }
+    PROBES.lock().ok()?.matching(
+        endpoints,
+        request.id,
+        &request.contract,
+        &request.input,
+        request.durability,
+    )
+}
+
+pub(crate) struct ReceiptWrite {
+    probe: Probe,
+    archive: ArchiveWitness,
+}
+
+pub(crate) fn completed_receipt(probe: Probe, reply: &CellReceiptResponse) -> Option<ReceiptWrite> {
+    let slots = PROBES.lock().ok()?;
+    let state = slots.0[probe.slot()].as_ref()?;
+    let receipt = reply.receipt()?;
+    let observation = reply.observation();
+    if state.plan.durability != Durability::S3
+        || reply.command() != state.plan.command
+        || receipt.minimum_durability() != Durability::S3
+        || observation.version.history != state.plan.history
+        || receipt.interruption().is_some()
+        || receipt.final_request_identity() != Some((state.plan.command, state.plan.input_digest))
+    {
+        return None;
+    }
+    Some(ReceiptWrite {
+        probe,
+        archive: ArchiveWitness::new(
+            reply.qualification_archive_marker()?,
+            &state.plan,
+            observation.witness,
+            observation.version.sequence.get(),
+            Sha256::digest(receipt.result()).into(),
+            reply.token().as_str(),
+        )?,
+    })
+}
+
+/// Record only flushed replies from the armed target after its one-shot drop.
+pub(crate) fn observe_receipt_write(receipt: ReceiptWrite) {
+    if let Ok(mut slots) = PROBES.lock() {
+        slots.observe_receipt_write(receipt);
     }
 }
 

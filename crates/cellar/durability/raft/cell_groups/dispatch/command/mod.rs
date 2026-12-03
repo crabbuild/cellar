@@ -114,6 +114,16 @@ impl CellCommandResponse {
         }
     }
 
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(crate) fn qualification_archive_marker(&self) -> Option<&GroupManifest> {
+        match &self.output {
+            CommandOutput::Local {
+                s3: Some(proof), ..
+            } => Some(proof.qualification_archive_marker()),
+            _ => None,
+        }
+    }
+
     pub fn result(&self) -> &[u8] {
         match &self.output {
             CommandOutput::Local { receipt, .. } => receipt.receipt().receipt.result(),

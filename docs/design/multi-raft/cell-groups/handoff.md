@@ -45,7 +45,10 @@ in their existing plans. Keep the closeout changes together in
    are still due. A Node run of the two-cell extent profiles for both
    drivers is queued in both namespace modes. The hosted CPython admission test
    passed typed overload, cancellation and fresh admission in the original
-   term. Track the remaining runtime scenarios in the 1,184-cell inventory.
+   term. The exact S3 probe can bind the held archive at the drop and the
+   target receipt consumed by the origin. The third-voter archive recovery
+   and runner selection still need wiring. Track the remaining runtime
+   scenarios in the 1,184-cell inventory.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported

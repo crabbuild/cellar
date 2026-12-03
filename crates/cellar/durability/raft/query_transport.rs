@@ -509,6 +509,8 @@ impl State {
                 observation.finish(false);
                 return Err(error);
             }
+            #[cfg(feature = "qualification-sql-reply-loss")]
+            writing.reply.observe_qualification_reply_written();
             let super::query_replies::Write {
                 stream: resumed,
                 reply,

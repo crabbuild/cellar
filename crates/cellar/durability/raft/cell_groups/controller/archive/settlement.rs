@@ -30,6 +30,11 @@ pub(crate) struct OutputProof {
 }
 
 impl OutputProof {
+    #[cfg(feature = "qualification-sql-reply-loss")]
+    pub(crate) fn qualification_archive_marker(&self) -> &GroupManifest {
+        self._coverage.marker()
+    }
+
     pub(crate) async fn require_current(
         &self,
         domain: &crate::asyncrt::DomainToken,

@@ -846,8 +846,12 @@ impl State {
                                 crate::sql_reply_loss_probe::observe_receipt(
                                     (source, &request.peer.replica, &request.cell),
                                     &call.request,
-                                    value.value.durability,
-                                    &value.value.value.result,
+                                    crate::sql_reply_loss_probe::ReceivedReceipt {
+                                        durability: value.value.durability,
+                                        minimum: value.minimum_durability,
+                                        result: &value.value.value.result,
+                                        token: value.value.value.token.as_str(),
+                                    },
                                 );
                             }
                             result.map(WriteValue::Receipt)
@@ -936,7 +940,13 @@ impl State {
         route: &QueryRoute,
         call: CellReceiptCall,
     ) -> Result<super::query_replies::Reply, TransportError> {
-        let (_, target, cell) = route.decode_shared()?;
+        let route_identity = route.decode_shared()?;
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let probe = crate::sql_reply_loss_probe::matches_receipt(
+            (route_identity.0, &route_identity.1, &route_identity.2),
+            &call.request,
+        );
+        let (_, target, cell) = route_identity;
         let gateway = self
             .cell_command_gateways
             .lock()
@@ -978,7 +988,15 @@ impl State {
                 .map_err(|e| invocation_failure(&e, command))
         }
         .await;
-        super::query_replies::Reply::receipt(result, self.options.max_query_response_bytes)
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let witness = probe.and_then(|probe| {
+            crate::sql_reply_loss_probe::completed_receipt(probe, result.as_ref().ok()?)
+        });
+        let reply =
+            super::query_replies::Reply::receipt(result, self.options.max_query_response_bytes)?;
+        #[cfg(feature = "qualification-sql-reply-loss")]
+        let reply = reply.with_qualification_receipt(witness);
+        Ok(reply)
     }
 
     pub(super) async fn execute_cell_enrollment(
