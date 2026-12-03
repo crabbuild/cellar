@@ -115,6 +115,13 @@ the destination serves. Restore the object before running subsequent controls.
    to the actual public KV, Blob and filesystem drivers. Exercise both live
    and archived retention roots across the publication fault cuts. Keep
    provider-volume evidence under its separate contract.
+   The filesystem disk-loss fixture selects an older retained archive after
+   a later write replaces the file, sparse extents and business row. It first
+   verifies the later archive from its own empty receiver, then seeds fresh
+   voters from the older cut and checks the exact images and receipts. The
+   restored registered operation reads file bytes and business state through
+   the SDK before reclaiming the archived chunk debt. The fixture covers
+   materialized and extent images. Runtime qualification is pending.
 4. Emit case 8, 25 and 27 driver ledgers from the exact primitive runner
    commands. Include the operation identity, typed outcome, configured proof,
    observed state and restored bytes. Retain the Docker journal for each
