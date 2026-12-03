@@ -822,6 +822,22 @@ with the renewal trace and the journal's confirmed host offset timestamps.
 The case still needs the ordinary TTL readbacks within their original
 deadlines and a physical refusal after ownership expires.
 
+The Docker attempt at `18d379fe3` preceded the bounded rewind. The managed
+extent/S3 clock profile changed all three voter offsets to -34,800 ms.
+All three voters logged `NodeLeaseExpired`, and the SDK returned an
+unambiguous 503 before the runner recorded TTL readback evidence. At that
+source the ingress used the startup message for a closed service. The voter
+now distinguishes those states. The clock driver also labels the original
+TTL write, receipt replay, rewound readback, rearm and advanced readback.
+
+Two leader attempts from the same source reached the replacement's retained
+restart. The managed materialized/Quorum SDK read returned an ambiguous
+`Unavailable`. The managed extent/S3 SDK cleanup delete returned an
+ambiguous `DeadlineExceeded`. Both preserved the submitted operation
+identity, and neither produced complete cell evidence. The frozen attempt
+manifest has SHA-256
+`b716d18cc17fa47b6dde877129369caf8cf1fef9b1c22a03f01b020bf854125b`.
+
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);

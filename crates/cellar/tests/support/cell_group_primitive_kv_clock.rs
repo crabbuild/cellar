@@ -86,7 +86,9 @@ impl ExpiringKey {
         let put = json!({"name":"put-text","key":key,"text":text,
             "options":{"expiration_ttl":TTL_SECONDS,"metadata":metadata}});
         let before = observe_clock(deployment, leader).await?.wall_ms;
-        let (reply, receipt) = send(deployment, leader, path, &command, &put).await?;
+        let (reply, receipt) = send(deployment, leader, path, &command, &put)
+            .await
+            .with_context(|| format!("{} KV TTL put on voter {}", path.name(), leader.index))?;
         let after = observe_clock(deployment, leader).await?.wall_ms;
         ensure!(reply.is_null(), "{key} put: {reply}");
         let peer = &deployment.slots[(leader.index + 2) % 3].public;
@@ -118,8 +120,9 @@ impl ExpiringKey {
 
     async fn verify_transfer(&self, deployment: &Deployment, successor: &Slot) -> Result<Value> {
         if let Some(original) = &self.receipt {
-            let (_, replay) =
-                send(deployment, successor, self.path, &self.command, &self.put).await?;
+            let (_, replay) = send(deployment, successor, self.path, &self.command, &self.put)
+                .await
+                .with_context(|| format!("KV TTL receipt replay on voter {}", successor.index))?;
             ensure!(
                 replay.as_ref() == Some(original),
                 "{} command receipt changed after transfer",
@@ -149,7 +152,14 @@ impl ExpiringKey {
             &Command::new(client_id()?, 1)?,
             &json!({"name":"get","key":self.key}),
         )
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "{} KV absent readback on rewound voter {}",
+                self.path.name(),
+                successor.index
+            )
+        })?;
         let after = observe_clock(deployment, successor).await?;
         ensure!(
             before.wall_ms < first_expiry && after.wall_ms < first_expiry,
@@ -299,7 +309,9 @@ pub(super) async fn exercise(
     // A later value at the same key has its own expiry. Move past every old
     // expiry again while the new values are still inside their own lifetimes.
     let rearmed = try_join_all(keys.iter().map(|key| async {
-        let fresh = ExpiringKey::create(deployment, successor, key.path, REARMED).await?;
+        let fresh = ExpiringKey::create(deployment, successor, key.path, REARMED)
+            .await
+            .with_context(|| format!("rearming KV TTL for {}", key.key))?;
         ensure!(fresh.key == key.key && fresh.expiry_floor_ms > last_expiry);
         Ok::<_, anyhow::Error>((key.expiry_floor_ms, fresh))
     }))
@@ -328,7 +340,14 @@ pub(super) async fn exercise(
             &Command::new(client_id()?, 1)?,
             &json!({"name":"get","key":key.key}),
         )
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "{} KV rearmed readback on advanced voter {}",
+                key.path.name(),
+                successor.index
+            )
+        })?;
         let current = observe(deployment, &old.public, &key.key).await?;
         let readback = observe_clock(deployment, successor).await?;
         ensure!(
