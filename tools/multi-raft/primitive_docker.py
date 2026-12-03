@@ -547,7 +547,7 @@ done''', timeout=20)
                                      self.secrets["token"])
             self.operator.provision([voter["identity"]["node"] for voter in initial], self.capacity,
                                     self.deployment.get("target", "sql"))
-        if self.feature == "native" or self.runtime != "Node":
+        if self.feature == "native" or self.runtime != "Node" or self.deployment.get("guest_storage_retry"):
             for voter in initial:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
         # A retained restart keeps the container, disk and cgroup; read the
@@ -810,7 +810,6 @@ def image_binaries(feature, runtime, *, guest_storage_retry=False, voter_only=Fa
     require(GUEST_FEATURES.get(runtime) == feature, "The runtime does not match the voter feature")
     binaries = GUEST_BINARIES[runtime]
     if guest_storage_retry:
-        require(runtime in {"V8", "CPython"}, "The storage retry driver needs V8 or CPython")
         binaries = {**binaries, "test": BINARIES["test"]}
     return (PYTHON_BIN if runtime == "CPython" else "/usr/local/bin"), binaries
 

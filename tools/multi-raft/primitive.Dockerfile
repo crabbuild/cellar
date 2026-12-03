@@ -65,6 +65,7 @@ FROM node-runtime AS primitive-node
 ARG SOURCE_REVISION=unspecified
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 COPY --from=node-build /out/ /usr/local/bin/
+COPY --from=build /out/native_cell_groups_primitives /usr/local/bin/
 COPY --from=node-build /opt/cellar/primitive-node/bin/node /opt/cellar/primitive-node/bin/node
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 RUN mkdir -p /opt/cellar/primitive-node/app

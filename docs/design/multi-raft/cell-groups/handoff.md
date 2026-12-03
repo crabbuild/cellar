@@ -86,10 +86,13 @@ JavaScript and 592 Python cells.
    leader transfer and original-result checks. It exercised the declared
    initial snapshots, batch reads, default reads, marker writes and deletion
    through the packaged facade. The compiled retry driver supports four
-   unmanaged Quorum profiles each for V8 and CPython. It checks authenticated
+   unmanaged Quorum profiles each for Node, V8 and CPython. Node and V8
+   exercise the same scheduled JavaScript cells. The driver checks authenticated
    membership and root occupancy on all three voters, and records all four
-   JavaScript or nine CPython storage symbols. Eight local verifier runs
-   passed against fixture endpoints. The hosted CPython extent test passed
+   JavaScript or nine CPython storage symbols. Eight V8 and CPython verifier
+   runs passed against local fixture endpoints. Node's profile selection and
+   joined shutdown evidence checks pass in the runner tests. The hosted
+   CPython extent test passed
    with two occupied cells per group and a real leadership transfer. The
    S3 profiles still need a held archive cut tied to the original receipt
    and later state. Constrained Docker executions, other language fault

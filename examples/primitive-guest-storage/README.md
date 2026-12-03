@@ -214,16 +214,17 @@ persists a marker with `put_json` and the next write removes it with `delete`.
 Readback on a different voter checks the marker before replay and verifies
 that replay leaves it absent. The peer group's marker stays intact.
 
-For an exact unmanaged Quorum retry cell on V8, repeat the
-V8 Docker command with `--v8-storage-retry` in place of `--probe v8-storage`
-and fresh report and private directories. The image includes the native test
-driver alongside the shell diagnostic. The driver loses one successful public
+For an exact unmanaged Quorum JavaScript retry cell, replace
+`--probe node-storage` with `--node-storage-retry` or replace
+`--probe v8-storage` with `--v8-storage-retry`. Keep each runtime in a fresh
+report and private directory. Both images include the native test driver
+alongside the shell diagnostic. The driver loses one successful public
 response, checks storage through another voter before replay, and records the
 same-ID result and all four storage symbols under both observed group histories.
 For the corresponding CPython cell, use `--python-storage-retry` in place of
 `--probe python-storage`. The compiled driver records all nine classified
 symbols and checks the independent marker before replay and after deletion.
-Both compiled drivers accept the `umq1`, `umq2`, `ueq1`, and `ueq2` suffixes
+The compiled driver accepts the `umq1`, `umq2`, `ueq1`, and `ueq2` suffixes
 for their runtime's `--only` argument. The two-cell profiles write a distinct
 value to a second cell in each group and read both values through different
 voters before and after replay. The driver verifies the requested occupancy

@@ -202,7 +202,7 @@ def storage_probe(execution, runtime="Node"):
 
 
 def guest_storage_retry(execution, runtime="V8"):
-    require(runtime in {"V8", "CPython"}, "The compiled storage retry driver requires V8 or CPython")
+    require(runtime in GUEST_FEATURES, "Unknown guest storage retry runtime")
     deployment = execution["deployment"]
     require(is_unmanaged_quorum_storage_retry(execution, runtime)
             and deployment["image"] in {"materialized", "extents"} and deployment["occupancy"] in {1, 2},
@@ -575,6 +575,8 @@ def main():
     parser.add_argument("--probe", choices=("kv-public-binding", *STORAGE_OPTIONS, "sql-minority", "sql-managed-replacement"),
                         help="run: diagnose one selected execution without recording acceptance evidence")
     retry = parser.add_mutually_exclusive_group()
+    retry.add_argument("--node-storage-retry", action="store_const", const="Node", dest="guest_retry_runtime",
+                       help="run: use the compiled driver for one unmanaged Quorum Node storage retry cell")
     retry.add_argument("--v8-storage-retry", action="store_const", const="V8", dest="guest_retry_runtime",
                        help="run: use the compiled driver for one unmanaged Quorum V8 storage retry cell")
     retry.add_argument("--python-storage-retry", action="store_const", const="CPython", dest="guest_retry_runtime",

@@ -276,28 +276,29 @@ class NodeStorageTests(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines(), [case])
                 self.assertIn(runner.PROBE_COMPLETION[case], result.stderr.splitlines())
 
-    def test_v8_retry_runs_the_compiled_case_and_requires_joined_voters(self):
+    def test_javascript_retry_runs_the_compiled_case_and_requires_joined_voters(self):
         plan = next(execution for execution in runner.plan(runner.load_inventory(), ["javascript-cell-storage"], ["retry"])
                     if execution["name"].endswith("-umq1"))
-        plan = runner.guest_storage_retry(plan)
         digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
         processes = [{"id": str(slot) * 64, "voter_sha256": digests["voter"]} for slot in range(3)]
         slots = [{"slot": slot, "process": process["id"]} for slot, process in enumerate(processes)]
-        for exits, evidence in (({0: 0, 1: 0, 2: 0}, True), ({0: 0, 1: 1, 2: 0}, False)):
-            with tempfile.TemporaryDirectory() as directory, self.subTest(exits=exits):
-                platform = mock.Mock(name="docker")
-                platform.name, platform.ident, platform.restarts = "docker", "guest-retry-1", {}
-                platform.journal_path = None
-                platform.secret_values.return_value = []
-                platform.stop.return_value = exits
-                platform.deploy.return_value = (processes, slots, {})
-                platform.run_test.return_value = (b"evidence marker\n", b"", 0)
-                with mock.patch.object(runner, "check_cells", return_value={"context": {"passed": True}}):
-                    attempt = runner.run_execution(platform, Path(directory), plan, digests, "a" * 40, False, 30)
-                self.assertEqual(attempt["argv"], ["binaries/javascript/test", plan["case"], "--exact",
-                                                   "--test-threads=1", "--nocapture"])
-                self.assertEqual(attempt["evidence"], evidence)
-                self.assertFalse(attempt["diagnostic"])
+        for runtime in ("Node", "V8"):
+            compiled = runner.guest_storage_retry(plan, runtime)
+            for exits, evidence in (({0: 0, 1: 0, 2: 0}, True), ({0: 0, 1: 1, 2: 0}, False)):
+                with tempfile.TemporaryDirectory() as directory, self.subTest(runtime=runtime, exits=exits):
+                    platform = mock.Mock(name="docker")
+                    platform.name, platform.ident, platform.restarts = "docker", "guest-retry-1", {}
+                    platform.journal_path = None
+                    platform.secret_values.return_value = []
+                    platform.stop.return_value = exits
+                    platform.deploy.return_value = (processes, slots, {})
+                    platform.run_test.return_value = (b"evidence marker\n", b"", 0)
+                    with mock.patch.object(runner, "check_cells", return_value={"context": {"passed": True}}):
+                        attempt = runner.run_execution(platform, Path(directory), compiled, digests, "a" * 40, False, 30)
+                    self.assertEqual(attempt["argv"], ["binaries/javascript/test", plan["case"], "--exact",
+                                                       "--test-threads=1", "--nocapture"])
+                    self.assertEqual(attempt["evidence"], evidence)
+                    self.assertFalse(attempt["diagnostic"])
 
 
 class V8StorageTests(unittest.TestCase):
@@ -518,7 +519,7 @@ class PlanningTests(unittest.TestCase):
                     runner.storage_probe(other, runtime)
 
     def test_guest_storage_retry_selects_unmanaged_quorum_profiles(self):
-        for runtime, feature in (("V8", "javascript"), ("CPython", "python")):
+        for runtime, feature in docker.GUEST_FEATURES.items():
             entry = f"{feature}-cell-storage"
             expected = {f"{entry}-retry-{suffix}" for suffix in ("umq1", "umq2", "ueq1", "ueq2")}
             plans = runner.plan(self.inventory, [entry], ["retry"])
@@ -542,13 +543,14 @@ class PlanningTests(unittest.TestCase):
             self.assertEqual(selected, expected)
 
     def test_guest_storage_retry_selects_compiled_test_binaries(self):
-        self.assertEqual(docker.image_binaries("javascript", "V8", guest_storage_retry=True)[1]["test"], runner.TEST)
-        self.assertEqual(docker.image_binaries("javascript", "V8")[1]["test"], "primitive_node_storage_test")
-        with self.assertRaisesRegex(lab.RunnerError, "needs V8 or CPython"):
-            docker.image_binaries("javascript", "Node", guest_storage_retry=True)
-        root, binaries = docker.image_binaries("python", "CPython", guest_storage_retry=True)
-        self.assertEqual((root, binaries["test"]), (docker.PYTHON_BIN, runner.TEST))
-        self.assertEqual(docker.image_binaries("python", "CPython")[1]["test"], "primitive_node_storage_test")
+        for runtime, feature in docker.GUEST_FEATURES.items():
+            with self.subTest(runtime=runtime):
+                root = docker.PYTHON_BIN if runtime == "CPython" else "/usr/local/bin"
+                diagnostic_root, diagnostic = docker.image_binaries(feature, runtime)
+                compiled_root, compiled = docker.image_binaries(feature, runtime, guest_storage_retry=True)
+                self.assertEqual((diagnostic_root, compiled_root), (root, root))
+                self.assertEqual(diagnostic["test"], "primitive_node_storage_test")
+                self.assertEqual(compiled, {**diagnostic, "test": runner.TEST})
 
     def test_hybrid_language_executions_use_their_own_feature_and_driver_path(self):
         expected_by_entry = {"cell-storage": 96, "alarms-cron": 96, "filesystem": 96, "websocket": 64,
