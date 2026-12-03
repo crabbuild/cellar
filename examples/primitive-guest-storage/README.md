@@ -88,6 +88,25 @@ used by the [primitive lab](../primitive-coverage/README.md). Run the voter's
 with its persistent data directory and public and internal listeners. All three
 voters use the same compiled inventory and a fresh, isolated catalog.
 
+### Packaged V8 voter
+
+The [V8 voter example](v8_voter.rs) serves the same unmanaged `StorageProbe`
+namespace using the embedded runtime. Build the bundle as described above and
+pin its SHA-256 when building the voter.
+
+```sh
+bundle="$PWD/examples/primitive-guest-storage/app.bundle.js"
+CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$(shasum -a 256 "$bundle" | cut -d ' ' -f 1)" \
+  cargo build --locked --config build.incremental=true -p cellar-javascript \
+  --features embed --example cellar-primitive-v8-storage
+```
+
+Use the same unmanaged configuration, `provision` command and voter startup
+as the Node example. Point `CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE` at the bundle
+on each voter, including when provisioning. The executable verifies the bytes
+against its compiled-in digest before starting V8. The physical runner still
+needs a source-linked V8 package and a driver before it can run this voter.
+
 ### Docker diagnostic
 
 Build the `primitive-node` image on the dedicated Colima lab from a clean
