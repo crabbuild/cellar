@@ -479,7 +479,8 @@ impl Scenario {
         } = applications(signals.clone(), minimums)?;
         let mut fixture =
             Fixture::with_definition_policies(rooted, definitions, application, store.clone())
-                .await?;
+                .await
+                .context("provision the Queue fixture catalog and namespace declarations")?;
         fixture.configuration = Some(options);
         fixture.cohosted = cohosted;
         fixture.effects = Some(RaftEffectOptions {
@@ -504,7 +505,8 @@ impl Scenario {
             None,
             FirstGroupSetup::Normal,
         ))
-        .await;
+        .await
+        .context("start the managed Queue fleet and its first group");
         let cluster = match started {
             Ok(c) => c,
             Err(mut error) => {
@@ -524,8 +526,12 @@ impl Scenario {
         };
         let initialized = domain
             .run(async {
-                let queue = install_group(&cluster, 0, 181).await?;
-                let dead = install_group(&cluster, 1, 185).await?;
+                let queue = install_group(&cluster, 0, 181)
+                    .await
+                    .context("install the source Queue group")?;
+                let dead = install_group(&cluster, 1, 185)
+                    .await
+                    .context("install the dead-letter Queue group")?;
                 ready(&cluster, &[cluster.history, queue, dead]).await?;
                 if !warm {
                     return Ok((queue, dead));

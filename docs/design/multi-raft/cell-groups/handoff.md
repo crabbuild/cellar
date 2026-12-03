@@ -817,7 +817,13 @@ and repeat both RustFS startup paths within their original deadlines.
    paused and no delivery or DLQ effect. The target type-checked at `3e2c9dac4`.
    The pinned `6e093ca88` tests passed paused lease cleanup after leader
    transfer in memory and with RustFS. Its receipt-expiry runs stopped
-   during managed group election in memory and group startup with RustFS. The broker now fits pending DLQ and redrive transfers to the
+   during managed group readiness in memory and group startup with RustFS.
+   Two repeats with the same binary passed in-memory receipt expiry in both
+   image modes. The RustFS repeat refused with `fleet catalog: Unconfirmed`
+   before the receipt exercise. The Queue fixture now records the exact
+   activation stage and captures controller, SQL and archive progress for
+   the failing group before shutdown.
+   The broker now fits pending DLQ and redrive transfers to the
    destination's native request limit before claiming a batch. Each
    acknowledged prefix settles its original transfer IDs. An individually
    oversized transfer retains its original ID and retry wake. Run the
