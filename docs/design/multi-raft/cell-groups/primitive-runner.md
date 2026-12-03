@@ -86,6 +86,12 @@ the verifier checks the Node source package, V8 bundle and build inputs, or
 CPython source and runtime inventory against the report's verified inputs.
 The packaged single-group storage probes remain diagnostics.
 
+The guest images copy the native CLI and test executable from the shared
+build stage. Each runtime builds its own voter and package. Build stages
+hold the shared target cache through source timestamp updates, Cargo and
+artifact copying. The native stage streams build output and records the
+test executable path for packaging.
+
 The representative application is a new example, `examples/primitive-coverage/`.
 It is an ordinary native daemon that uses the normal SDK registration, and it
 grows with each family slice. The test executable is

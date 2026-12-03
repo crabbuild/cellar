@@ -730,8 +730,11 @@ The original public SQL operation must recover the exact framework child
 after the target drops its committed reply. The verifier ties both witnesses
 to the original lane-zero identity, the participating voter processes and
 the exact Quorum result. Readback on the third voter checks the SQL rows
-after recovery and a later write. Local driver and verifier checks passed.
-The case-26 report still needs the independent Docker and RustFS runs.
+after recovery and a later write. Node passed at `df736fd19` on three
+independent Docker voters and RustFS. The 26-second run proved the same
+child sequence in two separate groups and joined all three voters with
+exit zero. The independent run verifier also passed. Bundled V8 and
+CPython runs remain due.
 
 #### Packaged alarm owner loss
 

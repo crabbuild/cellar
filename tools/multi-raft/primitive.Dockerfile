@@ -25,17 +25,17 @@ RUN find Cargo.toml Cargo.lock crates vendor examples tools packages/cellar-sdk 
     LC_ALL=C sort -z | xargs -0 sha256sum > /primitive-source.sha256
 
 FROM sources AS build
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
     find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never \
       CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 \
       CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=1 && \
-    (cargo build -j "${BUILD_JOBS}" --locked -p cellar-main -p cellar-primitive-coverage \
-        --bin cellar --bin cellar-primitive-coverage >/tmp/build.log 2>&1 && \
-      cargo test -j "${BUILD_JOBS}" --locked -p cellar-main --test native_cell_groups_primitives --no-run \
-        >>/tmp/build.log 2>&1 \
-      || (cat /tmp/build.log && exit 1)) && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-main -p cellar-primitive-coverage \
+        --bin cellar --bin cellar-primitive-coverage && \
+    cargo test -j "${BUILD_JOBS}" --locked -p cellar-main --test native_cell_groups_primitives --no-run \
+        2>&1 | tee /tmp/build.log && \
     test_executable=$(sed -n 's/^ *Executable tests\/native_cell_groups_primitives.rs (\(.*\))$/\1/p' /tmp/build.log) && \
     test -x "$test_executable" && mkdir /out && \
     cp target/debug/cellar target/debug/cellar-primitive-coverage /out/ && \
@@ -58,16 +58,15 @@ FROM guest-qualification AS node-build
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=node-runtime /usr/local/bin/node /opt/cellar/primitive-node/bin/node
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
     find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     mkdir /out && \
     python3 -B tools/multi-raft/primitive_node_inventory.py /opt/cellar/primitive-node > /out/node-inventory.json && \
-    cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
     CELLAR_NODE_INVENTORY=/out/node-inventory.json cargo build -j "${BUILD_JOBS}" --locked \
         -p cellar-javascript --features "node$(cat /guest-qualification-features)" \
         --example cellar-primitive-node-storage && \
-    cp target/debug/cellar target/debug/examples/cellar-primitive-node-storage /out/ && \
+    cp target/debug/examples/cellar-primitive-node-storage /out/ && \
     install -m 755 tools/multi-raft/primitive_node_storage_test.sh /out/primitive_node_storage_test && \
     cp /primitive-source.sha256 /out/
 
@@ -77,7 +76,7 @@ ARG QUALIFICATION_SQL_REPLY_LOSS
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 LABEL io.cellar.primitive.qualification-sql-reply-loss=${QUALIFICATION_SQL_REPLY_LOSS}
 COPY --from=node-build /out/ /usr/local/bin/
-COPY --from=build /out/native_cell_groups_primitives /usr/local/bin/
+COPY --from=build /out/cellar /out/native_cell_groups_primitives /usr/local/bin/
 COPY --from=node-build /opt/cellar/primitive-node/bin/node /opt/cellar/primitive-node/bin/node
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 RUN mkdir -p /opt/cellar/primitive-node/app
@@ -99,15 +98,14 @@ FROM guest-qualification AS v8-build
 COPY --from=v8-bundle /src/examples/primitive-guest-storage/app.bundle.js \
     /src/examples/primitive-guest-storage/app.bundle.js.json /v8-source.sha256 /out/v8-package/
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
     find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
-    cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
     bundle_sha256=$(sha256sum /out/v8-package/app.bundle.js | cut -d ' ' -f 1) && \
     CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$bundle_sha256" cargo build -j "${BUILD_JOBS}" --locked \
         -p cellar-javascript --features "embed$(cat /guest-qualification-features)" \
         --example cellar-primitive-v8-storage && \
-    cp target/debug/cellar target/debug/examples/cellar-primitive-v8-storage /out/ && \
+    cp target/debug/examples/cellar-primitive-v8-storage /out/ && \
     install -m 755 tools/multi-raft/primitive_node_storage_test.sh /out/primitive_node_storage_test && \
     cp /primitive-source.sha256 /out/
 
@@ -117,7 +115,7 @@ ARG QUALIFICATION_SQL_REPLY_LOSS
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 LABEL io.cellar.primitive.qualification-sql-reply-loss=${QUALIFICATION_SQL_REPLY_LOSS}
 COPY --from=v8-build /out/ /usr/local/bin/
-COPY --from=build /out/native_cell_groups_primitives /usr/local/bin/
+COPY --from=build /out/cellar /out/native_cell_groups_primitives /usr/local/bin/
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 RUN mkdir -p /opt/cellar/primitive-v8/app
 WORKDIR /data
@@ -143,11 +141,10 @@ COPY --from=sources /primitive-source.sha256 /primitive-source.sha256
 COPY --from=guest-qualification /guest-qualification-features /guest-qualification-features
 WORKDIR /src
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/opt/cellar-build/cargo/registry \
-    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
     find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     mkdir -p /out/python-package && \
-    cargo build -j "${BUILD_JOBS}" --locked -p cellar-main --bin cellar && \
     guest_features="embed$(cat /guest-qualification-features)" && \
     cargo build -j "${BUILD_JOBS}" --locked -p cellar-python --features "$guest_features" \
         --example cellar-primitive-python-storage && \
@@ -161,7 +158,7 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/opt/cellar-build/car
         --example cellar-primitive-python-storage && \
     cp examples/primitive-guest-storage/app.py examples/primitive-guest-storage/python_descriptor.json \
         examples/primitive-guest-storage/schema.sql /out/python-package/ && \
-    cp target/debug/cellar target/debug/examples/cellar-primitive-python-storage /out/ && \
+    cp target/debug/examples/cellar-primitive-python-storage /out/ && \
     install -m 755 tools/multi-raft/primitive_node_storage_test.sh /out/primitive_node_storage_test && \
     cp /primitive-source.sha256 /out/
 
@@ -171,7 +168,7 @@ ARG QUALIFICATION_SQL_REPLY_LOSS
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 LABEL io.cellar.primitive.qualification-sql-reply-loss=${QUALIFICATION_SQL_REPLY_LOSS}
 COPY --from=python-build /out/ /opt/cellar/primitive-python/bin/
-COPY --from=build /out/native_cell_groups_primitives /opt/cellar/primitive-python/bin/
+COPY --from=build /out/cellar /out/native_cell_groups_primitives /opt/cellar/primitive-python/bin/
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 RUN mkdir -p /opt/cellar/primitive-python/app
 WORKDIR /data
@@ -179,7 +176,7 @@ ENTRYPOINT ["/opt/cellar/primitive-python/bin/cellar-primitive-python-storage"]
 
 FROM sources AS port-build
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
     find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     cargo build -j "${BUILD_JOBS}" --locked -p cellar-primitive-coverage --features port-controller \
@@ -207,7 +204,7 @@ ENTRYPOINT ["/usr/local/bin/cellar-primitive-port-controller"]
 
 FROM sources AS port-egress-build
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cellar-primitive-target,target=/src/target \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
     find Cargo.toml Cargo.lock crates vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     cargo build -j "${BUILD_JOBS}" --locked -p cellar-egress --features helper --bin cellar-egress && \
