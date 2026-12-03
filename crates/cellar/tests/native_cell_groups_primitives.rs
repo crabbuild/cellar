@@ -989,6 +989,19 @@ mod rpc_progress;
 #[path = "support/cell_group_checkpoint_admission.rs"]
 mod checkpoint_admission;
 
+#[path = "support/cell_group_capture_ceiling.rs"]
+mod capture_ceiling;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_capture_ceiling_preserves_the_original_checkpoint() -> Result<()> {
+    capture_ceiling::qualify(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extent_wal_capture_ceiling_preserves_the_original_checkpoint() -> Result<()> {
+    capture_ceiling::qualify(true).await
+}
+
 #[path = "support/cell_group_s3_foreground.rs"]
 mod s3_foreground;
 

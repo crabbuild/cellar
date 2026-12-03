@@ -70,6 +70,7 @@ pub struct Fixture {
     pub blob_bucket: Option<Bucket>,
     pub image_bytes: u64,
     pub max_cell_image_bytes: Option<u64>,
+    pub max_capture_pages: Option<u64>,
     /// Logical admission only; physical attestations and engine/image limits stay unchanged.
     pub logical_byte_capacity: Option<u64>,
     /// Declared fixture labels only; these do not prove independent hosts.
@@ -263,6 +264,7 @@ impl Fixture {
             blob_bucket: None,
             image_bytes: 256 * 1024 * 1024,
             max_cell_image_bytes: None,
+            max_capture_pages: None,
             logical_byte_capacity: None,
             placement_domains: None,
             spec,
@@ -377,6 +379,10 @@ impl Fixture {
         host.images.max_bytes = self.image_bytes;
         // Snapshot/current/private/apply/incoming ownership admits eight copies.
         host.execution.max_image_bytes = self.max_cell_image_bytes.unwrap_or(self.image_bytes / 8);
+        if let Some(pages) = self.max_capture_pages {
+            host.execution.envelope.max_pages = pages;
+            host.archive.limits.envelope = host.execution.envelope;
+        }
         host.execution.max_pending_transactions = self.max_pending_transactions;
         host.execution.max_client_identities = self.max_client_identities;
         if let Some(limit) = self.max_retained_receipts {
@@ -436,6 +442,9 @@ impl Fixture {
             log.purge_interval_ms = Some(500);
         }
         let mut shared = limits();
+        if self.max_capture_pages.is_some() {
+            shared.entries.envelope = host.execution.envelope;
+        }
         shared.payloads = self.payloads;
         shared.controller.max_groups = groups;
         if let Some((items, bytes)) = self.ordinary_admission {

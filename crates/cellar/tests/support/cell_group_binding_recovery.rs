@@ -35,7 +35,7 @@ pub(super) async fn interrupted(
     Ok(())
 }
 
-async fn interrupted_receipt(
+pub(super) async fn interrupted_receipt(
     cell: &RaftCellHandle,
     request: &CellReceiptRequest,
 ) -> Result<CommandFailure> {
