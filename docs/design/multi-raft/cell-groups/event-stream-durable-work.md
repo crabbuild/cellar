@@ -170,6 +170,11 @@ election may still persist its Raft term barrier before the read. Source writes 
 proved before a bound read, and an S3 target still requires independently verified
 archive coverage of the selected version. Cursor expiry and byte/count limits
 match ordinary Fleet reads; lease acquisition and checkpoint advancement remain commands.
+Reads and lease acquisition account for each record's padded Base64 payload
+and reply framing before loading its bytes. A page that reaches the wire
+limit resumes at the first omitted offset. A missing offset in the selected
+retained interval returns a typed cursor refusal. An already issued lease
+requires its complete batch on replay.
 
 A repeated acknowledgment on the same shared-group subscription handle may
 join its completed outcome through a private immutable read. One bounded local

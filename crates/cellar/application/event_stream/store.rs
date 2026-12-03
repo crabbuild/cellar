@@ -841,8 +841,8 @@ pub(crate) fn read_selected(
     }
     // A selected query has no asynchronous command dispatch capability. Its
     // owner supplies the response bound; only the command wrapper captures one.
-    let (count, budget) = budgets_for_result(body, result_limit)?;
-    let records = records(db, requested, next - 1, count, budget)?;
+    let budget = budgets_for_result(body, result_limit)?;
+    let records = records(db, requested, next - 1, budget)?;
     let cursor = records
         .last()
         .map(|row| {
@@ -857,7 +857,14 @@ pub(crate) fn read_selected(
     )
 }
 
-pub(crate) fn budgets(body: &Value) -> Result<(usize, usize)> {
+#[derive(Clone, Copy)]
+pub(super) struct RecordBudget {
+    count: usize,
+    payload_bytes: usize,
+    wire_bytes: usize,
+}
+
+pub(super) fn budgets(body: &Value) -> Result<RecordBudget> {
     budgets_for_result(body, command_result_limit()?)
 }
 
@@ -868,7 +875,7 @@ fn command_result_limit() -> Result<usize> {
         .map(|limit| limit.unwrap_or(usize::MAX))
 }
 
-fn budgets_for_result(body: &Value, result_limit: usize) -> Result<(usize, usize)> {
+fn budgets_for_result(body: &Value, result_limit: usize) -> Result<RecordBudget> {
     let limits = crate::application::limits::current().events;
     let count = match body.get("max_records") {
         Some(value) => value
@@ -877,38 +884,60 @@ fn budgets_for_result(body: &Value, result_limit: usize) -> Result<(usize, usize
         None => 100,
     }
     .min(limits.batch_records() as u64) as usize;
-    let mut budget = match body.get("max_bytes") {
+    let payload_bytes = match body.get("max_bytes") {
         Some(value) => value
             .as_u64()
             .ok_or_else(|| error(ErrorCode::InvalidRequest, "invalid byte budget"))?,
         None => limits.batch_bytes() as u64,
     }
     .min(limits.batch_bytes() as u64) as usize;
-    // Base64, structured-value framing, cursors and lease receipts must fit
-    // the selected reader/command's retained reply and the caller's budget.
-    budget = budget.min(result_limit.saturating_sub(4096) / 4 * 3);
-    if count == 0 || budget == 0 {
+    // Preserve the existing payload ceiling. Separately bound the wire:
+    // 3 KiB covers the RPC and array framing, a 2 KiB encoded receipt,
+    // and the bounded subscription identity and timestamps.
+    let payload_bytes = payload_bytes.min(result_limit.saturating_sub(4096) / 4 * 3);
+    let wire_bytes = result_limit.saturating_sub(3072);
+    if count == 0 || payload_bytes == 0 || wire_bytes == 0 {
         return Err(error(
             ErrorCode::InvalidRequest,
             "batch budgets must be positive",
         ));
     }
-    Ok((count, budget))
+    Ok(RecordBudget {
+        count,
+        payload_bytes,
+        wire_bytes,
+    })
 }
+
+// The clone object and keys "offset" and "envelope", a 19-digit offset, and
+// string length prefixes, including a five-byte envelope length varint.
+const RECORD_FRAMING_BYTES: usize = 48;
 
 /// Inspect bounded metadata before copying payloads. Never materialize
 /// max_records * max_event_bytes when the caller requested a small byte budget.
-pub(crate) fn records(
+pub(super) fn records(
     db: &Storage,
     first: i64,
     last: i64,
-    count: usize,
-    budget: usize,
+    mut budget: RecordBudget,
 ) -> Result<Vec<Value>> {
+    let interval = last.saturating_sub(first).saturating_add(1).max(0);
+    let count = interval.min(i64::try_from(budget.count)?);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let selected_last = first
+        .checked_add(count - 1)
+        .ok_or_else(|| error(ErrorCode::InvalidCursor, "cursor overflow"))?;
     let rows = db.system_sql_read("SELECT offset,size FROM __sys_stream_events WHERE offset>=? AND offset<=? ORDER BY offset LIMIT ?",
-        &[first.into(),last.into(),i64::try_from(count)?.into()])?;
+        &[first.into(),selected_last.into(),count.into()])?;
+    if rows.len() != usize::try_from(count)? {
+        return Err(error(
+            ErrorCode::InvalidCursor,
+            "stream interval is not contiguous",
+        ));
+    }
     let mut records = Vec::new();
-    let mut size = 0usize;
     let mut expected = first;
     for row in rows {
         let offset = number(&row, "offset")?;
@@ -918,8 +947,16 @@ pub(crate) fn records(
                 "stream interval is not contiguous",
             ));
         }
-        let encoded_size = usize::try_from(number(&row, "size")?)?;
-        if encoded_size > budget.saturating_sub(size) {
+        let payload_bytes = usize::try_from(number(&row, "size")?)?;
+        let wire_bytes = base64::encoded_len(payload_bytes, true)
+            .and_then(|size| size.checked_add(RECORD_FRAMING_BYTES))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::BatchTooSmall,
+                    "event wire size exceeds batch budget",
+                )
+            })?;
+        if payload_bytes > budget.payload_bytes || wire_bytes > budget.wire_bytes {
             if records.is_empty() {
                 return Err(error(
                     ErrorCode::BatchTooSmall,
@@ -936,10 +973,11 @@ pub(crate) fn records(
         else {
             return Err(anyhow::anyhow!("invalid stored event bytes"));
         };
-        if bytes.len() != encoded_size {
+        if bytes.len() != payload_bytes {
             return Err(anyhow::anyhow!("stored event size conflicts"));
         }
-        size += encoded_size;
+        budget.payload_bytes -= payload_bytes;
+        budget.wire_bytes -= wire_bytes;
         records.push(json!({"offset":offset.to_string(),"envelope":base64::engine::general_purpose::STANDARD.encode(bytes)}));
         expected = offset
             .checked_add(1)

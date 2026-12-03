@@ -877,6 +877,11 @@ and repeat both RustFS startup paths within their original deadlines.
    surviving `StreamFull`, the producer prefix staying at its original
    sequence, and the same batch succeeding on retry. Repeat that cut across
    independent voters before qualifying replay and pruning.
+   Replay and subscription fetch now charge each record's padded Base64
+   and structured reply framing before copying payloads. A shorter page
+   resumes at the first omitted offset. Reads and leases refuse when the
+   selected retained interval is missing a record, including an absent
+   suffix before the advertised tail.
 3. Complete increment 4 and close the signed KV retry gap (cases 2, 22, 26
    and 30). Preserve the 48 constrained SQL retry cells from `313acc57b`.
    Constrained pilots also passed managed materialized/Quorum SQL `leader` at

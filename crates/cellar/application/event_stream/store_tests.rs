@@ -623,6 +623,76 @@ async fn retained_read_observes_one_frontier_without_mutating_stream_or_work() -
 }
 
 #[tokio::test]
+async fn retained_read_fits_padded_records_and_framing_under_the_reply_limit() -> Result<()> {
+    run_case(|db, definition| {
+        let first = 1_000_000_000_000_000_000i64;
+        let end = first + 100;
+        let result_limit = 44_096;
+        db.tx(|tx| {
+            tx.system_sql("DELETE FROM __sys_stream_events", &[])?;
+            for offset in first..end {
+                tx.system_sql(
+                    "INSERT INTO __sys_stream_events
+                       (offset,lane,sequence,envelope,size,append_ms,byte_position)
+                     VALUES(?,'lane',?,zeroblob(300),300,100,?)",
+                    &[offset.into(), (offset - first + 1).into(), ((offset - first + 1) * 300).into()],
+                )?;
+            }
+            tx.system_sql(
+                "UPDATE __sys_stream SET earliest_offset=?,next_offset=?,rows=100,bytes=30000,byte_position=30000",
+                &[first.into(), end.into()],
+            )?;
+            Ok(())
+        })?;
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Read;
+        let wire_len = |page| -> Result<usize> {
+            let crate::application::Output::Rpc(value) = super::super::broker::reply(Ok(page))? else {
+                anyhow::bail!("expected a stream RPC reply")
+            };
+            Ok(crate::application::consensus::native_rpc::encode_response(&value)?.len())
+        };
+        let unbounded = read_selected(&db, &caller, &json!({}), usize::MAX)?;
+        assert_eq!(unbounded["records"].as_array().unwrap().len(), 100);
+        assert!(wire_len(unbounded.clone())? > result_limit);
+
+        let first_page = read_selected(&db, &caller, &json!({}), result_limit)?;
+        let following = read_selected(&db, &caller, &json!({"next":first_page["next"]}), result_limit)?;
+        assert!(wire_len(first_page.clone())? <= result_limit);
+        assert!(wire_len(following.clone())? <= result_limit);
+        let mut recovered = first_page["records"].as_array().unwrap().clone();
+        assert!(!recovered.is_empty() && recovered.len() < 100);
+        recovered.extend_from_slice(following["records"].as_array().unwrap());
+        assert_eq!(json!(recovered), unbounded["records"]);
+        assert_eq!(following["next"], end.to_string());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn retained_read_refuses_missing_records_before_the_advertised_tail() -> Result<()> {
+    run_case(|db, definition| {
+        let mut caller = status_caller(&definition)?;
+        caller.action = Action::Read;
+        db.system_sql("DELETE FROM __sys_stream_events WHERE offset=2", &[])?;
+        for input in [json!({}), json!({"next":"2"})] {
+            let failure = read_selected(&db, &caller, &input, usize::MAX).unwrap_err();
+            assert_eq!(
+                failure.downcast_ref::<DeliveryError>().unwrap().code,
+                ErrorCode::InvalidCursor
+            );
+        }
+        let prefix = read_selected(&db, &caller, &json!({"max_records":1}), usize::MAX)?;
+        assert_eq!(prefix["next"], "2");
+        let tail = read_selected(&db, &caller, &json!({"next":"3"}), usize::MAX)?;
+        assert_eq!(tail["records"], json!([]));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn retained_read_requires_current_read_grant_and_live_resource() -> Result<()> {
     run_case(|db, definition| {
         let mut caller = status_caller(&definition)?;
