@@ -54,11 +54,7 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
-    async fn settled(
-        &self,
-        source: &RaftCellHandle,
-        expected: &CommandFailure,
-    ) -> Result<CellReceiptResponse> {
+    async fn settled(&self, source: &RaftCellHandle, expected: &CommandFailure) -> Result<()> {
         let request = CellReceiptRequest {
             id: self.options.id,
             input: INPUT.to_vec(),
@@ -68,19 +64,18 @@ impl Receipt {
         let deadline = cellar::asyncrt::mono_ms() + 60_000;
         loop {
             match source.receipt(request.clone(), TIMEOUT).await {
-                Ok(receipt) if receipt.receipt().is_some() => {
+                Err(error)
+                    if matches!(error.refusal(), Some(CommandFailure::Interrupted { .. })) =>
+                {
                     ensure!(
-                        receipt.interruption().as_ref() == Some(expected)
-                            && receipt.durability() == self.options.durability
-                            && receipt.command() == self.options.id
-                            && &receipt.observation().version.history == source.history(),
-                        "filesystem receipt changed the committed checkpoint"
+                        error.refusal() == Some(expected),
+                        "filesystem receipt changed the committed checkpoint: {error}"
                     );
-                    return Ok(receipt);
+                    return Ok(());
                 }
                 Ok(_) => ensure!(
                     cellar::asyncrt::mono_ms() < deadline,
-                    "filesystem checkpoint receipt remained absent"
+                    "filesystem receipt still lacked the typed interruption"
                 ),
                 Err(error) => ensure!(
                     cellar::asyncrt::mono_ms() < deadline,
@@ -102,7 +97,7 @@ impl Receipt {
             command: self.options.id,
             checkpoints: 1,
         };
-        let receipt = self.settled(&source, &expected).await?;
+        self.settled(&source, &expected).await?;
         let repeated = source
             .command(
                 &source.contract(METHOD)?,
@@ -118,6 +113,20 @@ impl Receipt {
                 && repeated.cause.refusal() == Some(&expected),
             "filesystem invocation did not preserve its original interruption: {repeated}"
         );
+        // Receipt lookup returns the interruption as a typed error after the
+        // requested S3 proof. Obtain the read token from the proved cell state.
+        let observed = source
+            .query(
+                ProposalId::new([206; 16])?,
+                &source.contract("SyncState")?,
+                vec![],
+                QueryOptions::default(),
+            )
+            .await?;
+        ensure!(
+            &observed.version.history == history && observed.result == BYTES,
+            "the original cell lost the interrupted file or business checkpoint"
+        );
         let follower = &cluster.hosts[(leader + 1) % cluster.hosts.len()];
         let observer = follower.cell(history.clone())?;
         let result = observer
@@ -126,7 +135,7 @@ impl Receipt {
                 &observer.contract("SyncState")?,
                 vec![],
                 QueryOptions {
-                    consistency: QueryConsistency::AtLeast(receipt.token().clone()),
+                    consistency: QueryConsistency::AtLeast(observed.version_token),
                     routing: QueryRouting::Local,
                     ..Default::default()
                 },

@@ -348,6 +348,7 @@ async fn run(
                 }
                 return result;
             }
+            let ingress = (leader + 1) % cluster.nodes.len();
             ensure!(request(&cluster, NAMESPACE, edit(json!(null), "QQ==")).await?["ok"] == true);
             ensure!(request(&cluster, OTHER, edit(json!(null), "Qg==")).await?["ok"] == true);
             let a = get(&cluster, NAMESPACE).await?;

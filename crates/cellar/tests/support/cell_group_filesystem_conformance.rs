@@ -50,6 +50,7 @@ impl Clock {
 
     fn metadata(&self, fs: &Filesystem) -> Result<()> {
         struct Unfreeze<'a>(&'a AtomicI64);
+
         impl Drop for Unfreeze<'_> {
             fn drop(&mut self) {
                 self.0.store(0, Ordering::SeqCst);
