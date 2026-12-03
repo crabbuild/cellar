@@ -446,6 +446,11 @@ class PythonStorageTests(unittest.TestCase):
             with self.assertRaisesRegex(coverage.CoverageError, "inventory describes a different application"):
                 runner.stage_python_guest(instance, immutable_image, report, revision, sources)
             inventory["source"]["descriptor"]["cells"]["StoragePeer"] = ["fetch"]
+            inventory["source"]["descriptor"]["initial_reads"]["StoragePeer"]["fetch"] = ["count"]
+            package["python-inventory.json"] = json.dumps(inventory).encode()
+            with self.assertRaisesRegex(coverage.CoverageError, "inventory describes a different application"):
+                runner.stage_python_guest(instance, immutable_image, report, revision, sources)
+            inventory["source"]["descriptor"]["initial_reads"]["StoragePeer"]["fetch"] = ["count", "storage-marker"]
             inventory["soabi"] = "cpython-314-x86_64-linux-gnu"
             package["python-inventory.json"] = json.dumps(inventory).encode()
             with self.assertRaisesRegex(coverage.CoverageError, "Unexpected CPython storage inventory layout"):

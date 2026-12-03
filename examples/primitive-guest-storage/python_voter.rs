@@ -13,14 +13,17 @@ use sha2::{Digest, Sha256};
 fn source() -> Result<Source> {
     let mut source = Source::new(include_str!("app.py"), "app.py").events([EventKind::Fetch]);
     for class in [voter::CLASS, voter::PEER_CLASS] {
-        source = source.cell_events(class, [EventKind::Fetch]).shared_cell(
-            class,
-            SharedCell {
-                schema_version: 1,
-                schema_digest: Sha256::digest(voter::INITIALIZER.as_bytes()).into(),
-                initializer: voter::INITIALIZER.into(),
-            },
-        )?;
+        source = source
+            .cell_events(class, [EventKind::Fetch])
+            .cell_initial_reads(class, EventKind::Fetch, ["count", "storage-marker"])
+            .shared_cell(
+                class,
+                SharedCell {
+                    schema_version: 1,
+                    schema_digest: Sha256::digest(voter::INITIALIZER.as_bytes()).into(),
+                    initializer: voter::INITIALIZER.into(),
+                },
+            )?;
     }
     Ok(source)
 }

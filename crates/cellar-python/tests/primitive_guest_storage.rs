@@ -22,19 +22,22 @@ fn qualify() -> Result<()> {
     )
     .events([EventKind::Fetch]);
     for class in ["StorageProbe", "StoragePeer"] {
-        source = source.cell_events(class, [EventKind::Fetch]).shared_cell(
-            class,
-            SharedCell {
-                schema_version: 1,
-                schema_digest: Sha256::digest(storage_fixture::INITIALIZER.as_bytes()).into(),
-                initializer: storage_fixture::INITIALIZER.into(),
-            },
-        )?;
+        source = source
+            .cell_events(class, [EventKind::Fetch])
+            .cell_initial_reads(class, EventKind::Fetch, ["count", "storage-marker"])
+            .shared_cell(
+                class,
+                SharedCell {
+                    schema_version: 1,
+                    schema_digest: Sha256::digest(storage_fixture::INITIALIZER.as_bytes()).into(),
+                    initializer: storage_fixture::INITIALIZER.into(),
+                },
+            )?;
     }
     // SAFETY: This executable starts CPython once on its main thread.
     let report = unsafe {
         PythonRuntime::run(Options::default(), source, |application, _| {
-            storage_fixture::run(application)
+            storage_fixture::run(application, true)
         })
     }?;
     ensure!(report.complete(), "Python guest storage did not join");

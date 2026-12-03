@@ -32,7 +32,16 @@ async fn expect(request: RequestBuilder, status: StatusCode, expected: Value) ->
     Ok(())
 }
 
-async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
+fn python_readback(count: Option<u64>, marker: Option<u64>) -> Value {
+    let marker = marker.map(|count| json!({"id": "original", "count": count}));
+    let snapshots = json!({
+        "count": {"present": count.is_some(), "value": count},
+        "storage-marker": {"present": marker.is_some(), "value": marker},
+    });
+    json!({"initial": snapshots, "batch": snapshots, "marker": marker.unwrap_or(json!("absent"))})
+}
+
+async fn exercise_cluster(cluster: &shared_cluster::Cluster, python_storage: bool) -> Result<()> {
     let initial = cluster.leader().await?;
     let follower = (initial + 1) % cluster.urls.len();
     let observer = (initial + 2) % cluster.urls.len();
@@ -52,6 +61,14 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
 
     let first = json!({"count": 2, "writes": 1});
     let other = json!({"count": 5, "writes": 1});
+    if python_storage {
+        expect(
+            read(observer, "cells/one/storage"),
+            StatusCode::OK,
+            python_readback(None, None),
+        )
+        .await?;
+    }
     expect(
         write(url(follower, peer), "original", 5),
         StatusCode::OK,
@@ -77,6 +94,14 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
     ensure!(lost.is_err(), "the caller received the lost guest reply");
     relay.settled(1)?;
     expect(read(observer, primary), StatusCode::OK, first.clone()).await?;
+    if python_storage {
+        expect(
+            read(observer, "cells/one/storage"),
+            StatusCode::OK,
+            python_readback(Some(2), Some(2)),
+        )
+        .await?;
+    }
 
     let successor = cluster.move_leader().await?;
     ensure!(
@@ -90,6 +115,14 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
         final_state.clone(),
     )
     .await?;
+    if python_storage {
+        expect(
+            read(observer, "cells/one/storage"),
+            StatusCode::OK,
+            python_readback(Some(6), None),
+        )
+        .await?;
+    }
     expect(
         write(url(initial, primary), "original", 2),
         StatusCode::OK,
@@ -104,6 +137,20 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
     .await?;
     expect(read(successor, primary), StatusCode::OK, final_state).await?;
     expect(read(initial, peer), StatusCode::OK, other).await?;
+    if python_storage {
+        expect(
+            read(successor, "cells/one/storage"),
+            StatusCode::OK,
+            python_readback(Some(6), None),
+        )
+        .await?;
+        expect(
+            read(initial, "peer-cells/one/storage"),
+            StatusCode::OK,
+            python_readback(Some(5), Some(5)),
+        )
+        .await?;
+    }
     for slot in 0..2 {
         let history = shared_cluster::history_at(slot)?;
         let proof = cluster.cells[observer]
@@ -121,7 +168,7 @@ async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
     Ok(())
 }
 
-pub fn run(application: Arc<dyn Application>) -> Result<()> {
+pub fn run(application: Arc<dyn Application>, python_storage: bool) -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -149,7 +196,7 @@ pub fn run(application: Arc<dyn Application>) -> Result<()> {
                 },
             )
             .await?;
-            let checked = exercise_cluster(&cluster).await;
+            let checked = exercise_cluster(&cluster, python_storage).await;
             let closed = cluster.close().await;
             checked.and(closed)
         })

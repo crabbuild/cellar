@@ -208,6 +208,12 @@ that the voters exit cleanly. The hosted tests additionally drop one successful
 response, observe the commit before replay and check one cell under fresh
 quorum membership in each group.
 
+The hosted CPython test also compares `initial_storage`, `read_json_many` and
+the `get_json` default through `/cells/one/storage`. The lost-reply write
+persists a marker with `put_json` and the next write removes it with `delete`.
+Readback on a different voter checks the marker before replay and verifies
+that replay leaves it absent. The peer group's marker stays intact.
+
 For the exact unmanaged, materialized Quorum retry cell on V8, repeat the
 V8 Docker command with `--v8-storage-retry` in place of `--probe v8-storage`
 and fresh report and private directories. The image includes the native test

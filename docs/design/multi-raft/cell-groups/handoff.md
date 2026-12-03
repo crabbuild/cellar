@@ -59,8 +59,10 @@ JavaScript and 592 Python cells.
    after dropping a committed response, verifying the target state through
    another voter, moving leadership and replaying the original receipt.
    The Node, V8 and CPython storage probes now provision two groups. The
-   hosted CPython 3.14 run also passed the lost-reply, cross-voter readback,
-   leader transfer and original-result checks. The compiled V8 driver for the single
+   hosted CPython 3.14 run passed the lost-reply, cross-voter readback,
+   leader transfer and original-result checks. It exercised the declared
+   initial snapshots, batch reads, default reads, marker writes and deletion
+   through the packaged facade. The compiled V8 driver for the single
    `javascript-cell-storage-retry-umq1` execution checks authenticated
    quorum membership for both groups and records all four storage symbols.
    Its local verifier run passed, including rejection of a changed replay
