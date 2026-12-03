@@ -754,7 +754,12 @@ impl Cells {
                         let result = executor
                             .close()
                             .and_then(|()| self.activations.put(cell, activation, now))
-                            .and(Err(error));
+                            .and_then(|()| match error {
+                                ExecutionError::Refused(CommandFailure::Overloaded) => {
+                                    Ok(CellSqlOutcome::OverloadedBeforeRpcEntry)
+                                }
+                                error => Err(error),
+                            });
                         let _ = reply.send(result);
                         return false;
                     }

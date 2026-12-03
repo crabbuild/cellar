@@ -701,7 +701,10 @@ async fn verify_target_at_capacity(
         .await
         .err()
         .context("target released a client identity during recovery")?;
-    ensure!(refused.cause.refusal() == Some(&CommandFailure::Overloaded));
+    ensure!(
+        !refused.ambiguous && refused.cause.refusal() == Some(&CommandFailure::Overloaded),
+        "expected a definite target admission refusal: {refused:?}"
+    );
 
     // Completing the reserved callback exchanges two occupied slots for
     // one receipt. Fill the released slot with a zero-delta command from the
@@ -716,7 +719,10 @@ async fn verify_target_at_capacity(
         .await
         .err()
         .context("target admitted an ordinary command at the receipt ceiling")?;
-    ensure!(refused.cause.refusal() == Some(&CommandFailure::Overloaded));
+    ensure!(
+        !refused.ambiguous && refused.cause.refusal() == Some(&CommandFailure::Overloaded),
+        "expected a definite target admission refusal: {refused:?}"
+    );
     let value = target
         .query(
             ProposalId::new([131; 16])?,

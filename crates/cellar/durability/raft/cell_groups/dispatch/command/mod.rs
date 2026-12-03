@@ -35,10 +35,11 @@ pub struct CellCommandError {
     pub command: CommandId,
     /// Set when the command is offered to SQL staging or sent to a destination.
     /// It returns to the ambiguity of earlier attempts only when SQL refuses
-    /// that stage before enqueue, an exact seal retires that preparation, or
-    /// the destination's authenticated reply rejects that attempt. A cell RPC
-    /// sealed after committing a root checkpoint stays ambiguous, because that
-    /// checkpoint and its child calls outlive the seal. A definite
+    /// before enqueue or proves an overload before RPC entry, an exact seal
+    /// retires that preparation, or the destination's authenticated reply
+    /// rejects that attempt. A cell RPC sealed after committing a root
+    /// checkpoint stays ambiguous because that checkpoint and its child calls
+    /// outlive the seal. A definite
     /// `CommandFailure::Interrupted` reports committed checkpoints and a
     /// final transaction that cannot commit. Other definite errors report
     /// non-commit. Retry an ambiguous error with the same command identity.
@@ -892,10 +893,10 @@ impl CellCommandInvocation {
                 if !failure.unresolved {
                     self.origin = None;
                 }
-                // No worker received a stage refused before enqueue, so that
-                // refusal settles the uncertainty this staging added. A received
-                // worker error may follow application entry and stays ambiguous.
-                if failure.before_enqueue {
+                // Clear only the uncertainty this attempt added. A generic
+                // worker error may follow application entry, including an
+                // overload returned after a committed checkpoint.
+                if failure.before_enqueue || failure.refused_before_rpc_entry {
                     self.ambiguous = prior_ambiguity;
                 }
                 Err(CellDispatchError::Execution(failure.error))
