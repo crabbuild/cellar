@@ -239,11 +239,17 @@ impl Model {
                 )
             }
             "database_isolation" => observed(json!({"matching_tables": 0})),
-            "session_resume" => observed(json!({
-                "before": "cellar:primary",
-                "rows": self.rows(i64::MIN),
-                "bookmark": "cellar:primary",
-            })),
+            "session_resume" => {
+                ensure!(
+                    input["bookmark"] == "cellar:primary",
+                    "unexpected source bookmark"
+                );
+                observed(json!({
+                    "before": "cellar:primary",
+                    "rows": self.rows(i64::MIN),
+                    "bookmark": "cellar:primary",
+                }))
+            }
             "session_rollback" => observed(json!({
                 "family": "SQL_ERROR", "duplicate": true, "bookmark": null,
             })),

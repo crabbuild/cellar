@@ -227,7 +227,7 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         ("quorum-refused", &ids[1..2]),
         ("follower-caught-up", &ids[1..2]),
         ("voter-replaced", &[ids[0], ids[3]]),
-        ("retained-restart", &ids[..1]),
+        ("retained-restart", &ids[3..]),
     ];
     let symbols = evidence::inventory_symbols("cell-storage")?;
     let first_symbol = symbols.first().context("cell-storage symbols")?;
@@ -236,8 +236,24 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
             execution.event(kind, subjects)?;
         }
         for cell in execution.cells_mut() {
-            cell.group("range-a/initial", &ids[..3], 1)?;
-            cell.group("range-b/initial", &ids[..3], 1)?;
+            for history in ["range-a/initial", "range-b/initial"] {
+                cell.group(history, &ids[..3], 1)?;
+                let cut = |responder: &str, voters: &[&str], term, index, revision| {
+                    evidence::MembershipCut {
+                        history: history.into(),
+                        responder: responder.into(),
+                        voters: voters.iter().map(|voter| (*voter).to_owned()).collect(),
+                        term,
+                        index,
+                        revision,
+                    }
+                };
+                cell.replacement(&evidence::Replacement {
+                    initial: cut(ids[1], &ids[..3], 1, 10, 1),
+                    joined: cut(ids[3], &ids[1..], 2, 20, 2),
+                    retained: cut(ids[3], &ids[1..], 3, 30, 2),
+                })?;
+            }
             // Restored bytes become report artifacts the check rehashes.
             cell.payload(&evidence::sha256(b"restored bytes"), b"restored bytes")?;
             let path = cell.configuration().path.clone();
@@ -253,13 +269,12 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
                 cell.record(symbol, &identity, outcome.clone(), outcome, proof, 0)?;
             }
             if skip == 0 {
-                let symbol = symbols.first().context("interrupted operation symbol")?;
                 let outcome = evidence::Outcome::interrupted(
                     std::num::NonZeroU64::new(2).unwrap(),
                     b"synthetic checkpoint state",
                 );
                 cell.record(
-                    symbol,
+                    first_symbol,
                     &format!("{path}-interrupted"),
                     outcome.clone(),
                     outcome,
@@ -318,17 +333,37 @@ fn primitive_evidence_artifacts_pass_the_independent_run_check() -> Result<()> {
         json!({"Type": kind, "Action": action, "Actor": actor, "scope": "local"}).to_string()
     };
     let journal = [
+        event(
+            "container",
+            "create",
+            ids[0],
+            json!({
+                "io.cellar.primitive.role": "voter",
+                "io.cellar.primitive.run": "leader-0",
+            }),
+        ),
         event("container", "kill", ids[0], json!({"signal": "9"})),
         event("container", "die", ids[0], json!({"exitCode": "137"})),
-        event("network", "disconnect", ids[1], json!({})),
-        event("network", "connect", ids[1], json!({})),
+        event(
+            "network",
+            "disconnect",
+            ids[1],
+            json!({"name": "cprim-leader-0"}),
+        ),
+        event(
+            "network",
+            "connect",
+            ids[1],
+            json!({"name": "cprim-leader-0"}),
+        ),
         event(
             "container",
             "start",
             ids[3],
             json!({"io.cellar.primitive.slot-role": "standby"}),
         ),
-        event("container", "start", ids[0], json!({})),
+        event("container", "die", ids[3], json!({"exitCode": "0"})),
+        event("container", "start", ids[3], json!({})),
     ];
     std::fs::write(
         root.join("executions/leader-0/journal.jsonl"),
