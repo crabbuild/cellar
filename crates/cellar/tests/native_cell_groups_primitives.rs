@@ -726,6 +726,18 @@ async fn rustfs_s3_settles_binding_at_receipt_and_client_capacity() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_quorum_settles_binding_at_full_image() -> Result<()> {
+    binding_recovery::qualify_at_full_image_on_rustfs(Durability::Quorum).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated real RustFS"]
+async fn rustfs_s3_settles_binding_at_full_image() -> Result<()> {
+    binding_recovery::qualify_at_full_image_on_rustfs(Durability::S3).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_extent_binding_recovers_without_host_restart() -> Result<()> {
     live_binding_recovery::qualify(true, false, live_binding_recovery::Cut::Checkpoint).await
 }

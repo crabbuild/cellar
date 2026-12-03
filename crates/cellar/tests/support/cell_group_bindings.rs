@@ -17,9 +17,15 @@ pub(super) struct RecoveryObserver {
 pub(super) struct RecoveryCapacity {
     pub(super) retained_receipts: usize,
     pub(super) clients: usize,
+    pub(super) image_bytes: Option<u64>,
 }
 
-struct BoundCounter(Storage, Arc<Notify>, Option<Arc<RecoveryObserver>>);
+struct BoundCounter(
+    Storage,
+    Arc<Notify>,
+    Option<Arc<RecoveryObserver>>,
+    Option<u64>,
+);
 
 fn graph() -> StructuredValue {
     StructuredValue {
@@ -57,6 +63,18 @@ impl Cell for BoundCounter {
                 }
                 "Hold" => {
                     update(&self.0, 1)?;
+                    if let Some(image_bytes) = self.3 {
+                        fill_recovery_image(&self.0, image_bytes)?;
+                        self.0.sync().await?;
+                        update(&self.0, 1)?;
+                        ensure!(self.0.sql_database_size()? == image_bytes);
+                        self.1.notify_one();
+                        // A valid-size response needs new receipt pages. Its
+                        // final transaction also owns the second increment.
+                        return Ok(Output::Rpc(RpcData::Json(
+                            json!("r".repeat(32 << 10)).to_string(),
+                        )));
+                    }
                     self.0.sync().await?;
                     self.1.notify_one();
                     // The durable target checkpoint survives the lost response.
@@ -217,6 +235,26 @@ impl Cell for BoundCounter {
     }
 }
 
+fn fill_recovery_image(storage: &Storage, image_bytes: u64) -> Result<()> {
+    const PAGE_BYTES: u64 = 4096;
+    let remaining = image_bytes
+        .checked_sub(storage.sql_database_size()?)
+        .context("binding image already exceeds its configured ceiling")?;
+    ensure!(remaining != 0 && remaining.is_multiple_of(PAGE_BYTES));
+    // An overflow page leaves four bytes for the next-page pointer. The
+    // existing empty leaf page absorbs the row header.
+    let blob_bytes = (remaining / PAGE_BYTES) * (PAGE_BYTES - 4);
+    storage.sql(
+        "INSERT INTO pressure VALUES(1,zeroblob(?1))",
+        &[json!(blob_bytes)],
+    )?;
+    ensure!(
+        storage.sql_database_size()? == image_bytes,
+        "target must fill the image ceiling before sync"
+    );
+    Ok(())
+}
+
 pub(super) fn identity(name: &str) -> Result<CellId> {
     let namespace = cellar_native::cell_id::Namespace::new(
         "Counter",
@@ -324,26 +362,44 @@ pub(super) async fn start_with_recovery_observer(
     observer: Option<Arc<RecoveryObserver>>,
     capacity: Option<RecoveryCapacity>,
 ) -> Result<ManagedCluster> {
+    let image_bytes = capacity.and_then(|limits| limits.image_bytes);
     let mut class = RaftClass::new("Counter", 1, [111; 32])?
-        .initializer([112; 32], |_, tx| {
-            tx.execute_batch(
-                "CREATE TABLE counter(value INTEGER NOT NULL); INSERT INTO counter VALUES(0);",
-            )?;
-            tx.storage()?.put_json("value", &json!(0))
-        })?
+        .initializer(
+            [if image_bytes.is_some() { 132 } else { 112 }; 32],
+            move |_, tx| {
+                tx.execute_batch(
+                    "CREATE TABLE counter(value INTEGER NOT NULL); INSERT INTO counter VALUES(0);",
+                )?;
+                if image_bytes.is_some() {
+                    tx.execute_batch(
+                        "CREATE TABLE pressure(id INTEGER PRIMARY KEY, body BLOB NOT NULL);",
+                    )?;
+                }
+                tx.storage()?.put_json("value", &json!(0))
+            },
+        )?
         .json_cell_rpc("Add", [113; 32])?
         .json_cell_rpc("Relay", [114; 32])?
         .json_cell_rpc("Recursive", [115; 32])?
         .json_cell_rpc("Atomic", [116; 32])?
         .cell_rpc("Echo", [117; 32])?
         .json_cell_rpc("Cancel", [123; 32])?
-        .json_cell_rpc("Hold", [125; 32])?
         .json_cell_rpc("Abandon", [126; 32])?
         .json_cell_rpc("Again", [127; 32])?
         .json_cell_rpc("RecoveryProbe", [128; 32])?
         .query("Get", [118; 32], |context, _| {
             Ok(serde_json::to_vec(&context.storage().get_json("value")?)?)
         })?;
+    if image_bytes.is_some() {
+        class =
+            class
+                .cell_rpc("Hold", [125; 32])?
+                .query("ImageBytes", [133; 32], |context, _| {
+                    Ok(serde_json::to_vec(&context.storage().sql_database_size()?)?)
+                })?;
+    } else {
+        class = class.json_cell_rpc("Hold", [125; 32])?;
+    }
     if observer.is_some() {
         class = class
             .json_cell_rpc("Reject", [129; 32])?
@@ -358,6 +414,7 @@ pub(super) async fn start_with_recovery_observer(
                     context.storage()?,
                     checkpoint.clone(),
                     observer.clone(),
+                    image_bytes,
                 )))
             },
         )?,
@@ -372,6 +429,7 @@ pub(super) async fn start_with_recovery_observer(
     if let Some(capacity) = capacity {
         fixture.max_retained_receipts = Some(capacity.retained_receipts);
         fixture.max_client_identities = capacity.clients;
+        fixture.max_cell_image_bytes = image_bytes;
         // The parent and child retain both namespace slots at the source proof.
         fixture.dispatch_invocations = Some(2);
     }

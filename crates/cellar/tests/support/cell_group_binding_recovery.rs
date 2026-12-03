@@ -2,6 +2,8 @@
 
 //! Recovery settles the original parent receipt without replaying the callback.
 use super::*;
+use cellar::application::consensus::verification::cell_groups::cell_image_history_digest;
+use sha2::{Digest, Sha256};
 
 pub(super) async fn interrupted(
     cell: &RaftCellHandle,
@@ -15,13 +17,27 @@ pub(super) async fn interrupted(
         input,
         durability: original.durability,
     };
+    let settled = interrupted_receipt(cell, &request).await?;
+    let error = cell
+        .command(contract, request.input, original)
+        .await
+        .err()
+        .context("an interrupted parent returned business output")?;
+    ensure!(!error.ambiguous && error.cause.refusal() == Some(&settled));
+    Ok(())
+}
+
+async fn interrupted_receipt(
+    cell: &RaftCellHandle,
+    request: &CellReceiptRequest,
+) -> Result<CommandFailure> {
     let until = cellar::asyncrt::mono_ms() + 60_000;
-    let settled = loop {
+    loop {
         let error = cell
             .receipt(request.clone(), TIMEOUT)
             .await
             .err()
-            .context("an abandoned invocation returned a successful receipt")?;
+            .context("an interrupted invocation returned a successful receipt")?;
         if let Some(
             failure @ CommandFailure::Interrupted {
                 command,
@@ -29,8 +45,8 @@ pub(super) async fn interrupted(
             },
         ) = error.refusal()
         {
-            ensure!(*command == original.id && *checkpoints > 0);
-            break failure.clone();
+            ensure!(*command == request.id && *checkpoints > 0);
+            return Ok(failure.clone());
         }
         ensure!(
             matches!(
@@ -40,21 +56,14 @@ pub(super) async fn interrupted(
                 error.refusal(),
                 Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
             ),
-            "unexpected error observing original parent receipt: {error}"
+            "unexpected error observing original receipt: {error}"
         );
         ensure!(
             cellar::asyncrt::mono_ms() < until,
-            "original parent did not settle"
+            "original receipt did not settle"
         );
         cellar::asyncrt::sleep(Duration::from_millis(200)).await;
-    };
-    let error = cell
-        .command(contract, request.input, original)
-        .await
-        .err()
-        .context("an interrupted parent returned business output")?;
-    ensure!(!error.ambiguous && error.cause.refusal() == Some(&settled));
-    Ok(())
+    }
 }
 
 pub async fn run(
@@ -73,21 +82,32 @@ pub(super) async fn qualify_at_capacity() -> Result<()> {
         Some(bindings::RecoveryCapacity {
             retained_receipts: 12,
             clients: 3,
+            image_bytes: None,
         }),
     )
     .await
 }
 
 pub(super) async fn qualify_at_capacity_on_rustfs(durability: Durability) -> Result<()> {
+    qualify_limits_on_rustfs(durability, None).await
+}
+
+pub(super) async fn qualify_at_full_image_on_rustfs(durability: Durability) -> Result<()> {
+    qualify_limits_on_rustfs(durability, Some(128 * 1024)).await
+}
+
+async fn qualify_limits_on_rustfs(durability: Durability, image_bytes: Option<u64>) -> Result<()> {
     if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_test_writer()
             .try_init();
     }
-    let case = match durability {
-        Durability::Quorum => "binding-capacity-quorum",
-        Durability::S3 => "binding-capacity-s3",
+    let case = match (durability, image_bytes.is_some()) {
+        (Durability::Quorum, false) => "binding-capacity-quorum",
+        (Durability::S3, false) => "binding-capacity-s3",
+        (Durability::Quorum, true) => "binding-image-capacity-quorum",
+        (Durability::S3, true) => "binding-image-capacity-s3",
     };
     run_case(
         false,
@@ -96,6 +116,7 @@ pub(super) async fn qualify_at_capacity_on_rustfs(durability: Durability) -> Res
         Some(bindings::RecoveryCapacity {
             retained_receipts: 12,
             clients: 3,
+            image_bytes,
         }),
     )
     .await
@@ -151,37 +172,48 @@ async fn run_case(
                     original.clone(),
                 )
                 .boxed();
-            let original_call = cellar::asyncrt::timeout(TIMEOUT, async {
-                match futures_util::future::select(original_call, checkpoint.notified().boxed())
-                    .await
-                {
-                    futures_util::future::Either::Left((result, _)) => {
-                        anyhow::bail!("binding returned before its target checkpoint: {result:?}")
-                    }
-                    futures_util::future::Either::Right(((), call)) => Ok(call),
-                }
-            })
-            .await
-            .context("original five-second checkpoint deadline")??;
-            if capacity.is_some() {
-                let admission = cluster.hosts[leader].resource_usage().host.controller;
-                ensure!(
-                    admission.ordinary.items == 2 && admission.ordinary.max_items == 2,
-                    "the parent and held child must fill ordinary admission: {:?}",
-                    admission.ordinary,
-                );
-            }
             let source_history = source.history().clone();
-            // Stop immediately after the durable target checkpoint, while the
-            // original RPC is still awaiting its response and before due recovery.
-            // Poll the lost-response waiter while shutdown joins admitted work.
-            // An unconsumed response deliberately retains node admission.
-            let (restarted, original_result) = futures_util::future::join(
-                Box::pin(bindings::restart(&mut cluster)),
-                original_call,
-            )
-            .await;
-            restarted?;
+            let image_bytes = capacity.and_then(|limits| limits.image_bytes);
+            let original_result = if image_bytes.is_some() {
+                let result = original_call.await;
+                ensure!(
+                    checkpoint.notified().now_or_never().is_some(),
+                    "target did not publish its full image and attempt the result: {result:?}"
+                );
+                result
+            } else {
+                let original_call = cellar::asyncrt::timeout(TIMEOUT, async {
+                    match futures_util::future::select(original_call, checkpoint.notified().boxed())
+                        .await
+                    {
+                        futures_util::future::Either::Left((result, _)) => {
+                            anyhow::bail!(
+                                "binding returned before its target checkpoint: {result:?}"
+                            )
+                        }
+                        futures_util::future::Either::Right(((), call)) => Ok(call),
+                    }
+                })
+                .await
+                .context("original five-second checkpoint deadline")??;
+                if capacity.is_some() {
+                    let admission = cluster.hosts[leader].resource_usage().host.controller;
+                    ensure!(
+                        admission.ordinary.items == 2 && admission.ordinary.max_items == 2,
+                        "the parent and held child must fill ordinary admission: {:?}",
+                        admission.ordinary,
+                    );
+                }
+                // Restart while the checkpointed child is still pending.
+                // Poll the public waiter while shutdown joins admitted work.
+                let (restarted, result) = futures_util::future::join(
+                    Box::pin(bindings::restart(&mut cluster)),
+                    original_call,
+                )
+                .await;
+                restarted?;
+                result
+            };
             let error = original_result
                 .err()
                 .context("interrupted call cannot complete")?;
@@ -190,8 +222,11 @@ async fn run_case(
                 "source intent must have committed: {error}"
             );
             drop(source);
+            if image_bytes.is_some() {
+                bindings::restart(&mut cluster).await?;
+            }
             let leader = managed_fixture::leader(&cluster.hosts, group).await?;
-            let source = cluster.hosts[leader].cell(source_history)?;
+            let source = cluster.hosts[leader].cell(source_history.clone())?;
             let target_history = cluster.hosts[leader]
                 .resolve_cell_history(
                     group.cluster,
@@ -237,6 +272,10 @@ async fn run_case(
                     probe.durability >= durability,
                     "missing source durability proof"
                 );
+                if let Some(image_bytes) = image_bytes {
+                    return verify_full_image(&target, &source_history, durability, image_bytes)
+                        .await;
+                }
                 return verify_target_at_capacity(&target, last, expected_result).await;
             }
             drop((target, value));
@@ -363,6 +402,57 @@ async fn preload_target(
     Ok((last, result))
 }
 
+async fn verify_full_image(
+    target: &RaftCellHandle,
+    source: &CellHistory,
+    durability: Durability,
+    image_bytes: u64,
+) -> Result<()> {
+    // This source starts with no outgoing lanes. Its first binding owns
+    // lane zero and the first sequence on the pre-enrolled target.
+    let mut identity = Sha256::new();
+    identity.update(b"cellar-native-binding-client-1");
+    identity.update(cell_image_history_digest(source));
+    identity.update(0_u64.to_be_bytes());
+    let mut client: [u8; 16] = identity.finalize()[..16].try_into()?;
+    client[..4].copy_from_slice(b"RCB1");
+    let id = CommandId::new(ClientId::new(client)?, 1)?;
+    // The receipt API takes the original named native RPC argument bytes.
+    let mut input = b"CRPC\x01\x01\x01".to_vec();
+    input.extend_from_slice(&11_u32.to_le_bytes());
+    input.extend_from_slice(b"held-target");
+    input.push(1);
+    input.extend_from_slice(&2_u32.to_le_bytes());
+    input.extend_from_slice(b"{}");
+    let request = CellReceiptRequest {
+        id,
+        contract: target.contract("Hold")?,
+        input,
+        durability,
+    };
+    ensure!(
+        interrupted_receipt(target, &request).await?
+            == (CommandFailure::Interrupted {
+                command: id,
+                checkpoints: 1,
+            }),
+        "the original target must keep exactly its first checkpoint"
+    );
+    let bytes = target
+        .query(
+            ProposalId::new([136; 16])?,
+            &target.contract("ImageBytes")?,
+            vec![],
+            QueryOptions::default(),
+        )
+        .await?;
+    ensure!(
+        serde_json::from_slice::<u64>(&bytes.result)? == image_bytes,
+        "recovery changed the committed target image allocation"
+    );
+    Ok(())
+}
+
 async fn verify_target_at_capacity(
     target: &RaftCellHandle,
     last: CommandOptions,
@@ -375,9 +465,21 @@ async fn verify_target_at_capacity(
         "recovery changed a retained result"
     );
 
-    // Advancing the existing client would add another receipt. Its refusal
-    // demonstrates that the settled target is still at its receipt ceiling.
+    let mut fresh = last.clone();
+    fresh.id = CommandId::new(ClientId::new([135; 16])?, 1)?;
+    let refused = target
+        .command(&add, b"0".to_vec(), fresh)
+        .await
+        .err()
+        .context("target released a client identity during recovery")?;
+    ensure!(refused.cause.refusal() == Some(&CommandFailure::Overloaded));
+
+    // Retirement replaces the unfinished receipt in place. Its settlement
+    // slot is available after the child becomes terminal, exactly once.
     let mut next = last;
+    next.id = CommandId::new(next.id.client, next.id.sequence() + 1)?;
+    let refill = target.command(&add, b"0".to_vec(), next.clone()).await?;
+    ensure!(serde_json::from_slice::<serde_json::Value>(&refill.result)?["value"] == json!(1));
     next.id = CommandId::new(next.id.client, next.id.sequence() + 1)?;
     let refused = target
         .command(&add, b"1000".to_vec(), next)

@@ -69,6 +69,7 @@ pub struct Fixture {
     pub payloads: Option<CellGroupPayloadLimits>,
     pub blob_bucket: Option<Bucket>,
     pub image_bytes: u64,
+    pub max_cell_image_bytes: Option<u64>,
     /// Logical admission only; physical attestations and engine/image limits stay unchanged.
     pub logical_byte_capacity: Option<u64>,
     /// Declared fixture labels only; these do not prove independent hosts.
@@ -261,6 +262,7 @@ impl Fixture {
             payloads: None,
             blob_bucket: None,
             image_bytes: 256 * 1024 * 1024,
+            max_cell_image_bytes: None,
             logical_byte_capacity: None,
             placement_domains: None,
             spec,
@@ -374,7 +376,7 @@ impl Fixture {
         // restore the oversized image profile to qualify its capacity refusal.
         host.images.max_bytes = self.image_bytes;
         // Snapshot/current/private/apply/incoming ownership admits eight copies.
-        host.execution.max_image_bytes = self.image_bytes / 8;
+        host.execution.max_image_bytes = self.max_cell_image_bytes.unwrap_or(self.image_bytes / 8);
         host.execution.max_pending_transactions = self.max_pending_transactions;
         host.execution.max_client_identities = self.max_client_identities;
         if let Some(limit) = self.max_retained_receipts {

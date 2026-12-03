@@ -83,6 +83,7 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         payloads: f.payloads,
         blob_bucket: f.blob_bucket.clone(),
         image_bytes: f.image_bytes,
+        max_cell_image_bytes: f.max_cell_image_bytes,
         logical_byte_capacity: f.logical_byte_capacity,
         placement_domains: f.placement_domains.clone(),
         spec,

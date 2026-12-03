@@ -73,6 +73,13 @@ JavaScript and 592 Python cells.
    `Interrupted` outcome and retains its committed changes. WAL capture
    ceilings and independent owner-loss evidence remain due. Cellar and the admin
    crate passed a metadata check on the retirement change at `233b61cdb`.
+   The hosted RustFS receipt and client capacity tests passed at both minima
+   after the oracle checked reuse of the one released settlement slot. The
+   routed full-image tests also passed at both minima. Each child used all
+   128 KiB, committed one checkpoint and attempted a valid 32 KiB result.
+   After retained restart, public receipts proved the original parent and
+   exact one-checkpoint child interruption. The committed counter and image
+   size both survived. Independent voter loss still needs coverage.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -102,8 +109,8 @@ JavaScript and 592 Python cells.
    clock step within 5,500 ms. It keeps separate before/after samples and
    checks each concurrent public read against its own original expiry. The
    original receipt replay and request deadlines still apply. Retained
-   timing shows serial peer confirmations consumed 2,051 ms. Quorum and S3
-   reruns with the corrected fixture are queued behind the port campaign.
+   timing shows serial peer confirmations consumed 2,051 ms. The corrected
+   Quorum and S3 reruns share the port build's `cellar-container` dependency.
    Bookmarks, sessions, TTL and large values still need physical coverage.
    A retained real RustFS EventStream activation trace reached native work
    and captured the exact active catalog at index 5 before the caller
@@ -129,10 +136,10 @@ JavaScript and 592 Python cells.
    term change. The driver now stages only the voter executable for these
    probes. The voter and controller images share one Rust build and retain
    their independent image identities, committed source manifests and
-   executable checksums. All 155 focused port, coverage and runner tests
-   pass. Sixteen independent port diagnostics are queued for the serial
-   Docker lab at `86fc7ebed`, starting with materialized Quorum. The driver
-   now supports both image forms and durability minima, verifies the profile
+   executable checksums. The first pinned Linux port build at `86fc7ebed`
+   failed at `cellar-container` with Rust `E0275` before any voter could
+   start. The sixteen physical diagnostics start with materialized Quorum.
+   The driver supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
    The outbound probe has dedicated image targets for the Linux egress helper
    and curl scaffold. The probe configures the remote controller and checks
@@ -231,7 +238,7 @@ JavaScript and 592 Python cells.
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
 checkpoint and compact receipt layout at `8a191b48b`. The native binding and
-unmanaged replacement runtime results remain pending.
+unmanaged replacement runtime evidence is recorded above.
 
 CG-15 owns combined fault and load qualification. CG-16 owns the public
 default switch after CG-17 qualification.
