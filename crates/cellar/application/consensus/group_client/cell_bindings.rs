@@ -167,6 +167,26 @@ impl Host for BindingHost {
         Ok(route)
     }
 
+    fn queue_redrive_route(
+        &self,
+        source: &CellHistory,
+        configuration: [u8; 32],
+        scope: &str,
+    ) -> anyhow::Result<Route> {
+        let owner = self.owner()?;
+        owner
+            .handle
+            .core
+            .host
+            .queue_redrive_route(source, configuration, scope, &owner.handle.core.log)
+            .map_err(|error| match error.refusal() {
+                Some(super::super::CommandFailure::UnsupportedCapability) => {
+                    super::super::CommandFailure::UnsupportedCapability.into()
+                }
+                _ => error.into(),
+            })
+    }
+
     fn read_route(
         &self,
         source: &CellHistory,

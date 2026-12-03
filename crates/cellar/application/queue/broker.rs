@@ -644,21 +644,22 @@ impl Broker {
         let mut delivered = 0;
         for (target, rows) in groups {
             let scope = crate::engine_api::queue_cell_scope(&target);
-            let input_limit = self
-                .storage
-                .is_raft()
-                .then(|| {
-                    super::super::cell_bindings::rpc_argument_limit(
-                        &scope,
-                        Some(&target),
-                        transfer::ACCEPT,
-                    )
-                })
-                .transpose()?;
+            let shared = self.storage.is_raft();
             let mut remaining = rows.as_slice();
             while !remaining.is_empty() {
-                let (count, args) = if let Some(limit) = input_limit {
-                    match transfer::fit_batch(remaining, &self.queue, limit)? {
+                let redrive = shared && text(remaining[0], "transfer_kind")? == "redrive";
+                let (count, args) = if shared {
+                    // Authorization differs by kind. Keep the selected order
+                    // even when one destination has both kinds of work.
+                    let kind = remaining[0].get("transfer_kind");
+                    let end = remaining
+                        .iter()
+                        .position(|row| row.get("transfer_kind") != kind)
+                        .unwrap_or(remaining.len());
+                    let limit = super::super::cell_bindings::queue_transfer_argument_limit(
+                        &scope, &target, redrive,
+                    )?;
+                    match transfer::fit_batch(&remaining[..end], &self.queue, limit)? {
                         Some((count, args)) => (count, Some(args)),
                         // Keep an unsendable row eligible at the next retry
                         // window so it does not block other pending transfers.
@@ -672,7 +673,7 @@ impl Broker {
                 };
                 let (selected, rest) = remaining.split_at(count);
                 remaining = rest;
-                let claimed = if input_limit.is_some() {
+                let claimed = if shared {
                     let dispatch = crate::storage::capture_raft_dispatch()?.ok_or(
                         crate::application::consensus::CommandFailure::UnsupportedCapability,
                     )?;
@@ -704,14 +705,19 @@ impl Broker {
                     // batch is dispatched. Send just the rows still claimed.
                     args = transfer::encode_batch(&claimed, &self.queue)?;
                 }
-                let result = context
-                    .rpc_cell(
-                        scope.clone(),
-                        Some(target.clone()),
-                        transfer::ACCEPT.into(),
-                        args,
-                    )
-                    .await?;
+                let result = if redrive {
+                    super::super::cell_bindings::queue_redrive(context, target.clone(), args)
+                        .await?
+                } else {
+                    context
+                        .rpc_cell(
+                            scope.clone(),
+                            Some(target.clone()),
+                            transfer::ACCEPT.into(),
+                            args,
+                        )
+                        .await?
+                };
                 decode_rpc_result(&result)?;
                 super::transfers::delivered(&self.storage, &claimed)?;
                 delivered += claimed.len();

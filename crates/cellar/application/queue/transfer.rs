@@ -10,7 +10,7 @@ use cellar_native::clone::{StructuredValue, Value};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-pub(super) const ACCEPT: &str = "__queueDlqAcceptBatch";
+pub(super) use super::ACCEPT_TRANSFER as ACCEPT;
 
 pub(super) fn encode_batch(rows: &[&SqlRow], source: &str) -> Result<RpcData> {
     let transfers = rows

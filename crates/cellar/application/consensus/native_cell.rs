@@ -116,6 +116,7 @@ pub(super) struct CellRpcFactory {
     event_scopes: std::collections::BTreeSet<String>,
     queue_owners: std::collections::BTreeSet<String>,
     queue_dead_letters: std::collections::BTreeSet<String>,
+    queue_dead_letter_targets: std::collections::BTreeMap<String, String>,
     event_source: Option<Arc<crate::application::storage::EventSourceConfiguration>>,
     configure: Arc<ConfigureCellFactory>,
 }
@@ -182,6 +183,12 @@ impl CellRpcFactory {
         } else {
             None
         }
+    }
+
+    pub(super) fn queue_redrives_from(&self, queue: &str, dead_letter: &str) -> bool {
+        self.queue_dead_letter_targets
+            .get(queue)
+            .is_some_and(|target| target == dead_letter)
     }
 
     pub(super) fn accepts(&self, activation: &CellRpcActivation) -> bool {
@@ -484,12 +491,19 @@ impl NativeCellFactory {
                 .map(|b| crate::engine_api::queue_cell_scope(&b.queue))
                 .collect()
         };
-        let queue_dead_letters = options
+        let queue_dead_letter_targets: std::collections::BTreeMap<_, _> = options
             .queue_consumers
             .iter()
-            .filter_map(|b| b.dead_letter_queue.as_deref())
-            .map(crate::engine_api::queue_cell_scope)
+            .filter_map(|consumer| {
+                consumer.dead_letter_queue.as_deref().map(|dead_letter| {
+                    (
+                        crate::engine_api::queue_cell_scope(&consumer.queue),
+                        crate::engine_api::queue_cell_scope(dead_letter),
+                    )
+                })
+            })
             .collect();
+        let queue_dead_letters = queue_dead_letter_targets.values().cloned().collect();
         let sql_scopes = options
             .sql_bindings
             .iter()
@@ -544,6 +558,7 @@ impl NativeCellFactory {
             queue_scopes,
             queue_owners,
             queue_dead_letters,
+            queue_dead_letter_targets,
             event_source,
             configure: Arc::new(move |config, callbacks| {
                 Self::bind_configuration(

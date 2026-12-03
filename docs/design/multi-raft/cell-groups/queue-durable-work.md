@@ -177,6 +177,11 @@ candidate that expires between selection and claim is left for the sweep. The
 source schedules that sweep at the retention deadline even if an existing
 transfer claim would otherwise wake later for retry.
 
+The broker can redrive across deployments when the destination queue's
+registered consumer declares the owning source queue as its DLQ. Both queues
+resolve through their existing namespace ownership. This broker path carries
+the same transfer identity and destination durability proof.
+
 When finite Queue retention is configured, the destination's scheduled sweep
 also expires transfer receipts. Purge leaves live receipts in place through
 their configured horizon. Once the receipt has been swept, an authenticated

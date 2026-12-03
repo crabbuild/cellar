@@ -858,13 +858,19 @@ and repeat both RustFS startup paths within their original deadlines.
    profiles passed on SDK, Native HTTP and Axum. Their attempt manifests have
    SHA-256 `603984762904701bc308d995eb8e420e6cd050fa123e969c128f124db0c069ca`
    and `f6773102c3eba677b4a026982ba8a0df5da3388161bc98f846263827407d9509`.
-   The managed extent/S3 retry profile passed with 92 ledger records and
-   three groups across the same paths. It includes the SDK callback-owner
-   kill, lease expiry and recovery of the original batch members. Its
-   attempt manifest has SHA-256
-   `cd78f17921f8c6499a13cb2669cb8ad52c470aa270674796542683cd235edfd7`.
+   The managed extent/S3 and materialized/Quorum retry profiles each passed
+   with 92 ledger records and three groups across the same paths. They include
+   the SDK callback-owner kill, lease expiry and recovery of the original
+   batch members. The attempt manifests have SHA-256
+   `cd78f17921f8c6499a13cb2669cb8ad52c470aa270674796542683cd235edfd7`
+   and `8e348a0c154a4f29a9a8ac94acd6d8abfd60dd47f4f7bc15fde15373cff64f57`.
    The in-memory `547c47c83` public redrive test reached the operator but
    returned HTTP 503 after `UnsupportedCapability` during target dispatch.
+   All three retained images still held the ten original DLQ messages. The
+   storage deployment had only the DLQ's ordinary binding. The broker now
+   resolves cross-deployment redrive through the destination consumer's
+   declared DLQ edge and the selected owners of both queues. Rerun public
+   redrive under the original limit and verify each original message ID.
 2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
    At `d6d1b1664`, the standalone Ack drill passed three of four in-memory
    Quorum profiles. Materialized live transfer failed during initial catalog

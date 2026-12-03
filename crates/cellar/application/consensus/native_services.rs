@@ -139,7 +139,7 @@ pub(in crate::application) fn queue_service(
     for method in [
         "__queueSend",
         "__queueMetrics",
-        "__queueDlqAcceptBatch",
+        crate::application::queue::ACCEPT_TRANSFER,
         crate::application::queue::OPERATOR,
     ] {
         let mut hash = Sha256::new();

@@ -1540,6 +1540,14 @@ impl RaftClass {
             .and_then(|factory| factory.queue_ownership(scope))
     }
 
+    pub(crate) fn queue_redrives_from(&self, queue: &str, dead_letter: &str) -> bool {
+        self.name == crate::deploy::QUEUE_CLASS
+            && self
+                .cell_factory
+                .as_ref()
+                .is_some_and(|factory| factory.queue_redrives_from(queue, dead_letter))
+    }
+
     pub(crate) fn allows_cell_binding(&self, scope: &str) -> bool {
         self.cell_factory
             .as_ref()
