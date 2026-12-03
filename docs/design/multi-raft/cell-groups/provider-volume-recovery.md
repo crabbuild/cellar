@@ -32,16 +32,41 @@ profile cause checkpoint creation to refuse. Bound the count and total bytes
 before publishing the manifest. Restoring a name validates its path and
 parent type relative to the new volume.
 
-The first profile captures directories and regular files with normalized
-relative names. It refuses links, special files and nested mounts. Reserve
-provider-owned paths such as `/workspace/.cellar-egress-ca.pem` at admission.
+The first profile captures directories and regular files. Each name is a
+nonempty UTF-8 sequence of relative path components. Reject empty, `.` and
+`..` components, embedded NULs, duplicate paths and children without a
+declared directory parent. Preserve name bytes and sort entries by those
+bytes. Refuse links, special files and nested mounts. Retain ordinary permission bits and
+modification times. The admitted provider sets ownership on the fresh mount
+and refuses snapshots requiring set-user-ID, set-group-ID or sticky bits.
+Reserve provider-owned paths such as `/workspace/.cellar-egress-ca.pem` at admission.
 Exclude them from capture and recreate them from the replacement provider's
-configuration after restore. Application file permissions and modification
-times belong to the manifest. Admission binds the limits for entries, name
+configuration after restore. Admission binds the limits for entries, name
 length and depth, chunk size, manifest bytes and total bytes into the mounted
 profile. Capture and restore enforce that same profile. A restore opens files
 and directories relative to the fresh mount and refuses a path whose verified
 parent or type changes before installation.
+
+### Operator requests and outcomes
+
+The checkpoint request names the original operation ID, exact cell history,
+binding name, generation and volume identity. Its authority is a current
+operator grant for that binding and a verified claim at the namespace minimum.
+The controller checks the grant and the claim. The provider verifies the
+binding and physical identity against its journal. The caller can inspect
+the same operation through a successor claim. A completed receipt identifies
+the volume manifest and the exact cell archive cut. It remains valid across
+term changes. A retained provider volume continues to support ordinary
+operations under its binding claim, with the durability of that provider's
+retained disk.
+
+The restore request names the original restore operation ID, the selected
+archive cut and manifest from the checkpoint receipt, the old binding and
+the destination history and binding. It carries independent authority to
+permanently fence the old deployment. The controller records that authority's
+verified outcome before creating its destination mount. A completed receipt
+identifies the installed volume and its destination binding proof. A response
+lost at either boundary is reconciled by the respective original operation ID.
 
 ## Capturing a cut
 
