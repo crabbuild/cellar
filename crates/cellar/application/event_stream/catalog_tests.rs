@@ -126,3 +126,134 @@ fn duplicate_and_stale_catalog_completions_preserve_accepted_metadata() -> Resul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn recreated_name_preserves_terminal_catalog_identity() -> Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let first = Definition {
+                resource: Resource {
+                    tenant: "team".into(),
+                    application: "app".into(),
+                    id: "f".repeat(32),
+                    name: "events".into(),
+                    family: "changed".into(),
+                },
+                revision: 1,
+                retention: super::super::Retention::Bounded,
+                max_bytes: 4096,
+                max_records: 10,
+                max_age_ms: 1000,
+                grants: vec![super::super::Grant {
+                    id: "owner".into(),
+                    principal: "app".into(),
+                    publish: true,
+                    read: true,
+                    subscriptions: Vec::new(),
+                    administer: true,
+                }],
+                subscriptions: Vec::new(),
+            };
+            let mut replacement = first.clone();
+            replacement.resource.id = "1".repeat(32);
+            let first_caller = Authority::deployment("app", &first)?;
+            let caller = Authority::deployment("app", &replacement)?;
+            let first_operation = super::super::raft::operation("app", &first)?;
+            let create = super::super::raft::operation("app", &replacement)?;
+            let retire = "a".repeat(32);
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("catalog.sqlite");
+            let inputs = crate::storage::CommandInputs {
+                now_unix_millis: 1234,
+                random: [9; 32],
+            };
+            let mut database = crate::storage::CommandDatabase::open(&path, None, 4 << 20)?;
+            let terminal = database.transaction(inputs, |tx| {
+                let db = tx.storage()?;
+                provision_storage(&db, &first_caller, &first, &first_operation, 1234)?;
+                db.system_sql(
+                    ACCEPT_CONFIGURATION,
+                    &[first.resource.id.clone().into(), first_operation.clone().into()],
+                )?;
+                finish_receipt(&db, &first.resource.id, &first_operation, None)?;
+                db.system_sql(
+                    "UPDATE __sys_event_catalog SET lifecycle='retiring',operation=? WHERE id=?",
+                    &[retire.clone().into(), first.resource.id.clone().into()],
+                )?;
+                insert_receipt(&db, &first_caller, &retire, "retire", "retirement-digest")?;
+                let before = db.system_sql_read("SELECT * FROM __sys_event_catalog_receipts", &[])?;
+                let refused = provision_storage(&db, &caller, &replacement, &create, 1234)
+                    .expect_err("retiring incarnation must hold its name");
+                assert_eq!(
+                    refused.downcast_ref::<super::super::DeliveryError>().unwrap().code,
+                    ErrorCode::ConfigConflict
+                );
+                assert_eq!(
+                    db.system_sql_read("SELECT * FROM __sys_event_catalog_receipts", &[])?,
+                    before
+                );
+                db.system_sql(
+                    "UPDATE __sys_event_catalog SET lifecycle='deleted' WHERE id=?",
+                    &[first.resource.id.clone().into()],
+                )?;
+                finish_receipt(
+                    &db,
+                    &first.resource.id,
+                    &retire,
+                    Some(&json!({"operator":null,"affected":null,"records":"0","bytes":"0"})),
+                )?;
+                operation_result(&db, &first.resource.id, &retire)
+            })?;
+            assert_eq!(terminal["state"], "deleted");
+            drop(database);
+
+            let mut database = crate::storage::CommandDatabase::open(&path, None, 4 << 20)?;
+            database.transaction(inputs, |tx| {
+                let db = tx.storage()?;
+                provision_storage(&db, &caller, &replacement, &create, 1234)?;
+                let mut binding = super::super::BindingConfig::from(super::super::Binding {
+                    environment: "EVENTS".into(),
+                    resource: replacement.resource.clone(),
+                    principal: "app".into(),
+                    grant: "owner".into(),
+                    publish: true,
+                    read: true,
+                    subscriptions: Vec::new(),
+                    administer: true,
+                });
+                binding.resource.id = None;
+                let name = super::super::name_resolution::NameAuthority::new(&binding)?;
+                let scope = super::super::catalog_scope(&replacement.resource)?;
+                let request = json!({
+                    "declaration":base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&binding)?)
+                });
+                let resolve = || {
+                    super::super::name_resolution::resolve_read(&db, &scope, &name, &request)
+                };
+                let error = resolve().expect_err("pending replacement cannot resolve");
+                assert_eq!(
+                    error.downcast_ref::<super::super::DeliveryError>().unwrap().code,
+                    ErrorCode::Unavailable
+                );
+                db.system_sql(
+                    ACCEPT_CONFIGURATION,
+                    &[replacement.resource.id.clone().into(), create.clone().into()],
+                )?;
+                finish_receipt(&db, &replacement.resource.id, &create, None)?;
+                assert_eq!(resolve()?["resource"]["id"], replacement.resource.id);
+                let retired = configuration_resource(&db, &first.resource)?
+                    .expect("exact retired catalog row");
+                assert_eq!(store::text(&retired, "lifecycle")?, "deleted");
+                assert_eq!(store::text(&retired, "id")?, first.resource.id);
+                provision_storage(&db, &first_caller, &first, &first_operation, 1234)?;
+                assert_eq!(operation_result(&db, &first.resource.id, &retire)?, terminal);
+                assert_eq!(resolve()?["resource"]["id"], replacement.resource.id);
+                Ok::<_, anyhow::Error>(())
+            })?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}

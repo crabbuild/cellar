@@ -34,7 +34,7 @@ import tempfile
 import time
 
 import primitive_coverage as coverage
-from primitive_docker import Colima, Docker, allocate_guest_run, preflight, stage_image
+from primitive_docker import Colima, Docker, allocate_guest_run, preflight, read_v8_package, stage_image
 from primitive_lab import Development, RunnerError, redact, require, write_json
 
 ROOT = coverage.ROOT
@@ -42,11 +42,15 @@ ROOT = coverage.ROOT
 TEST = "native_cell_groups_primitives"
 KV_PUBLIC_PROBE = "primitive_kv_public_binding_probe"
 NODE_STORAGE_PROBE = "primitive_node_storage_probe"
+V8_STORAGE_PROBE = "primitive_v8_storage_probe"
+STORAGE_PROBES = {"Node": NODE_STORAGE_PROBE, "V8": V8_STORAGE_PROBE}
+STORAGE_OPTIONS = {"node-storage": "Node", "v8-storage": "V8"}
 SQL_MINORITY_PROBE = "primitive_sql_leader_minority_probe"
 SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
     KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
-    NODE_STORAGE_PROBE: "Node storage checked writes, independent cells and original results across voters",
+    **{case: f"{runtime} storage checked writes, independent cells and original results across voters"
+       for runtime, case in STORAGE_PROBES.items()},
     SQL_MINORITY_PROBE: "SQL probe observed minority refusal on all paths and recovered the original state after catch-up",
     SQL_REPLACEMENT_PROBE: "managed SQL replacement preserved both groups and their original state",
 }
@@ -175,14 +179,14 @@ def kv_probe(execution):
     return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
 
 
-def node_storage_probe(execution):
+def storage_probe(execution, runtime="Node"):
     deployment = execution["deployment"]
     require(execution["entry"] == coverage.NODE_STORAGE_ENTRY and execution["scenario"] == "retry"
             and deployment["feature"] == "javascript" and deployment["namespace"] == "unmanaged"
             and deployment["image"] == "materialized" and deployment["minimum"] == "quorum"
             and deployment["occupancy"] == 1,
-            "The Node storage probe needs the unmanaged materialized Quorum storage retry deployment")
-    return {**execution, "case": NODE_STORAGE_PROBE, "diagnostic": True}
+            f"The {runtime} storage probe needs the unmanaged materialized Quorum storage retry deployment")
+    return {**execution, "case": STORAGE_PROBES[runtime], "diagnostic": True}
 
 
 def sql_probe(execution, replace):
@@ -304,12 +308,18 @@ def stage_guest(report, repository=ROOT):
         package = node_storage_from_revision(repository, revision)
     except (coverage.CoverageError, KeyError, tarfile.TarError) as error:
         raise RunnerError(str(error)) from error
+    return stage_guest_package(report, revision, package)
+
+
+def stage_guest_package(report, revision, package, *, runtime="node", provenance=None):
     directory = report / "binaries/javascript"
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / "application.tar"
-    manifest = {"id": "javascript-node-storage-application", "role": "application", "feature": "javascript",
+    manifest = {"id": f"javascript-{runtime}-storage-application", "role": "application", "feature": "javascript",
                 "source_revision": revision,
                 "artifact": {"path": str(target.relative_to(report)), "sha256": coverage.sha(package)}}
+    if provenance is not None:
+        manifest["build"] = provenance
     record = directory / "application.json"
     encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     if record.exists():
@@ -317,6 +327,15 @@ def stage_guest(report, repository=ROOT):
     write_guest_artifact(target, package)
     write_guest_artifact(record, encoded)
     return manifest
+
+
+def stage_v8_guest(lab, image, report, revision, manifest):
+    package = coverage.pack_storage(read_v8_package(lab, image), coverage.V8_STORAGE_FILES, "V8")
+    coverage.verify_v8_storage(package, manifest)
+    provenance = {"image": image, "source_inputs_sha256": coverage.source_digest([
+        {"path": path, "sha256": digest} for path, digest in manifest.items()
+    ])}
+    return stage_guest_package(report, revision, package, runtime="v8", provenance=provenance)
 
 
 def record_attempt(report, attempt):
@@ -363,7 +382,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
                                  slot_records, rustfs)
         feature = planned["deployment"]["feature"]
         argv = [f"binaries/{feature}/test", planned["case"]]
-        if planned["case"] == NODE_STORAGE_PROBE:
+        if planned["case"] in STORAGE_PROBES.values():
             argv.extend(slot["endpoints"]["public"] for slot in slot_records)
         else:
             argv.extend(("--exact", "--test-threads=1", "--nocapture"))
@@ -386,10 +405,10 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         if diagnostic:
             try:
                 output = (directory / "output.log").read_text()
-                if planned["case"] == NODE_STORAGE_PROBE:
-                    require(output.splitlines() == [NODE_STORAGE_PROBE], "The Node driver did not complete its exact probe")
+                if planned["case"] in STORAGE_PROBES.values():
+                    require(output.splitlines() == [planned["case"]], "The storage driver did not complete its exact probe")
                     require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
-                            "The Node probe's voters did not exit cleanly")
+                            "The storage probe's voters did not exit cleanly")
                 else:
                     coverage.exact_test(output, planned["case"], None)
                 require(PROBE_COMPLETION[planned["case"]] in (directory / "stderr.log").read_text().splitlines(),
@@ -487,7 +506,7 @@ def main():
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
-    parser.add_argument("--probe", choices=("kv-public-binding", "node-storage", "sql-minority", "sql-managed-replacement"),
+    parser.add_argument("--probe", choices=("kv-public-binding", *STORAGE_OPTIONS, "sql-minority", "sql-managed-replacement"),
                         help="run: diagnose one selected execution without recording acceptance evidence")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
@@ -530,17 +549,19 @@ def main():
             executions = [execution for execution in executions if execution["name"] in args.only]
             require(len(executions) == len(set(args.only)), "Unknown planned execution name")
         require(executions, "No planned execution selected")
+        runtime = STORAGE_OPTIONS.get(args.probe)
         if args.probe is not None:
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
                 executions = [kv_probe(executions[0])]
-            elif args.probe == "node-storage":
-                require(args.platform == "docker", "The Node storage probe requires Docker")
-                executions = [node_storage_probe(executions[0])]
+            elif runtime is not None:
+                require(args.platform == "docker", f"The {runtime} storage probe requires Docker")
+                executions = [storage_probe(executions[0], runtime)]
             else:
                 require(args.platform == "docker", "The SQL leader probes require the Docker platform")
                 executions = [sql_probe(executions[0], replace=args.probe == "sql-managed-replacement")]
-        feature = "javascript" if args.probe == "node-storage" else "native"
+        feature = "javascript" if runtime is not None else "native"
+        runtime = runtime or "Node"
         unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {feature})
         require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
         report.mkdir(parents=True, exist_ok=True)
@@ -553,22 +574,27 @@ def main():
             guest = allocate_guest_run(lab)
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
             manifest = source_manifest(revision=revision)
-            digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature)
+            digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature,
+                                runtime=runtime)
             package_files, application = None, None
             if feature == "javascript":
-                guest_manifest = stage_guest(report)
+                if runtime == "V8":
+                    guest_manifest = stage_v8_guest(lab, args.image, report, revision, manifest)
+                else:
+                    guest_manifest = stage_guest(report)
                 require(guest_manifest["source_revision"] == revision, "The staged package comes from another revision")
                 application = guest_manifest["artifact"]["sha256"]
                 data = coverage.Artifacts(report).bytes(guest_manifest["artifact"])
-                package_files = coverage.verify_node_storage(data, manifest)
+                verify = coverage.verify_v8_storage if runtime == "V8" else coverage.verify_node_storage
+                package_files = verify(data, manifest)
             binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
-                                   feature=feature, application=application)
+                                   feature=feature, application=application, runtime=runtime)
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
                 deployment = voter_deployment(planned)
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
-                              deployment, ident, args.voter_log, package_files=package_files)
+                              deployment, ident, args.voter_log, package_files=package_files, runtime=runtime)
         else:
             require(None not in (args.voter, args.cli, args.test),
                     "the development platform needs --voter, --cli and --test")

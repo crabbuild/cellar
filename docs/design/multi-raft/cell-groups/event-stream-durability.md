@@ -142,7 +142,12 @@ The compiled definitions also contribute to the reserved broker and catalog
 initializer digests. Replacing a retired resource's ID changes that namespace
 contract at startup. Same-name recreation over a retained catalog still needs a
 compatible provisioning transition that keeps its retired-resource receipts and
-preserves the previous generation's pin.
+preserves the previous generation's pin. Within the catalog, compiled
+provisioning and explicit configuration share the live-name and history caps.
+An incarnation keeps its name through terminal cleanup. A configuration by
+exact ID continues to address its original catalog row, including after the
+name resolves to an active replacement. Name resolution adopts a replacement
+only after its catalog state becomes active.
 
 Embedded shared-event nodes return a control-capable handle with public ingress
 closed. After installing Raft and provisioning the declared stream/catalog groups,

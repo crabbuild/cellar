@@ -31,6 +31,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "cell_group_docker_port_controller.rs"]
+mod port_controller;
 #[path = "cell_group_docker_ports.rs"]
 pub(super) mod ports;
 
@@ -117,39 +119,46 @@ impl Observed {
         let Some(id) = &claim.checkpoint().record.resource_id else {
             return Ok(Vec::new());
         };
-        let reply = cellar::docker::Docker::new(self.socket.clone())
-            .call_bounded("GET", &format!("/containers/{id}/top"), None, 1024 * 1024)
-            .await?;
-        if matches!(reply.status.as_u16(), 404 | 409) {
-            return Ok(Vec::new());
-        }
-        ensure!(reply.status.is_success(), "Docker top refused");
-        let top = reply.json()?;
-        let titles = top["Titles"]
-            .as_array()
-            .context("Docker top lacks titles")?;
-        let command = titles
-            .iter()
-            .position(|title| title == "CMD")
-            .context("Docker top lacks CMD")?;
-        let pid = titles
-            .iter()
-            .position(|title| title == "PID")
-            .context("Docker top lacks PID")?;
-        let mut processes: Vec<_> = top["Processes"]
-            .as_array()
-            .context("Docker top lacks processes")?
-            .iter()
-            .filter_map(|process| {
-                let command = process[command].as_str()?;
-                let pid = process[pid].as_str()?;
-                (command.contains(HEARTBEAT) || command.contains("nc -lk -p 8080"))
-                    .then(|| (pid.to_owned(), command.to_owned()))
-            })
-            .collect();
-        processes.sort_unstable();
-        Ok(processes)
+        application_processes(&self.socket, id).await
     }
+}
+
+async fn application_processes(
+    socket: &std::path::Path,
+    id: &str,
+) -> Result<Vec<(String, String)>> {
+    let reply = cellar::docker::Docker::new(socket.to_path_buf())
+        .call_bounded("GET", &format!("/containers/{id}/top"), None, 1024 * 1024)
+        .await?;
+    if matches!(reply.status.as_u16(), 404 | 409) {
+        return Ok(Vec::new());
+    }
+    ensure!(reply.status.is_success(), "Docker top refused");
+    let top = reply.json()?;
+    let titles = top["Titles"]
+        .as_array()
+        .context("Docker top lacks titles")?;
+    let command = titles
+        .iter()
+        .position(|title| title == "CMD")
+        .context("Docker top lacks CMD")?;
+    let pid = titles
+        .iter()
+        .position(|title| title == "PID")
+        .context("Docker top lacks PID")?;
+    let mut processes: Vec<_> = top["Processes"]
+        .as_array()
+        .context("Docker top lacks processes")?
+        .iter()
+        .filter_map(|process| {
+            let command = process[command].as_str()?;
+            let pid = process[pid].as_str()?;
+            (command.contains(HEARTBEAT) || command.contains("nc -lk -p 8080"))
+                .then(|| (pid.to_owned(), command.to_owned()))
+        })
+        .collect();
+    processes.sort_unstable();
+    Ok(processes)
 }
 
 impl ExecutionControllerBackend for Observed {
@@ -275,33 +284,35 @@ struct Profile {
     policy: DockerOptions,
 }
 
+fn docker_policy(root: &std::path::Path) -> Result<DockerOptions> {
+    let owner = hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
+    Ok(DockerOptions {
+        directory: root.join("backend"),
+        socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
+        image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,
+        binding: "DOCKER".into(),
+        owner,
+        memory_bytes: 128 * 1024 * 1024,
+        nano_cpus: 250_000_000,
+        pids: 64,
+        max_resources: 8,
+        max_operations: 256,
+        max_inflight: 8,
+        max_sessions: 4,
+        max_body_bytes: 4096,
+        max_operation_ms: CALLBACK_MS + 2000,
+        outbound: None,
+    })
+}
+
 impl Profile {
     async fn create() -> Result<Self> {
-        let socket = PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?);
-        let image = std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?;
         let root = tempfile::tempdir()?.keep();
         eprintln!(
             "retained Docker exec-session backend and controller: {}",
             root.display()
         );
-        let owner = hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
-        let policy = DockerOptions {
-            directory: root.join("backend"),
-            socket: socket.clone(),
-            image,
-            binding: "DOCKER".into(),
-            owner,
-            memory_bytes: 128 * 1024 * 1024,
-            nano_cpus: 250_000_000,
-            pids: 64,
-            max_resources: 8,
-            max_operations: 256,
-            max_inflight: 8,
-            max_sessions: 4,
-            max_body_bytes: 4096,
-            max_operation_ms: CALLBACK_MS + 2000,
-            outbound: None,
-        };
+        let policy = docker_policy(&root)?;
         let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
         let backend = DockerBackend::create(
             domain.clone(),
@@ -311,7 +322,7 @@ impl Profile {
         .await?;
         let observed = Arc::new(Observed {
             backend: backend.clone(),
-            socket,
+            socket: policy.socket.clone(),
             openings: Mutex::new(Vec::new()),
             sessions: AtomicUsize::new(0),
             lose: Mutex::new(None),

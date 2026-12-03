@@ -3,11 +3,16 @@
 
 set -eu
 
-case_name=primitive_node_storage_probe
-if [ "$#" -ne 4 ] || [ "$1" != "$case_name" ]; then
-    echo "Select the exact Node storage probe and provide its three public voter endpoints" >&2
+if [ "$#" -ne 4 ]; then
+    echo "Select an exact guest storage probe and provide its three public voter endpoints" >&2
     exit 2
 fi
+case_name=$1
+case "$case_name" in
+    primitive_node_storage_probe) runtime=Node ;;
+    primitive_v8_storage_probe) runtime=V8 ;;
+    *) echo "Unknown guest storage probe" >&2; exit 2 ;;
+esac
 shift
 
 expect() {
@@ -38,5 +43,5 @@ write "$2/cells/one" 200 '{"count":2,"writes":1}' '{"id":"original","delta":2}'
 write "$3/cells/one" 409 '{"error":"operation identity conflict"}' '{"id":"original","delta":3}'
 expect "$1/cells/one" 200 '{"count":6,"writes":2}'
 expect "$3/cells/two" 200 '{"count":5,"writes":1}'
-echo 'Node storage checked writes, independent cells and original results across voters' >&2
+echo "$runtime storage checked writes, independent cells and original results across voters" >&2
 printf '%s\n' "$case_name"

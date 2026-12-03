@@ -3,7 +3,7 @@
 use super::{
     authority::{Action, Authority},
     config::{Definition, Grant, Retention, Start},
-    error::{error, ErrorCode},
+    error::{error, DeliveryError, ErrorCode},
     Envelope,
 };
 use crate::application::storage::{SqlRow, SqlValue};
@@ -510,7 +510,7 @@ pub(crate) fn sweep(
     now: i64,
     incoming_rows: i64,
     incoming_bytes: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let row = db
         .system_sql("SELECT * FROM __sys_stream WHERE singleton=1", &[])?
         .remove(0);
@@ -558,7 +558,7 @@ pub(crate) fn sweep(
         db.system_sql("UPDATE __sys_stream_subscriptions SET state='expired' WHERE state NOT IN ('deleted','expired') AND checkpoint+1<? AND required=0",
             &[(last+1).into()])?;
     }
-    Ok(())
+    Ok(last.is_some())
 }
 
 pub(crate) fn schedule(db: &Storage, definition: &Definition) -> Result<()> {
@@ -702,8 +702,33 @@ pub(crate) fn append(context: &Context, body: &Value) -> Result<Value> {
             "event cannot fit stream capacity",
         ));
     }
-    let now = clock(&db)?;
-    let (reply, skipped, ages) = db.tx(|tx| {
+    let (reply, skipped, ages) = append_records(&db, &definition, &caller, lane, &decoded, limits)?;
+    metrics.increment(
+        crate::event_metrics::Counter::DeduplicatedRecords,
+        skipped as u64,
+    );
+    metrics.increment(
+        crate::event_metrics::Counter::AppendedRecords,
+        ages.len() as u64,
+    );
+    for age in ages {
+        metrics.observe(crate::event_metrics::Histogram::SourceToAppend, age);
+    }
+    Ok(reply)
+}
+
+fn append_records(
+    db: &Storage,
+    definition: &Definition,
+    caller: &Authority,
+    lane: &str,
+    decoded: &[(Envelope, Vec<u8>)],
+    limits: cellar_logic::event_stream::Limits,
+) -> Result<(Value, usize, Vec<u64>)> {
+    let now = clock(db)?;
+    // Capacity refusal is an application reply. A bounded sweep that made
+    // progress must survive it, while SQL and authority errors roll back.
+    let result = db.tx(|tx| {
         let producers=tx.system_sql("SELECT * FROM __sys_stream_producers WHERE lane=?",&[lane.into()])?;
         let high=producers.first().map(|producer|number(producer,"accepted_through")).transpose()?.unwrap_or(0);
         let sequences=decoded.iter().map(|(event,_)|event.sequence).collect::<Vec<_>>();
@@ -730,13 +755,30 @@ pub(crate) fn append(context: &Context, body: &Value) -> Result<Value> {
         let count=i64::try_from(decoded.len()-plan.skip)?;
         let size=decoded.iter().skip(plan.skip).try_fold(0i64,|total,(_,raw)|total.checked_add(raw.len() as i64).ok_or_else(||anyhow::anyhow!("append byte overflow")))?;
         if count>0 {
-            sweep(tx,&definition,now,count,size)?;
-            let (_,current)=load(tx)?;
-            if number(&current,"rows")?>definition.max_records.saturating_sub(count)
-                || number(&current,"bytes")?>definition.max_bytes.saturating_sub(size) || count>definition.max_records || size>definition.max_bytes {
-                let mut failure=super::DeliveryError::new(ErrorCode::StreamFull,"stream capacity is protected or exhausted");
-                failure.data=json!({"batch_bytes":definition.max_bytes.to_string(),"batch_records":definition.max_records.to_string()});
-                return Err(failure.into());
+            let stream_full = || {
+                let mut failure = DeliveryError::new(
+                    ErrorCode::StreamFull,
+                    "stream capacity is protected or exhausted",
+                );
+                failure.data = json!({
+                    "batch_bytes": definition.max_bytes.to_string(),
+                    "batch_records": definition.max_records.to_string(),
+                });
+                failure
+            };
+            if count > definition.max_records || size > definition.max_bytes {
+                return Ok(Err(stream_full()));
+            }
+
+            let reclaimed = sweep(tx, definition, now, count, size)?;
+            let (_, current) = load(tx)?;
+            if number(&current, "rows")? > definition.max_records - count
+                || number(&current, "bytes")? > definition.max_bytes - size
+            {
+                if reclaimed {
+                    schedule(tx, definition)?;
+                }
+                return Ok(Err(stream_full()));
             }
             let mut offset=number(&current,"next_offset")?;
             let mut byte_position=number(&current,"byte_position")?;
@@ -753,24 +795,13 @@ pub(crate) fn append(context: &Context, body: &Value) -> Result<Value> {
         tx.system_sql("INSERT INTO __sys_stream_producers(lane,source,incarnation,principal,grant_id,accepted_through) VALUES(?,?,?,?,?,?)
             ON CONFLICT(lane) DO UPDATE SET accepted_through=excluded.accepted_through",
             &[lane.into(),decoded[0].0.source.clone().into(),decoded[0].0.source_incarnation.clone().into(),caller.principal.clone().into(),caller.grant.clone().into(),plan.accepted_through.into()])?;
-        schedule(tx,&definition)?;
+        schedule(tx,definition)?;
         let ages = decoded.iter().skip(plan.skip).map(|(event,_)| now.saturating_sub(event.created_at_ms).max(0) as u64).collect::<Vec<_>>();
-        Ok((json!({"protocol":1,"resource":definition.resource.id,"lane":lane,"accepted_through":plan.accepted_through.to_string(),
+        Ok(Ok((json!({"protocol":1,"resource":definition.resource.id,"lane":lane,"accepted_through":plan.accepted_through.to_string(),
             "batch_bytes":definition.max_bytes.min(limits.batch_bytes() as i64).to_string(),
-            "batch_records":definition.max_records.min(limits.batch_records() as i64).to_string()}), plan.skip, ages))
+            "batch_records":definition.max_records.min(limits.batch_records() as i64).to_string()}), plan.skip, ages)))
     })?;
-    metrics.increment(
-        crate::event_metrics::Counter::DeduplicatedRecords,
-        skipped as u64,
-    );
-    metrics.increment(
-        crate::event_metrics::Counter::AppendedRecords,
-        ages.len() as u64,
-    );
-    for age in ages {
-        metrics.observe(crate::event_metrics::Histogram::SourceToAppend, age);
-    }
-    Ok(reply)
+    result.map_err(Into::into)
 }
 
 pub(crate) fn read(context: &Context, body: &Value) -> Result<Value> {

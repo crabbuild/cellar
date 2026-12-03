@@ -344,8 +344,15 @@ pub(super) fn step_change(
         .map(|_| number(new, "lastAttempt"))
         .transpose()?
         .unwrap_or(1.0);
-    let mut fields =
-        data(json!({"stepName":name,"count":count.parse::<u64>()?,"attempt":attempt}))?;
+    let mut fields = data(json!({"count":count.parse::<u64>()?,"attempt":attempt}))?;
+    set(
+        &mut fields,
+        "stepName",
+        &StructuredValue {
+            root: CloneValue::String(super::journal_key::decode_name(name)?),
+            objects: Vec::new(),
+        },
+    )?;
     for field in ["error", "config", "input"] {
         if let Some(value) = property(new, field)? {
             set(&mut fields, field, &value)?;

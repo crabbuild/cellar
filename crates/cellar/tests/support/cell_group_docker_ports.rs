@@ -271,6 +271,25 @@ impl Cell for Ports {
                         .fetch(&context, get("/lost"))
                         .await?;
                 }
+                "RemoteFetch" => {
+                    let response = self
+                        .container
+                        .port(&context, HTTP)?
+                        .fetch(&context, get("/index"))
+                        .await?;
+                    ensure!(response.status == 200 && response.body == b"hello");
+                    let record = BindingJournal::open(&context, "DOCKER")?
+                        .load(&context)?
+                        .context("confirmed port generation")?
+                        .record;
+                    ensure!(record.observation == BindingObservation::Confirmed);
+                    let value = RemoteFetch {
+                        generation: record.generation,
+                        resource: record.resource_id.context("port resource")?,
+                        hits: self.hits(&context, "index").await?,
+                    };
+                    return Ok(Output::Rpc(RpcData::Json(serde_json::to_string(&value)?)));
+                }
                 "Counted" => {
                     let hits = self.hits(&context, "lost").await?;
                     ensure!(
@@ -692,4 +711,121 @@ async fn exercise(
 /// Both image modes and both durability minima, through normal SDK calls.
 pub(crate) async fn qualify(real_rustfs: bool) -> Result<()> {
     qualify_suite(&PORTS, "CG17_CONTAINER_PORT_PASS", real_rustfs).await
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct RemoteFetch {
+    generation: u64,
+    resource: String,
+    hits: usize,
+}
+
+/// Prove the public Port path uses the controller in a separate process. The
+/// three Raft voters still use the host-native fixture for the term change.
+pub(crate) async fn qualify_remote() -> Result<()> {
+    if port_controller::Process::child().await? {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let process = port_controller::Process::start(root.path()).await?;
+    let result = async {
+        let adapter = Arc::new(NativeContainerAdapter::new(
+            Arc::new(process.provider.clone()),
+            Limits {
+                max_body_bytes: 4096,
+            },
+        )?);
+        let minimum = Durability::Quorum;
+        let mut cluster = start(false, minimum, adapter, &PORTS, true).await?;
+        let domain = cluster.fixtures[0].domain.clone();
+        let result = domain
+            .run(async {
+                let history = CellHistory {
+                    cluster: cluster.history.cluster,
+                    namespace: cluster.history.namespace,
+                    cell: CellId::new("Counter:remote-ports")?,
+                    incarnation: IncarnationId::new([228; 16])?,
+                };
+                let leader = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
+                cluster.hosts[leader]
+                    .cell(history.clone())?
+                    .enroll(
+                        CellEnrollmentRequest {
+                            creation: ProposalId::new([229; 16])?,
+                            durability: minimum,
+                        },
+                        TIMEOUT,
+                    )
+                    .await?;
+                let mut calls = Calls {
+                    history,
+                    minimum,
+                    sequence: 0,
+                    members: (1..=cluster.hosts.len() as u64).collect(),
+                };
+                calls.call(&cluster, "Start").await?;
+                calls.call(&cluster, "Serve").await?;
+                let initial = calls.call(&cluster, "RemoteFetch").await?;
+                let before: RemoteFetch = serde_json::from_slice(&initial.result)?;
+                ensure!(before.hits == 1 && before.generation != 0);
+                let pids = application_processes(&process.policy.socket, &before.resource).await?;
+                ensure!(
+                    !pids.is_empty(),
+                    "Docker did not report the initial listener"
+                );
+                ensure!(initial.witness.group == cluster.history);
+                let initial_term = initial.witness.position.term;
+
+                calls.stop_leader(&mut cluster).await?;
+                let successor = calls.leader(&cluster).await?;
+                let final_term = cluster.hosts[successor]
+                    .group(cluster.history)?
+                    .replication_status(TIMEOUT)
+                    .await?
+                    .term;
+                ensure!(
+                    final_term > initial_term,
+                    "the survivor reports term {final_term:?} after {initial_term:?}"
+                );
+                let latest = calls.call(&cluster, "RemoteFetch").await?;
+                ensure!(
+                    latest.witness.group == cluster.history
+                        && latest.witness.position.term == final_term
+                );
+                let after: RemoteFetch = serde_json::from_slice(&latest.result)?;
+                ensure!(
+                    after.hits == 2,
+                    "expected two physical fetches after failover, observed {}",
+                    after.hits
+                );
+                ensure!(
+                    after.resource == before.resource && after.generation == before.generation,
+                    "term change replaced resource {} at generation {} with {} at generation {}",
+                    before.resource,
+                    before.generation,
+                    after.resource,
+                    after.generation
+                );
+                ensure!(
+                    application_processes(&process.policy.socket, &after.resource).await? == pids,
+                    "the term change replaced the Engine listener"
+                );
+                calls.call(&cluster, "Destroy").await?;
+                ensure!(
+                    docker_execution::physical_resources(&domain, &process.policy).await? == 0,
+                    "Docker resources survived destroy"
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(std::convert::identity);
+        let closed =
+            managed_fixture::close_group_nodes(std::mem::take(&mut cluster.nodes), &cluster.hosts)
+                .await;
+        domain.shutdown().await;
+        result.and(closed)
+    }
+    .await;
+    result.and(process.join().await)
 }

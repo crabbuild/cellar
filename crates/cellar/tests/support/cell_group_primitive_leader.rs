@@ -121,6 +121,25 @@ pub(super) async fn select_leader(
     .await
 }
 
+pub(super) async fn place_forwarded_bookmark_target(deployment: &Deployment) -> Result<Group> {
+    select_leader(deployment, RECOVERED, "sql", SURVIVOR).await
+}
+
+pub(super) async fn check_forwarded_bookmark_target(
+    deployment: &Deployment,
+    before: &Group,
+) -> Result<()> {
+    let after = view(deployment, SURVIVOR, "sql").await?;
+    ensure!(
+        after.history() == before.history()
+            && after.term == before.term
+            && after.leader == Some(after.member)
+            && after.ready,
+        "the SQL leader changed during forwarded bookmark recovery: {after:?}"
+    );
+    Ok(())
+}
+
 fn identity() -> Result<String> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|error| anyhow::anyhow!("movement identity: {error}"))?;
@@ -391,6 +410,20 @@ pub(super) async fn run(
             joined,
             retained,
         });
+    }
+    // The replacement is also a stateless request origin. Membership
+    // alone cannot authorize it to forward to the remaining voters.
+    for slot in [SURVIVOR, FOLLOWER] {
+        let (status, reply) = deployment
+            .post(
+                &format!("{}/fixture/standby-origin", deployment.slots[slot].command),
+                &Value::Null,
+            )
+            .await?;
+        ensure!(
+            status == 200 && reply["granted"] == true,
+            "voter {slot} did not grant the restarted standby origin: {status} {reply}"
+        );
     }
     faults.physical("retained-restart", &[&deployment.slots[JOINED]]);
     phase(

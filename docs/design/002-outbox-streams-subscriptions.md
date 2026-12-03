@@ -758,7 +758,7 @@ Retention must be configured explicitly at stream creation. Configuration includ
 
 Age and capacity select an oldest-prefix deletion candidate. Live delivery leases cap that candidate so their batches remain available through lease expiry. Read-only cursor requests copy a bounded snapshot under the same serialization boundary; deletion after that copy cannot invalidate its bytes.
 
-Delete the eligible prefix in bounded transactions and atomically advance the earliest offset and byte/row counters. If protected leases or a bounded sweep prevent sufficient reclamation, reject append with `StreamFull` and retry later. Maximum bytes is a hard admission limit; maximum age is a reclamation target that live leases and maintenance delay may temporarily extend.
+Delete the eligible prefix in bounded transactions and atomically advance the earliest offset and byte/row counters. If protected leases or a bounded sweep prevent sufficient reclamation, reject append with `StreamFull` and retry later. An admissible batch can leave a committed sweep on refusal so the retry can continue from the new retention floor. Only a successful append advances the producer prefix. A batch that exceeds the stream's total capacity leaves its history intact. Maximum bytes is a hard admission limit. Maximum age is a reclamation target that live leases and maintenance delay may temporarily extend.
 
 - Maintenance schedules an age deadline only when the first retained record lies inside the current deletion frontier.
 - A required checkpoint can protect the entire prefix indefinitely; without a lease-expiry deadline, that state has no periodic age wake.

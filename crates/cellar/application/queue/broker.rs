@@ -200,22 +200,22 @@ impl Broker {
         } else {
             None
         };
-        let lease = if paused {
-            // Pausing stops delivery. A purge still owns its leased rows
-            // until settlement or expiry, including after owner loss.
-            self.exec(
-                "SELECT leased_until FROM __sys_queue_messages
-                 INDEXED BY __sys_queue_messages_purge_due
-                 WHERE purge_on_settle=1 AND lease_id IS NOT NULL AND leased_until IS NOT NULL
-                 ORDER BY leased_until,seq LIMIT 1",
-                &[],
-            )?
+        // Overdue ordinary leases enter the batch plan only when delivery
+        // has capacity. A future expiry can free an occupied delivery slot.
+        let lease = if !paused && consumer.is_some() {
+            self.exec(NEXT_CONSUMER_LEASE, &[at.into()])?
+                .first()
+                .map(|row| number(row, "leased_until"))
+                .transpose()?
+        } else {
+            None
+        };
+        // A purge still owns its leased rows while delivery is paused or full.
+        let purge = self
+            .exec(NEXT_PURGE_LEASE, &[])?
             .first()
             .map(|row| number(row, "leased_until"))
-            .transpose()?
-        } else {
-            self.exec("SELECT leased_until FROM __sys_queue_messages INDEXED BY __sys_queue_messages_lease WHERE lease_id IS NOT NULL ORDER BY leased_until LIMIT 1",&[])?.first().map(|row|number(row,"leased_until")).transpose()?
-        };
+            .transpose()?;
         let sweep = if let Some(retention) = self.config.limits.retention_ms {
             self.exec("SELECT enqueued_at AS enqueued FROM __sys_queue_messages INDEXED BY __sys_queue_messages_retained WHERE dlq_target IS NULL AND purge_on_settle=0 ORDER BY enqueued_at,seq LIMIT 1", &[])?.first().map(|row| number(row, "enqueued").map(|at| at.saturating_add(retention))).transpose()?
         } else {
@@ -240,7 +240,7 @@ impl Broker {
         if let Some(pending) = pending {
             batch = Some(batch.map_or(pending, |batch| batch.min(pending)));
         }
-        let sweep = [sweep, receipts].into_iter().flatten().min();
+        let sweep = [sweep, receipts, purge].into_iter().flatten().min();
         match policy::rearm(at, batch, visible, lease, sweep) {
             None if self.storage.is_raft() => self.storage.cancel_raft_work("queue"),
             Some(deadline) if self.storage.is_raft() => {
@@ -764,14 +764,21 @@ impl Broker {
         Ok(())
     }
 
-    fn matching(&self, body: &Value) -> Result<Option<Vec<SqlRow>>> {
+    fn matching(&self, body: &Value, at: i64) -> Result<Option<Vec<SqlRow>>> {
         let Some(id) = body["leaseId"].as_str() else {
             return Ok(None);
         };
         let Some(leases) = body["leases"].as_array() else {
             return Ok(None);
         };
-        let rows=self.exec("SELECT seq,id,attempts,lease_generation,purge_on_settle FROM __sys_queue_messages WHERE lease_id=? ORDER BY seq",&[id.into()])?;
+        let rows = self.exec(SETTLEMENT_MEMBERS, &[at.into(), id.into()])?;
+        // Keep the complete membership for the generation check. An expired
+        // member invalidates the batch even before the reclaimer changes it.
+        for row in &rows {
+            if number(row, "lease_live")? == 0 {
+                return Ok(None);
+            }
+        }
         let submitted = leases
             .iter()
             .map(|lease| {
@@ -811,13 +818,13 @@ impl Broker {
 
     async fn settle(&self, context: &Context, body: &Value) -> Result<bool> {
         self.open()?;
-        let Some(rows) = self.matching(body)? else {
+        let at = now();
+        let Some(rows) = self.matching(body, at)? else {
             return Ok(false);
         };
         let Some(consumer) = self.consumer() else {
             return Ok(false);
         };
-        let at = now();
         let acks = body["explicitAcks"]
             .as_array()
             .into_iter()

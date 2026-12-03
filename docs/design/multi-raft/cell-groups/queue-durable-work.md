@@ -123,9 +123,13 @@ Before invoking user code, the broker checkpoints the leased batch and its next
 wake. The consumer receives the ordinary `Invocation::Queue` and `queue::Event`
 APIs. Its Context has no cell identity or broker Storage capability. Declared
 cell/SQL/Queue bindings retain the broker invocation's fenced source proof.
-Acknowledgement and retry reuse exact message lease generations. An interrupted
-consumer leaves leases for expiry and redelivery; committed target effects need
-their own idempotency policy. Dead-letter transfers retain stable transfer IDs
+Acknowledgement and retry require the complete original batch, exact message
+lease generations and a live deadline. A reply at or after that deadline
+refuses even if reclamation has yet to run. Overdue ordinary leases enter
+batch planning when delivery has capacity. The broker otherwise waits for
+the next future expiry or an independent purge wake. An interrupted consumer
+leaves leases for expiry and redelivery. Committed target effects need their
+own idempotency policy. Dead-letter transfers retain stable transfer IDs
 and the destination's existing deduplication receipts.
 
 The peer-authenticated operator entrance routes `cellar queue` operations to
