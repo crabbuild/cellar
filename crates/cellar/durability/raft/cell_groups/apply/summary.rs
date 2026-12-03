@@ -39,11 +39,12 @@ pub(super) fn read(
     let next_alarm_unix_millis = alarm.into_iter().chain(callback).min();
     let (pending_outbox, _) = scan("__sys_raft_outbox", "next_at")?;
     let (calls, _) = scan("__sys_raft_binding_intents", "next_at")?;
-    let (pending_calls, next_binding) = if calls == 0 {
-        (0, None)
+    let (pending_calls, next_call) = if calls == 0 {
+        (0_u64, None)
     } else {
-        let (pending, invalid, next): (u64, u64, Option<u64>) = connection.query_row(
-            "SELECT COALESCE(SUM(phase!=3),0),COALESCE(SUM(CASE WHEN typeof(format)='integer' AND format=1 AND phase BETWEEN 0 AND 5 THEN 0 ELSE 1 END),0),MIN(CASE WHEN phase!=3 THEN next_at END) FROM __sys_raft_binding_intents",
+        let (pending, next, invalid): (u64, Option<u64>, u64) = connection.query_row(
+            "SELECT COALESCE(SUM(phase!=3),0),MIN(CASE WHEN phase!=3 THEN next_at END),
+             COALESCE(SUM(CASE WHEN typeof(format)='integer' AND format=1 AND phase BETWEEN 0 AND 5 THEN 0 ELSE 1 END),0) FROM __sys_raft_binding_intents",
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).map_err(storage)?;
         if invalid != 0 {
@@ -51,8 +52,8 @@ pub(super) fn read(
         }
         (pending, next)
     };
-    let next_invocation = crate::raft::invocation_settlement::summarize(connection, max)?;
-    let next_call_unix_millis = next_binding.into_iter().chain(next_invocation).min();
+    let (_, invocation_due) = crate::raft::receipts::invocation_summary(connection, max as usize)?;
+    let next_call_unix_millis = next_call.into_iter().chain(invocation_due).min();
     let next_outbox_unix_millis = outbox_front(connection, pending_outbox)?;
     Ok(EffectSummary {
         next_alarm_unix_millis,
@@ -62,6 +63,8 @@ pub(super) fn read(
         // The current inbox is synchronous receipt/deduplication state, not an
         // asynchronous work queue. Retained inbox receipts cannot prevent parking.
         pending_inbox: 0,
+        // Unresolved bindings prevent parking. An unfinished parent with no
+        // unresolved child instead retains its deadline in the wake hint.
         pending_calls,
     })
 }

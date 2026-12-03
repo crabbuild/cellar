@@ -1,7 +1,61 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Recovery never replays the interrupted callback or completes its receipt.
+//! Recovery settles the original parent receipt without replaying the callback.
 use super::*;
+
+pub(super) async fn interrupted(
+    cell: &RaftCellHandle,
+    contract: &OperationContract,
+    input: Vec<u8>,
+    original: CommandOptions,
+) -> Result<()> {
+    let request = CellReceiptRequest {
+        id: original.id,
+        contract: contract.clone(),
+        input,
+        durability: original.durability,
+    };
+    let until = cellar::asyncrt::mono_ms() + 60_000;
+    let settled = loop {
+        let error = cell
+            .receipt(request.clone(), TIMEOUT)
+            .await
+            .err()
+            .context("an abandoned invocation returned a successful receipt")?;
+        if let Some(
+            failure @ CommandFailure::Interrupted {
+                command,
+                checkpoints,
+            },
+        ) = error.refusal()
+        {
+            ensure!(*command == original.id && *checkpoints > 0);
+            break failure.clone();
+        }
+        ensure!(
+            matches!(
+                error.as_ref(),
+                CellDispatchError::Execution(ExecutionError::Uncertain)
+            ) || matches!(
+                error.refusal(),
+                Some(CommandFailure::Unavailable | CommandFailure::ArchiveUnavailable { .. })
+            ),
+            "unexpected error observing original parent receipt: {error}"
+        );
+        ensure!(
+            cellar::asyncrt::mono_ms() < until,
+            "original parent did not settle"
+        );
+        cellar::asyncrt::sleep(Duration::from_millis(200)).await;
+    };
+    let error = cell
+        .command(contract, request.input, original)
+        .await
+        .err()
+        .context("an interrupted parent returned business output")?;
+    ensure!(!error.ambiguous && error.cause.refusal() == Some(&settled));
+    Ok(())
+}
 
 pub async fn run(
     rooted: bool,
@@ -123,13 +177,13 @@ pub async fn run(
                 );
                 cellar::asyncrt::sleep(Duration::from_millis(200)).await;
             }
-            let unresolved = source
-                .command(&source.contract("Abandon")?, b"{}".to_vec(), original)
-                .await;
-            let unresolved = unresolved
-                .err()
-                .context("recovery must preserve the original parent's unknown result")?;
-            ensure!(unresolved.ambiguous);
+            interrupted(
+                &source,
+                &source.contract("Abandon")?,
+                b"{}".to_vec(),
+                original,
+            )
+            .await?;
             let target = cluster.hosts[leader].cell(target_history)?;
             let value = target
                 .query(

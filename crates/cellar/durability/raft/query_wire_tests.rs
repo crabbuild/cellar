@@ -450,74 +450,6 @@ fn cell_call(consistency: crate::raft::cell_groups::CellQueryConsistency) -> cel
 }
 
 #[test]
-fn interrupted_command_and_receipt_require_identity_durability_and_checkpoints() {
-    let observation = cell_observation();
-    let keys = keys();
-    let schema = [9; 32];
-    let token = keys.issue_cell(&observation, schema, 1000).unwrap();
-    let id = CommandId::new(ClientId::new([8; 16]).unwrap(), 1).unwrap();
-    let durability = durability_code(Durability::S3);
-    let retry_until = 2000u64.to_be_bytes();
-    let mut command = b"CLGCCS01\x00\x00".to_vec(); // Applied, no leader advice.
-    command.extend([command::INTERRUPTED, durability]);
-    command.extend(id.client.bytes());
-    command.extend(id.sequence().to_be_bytes());
-    command.extend(retry_until);
-    string(&mut command, token.as_str()).unwrap();
-    let mut receipt = b"CLGCRS01".to_vec();
-    receipt.extend([command::INTERRUPTED, durability]);
-    receipt.extend(id.client.bytes());
-    receipt.extend(id.sequence().to_be_bytes());
-    string(&mut receipt, token.as_str()).unwrap();
-    receipt.push(durability);
-    receipt.extend(retry_until);
-    let read = |successes: (&[u8], &[u8]), minimum| {
-        let expected = (id, &observation.version.history, minimum);
-        let member = MemberId::new(1).unwrap();
-        (
-            command::decode_result(successes.0, expected, schema, &keys, 1000, 4096, member)
-                .map(|value| value.unwrap()),
-            receipt::decode_result(successes.1, expected, schema, &keys, 1000, 4096, member)
-                .map(|value| value.unwrap()),
-        )
-    };
-    for checkpoints in [0u64, 3] {
-        let mut command = command.clone();
-        let mut receipt = receipt.clone();
-        command.extend(checkpoints.to_be_bytes());
-        receipt.extend(checkpoints.to_be_bytes());
-        let (command_value, receipt_value) = read((&command, &receipt), Durability::S3);
-        if checkpoints == 0 {
-            assert!(command_value.is_err() && receipt_value.is_err());
-        } else {
-            let command_value = command_value.unwrap();
-            let receipt_value = receipt_value.unwrap();
-            assert_eq!(command_value.interrupted_checkpoints, Some(checkpoints));
-            assert_eq!(
-                receipt_value.value.interrupted_checkpoints,
-                Some(checkpoints)
-            );
-            assert!(receipt_value.retained);
-            assert!(command_value.value.result.is_empty());
-            assert!(receipt_value.value.value.result.is_empty());
-            let mut wrong_command = command.clone();
-            let mut wrong_receipt = receipt.clone();
-            wrong_command[12] ^= 1;
-            wrong_receipt[10] ^= 1;
-            let (wrong_command, wrong_receipt) =
-                read((&wrong_command, &wrong_receipt), Durability::S3);
-            assert!(matches!(wrong_command, Err(TransportError::Authentication)));
-            assert!(matches!(wrong_receipt, Err(TransportError::Authentication)));
-            command[11] = durability_code(Durability::Quorum);
-            receipt[9] = durability_code(Durability::Quorum);
-            let (command, receipt) = read((&command, &receipt), Durability::S3);
-            assert!(matches!(command, Err(TransportError::Authentication)));
-            assert!(matches!(receipt, Err(TransportError::Authentication)));
-        }
-    }
-}
-
-#[test]
 fn shared_query_wire_preserves_cell_constraints_and_refuses_other_payloads() {
     use crate::raft::cell_groups::CellQueryConsistency;
     let token = keys()
@@ -889,6 +821,51 @@ fn private_event_commands_bind_purpose_and_refuse_public_command_bodies() {
             payload_len: head.payload_len,
         };
         assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
+    }
+}
+
+#[test]
+fn binding_commands_authenticate_distinct_peer_purposes_and_bodies() {
+    use crate::application::consensus::CommandAdmission;
+    let mut call = command_call();
+    let mut client = [71; 16];
+    client[..4].copy_from_slice(b"RCB1");
+    call.request.id = CommandId::new(ClientId::new(client).unwrap(), 3).unwrap();
+    let auth = PeerAuth::new([17; 32], "node-1").unwrap();
+    let options = TransportOptions::default();
+    let kinds = [
+        (CommandAdmission::Public, "Command"),
+        (CommandAdmission::Event, "EventCommand"),
+        (CommandAdmission::Binding, "BindingCommand"),
+        (CommandAdmission::BindingEvent, "BindingEventCommand"),
+    ];
+    for (admission, _) in [kinds[2], kinds[3]] {
+        let binding_route = route().for_command_admission(admission).unwrap();
+        assert!(binding_route.requires_command_grant());
+        assert!(binding_route.command_admission() == Some(admission));
+        let body = call.encode_admitted(4096, admission).unwrap();
+        let decoded = command::CellCommandCall::decode_admitted(&body, 4096, admission).unwrap();
+        assert_eq!(decoded.request.id, call.request.id);
+        assert_eq!(decoded.timeout_ms, call.timeout_ms);
+        assert_eq!(decoded.encode_admitted(4096, admission).unwrap(), body);
+        let request = RequestHead::new(binding_route, 4, &body);
+        let head = request_head(&auth, &[3; 32], &request, &body, &options).unwrap();
+        assert!(read_request(&head, &auth, &[3; 32], &options).is_ok());
+        for (other, purpose) in kinds {
+            if other == admission {
+                continue;
+            }
+            assert!(command::CellCommandCall::decode_admitted(&body, 4096, other).is_err());
+            let mut value = serde_json::to_value(&request).unwrap();
+            value["route"]["purpose"] = serde_json::json!(purpose);
+            let changed = FrameHead {
+                prefix: head.prefix,
+                header: serde_json::to_vec(&value).unwrap(),
+                tag: head.tag,
+                payload_len: head.payload_len,
+            };
+            assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
+        }
     }
 }
 
@@ -1708,9 +1685,14 @@ fn shared_name_lookup_purpose_is_read_only_and_authenticated() {
 fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
     let mut client = [19; 16];
     client[..4].copy_from_slice(b"RCB1");
+    let observation = cell_observation();
     let call = binding::Call {
         request: crate::raft::execution::binding_seal::Request {
             format: 1,
+            target_history: crate::raft::cell_groups::cell_image_history_digest(
+                &observation.version.history,
+            ),
+            source_claim: [20; 32],
             client,
             sequence: 1,
             operation: "Add".into(),
@@ -1739,6 +1721,55 @@ fn binding_retirement_is_bounded_and_has_an_authenticated_command_purpose() {
     let mut invalid = binding::Call::decode(&body, 8192).unwrap();
     invalid.request.client = [19; 16];
     assert!(invalid.encode(8192).is_err());
+    let keys = keys();
+    let token = keys.issue_cell(&observation, [9; 32], 1000).unwrap();
+    let decode = |reply: &[u8], request| {
+        binding::decode_reply(
+            reply,
+            (
+                request,
+                &observation.version.history,
+                [9; 32],
+                &keys,
+                1000,
+                8192,
+                MemberId::new(2).unwrap(),
+            ),
+        )
+    };
+    let proof =
+        binding::encode_observation(&token, Durability::S3, &[1], &call.request, 8192).unwrap();
+    decode(&proof, &call.request).unwrap();
+    let mut other_intent = call.request.clone();
+    other_intent.source_claim = [23; 32];
+    assert!(decode(&proof, &other_intent).is_err());
+    let mut other_target = call.request.clone();
+    other_target.target_history = [24; 32];
+    let other_proof =
+        binding::encode_observation(&token, Durability::S3, &[1], &other_target, 8192).unwrap();
+    assert!(decode(&other_proof, &other_target).is_err());
+    let floor =
+        binding::encode_observation(&token, Durability::S3, &[2], &call.request, 8192).unwrap();
+    decode(&floor, &call.request).unwrap();
+    let mut vacant = floor;
+    vacant[8 + 32 + 1] = 0;
+    assert!(decode(&vacant, &call.request).is_err());
+    assert!(
+        binding::encode_observation(&token, Durability::S3, &[0], &call.request, 8192).is_err()
+    );
+    assert!(decode(&proof, &invalid.request).is_err());
+    assert!(decode(&proof[..proof.len() - 1], &call.request).is_err());
+    assert!(binding::encode_observation(
+        &token,
+        Durability::S3,
+        &[1],
+        &call.request,
+        proof.len() - 1
+    )
+    .is_err());
+    let weak =
+        binding::encode_observation(&token, Durability::Quorum, &[2], &call.request, 8192).unwrap();
+    assert!(decode(&weak, &call.request).is_err());
     let read = Route::new_shared(
         identity(1).node_identity(),
         "node-1",

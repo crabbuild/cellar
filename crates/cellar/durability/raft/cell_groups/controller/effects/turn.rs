@@ -35,7 +35,7 @@ impl std::fmt::Display for Error {
             Self::Command(e) => std::fmt::Display::fmt(e, f),
             Self::BindingRetirement(e) => write!(f, "binding retirement: {e:#}"),
             Self::BindingAllocator(e) => write!(f, "binding settlement allocator: {e}"),
-            Self::BindingReceipt(e) => write!(f, "binding settlement receipt: {e}"),
+            Self::BindingReceipt(e) => write!(f, "binding recovery receipt: {e}"),
             Self::Effect(e) => std::fmt::Display::fmt(e, f),
             Self::Invalid(e) => f.write_str(e),
         }
@@ -95,7 +95,7 @@ pub(super) fn wall() -> Result<u64, Error> {
     u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| Error::Runtime(RuntimeError::Closed))
 }
 
-fn effect(error: anyhow::Error) -> Error {
+pub(super) fn effect(error: anyhow::Error) -> Error {
     Error::Effect(
         error
             .downcast_ref::<CommandFailure>()
@@ -261,14 +261,15 @@ pub(super) async fn run(
         return Ok(false);
     };
     if let DueEffect::Binding(pending) = &due {
-        if pending.confirmation.is_some() {
-            super::binding_confirmation::resume(
+        if let Some(reference) = &pending.recovery {
+            super::binding_receipts::resume(
                 shared,
                 registration,
                 &cell,
                 options,
                 execution,
                 pending,
+                reference,
             )
             .await?;
             return Ok(true);
@@ -334,13 +335,11 @@ pub(super) async fn run(
         .local_receipt()
         .ok_or(Error::Invalid("local effect receipt"))?;
     match due {
-        DueEffect::Binding(_) => {
-            let pending: Option<crate::storage::raft_binding_recovery::Pending> =
-                serde_json::from_slice(receipt.result())
-                    .map_err(|_| Error::Invalid("binding claim result"))?;
-            let Some(pending) = pending else {
+        DueEffect::Binding(pending) => {
+            check_result(receipt.result())?;
+            if receipt.result() == [0] {
                 return Ok(false);
-            };
+            }
             let route = execution.route().clone();
             let authority = execution
                 .effect_authority(&local.version, local.position.term)
@@ -353,79 +352,18 @@ pub(super) async fn run(
                 crate::raft::performance::Counter::CellBindingRecoveryClaims,
                 1,
             );
-            let host = registration
-                .dispatcher
-                .bindings
-                .get()
-                .ok_or(Error::Invalid("binding recovery host"))?;
-            let candidate_lost = host
-                .retire(
-                    pending.clone(),
-                    Duration::from_millis(registration.options.operation_timeout_ms),
-                )
-                .await
-                .map_err(Error::BindingRetirement)?;
-            authority.check().map_err(Error::Runtime)?;
-            // Self-calls and concurrent target maintenance may have consumed the
-            // same system client's next sequence. Read its allocator anew.
-            let deadline = clock(shared)?
-                .checked_add(registration.options.operation_timeout_ms)
-                .ok_or(Error::Invalid("binding settlement deadline"))?;
-            let next = super::super::binding_recovery::next_system(
-                shared,
-                &registration.dispatcher,
-                options.clone(),
-                cell.clone(),
-                route.clone(),
-                deadline,
-            )
-            .await
-            .map_err(|error| Error::BindingAllocator(Box::new(error)))?;
-            let input = serde_json::to_vec(&crate::storage::raft_binding_recovery::Settlement {
-                key: pending.key.clone(),
-                digest: pending.digest,
-                candidate_lost,
-            })
-            .map_err(|_| Error::Invalid("binding settlement input"))?;
-            let receipt = command(
-                shared,
-                registration,
-                &cell,
-                options.clone(),
-                request(
-                    registration,
-                    next,
-                    crate::storage::raft_binding_recovery::SETTLE,
-                    input,
-                    minimum,
-                    retry_until,
-                )?,
-            )
-            .await?;
-            super::binding_confirmation::settled(
+            super::binding_receipts::retire_claim(
                 shared,
                 registration,
                 &cell,
                 options,
                 (route, authority),
-                pending,
-                (receipt, candidate_lost),
+                *pending,
             )
             .await?;
             Ok(true)
         }
-        DueEffect::Invocation { .. } => {
-            check_result(receipt.result())?;
-            let settled = receipt.result() == [1];
-            if settled {
-                shared.runtime.log().performance().increment(
-                    crate::raft::performance::Counter::CellInvocationSettlements,
-                    1,
-                );
-            }
-            Ok(settled)
-        }
-        DueEffect::Alarm(_) | DueEffect::Work { .. } => {
+        DueEffect::Alarm(_) | DueEffect::Work { .. } | DueEffect::Invocation { .. } => {
             check_result(receipt.result())?;
             Ok(true)
         }

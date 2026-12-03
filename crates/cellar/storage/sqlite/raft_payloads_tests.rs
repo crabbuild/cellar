@@ -74,7 +74,7 @@ fn partial_turn_and_unknown_child_keep_dependencies_until_retirement() -> Result
         retire(&connection, parent).is_err(),
         "retirement requires a writer transaction"
     );
-    for phase in [0, 2, 4, 5] {
+    for phase in [0, 2, 4] {
         connection.execute(
             "INSERT INTO __sys_raft_binding_intents VALUES(?1,?2,?3)",
             rusqlite::params![

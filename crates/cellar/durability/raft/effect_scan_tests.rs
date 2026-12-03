@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::raft::{budget::Budget, receipts};
+use crate::raft::budget::Budget;
 use cellar_logic::{cell_group::*, consensus::*};
 use rusqlite::types::Value;
 
@@ -64,50 +64,6 @@ fn previous_private_operation_is_bounded_before_allocation() -> Result<()> {
     ] {
         assert!(scan_operation(invalid).is_err());
     }
-    Ok(())
-}
-
-#[test]
-fn invocation_discovery_requires_a_due_marker_and_an_idle_writer() -> Result<()> {
-    let database = rusqlite::Connection::open_in_memory()?;
-    receipts::install(&database)?;
-    let scope = allocator_scope()?;
-    let class = RaftClass::new("Counter", 1, [4; 32])?.json_cell_rpc("Hold", [5; 32])?;
-    let request = crate::raft::execution::CommandRequest {
-        id: CommandId::new(ClientId::new([6; 16])?, 1)?,
-        operation: "Hold".into(),
-        contract_digest: [5; 32],
-        request_digest: [7; 32],
-        durability: Durability::S3,
-        retry_until_ms: 500,
-    };
-    receipts::record_rpc_step(
-        &database,
-        &request,
-        &crate::raft::execution::ExecutionLimits::default(),
-        1,
-        100,
-    )?;
-    let budget = Budget::new(64 * 1024, 1);
-    let scan = |now, idle| {
-        scan_connection_fair(
-            &database,
-            &scope,
-            &class,
-            now,
-            idle,
-            budget.acquire(64 * 1024).unwrap(),
-        )
-    };
-    assert!(scan(99, true)?.due.is_none());
-    assert!(scan(100, false)?.due.is_none());
-    assert!(matches!(
-        scan(100, true)?.due,
-        Some(DueEffect::Invocation {
-            minimum: Durability::S3,
-            ..
-        })
-    ));
     Ok(())
 }
 

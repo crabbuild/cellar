@@ -2,7 +2,7 @@
 
 //! The application under test: one registered Raft class for the `sdk` path,
 //! a native fetch handler and an Axum router on the same public listener.
-use crate::configuration::{Namespace, Target, PROBE, SCRIPT};
+use crate::configuration::{worker_options, Namespace, Target, PROBE, SCRIPT};
 use crate::kv;
 use crate::queue;
 use crate::sql::{self, Request};
@@ -21,26 +21,6 @@ use subtle::ConstantTimeEq as _;
 
 /// Request bodies stay small; every operation is a short scripted step.
 const MAX_BODY: usize = 16 * 1024;
-
-pub fn worker_options(script: &str) -> WorkerConfigOptions {
-    WorkerConfigOptions {
-        src: String::new(),
-        script_name: script.into(),
-        do_classes: vec![],
-        bindings: vec![],
-        blob_bindings: vec![],
-        sql_bindings: vec![],
-        kv_bindings: vec![],
-        queue_bindings: vec![],
-        stream_bindings: vec![],
-        queue_consumers: vec![],
-        workflow_bindings: vec![],
-        vars: vec![],
-        node: script.into(),
-        modules: vec![],
-        compat: Default::default(),
-    }
-}
 
 pub fn deployment(target: Target) -> DeploymentGraph {
     let (sql_bindings, kv_bindings) = match target {
@@ -178,6 +158,10 @@ pub struct App {
 }
 
 impl Application for App {
+    fn uses_raft_primitives(&self) -> bool {
+        self.native.uses_raft_primitives()
+    }
+
     fn validate_configuration(&self, options: &WorkerConfigOptions) -> Result<()> {
         self.native.validate_configuration(options)
     }

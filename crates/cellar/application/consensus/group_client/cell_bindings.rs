@@ -27,6 +27,22 @@ impl BindingHost {
 }
 
 impl Host for BindingHost {
+    fn container_outbound(
+        &self,
+        history: CellHistory,
+        fence: crate::raft::cell_groups::CellActivationFence,
+        call: super::super::native_container_outbound::Call,
+        timeout: Duration,
+    ) -> HandlerFuture<crate::engine_api::HttpResponse> {
+        let owner = self.owner();
+        Box::pin(async move {
+            let owner = owner?;
+            let cell = owner.handle.core.host.cell(history)?;
+            let response = cell.container_outbound(fence, call, timeout).await?;
+            super::super::native_fetch::decode_response(response.result())
+        })
+    }
+
     fn sandbox_configuration(
         &self,
         source: &CellHistory,
@@ -245,7 +261,7 @@ impl Host for BindingHost {
         Box::pin(async move {
             let owner = owner?;
             anyhow::ensure!(
-                pending.confirmation.is_none(),
+                pending.recovery.is_none(),
                 super::super::CommandFailure::UnsupportedCapability
             );
             let body = &pending.body;
@@ -272,6 +288,8 @@ impl Host for BindingHost {
                 ))
             };
             let minimum = crate::storage::raft_binding_recovery::durability(body.durability)?;
+            let retirement =
+                crate::raft::execution::binding_seal::Request::for_claim(&pending, &history)?;
             let target = owner.handle.core.host.cell(history.clone())?;
             target.verify_binding_recovery_schema(body.schema)?;
             if body.enroll && pending.selected.is_none() {
@@ -316,16 +334,7 @@ impl Host for BindingHost {
                 .retire_binding(
                     &owner.handle.core.transport,
                     body.schema,
-                    crate::raft::execution::binding_seal::Request {
-                        format: 1,
-                        client: body.child_client,
-                        sequence: body.child_sequence,
-                        operation: body.operation.clone(),
-                        contract: body.contract,
-                        request_digest: body.request_digest,
-                        durability: body.durability,
-                        retry_until_ms: body.retry_until_ms,
-                    },
+                    retirement,
                     remaining()?,
                 )
                 .await?;
@@ -344,6 +353,12 @@ impl Host for BindingHost {
         let prepared = require_framework_dispatch()
             .and_then(|()| self.owner())
             .and_then(|owner| {
+                use super::super::CommandAdmission;
+                let admission = match admission {
+                    CommandAdmission::Public => CommandAdmission::Binding,
+                    CommandAdmission::Event => CommandAdmission::BindingEvent,
+                    _ => anyhow::bail!(super::super::CommandFailure::UnsupportedCapability),
+                };
                 Ok(owner
                     .cell(history)?
                     .command_direct_admitted(&contract, input, options, admission))

@@ -63,11 +63,6 @@ impl<T> Rules<T> {
     }
 
     pub fn prepare(&self, target: HttpTarget, handler: T) -> Result<Prepared<T>> {
-        ensure!(!self.exhausted, "intercept revision exhausted");
-        let revision = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("intercept revision exhausted"))?;
         let mut entries = self.entries.clone();
         let handler = Arc::new(handler);
         if let Some(current) = entries.iter_mut().find(|entry| entry.target == target) {
@@ -79,10 +74,22 @@ impl<T> Rules<T> {
             );
             entries.push(Entry { target, handler });
         }
+        self.prepare_entries(entries)
+    }
+
+    pub(crate) fn prepare_clear(&self) -> Result<Prepared<T>> {
+        self.prepare_entries(Vec::new())
+    }
+
+    fn prepare_entries(&self, entries: Vec<Entry<T>>) -> Result<Prepared<T>> {
+        ensure!(!self.exhausted, "intercept revision exhausted");
         Ok(Prepared {
             identity: self.identity.clone(),
             previous: self.revision,
-            revision,
+            revision: self
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("intercept revision exhausted"))?,
             entries,
         })
     }

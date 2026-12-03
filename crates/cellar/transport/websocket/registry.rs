@@ -233,6 +233,23 @@ pub enum WsPull {
     Close(u16, String, bool),
 }
 
+pub(crate) fn close_details(payload: &[u8]) -> (u16, String) {
+    match payload {
+        [] => (1005, String::new()),
+        [_] => (1002, String::new()),
+        [first, second, reason @ ..] => {
+            let Ok(reason) = std::str::from_utf8(reason) else {
+                return (1007, String::new());
+            };
+            let code = u16::from_be_bytes([*first, *second]);
+            if !cellar_logic::schedule::websocket_close_code_is_allowed(code) {
+                return (1002, String::new());
+            }
+            (code, reason.to_string())
+        }
+    }
+}
+
 /// Maximum charged bytes for non-terminal frames in one isolate-polled
 /// WebSocket input queue.
 pub(crate) const WS_PULL_QUEUE_MAX_BYTES: usize = 1024 * 1024;

@@ -240,8 +240,10 @@ impl CellCommandInvocation {
                             continue;
                         }
                         Err(error)
-                            if self.admission_kind == CommandAdmission::Public
-                                && error.ambiguous
+                            if matches!(
+                                self.admission_kind,
+                                CommandAdmission::Public | CommandAdmission::Binding
+                            ) && error.ambiguous
                                 && super::reconcile::retryable(&error.cause) =>
                         {
                             return self
@@ -551,7 +553,6 @@ impl CellCommandInvocation {
                                 | crate::storage::raft_binding_recovery::SETTLE
                                 | crate::storage::raft_binding_recovery::CONFIRM
                                 | crate::raft::execution::binding_seal::OPERATION
-                                | crate::raft::invocation_settlement::OPERATION
                         ))
                     {
                         // The durable maintenance scheduler rereads committed

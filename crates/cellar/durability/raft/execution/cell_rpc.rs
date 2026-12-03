@@ -3,6 +3,7 @@
 //! A suspended SDK RPC retains one private transaction on its SQL owner.
 
 use super::*;
+use crate::application::storage::RaftDispatchContext;
 use crate::application::{consensus::CommandTarget, HandlerFuture};
 use crate::storage::ActiveCommand;
 use std::sync::Arc;
@@ -50,22 +51,7 @@ pub(crate) struct CellRpcDispatch {
     pub domain: crate::asyncrt::DomainToken,
     pub deadline: u64,
     pub bindings: Option<Arc<dyn crate::application::cell_bindings::Host>>,
-}
-
-impl CellRpcDispatch {
-    fn wall_deadline(&self) -> anyhow::Result<u64> {
-        // Use one sample for the receipt and all binding captures. Reading
-        // wall time first keeps the conversion within the monotonic budget.
-        let wall = u64::try_from(crate::asyncrt::wall_ms())?;
-        let now = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
-        let remaining = self
-            .deadline
-            .checked_sub(now)
-            .filter(|ms| *ms > 0)
-            .ok_or(RuntimeError::DeadlineExceeded)?;
-        wall.checked_add(remaining)
-            .ok_or_else(|| CommandFailure::Overloaded.into())
-    }
+    pub max_unfinished_invocations: usize,
 }
 
 pub(crate) struct CellRpcEnvironment<'a> {
@@ -82,7 +68,7 @@ pub(crate) struct CellRpcTurn {
     attempt: CommandAttempt,
     preparation: Option<StagePreparation>,
     step: u64,
-    wall_deadline: Option<u64>,
+    due: Option<u64>,
 }
 
 impl CellRpcTurn {
@@ -197,16 +183,29 @@ impl CellPrivateExecutor {
             input,
             environment.admission,
         )?;
-        let mut preparation = match self.prepare_stage(&attempt, allow_new, true)? {
+        let mut preparation = match self.prepare_stage(&attempt, allow_new)? {
             StageAdmission::Duplicate(receipt) => return Ok(CellRpcStart::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
-        let wall_deadline = environment
+        let due = environment
             .dispatch
             .as_ref()
-            .map(CellRpcDispatch::wall_deadline)
+            .map(|dispatch| RaftDispatchContext::wall_deadline(&dispatch.domain, dispatch.deadline))
             .transpose()
             .map_err(private_failure)?;
+        if let Some(dispatch) = environment.dispatch.as_ref() {
+            let connection = self
+                .working
+                .as_ref()
+                .ok_or(ExecutionError::RebuildRequired)?
+                .database()
+                .framework();
+            let (count, _) =
+                receipts::invocation_summary(connection, dispatch.max_unfinished_invocations)?;
+            if count >= dispatch.max_unfinished_invocations as u64 {
+                return Err(ExecutionError::Refused(CommandFailure::Overloaded));
+            }
+        }
         (environment.reserve)()?;
         let database = self
             .working
@@ -235,10 +234,11 @@ impl CellPrivateExecutor {
             domain,
             deadline,
             bindings,
+            ..
         }) = environment.dispatch
         {
             transaction
-                .bind_dispatch(crate::application::storage::RaftDispatchContext {
+                .bind_dispatch(RaftDispatchContext {
                     domain,
                     deadline,
                     schema_digest: class.schema_digest(),
@@ -258,7 +258,7 @@ impl CellPrivateExecutor {
                                 retry_until_ms: attempt.request.retry_until_ms,
                                 now_unix_millis: attempt.inputs.now_unix_millis,
                                 durability: attempt.request.durability,
-                                deadline_unix_ms: wall_deadline,
+                                deadline_unix_ms: due,
                                 hint: Default::default(),
                             }
                         })
@@ -294,7 +294,7 @@ impl CellPrivateExecutor {
             attempt,
             preparation: Some(preparation),
             step: 0,
-            wall_deadline,
+            due,
         })))
     }
 
@@ -321,8 +321,8 @@ impl CellPrivateExecutor {
             transaction,
             attempt,
             preparation,
-            wall_deadline: _,
             step,
+            due: _,
         } = turn;
         // A callback destructor runs with its Storage view uninstalled.
         let dropped = drop_handler(future);
@@ -400,7 +400,16 @@ impl CellPrivateExecutor {
                 .ok_or(ExecutionError::RebuildRequired)?
                 .database_mut()
                 .settle(transaction, result)
-                .map_err(private_failure)?;
+                .map_err(|error| {
+                    // This is adapter admission, not a SQL bank refusal. The
+                    // result classifies the failure without settling earlier
+                    // checkpoints or permitting the caller to replay.
+                    if error.is::<crate::application::ApplicationOverloaded>() {
+                        ExecutionError::Refused(CommandFailure::ApplicationOverloaded)
+                    } else {
+                        private_failure(error)
+                    }
+                })?;
         }
         Ok(self
             .capture_stage_input(
@@ -419,9 +428,13 @@ impl CellPrivateExecutor {
             .step
             .checked_add(1)
             .ok_or(ExecutionError::Invalid("RPC checkpoint exhausted"))?;
-        let wall_deadline = turn
-            .wall_deadline
-            .ok_or(ExecutionError::Invalid("RPC checkpoint without deadline"))?;
+        let due = turn
+            .due
+            .ok_or(ExecutionError::Invalid("RPC checkpoint deadline"))?;
+        let owner = (step == 1)
+            .then(|| crate::raft::effects::system_client(&self.authority.cell().version.history))
+            .transpose()
+            .map_err(ExecutionError::Refused)?;
         turn.transaction
             .turn(|tx| {
                 let connection = tx.framework()?;
@@ -430,8 +443,15 @@ impl CellPrivateExecutor {
                     &turn.attempt.request,
                     &self.options.limits,
                     step,
-                    wall_deadline,
+                    due,
                 )?;
+                if let Some(owner) = owner {
+                    receipts::check_owner_identity_capacity(
+                        &connection,
+                        owner,
+                        self.options.limits.max_client_identities,
+                    )?;
+                }
                 command::check_capacity(self.options.limits, &connection)
             })
             .map_err(private_failure)?;
@@ -444,20 +464,18 @@ impl CellPrivateExecutor {
         // Read the actual frozen row on its SQL owner, before handing immutable
         // capture to another task. This metadata grants no continuation rights.
         let receipt = if turn.attempt.request.durability == Durability::S3 {
-            let receipt = receipts::rpc_receipt(
-                self.working
-                    .as_ref()
-                    .ok_or(ExecutionError::RebuildRequired)?
-                    .database()
-                    .framework(),
-                &turn.attempt.request,
-                &self.options.limits,
-                step,
-            )?;
-            if receipt.rpc_due_at != Some(wall_deadline) {
-                return Err(ExecutionError::Invalid("checkpoint captured deadline"));
-            }
-            Some(receipt)
+            Some(
+                receipts::lookup_rpc_identity(
+                    self.working
+                        .as_ref()
+                        .ok_or(ExecutionError::RebuildRequired)?
+                        .database()
+                        .framework(),
+                    &turn.attempt.request,
+                    &self.options.limits,
+                )?
+                .ok_or(ExecutionError::Invalid("checkpoint captured receipt"))?,
+            )
         } else {
             None
         };
@@ -544,8 +562,12 @@ impl CellPrivateExecutor {
                     "RPC checkpoint writer is not frozen",
                 ));
             }
-            receipts::rpc_receipt(connection, &pending.request, &self.options.limits, step)?
+            receipts::lookup_rpc_identity(connection, &pending.request, &self.options.limits)?
+                .ok_or(ExecutionError::Uncertain)?
         };
+        if receipt.unfinished_step() != Some(step) || !receipt.result().is_empty() {
+            return Err(ExecutionError::Invalid("RPC checkpoint receipt binding"));
+        }
         let receipt = CellCommittedReceipt {
             receipt,
             version: committed.cell().version.clone(),
@@ -678,13 +700,12 @@ impl CellPrivateExecutor {
             .working
             .as_mut()
             .ok_or(ExecutionError::RebuildRequired)?;
-        let receipt = receipts::rpc_receipt(
+        let receipt = receipts::lookup_rpc_identity(
             working.database_mut().framework(),
             &turn.attempt.request,
             &self.options.limits,
-            turn.step,
         )?;
-        if receipt.rpc_due_at != turn.wall_deadline {
+        if receipt.as_ref().and_then(StoredReceipt::unfinished_step) != Some(turn.step) {
             return Err(ExecutionError::Uncertain);
         }
         self.continue_rpc_checkpoint(turn)

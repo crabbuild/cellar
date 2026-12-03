@@ -3,15 +3,15 @@
 # Primitive coverage application
 
 This is the representative application for CG-17 primitive coverage. It is an
-ordinary compiled daemon: one `Host` registration, the public SDK, and two
-cell-group Raft namespaces on three voters. The
+ordinary compiled daemon: one `Host` registration, the public SDK, and cell-group Raft namespaces on three voters. The
 [primitive runner](../../docs/design/multi-raft/cell-groups/primitive-runner.md)
-starts it as every voter of an execution. The application serves SQL and KV.
-The `native_cell_groups_primitives` cases drive the SQL and KV retry slices.
+starts it as every voter of an execution. The application serves SQL, KV and
+Queue. The `native_cell_groups_primitives` cases drive those binding paths.
 
 ## What it serves
 
-Each voter hosts two namespaces, each with one all-range RF3 group.
+Each namespace has one all-range RF3 group. A Queue deployment includes
+separate source and dead-letter namespaces.
 
 - **`Probe`**, a registered Raft class. Each of its JSON cell RPC operations
   calls the selected binding and retains its result in the command receipt.
@@ -39,7 +39,8 @@ namespace a probe command waits for archive coverage of its checkpoint, of each
 dependent binding call and of its own receipt, which can exceed the SDK's
 five-second default. The ingress listener also serves `POST /enroll/{p0,p1}` to
 create probe cells and `GET /observe`, which reports this voter's deployment and
-its replica of each group. During managed startup, `POST /capacity` returns this
+its replica of each group. During
+managed startup, `POST /capacity` returns this
 voter's capacity attestation: the runner supplies the limits it verified and the
 evidence naming them, and the voter supplies its observed boot and profile.
 `POST /transfer/{namespace}` requests that the current leader hand off to the
@@ -52,30 +53,16 @@ quorum observation, the committed revision and the incoming, outgoing and
 learner sets.
 Every route needs the bearer token.
 
-The KV handlers expose the public binding's get, metadata and bulk reads,
-text, bytes and stream puts, deletes, and cursor pagination. The SDK method
-name has the prefix `kv-` and the HTTP paths use
-`POST /{native|axum}/kv/{operation}`. Each request carries a `path`, a
-`binding` and a tagged `operation` object. Large byte and stream results
-include the byte count and SHA-256 digest. For example, use this body with
-the `/native/kv/put-text` route. [KV handler](kv.rs)
+### Focused KV run
 
-```json
-{
-  "path": "native",
-  "binding": "KV0",
-  "operation": {
-    "name": "put-text",
-    "key": "example",
-    "text": "value",
-    "options": {"expiration_ttl": 60, "metadata": {"version": 1}}
-  }
-}
-```
-
-The stateless KV routes expose an unresolved error when a binding call's
-outcome is unknown. A `put-text` request can carry its enrolled history,
-client, sequence and retry horizon to reconcile that exact write.
+Use the same platform arguments as a regular runner execution and select one
+deployment with `--entry kv-binding --scenario retry --only kv-binding-retry-mmq1
+--probe kv-public-binding`. The probe uses the same SDK command route and the
+ordinary native and Axum `/kv/{operation}` routes. It verifies metadata, bulk
+reads, an external streamed value, cursor continuation, the TTL assigned by
+the write, and single and bulk deletes. The runner records the exact test and
+its deployment as a diagnostic. Conditional edits, observed expiry and
+same-identity retry remain separate acceptance work.
 
 ## Configuration
 
@@ -85,6 +72,11 @@ voter. It holds the voter's slot, the namespace mode (`managed` or
 durability minimum, the initial voters' identities and peer endpoints, an
 optional managed standby, the RustFS bucket and prefix, and the paths of the
 private bearer-token and version-key files. In managed mode, one voter's `admin`
+voter. It holds the voter's slot, the optional `binding` selector (`sql` by
+default or `kv`), the namespace mode (`managed` or
+`unmanaged`), image form, durability minimum, the three voters' identities and
+peer endpoints, the RustFS bucket and prefix, and the paths of the private
+bearer-token and version-key files. In managed mode, one voter's `admin`
 names the fleet operator API's listener and its private state directory. S3
 credentials come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
 daemon's own options select its data directory, listeners and node bucket.

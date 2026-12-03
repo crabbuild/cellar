@@ -160,3 +160,43 @@ fn fleet_sources_keep_their_raft_refusals() {
     })
     .unwrap();
 }
+
+#[cfg(feature = "embed")]
+#[test]
+fn stateless_source_admits_raft_service_bindings() {
+    let source = Source::new("var CellarApp = {fetch() {}};", "raft-services.js")
+        .events([EventKind::Fetch])
+        .raft_primitives();
+    crate::JavaScriptRuntime::run(crate::Options::default(), source, |app| {
+        assert!(Application::uses_raft_primitives(&*app));
+        let mut deployment = options(&[]);
+        deployment.sql_bindings.push(("DB".into(), "db".into()));
+        deployment.kv_bindings.push(("KV".into(), "kv".into()));
+        deployment
+            .queue_bindings
+            .push(cellar::engine_api::QueueBinding {
+                environment: "QUEUE".into(),
+                queue: "queue".into(),
+                delivery_delay: 0,
+            });
+        app.validate_configuration(&deployment)?;
+        for class in [
+            cellar::deploy::SQL_CLASS,
+            cellar::deploy::KV_CLASS,
+            cellar::deploy::QUEUE_CLASS,
+        ] {
+            assert_eq!(app.resolve_raft_class(class)?.name(), class);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn stateless_raft_opt_in_refuses_a_fleet_cell_declaration() {
+    assert!(Source::new(COUNTER, "counter.js")
+        .cell("Counter")
+        .raft_primitives()
+        .validate()
+        .is_err());
+}

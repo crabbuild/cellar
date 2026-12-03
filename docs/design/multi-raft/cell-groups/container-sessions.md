@@ -2,19 +2,16 @@
 
 # Container sessions on shared groups
 
-Purpose: Define provider-owned process, port and egress sessions for shared-group containers, and why admission refuses them today.
+This design defines provider-owned process, port and egress sessions for
+shared-group containers.
 
 Status: design for CG17-07 and
 [formal case 11](primitive-acceptance-cases.md#11-primitives_container_restart_and_fencing),
-`primitives_container_restart_and_fencing`. On the Docker profile, increment 1,
-interactive exec, is implemented, and so is increment 2's port relay with
-`Port::wait_ready` and `Port::fetch`; see [Increment 1](#increment-1-interactive-exec)
-and [Increment 2](#increment-2-ports). Port connections and WebSockets, which
-need a shared-group socket owner, and outbound interception still refuse before
-any effect, as do `exec` and ports through an adapter without sessions. Fleet
-containers keep their existing
-contract and implementation. Bounded `Container::exec_output` and the other
-shared Container calls are unchanged.
+`primitives_container_restart_and_fencing`. The Docker profile supplies
+[interactive exec](#increment-1-interactive-exec) and the
+[port relay](#increment-2-ports), including invocation-owned connections and
+leased upgrades. Its opt-in outbound profile stages a service route and owns
+the offline helper and proxy. Real-provider verification is pending.
 
 ## Contract
 
@@ -26,10 +23,10 @@ port connection or egress route that spans several provider calls. It follows th
 | --- | --- | --- | --- |
 | `Container::exec`, `Exec` methods | Activation- and run-owned process | Invocation-scoped provider session | Docker profile: invocation-scoped provider session; other adapters refuse |
 | `Container::port` | Direct engine address | Port capability | Docker profile: capability through the port relay; other adapters refuse |
-| `Port::connect`, `connect_websocket`, `upgrade_websocket` | Direct engine address | Invocation-scoped provider session | Refuses |
+| `Port::connect`, `connect_websocket`, `upgrade_websocket` | Direct engine address | Invocation-owned connections and leased upgrades | [Shared-group port sessions](container-port-sessions.md) |
 | `Port::fetch`, `Port::wait_ready` | Direct engine address | One bounded mutation, or one observation | Docker profile: one bounded mutation through the port relay, or one observation; other adapters refuse |
-| `intercept_outbound_http`, `intercept_all_outbound_http`, `intercept_outbound_https` | Run-owned route through the `runc` network helper | Claim-bound provider route and replicated route row | Refuses |
-| `supports_outbound_http`, `supports_outbound_https` | Engine configuration | Provider capability | `false` |
+| `intercept_outbound_http`, `intercept_all_outbound_http`, `intercept_outbound_https` | Run-owned route through the `runc` network helper | Claim-bound provider route and replicated route row | Opt-in Docker profile |
+| `supports_outbound_http`, `supports_outbound_https` | Engine configuration | Provider capability | Reflects the pinned provider policy |
 
 Process memory, unread output and uninterrupted TCP connections are not
 replicated, matching CG-17's out-of-scope list. No session state enters a cell's
@@ -199,12 +196,55 @@ and the next framework command purges them. Delivery to the target keeps the
 at-least-once and unknown-outcome contract of arbitrary HTTP. Cellar adds no
 deduplication.
 
+The shared SDK stages the canonical target, deployment route and exact claim
+in a private SQLite row. A trusted adapter declares an enforcing authority per
+protocol. It receives an opaque ingress capability during preparation and
+retains it with the authenticated provider transport for that rule. Callback
+access requires this capability, which holds a weak reference to the
+installing node and term. Loss of that term requires rule installation under a
+fresh claim.
+
+The SDK checks the group, term, binding and deployment around rule installation.
+The callback uses a private receipt sequence for the cell and matches the
+proxy's original socket destination against the retained rule. It uses a fresh
+command for each request and proves the source at the namespace minimum before
+the deployed service receives the HTTP request. Replacing a rule invalidates
+its old route ID. Advancing the binding record or its execution claim clears
+the previous routes. The Docker adapter opts in with a pinned helper image.
+
+The controller can carry bounded proxy requests and responses on receipt-free
+calls over its authenticated endpoint. A receipted `Configure` installs one
+rule. Each later call checks the published original `Configure` receipt and
+its exact active claim before returning a request or accepting its response.
+The helper can install the route while the provider is still syncing the
+receipt. During that interval the mailbox cannot dispatch a callback.
+The node-side adapter owns the ingress capability and passes the proxy's
+original destination and request deadline through to the cell. A provider
+mailbox can reoffer a delivery whose poll reply was lost. After handling the
+delivery, the adapter can retry its acknowledgement by delivery ID without
+dispatching HTTP again.
+Revocation closes the mailbox and releases the proxy's waiters. The helper
+acknowledges an empty target revision before a successor can install its rules
+in a retained namespace. The Docker backend associates each mailbox with the
+original `Configure` operation. The helper attaches before the application
+joins its namespace and blocks direct inbound and outbound bridge traffic.
+HTTPS uses an ephemeral provider-owned CA for the current proxy activation.
+The application receives the public PEM at `CELLAR_EGRESS_CA`. A new claim
+joins old proxy connections, drops their CA and replaces the public PEM before
+it admits successor rules. The real Docker and RustFS fixtures exercise HTTP,
+HTTPS and a leader transfer in both image modes and durability minima.
+The helper keeps `127.0.0.1` available for the in-namespace port relay and
+intercepts resolved HTTP targets on its separate synthetic address.
+
+Reopening the original provider store durably deactivates its claims and joins
+its old application and helper processes before any reactivation. An entered
+mutation with no recorded outcome still requires proof of that operation.
+
 ## Current provider
 
 The only fenced shared provider is the
 [Docker controller profile](../../../../crates/cellar-container/docker.md),
-`docker-exec`. It implements process sessions and bounded port calls, not port
-connections, WebSockets or interception:
+`docker-exec`. It implements process sessions and fenced port relays:
 
 | Requirement | `docker-exec` today |
 | --- | --- |
@@ -212,9 +252,9 @@ connections, WebSockets or interception:
 | Receipt-free, claim-checked session calls through the controller, its endpoints and the TLS wire | `ExecutionControllerBackend::session`, `ExecutionController::session`, `ControllerEndpoint::session` and the `session` TLS action |
 | Interactive process I/O | Stdin, separate or combined output and terminals with resize |
 | Per-process signals | Only to a PID verified by the native shell handshake. The scaffold guarantees only `/bin/sleep`; an image without `/bin/sh` has no verified PID, and signals refuse |
-| Port reachability | `NetworkMode: none` and a relay inside the container's network namespace; see [Increment 2](#increment-2-ports) |
-| Port connections and WebSockets | None: they need a shared-group socket owner; see [Increment 2](#increment-2-ports) |
-| Egress rule, proxy, per-run CA and provider-to-cell requests | None |
+| Port reachability | Loopback relay inside the app's network namespace, with a fenced helper namespace when egress is enabled. See [Increment 2](#increment-2-ports) |
+| Port connections and WebSockets | Invocation-owned TCP and polled WebSockets, plus leased WebSocket upgrades. See [Container port sessions](container-port-sessions.md) |
+| Egress rule, proxy, per-run CA and provider-to-cell requests | Opt-in `DockerOptions.outbound`. The HTTP and HTTPS leader-transfer fixture passed in-process RF3 with a real Docker Engine, both with native object storage and with RustFS |
 
 CG-17's stop condition applies: a provider that cannot enforce execution fencing
 or reconcile ambiguous operations keeps admission refused.
@@ -223,14 +263,17 @@ or reconcile ambiguous operations keeps admission refused.
 
 On a shared-group `Container`, after the handle's ownership check:
 
-- The three `intercept_*` methods and a port's `connect`, `connect_websocket`
-  and `upgrade_websocket` refuse with `CommandFailure::UnsupportedCapability`, as do
-  `exec` and `port` when the adapter's `ContainerAdapter::supports_sessions` is
-  false. They refuse before any source proof, lifecycle admission, adapter
-  preparation, route capture or provider I/O. Interception refuses before
-  parsing its target. The invocation continues if application code handles the
-  error, and its writes commit normally.
-- `supports_outbound_http` and `supports_outbound_https` return `false`.
+- Without an interception authority for the requested protocol, the three
+  `intercept_*` methods refuse with `CommandFailure::UnsupportedCapability`
+  before parsing the target or starting an effect. `exec` and `port` require
+  `ContainerAdapter::supports_sessions`.
+  A port's `connect` and `connect_websocket` require
+  `ContainerAdapter::supports_port_connections`, and `upgrade_websocket`
+  requires `ContainerAdapter::supports_port_websocket`. Missing adapter support
+  refuses before source proof, lifecycle admission or provider I/O. The
+  invocation continues if application code handles the error.
+- `supports_outbound_http` and `supports_outbound_https` reflect the pinned
+  provider profile. The default profile refuses both.
 - No Fleet engine, native activation or local network is consulted.
 - `exec_output` remains the bounded command path.
 
@@ -255,8 +298,8 @@ refusal as their final behavior, and CG-17 stays open.
    Implemented; see [Increment 1](#increment-1-interactive-exec).
 2. **Ports.** Add a fenced port path to the provider's isolation profile. Then
    add bounded `fetch` and `wait_ready`, and TCP and WebSocket sessions. The
-   relay, `fetch` and `wait_ready` are implemented; the sessions wait on a
-   shared-group socket owner. See [Increment 2](#increment-2-ports).
+   relay, `fetch` and `wait_ready` are implemented. The shared owners for port
+   connections and upgrades are described in [Container port sessions](container-port-sessions.md).
 3. **Interception.** Add replicated route rows, a provider egress proxy and CA,
    and the authenticated provider-to-cell framework command.
 

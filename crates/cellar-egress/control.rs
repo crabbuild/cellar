@@ -52,9 +52,13 @@ impl<T> Shared<T> {
 }
 
 struct Update<T> {
-    target: HttpTarget,
-    handler: T,
+    change: Change<T>,
     reply: oneshot::Sender<Result<()>>,
+}
+
+enum Change<T> {
+    Install { target: HttpTarget, handler: T },
+    Clear,
 }
 
 pub struct Installer<T> {
@@ -143,17 +147,24 @@ impl<T> Installer<T> {
     /// Queue admission is bounded and immediate. Once the controller starts
     /// the update, it finishes the protocol even if this waiter is dropped.
     pub async fn install(&self, target: HttpTarget, handler: T) -> Result<()> {
+        self.update(Change::Install { target, handler }).await
+    }
+
+    /// Revoke all rules in this run, including the helper's DNS and firewall
+    /// targets. The caller closes old handlers before clearing and can install
+    /// new ones after the helper acknowledges the empty revision.
+    pub async fn clear(&self) -> Result<()> {
+        self.update(Change::Clear).await
+    }
+
+    async fn update(&self, change: Change<T>) -> Result<()> {
         ensure!(
             !self.shared.retired.load(Ordering::Acquire),
             "egress run is retired"
         );
         let (reply, receive) = oneshot::channel();
         self.updates
-            .try_send(Update {
-                target,
-                handler,
-                reply,
-            })
+            .try_send(Update { change, reply })
             .map_err(|_| anyhow!("egress installation queue is closed or full"))?;
         receive
             .await
@@ -205,12 +216,13 @@ impl<T> Controller<T> {
                     if update.reply.is_closed() {
                         continue;
                     }
-                    let prepared = self
-                        .shared
-                        .rules
-                        .lock()
-                        .unwrap()
-                        .prepare(update.target, update.handler);
+                    let prepared = {
+                        let rules = self.shared.rules.lock().unwrap();
+                        match update.change {
+                            Change::Install { target, handler } => rules.prepare(target, handler),
+                            Change::Clear => rules.prepare_clear(),
+                        }
+                    };
                     match prepared {
                         Ok(prepared) => break (prepared, update.reply),
                         Err(error) => {

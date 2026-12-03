@@ -1,0 +1,12 @@
+{
+  "name": "cellar-primitive-guest-storage",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@cellar/sdk": "file:../../packages/cellar-sdk"
+  },
+  "scripts": {
+    "build": "node ../../tools/javascript/build.mjs javascript.json"
+  }
+}

@@ -110,29 +110,127 @@ fn sandbox_private_admission_authenticates_configured_application_namespace() ->
         durability: Durability::Quorum,
         retry_until_ms: 1000,
     };
-    let admit = |selected: &RaftClass, admission| {
+    let admit = |selected: &RaftClass, request: &CommandRequest, admission| {
         validate_admission(
             ExecutionLimits::default(),
             selected.schema_digest(),
             &target,
-            &request,
+            request,
             selected,
             &input,
             admission,
         )
     };
     assert!(
-        admit(&class, CommandAdmission::Event).is_ok(),
+        admit(&class, &request, CommandAdmission::Event).is_ok(),
         "configured Sandbox identity must admit"
     );
     let foreign = configured("another-app")?;
     assert!(
-        admit(&foreign, CommandAdmission::Event).is_err(),
+        admit(&foreign, &request, CommandAdmission::Event).is_err(),
         "another application must not authenticate this identity"
     );
     assert!(
-        admit(&class, CommandAdmission::Public).is_err(),
+        admit(&class, &request, CommandAdmission::Public).is_err(),
         "ordinary ingress must not mint private authority"
     );
+    let mut binding_request = request;
+    let mut client = [9; 16];
+    client[..4].copy_from_slice(b"RCB1");
+    binding_request.id = CommandId::new(ClientId::new(client)?, 1)?;
+    assert!(matches!(
+        admit(&class, &binding_request, CommandAdmission::Event),
+        Err(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability
+        ))
+    ));
+    assert!(admit(&class, &binding_request, CommandAdmission::BindingEvent).is_ok());
+    assert!(admit(&foreign, &binding_request, CommandAdmission::BindingEvent).is_err());
+    assert!(admit(&class, &binding_request, CommandAdmission::Binding).is_err());
+    Ok(())
+}
+
+#[test]
+fn binding_client_requires_private_staging_but_preserves_exact_receipt_lookup() -> anyhow::Result<()>
+{
+    let class = RaftClass::new("Counter", 1, [41; 32])?
+        .cell_rpc("Add", [42; 32])?
+        .json_cell_rpc("Unexported", [43; 32])?;
+    let cell = CellHistory {
+        cluster: ClusterId::new([1; 16])?,
+        namespace: NamespaceId::new([2; 16])?,
+        incarnation: IncarnationId::new([3; 16])?,
+        cell: CellId::new("Counter:target")?,
+    };
+    let contract = class.binding_contract("Add").unwrap();
+    let unexported = class.contract("Unexported").unwrap();
+    assert!(class
+        .validate_command_admission(&unexported, CommandAdmission::Public)
+        .is_ok());
+    assert!(class
+        .validate_command_admission(&unexported, CommandAdmission::Binding)
+        .is_err());
+    let input = crate::application::consensus::native_rpc::encode_request(
+        None,
+        &crate::engine_api::RpcData::Json("[1]".into()),
+        1024,
+    )?;
+    let mut client = [9; 16];
+    client[..4].copy_from_slice(b"RCB1");
+    let mut request = CommandRequest {
+        id: CommandId::new(ClientId::new(client)?, 1)?,
+        operation: contract.operation.clone(),
+        contract_digest: contract.digest,
+        request_digest: command_request_digest(&input),
+        durability: Durability::Quorum,
+        retry_until_ms: 1000,
+    };
+    let limits = ExecutionLimits::default();
+    let schema = class.schema_digest();
+    assert!(matches!(
+        validate_admission(
+            limits,
+            schema,
+            &cell,
+            &request,
+            &class,
+            &input,
+            CommandAdmission::Public
+        ),
+        Err(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability
+        ))
+    ));
+    assert_eq!(
+        validate_admission(
+            limits,
+            schema,
+            &cell,
+            &request,
+            &class,
+            &input,
+            CommandAdmission::Binding
+        )?,
+        contract
+    );
+    assert_eq!(
+        validate(limits, schema, &cell, &request, &class, &input, false)?,
+        contract
+    );
+    request.id = CommandId::new(ClientId::new([9; 16])?, 1)?;
+    assert!(matches!(
+        validate_admission(
+            limits,
+            schema,
+            &cell,
+            &request,
+            &class,
+            &input,
+            CommandAdmission::Binding
+        ),
+        Err(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability
+        ))
+    ));
     Ok(())
 }

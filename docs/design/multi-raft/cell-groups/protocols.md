@@ -577,6 +577,13 @@ infer absence. A newer-term barrier after committed partial roots retains the
 existing refusal behavior. Changed images still inspect receipt identity,
 conflicts and replicated pruning floors.
 
+A settled invocation receipt records its terminal state and checkpoint count
+under the original client and sequence. The command and receipt output gates
+compare that state as part of the stored receipt. The caller receives
+`CommandFailure::Interrupted` after the required proof. The result identifies
+the committed checkpoint prefix and guarantees that the final transaction
+cannot commit.
+
 A leader may combine commit-only hard-state metadata with that atomic root
 publication when every entry in the newly committed prefix has an exact live
 retained SQL preparation. Inspection is bounded by the existing owner event

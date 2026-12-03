@@ -146,6 +146,9 @@ pub struct Endpoints {
     pub observation: String,
     /// The node's peer listener.
     pub peer: String,
+    /// The managed operator listener, on the first initial voter only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<String>,
 }
 
 /// One process slot the runner created before the test started.
@@ -208,15 +211,13 @@ impl Plan {
         let mut assigned = BTreeSet::new();
         for slot in &self.slots {
             ensure!(
-                slots.insert(slot.slot)
-                    && assigned.insert(slot.process.as_str())
-                    && processes.contains(slot.process.as_str()),
-                "plan slot {} repeats a slot/process or names an unlisted process",
+                slots.insert(slot.slot) && assigned.insert(slot.process.as_str()),
+                "plan slot {} repeats or names an unlisted process",
                 slot.slot
             );
         }
         ensure!(
-            slots.len() == processes.len(),
+            assigned == processes,
             "every planned process needs exactly one slot"
         );
         ensure!(!self.cells.is_empty(), "primitive plan names no cells");
@@ -278,7 +279,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// Hash the exact result and state bytes. `error_code` is only for refusals.
+    /// Hash the exact result and state bytes.
     pub fn new(
         outcome: OutcomeKind,
         result: &[u8],

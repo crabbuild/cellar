@@ -920,13 +920,14 @@ impl CellGroupSqlPool {
         .await
     }
 
-    pub(crate) async fn stage_event_lookup(
+    pub(crate) async fn stage_command_lookup(
         &self,
         options: CellSqlOptions,
         authority: CellExecutionAuthority,
         attempt: CommandAttempt,
         class: Arc<crate::application::consensus::RaftClass>,
         input: Vec<u8>,
+        admission: CommandAdmission,
     ) -> Result<CellSqlOutcome, CellSqlStageFailure> {
         self.stage_compiled_owned(
             options,
@@ -936,7 +937,7 @@ impl CellGroupSqlPool {
             worker::Callback::Registered {
                 class,
                 input: input.into_boxed_slice(),
-                admission: CommandAdmission::Event,
+                admission,
                 commits: None,
             },
         )

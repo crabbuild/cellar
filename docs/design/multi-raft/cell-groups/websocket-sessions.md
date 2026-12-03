@@ -33,7 +33,7 @@ enter a command receipt, replicated image or archive.
 | `auto_response_timestamp` | Kept by the session owner, which reports it with each inbound event and lease probe. The leader returns the latest reported value. |
 | `Invocation::WebSocketOpen`, `Invocation::WebSocketMessage`, `Invocation::WebSocketClose` | One framework command per open of a dialed socket, inbound frame or close, executed by the cell's current leader. |
 | `Context::connect_websocket`, `Context::upgrade_websocket` | Dial from the executing leader's process during the invocation; that process owns the session. See [cell-dialed sessions](#cell-dialed-sessions). |
-| `Context::accept_websocket`, `WebSocket::next`, `WebSocket::closed`, `WebSocket::accept`, `WebSocket::accept_polled` | Refuse with `UnsupportedCapability`; see [polled endpoints](#polled-endpoints). Use `accept_hibernating` and invocation delivery. |
+| `Context::accept_websocket`, `WebSocket::next`, `WebSocket::closed`, `WebSocket::accept`, `WebSocket::accept_polled` | Shared invocation-delivered sockets refuse with `UnsupportedCapability`. An invocation-owned port client can poll `next` and `closed`. See [polled endpoints](#polled-endpoints). |
 
 Inbound frames are delivered in order per socket and at most once. An event
 whose outcome is unknown, for example because the leader moved before its
@@ -264,8 +264,8 @@ buffer. They are submitted in order after the `Open` event.
 
 ## Polled endpoints
 
-Shared-group cells use invocation delivery only. Endpoints that an event polls
-with `next` or `closed` refuse with `UnsupportedCapability`:
+Shared-group server endpoints use invocation delivery. The following server
+endpoints refuse with `UnsupportedCapability`:
 
 - `WebSocket::accept` pins a resident activation, which a shared cell does not
   have.
@@ -276,9 +276,10 @@ with `next` or `closed` refuse with `UnsupportedCapability`:
   transport belongs to its own owner process and cannot be bound to the
   consuming invocation.
 
-A future polled client would need its own owner scoped to one invocation, with
-sends held until a checkpoint proves the invocation's writes. No such owner is
-planned while invocation delivery covers dialed and accepted sessions.
+[`Port::connect_websocket`](container-port-sessions.md#dialed-and-tcp-variants)
+opens a client that can poll `next` and `closed` in its opening invocation.
+Its transport is retired when the invocation ends. Sends wait for proof of the
+invocation's preceding writes.
 
 ## Ownership change and transport loss
 

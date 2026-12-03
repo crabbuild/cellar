@@ -109,6 +109,8 @@ impl CellGroupController {
             }
         };
         let (reply, receiver) = oneshot::channel();
+        tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "controller_submit",
+            creation = ?command, at_ms = shared.domain.mono_ms().ok(), deadline_ms = deadline);
         shared
             .requests
             .try_send(requests::Request::Enrollment(Box::new(Request {

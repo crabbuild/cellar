@@ -144,6 +144,7 @@ impl Fixture {
             max_sessions: 4,
             max_body_bytes: 4096,
             max_operation_ms: 5000,
+            outbound: None,
         };
         let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
         let files = Arc::new(Files::default());
@@ -282,6 +283,131 @@ async fn durable_snapshot_reads_do_not_wait_for_directory_sync() -> Result<()> {
     f.files.release();
     f.domain.shutdown().await;
     result?
+}
+
+#[tokio::test]
+async fn configured_callbacks_require_the_published_original_receipt() -> Result<()> {
+    use cellar::sdk::containers::ExecutionControllerBackend;
+
+    let files = Arc::new(Files::default());
+    let domain = Arc::new(ExecutionDomain::with_filesystem(
+        tokio::runtime::Handle::current(),
+        files.clone(),
+        None,
+    ));
+    let f = super::super::receipt_tests::fixture_in_domain(domain.clone()).await?;
+    let result = domain
+        .run(async {
+            let opening = [3; 16];
+            let claim = f.current.clone();
+            let key = key(&claim);
+            let id = super::super::hex(&opening);
+            f.backend
+                .update(move |state| {
+                    state.reserve(PhysicalOperation {
+                        claim,
+                        operation: ExecutionOperation::new(
+                            opening,
+                            ExecutionOperationKind::Configure,
+                            b"outbound rule",
+                            1,
+                        )?,
+                        outcome: None,
+                        awaiting_outbound_entry: false,
+                    })
+                })
+                .await?;
+
+            files.arm(false);
+            let backend = f.backend.clone();
+            let writer = domain.spawn(async move {
+                backend
+                    .record_outcome(key, id, ExecutionOutcome::Completed(Vec::new()))
+                    .await
+            })?;
+            files.wait_entered().await?;
+            let pending = f
+                .backend
+                .clone()
+                .configured_session(f.current.clone(), opening, vec![])
+                .await;
+            ensure!(matches!(
+                pending
+                    .err()
+                    .and_then(|error| error.downcast::<ExecutionControllerFailure>().ok()),
+                Some(ExecutionControllerFailure::RecoveryPending)
+            ));
+            files.release();
+            writer.await??;
+            f.backend.journal.view(|state| {
+                state.check_configured_session(&f.current, opening)?;
+                ensure!(state.check_configured_session(&f.current, [1; 16]).is_err());
+                Ok(())
+            })
+        })
+        .await;
+    files.release();
+    domain.shutdown().await;
+    result?
+}
+
+#[tokio::test]
+async fn reopened_journal_refuses_only_outbound_rules_reserved_before_entry() -> Result<()> {
+    let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
+    let fixture = super::super::receipt_tests::fixture_in_domain(domain.clone()).await?;
+    let result = async {
+        let operation = |id| {
+            ExecutionOperation::new(id, ExecutionOperationKind::Configure, b"outbound rule", 1)
+        };
+        let reserved = operation([3; 16])?;
+        let entered = operation([4; 16])?;
+        let claim = fixture.current.clone();
+        let original_claim = claim.clone();
+        let operations = [reserved.clone(), entered.clone()];
+        fixture
+            .backend
+            .update(move |state| {
+                for operation in operations {
+                    state.reserve(PhysicalOperation {
+                        claim: original_claim.clone(),
+                        operation,
+                        outcome: None,
+                        awaiting_outbound_entry: true,
+                    })?;
+                }
+                Ok(())
+            })
+            .await?;
+
+        let entry_claim = claim.clone();
+        let entry_operation = entered.clone();
+        fixture
+            .backend
+            .update(move |state| state.enter_outbound(&entry_claim, &entry_operation))
+            .await?;
+        let options = fixture.backend.options.clone();
+        let fs = domain.run(async { cellar::asyncrt::fs() }).await?;
+        drop(fixture);
+
+        let reopened = domain
+            .blocking(move || Journal::open(options, fs, "receipt-fixture-engine"))?
+            .await??;
+        reopened.view(|state| {
+            let slot = &state.slots[&key(&claim)];
+            ensure!(!slot.active, "reopen admitted an old fence");
+            for (operation, expected) in
+                [(reserved, Some(ExecutionOutcome::Refused)), (entered, None)]
+            {
+                let original = &slot.operations[&super::super::hex(&operation.id)];
+                ensure!(original.claim == claim && original.operation == operation);
+                ensure!(!original.awaiting_outbound_entry && original.outcome == expected);
+            }
+            Ok(())
+        })
+    }
+    .await;
+    domain.shutdown().await;
+    result
 }
 
 #[tokio::test]

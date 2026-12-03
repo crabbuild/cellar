@@ -104,32 +104,6 @@ pub struct CommandReceipt {
     pub durability: Durability,
 }
 
-impl CommandReceipt {
-    fn from_response(
-        id: CommandId,
-        response: CellCommandResponse,
-    ) -> Result<Self, Arc<CellCommandError>> {
-        if let Some(interruption) = response.interruption() {
-            return Err(Arc::new(CellCommandError {
-                command: id,
-                ambiguous: false,
-                cause: Box::new(CellDispatchError::Execution(
-                    crate::raft::execution::ExecutionError::Refused(interruption),
-                )),
-            }));
-        }
-        let CellVersionObservation { version, witness } = response.observation();
-        Ok(Self {
-            id,
-            result: response.result().to_vec(),
-            version,
-            witness,
-            version_token: response.token().clone(),
-            durability: response.durability(),
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryResult {
     pub result: Vec<u8>,
@@ -173,9 +147,11 @@ mod sql_ingress_lanes;
 mod startup;
 mod stop;
 mod transition;
+mod unmanaged_repair;
 pub use membership::CellGroupControlError;
 pub(crate) use services::{ControlServiceCompletion, ControlServiceKind, ControlServiceLease};
 pub use startup::CellGroupStartupError;
+pub use unmanaged_repair::UnmanagedReplacementPreflight;
 pub(crate) mod resources;
 use close::Close;
 pub use close::{MutationOutcomes, RaftCloseError, RaftCloseReport, RaftGroupCloseReport};
@@ -583,7 +559,15 @@ impl RaftCellHandle {
         async move {
             let _owner = owner;
             let response = accepted.map_err(Arc::new)?.response().await?;
-            CommandReceipt::from_response(id, response)
+            let CellVersionObservation { version, witness } = response.observation();
+            Ok(CommandReceipt {
+                id,
+                result: response.result().to_vec(),
+                version,
+                witness,
+                version_token: response.token().clone(),
+                durability: response.durability(),
+            })
         }
     }
 

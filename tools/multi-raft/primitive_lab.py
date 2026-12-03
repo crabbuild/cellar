@@ -133,6 +133,8 @@ def slot_configuration(slot, mode, deployment, paths, store, ingress, admin, vot
               "minimum": deployment["minimum"], "token": paths["token"], "version_key": paths["version_key"],
               "tls": {"ca": paths["ca"], "certificate": paths["certificate"], "key": paths["key"]},
               "store": store, "ingress": ingress, "voters": voters}
+    if deployment.get("binding") == "kv":
+        config["binding"] = "kv"
     if admin is not None:
         config["admin"] = admin
     return config
@@ -368,6 +370,8 @@ class Development:
             "command": f"http://127.0.0.1:{voter['ingress']}",
             "observation": f"http://127.0.0.1:{voter['ingress']}/observe",
             "peer": f"127.0.0.1:{voter['internal']}"}} for voter, process in zip(self.voters, processes)]
+        if self.mode == "managed":
+            records[0]["endpoints"]["admin"] = f"http://127.0.0.1:{self.voters[0]['admin']}"
         return processes, records, {"container": None, **store}
 
     def start_standby(self, timeout=120):

@@ -348,6 +348,8 @@ pub(crate) enum Counter {
     SqlStageAdmissionRefusals,
     SqlStageExecutionRefusals,
     SqlPrivateOpenRefusals,
+    SqlInvocationWriterParks,
+    SqlInvocationWriterResumes,
     CellCommandSubmissionRejections,
     CellCommandSettlementOverloads,
     CellNameSelections,
@@ -361,10 +363,9 @@ pub(crate) enum Counter {
     CellApplyPrefetchAdmissionRefusals,
     CellApplyPrefetchSkipped,
     CellCommandDeadlineRefusals,
-    CellInvocationSettlements,
 }
 
-const COUNTERS: [Counter; 102] = [
+const COUNTERS: [Counter; 103] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -441,6 +442,8 @@ const COUNTERS: [Counter; 102] = [
     Counter::SqlStageAdmissionRefusals,
     Counter::SqlStageExecutionRefusals,
     Counter::SqlPrivateOpenRefusals,
+    Counter::SqlInvocationWriterParks,
+    Counter::SqlInvocationWriterResumes,
     Counter::CellCommandSubmissionRejections,
     Counter::CellCommandSettlementOverloads,
     Counter::CellNameSelections,
@@ -466,7 +469,6 @@ const COUNTERS: [Counter; 102] = [
     Counter::CellReadExecutionRefusals,
     Counter::CellNameDiscoveryRefusals,
     Counter::CellResourceHistoryDiscoveries,
-    Counter::CellInvocationSettlements,
 ];
 
 impl Counter {
@@ -490,6 +492,8 @@ impl Counter {
             Self::SqlStageAdmissionRefusals => "sql_stage_admission_refusals",
             Self::SqlStageExecutionRefusals => "sql_stage_execution_refusals",
             Self::SqlPrivateOpenRefusals => "sql_private_open_refusals",
+            Self::SqlInvocationWriterParks => "sql_invocation_writer_parks",
+            Self::SqlInvocationWriterResumes => "sql_invocation_writer_resumes",
             Self::CellCommandSubmissionRejections => "cell_command_submission_rejections",
             Self::CellCommandSettlementOverloads => "cell_command_settlement_overloads",
             Self::CellCommandDeadlineRefusals => "cell_command_deadline_refusals",
@@ -502,7 +506,6 @@ impl Counter {
             Self::CellApplyPrefetchSkipped => "cell_apply_prefetch_skipped",
             Self::CellBindingRecoveryClaims => "cell_binding_recovery_claims",
             Self::CellBindingRecoverySettlements => "cell_binding_recovery_settlements",
-            Self::CellInvocationSettlements => "cell_invocation_settlements",
             Self::CellNameSelections => "cell_name_quorum_selections",
             Self::CellKvResolvedPayloadPreparations => "cell_kv_resolved_payload_preparations",
             Self::CellKvLocalPayloadPreparations => "cell_kv_local_payload_preparations",

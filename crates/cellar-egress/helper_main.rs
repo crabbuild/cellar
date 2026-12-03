@@ -9,6 +9,7 @@ fn main() -> anyhow::Result<()> {
     let mut session = None;
     let mut internet = false;
     let mut https = false;
+    let mut isolate_inbound = false;
     let mut upstream = None;
     let mut http_port = 39189;
     let mut dns_port = 39190;
@@ -32,6 +33,11 @@ fn main() -> anyhow::Result<()> {
             }
             "--internet" => internet = value.parse().context("invalid helper internet option")?,
             "--https" => https = value.parse().context("invalid helper HTTPS option")?,
+            "--isolate-inbound" => {
+                isolate_inbound = value
+                    .parse()
+                    .context("invalid helper inbound isolation option")?
+            }
             "--dns" => upstream = Some(value.parse().context("invalid helper DNS upstream")?),
             "--http-port" => http_port = value.parse().context("invalid helper HTTP port")?,
             "--dns-port" => dns_port = value.parse().context("invalid helper DNS port")?,
@@ -71,7 +77,8 @@ fn main() -> anyhow::Result<()> {
         let output = tokio::net::unix::pipe::Sender::from_owned_fd(
             std::io::stdout().as_fd().try_clone_to_owned()?,
         )?;
-        helper::run(tokio::io::join(input, output), config).await
+        helper::run_with_inbound_fence(tokio::io::join(input, output), config, isolate_inbound)
+            .await
     })
 }
 

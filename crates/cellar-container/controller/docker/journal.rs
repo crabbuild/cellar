@@ -4,8 +4,8 @@
 use super::DockerOptions;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::containers::{
-    ExecutionClaim, ExecutionControllerFailure, ExecutionOperation, ExecutionOutcome,
-    ExecutionPendingOperation,
+    ExecutionClaim, ExecutionControllerFailure, ExecutionOperation, ExecutionOperationKind,
+    ExecutionOutcome, ExecutionPendingOperation,
 };
 use cellar_ltx::{FileSystem, HostFileLock};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,9 @@ pub(super) struct PhysicalOperation {
     pub claim: ExecutionClaim,
     pub operation: ExecutionOperation,
     pub outcome: Option<ExecutionOutcome>,
+    /// An outbound rule is reserved but cannot reach its helper until this
+    /// marker has been cleared in a synced journal transition.
+    pub awaiting_outbound_entry: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -70,6 +73,26 @@ impl State {
         Ok(())
     }
 
+    pub fn enter_outbound(
+        &mut self,
+        claim: &ExecutionClaim,
+        operation: &ExecutionOperation,
+    ) -> Result<()> {
+        self.check(claim)?;
+        let entry = self
+            .slots
+            .get_mut(&key(claim))
+            .and_then(|slot| slot.operations.get_mut(&super::hex(&operation.id)))
+            .filter(|entry| entry.claim == *claim && entry.operation == *operation)
+            .context(ExecutionControllerFailure::ConflictingRequest)?;
+        ensure!(
+            entry.awaiting_outbound_entry && entry.outcome.is_none(),
+            ExecutionControllerFailure::UnknownOperation
+        );
+        entry.awaiting_outbound_entry = false;
+        Ok(())
+    }
+
     fn current_slot(&self, claim: &ExecutionClaim) -> Result<&Slot> {
         ensure!(
             !self.revoked.contains(&history(claim)?),
@@ -104,6 +127,32 @@ impl State {
         );
         ensure!(slot.active, ExecutionControllerFailure::Busy);
         Ok(())
+    }
+
+    pub fn check_configured_session(
+        &self,
+        claim: &ExecutionClaim,
+        opening: [u8; 16],
+    ) -> Result<()> {
+        let slot = self.current_slot(claim)?;
+        ensure!(slot.high == *claim, ExecutionControllerFailure::StaleClaim);
+        ensure!(slot.active, ExecutionControllerFailure::RecoveryPending);
+        let operation = slot
+            .operations
+            .get(&super::hex(&opening))
+            .filter(|operation| {
+                operation.claim == *claim
+                    && operation.operation.kind == ExecutionOperationKind::Configure
+            })
+            .context(ExecutionControllerFailure::StaleClaim)?;
+        // The helper can install its route before the replacement journal is
+        // synced. Receiving or acknowledging callbacks requires the original
+        // operation's published receipt.
+        match &operation.outcome {
+            Some(ExecutionOutcome::Completed(bytes)) if bytes.is_empty() => Ok(()),
+            None => anyhow::bail!(ExecutionControllerFailure::RecoveryPending),
+            Some(_) => anyhow::bail!(ExecutionControllerFailure::StaleClaim),
+        }
     }
 
     pub fn original_operation(
@@ -257,7 +306,10 @@ impl Journal {
                 ensure!(
                     *id == super::hex(&operation.operation.id)
                         && self::key(&operation.claim) == *key
-                        && operation.claim.sequence() <= slot.high.sequence(),
+                        && operation.claim.sequence() <= slot.high.sequence()
+                        && (!operation.awaiting_outbound_entry
+                            || (operation.outcome.is_none()
+                                && operation.operation.kind == ExecutionOperationKind::Configure)),
                     "invalid Docker backend operation inventory"
                 );
             }
@@ -281,6 +333,14 @@ impl Journal {
                     .transition
                     .checked_add(1)
                     .context("Docker fence transition exhausted")?;
+                for operation in slot.operations.values_mut() {
+                    if operation.awaiting_outbound_entry {
+                        // The original owner is excluded by the store lock.
+                        // Helper entry was impossible while this marker held.
+                        operation.awaiting_outbound_entry = false;
+                        operation.outcome = Some(ExecutionOutcome::Refused);
+                    }
+                }
             }
             Ok(())
         })?;

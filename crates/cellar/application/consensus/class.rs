@@ -429,6 +429,7 @@ enum CommandHandler {
     NativeCellRpc { method: String, json_only: bool },
     NativeWork,
     NativeEventRpc,
+    NativeContainerOutbound,
     NativeFetch,
     NativeWebSocket,
 }
@@ -439,11 +440,32 @@ pub(crate) enum CommandAdmission {
     Public,
     System,
     Event,
+    Binding,
+    BindingEvent,
 }
 
 impl CommandAdmission {
     pub(crate) fn is_system(self) -> bool {
         self == Self::System
+    }
+
+    pub(crate) fn is_event(self) -> bool {
+        matches!(self, Self::Event | Self::BindingEvent)
+    }
+
+    pub(crate) fn validate_client(
+        self,
+        client: super::ClientId,
+    ) -> Result<(), super::CommandFailure> {
+        // System commands already require their exact cell-scoped client.
+        if self.is_system() {
+            return Ok(());
+        }
+        let binding = matches!(self, Self::Binding | Self::BindingEvent);
+        if binding != client.bytes().starts_with(b"RCB1") {
+            return Err(super::CommandFailure::UnsupportedCapability);
+        }
+        Ok(())
     }
 }
 
@@ -836,6 +858,21 @@ impl RaftClass {
                 .try_into()
                 .map_err(|_| RegistrationError::Invalid("native container adapter digest"))?,
         )?;
+        if binding.supports_outbound() {
+            let contract = super::native_container_outbound::contract();
+            if self.system_commands.contains_key(&contract.operation)
+                || self.system_commands.len() >= 64
+            {
+                return Err(RegistrationError::Invalid("container outbound command"));
+            }
+            self.system_commands.insert(
+                contract.operation,
+                Command {
+                    digest: contract.digest,
+                    handler: CommandHandler::NativeContainerOutbound,
+                },
+            );
+        }
         self.container_adapter = Some(binding);
         self.bind_command_manifest();
         Ok(self)
@@ -1010,6 +1047,9 @@ impl RaftClass {
         host: &crate::raft::host::RaftHostOptions,
     ) -> anyhow::Result<()> {
         self.validate_cell_factory()?;
+        let outbound = self
+            .system_commands
+            .contains_key(super::native_container_outbound::OPERATION);
         if let Some(supervision) = &self.provider_supervision {
             anyhow::ensure!(
                 supervision.max_attempt_timeout_ms().is_none_or(|timeout| {
@@ -1027,7 +1067,8 @@ impl RaftClass {
             anyhow::ensure!(
                 self.has_cell_factory()
                     && host.execution.max_pending_transactions > 0
-                    && host.execution.max_client_identities >= 2
+                    && host.execution.max_client_identities
+                        >= 2 + usize::from(outbound && self.has_scheduled_work())
                     && host.execution.max_retained_receipts >= 2
                     && host.execution.envelope.max_payload_bytes >= 64 * 1024
                     && host.execution.envelope.max_decoded_bytes >= 64 * 1024
@@ -1064,7 +1105,7 @@ impl RaftClass {
                 "outbox requires owned scheduler and bounded metadata/command/receipt/image capacity");
         }
         for inbox in self.inboxes.values() {
-            let internal = usize::from(self.has_system_commands());
+            let internal = usize::from(self.has_scheduled_work()) + usize::from(outbound);
             anyhow::ensure!(
                 host.max_input_bytes >= crate::raft::effects::delivery::MAX_REQUEST
                     && host.execution.max_result_bytes
@@ -1324,6 +1365,7 @@ impl RaftClass {
             }
             CommandHandler::Registered(_)
             | CommandHandler::NativeWork
+            | CommandHandler::NativeContainerOutbound
             | CommandHandler::NativeEventRpc => None,
         }
     }
@@ -1375,6 +1417,7 @@ impl RaftClass {
             CommandHandler::NativeFetch | CommandHandler::NativeWebSocket => Some(false),
             CommandHandler::Registered(_)
             | CommandHandler::NativeWork
+            | CommandHandler::NativeContainerOutbound
             | CommandHandler::NativeEventRpc => None,
         }
     }
@@ -1665,6 +1708,7 @@ impl RaftClass {
                     CommandHandler::JsonCellRpc
                         | CommandHandler::NativeCellRpc { .. }
                         | CommandHandler::NativeWork
+                        | CommandHandler::NativeContainerOutbound
                         | CommandHandler::NativeEventRpc
                         | CommandHandler::NativeFetch
                         | CommandHandler::NativeWebSocket
@@ -1682,6 +1726,7 @@ impl RaftClass {
                     CommandHandler::JsonCellRpc
                         | CommandHandler::NativeCellRpc { .. }
                         | CommandHandler::NativeWork
+                        | CommandHandler::NativeContainerOutbound
                         | CommandHandler::NativeEventRpc
                         | CommandHandler::NativeFetch
                         | CommandHandler::NativeWebSocket
@@ -1699,7 +1744,10 @@ impl RaftClass {
     ) -> anyhow::Result<HandlerFuture<Vec<u8>>> {
         if contract.operation == super::native_event_rpc::OPERATION {
             self.validate_command_admission(contract, CommandAdmission::Event)?;
-        } else if contract.operation == super::native_work::OPERATION {
+        } else if matches!(
+            contract.operation.as_str(),
+            super::native_work::OPERATION | super::native_container_outbound::OPERATION
+        ) {
             self.validate_system_operation(contract)?;
         } else {
             self.validate_operation(contract)?;
@@ -1729,6 +1777,7 @@ impl RaftClass {
                 json_only: *json_only,
             },
             CommandHandler::NativeWork => CellRpcMethod::Work,
+            CommandHandler::NativeContainerOutbound => CellRpcMethod::ContainerOutbound,
             CommandHandler::NativeEventRpc => CellRpcMethod::Event,
             CommandHandler::NativeFetch => CellRpcMethod::Fetch,
             CommandHandler::NativeWebSocket => CellRpcMethod::WebSocket,
@@ -1898,6 +1947,13 @@ impl RaftClass {
         durability: Durability,
         input: &[u8],
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            id.client != super::native_container_outbound::client()
+                || !self
+                    .system_commands
+                    .contains_key(super::native_container_outbound::OPERATION),
+            super::CommandFailure::UnsupportedCapability
+        );
         let ingress = id.client == super::sql_ingress_identity::client();
         let event = self.event_contract().as_ref() == Some(contract);
         let fetch = self
@@ -2042,9 +2098,7 @@ impl RaftClass {
     /// System operations are absent from public discovery and normal command
     /// validation. Only the node's owned business-feature adapters use them.
     pub(crate) fn system_contract(&self, operation: &str) -> Option<OperationContract> {
-        if self.has_invocation_settlement()
-            && operation == crate::raft::invocation_settlement::OPERATION
-        {
+        if operation == crate::raft::receipts::SETTLE_INVOCATION && self.uses_cell_factory() {
             return Some(OperationContract {
                 operation: operation.into(),
                 kind: OperationKind::Command,
@@ -2055,16 +2109,24 @@ impl RaftClass {
             if operation == crate::raft::execution::binding_seal::OPERATION {
                 return Some(crate::raft::execution::binding_seal::contract());
             }
+            if operation == crate::raft::execution::binding_seal::RESERVE {
+                return Some(crate::raft::execution::binding_seal::reservation_contract());
+            }
             if matches!(
                 operation,
                 crate::storage::raft_binding_recovery::CLAIM
                     | crate::storage::raft_binding_recovery::SETTLE
                     | crate::storage::raft_binding_recovery::CONFIRM
             ) {
+                let domain = if operation == crate::storage::raft_binding_recovery::CLAIM {
+                    crate::storage::raft_binding_recovery::CLAIM_CONTRACT_DOMAIN
+                } else {
+                    operation.as_bytes()
+                };
                 return Some(OperationContract {
                     operation: operation.into(),
                     kind: OperationKind::Command,
-                    digest: Sha256::digest(operation.as_bytes()).into(),
+                    digest: Sha256::digest(domain).into(),
                 });
             }
         }
@@ -2137,15 +2199,26 @@ impl RaftClass {
         match admission {
             CommandAdmission::Public => self.validate_operation(contract),
             CommandAdmission::System => self.validate_system_operation(contract),
-            CommandAdmission::Event if self.event_contract().as_ref() == Some(contract) => Ok(()),
-            CommandAdmission::Event => Err(RegistrationError::ContractMismatch),
+            CommandAdmission::Binding
+                if self.binding_contract(&contract.operation).as_ref() == Some(contract) =>
+            {
+                Ok(())
+            }
+            CommandAdmission::Event | CommandAdmission::BindingEvent
+                if self.event_contract().as_ref() == Some(contract) =>
+            {
+                Ok(())
+            }
+            CommandAdmission::Binding
+            | CommandAdmission::Event
+            | CommandAdmission::BindingEvent => Err(RegistrationError::ContractMismatch),
         }
     }
 
     pub(crate) fn has_system_commands(&self) -> bool {
         !self.system_commands.is_empty()
             || self.has_binding_maintenance()
-            || self.has_invocation_settlement()
+            || self.uses_cell_factory()
     }
 
     /// Bindings require the shared recovery owner even without user effects.
@@ -2156,11 +2229,11 @@ impl RaftClass {
     }
 
     pub(crate) fn has_scheduled_work(&self) -> bool {
-        self.has_system_commands()
-    }
-
-    pub(crate) fn has_invocation_settlement(&self) -> bool {
-        self.uses_cell_factory()
+        self.system_commands
+            .keys()
+            .any(|name| name != super::native_container_outbound::OPERATION)
+            || self.has_binding_maintenance()
+            || self.uses_cell_factory()
     }
 
     pub(crate) fn has_binding_maintenance(&self) -> bool {
@@ -2240,19 +2313,16 @@ impl RaftClass {
             digest: request.contract_digest,
         };
         self.validate_system_operation(&contract)?;
-        if contract.operation == crate::raft::invocation_settlement::OPERATION {
+        if contract.operation == crate::raft::receipts::SETTLE_INVOCATION {
             let _guard = CallbackGuard::enter()?;
-            anyhow::ensure!(
-                input.len() <= crate::raft::invocation_settlement::MAX_KEY_BYTES,
-                super::CommandFailure::Overloaded
-            );
+            anyhow::ensure!(input.len() <= 256, super::CommandFailure::Overloaded);
             let key = serde_json::from_slice(input)?;
             let connection = transaction.framework()?;
-            let settled = crate::raft::invocation_settlement::settle(
+            let settled = crate::raft::receipts::settle_invocation(
                 &connection,
-                &key,
-                transaction.inputs().now_unix_millis,
+                key,
                 request.durability,
+                transaction.inputs().now_unix_millis,
             )?;
             return Ok(vec![u8::from(settled)]);
         }
@@ -2260,6 +2330,19 @@ impl RaftClass {
             let _guard = CallbackGuard::enter()?;
             return crate::raft::execution::binding_seal::execute(
                 self,
+                scope,
+                request.id,
+                request.durability,
+                transaction,
+                input,
+                limits,
+            );
+        }
+        if contract.operation == crate::raft::execution::binding_seal::RESERVE {
+            let _guard = CallbackGuard::enter()?;
+            return crate::raft::execution::binding_seal::reserve(
+                self,
+                scope,
                 request.id,
                 request.durability,
                 transaction,
@@ -2280,17 +2363,15 @@ impl RaftClass {
             );
             let connection = transaction.framework()?;
             if contract.operation == crate::storage::raft_binding_recovery::CLAIM {
-                let key = serde_json::from_slice(input)?;
-                return Ok(serde_json::to_vec(
-                    &crate::storage::raft_binding_recovery::claim(
-                        &connection,
-                        scope,
-                        origin,
-                        request.durability,
-                        transaction.inputs().now_unix_millis,
-                        &key,
-                    )?,
-                )?);
+                let claimed = crate::storage::raft_binding_recovery::claim(
+                    &connection,
+                    scope,
+                    origin,
+                    transaction.inputs().now_unix_millis,
+                    &serde_json::from_slice(input)?,
+                    request,
+                )?;
+                return Ok(vec![u8::from(claimed)]);
             }
             if contract.operation == crate::storage::raft_binding_recovery::CONFIRM {
                 crate::storage::raft_binding_recovery::confirm(
@@ -2487,7 +2568,12 @@ impl RaftClass {
         let mut hash = Sha256::new();
         hash.update(b"cellar-cell-class-call-schedule-1");
         hash.update(self.base_schema_digest);
-        hash.update(b"raft-receipt-rpc-deadline-1");
+        hash.update(b"raft-receipt-owner-target-reservation-1");
+        if self.uses_cell_factory() {
+            hash.update(crate::raft::receipts::SETTLE_INVOCATION.as_bytes());
+            hash.update(b"raft-invocation-owner-admission-1");
+            hash.update(b"binding-recovery-receipts-1");
+        }
         if self.sandbox_catalog {
             hash.update(b"shared-sandbox-catalog-1");
             hash.update(b"shared-sandbox-owner-minimum-1");
@@ -2606,13 +2692,10 @@ impl RaftClass {
         if self.has_binding_maintenance() {
             hash.update(b"binding-sequence-seal-1");
             hash.update(crate::raft::execution::binding_seal::contract().digest);
-            hash.update(crate::storage::raft_binding_recovery::CLAIM.as_bytes());
+            hash.update(crate::storage::raft_binding_recovery::CLAIM_CONTRACT_DOMAIN);
             hash.update(crate::storage::raft_binding_recovery::SETTLE.as_bytes());
             hash.update(crate::storage::raft_binding_recovery::CONFIRM.as_bytes());
             hash.update(b"binding-settlement-confirmation-1");
-        }
-        if self.has_invocation_settlement() {
-            hash.update(crate::raft::invocation_settlement::OPERATION.as_bytes());
         }
         if !self.system_commands.is_empty() {
             hash.update(b"system-commands-1");

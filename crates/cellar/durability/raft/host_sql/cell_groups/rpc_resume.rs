@@ -4,6 +4,7 @@
 
 use super::super::super::workspace_opening::SqlOpening;
 use super::*;
+use crate::raft::performance::{Counter, Registry};
 
 pub(super) struct ResumeOpening {
     task: SqlOpening,
@@ -17,7 +18,12 @@ impl ResumeOpening {
 }
 
 impl Suspended {
-    pub(super) fn try_park(&mut self, cache: &RpcCache, now: u64) -> Result<(), ExecutionError> {
+    pub(super) fn try_park(
+        &mut self,
+        cache: &RpcCache,
+        now: u64,
+        performance: &Registry,
+    ) -> Result<(), ExecutionError> {
         if self.commits.is_none() || !self.turn.can_park()? {
             return Ok(());
         }
@@ -44,6 +50,7 @@ impl Suspended {
         activation.fence = fence;
         cache.put(self.cell.clone(), activation.clone(), now)?;
         self.retention.lease.park()?;
+        performance.increment(Counter::SqlInvocationWriterParks, 1);
         Ok(())
     }
 
@@ -52,7 +59,7 @@ impl Suspended {
         cache: &RpcCache,
         cx: &mut Context<'_>,
         domain: &crate::asyncrt::DomainToken,
-        performance: &crate::raft::performance::Registry,
+        performance: &Registry,
         lane: Arc<tokio::sync::Semaphore>,
         stopped: &AtomicBool,
     ) -> Poll<Result<(), ExecutionError>> {
@@ -136,8 +143,7 @@ impl Suspended {
                     result,
                     Err(ExecutionError::Refused(CommandFailure::Overloaded))
                 ) {
-                    performance
-                        .increment(crate::raft::performance::Counter::SqlPrivateOpenRefusals, 1);
+                    performance.increment(Counter::SqlPrivateOpenRefusals, 1);
                 }
                 result?
             }
@@ -150,6 +156,7 @@ impl Suspended {
             .as_mut()
             .ok_or_else(unavailable)?
             .resume_rpc(&mut self.turn)?;
+        performance.increment(Counter::SqlInvocationWriterResumes, 1);
         Poll::Ready(Ok(()))
     }
 }

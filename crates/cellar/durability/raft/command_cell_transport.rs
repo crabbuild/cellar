@@ -6,7 +6,7 @@
 mod tests;
 
 use super::*;
-use crate::application::consensus::CommandFailure;
+use crate::application::consensus::{CommandAdmission, CommandFailure};
 use crate::raft::cell_groups::{
     CellDispatchError, CellGroupController, CellGroupDispatcher, CellGroupNamespaceStorage,
     CellRoutingLimits, EnrollmentRecord,
@@ -73,14 +73,6 @@ impl CellRemoteCommandResponse {
 
     pub fn retry_until_ms(&self) -> u64 {
         self.value.retry_until_ms
-    }
-
-    /// Return the original command's interrupted outcome under its authenticated proof.
-    pub fn interruption(&self) -> Option<CommandFailure> {
-        Some(CommandFailure::Interrupted {
-            command: self.command(),
-            checkpoints: self.value.interrupted_checkpoints?,
-        })
     }
 
     pub fn durability(&self) -> cellar_logic::consensus::Durability {
@@ -150,11 +142,6 @@ impl CellRemoteReceiptResponse {
         self.stored.as_ref().map(|receipt| receipt.result())
     }
 
-    /// Return a proven partial commitment for a retained original command.
-    pub fn interruption(&self) -> Option<CommandFailure> {
-        self.stored.as_ref()?.interruption()
-    }
-
     pub fn retry_until_ms(&self) -> Option<u64> {
         self.stored.as_ref().map(|receipt| receipt.retry_until_ms())
     }
@@ -184,8 +171,7 @@ impl CellRemoteReceiptResponse {
 }
 
 enum WriteCall {
-    Command(CellCommandCall),
-    Event(CellCommandCall),
+    Command(CellCommandCall, CommandAdmission),
     Binding(wire::binding::Call),
     Probe(CellCommandProbe),
     Enrollment(CellEnrollmentCall),
@@ -196,8 +182,7 @@ enum WriteCall {
 impl WriteCall {
     fn encode(&self, limit: usize) -> Result<Vec<u8>, TransportError> {
         match self {
-            Self::Command(c) => c.encode(limit),
-            Self::Event(c) => c.encode_event(limit),
+            Self::Command(c, admission) => c.encode_admitted(limit, *admission),
             Self::Binding(c) => c.encode(limit),
             Self::Probe(c) => c.encode(limit),
             Self::Enrollment(c) => c.encode(limit),
@@ -208,7 +193,7 @@ impl WriteCall {
 
     fn shorten_timeout(&mut self, remaining: u64) {
         let timeout = match self {
-            Self::Command(c) | Self::Event(c) => &mut c.timeout_ms,
+            Self::Command(c, _) => &mut c.timeout_ms,
             Self::Binding(c) => &mut c.timeout_ms,
             Self::Probe(c) => &mut c.timeout_ms,
             Self::Enrollment(c) => &mut c.timeout_ms,
@@ -220,7 +205,7 @@ impl WriteCall {
 
     fn input_bytes(&self) -> usize {
         match self {
-            Self::Command(c) | Self::Event(c) => c.request.input.len(),
+            Self::Command(c, _) => c.request.input.len(),
             Self::Binding(_) => 4096,
             Self::Enrollment(_) | Self::Probe(_) | Self::Name(_) => 0,
             Self::Receipt(c) => c.request.input.len(),
@@ -347,47 +332,21 @@ impl RaftTransport {
         route: &cellar_logic::cell_group::GroupRoute,
         cell: &CellHistory,
         member: MemberId,
-        call: CellCommandCall,
-        keys: VersionKeys,
-        deadline: u64,
-    ) -> Result<CellRemoteCommandResponse, TransportError> {
-        self.command_cell_kind(
-            route,
-            cell,
-            member,
-            WriteCall::Command(call),
-            keys,
-            deadline,
-        )
-        .await
-    }
-
-    pub(in crate::raft) async fn event_cell(
-        &self,
-        route: &cellar_logic::cell_group::GroupRoute,
-        cell: &CellHistory,
-        member: MemberId,
-        call: CellCommandCall,
-        keys: VersionKeys,
-        deadline: u64,
-    ) -> Result<CellRemoteCommandResponse, TransportError> {
-        self.command_cell_kind(route, cell, member, WriteCall::Event(call), keys, deadline)
-            .await
-    }
-
-    async fn command_cell_kind(
-        &self,
-        route: &cellar_logic::cell_group::GroupRoute,
-        cell: &CellHistory,
-        member: MemberId,
-        call: WriteCall,
+        (call, admission): (CellCommandCall, CommandAdmission),
         keys: VersionKeys,
         deadline: u64,
     ) -> Result<CellRemoteCommandResponse, TransportError> {
         let response = self
             .handle
             .0
-            .write_cell(route, cell, member, call, Some(keys), deadline)
+            .write_cell(
+                route,
+                cell,
+                member,
+                WriteCall::Command(call, admission),
+                Some(keys),
+                deadline,
+            )
             .await?;
         let WriteValue::Command(value) = response.value else {
             return Err(TransportError::Protocol);
@@ -474,9 +433,7 @@ impl RaftTransport {
                 result: std::mem::take(&mut value.value.value.result),
                 minimum_durability: value.minimum_durability.ok_or(TransportError::Protocol)?,
                 retry_until_ms: value.value.retry_until_ms,
-                rpc_step: value.value.interrupted_checkpoints,
-                rpc_due_at: None,
-                rpc_interrupted: value.value.interrupted_checkpoints.is_some(),
+                rpc: crate::raft::execution::RpcReceiptState::Completed,
             })
         } else {
             None
@@ -538,7 +495,7 @@ impl State {
         keys: Option<VersionKeys>,
         deadline: u64,
     ) -> Result<WriteResponse, TransportError> {
-        let command = matches!(&call, WriteCall::Command(_) | WriteCall::Event(_));
+        let command = matches!(&call, WriteCall::Command(..));
         let QueuedCellWrite { _cancel, result } = self
             .queue_cell_write(route, cell, member, call, keys, deadline)
             .map_err(|error| command_not_sent(command, error))?;
@@ -692,7 +649,7 @@ impl State {
         mut request: SendCellWrite,
         connection: &mut Option<QueryConnection>,
     ) -> bool {
-        let command = matches!(&request.call, WriteCall::Command(_) | WriteCall::Event(_));
+        let command = matches!(&request.call, WriteCall::Command(..));
         let mut exchange_started = false;
         let result = self
             .query_until(
@@ -729,8 +686,7 @@ impl State {
                         request.route.schema_digest,
                     )?;
                     let route = match &request.call {
-                        WriteCall::Command(_) => route.for_command()?,
-                        WriteCall::Event(_) => route.for_event_command()?,
+                        WriteCall::Command(_, admission) => route.for_command_admission(*admission)?,
                         WriteCall::Binding(_) => route.for_binding_retirement()?,
                         WriteCall::Probe(_) => route.for_command_probe()?,
                         WriteCall::Enrollment(_) => route.for_enrollment()?,
@@ -739,7 +695,7 @@ impl State {
                     };
                     use crate::raft::performance::Counter;
                     match request.call {
-                        WriteCall::Command(_) | WriteCall::Event(_) => {
+                        WriteCall::Command(..) => {
                             self.performance.increment(Counter::CellCommandAttempts, 1)
                         }
                         WriteCall::Probe(_) => {
@@ -789,7 +745,7 @@ impl State {
                             result?;
                             return Ok(WriteValue::Binding);
                         }
-                        WriteCall::Command(call) | WriteCall::Event(call) => {
+                        WriteCall::Command(call, _) => {
                             let now = u64::try_from(crate::asyncrt::wall_ms())
                                 .map_err(|_| TransportError::Authentication)?;
                             let reply = wire::command::decode_reply(
@@ -971,6 +927,7 @@ impl State {
             epoch: call.route_epoch,
             birth: call.birth_digest,
         };
+        let command = call.request.id;
         let result = async {
             let mut invocation = gateway
                 .dispatcher
@@ -983,7 +940,7 @@ impl State {
                     },
                     None,
                 )
-                .map_err(|e| command_failure(&e))?;
+                .map_err(|e| invocation_failure(&e, command))?;
             invocation.bind_remote_route(binding);
             self.authorize_cell_command(route)
                 .map_err(|_| CommandFailure::Unavailable)?;
@@ -991,7 +948,7 @@ impl State {
                 .controller
                 .lookup_receipt(invocation, options, None)
                 .await
-                .map_err(|e| command_failure(&e))
+                .map_err(|e| invocation_failure(&e, command))
         }
         .await;
         super::query_replies::Reply::receipt(result, self.options.max_query_response_bytes)
@@ -1139,13 +1096,11 @@ impl State {
         route: &QueryRoute,
         call: CellCommandCall,
         deadline: u64,
-        admission: crate::application::consensus::CommandAdmission,
+        admission: CommandAdmission,
     ) -> Result<super::query_replies::Reply, TransportError> {
-        use crate::application::consensus::CommandAdmission;
-        match admission {
-            CommandAdmission::Public if route.is_command() => (),
-            CommandAdmission::Event if route.is_event_command() => (),
-            _ => return Err(TransportError::Authentication),
+        let command = call.request.id;
+        if route.command_admission() != Some(admission) {
+            return Err(TransportError::Authentication);
         }
         let (_, target, cell) = route.decode_shared()?;
         let gateway = self
@@ -1207,13 +1162,13 @@ impl State {
                     Some(call.inputs),
                     admission,
                 )
-                .map_err(|error| command_failure(&error.cause))?
+                .map_err(|error| invocation_failure(&error.cause, command))?
                 .finish()
                 .await
-                .map_err(|error| command_failure(&error.cause))?;
+                .map_err(|error| invocation_failure(&error.cause, command))?;
             invocation
                 .bind_remote_route(binding, deadline)
-                .map_err(|error| command_failure(&error.cause))?;
+                .map_err(|error| invocation_failure(&error.cause, command))?;
             if !gateway.accepting.load(Ordering::Acquire) {
                 return Err(CommandFailure::Unavailable);
             }
@@ -1224,7 +1179,7 @@ impl State {
             let call = gateway
                 .controller
                 .command(invocation, options)
-                .map_err(|error| command_failure(&error.error.cause))?;
+                .map_err(|error| invocation_failure(&error.error.cause, command))?;
             // From here the controller retains physical ownership even when
             // its response waiter expires, so a generic error is never a
             // rejection. A delivered definite error is one: a command becomes
@@ -1236,12 +1191,19 @@ impl State {
                 if !error.ambiguous {
                     disposition = MutationDisposition::RejectedBeforeAdmission;
                 }
-                command_failure(&error.cause)
+                invocation_failure(&error.cause, command)
             })
         }
         .await;
         if result.is_ok() {
             disposition = MutationDisposition::Applied;
+        } else if matches!(
+            result,
+            Err(CommandFailure::Interrupted { .. }
+                | CommandFailure::Ambiguous { .. }
+                | CommandFailure::ApplicationOverloaded)
+        ) {
+            disposition = MutationDisposition::AdmittedOrUnknown;
         }
         super::query_replies::Reply::command(
             result,
@@ -1252,11 +1214,23 @@ impl State {
     }
 }
 
+fn invocation_failure(
+    error: &CellDispatchError,
+    command: cellar_logic::consensus::CommandId,
+) -> CommandFailure {
+    if matches!(
+        error,
+        CellDispatchError::Execution(crate::raft::execution::ExecutionError::Uncertain)
+    ) {
+        return CommandFailure::Ambiguous { command };
+    }
+    command_failure(error)
+}
+
 fn command_failure(error: &CellDispatchError) -> CommandFailure {
     use crate::raft::execution::ExecutionError;
     match error {
         CellDispatchError::Execution(ExecutionError::Refused(failure)) => failure.clone(),
-        CellDispatchError::Execution(ExecutionError::Uncertain) => CommandFailure::Uncertain,
         CellDispatchError::Runtime(RuntimeError::NotLeader) => {
             CommandFailure::NotLeader { leader: None }
         }

@@ -59,9 +59,9 @@ pub struct ExecutionLimits {
     pub max_image_bytes: u64,
     pub max_result_bytes: usize,
     pub max_client_identities: usize,
+    /// Retained receipts plus the slots owned by unfinished invocation and
+    /// dependent-call recovery.
     pub max_retained_receipts: usize,
-    /// Maximum checkpointed invocations awaiting completion or settlement.
-    pub max_unfinished_invocations: usize,
     /// Outstanding async transaction callbacks and explicit sync requests
     /// within one private RPC. Zero disables scheduling either kind of work.
     pub max_pending_transactions: usize,
@@ -83,7 +83,6 @@ impl Default for ExecutionLimits {
             max_result_bytes: 64 * 1024,
             max_client_identities: 1024,
             max_retained_receipts: 4096,
-            max_unfinished_invocations: 4096,
             max_pending_transactions: 32,
             max_retry_window_ms: 600_000,
             receipt_reserve_bytes: 0,
@@ -127,7 +126,6 @@ impl ExecutionLimits {
             || !(1..=1024 * 1024).contains(&self.max_result_bytes)
             || !(1..=65_536).contains(&self.max_client_identities)
             || !(1..=65_536).contains(&self.max_retained_receipts)
-            || !(1..=65_536).contains(&self.max_unfinished_invocations)
             || self.max_pending_transactions > 1024
             || !(1..=90 * 24 * 60 * 60 * 1000).contains(&self.max_retry_window_ms)
             || self.receipt_reserve_bytes > self.max_image_bytes / 4
@@ -356,19 +354,43 @@ pub struct StoredReceipt {
     pub(super) result: Vec<u8>,
     pub(super) minimum_durability: Durability,
     pub(super) retry_until_ms: u64,
-    /// A private invocation checkpoint is never a completed RPC response.
-    pub(super) rpc_step: Option<u64>,
-    pub(super) rpc_due_at: Option<u64>,
-    pub(super) rpc_interrupted: bool,
+    pub(super) rpc: RpcReceiptState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::raft) enum RpcReceiptState {
+    Completed,
+    Unfinished { step: u64, due: u64 },
+    Interrupted { step: u64 },
+    Sealed,
 }
 
 impl StoredReceipt {
     /// A final committed receipt can reject a different input at this exact ID.
     /// Intermediate RPC checkpoints cannot establish a completed invocation.
     pub(crate) fn final_request_identity(&self) -> Option<(CommandId, [u8; 32])> {
-        self.rpc_step
-            .is_none()
-            .then_some((self.id, self.request_digest))
+        matches!(
+            self.rpc,
+            RpcReceiptState::Completed | RpcReceiptState::Interrupted { .. }
+        )
+        .then_some((self.id, self.request_digest))
+    }
+
+    pub(super) fn unfinished_step(&self) -> Option<u64> {
+        match self.rpc {
+            RpcReceiptState::Unfinished { step, .. } => Some(step),
+            _ => None,
+        }
+    }
+
+    pub(in crate::raft) fn interruption(&self) -> Option<CommandFailure> {
+        match self.rpc {
+            RpcReceiptState::Interrupted { step } => Some(CommandFailure::Interrupted {
+                command: self.id,
+                checkpoints: step,
+            }),
+            _ => None,
+        }
     }
 
     pub fn command(&self) -> CommandId {
@@ -385,17 +407,6 @@ impl StoredReceipt {
 
     pub fn retry_until_ms(&self) -> u64 {
         self.retry_until_ms
-    }
-
-    pub(crate) fn interrupted_checkpoints(&self) -> Option<u64> {
-        self.rpc_step.filter(|_| self.rpc_interrupted)
-    }
-
-    pub(crate) fn interruption(&self) -> Option<CommandFailure> {
-        Some(CommandFailure::Interrupted {
-            command: self.id,
-            checkpoints: self.interrupted_checkpoints()?,
-        })
     }
 }
 
@@ -828,6 +839,7 @@ impl PrivateExecutor {
             &mut self.receipt_cursor,
             &attempt,
             allow_new,
+            None,
         )? {
             command::Admission::Duplicate => {
                 let receipt = self.read_committed(

@@ -1,0 +1,132 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+#![cfg(any(feature = "embed", feature = "node"))]
+#![allow(clippy::disallowed_methods)]
+
+use anyhow::{Context as _, Result};
+use cellar::sdk::{consensus::RaftImageStorage, rpc};
+use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+#[path = "support/native.rs"]
+mod native;
+#[path = "../../cellar/tests/support/cell_group_rustfs.rs"]
+#[allow(dead_code)]
+mod rustfs;
+#[path = "support/shared_cluster.rs"]
+mod shared_cluster;
+#[path = "support/shared_typed_rpc.rs"]
+mod shared_rpc;
+
+#[derive(Clone, Copy, Debug)]
+enum Backend {
+    #[cfg(feature = "embed")]
+    V8,
+    #[cfg(feature = "node")]
+    Node,
+}
+
+fn qualify(backend: Backend, real_rustfs: bool) -> Result<()> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/rpc/dist");
+    let (class, binding, target, digest) = match backend {
+        #[cfg(feature = "embed")]
+        Backend::V8 => ("V8Counter", "V8", "v8", [47; 32]),
+        #[cfg(feature = "node")]
+        Backend::Node => ("NodeCounter", "NODE", "node", [48; 32]),
+    };
+    let registered = |source: Source| -> Result<Source> {
+        source
+            .events([EventKind::Fetch])
+            .cell_rpc(
+                class,
+                shared_rpc::SERVICE,
+                Arc::new(rpc::Contract::from_descriptor(
+                    shared_rpc::DESCRIPTOR,
+                    rpc::Limits::default(),
+                )?),
+            )?
+            .shared_cell(
+                class,
+                SharedCell {
+                    schema_version: 1,
+                    schema_digest: digest,
+                    initializer: String::new(),
+                },
+            )
+    };
+    let options = Options {
+        turn_timeout: Duration::from_secs(2),
+        ..Options::default()
+    };
+    let host = move |application: Arc<JavaScriptApplication>| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()?;
+        shared_cluster::qualify(
+            &format!("{backend:?} shared typed RPC"),
+            |image, minimum| {
+                let case = format!("{target}-typed-rpc-{minimum:?}").to_lowercase();
+                let store = real_rustfs
+                    .then(|| rustfs::store(&case, image == RaftImageStorage::Extents))
+                    .transpose()?;
+                runtime.block_on(shared_rpc::run(
+                    application.clone(),
+                    class,
+                    binding,
+                    target,
+                    image,
+                    minimum,
+                    store,
+                ))
+            },
+        )
+    };
+    let build = "build the generated RPC fixtures with npm run build --prefix tools/rpc";
+    match backend {
+        #[cfg(feature = "embed")]
+        Backend::V8 => {
+            let bundle = std::fs::read_to_string(root.join("app.v8.js")).context(build)?;
+            cellar_javascript::JavaScriptRuntime::run(
+                options,
+                registered(Source::new(bundle, "rpc/v8.ts"))?,
+                host,
+            )
+        }
+        #[cfg(feature = "node")]
+        Backend::Node => {
+            let entry = root.join("node/node.mjs").canonicalize().context(build)?;
+            let mut node = cellar_javascript::NodeOptions::new(&entry);
+            if let Some(executable) = std::env::var_os("CELLAR_TEST_NODE_EXECUTABLE") {
+                node.executable = executable.into();
+            }
+            cellar_javascript::NodeRuntime::run(options, node, registered(Source::module())?, host)
+        }
+    }
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn javascript_shared_typed_rpc_preserves_the_counter_receipt() -> Result<()> {
+    qualify(Backend::V8, false)
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_javascript_shared_typed_rpc_preserves_the_counter_receipt() -> Result<()> {
+    qualify(Backend::V8, true)
+}
+
+#[cfg(feature = "node")]
+#[test]
+fn node_shared_typed_rpc_preserves_the_counter_receipt() -> Result<()> {
+    qualify(Backend::Node, false)
+}
+
+#[cfg(feature = "node")]
+#[test]
+#[ignore = "requires isolated real RustFS"]
+fn rustfs_node_shared_typed_rpc_preserves_the_counter_receipt() -> Result<()> {
+    qualify(Backend::Node, true)
+}

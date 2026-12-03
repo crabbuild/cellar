@@ -5,18 +5,269 @@
 No process or container starts here."""
 
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import tempfile
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
+from unittest import mock
 
 import primitive_coverage as coverage
 import primitive_control as control
 import primitive_docker as docker
 import primitive_lab as lab
+import primitive_node_inventory as node_inventory
 import primitive_runner as runner
+
+
+class SourceManifestTests(unittest.TestCase):
+    def test_manifest_hashes_archived_sources_and_follows_tracked_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=repository, check=True)
+            for name in ["Cargo.toml", "Cargo.lock", "crates/source", "vendor/source",
+                         "examples/source", "tools/source", "packages/cellar-sdk/index.d.ts"]:
+                path = repository / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            (repository / "examples/link").symlink_to("../crates/source")
+            (repository / ".gitignore").write_text("*.bundle.js\n")
+            subprocess.run(["git", "add", "."], cwd=repository, check=True)
+            subprocess.run(["git", "-c", "user.name=Cellar Test", "-c",
+                            "user.email=cellar-test@example.invalid", "-c", "commit.gpgsign=false",
+                            "commit", "-qm", "source"], cwd=repository, check=True)
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip()
+            (repository / "crates/source").write_bytes(b"local change")
+            (repository / "examples/generated.bundle.js").write_bytes(b"generated")
+
+            manifest = runner.source_manifest(repository, revision)
+            self.assertEqual(manifest["crates/source"], coverage.sha(b"crates/source"))
+            self.assertEqual(manifest["examples/link"], manifest["crates/source"])
+            self.assertEqual(manifest["packages/cellar-sdk/index.d.ts"],
+                             coverage.sha(b"packages/cellar-sdk/index.d.ts"))
+            self.assertNotIn("examples/generated.bundle.js", manifest)
+
+
+class GuestStagingTests(unittest.TestCase):
+    def test_staging_binds_committed_runtime_files_and_refuses_reuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory) / "source"
+            repository.mkdir()
+            report = Path(directory) / "report"
+            subprocess.run(["git", "init", "-q"], cwd=repository, check=True)
+            sources = {}
+            for source in coverage.NODE_STORAGE_FILES.values():
+                path = repository / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(source.encode())
+                sources[source] = coverage.sha(source.encode())
+            subprocess.run(["git", "add", "."], cwd=repository, check=True)
+            commit = ["git", "-c", "user.name=Cellar Test", "-c", "user.email=cellar-test@example.invalid",
+                      "-c", "commit.gpgsign=false", "commit", "-qm"]
+            subprocess.run([*commit, "storage source"], cwd=repository, check=True)
+            revision, _ = runner.source_revision(repository)
+            (repository / coverage.NODE_STORAGE_FILES["app.mjs"]).write_bytes(b"local change")
+
+            manifest = runner.stage_guest(report, repository)
+            self.assertEqual((manifest["role"], manifest["feature"], manifest["source_revision"]),
+                             ("application", "javascript", revision))
+            archive = report / manifest["artifact"]["path"]
+            self.assertEqual(coverage.sha(archive.read_bytes()), manifest["artifact"]["sha256"])
+            coverage.verify_node_storage(archive.read_bytes(), sources)
+            self.assertEqual(json.loads(archive.with_suffix(".json").read_text()), manifest)
+            self.assertEqual(runner.stage_guest(report, repository), manifest)
+
+            archive.write_bytes(b"tampered")
+            with self.assertRaisesRegex(lab.RunnerError, "different guest artifact"):
+                runner.stage_guest(report, repository)
+            self.assertEqual(archive.read_bytes(), b"tampered")
+
+            subprocess.run(["git", "add", "."], cwd=repository, check=True)
+            subprocess.run([*commit, "new revision"], cwd=repository, check=True)
+            with self.assertRaisesRegex(lab.RunnerError, "different guest manifest"):
+                runner.stage_guest(report, repository)
+
+
+class NodeStorageTests(unittest.TestCase):
+    def test_source_image_selects_and_checks_its_node_runtime(self):
+        sources = {path: coverage.sha(path.encode()) for path in coverage.NODE_STORAGE_FILES.values()}
+        sources["tools/multi-raft/primitive_node_storage_test.sh"] = "d" * 64
+        digests = {"voter": "a" * 64, "cli": "b" * 64, "test": "d" * 64}
+        revision = "f" * 40
+        executable = f"{docker.NODE_PREFIX}/bin/node"
+        files = {f"{docker.NODE_APP}/{name}": {"sha256": sources[path], "executable": False}
+                 for name, path in coverage.NODE_STORAGE_FILES.items()}
+        files[executable] = {"sha256": "c" * 64, "executable": True}
+        inventory = {"prefix": docker.NODE_PREFIX, "executable": executable,
+                     "entry": f"{docker.NODE_APP}/app.mjs", "working_directory": docker.NODE_APP, "files": files}
+
+        def image(*args):
+            if args[0] == "info":
+                return f"linux 2 8 {16 * 1024 ** 3}"
+            if args[0] == "ps":
+                return ""
+            if args[0] == "image":
+                return revision
+            path = args[-1]
+            if path.endswith(docker.MANIFEST):
+                return "\n".join(f"{digest}  {name}" for name, digest in sources.items())
+            if path.endswith("/node-inventory.json"):
+                return json.dumps(inventory)
+            if path == executable:
+                return f"{'c' * 64}  {executable}"
+            role = next(role for role, name in docker.NODE_BINARIES.items() if path.endswith("/" + name))
+            return f"{digests[role]}  {path}"
+
+        lab_image = mock.Mock()
+        lab_image.docker.side_effect = image
+        options = (lab_image, "sha256:" + "1" * 64, revision, sources)
+        self.assertEqual(docker.preflight(*options, feature="javascript"), digests)
+        files[f"{docker.NODE_APP}/app.mjs"]["sha256"] = "e" * 64
+        with self.assertRaisesRegex(lab.RunnerError, "inventory differs from committed source"):
+            docker.preflight(*options, feature="javascript")
+
+    def test_capture_binds_source_files_and_the_node_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            node = root / "bin/node"
+            node.parent.mkdir()
+            node.write_bytes(b"fake Node for inventory capture only")
+            metadata = {"platform": "linux", "version": "24.13.1", "arch": "arm64"}
+            with mock.patch.object(node_inventory.subprocess, "check_output", return_value=json.dumps(metadata)):
+                inventory = node_inventory.capture(root)
+            self.assertEqual(inventory["target"], "aarch64-unknown-linux-gnu")
+            self.assertEqual(inventory["entry"], str(root / "app/app.mjs"))
+            self.assertEqual(inventory["files"][str(node)]["sha256"], coverage.sha(node.read_bytes()))
+            for name, source in coverage.NODE_STORAGE_FILES.items():
+                path = root / "app" / name
+                self.assertEqual(path.read_bytes(), (coverage.ROOT / source).read_bytes())
+                self.assertEqual(inventory["files"][str(path)]["sha256"], coverage.sha(path.read_bytes()))
+
+    def test_provisioner_and_voter_mount_the_same_readonly_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            instance = mock.Mock()
+            instance.docker.side_effect = lambda action, *_args, **_kwargs: "exited 0" if action == "inspect" else "a" * 64
+            package = {name: b"verified" for name in coverage.NODE_STORAGE_FILES}
+            docker_platform = docker.Docker(instance, "sha256:" + "1" * 64, "/guest", Path(directory) / "private",
+                                            "unmanaged", {"feature": "javascript"}, "node-1", package_files=package)
+            docker_platform.prefix, docker_platform.storage_prefix = "10.231.7", "10.231.8"
+            docker_platform.network_name, docker_platform.storage_network = "peer", "objects"
+            docker_platform.user, docker_platform.bucket = "1000:1000", "isolated"
+            slot = {"slot": 0, "disk": "/guest/node-1/slot-0", "identity": {"label": "primitive-0"}}
+            docker_platform.voters = [slot]
+            docker_platform.provision()
+            docker_platform.create(slot)
+            instance.push.assert_called_once_with("/guest/node-1/application",
+                                                 {name: (b"verified", 0o644) for name in package})
+            provision, voter = [call.args for call in instance.docker.call_args_list if call.args[0] == "create"]
+            for command in (provision, voter):
+                self.assertIn("type=bind,src=/guest/node-1/application,dst=" + docker.NODE_APP + ",readonly", command)
+                self.assertEqual(command[command.index("--entrypoint") + 1], docker.NODE_VOTER)
+                self.assertEqual(command.count("--network"), 2)
+            self.assertEqual(provision[-2:], ("provision", "/provision"))
+
+            instance.docker.side_effect = ["123", f"{'9' * 64}  /proc/1/exe"]
+            with self.assertRaisesRegex(lab.RunnerError, "Running Node voter executable differs"):
+                docker_platform.identity(slot, "f" * 64)
+
+    def test_guest_roles_stage_separately_from_the_native_roles(self):
+        digests = {role: coverage.sha(role.encode()) for role in docker.NODE_BINARIES}
+        app_digest = coverage.sha(b"verified archive")
+        instance = mock.Mock()
+
+        def image(*args):
+            if args[0] == "cp":
+                role = next(role for role, name in docker.NODE_BINARIES.items() if args[1].endswith("/" + name))
+                Path(args[2]).write_bytes(role.encode())
+            return "container"
+
+        instance.docker.side_effect = image
+        instance.run.side_effect = ["", "\n".join(f"{digest}  {role}" for role, digest in digests.items())]
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            result = docker.stage_image(instance, "image", report, "/guest/report", digests,
+                                        feature="javascript", application=app_digest)
+            self.assertEqual(result, {**digests, "application": app_digest})
+            self.assertEqual(sorted(path.name for path in (report / "binaries/javascript").iterdir()),
+                             ["cli", "test", "voter"])
+            self.assertIn("/guest/report/binaries/javascript", instance.run.call_args.args[0])
+            with self.assertRaisesRegex(lab.RunnerError, "Node application must be a distinct verified artifact"):
+                docker.stage_image(instance, "image", report, "/guest/report", digests,
+                                   feature="javascript", application=digests["voter"])
+
+    def test_node_execution_can_pass_only_as_a_diagnostic(self):
+        platform = mock.Mock(name="docker")
+        platform.name, platform.ident, platform.restarts, platform.journal_path = "docker", "node-test-1", {}, None
+        platform.secret_values.return_value = []
+        platform.stop.return_value = {slot: 0 for slot in range(3)}
+        digests = {role: coverage.sha(role.encode()) for role in runner.ROLES}
+        processes = [{"id": str(slot) * 64, "voter_sha256": digests["voter"]} for slot in range(3)]
+        urls = [f"http://10.231.7.{10 + slot}:8080" for slot in range(3)]
+        slots = [{"slot": slot, "process": processes[slot]["id"], "endpoints": {"public": url}}
+                 for slot, url in enumerate(urls)]
+        platform.deploy.return_value = (processes, slots, {})
+        case = runner.NODE_STORAGE_PROBE
+        output = f"{case}\n".encode()
+        platform.run_test.return_value = (output, runner.PROBE_COMPLETION[case].encode(), 0)
+        plan = next(execution for execution in runner.plan(runner.load_inventory(), [coverage.NODE_STORAGE_ENTRY], ["retry"])
+                    if execution["name"].endswith("-umq1"))
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            attempt = runner.run_execution(platform, report, runner.node_storage_probe(plan), digests, "a" * 40, False, 30)
+            self.assertTrue(attempt["passed"])
+            self.assertFalse(attempt["evidence"])
+            self.assertEqual(attempt["argv"], ["binaries/javascript/test", case, *urls])
+            with mock.patch.object(runner, "source_manifest", return_value={}):
+                summary = runner.assemble(report)
+            self.assertEqual((summary["status"], summary["cited_cells"]), ("diagnostic", 0))
+
+    def test_the_driver_checks_exact_http_results_on_three_public_listeners(self):
+        expected = [
+            (0, "/cells/one", {"id": "original", "delta": 2}, 200, {"count": 2, "writes": 1}),
+            (1, "/cells/two", {"id": "original", "delta": 5}, 200, {"count": 5, "writes": 1}),
+            (2, "/cells/one", {"id": "next", "delta": 4}, 200, {"count": 6, "writes": 2}),
+            (1, "/cells/one", {"id": "original", "delta": 2}, 200, {"count": 2, "writes": 1}),
+            (2, "/cells/one", {"id": "original", "delta": 3}, 409, {"error": "operation identity conflict"}),
+            (0, "/cells/one", None, 200, {"count": 6, "writes": 2}),
+            (2, "/cells/two", None, 200, {"count": 5, "writes": 1}),
+        ]
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.check(None)
+
+            def do_POST(self):
+                self.check(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+
+            def check(self, payload):
+                observed = (self.server.slot, self.path, payload)
+                row = expected[len(seen)]
+                seen.append(observed)
+                self.send_response(row[3] if observed == row[:3] else 500)
+                self.end_headers()
+                self.wfile.write(json.dumps(row[4], separators=(",", ":")).encode())
+
+            def log_message(self, _format, *_args):
+                pass
+
+        urls = []
+        for slot in range(3):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.slot = slot
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            urls.append(f"http://127.0.0.1:{server.server_port}")
+        script = coverage.ROOT / "tools/multi-raft/primitive_node_storage_test.sh"
+        result = subprocess.run(["sh", script, runner.NODE_STORAGE_PROBE, *urls],
+                                check=True, capture_output=True, text=True, timeout=10)
+        self.assertEqual(seen, [row[:3] for row in expected])
+        self.assertEqual(result.stdout.splitlines(), [runner.NODE_STORAGE_PROBE])
+        self.assertIn(runner.PROBE_COMPLETION[runner.NODE_STORAGE_PROBE], result.stderr.splitlines())
 
 
 class PlanningTests(unittest.TestCase):
@@ -28,8 +279,37 @@ class PlanningTests(unittest.TestCase):
         executions = runner.plan(self.inventory)
         cells = sum(len(execution["cells"]) for execution in executions)
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
-        self.assertEqual(len(executions), 2016)
+        self.assertEqual((len(executions), cells), (3200, 6560))
         self.assertEqual(max(len(execution["cells"]) for execution in executions), 5)
+
+    def test_node_storage_probe_selects_one_diagnostic_configuration(self):
+        executions = runner.plan(self.inventory, [coverage.NODE_STORAGE_ENTRY], ["retry"])
+        selected = next(execution for execution in executions if execution["name"].endswith("-umq1"))
+        probe = runner.node_storage_probe(selected)
+        self.assertEqual(probe["case"], runner.NODE_STORAGE_PROBE)
+        self.assertTrue(probe["diagnostic"])
+        self.assertEqual(runner.execution_slots(probe), (3, 3))
+        with self.assertRaisesRegex(lab.RunnerError, "needs the unmanaged materialized Quorum"):
+            runner.node_storage_probe(next(execution for execution in executions if execution != selected))
+
+    def test_hybrid_language_executions_use_their_own_feature_and_driver_path(self):
+        expected_by_entry = {"cell-storage": 96, "alarms-cron": 96, "filesystem": 96, "websocket": 64,
+                             "sql-binding": 48, "kv-binding": 48, "queue": 48, "http-rpc": 48,
+                             "named-cell-bindings": 48}
+        for language in ("javascript", "python"):
+            entries = [f"{language}-{entry}" for entry in expected_by_entry]
+            executions = runner.plan(self.inventory, entries=entries)
+            self.assertEqual(len(executions), 592)
+            counts = dict.fromkeys(expected_by_entry, 0)
+            for execution in executions:
+                self.assertEqual(execution["deployment"]["feature"], language)
+                self.assertEqual(execution["deployment"]["backend"], "cell-group-raft")
+                self.assertEqual(len(execution["cells"]), 1)
+                self.assertEqual(execution["cells"][0]["configuration"]["path"], "sdk")
+                base = execution["entry"].removeprefix(f"{language}-")
+                counts[base] += 1
+                self.assertIn(execution["scenario"], coverage.LANGUAGE_SCENARIOS[base])
+            self.assertEqual(counts, expected_by_entry)
 
     def test_first_sql_slice_is_sixteen_executions_managed_first(self):
         executions = runner.plan(self.inventory, ["sql-binding"], ["retry"])
@@ -82,6 +362,52 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         for name in names:
             self.assertTrue(coverage.matches(f"{name}-99", coverage.ID) and len(f"{name}-99") <= 64, name)
+
+    def test_kv_uses_its_service_without_mutating_evidence_axes(self):
+        paths = dict.fromkeys(("token", "version_key", "ca", "certificate", "key"), "/fixture/key")
+        for entry in ("sql-binding", "kv-binding"):
+            execution = runner.plan(self.inventory, [entry], ["retry"])[0]
+            deployment = runner.voter_deployment(execution)
+            config = lab.slot_configuration(0, "managed", deployment, paths, {}, "ingress", None, [])
+            self.assertNotIn("binding", execution["deployment"])
+            self.assertEqual(config.get("target"), "kv" if entry == "kv-binding" else "sql")
+
+    def test_kv_probe_reuses_one_deployment_without_claiming_evidence(self):
+        execution = runner.plan(self.inventory, ["kv-binding"], ["retry"])[0]
+        probe = runner.kv_probe(execution)
+        self.assertTrue(probe["diagnostic"])
+        self.assertEqual(probe["case"], runner.KV_PUBLIC_PROBE)
+        self.assertEqual(probe["deployment"], execution["deployment"])
+        self.assertEqual(probe["cells"], execution["cells"])
+        with self.assertRaisesRegex(lab.RunnerError, "needs a KV retry deployment"):
+            runner.kv_probe(runner.plan(self.inventory, ["sql-binding"], ["retry"])[0])
+
+        output = (f"running 1 test\ntest {probe['case']} ... ok\n"
+                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out;\n")
+        coverage.exact_test(output, probe["case"], None)
+        marker = dict.fromkeys(("cell", "source_revision", "configuration", "observations_sha256", "ledger_sha256"), "test")
+        with self.assertRaisesRegex(coverage.CoverageError, "diagnostic must not emit evidence"):
+            coverage.exact_test(f"{output}cellar_primitive_evidence {json.dumps(marker)}\n", probe["case"], None)
+
+    def test_sql_diagnostics_select_only_their_owned_fault_steps(self):
+        executions = runner.plan(self.inventory, ["sql-binding"], ["leader"])
+        managed = next(plan for plan in executions if plan["deployment"]["namespace"] == "managed")
+        unmanaged = next(plan for plan in executions if plan["deployment"]["namespace"] == "unmanaged")
+        self.assertEqual(runner.execution_slots(managed), (4, 3))
+        with self.assertRaisesRegex(lab.RunnerError, "needs a fault driver"):
+            runner.execution_slots(unmanaged)
+        with self.assertRaisesRegex(lab.RunnerError, "needs a managed namespace"):
+            runner.sql_probe(unmanaged, replace=True)
+        for planned, replace, case, slots in (
+                (managed, False, runner.SQL_MINORITY_PROBE, (3, 3)),
+                (unmanaged, False, runner.SQL_MINORITY_PROBE, (3, 3)),
+                (managed, True, runner.SQL_REPLACEMENT_PROBE, (4, 3))):
+            with self.subTest(planned=planned["name"], replace=replace):
+                probe = runner.sql_probe(planned, replace)
+                self.assertTrue(probe["diagnostic"])
+                self.assertEqual(probe["case"], case)
+                self.assertEqual(probe["cells"], planned["cells"])
+                self.assertEqual(runner.execution_slots(probe), slots)
 
     def test_a_rerun_gets_a_new_execution_identity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -430,6 +756,16 @@ class DockerContractTests(unittest.TestCase):
             self.assertEqual(list(second.iterdir()), [])
             self.assertEqual(marker.read_text(), "retained")
 
+    def test_live_replacement_overlap_charges_four_voters(self):
+        class Lab:
+            def docker(self, *args):
+                if args[0] != "info":
+                    raise AssertionError("preflight must refuse before opening the lab")
+                return f"linux 2 6 {12 * 1024 ** 3}"
+
+        with self.assertRaisesRegex(lab.RunnerError, "14.5 GiB for 4 voters"):
+            docker.preflight(Lab(), "unused", "unused", {}, voter_slots=4)
+
     def test_the_record_names_the_container_its_disk_and_its_cgroup(self):
         record = docker.docker_process(self.CONTAINER, "/guest/slot-0", f"/system.slice/docker-{self.CONTAINER}.scope",
                                        self.LIMITS, "v" * 64)
@@ -585,6 +921,7 @@ class DockerContractTests(unittest.TestCase):
                 (path / "offset-ms").write_text("0\n")
             platform = docker.Docker(Lab(), "image", "/guest", root / "private", "managed", {}, "owned")
             platform.prefix, platform.network_name, platform.bucket, platform.user = "10.231.7", "n", "b", "501:20"
+            platform.storage_prefix, platform.storage_network = "10.231.8", "n-objects"
             voter = {"slot": 0, "disk": "/guest/slot-0", "identity": {"label": "primitive-0"},
                      "plan": {"id": container}}
             platform.voters = [voter]
@@ -619,6 +956,7 @@ class DockerContractTests(unittest.TestCase):
             platform = docker.Docker(Lab(), "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
                                      {"image": "materialized", "minimum": "s3"}, "sql-binding-retry-mms1-1")
             platform.prefix, platform.network_name, platform.bucket, platform.user = "10.231.7", "n", "b", "501:20"
+            platform.storage_prefix, platform.storage_network = "10.231.8", "n-objects"
             platform.create({"slot": 1, "disk": "/guest/x/slot-1", "identity": {"label": "primitive-1"}})
         (args, environment), = commands
         options = list(args)
@@ -634,10 +972,79 @@ class DockerContractTests(unittest.TestCase):
         self.assertTrue(value("--tmpfs").startswith("/tmp:"))
         self.assertEqual([options[n + 1] for n, flag in enumerate(options) if flag == "--mount"],
                          ["type=bind,src=/guest/x/slot-1,dst=/guest/x/slot-1"])
+        self.assertEqual([options[n + 1] for n, flag in enumerate(options) if flag == "--network"],
+                         ["name=n,ip=10.231.7.11", "name=n-objects,ip=10.231.8.11"])
+        self.assertEqual(value("--listen"), "10.231.7.11:8080")
+        self.assertEqual(value("--endpoint"), "http://10.231.8.2:9000")
         self.assertIn("io.cellar.primitive.run=sql-binding-retry-mms1-1", options)
         for secret in platform.secret_values():
             self.assertNotIn(secret, " ".join(options))
         self.assertEqual(environment["AWS_SECRET_ACCESS_KEY"], platform.secrets["secret"])
+
+    def test_standby_is_measured_and_stopped_before_its_daemon_is_armed(self):
+        actions = []
+        container = self.CONTAINER
+        limits = self.LIMITS
+
+        class Lab:
+            def docker(self, *args, environment=None, timeout=600):
+                actions.append(args)
+                if args[0] == "inspect":
+                    return "123" if args[2] == "{{.State.Pid}}" else "false 0"
+                return container
+
+            def run(self, script, timeout=900):
+                actions.append(script)
+                if "/proc/123/cgroup" in script:
+                    return "\n".join([f"/system.slice/docker-{container}.scope",
+                                      *(f"{name} {value}" for name, value in limits.items())])
+                return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = docker.Docker(Lab(), "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
+                                     {"image": "materialized", "minimum": "s3"}, "sql-binding-leader-mms1-1")
+            platform.prefix, platform.network_name, platform.bucket, platform.user = "10.231.7", "n", "b", "501:20"
+            platform.storage_prefix, platform.storage_network = "10.231.8", "n-objects"
+            standby = {"slot": 3, "role": "standby", "disk": "/guest/slot-3", "identity": {"label": "primitive-3"}}
+            platform.create(standby)
+            process = platform.observe_standby(standby, "1" * 64)
+
+        create, unarmed, start, ready, pid, cgroup, stop, stopped, arm = actions
+        self.assertIn(f"{docker.SLOT_ROLE}=standby", create)
+        self.assertEqual(create[create.index("--entrypoint") + 1], "/bin/sh")
+        self.assertIn("sleep infinity &", create[create.index("-c") + 1])
+        self.assertEqual(unarmed, "test ! -e /guest/slot-3/start-voter && test ! -e /guest/slot-3/start-voter.measuring")
+        self.assertEqual(start, ("start", container))
+        self.assertIn("while [ ! -f /guest/slot-3/start-voter.measuring ]", ready)
+        self.assertEqual(pid, ("inspect", "--format", "{{.State.Pid}}", container))
+        self.assertIn("/proc/123/cgroup", cgroup)
+        self.assertEqual(stop, ("stop", "--time", "5", container))
+        self.assertIn("{{.State.Running}} {{.State.ExitCode}}", stopped)
+        self.assertEqual(arm, "test ! -e /guest/slot-3/start-voter.measuring && umask 077 && touch /guest/slot-3/start-voter")
+        self.assertEqual(process["cgroup"], f"/system.slice/docker-{container}.scope")
+
+    def test_storage_bridge_is_internal_and_owns_the_rustfs_endpoint(self):
+        commands = []
+
+        class Lab:
+            def docker(self, *args, **options):
+                commands.append(args)
+                return {("network", "ls"): "existing", ("network", "inspect"): "10.231.2.0/24"}.get(
+                    args[:2], "c" * 64)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(docker, "probe_bucket", return_value="b"), \
+                mock.patch.object(docker, "free_ports", return_value=[35001]):
+            platform = docker.Docker(Lab(), "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
+                                     {"image": "materialized", "minimum": "s3"}, "synthetic")
+            platform.network()
+            store = platform.start_rustfs()
+
+        _, _, primary, secondary, rustfs = commands
+        self.assertEqual((primary[-1], secondary[-1]), ("cprim-synthetic", "cprim-synthetic-objects"))
+        self.assertIn("--internal", secondary)
+        self.assertEqual(store["endpoint"], "http://10.231.3.2:9000")
+        self.assertIn("name=cprim-synthetic-objects,ip=10.231.3.2", rustfs)
 
 
 class AssemblyTests(unittest.TestCase):
@@ -659,22 +1066,26 @@ class AssemblyTests(unittest.TestCase):
                 (report / prefix / "context.json").write_text(json.dumps(context))
                 contexts.append(f"{prefix}/context.json")
             (report / "executions/x-1/output.log").write_text("ok\n")
-            (report / "executions/x-1/journal.jsonl").write_text("observed Docker events\n")
+            (report / "executions/x-1/journal.jsonl").write_text("{\"Action\":\"start\"}\n")
             attempt = {"execution": "x-1", "cells": [cell["cell"] for cell in planned["cells"]], "passed": True,
                        "evidence": True, "source_revision": "a" * 40, "exit_code": 0,
                        "argv": ["binaries/native/test", planned["case"], "--exact", "--test-threads=1",
                                 "--nocapture"], "checks": {path: {"passed": True} for path in contexts}}
             failed = {**attempt, "execution": "y-1", "cells": ["sql-binding/never-passed"], "passed": False,
                       "evidence": False}
-            (report / "attempts.json").write_text(json.dumps([attempt, attempt, failed]))
-            summary = runner.assemble(report)
+            probe = {**attempt, "execution": "probe-1", "cells": ["kv-binding/probe"], "diagnostic": True,
+                     "source_revision": "b" * 40}
+            (report / "attempts.json").write_text(json.dumps([attempt, attempt, failed, probe]))
+            with mock.patch.object(runner, "source_manifest", return_value={"Cargo.toml": "a" * 64}):
+                summary = runner.assemble(report)
             value = json.loads((report / "report.json").read_text())
         self.assertEqual(set(value), set("format status source_revision source_inputs_sha256 contracts binaries "
                                          "runs".split()))
         self.assertEqual((summary["status"], summary["cited_cells"]), ("failed", 3))
+        self.assertEqual(summary["attempted_cells"], 4)
         self.assertEqual(sorted(run["cell"] for run in value["runs"]), sorted(attempt["cells"]))
         for run in value["runs"]:
-            self.assertEqual(set(run), set("cell case configuration binaries command observations journal ledger".split()))
+            self.assertEqual(set(run), set("cell case configuration binaries command journal observations ledger".split()))
             self.assertEqual(run["journal"]["path"], "executions/x-1/journal.jsonl")
             self.assertEqual(set(run["binaries"]), set(runner.ROLES))
         self.assertEqual({binary["role"] for binary in value["binaries"]}, set(runner.ROLES))

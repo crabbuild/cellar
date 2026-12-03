@@ -34,7 +34,7 @@ impl Cells {
                 admission,
                 ..
             } => {
-                if matches!(admission, CommandAdmission::Event) && mode.allows_new() {
+                if admission.is_event() && mode.allows_new() {
                     Err(ExecutionError::Invalid("event requires the RPC owner"))
                 } else {
                     executor.capture_registered(

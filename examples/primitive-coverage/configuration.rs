@@ -114,7 +114,7 @@ pub struct Config {
     pub format: u64,
     pub slot: usize,
     pub mode: Mode,
-    #[serde(default)]
+    #[serde(default, alias = "binding")]
     pub target: Target,
     pub image: String,
     pub minimum: String,
@@ -140,9 +140,7 @@ impl Config {
         ensure!(config.format == 1, "unsupported configuration format");
         let slots = config.voters.len();
         ensure!(
-            config.slot < slots
-                && (slots == INITIAL_VOTERS
-                    || (config.mode == Mode::Managed && slots == INITIAL_VOTERS + 1)),
+            config.slot < slots && ((INITIAL_VOTERS..=INITIAL_VOTERS + 1).contains(&slots)),
             "expected three voters and at most one managed standby"
         );
         config.image_storage()?;
@@ -491,5 +489,25 @@ pub fn limits(target: Target) -> CellGroupNodeLimits {
             uploads: CellGroupArchiveUploadLimits::default(),
             tails: CellGroupArchiveTailLimits::default(),
         }),
+    }
+}
+
+pub fn worker_options(script: &str) -> cellar::engine_api::WorkerConfigOptions {
+    cellar::engine_api::WorkerConfigOptions {
+        src: String::new(),
+        script_name: script.into(),
+        do_classes: vec![],
+        bindings: vec![],
+        blob_bindings: vec![],
+        sql_bindings: vec![],
+        kv_bindings: vec![],
+        queue_bindings: vec![],
+        stream_bindings: vec![],
+        queue_consumers: vec![],
+        workflow_bindings: vec![],
+        vars: vec![],
+        node: script.into(),
+        modules: vec![],
+        compat: Default::default(),
     }
 }

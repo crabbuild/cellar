@@ -3,8 +3,124 @@
 //! Capture namespace admission now; defer all controller dispatch until proof.
 
 use super::*;
+use crate::application::{
+    consensus::{native_container_outbound, CommandFailure, Durability},
+    containers::ExecutionControllerFailure,
+};
+use anyhow::{ensure, Result as AnyResult};
+use rand::RngCore as _;
+use std::time::Duration;
 
 impl CellGroupCellHandle {
+    pub(crate) async fn container_outbound(
+        &self,
+        fence: CellActivationFence,
+        request: native_container_outbound::Call,
+        timeout: Duration,
+    ) -> AnyResult<CellCommandResponse> {
+        self.host.check_open()?;
+        let route = fence.route();
+        let contract = self
+            .binding
+            .class
+            .system_contract(native_container_outbound::OPERATION)
+            .ok_or(CommandFailure::UnsupportedCapability)?;
+        ensure!(
+            fence.term_current() && route.schema_digest == self.binding.class.schema_digest(),
+            ExecutionControllerFailure::StaleClaim
+        );
+        let options = self.binding.options(&self.history)?;
+        let horizon = options.limits().max_retry_window_ms.min(60_000);
+        let timeout = timeout.min(Duration::from_millis(horizon));
+        let deadline = CellRoutingLimits {
+            timeout,
+            max_attempts: 1,
+        }
+        .deadline_at(self.host.domain.mono_ms()?)
+        .ok_or(RuntimeError::DeadlineExceeded)?;
+        let retry_until_ms = u64::try_from(crate::asyncrt::wall_ms())?
+            .checked_add(horizon)
+            .ok_or(CommandFailure::Overloaded)?;
+        let mut nonce = [0; 16];
+        crate::asyncrt::rng("container-outbound-command").try_fill_bytes(&mut nonce)?;
+        let input = request.encode(nonce, self.binding.dispatcher.input_limit())?;
+        drop(request);
+        let _buffer = self.host.controller.retain_binding_bytes(
+            route.history,
+            input
+                .len()
+                .checked_add(8192)
+                .ok_or(CommandFailure::Overloaded)?,
+        )?;
+        let remaining = || -> AnyResult<Duration> {
+            ensure!(fence.term_current(), ExecutionControllerFailure::StaleClaim);
+            let remaining = deadline
+                .checked_sub(self.host.domain.mono_ms()?)
+                .filter(|remaining| *remaining != 0)
+                .ok_or(RuntimeError::DeadlineExceeded)?;
+            Ok(Duration::from_millis(remaining))
+        };
+        loop {
+            remaining()?;
+            let id = self
+                .host
+                .controller
+                .container_outbound_next(
+                    options.clone(),
+                    self.history.clone(),
+                    route.clone(),
+                    deadline,
+                )
+                .await?;
+            let mut invocation = self
+                .binding
+                .dispatcher
+                .system_command(
+                    self.history.clone(),
+                    CellCommandRequest {
+                        id,
+                        contract: contract.clone(),
+                        input: input.clone(),
+                        durability: Durability::Quorum,
+                        retry_until_ms,
+                    },
+                    CellRoutingLimits {
+                        timeout: remaining()?,
+                        max_attempts: 1,
+                    },
+                )
+                .await?;
+            invocation.bind_remote_route(
+                crate::raft::cell_groups::RemoteMutationRoute {
+                    group: route.history,
+                    schema: route.schema_digest,
+                    epoch: route.epoch.get(),
+                    birth: route.birth_digest,
+                },
+                deadline,
+            )?;
+            let call = self
+                .host
+                .controller
+                .command(invocation, options.clone())
+                .map_err(|error| error.error)?;
+            match call.response().await {
+                Ok(response) => {
+                    remaining()?;
+                    return Ok(response);
+                }
+                Err(error)
+                    if !error.ambiguous
+                        && error.cause.refusal() == Some(&CommandFailure::CommandConflict) =>
+                {
+                    // A competing intercepted request committed this sequence.
+                    // Only a definite conflict permits selecting a new one.
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     pub(crate) fn prepare_sdk_command(
         &self,
         request: CellCommandRequest,

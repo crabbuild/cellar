@@ -379,7 +379,7 @@ impl CellPrivateExecutor {
         allow_new: bool,
         callback: impl FnOnce(&CommandTransaction<'_>) -> anyhow::Result<Vec<u8>>,
     ) -> Result<CellStageCapture, ExecutionError> {
-        let mut preparation = match self.prepare_stage(&attempt, allow_new, false)? {
+        let mut preparation = match self.prepare_stage(&attempt, allow_new)? {
             StageAdmission::Duplicate(receipt) => return Ok(CellStageCapture::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
@@ -402,7 +402,6 @@ impl CellPrivateExecutor {
         &mut self,
         attempt: &CommandAttempt,
         allow_new: bool,
-        opens_invocation: bool,
     ) -> Result<StageAdmission, ExecutionError> {
         if self.pending.is_some() || self.preparing.is_some() {
             return Err(ExecutionError::Busy);
@@ -415,12 +414,16 @@ impl CellPrivateExecutor {
             .working
             .as_ref()
             .ok_or(ExecutionError::RebuildRequired)?;
+        let invocation_owner =
+            crate::raft::effects::system_client(&self.authority.cell().version.history)
+                .map_err(ExecutionError::Refused)?;
         let maintenance = match command::prepare(
             working.database().framework(),
             self.options.limits,
             &mut self.receipt_cursor,
             attempt,
             allow_new,
+            Some(invocation_owner),
         )? {
             command::Admission::Duplicate => {
                 return self
@@ -429,14 +432,6 @@ impl CellPrivateExecutor {
             }
             command::Admission::New(maintenance) => maintenance,
         };
-        if opens_invocation {
-            let max = self.options.limits.max_unfinished_invocations;
-            if super::super::invocation_settlement::count(working.database().framework(), max)?
-                >= max
-            {
-                return Err(ExecutionError::Refused(CommandFailure::Overloaded));
-            }
-        }
         let log_reservation = self
             .authority
             .reserve_log(self.options.limits.envelope)
@@ -620,8 +615,11 @@ impl CellPrivateExecutor {
             if let Some(step) = pending.rpc_step {
                 receipts::lookup_rpc_identity(connection, &pending.request, &self.options.limits)
                     .map(|receipt| {
-                        receipt
-                            .filter(|receipt| receipt.rpc_step.is_none_or(|actual| actual >= step))
+                        receipt.filter(|receipt| match receipt.rpc {
+                            RpcReceiptState::Completed => true,
+                            RpcReceiptState::Unfinished { step: actual, .. } => actual >= step,
+                            RpcReceiptState::Interrupted { .. } | RpcReceiptState::Sealed => false,
+                        })
                     })
             } else {
                 receipts::lookup_identity(connection, &pending.request, &self.options.limits)
@@ -667,8 +665,11 @@ impl CellPrivateExecutor {
                         &self.options.limits,
                     )
                     .map(|receipt| {
-                        receipt
-                            .filter(|receipt| receipt.rpc_step.is_none_or(|actual| actual >= step))
+                        receipt.filter(|receipt| match receipt.rpc {
+                            RpcReceiptState::Completed => true,
+                            RpcReceiptState::Unfinished { step: actual, .. } => actual >= step,
+                            RpcReceiptState::Interrupted { .. } | RpcReceiptState::Sealed => false,
+                        })
                     })
                 } else {
                     receipts::lookup_identity(connection, &pending.request, &self.options.limits)

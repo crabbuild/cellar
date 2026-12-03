@@ -3,6 +3,23 @@
 use super::*;
 
 #[test]
+fn provider_profile_keeps_bridge_ingress_closed() -> Result<()> {
+    let program = Program::render(&[], 39189, 39190, false, true, true)?;
+    assert!(program
+        .as_str()
+        .contains("type filter hook input priority 0; policy drop;"));
+    assert!(program.as_str().contains("iifname \"lo\" accept"));
+    assert!(program.as_str().contains("ip daddr 127.0.0.1 return"));
+    assert!(program
+        .as_str()
+        .contains("type filter hook output priority 0; policy drop;"));
+    assert!(!Program::with_https(&[], 39189, 39190, false, true)?
+        .as_str()
+        .contains("inbound_fence"));
+    Ok(())
+}
+
+#[test]
 fn https_is_explicit_and_keeps_mark_and_offline_guards() -> Result<()> {
     let targets = [HttpTarget::https("*.internal")?];
     assert!(Program::new(&targets, 39189, 39190, false).is_err());
