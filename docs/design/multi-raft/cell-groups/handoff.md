@@ -543,7 +543,10 @@ source revisions.
    The counted object-store check measured one read each of identity and
    registry state. It also proved that a follower's bootstrap intent
    expired after a competing publication and that the selected cut
-   remained acquirable. The Node materialized S3 repro on this change
+   remained acquirable. A parentless upload now validates its pending
+   ticket with one read of each control object. An upload that inherits a
+   parent still rechecks the ticket after reading the parent graph.
+   The Node materialized S3 repro on the allocation-planning change
    still returned HTTP 500 at the original five-second deadline. The
    trace proved the Queue source checkpoint at 4,463 ms and never
    observed Queue submission before the cutoff.

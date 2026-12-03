@@ -723,6 +723,39 @@ async fn disabled_reuse_downloads_every_object() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parentless_upload_observes_its_pending_ticket_once() -> anyhow::Result<()> {
+    let f = Fixture::new(enabled()).await?;
+    let intent = f.registry.prepare_upload(&f.domain).await?;
+    let ticket = f.registry.reserve(&f.domain, &intent).await?;
+    let owners = CellGroupArchiveUploadPool::new(Default::default())?;
+    let tails = CellGroupArchiveTailPool::new(Default::default())?;
+    let control = f.archive().prefix.child("ownership");
+    let paths = [control.child("identity"), control.child("registry")];
+    let before = paths.each_ref().map(|path| f.store.gets(path));
+
+    let upload = f
+        .registry
+        .open_upload(&f.domain, &owners, &ticket, &tails)
+        .await?;
+    assert_eq!(
+        paths.each_ref().map(|path| f.store.gets(path)),
+        before.map(|count| count + 1)
+    );
+    assert_eq!(upload.ticket(), ticket);
+    drop(upload);
+
+    f.registry.abort(&f.domain, &ticket).await?;
+    assert!(matches!(
+        f.registry
+            .open_upload(&f.domain, &owners, &ticket, &tails)
+            .await,
+        Err(CellGroupArchiveError::Expired)
+    ));
+    f.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_observations_report_the_anchor_exactly() -> anyhow::Result<()> {
     let f = Fixture::new(enabled()).await?;
     let first = f.publish(&[]).await?.hold;
