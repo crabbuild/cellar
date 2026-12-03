@@ -643,7 +643,14 @@ impl FamilyDriver for KvBinding {
                         .context("missing ordinary KV SDK baseline")?
                         .push(recover_sdk_reply(deployment, pending, joined, faults).await?);
                     for pending in std::mem::take(&mut self.pending_http) {
-                        pending.recover_reply(deployment, joined, faults).await?;
+                        self.records
+                            .get_mut(&pending.path)
+                            .context("missing ordinary KV HTTP baseline")?
+                            .extend(
+                                pending
+                                    .recover_reply(deployment, joined, faults, true)
+                                    .await?,
+                            );
                     }
                     if let Some(slot) = joined {
                         ensure!(

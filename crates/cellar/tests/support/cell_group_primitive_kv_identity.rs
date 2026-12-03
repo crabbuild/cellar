@@ -30,7 +30,7 @@ pub struct KvIdentity {
 }
 
 pub(super) struct LostPut {
-    path: Path,
+    pub(super) path: Path,
     source: usize,
     history: Value,
     independent_history: Value,
@@ -67,11 +67,15 @@ pub(super) fn value((status, result): (u16, Value)) -> Result<Value> {
 }
 
 pub(super) async fn observe(deployment: &Deployment, base: &str, key: &str) -> Result<Value> {
+    observe_path(deployment, base, Path::Native, key).await
+}
+
+async fn observe_path(deployment: &Deployment, base: &str, path: Path, key: &str) -> Result<Value> {
     let read = value(
         call(
             deployment,
             base,
-            Path::Native,
+            path,
             "KV0",
             json!({"name":"get", "key":key}),
         )
@@ -81,7 +85,7 @@ pub(super) async fn observe(deployment: &Deployment, base: &str, key: &str) -> R
         call(
             deployment,
             base,
-            Path::Native,
+            path,
             "KV0",
             json!({"name":"list", "prefix":key}),
         )
@@ -150,7 +154,7 @@ impl KvIdentity {
             "KV history changed between voters"
         );
         let key = format!("case26/identified/{}", path.name());
-        let absent = observe(deployment, observed_slot, &key).await?;
+        let absent = observe_path(deployment, observed_slot, path, &key).await?;
         ensure!(absent["value"].is_null() && absent["list"]["keys"] == json!([]));
 
         let mut client = [0u8; 12];
@@ -184,7 +188,7 @@ impl KvIdentity {
         .await;
         relay.settled(1)?;
         ensure!(response.is_err(), "the lost KV reply escaped the relay");
-        let committed = observe(deployment, observed_slot, &key).await?;
+        let committed = observe_path(deployment, observed_slot, path, &key).await?;
         let after = wall_seconds()?;
         ensure!(
             committed["value"] == json!({"text":TEXT}),
@@ -222,6 +226,7 @@ impl LostPut {
         deployment: &Deployment,
         joined: Option<usize>,
         faults: &mut Faults,
+        binding_readback: bool,
     ) -> Result<Vec<Record>> {
         let Self {
             path,
@@ -246,7 +251,7 @@ impl LostPut {
             reply == predicted_reply,
             "KV replay changed command identity: {reply}"
         );
-        let replayed = observe(deployment, observed_slot, &key).await?;
+        let replayed = observe_path(deployment, observed_slot, path, &key).await?;
         ensure!(replayed == committed, "same identity changed KV state");
         mutation["text"] = json!("different input under the same identity");
         let conflict = call(deployment, destination, path, "KV0", mutation).await?;
@@ -254,9 +259,20 @@ impl LostPut {
             conflict == (422, json!({"refused":"CommandConflict"})),
             "KV reused a command identity: {conflict:?}"
         );
-        ensure!(observe(deployment, observed_slot, &key).await? == committed);
+        ensure!(observe_path(deployment, observed_slot, path, &key).await? == committed);
         faults.push(path, "same-id-reconciled", &command);
 
+        // The ordinary binding entry observes the same recovery through its
+        // public read. The stateless identity entry records the write itself.
+        if binding_readback {
+            return Ok(vec![record(
+                "cellar::sdk::kv::Namespace::get",
+                &command,
+                outcome(OutcomeKind::Observed, &committed["value"], &committed)?,
+                outcome(OutcomeKind::Observed, &replayed["value"], &replayed)?,
+                "none",
+            )]);
+        }
         let mut records = vec![record(
             HISTORY,
             &format!("{}-target", path.name()),
@@ -390,7 +406,9 @@ impl FamilyDriver for KvIdentity {
                     for (path, pending) in std::mem::take(&mut self.pending) {
                         self.records.insert(
                             path,
-                            pending.recover_reply(deployment, joined, faults).await?,
+                            pending
+                                .recover_reply(deployment, joined, faults, false)
+                                .await?,
                         );
                     }
                 }
