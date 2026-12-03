@@ -123,6 +123,12 @@ harness = false
 required-features = ["embed"]
 
 [[test]]
+name = "primitive_guest_storage"
+path = "tests/primitive_guest_storage.rs"
+harness = false
+required-features = ["embed"]
+
+[[test]]
 name = "shared_websockets"
 path = "tests/shared_websockets.rs"
 harness = false

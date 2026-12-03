@@ -3,21 +3,20 @@
 #![cfg(any(feature = "embed", feature = "node"))]
 #![allow(clippy::disallowed_methods)]
 
-use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::consensus::{Durability, RaftImageStorage};
-use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
-use reqwest::{RequestBuilder, StatusCode};
-use serde_json::{json, Value};
+use anyhow::Result;
+use cellar_javascript::{EventKind, Options, SharedCell, Source};
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 #[path = "support/native.rs"]
 mod native;
 #[path = "support/shared_cluster.rs"]
 mod shared_cluster;
+#[path = "support/primitive_guest_storage.rs"]
+mod storage_fixture;
 
 fn registration(source: Source) -> Result<Source> {
-    const INITIALIZER: &str = "CREATE TABLE updates (id TEXT PRIMARY KEY, delta INTEGER NOT NULL);";
+    use storage_fixture::INITIALIZER;
     source
         .events([EventKind::Fetch])
         .cell_events("StorageProbe", [EventKind::Fetch])
@@ -36,95 +35,6 @@ fn options() -> Options {
         turn_timeout: Duration::from_secs(2),
         ..Options::default()
     }
-}
-
-async fn expect(request: RequestBuilder, status: StatusCode, expected: Value) -> Result<()> {
-    let response = request.send().await?;
-    let url = response.url().clone();
-    let actual_status = response.status();
-    let body = response.text().await?;
-    ensure!(actual_status == status, "{url}: {actual_status}: {body}");
-    let actual: Value = serde_json::from_str(&body).with_context(|| format!("{url}: {body}"))?;
-    ensure!(
-        actual == expected,
-        "{url}: expected {expected}, got {actual}"
-    );
-    Ok(())
-}
-
-async fn exercise_cluster(cluster: &shared_cluster::Cluster) -> Result<()> {
-    let initial = cluster.leader().await?;
-    let follower = (initial + 1) % cluster.urls.len();
-    let url = |voter: usize, cell| format!("{}/cells/{cell}", cluster.urls[voter]);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(shared_cluster::TIMEOUT)
-        .build()?;
-    let read = |voter, cell| client.get(url(voter, cell));
-    let write = |voter, cell, id, delta| {
-        client
-            .post(url(voter, cell))
-            .json(&json!({"id": id, "delta": delta}))
-    };
-
-    let first = json!({"count": 2, "writes": 1});
-    let other = json!({"count": 5, "writes": 1});
-    expect(
-        write(follower, "one", "original", 2),
-        StatusCode::OK,
-        first.clone(),
-    )
-    .await?;
-    expect(
-        write(follower, "two", "original", 5),
-        StatusCode::OK,
-        other.clone(),
-    )
-    .await?;
-
-    let successor = cluster.move_leader().await?;
-    ensure!(
-        successor != initial,
-        "the original leader still owns the group"
-    );
-    let final_state = json!({"count": 6, "writes": 2});
-    expect(
-        write(initial, "one", "next", 4),
-        StatusCode::OK,
-        final_state.clone(),
-    )
-    .await?;
-    expect(write(initial, "one", "original", 2), StatusCode::OK, first).await?;
-    expect(
-        write(initial, "one", "original", 3),
-        StatusCode::CONFLICT,
-        json!({"error": "operation identity conflict"}),
-    )
-    .await?;
-    expect(read(successor, "one"), StatusCode::OK, final_state).await?;
-    expect(read(initial, "two"), StatusCode::OK, other).await
-}
-
-fn exercise(application: Arc<JavaScriptApplication>) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
-        .enable_all()
-        .build()?
-        .block_on(async move {
-            let deployment = shared_cluster::Deployment {
-                class: "StorageProbe",
-                binding: "PROBES",
-                vars: vec![],
-                image: RaftImageStorage::Materialized,
-                minimum: Durability::Quorum,
-                ingress: shared_cluster::Ingress::Native,
-                store: None,
-            };
-            let cluster = shared_cluster::start(application, deployment).await?;
-            let checked = exercise_cluster(&cluster).await;
-            let closed = cluster.close().await;
-            checked.and(closed)
-        })
 }
 
 #[cfg(feature = "node")]
@@ -157,19 +67,23 @@ fn node_packaged_storage_survives_leader_transfer() -> Result<()> {
     if let Some(executable) = std::env::var_os("CELLAR_TEST_NODE_EXECUTABLE") {
         node.executable = executable.into();
     }
-    cellar_javascript::NodeRuntime::run(options(), node, registration(Source::module())?, exercise)
+    cellar_javascript::NodeRuntime::run(options(), node, registration(Source::module())?, |app| {
+        storage_fixture::run(app)
+    })
 }
 
 #[cfg(feature = "embed")]
 #[test]
 #[ignore = "requires built guest application bundle"]
 fn v8_bundled_storage_survives_leader_transfer() -> Result<()> {
+    use anyhow::Context as _;
+
     let bundle = std::env::var_os("CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE")
         .context("set CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE to the built app.bundle.js")?;
     let code = std::fs::read_to_string(bundle)?;
     cellar_javascript::JavaScriptRuntime::run(
         options(),
         registration(Source::new(code, "primitive-guest-storage.bundle.js"))?,
-        exercise,
+        |app| storage_fixture::run(app),
     )
 }
