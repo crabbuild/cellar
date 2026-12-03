@@ -230,6 +230,8 @@ StoragePeer = StorageProbe
 
 
 async def fetch(request, ctx):
+    if request.path in ("/sql-retry/setup", "/sql-retry/state"):
+        return await sql_binding(request, ctx)
     if request.path.startswith("/sql-retry/"):
         return await ctx.namespace("PROBES").get_by_name("one").fetch(
             Request("http://storage-probe" + request.path, method=request.method,

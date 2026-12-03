@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Packaged guest SQL using a keyed application retry, distinct from child receipt recovery.
+//! Packaged guest SQL with application-key replay and an exact child receipt read.
 use super::{
     evidence,
     primitive_guest_storage::{observe_rf3, read_reply},
@@ -8,7 +8,7 @@ use super::{
 };
 use anyhow::{ensure, Context as _, Result};
 use reqwest::{Client, StatusCode};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 pub const CASE: &str = "primitive_guest_sql_binding_probe";
@@ -60,6 +60,14 @@ pub async fn run() -> Result<()> {
             .json(&json!({"id": id, "delta": delta}))
     };
     let state = |slot| client.get(format!("{}/sql-retry/state", endpoint(slot)));
+    let receipt = |slot: usize, stage| {
+        client
+            .get(format!(
+                "{}/sql-retry/{stage}",
+                slots[slot].endpoints.observation
+            ))
+            .bearer_auth(token.trim())
+    };
     let first = json!({"id":"original", "delta":2, "result":2});
     let later = json!({"id":"next", "delta":4, "result":6});
     read_reply(
@@ -72,6 +80,16 @@ pub async fn run() -> Result<()> {
     )
     .await?;
     read_reply(state(2).send().await?, StatusCode::OK, &json!([])).await?;
+    let before: Value = receipt(1, "before-write")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        before["source_absent"] == true && hex_bytes(&before["target_incarnation"], 16),
+        "the original guest write needs a fresh source and an enrolled SQL target"
+    );
     let upstream = endpoint(0)
         .strip_prefix("http://")
         .context("expected a numeric HTTP endpoint")?
@@ -89,11 +107,42 @@ pub async fn run() -> Result<()> {
         "the caller timed out instead of observing the dropped reply"
     );
     relay.settled(1)?;
+    let original: Value = receipt(1, "original")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        hex_bytes(&original["client"], 16)
+            && original["client"]
+                .as_str()
+                .is_some_and(|client| client.starts_with("52434231"))
+            && original["sequence"] == 1
+            && original["minimum"] == "quorum"
+            && hex_bytes(&original["source_incarnation"], 16)
+            && original["target_incarnation"] == before["target_incarnation"]
+            && hex_bytes(&original["result_sha256"], 32)
+            && original["row"] == first,
+        "the original named guest write lacks its exact SQL child result"
+    );
     read_reply(state(2).send().await?, StatusCode::OK, &json!([first])).await?;
     read_reply(
         write(endpoint(1), "next", 4).send().await?,
         StatusCode::OK,
         &later,
+    )
+    .await?;
+    read_reply(
+        receipt(2, "original").send().await?,
+        StatusCode::OK,
+        &original,
+    )
+    .await?;
+    read_reply(
+        receipt(1, "changed-input").send().await?,
+        StatusCode::OK,
+        &json!({"code":"CommandConflict"}),
     )
     .await?;
     read_reply(
@@ -119,6 +168,15 @@ pub async fn run() -> Result<()> {
         "guest SQL checked keyed replay and exact state in {} and {}",
         groups[0].history, groups[1].history
     );
-    eprintln!("guest SQL binding probe checked lost reply, keyed replay, and distinct RF3 groups");
+    eprintln!("guest SQL binding probe checked lost reply, keyed replay, exact child receipt, and distinct RF3 groups");
     Ok(())
+}
+
+fn hex_bytes(value: &Value, bytes: usize) -> bool {
+    value.as_str().is_some_and(|encoded| {
+        encoded.len() == bytes * 2
+            && encoded
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }

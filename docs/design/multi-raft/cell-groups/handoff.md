@@ -584,8 +584,16 @@ JavaScript and 592 Python cells.
    voters joined shutdown. The CPython run used the standard runner startup
    allowance after a shorter local diagnostic allowance expired on the third
    voter. The SQL probe finished in 4.88 seconds on host `004aacbdc`.
-   The retry proof covers the application key. The formal SQL retry cell
-   also needs the framework child's command identity.
+   The updated diagnostic keeps table setup and state reads in the
+   stateless worker so the named guest starts its first SQL binding lane
+   on the dropped-reply write. The authenticated observer verifies the
+   fresh source and enrolled target before that write. It then reads the
+   exact original child receipt at Quorum before and after a later write,
+   compares the returned row and receipt digest, and requires
+   `CommandConflict` for changed command bytes under that child identity.
+   The outer HTTP fault still drops the application reply. The updated
+   witness needs an independent run. Formal SQL retry acceptance also
+   needs a lost response at the framework child boundary.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

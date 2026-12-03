@@ -258,9 +258,12 @@ as the entry and `--probe python-sql-binding` with `--only python-sql-binding-re
 The test loses one successful response, reads the committed write through a
 different voter, commits a later write and checks that replay returns the
 original SQL result. A changed input under the same SQL key must refuse, and
-both group histories must agree across all voters. This diagnostic checks the
-application's SQL key. Formal acceptance separately requires replay of the
-framework's dependent command identity.
+both group histories must agree across all voters. Setup and state reads run
+through the stateless SQL binding to leave the named guest's first child
+identity for the original write. The authenticated fixture observes the same
+Quorum child receipt before and after the later write and requires
+`CommandConflict` for changed input under that identity. Formal acceptance
+also requires recovery after losing the framework child's reply.
 
 For an exact unmanaged JavaScript retry cell, replace
 `--probe node-storage` with `--node-storage-retry` or replace

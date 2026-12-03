@@ -223,6 +223,8 @@ export async function fetch(req, ctx) {
     }
     throw new Error("retired callback accepted a storage mutation");
   }
+  if (path === "/sql-retry/setup" || path === "/sql-retry/state")
+    return sqlBinding(path, req, ctx);
   if (path.startsWith("/lifecycle/") || path.startsWith("/sql-retry/"))
     return fetchCell(req, ctx, "PROBES", "one", path);
   const route = /^https?:\/\/[^/]+\/(cells|peer-cells)\/([a-z0-9-]{1,32})$/.exec(req.url);

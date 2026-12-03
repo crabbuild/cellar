@@ -38,14 +38,18 @@ pub struct ArchiveLocation {
     cell: CellId,
 }
 
+pub(super) fn probe_cell(script: &str, class: &str) -> Result<CellId> {
+    // Unreserved classes use the deployment-specific named-cell key.
+    let key = format!("cells:v1:{}:{script}:{class}", script.len());
+    let names = cellar_native::cell_id::Namespace::new(class, key);
+    Ok(CellId::new(names.id_from_name("one").scope())?)
+}
+
 impl ArchiveLocation {
     pub fn new(data_dir: PathBuf, script: &str, class: &str) -> Result<Self> {
-        // Unreserved classes use the deployment-specific named-cell key.
-        let key = format!("cells:v1:{}:{script}:{class}", script.len());
-        let names = cellar_native::cell_id::Namespace::new(class, key);
         Ok(Self {
             directory: data_dir.join("guest-archive-observer"),
-            cell: CellId::new(names.id_from_name("one").scope())?,
+            cell: probe_cell(script, class)?,
         })
     }
 }

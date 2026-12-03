@@ -2,6 +2,7 @@
 
 //! Authenticated physical group observation for the guest storage voter.
 use crate::configuration::{Config, Mode, Namespace, TIMEOUT};
+use crate::guest_sql_receipt as sql_receipt;
 use crate::guest_storage_archive as archive;
 use crate::managed;
 use anyhow::Result;
@@ -12,7 +13,9 @@ use axum::{
     Json, Router,
 };
 use cellar::sdk::{
-    consensus::{FleetCapacityAttestation, NodeIdentity, RaftCells, RaftNamespaceRegistration},
+    consensus::{
+        CellId, FleetCapacityAttestation, NodeIdentity, RaftCells, RaftNamespaceRegistration,
+    },
     ExecutionDomain,
 };
 use serde::Serialize;
@@ -41,6 +44,7 @@ struct Observer {
     config: Arc<Config>,
     service: RaftCells,
     authorization: String,
+    sql_source: Option<CellId>,
     archive: Option<ArchiveLocation>,
     domain: Arc<ExecutionDomain>,
     archive_admission: Arc<Mutex<()>>,
@@ -207,6 +211,23 @@ async fn capacity(
     ))
 }
 
+async fn observe_sql_receipt(
+    State(observer): State<Arc<Observer>>,
+    Path(stage): Path<sql_receipt::Stage>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    observer.authorize(&headers)?;
+    observer.local_identity()?;
+    let source = observer.sql_source.clone().ok_or(StatusCode::NOT_FOUND)?;
+    sql_receipt::observe(&observer.service, source, stage)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "guest SQL receipt observation unavailable");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
+}
+
 async fn observe_archive(
     State(observer): State<Arc<Observer>>,
     Path(stage): Path<archive::Stage>,
@@ -276,7 +297,13 @@ pub struct Server {
 impl Server {
     /// Reserve the listener before starting the host. The host supplies the
     /// service when its Raft startup hook runs.
-    pub fn prepare(config: Arc<Config>) -> Result<(Self, oneshot::Sender<Ready>)> {
+    pub fn prepare(
+        config: Arc<Config>,
+        sql_binding: Option<(&str, &str)>,
+    ) -> Result<(Self, oneshot::Sender<Ready>)> {
+        let sql_source = sql_binding
+            .map(|(script, class)| archive::probe_cell(script, class))
+            .transpose()?;
         let ingress = listener(config.ingress)?;
         let admin = config
             .admin
@@ -309,6 +336,7 @@ impl Server {
                 config,
                 service,
                 authorization,
+                sql_source,
                 archive,
                 domain: service_domain,
                 archive_admission: archive_admission.clone(),
@@ -317,6 +345,7 @@ impl Server {
                 .route("/observe", get(observe))
                 .route("/observe/lifecycle-owner", get(observe_lifecycle_owner))
                 .route("/observe/archive/{stage}", post(observe_archive))
+                .route("/observe/sql-retry/{stage}", get(observe_sql_receipt))
                 .route("/capacity", post(capacity))
                 .with_state(state.clone());
             let result = if let Some(admin_listener) = admin {

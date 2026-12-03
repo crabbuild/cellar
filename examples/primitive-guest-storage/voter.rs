@@ -171,7 +171,10 @@ impl Voter {
                     }
                 });
         }
-        let (server, bind) = guest_storage_observe::Server::prepare(config.clone())?;
+        let (server, bind) = guest_storage_observe::Server::prepare(
+            config.clone(),
+            self.sql_binding.then_some((SCRIPT, CLASS)),
+        )?;
         let domain = server.domain();
         let prepared = Arc::new(OnceLock::new());
         let result = (|| {

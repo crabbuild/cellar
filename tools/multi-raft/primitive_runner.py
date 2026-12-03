@@ -57,7 +57,7 @@ PROBE_COMPLETION = {
     KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
     **{case: f"{runtime} storage checked writes, independent cells and original results across voters"
        for runtime, case in STORAGE_PROBES.items()},
-    GUEST_SQL_PROBE: "guest SQL binding probe checked lost reply, keyed replay, and distinct RF3 groups",
+    GUEST_SQL_PROBE: "guest SQL binding probe checked lost reply, keyed replay, exact child receipt, and distinct RF3 groups",
     SQL_MINORITY_PROBE: "SQL probe observed minority refusal on all paths and recovered the original state after catch-up",
     SQL_REPLACEMENT_PROBE: "managed SQL replacement preserved both groups and their original state",
 }
