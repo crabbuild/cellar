@@ -419,7 +419,10 @@ class Docker:
         A container that exits first gets a retained restart: `docker start`
         of the same container keeps its identity, disk and cgroup.
         """
-        if self.feature != "native" and (ready or self.mode == "unmanaged"):
+        # The SQL diagnostic derives its exact first child from a fresh source.
+        # Reading the public counter here would enroll that same named cell.
+        if (self.feature != "native" and not self.deployment.get("guest_sql_binding")
+                and (ready or self.mode == "unmanaged")):
             url = f"http://{self.address(voter['slot'], 'public')}/cells/one"
             curl_limit = "--noproxy '*' --max-time 2 "
         else:

@@ -613,6 +613,9 @@ JavaScript and 592 Python cells.
    receipt observation and the original SQL request succeeded in 8.59
    seconds. The independent RustFS fixture still needs the child reply
    fault for Node, V8 and CPython.
+   The Docker SQL diagnostic now waits on its authenticated group observer
+   so startup cannot enroll the named guest source before the driver proves
+   it absent. Runner controls cover all three guest runtimes.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

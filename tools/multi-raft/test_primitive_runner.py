@@ -1023,6 +1023,27 @@ class DockerContractTests(unittest.TestCase):
     LIMITS = {"cpu.max": "100000 100000", "memory.max": str(3 * 1024 ** 3), "memory.swap.max": "0",
               "memory.current": "1"}
 
+    def test_guest_sql_readiness_preserves_the_unenrolled_source(self):
+        for runtime, feature in docker.GUEST_FEATURES.items():
+            for sql_probe in (False, True):
+                with self.subTest(runtime=runtime, sql_probe=sql_probe), tempfile.TemporaryDirectory() as temporary:
+                    instance = mock.Mock()
+                    instance.run.return_value = "200"
+                    deployment = {"feature": feature, "guest_sql_binding": sql_probe}
+                    package = {name: b"verified member" for name in docker.GUEST_FILES[runtime]}
+                    platform = docker.Docker(instance, "image", "/guest", Path(temporary) / "private",
+                                             "unmanaged", deployment, "guest", package_files=package, runtime=runtime)
+                    platform.prefix = "10.231.12"
+                    platform.secrets["token"] = "readiness-test-token"
+                    platform.wait({"slot": 0, "container": self.CONTAINER}, 30, ready=True)
+                    script = instance.run.call_args.args[0]
+                    if sql_probe:
+                        self.assertIn("http://10.231.12.10:8090/observe", script)
+                        self.assertIn('authorization: Bearer $TOKEN', script)
+                        self.assertNotIn("/cells/one", script)
+                    else:
+                        self.assertIn("http://10.231.12.10:8080/cells/one", script)
+
     def test_managed_guest_admits_measured_voters_before_public_readiness(self):
         profiles = product(docker.GUEST_FEATURES.items(), ("materialized", "extents"), ("quorum", "s3"), (1, 2))
         for (runtime, feature), image, minimum, occupancy in profiles:
