@@ -137,6 +137,8 @@ def slot_configuration(slot, mode, deployment, paths, store, ingress, admin, vot
         config["binding"] = "kv"
     if deployment.get("binding_capacity"):
         config["binding_capacity"] = True
+        if deployment.get("binding_capacity_forwarded"):
+            config["binding_capacity_forwarded"] = True
     if admin is not None:
         config["admin"] = admin
     return config

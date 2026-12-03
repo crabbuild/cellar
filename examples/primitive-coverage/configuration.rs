@@ -121,6 +121,9 @@ pub struct Config {
     /// Opt-in to the separate-process dependent-call capacity diagnostic.
     #[serde(default)]
     pub binding_capacity: bool,
+    /// Place the dependent capacity target in the fixture's second group.
+    #[serde(default)]
+    pub binding_capacity_forwarded: bool,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -144,6 +147,7 @@ pub struct Config {
 pub const BINDING_IMAGE_BYTES: u64 = 128 * 1024;
 pub const BINDING_RECEIPTS: usize = 12;
 pub const BINDING_CLIENTS: usize = 3;
+pub const FORWARDED_CAPACITY_CLASS: &str = "CapacityTarget";
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -162,6 +166,10 @@ impl Config {
         );
         config.image_storage()?;
         config.durability()?;
+        ensure!(
+            !config.binding_capacity_forwarded || config.binding_capacity,
+            "forwarded capacity requires the binding capacity diagnostic"
+        );
         ensure!(
             !config.binding_capacity
                 || (config.mode == Mode::Managed

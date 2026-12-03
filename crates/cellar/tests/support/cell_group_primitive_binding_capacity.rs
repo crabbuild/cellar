@@ -4,27 +4,50 @@
 #![allow(clippy::disallowed_methods)] // The runner owns these observation deadlines.
 
 use crate::{
-    evidence::{Execution, Platform},
+    evidence::{Execution, MembershipCut, Platform},
     primitive_driver::Deployment,
     primitive_lab::{Action, Lab},
-    primitive_leader::{membership, select_leader, settled},
+    primitive_leader::{membership, select_leader, settled, Group},
 };
 use anyhow::{ensure, Context as _, Result};
+use futures_util::future::{select, Either};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-const CASE: &str = "primitive_binding_capacity_leader_probe";
 const VOTERS: &[usize] = &[0, 1, 2];
-const SURVIVORS: &[usize] = &[0, 1];
-const FOLLOWER: usize = 1;
-const OWNER: usize = 2;
+const SOURCE: usize = 2;
+const REMOTE_TARGET: usize = 1;
 const COMMAND: Duration = Duration::from_secs(5);
 const RECOVERY: Duration = Duration::from_secs(60);
 
 // The reservation command and unfinished child add two actual rows. The
 // unfinished child charges the twelfth slot until its in-place retirement.
 const SEEDS: u64 = 9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnerLoss {
+    SameGroup,
+    Source,
+    Target,
+}
+
+impl OwnerLoss {
+    fn case(self) -> &'static str {
+        match self {
+            Self::SameGroup => "primitive_binding_capacity_leader_probe",
+            Self::Source => "primitive_binding_capacity_forwarded_source_probe",
+            Self::Target => "primitive_binding_capacity_forwarded_target_probe",
+        }
+    }
+
+    fn killed_slot(self) -> usize {
+        match self {
+            Self::SameGroup | Self::Source => SOURCE,
+            Self::Target => REMOTE_TARGET,
+        }
+    }
+}
 
 fn id(client: u8, sequence: u64) -> String {
     format!("{}:{sequence}", hex::encode([client; 16]))
@@ -106,8 +129,42 @@ fn require_overloaded(status: u16, body: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn run() -> Result<()> {
-    let Some(execution) = Execution::from_env(CASE)? else {
+async fn recover_group(
+    deployment: &Deployment,
+    survivors: &[usize],
+    before: &Group,
+    roster: &MembershipCut,
+    killed: usize,
+) -> Result<Group> {
+    let moved = before.member == killed + 1;
+    let namespace = before.history().0;
+    let after = settled(deployment, survivors, namespace, |_, candidate| {
+        !moved || candidate.term > before.term
+    })
+    .await?;
+    ensure!(
+        after.history() == before.history()
+            && (moved || (after.term == before.term && after.member == before.member)),
+        "{namespace} did not preserve its independent history and surviving owner"
+    );
+    let proof = membership(deployment, after.member - 1, &after, VOTERS).await?;
+    ensure!(
+        proof.history == roster.history
+            && proof.voters == roster.voters
+            && proof.revision == roster.revision
+            && proof.term == after.term
+            && if moved {
+                proof.index > roster.index
+            } else {
+                proof.index >= roster.index
+            },
+        "{namespace} did not retain its original RF3 roster at the recovered cut"
+    );
+    Ok(after)
+}
+
+pub(super) async fn run(loss: OwnerLoss) -> Result<()> {
+    let Some(execution) = Execution::from_env(loss.case())? else {
         return Ok(());
     };
     let plan = execution.plan();
@@ -129,7 +186,31 @@ pub(super) async fn run() -> Result<()> {
     );
     let mut lab = Lab::open(plan)?;
     deployment.enroll_probes(COMMAND).await?;
-    let old = select_leader(&deployment, VOTERS, "probe", OWNER).await?;
+    let forwarded = loss != OwnerLoss::SameGroup;
+    if forwarded {
+        deployment.enroll_probe("t0", 0x40, COMMAND).await?;
+        deployment.enroll_probe("t1", 0x41, COMMAND).await?;
+    }
+    let source_before = select_leader(&deployment, VOTERS, "probe", SOURCE).await?;
+    let remote_before = if forwarded {
+        Some(select_leader(&deployment, VOTERS, "sql", REMOTE_TARGET).await?)
+    } else {
+        None
+    };
+    let target_before = remote_before.as_ref().unwrap_or(&source_before);
+    let (target_alias, target_class, observer) = if forwarded {
+        ("t0", "CapacityTarget", 0)
+    } else {
+        ("p1", "Probe", 1)
+    };
+    let target_owner = target_before.member - 1;
+    let seed_operation = format!("{target_alias}/CapacitySeed");
+    let killed = loss.killed_slot();
+    let survivors: Vec<_> = VOTERS
+        .iter()
+        .copied()
+        .filter(|&slot| slot != killed)
+        .collect();
     let identities =
         futures_util::future::try_join_all(VOTERS.iter().map(|&slot| process(&deployment, slot)))
             .await?;
@@ -144,8 +225,8 @@ pub(super) async fn run() -> Result<()> {
     for sequence in 1..=SEEDS {
         let (status, reply) = call(
             &deployment,
-            OWNER,
-            "p1/CapacitySeed",
+            target_owner,
+            &seed_operation,
             &id(121, sequence),
             until,
         )
@@ -158,8 +239,8 @@ pub(super) async fn run() -> Result<()> {
     }
     let before = seed["sequence"].as_u64().context("prefill version")?;
     eprintln!(
-        "capacity probe prefilled {SEEDS} receipts at target version {before} in term {}",
-        old.term
+        "capacity probe prefilled {SEEDS} receipts at target version {before}, source slot {SOURCE} term {}, target slot {target_owner} term {}",
+        source_before.term, target_before.term
     );
     // Carry the original public parent identity's random client key through
     // the accepted named child. Nobody else submits this challenge.
@@ -169,17 +250,20 @@ pub(super) async fn run() -> Result<()> {
     let original = format!("{challenge}:1");
     let input = serde_json::to_string(&challenge)?;
     let fingerprint = hex::encode(Sha256::digest(&input));
-    let namespace =
-        cellar_native::cell_id::Namespace::new("Probe", "cells:v1:18:primitive-coverage:Probe");
+    let namespace = cellar_native::cell_id::Namespace::new(
+        target_class,
+        format!("cells:v1:18:primitive-coverage:{target_class}"),
+    );
     let scope = namespace.id_from_name("capacity-target").scope();
     let parent_request =
         |slot| request(&deployment, slot, "p0/CapacityRelay", &original, until).body(input.clone());
     let child_read = format!("receipt?challenge={challenge}");
-    let mut held = Box::pin(parent_request(OWNER).send());
+    let mut held = Box::pin(parent_request(SOURCE).send());
+    let deadline = tokio::time::Instant::now() + COMMAND;
     let cut = async {
         loop {
-            let (status, owner) = observe(&deployment, OWNER, "cut").await?;
-            ensure!(status == 200 && report_has_identity(&owner, &identities[OWNER]));
+            let (status, owner) = observe(&deployment, target_owner, "cut").await?;
+            ensure!(status == 200 && report_has_identity(&owner, &identities[target_owner]));
             let checkpoint = &owner["checkpoint"];
             if !checkpoint.is_null() {
                 ensure!(
@@ -188,12 +272,12 @@ pub(super) async fn run() -> Result<()> {
                         && checkpoint["name"] == "capacity-target",
                     "old owner's checkpoint was for a different child: {checkpoint}"
                 );
-                let (status, image) = observe(&deployment, FOLLOWER, "local-state").await?;
+                let (status, image) = observe(&deployment, observer, "local-state").await?;
                 if status == 200 && image["state"] == full_state() {
                     ensure!(
-                        report_has_identity(&image, &identities[FOLLOWER])
+                        report_has_identity(&image, &identities[observer])
                             && image["materialized"] == true
-                            && image["term"] == old.term
+                            && image["term"] == target_before.term
                             && image["sequence"] == before + 2,
                         "follower did not expose the cut's reserve and checkpoint: {image}"
                     );
@@ -203,54 +287,108 @@ pub(super) async fn run() -> Result<()> {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let roster = membership(&deployment, OWNER, &old, VOTERS).await?;
-        ensure!(roster.term == old.term, "owner's term changed at the cut");
-        let killed = lab.action(Action::Kill, OWNER as u64).await?;
-        ensure!(killed.process == deployment.slots[OWNER].process && killed.exit_code == Some(-9));
-        Ok::<_, anyhow::Error>(roster)
+        if forwarded {
+            let (status, source) = observe(&deployment, SOURCE, "cut").await?;
+            ensure!(
+                status == 200
+                    && report_has_identity(&source, &identities[SOURCE])
+                    && source["checkpoint"].is_null(),
+                "the forwarded child checkpoint also appeared on its source voter"
+            );
+        }
+        let (source_roster, target_roster) = tokio::try_join!(
+            membership(&deployment, SOURCE, &source_before, VOTERS),
+            async {
+                match remote_before.as_ref() {
+                    Some(before) => membership(&deployment, target_owner, before, VOTERS)
+                        .await
+                        .map(Some),
+                    None => Ok(None),
+                }
+            },
+        )?;
+        ensure!(
+            source_roster.term == source_before.term
+                && target_roster
+                    .as_ref()
+                    .is_none_or(|roster| roster.term == target_before.term),
+            "a leader changed before the cut"
+        );
+        Ok::<_, anyhow::Error>((source_roster, target_roster))
     };
-    // Keep the request polled through the physical process exit. The mailbox
-    // reply may race the socket failure, so accept that failure only when the
-    // driver's exact cut and exact process kill are also proven.
-    let (cut, lost) = tokio::join!(tokio::time::timeout(COMMAND, cut), &mut held);
-    let roster =
-        cut.context("full target checkpoint and killed owner within the original command budget")??;
-    let lost = lost
-        .err()
-        .context("the old owner answered the held parent")?;
-    ensure!(
-        !lost.is_timeout(),
-        "parent timed out before owner loss: {lost}"
+    // Observe the applied child checkpoint while the original public caller
+    // remains pending. Bound the cut and process kill by the original turn.
+    let witness = Box::pin(tokio::time::timeout_at(deadline, cut));
+    let (source_roster, target_roster) = match select(&mut held, witness).await {
+        Either::Left((response, _)) => anyhow::bail!("parent ended before the kill: {response:?}"),
+        Either::Right((witness, _)) => {
+            witness.context("full target checkpoint before the kill")??
+        }
+    };
+    let (stopped, original_reply) = tokio::join!(
+        tokio::time::timeout_at(deadline, lab.action(Action::Kill, killed as u64)),
+        &mut held,
     );
+    let stopped = stopped.context("owner kill within the original command budget")??;
+    ensure!(
+        stopped.process == deployment.slots[killed].process && stopped.exit_code == Some(-9),
+        "the selected original owner was not killed"
+    );
+    let expected = json!({"failure":"Interrupted","ambiguous":false,"command":original,
+                          "checkpoints":2});
+    if loss == OwnerLoss::Target {
+        let response = original_reply.context("the surviving source lost its public connection")?;
+        let status = response.status().as_u16();
+        let body: Value = response.json().await?;
+        ensure!(
+            matches!(status, 503 | 504) || (status == 409 && body == expected),
+            "the live source answered the original suspended call incorrectly: {status} {body}"
+        );
+    } else {
+        let lost = original_reply
+            .err()
+            .context("the killed source answered the held parent")?;
+        ensure!(
+            !lost.is_timeout(),
+            "parent timed out before owner loss: {lost}"
+        );
+    }
 
-    let current = settled(&deployment, SURVIVORS, "probe", |_, leader| {
-        leader.term > old.term && leader.history() == old.history()
-    })
-    .await?;
-    let leader = current.member - 1;
+    let (source_after, remote_after) = tokio::try_join!(
+        recover_group(
+            &deployment,
+            &survivors,
+            &source_before,
+            &source_roster,
+            killed
+        ),
+        async {
+            match (remote_before.as_ref(), target_roster.as_ref()) {
+                (Some(before), Some(roster)) => {
+                    recover_group(&deployment, &survivors, before, roster, killed)
+                        .await
+                        .map(Some)
+                }
+                (None, None) => Ok(None),
+                _ => anyhow::bail!("missing original target roster"),
+            }
+        },
+    )?;
+    let target_after = remote_after.as_ref().unwrap_or(&source_after);
+    let source_leader = source_after.member - 1;
+    let target_leader = target_after.member - 1;
     eprintln!(
-        "capacity probe elected slot {leader} in term {}",
-        current.term
+        "capacity probe recovered source slot {source_leader} term {}, target slot {target_leader} term {}",
+        source_after.term, target_after.term
     );
-    let recovered = membership(&deployment, leader, &current, VOTERS).await?;
-    ensure!(
-        recovered.history == roster.history
-            && recovered.voters == roster.voters
-            && recovered.revision == roster.revision
-            && recovered.term == current.term
-            && recovered.index > roster.index,
-        "the surviving quorum changed the initial roster"
-    );
-    for &slot in SURVIVORS {
+    for &slot in &survivors {
         ensure!(process(&deployment, slot).await? == identities[slot]);
     }
 
-    let expected = json!({"failure":"Interrupted","ambiguous":false,"command":original,
-                          "checkpoints":2});
     let (parent, child) = tokio::time::timeout(RECOVERY, async {
         loop {
-            let (parent, replay) = send(parent_request(leader)).await?;
-            let (child, receipt) = observe(&deployment, leader, &child_read).await?;
+            let (parent, replay) = send(parent_request(source_leader)).await?;
+            let (child, receipt) = observe(&deployment, target_leader, &child_read).await?;
             ensure!(
                 parent == 409 || parent == 503 || parent == 504,
                 "unexpected parent reply {parent}: {replay}"
@@ -277,23 +415,32 @@ pub(super) async fn run() -> Result<()> {
     })
     .await
     .context("original parent and child did not settle after the election")??;
-    let other = 1 - leader;
-    ensure!(send(parent_request(other)).await? == (409, parent));
-    ensure!(observe(&deployment, other, &child_read).await? == (200, child));
+    let source_follower = survivors
+        .iter()
+        .copied()
+        .find(|&slot| slot != source_leader)
+        .context("source follower")?;
+    let target_follower = survivors
+        .iter()
+        .copied()
+        .find(|&slot| slot != target_leader)
+        .context("target follower")?;
+    ensure!(send(parent_request(source_follower)).await? == (409, parent));
+    ensure!(observe(&deployment, target_follower, &child_read).await? == (200, child));
 
-    let (status, image) = observe(&deployment, leader, "state").await?;
+    let (status, image) = observe(&deployment, target_leader, "state").await?;
     ensure!(
         status == 200
             && image["state"] == full_state()
             && image["sequence"] == before + 3
-            && image["term"] == recovered.term
+            && image["term"] == target_after.term
             && image["materialized"] == true,
         "settlement did not preserve the full committed target in the new term: {status} {image}"
     );
     let (status, duplicate) = call(
         &deployment,
-        leader,
-        "p1/CapacitySeed",
+        target_leader,
+        &seed_operation,
         &id(121, SEEDS),
         until,
     )
@@ -305,13 +452,19 @@ pub(super) async fn run() -> Result<()> {
         "original retained seed changed: {duplicate}"
     );
 
-    let (status, refusal) =
-        call(&deployment, leader, "p1/CapacitySeed", &id(135, 1), until).await?;
+    let (status, refusal) = call(
+        &deployment,
+        target_leader,
+        &seed_operation,
+        &id(135, 1),
+        until,
+    )
+    .await?;
     require_overloaded(status, &refusal)?;
     let (status, refill) = call(
         &deployment,
-        leader,
-        "p1/CapacitySeed",
+        target_leader,
+        &seed_operation,
         &id(121, SEEDS + 1),
         until,
     )
@@ -322,15 +475,33 @@ pub(super) async fn run() -> Result<()> {
     );
     let (status, refusal) = call(
         &deployment,
-        leader,
-        "p1/CapacitySeed",
+        target_leader,
+        &seed_operation,
         &id(121, SEEDS + 2),
         until,
     )
     .await?;
     require_overloaded(status, &refusal)?;
-    let (status, image) = observe(&deployment, leader, "state").await?;
+    let (status, image) = observe(&deployment, target_leader, "state").await?;
     ensure!(status == 200 && image["state"] == full_state() && image["sequence"] == before + 4);
+    if forwarded {
+        tokio::time::timeout(COMMAND, async {
+            loop {
+                let (status, image) = observe(&deployment, target_follower, "local-state").await?;
+                if status == 200 && image["sequence"] == before + 4 {
+                    ensure!(
+                        report_has_identity(&image, &identities[target_follower])
+                            && image["state"] == full_state()
+                            && image["term"] == target_after.term
+                            && image["materialized"] == true,
+                        "the surviving target follower did not expose the settled full image: {image}"
+                    );
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.context("the final target image never reached the independent follower")??;
+    }
     println!("original dependent receipts settled after an RF3 process kill at all target limits");
     Ok(())
 }

@@ -8,6 +8,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -860,6 +861,82 @@ class PlanningTests(unittest.TestCase):
         for wrong in (plan for plan in executions if plan != selected):
             with self.assertRaisesRegex(lab.RunnerError, "requires managed native"):
                 runner.binding_capacity_probe(wrong)
+
+    def test_forwarded_binding_capacity_selectors_opt_in_only_on_development(self):
+        cases = {
+            "binding-capacity-forwarded-source": "primitive_binding_capacity_forwarded_source_probe",
+            "binding-capacity-forwarded-target": "primitive_binding_capacity_forwarded_target_probe",
+        }
+        plans = runner.plan(self.inventory, ["sql-binding"], ["leader"], ["managed"])
+        selected = next(plan for plan in plans if plan["name"] == "sql-binding-leader-mmq2")
+        paths = dict.fromkeys(("token", "version_key", "ca", "certificate", "key"), "/fixture")
+        ordinary = runner.voter_deployment(selected)
+        same_group = runner.voter_deployment(runner.binding_capacity_probe(selected))
+        for deployment in (ordinary, same_group):
+            self.assertNotIn("binding_capacity_forwarded",
+                             lab.slot_configuration(0, "managed", deployment, paths, {}, "ingress", None, []))
+        for option, case in cases.items():
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                argv = ["primitive_runner.py", "run", "--platform", "development", "--entry", "sql-binding",
+                        "--scenario", "leader", "--only", selected["name"], "--probe", option,
+                        "--report", str(root / "report"), "--private", str(root / "private"),
+                        "--voter", str(root / "voter"), "--cli", str(root / "cli"), "--test", str(root / "test")]
+                digests = dict.fromkeys(runner.ROLES, "a" * 64)
+                with (patch("sys.argv", argv), patch("sys.stdout"),
+                      patch.object(runner, "source_revision", return_value=("a" * 40, False)),
+                      patch.object(runner, "stage_binaries", return_value=digests),
+                      patch.object(runner, "Development") as development,
+                      patch.object(runner, "run_execution", return_value={"passed": True}) as run):
+                    self.assertEqual(runner.main(), 0)
+                plan = run.call_args.args[2]
+                self.assertEqual(plan, {**selected, "case": case, "diagnostic": True})
+                self.assertEqual(runner.execution_slots(plan), (3, 3))
+                deployment = development.call_args.args[4]
+                self.assertTrue(deployment["physical_controls"])
+                config = lab.slot_configuration(0, "managed", deployment, paths, {}, "ingress", None, [])
+                self.assertTrue(config["binding_capacity"])
+                self.assertTrue(config["binding_capacity_forwarded"])
+                argv[argv.index("development")] = "docker"
+                with patch("sys.argv", argv), patch("sys.stderr") as stderr:
+                    self.assertEqual(runner.main(), 1)
+                self.assertIn("The dependent capacity probe requires the development platform",
+                              "".join(call.args[0] for call in stderr.write.call_args_list))
+                for other in (plan for plan in plans if plan != selected):
+                    with self.assertRaisesRegex(lab.RunnerError, "requires managed native"):
+                        runner.binding_capacity_probe(other, option)
+
+    def test_forwarded_binding_capacity_requires_the_selected_kill_and_joined_survivors(self):
+        plans = runner.plan(self.inventory, ["sql-binding"], ["leader"], ["managed"])
+        selected = next(plan for plan in plans if plan["name"] == "sql-binding-leader-mmq2")
+        for cut, killed in (("source", 2), ("target", 1)):
+            plan = runner.binding_capacity_probe(selected, f"binding-capacity-forwarded-{cut}")
+            case = plan["case"]
+            marker = runner.PROBE_COMPLETION[case]
+            platform = mock.Mock(name="development")
+            platform.name, platform.ident = "development", "capacity-1"
+            platform.restarts, platform.journal_path = {}, None
+            platform.deploy.return_value = ([], [], {})
+            platform.secret_values.return_value = []
+            expected = {slot: -signal.SIGKILL if slot == killed else 0 for slot in range(3)}
+            other_kill = {slot: -signal.SIGKILL if slot == 3 - killed else 0 for slot in range(3)}
+            for exits, passed in ((expected, True), (other_kill, False), ({**expected, 0: 1}, False)):
+                with self.subTest(cut=cut, exits=exits), tempfile.TemporaryDirectory() as directory:
+                    report = Path(directory)
+                    (report / "executions" / platform.ident).mkdir(parents=True)
+                    output = (f"running 1 test\ntest {case} ... ok\n\nsuccesses:\n\n"
+                              f"---- {case} stdout ----\n{marker}\n\nsuccesses:\n    {case}\n\n"
+                              "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out;\n")
+                    platform.run_test.return_value = (output.encode(), b"", 0)
+                    platform.stop.return_value = exits
+                    with mock.patch.object(runner, "write_plan", return_value=(None, ["cell.json"])):
+                        attempt = runner.run_execution(platform, report, plan, {"voter": "test"}, "a" * 40, False, 30)
+                    self.assertEqual(attempt["passed"], passed)
+                    self.assertFalse(attempt["evidence"])
+                    self.assertEqual(attempt["argv"],
+                                     ["binaries/native/test", case, "--exact", "--test-threads=1", "--show-output"])
+                    if not passed:
+                        self.assertIn(f"SIGKILL of slot {killed} and clean survivor exits", attempt["error"])
 
     def test_binding_capacity_requires_captured_stdout_after_the_exact_test(self):
         execution = next(plan for plan in runner.plan(self.inventory, ["sql-binding"], ["leader"], ["managed"])

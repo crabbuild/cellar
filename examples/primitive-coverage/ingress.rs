@@ -12,7 +12,9 @@
 //! the runner verified. `POST /transfer/{namespace}` requests leadership
 //! transfer in the observed term. The caller confirms the election separately.
 use crate::binding_capacity;
-use crate::configuration::{Config, Mode, Namespace, INITIAL_VOTERS, PROBE, TIMEOUT};
+use crate::configuration::{
+    Config, Mode, Namespace, FORWARDED_CAPACITY_CLASS, INITIAL_VOTERS, PROBE, TIMEOUT,
+};
 use anyhow::Context as _;
 use axum::{
     extract::{Path, Query, State},
@@ -105,10 +107,13 @@ impl Ingress {
     }
 
     fn probe(&self, name: &str) -> anyhow::Result<CellHistory> {
-        if self.binding_capacity.is_some() && name == "p1" {
-            binding_capacity::target()
-        } else {
-            probe(name)
+        match self.binding_capacity.as_deref().map(|cut| cut.forwarded) {
+            Some(false) if name == "p1" => binding_capacity::target(false),
+            Some(true) if name == "t0" => binding_capacity::target(true),
+            Some(true) if name == "t1" => {
+                fixture_cell(Namespace::Sql, FORWARDED_CAPACITY_CLASS, name)
+            }
+            _ => probe(name),
         }
     }
 
@@ -203,10 +208,14 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// The probe cell's logical history. Names are restricted to `p0` and `p1`.
 pub fn probe(name: &str) -> anyhow::Result<CellHistory> {
     anyhow::ensure!(matches!(name, "p0" | "p1"), "unknown probe cell");
+    fixture_cell(Namespace::Probe, PROBE, name)
+}
+
+fn fixture_cell(namespace: Namespace, class: &str, name: &str) -> anyhow::Result<CellHistory> {
     Ok(CellHistory {
         cluster: crate::configuration::cluster()?,
-        namespace: Namespace::Probe.id()?,
-        cell: CellId::new(format!("{PROBE}:{name}"))?,
+        namespace: namespace.id()?,
+        cell: CellId::new(format!("{class}:{name}"))?,
         incarnation: IncarnationId::new([9; 16])?,
     })
 }
@@ -719,7 +728,7 @@ async fn capacity_observation(
                 "process": hex::encode(service.identity().process.bytes()),
             }));
         }
-        let target = service.cell(binding_capacity::target()?)?;
+        let target = service.cell(binding_capacity::target(cut.forwarded)?)?;
         match operation.as_str() {
             "local-state" | "state" => {
                 let mut options = QueryOptions::default();

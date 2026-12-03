@@ -60,6 +60,14 @@ GUEST_RUNTIME_OPTIONS = (GUEST_SQL_CHILD_REPLY_OPTION, GUEST_NAMED_OPTION)
 BINDING_PROBES = (*GUEST_SQL_PROBES, GUEST_NAMED_PROBE)
 SQL_MINORITY_PROBE = "primitive_sql_leader_minority_probe"
 BINDING_CAPACITY_PROBE = "primitive_binding_capacity_leader_probe"
+BINDING_CAPACITY_FORWARD_SOURCE = "primitive_binding_capacity_forwarded_source_probe"
+BINDING_CAPACITY_FORWARD_TARGET = "primitive_binding_capacity_forwarded_target_probe"
+BINDING_CAPACITY_OPTIONS = {
+    "binding-capacity": BINDING_CAPACITY_PROBE,
+    "binding-capacity-forwarded-source": BINDING_CAPACITY_FORWARD_SOURCE,
+    "binding-capacity-forwarded-target": BINDING_CAPACITY_FORWARD_TARGET,
+}
+BINDING_CAPACITY_FORWARD_KILLS = {BINDING_CAPACITY_FORWARD_SOURCE: 2, BINDING_CAPACITY_FORWARD_TARGET: 1}
 SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
 PROBE_COMPLETION = {
     KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
@@ -70,7 +78,8 @@ PROBE_COMPLETION = {
     GUEST_NAMED_PROBE: "guest named retry probe checked exact buffered and streamed child receipts",
     SQL_MINORITY_PROBE: "SQL probe observed minority refusal on all paths and recovered the original state after catch-up",
     SQL_REPLACEMENT_PROBE: "managed SQL replacement preserved both groups and their original state",
-    BINDING_CAPACITY_PROBE: "original dependent receipts settled after an RF3 process kill at all target limits",
+    **dict.fromkeys(BINDING_CAPACITY_OPTIONS.values(),
+                    "original dependent receipts settled after an RF3 process kill at all target limits"),
 }
 # Process slots and initial voters per scenario. A standby has an observed
 # container identity before the test starts its daemon.
@@ -189,8 +198,11 @@ def voter_deployment(planned):
         deployment["guest_sql_binding"] = True
     if planned.get("case") == GUEST_NAMED_PROBE:
         deployment["guest_named_binding"] = True
-    if planned.get("case") == BINDING_CAPACITY_PROBE:
+    case = planned.get("case")
+    if case in BINDING_CAPACITY_OPTIONS.values():
         deployment.update(binding_capacity=True, physical_controls=True)
+        if case in BINDING_CAPACITY_FORWARD_KILLS:
+            deployment["binding_capacity_forwarded"] = True
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
     if queue_retry:
         deployment["physical_controls"] = True
@@ -287,20 +299,20 @@ def sql_probe(execution, replace):
     return {**execution, "case": case, "diagnostic": True}
 
 
-def binding_capacity_probe(execution):
+def binding_capacity_probe(execution, option="binding-capacity"):
     require((execution["entry"], execution["scenario"]) == ("sql-binding", "leader"),
             "The dependent capacity probe needs a SQL leader deployment")
     deployment = execution["deployment"]
     require((deployment["namespace"], deployment["feature"], deployment["image"],
              deployment["minimum"], deployment["occupancy"]) == ("managed", "native", "materialized", "quorum", 2),
             "The dependent capacity probe requires managed native materialized Quorum occupancy two")
-    return {**execution, "case": BINDING_CAPACITY_PROBE, "diagnostic": True}
+    return {**execution, "case": BINDING_CAPACITY_OPTIONS[option], "diagnostic": True}
 
 
 def execution_slots(planned):
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     slots, initial = SLOTS[planned["scenario"]]
-    if planned.get("diagnostic") and planned["case"] in (SQL_MINORITY_PROBE, BINDING_CAPACITY_PROBE):
+    if planned.get("diagnostic") and planned["case"] in (SQL_MINORITY_PROBE, *BINDING_CAPACITY_OPTIONS.values()):
         return initial, initial
     managed_leader = (planned["scenario"] == "leader"
                       and planned["deployment"]["namespace"] == "managed"
@@ -496,6 +508,9 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
     guest_retry = planned.get("guest_storage_retry")
     sql_retry = planned.get("guest_sql_retry")
+    binding_capacity = planned["case"] in BINDING_CAPACITY_OPTIONS.values()
+    if binding_capacity:
+        require(platform.name == "development", "The dependent capacity probe requires the development platform")
     if guest_retry:
         require(platform.name == "docker", f"The {guest_retry} storage retry driver requires Docker")
         guest_storage_retry(planned, guest_retry)
@@ -518,7 +533,7 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         argv = [f"binaries/{feature}/test", planned["case"]]
         if planned["case"] in STORAGE_PROBES.values():
             argv.extend(slot["endpoints"]["public"] for slot in slot_records)
-        elif planned["case"] == BINDING_CAPACITY_PROBE:
+        elif binding_capacity:
             # This prebuilt diagnostic prints its completion to stdout. Keep
             # libtest's captured output separate from the exact status line.
             argv.extend(("--exact", "--test-threads=1", "--show-output"))
@@ -550,7 +565,12 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
                 if planned["case"] in (*STORAGE_PROBES.values(), *BINDING_PROBES):
                     require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
                             "The guest probe's voters did not exit cleanly")
-                completion = output if planned["case"] == BINDING_CAPACITY_PROBE else (directory / "stderr.log").read_text()
+                killed = BINDING_CAPACITY_FORWARD_KILLS.get(planned["case"])
+                if killed is not None:
+                    expected_exits = {slot: -signal.SIGKILL if slot == killed else 0 for slot in range(slots)}
+                    require(attempt["voter_exits"] == expected_exits,
+                            f"The forwarded capacity probe requires SIGKILL of slot {killed} and clean survivor exits")
+                completion = output if binding_capacity else (directory / "stderr.log").read_text()
                 require(PROBE_COMPLETION[planned["case"]] in completion.splitlines(),
                         "The probe did not exercise its deployment")
                 attempt["passed"] = True
@@ -678,7 +698,7 @@ def main():
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
     parser.add_argument("--probe", choices=("kv-public-binding", *STORAGE_OPTIONS, *GUEST_SQL_OPTIONS,
                                           *GUEST_RUNTIME_OPTIONS, "sql-minority", "sql-managed-replacement",
-                                          "binding-capacity"),
+                                          *BINDING_CAPACITY_OPTIONS),
                         help="run: diagnose one selected execution without recording acceptance evidence")
     parser.add_argument("--runtime", choices=GUEST_FEATURES,
                         help="select the packaged runtime for the SQL child reply or named retry probe")
@@ -757,9 +777,9 @@ def main():
             require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
             if args.probe == "kv-public-binding":
                 executions = [kv_probe(executions[0])]
-            elif args.probe == "binding-capacity":
+            elif args.probe in BINDING_CAPACITY_OPTIONS:
                 require(args.platform == "development", "The dependent capacity probe requires the development platform")
-                executions = [binding_capacity_probe(executions[0])]
+                executions = [binding_capacity_probe(executions[0], args.probe)]
             elif guest_sql:
                 require(args.platform == "docker", f"The {runtime} SQL probe requires Docker")
                 executions = [guest_sql_probe(executions[0], runtime, child_reply=sql_child_reply)]

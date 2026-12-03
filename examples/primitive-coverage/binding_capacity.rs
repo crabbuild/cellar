@@ -1,15 +1,18 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Application-owned cut and observations for the opt-in RF3 diagnostic.
-use crate::configuration::{BINDING_CLIENTS, BINDING_IMAGE_BYTES, BINDING_RECEIPTS, PROBE, SCRIPT};
+use crate::configuration::{
+    Namespace, BINDING_CLIENTS, BINDING_IMAGE_BYTES, BINDING_RECEIPTS, FORWARDED_CAPACITY_CLASS,
+    PROBE, SCRIPT,
+};
 use anyhow::{ensure, Context as _, Result};
 use cellar::application::consensus::verification::cell_groups::cell_image_history_digest;
 use cellar::engine_api::RpcData;
-use cellar::sdk::{consensus::*, Context, Output, Storage};
-use cellar_native::cell_id::Namespace;
+use cellar::sdk::{consensus::*, Cell, Context, HandlerFuture, Invocation, Output, Storage};
+use cellar_native::cell_id::Namespace as CellNamespace;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub(crate) const SEED: &str = "CapacitySeed";
 pub(crate) const HOLD: &str = "CapacityHold";
@@ -19,13 +22,22 @@ pub(crate) const BINDING: &str = "CAPACITY_TARGET";
 const TARGET: &str = "capacity-target";
 const VALUE: &str = "capacity-value";
 
-#[derive(Default)]
-pub(crate) struct Cut(Mutex<Option<Value>>);
+pub(crate) struct Cut {
+    pub(crate) forwarded: bool,
+    observation: Mutex<Option<Value>>,
+}
 
 impl Cut {
+    pub(crate) fn new(forwarded: bool) -> Self {
+        Self {
+            forwarded,
+            observation: Mutex::new(None),
+        }
+    }
+
     pub(crate) fn observation(&self) -> Result<Option<Value>> {
         Ok(self
-            .0
+            .observation
             .lock()
             .map_err(|_| anyhow::anyhow!("capacity cut poisoned"))?
             .clone())
@@ -39,14 +51,40 @@ fn valid_challenge(challenge: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub(crate) fn target() -> Result<CellHistory> {
-    let source = crate::ingress::probe("p0")?;
-    let namespace = Namespace::new(PROBE, format!("cells:v1:{}:{SCRIPT}:{PROBE}", SCRIPT.len()));
+pub(crate) fn target(forwarded: bool) -> Result<CellHistory> {
+    let (namespace, class) = if forwarded {
+        (Namespace::Sql, FORWARDED_CAPACITY_CLASS)
+    } else {
+        (Namespace::Probe, PROBE)
+    };
+    let scope = CellNamespace::new(class, format!("cells:v1:{}:{SCRIPT}:{class}", SCRIPT.len()));
     Ok(CellHistory {
-        cell: CellId::new(namespace.id_from_name(TARGET).scope())?,
+        cluster: crate::configuration::cluster()?,
+        namespace: namespace.id()?,
+        cell: CellId::new(scope.id_from_name(TARGET).scope())?,
         incarnation: IncarnationId::new([133; 16])?,
-        ..source
     })
+}
+
+pub(crate) struct TargetCell(pub(crate) Arc<Cut>);
+
+impl Cell for TargetCell {
+    fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let Invocation::CellRpc {
+                method,
+                args: RpcData::Json(input),
+            } = invocation
+            else {
+                anyhow::bail!("capacity targets accept JSON cell RPC only");
+            };
+            ensure!(
+                matches!(method.as_str(), SEED | HOLD),
+                "unknown capacity target operation"
+            );
+            invoke(&self.0, &context, &method, &input).await
+        })
+    }
 }
 
 pub(crate) fn receipt(
@@ -120,7 +158,7 @@ pub(crate) async fn invoke(
     ensure!(
         method == HOLD
             && identity.name.as_deref() == Some(TARGET)
-            && identity.scope == target()?.cell.as_str()
+            && identity.scope == target(cut.forwarded)?.cell.as_str()
             && storage.get_json(VALUE)? == Some(json!(0))
     );
     storage.put_json(VALUE, &json!(1))?;
@@ -144,7 +182,7 @@ pub(crate) async fn invoke(
     // challenge against the held public request before it kills this process.
     {
         let mut observation = cut
-            .0
+            .observation
             .lock()
             .map_err(|_| anyhow::anyhow!("capacity cut poisoned"))?;
         ensure!(

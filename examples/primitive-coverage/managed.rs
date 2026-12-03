@@ -6,7 +6,8 @@
 //! group. Every voter then starts both first groups and grants its peers their
 //! namespace origins.
 use crate::configuration::{
-    id, limits, Admin, Config, Namespace, FLEET, INITIAL_VOTERS, PROVISIONING, STARTUP, TIMEOUT,
+    id, limits, Admin, Config, Namespace, FLEET, FORWARDED_CAPACITY_CLASS, INITIAL_VOTERS,
+    PROVISIONING, STARTUP, TIMEOUT,
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
@@ -65,7 +66,14 @@ fn default_declarations(config: &Config) -> Vec<(Namespace, &'static str)> {
         .target
         .namespaces()
         .iter()
-        .map(|&namespace| (namespace, namespace.class()))
+        .map(|&namespace| {
+            let class = if config.binding_capacity_forwarded && namespace == Namespace::Sql {
+                FORWARDED_CAPACITY_CLASS
+            } else {
+                namespace.class()
+            };
+            (namespace, class)
+        })
         .collect()
 }
 

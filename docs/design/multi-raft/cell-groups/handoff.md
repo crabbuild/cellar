@@ -132,14 +132,23 @@ source revisions.
    image, definite refusals at the client and receipt ceilings, and reuse of
    exactly one released receipt slot. The killed voter exited with SIGKILL,
    and both survivors joined with exit zero. This cut used the same-group
-   proof lane. Independent forwarded proof under the full limits still needs
-   distinct source and target leaders.
+   proof lane. The forwarded diagnostics enroll two cells per group and
+   place Probe and CapacityTarget on different leaders. The third voter must
+   locally expose the full target checkpoint before the selected source or
+   target leader is killed. The other group's original leader must retain
+   its term. The driver checks the original interruption receipts, capacity
+   refusals and reused receipt slot, followed by the full final image on a
+   target follower. These cuts prove forwarded child execution. The source
+   proof can still use a follower with fresh quorum authority.
    The independent fixture is part of the runner as
    `--probe binding-capacity --platform development --entry sql-binding
    --scenario leader --namespace managed --only sql-binding-leader-mmq2`.
-   Supply the same revision's CLI, primitive coverage voter and
-   `native_cell_groups_primitives` binaries and an isolated RustFS.
-   Independent S3, receipt-byte and WAL capture limits remain open.
+   For separate source and target cuts, replace the probe selector with
+   `binding-capacity-forwarded-source` and `binding-capacity-forwarded-target`
+   in separate runs. Supply the same revision's CLI, primitive coverage voter
+   and `native_cell_groups_primitives` binaries and an isolated RustFS.
+   The two forwarded physical runs, independent S3, receipt-byte and WAL
+   capture limits remain open.
    A separate direct SDK test now exercises the WAL capture limit. It
    rewrites already allocated SQLite pages against a 32-page fixture
    limit, with a small command result and unchanged image size. A bundled
@@ -728,9 +737,20 @@ activation, live term transfer and Delete after a second reopen.
 The WebSocket fallback now counts the exchange time
 inside each retry interval. With a 60-second initial delay and three
 five-second exchanges, the third result formerly arrived at 95 seconds.
-The corrected cadence gives an 85-second budget for those steps. Rerun
-the failing physical cases with these changes and the split close and
-relay observations.
+The corrected cadence gives an 85-second budget for those steps.
+The materialized Quorum Engine rerun at `df736fd19` passed provider
+restart and the invocation-scoped TCP and WebSocket relay diagnostic.
+The restart observed a new Engine process, then a stopped scaffold and a
+closed socket before Destroy. The invocation relay cut preserved the
+provider listener process and generation across leadership transfer,
+removed the old relays and completed fresh exchanges over both protocols.
+Outbound interception also passed after SIGKILL. The successor observed the
+same Engine PID, start time and generation, refused the old rules and
+installed a fresh CA in the higher term before Destroy.
+The leased WebSocket owner-loss cut still failed. It observed relay removal
+at 89,978 ms and frames zero through three with no close before the
+90-second deadline. The provider container remained running. The two
+observations leave socket closure under owner loss open.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

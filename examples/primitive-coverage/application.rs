@@ -1,8 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! The application under test: one registered Raft class for the `sdk` path,
-//! a native fetch handler and an Axum router on the same public listener.
-use crate::configuration::{worker_options, Namespace, Target, PROBE, SCRIPT};
+//! The Raft SDK probe, native fetch handler, and Axum router share one public
+//! listener. The forwarded capacity diagnostic registers a second cell class.
+use crate::configuration::{
+    worker_options, Config, Namespace, Target, FORWARDED_CAPACITY_CLASS, PROBE, SCRIPT,
+};
 use crate::kv;
 use crate::queue;
 use crate::sql::{self, Request};
@@ -48,9 +50,15 @@ async fn trace_binding<T, E>(
     result
 }
 
-pub fn deployment(target: Target, outbound: bool, binding_capacity: bool) -> DeploymentGraph {
+pub fn deployment(config: &Config, outbound: bool) -> DeploymentGraph {
+    let target = config.target;
+    let target_class = if config.binding_capacity_forwarded {
+        FORWARDED_CAPACITY_CLASS
+    } else {
+        target.namespace().class()
+    };
     let (sql_bindings, kv_bindings) = match target {
-        Target::Sql => (
+        Target::Sql if !config.binding_capacity_forwarded => (
             vec![
                 ("DB0".into(), "primitive/d0".into()),
                 ("DB1".into(), "primitive/d1".into()),
@@ -64,7 +72,7 @@ pub fn deployment(target: Target, outbound: bool, binding_capacity: bool) -> Dep
                 ("KV1".into(), "primitive/k1".into()),
             ],
         ),
-        Target::Queue => (vec![], vec![]),
+        Target::Sql | Target::Queue => (vec![], vec![]),
     };
     let mut graph = DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
@@ -73,7 +81,7 @@ pub fn deployment(target: Target, outbound: bool, binding_capacity: bool) -> Dep
         version: crate::configuration::VERSION.into(),
         prefix: SCRIPT.into(),
         options: WorkerConfigOptions {
-            do_classes: vec![PROBE.into(), target.namespace().class().into()],
+            do_classes: vec![PROBE.into(), target_class.into()],
             sql_bindings,
             kv_bindings,
             queue_bindings: if target == Target::Queue {
@@ -93,12 +101,17 @@ pub fn deployment(target: Target, outbound: bool, binding_capacity: bool) -> Dep
         fence_image: None,
         container_images: vec![],
     });
-    if binding_capacity {
+    if config.binding_capacity {
+        let capacity_class = if config.binding_capacity_forwarded {
+            target_class
+        } else {
+            PROBE
+        };
         graph
             .primary
             .options
             .bindings
-            .push((binding_capacity::BINDING.into(), PROBE.into()));
+            .push((binding_capacity::BINDING.into(), capacity_class.into()));
     }
     if target == Target::Queue {
         graph.cohosted = [Namespace::Queue, Namespace::DeadLetter]
@@ -121,12 +134,23 @@ fn digest(label: &str) -> [u8; 32] {
     Sha256::digest(format!("cellar-primitive-coverage/{label}").as_bytes()).into()
 }
 
+fn capacity_target_operations(class: RaftClass) -> Result<RaftClass> {
+    Ok(class
+        .json_cell_rpc(binding_capacity::SEED, digest(binding_capacity::SEED))?
+        .cell_rpc(binding_capacity::HOLD, digest(binding_capacity::HOLD))?
+        .query(
+            binding_capacity::STATE,
+            digest(binding_capacity::STATE),
+            |query, _| binding_capacity::state(&query.storage()),
+        )?)
+}
+
 /// The `sdk` path's class: each scripted operation is a JSON cell RPC,
 /// so its result is retained in the command receipt.
 fn probe(
     target: Target,
     adapter: Option<Arc<NativeContainerAdapter>>,
-    binding_capacity: bool,
+    binding_capacity: Option<&binding_capacity::Cut>,
 ) -> Result<RaftClass> {
     let mut class = RaftClass::new(PROBE, 1, digest("schema"))?
         .initializer(digest("initializer"), |_, _| Ok(()))?;
@@ -138,16 +162,11 @@ fn probe(
     for &operation in operations {
         class = class.json_cell_rpc(operation, digest(operation))?;
     }
-    if binding_capacity {
-        class = class
-            .json_cell_rpc(binding_capacity::SEED, digest(binding_capacity::SEED))?
-            .json_cell_rpc(binding_capacity::RELAY, digest(binding_capacity::RELAY))?
-            .cell_rpc(binding_capacity::HOLD, digest(binding_capacity::HOLD))?
-            .query(
-                binding_capacity::STATE,
-                digest(binding_capacity::STATE),
-                |query, _| binding_capacity::state(&query.storage()),
-            )?;
+    if let Some(cut) = binding_capacity {
+        class = class.json_cell_rpc(binding_capacity::RELAY, digest(binding_capacity::RELAY))?;
+        if !cut.forwarded {
+            class = capacity_target_operations(class)?;
+        }
     }
     if let Some(adapter) = adapter {
         class = class
@@ -192,10 +211,13 @@ impl Cell for Probe {
                 _ => anyhow::bail!("probe cells accept JSON cell RPC only"),
             };
             if let Some(cut) = &self.binding_capacity {
-                if matches!(
-                    method.as_str(),
-                    binding_capacity::SEED | binding_capacity::HOLD | binding_capacity::RELAY
-                ) {
+                if method == binding_capacity::RELAY
+                    || (!cut.forwarded
+                        && matches!(
+                            method.as_str(),
+                            binding_capacity::SEED | binding_capacity::HOLD
+                        ))
+                {
                     return binding_capacity::invoke(cut, &context, &method, &input).await;
                 }
             }
@@ -317,22 +339,38 @@ pub fn application(
     let adapter = ports.as_ref().map(|ports| ports.adapter.clone());
     let supervision = ports.and_then(|ports| ports.supervision);
     let supervised_ports = supervision.is_some();
-    let native = Arc::new(
-        Registry::new(move |context, invocation| {
-            Box::pin(native_request(context, invocation, bearer.clone(), target))
-        })
-        .raft_primitives()?
-        .raft_cell(
-            probe(target, adapter, binding_capacity.is_some())?,
-            move |_, _| {
-                Ok(Arc::new(Probe {
-                    target,
-                    supervised_ports,
-                    binding_capacity: binding_capacity.clone(),
-                }))
-            },
-        )?,
-    );
+    let forwarded = binding_capacity
+        .as_ref()
+        .filter(|cut| cut.forwarded)
+        .cloned();
+    let native = Registry::new(move |context, invocation| {
+        Box::pin(native_request(context, invocation, bearer.clone(), target))
+    })
+    .raft_primitives()?
+    .raft_cell(
+        probe(target, adapter, binding_capacity.as_deref())?,
+        move |_, _| {
+            Ok(Arc::new(Probe {
+                target,
+                supervised_ports,
+                binding_capacity: binding_capacity.clone(),
+            }))
+        },
+    )?;
+    let native = Arc::new(match forwarded {
+        Some(cut) => {
+            let class = RaftClass::new(
+                FORWARDED_CAPACITY_CLASS,
+                1,
+                digest("capacity-target-schema"),
+            )?
+            .initializer(digest("capacity-target-initializer"), |_, _| Ok(()))?;
+            native.raft_cell(capacity_target_operations(class)?, move |_, _| {
+                Ok(Arc::new(binding_capacity::TargetCell(cut.clone())))
+            })?
+        }
+        None => native,
+    });
     let router = axum::Router::new()
         .fallback(axum_request)
         .layer(axum::Extension((token, target)));

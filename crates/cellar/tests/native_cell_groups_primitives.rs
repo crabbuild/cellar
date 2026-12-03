@@ -496,7 +496,19 @@ async fn primitive_kv_public_binding_probe() -> Result<()> {
 /// Development-only capacity probe using the runner's separate voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitive_binding_capacity_leader_probe() -> Result<()> {
-    primitive_binding_capacity::run().await
+    primitive_binding_capacity::run(primitive_binding_capacity::OwnerLoss::SameGroup).await
+}
+
+/// Kill the source leader while the full target runs under a separate leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_binding_capacity_forwarded_source_probe() -> Result<()> {
+    primitive_binding_capacity::run(primitive_binding_capacity::OwnerLoss::Source).await
+}
+
+/// Kill the full target's leader while the original source leader survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitive_binding_capacity_forwarded_target_probe() -> Result<()> {
+    primitive_binding_capacity::run(primitive_binding_capacity::OwnerLoss::Target).await
 }
 
 /// Develop the leader slice through minority refusal and follower catch-up.
