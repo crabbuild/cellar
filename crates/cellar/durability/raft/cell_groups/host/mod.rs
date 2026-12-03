@@ -428,6 +428,7 @@ impl CellGroupCellHandle {
             limits,
             reservation,
             crate::application::consensus::CommandAdmission::Public,
+            None,
         )
     }
 
@@ -437,6 +438,7 @@ impl CellGroupCellHandle {
         limits: CellRoutingLimits,
         reservation: Option<crate::rpc_reservation::Reservation>,
         admission: crate::application::consensus::CommandAdmission,
+        arm: Option<crate::raft::execution::binding_seal::PrepareSource>,
     ) -> Result<CellCommandCall, CellCommandError> {
         if admission.is_system() {
             return Err(CellCommandError {
@@ -468,6 +470,7 @@ impl CellGroupCellHandle {
             None,
             admission,
         )?;
+        pending.bind_source_arm(arm);
         pending.retain_submission(reservation);
         self.host
             .controller

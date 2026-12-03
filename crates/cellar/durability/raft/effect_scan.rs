@@ -89,7 +89,6 @@ fn scan_connection(
     reservation: Permit,
 ) -> Result<EffectScan> {
     let next = next_command(connection, scope)?;
-    let client = next.client;
     let delivery = || -> Result<Option<DueEffect>> {
         let Some(definition) = class.outbox_definition() else {
             return Ok(None);
@@ -154,7 +153,10 @@ fn scan_connection(
     };
     // Alternate existing work with binding recovery. A hot binding lane cannot
     // indefinitely starve alarms/outbox work in the same cell.
-    let previous_binding:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts r JOIN __sys_raft_clients c ON r.client_id=c.client_id AND r.sequence=c.last_sequence WHERE c.client_id=?1 AND r.operation IN('__sys_raft_binding_claim','__sys_raft_binding_settle','__sys_raft_binding_confirm','__sys_raft_invocation_settle'))",[client.bytes().as_slice()],|row|row.get(0))?;
+    let previous_binding = previous.is_some_and(|operation| {
+        crate::storage::raft_binding_recovery::uses_reserved_receipt(operation)
+            || operation == receipts::SETTLE_INVOCATION
+    });
     let other = if previous.is_some_and(|operation| {
         operation.starts_with("__sys_raft_alarm_")
             || operation == crate::application::consensus::native_work::OPERATION

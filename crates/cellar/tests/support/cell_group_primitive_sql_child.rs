@@ -130,10 +130,10 @@ impl HeldChild {
         let refusal = error
             .downcast_ref::<Interrupted>()
             .with_context(|| format!("parent did not reach a definitive Interrupted: {error:#}"))?;
-        let checkpoints = NonZeroU64::new(2).unwrap();
+        let checkpoints = NonZeroU64::new(3).unwrap();
         ensure!(
             refusal.command == identity && refusal.checkpoints == checkpoints,
-            "parent did not retain the original command and both binding checkpoints: {refusal}"
+            "parent lost the original command or a prepare, reservation-open, or arm checkpoint: {refusal}"
         );
         let observer = if leader == 0 { 1 } else { 0 };
         let observed = observe(deployment, observer, STATE).await?;

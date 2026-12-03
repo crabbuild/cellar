@@ -681,6 +681,9 @@ impl Cells {
                         commits.is_some(),
                         CellRpcEnvironment {
                             admission,
+                            reserved_binding: commits
+                                .as_ref()
+                                .and_then(|commits| commits.reserved_binding),
                             activation: &mut activation.activation,
                             reserve: &mut reserve,
                             dispatch: commits.as_ref().map(|commits| CellRpcDispatch {

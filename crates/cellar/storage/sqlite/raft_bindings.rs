@@ -5,6 +5,8 @@
 use super::*;
 use crate::application::cell_bindings::{Intent, Route, Source};
 use crate::application::consensus::{CellHistory, ClientId, CommandFailure, CommandId};
+use crate::application::storage::RaftDispatch;
+use crate::raft::execution::binding_seal::{PrepareRead, PrepareSource, TargetReceipt};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +15,7 @@ use serde::{Deserialize, Serialize};
 mod tests;
 
 /// The binding schema and the committed effect projection validate the same phases.
-pub(crate) const MAX_INTENT_PHASE: u8 = 7;
+pub(crate) const MAX_INTENT_PHASE: u8 = 8;
 
 pub(crate) fn install(connection: &Connection) -> Result<()> {
     as_framework_sql(|| {
@@ -23,11 +25,13 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
           format INTEGER NOT NULL CHECK(format=1),fingerprint BLOB NOT NULL,body BLOB NOT NULL,args BLOB NOT NULL,
           phase INTEGER NOT NULL CHECK(typeof(phase)='integer' AND phase BETWEEN 0 AND {MAX_INTENT_PHASE}),selected BLOB,result_digest BLOB,
           next_at INTEGER NOT NULL CHECK(next_at>=0),
-          recovery_receipt BLOB,recovery_client BLOB,recovery_sequence BLOB,
+          recovery_receipt BLOB,recovery_client BLOB,recovery_sequence BLOB,reservation_arm BLOB,
           CHECK((phase IN(4,5) AND typeof(recovery_receipt)='blob' AND length(recovery_receipt) BETWEEN 1 AND 1024
             AND typeof(recovery_client)='blob' AND length(recovery_client)=16
             AND typeof(recovery_sequence)='blob' AND length(recovery_sequence)=8)
             OR (phase NOT IN(4,5) AND recovery_receipt IS NULL AND recovery_client IS NULL AND recovery_sequence IS NULL)),
+          CHECK((phase IN(4,5,8) AND typeof(reservation_arm)='blob' AND length(reservation_arm)=32)
+            OR (phase!=8 AND reservation_arm IS NULL)),
           PRIMARY KEY(parent_client,parent_sequence,ordinal)) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS __sys_raft_binding_due ON __sys_raft_binding_intents(next_at,parent_client,parent_sequence,ordinal);
          CREATE INDEX IF NOT EXISTS __sys_raft_binding_receipt_pin ON __sys_raft_binding_intents(recovery_client,recovery_sequence) WHERE phase IN(4,5);
@@ -175,22 +179,156 @@ pub(crate) fn select(intent: &mut Intent, history: &CellHistory) -> Result<()> {
     result
 }
 
-/// Authorize the exact child of a live writer before entering the existing
-/// dispatch path. Its destination floor is published with this transition.
-pub(crate) fn authorize_dispatch(intent: &Intent, history: &CellHistory) -> Result<()> {
+/// Open the exact source intent for target reservation without consuming its
+/// destination sequence. The owning RPC must prove this source checkpoint
+/// before asking the target to reserve the returned identity.
+pub(crate) fn open_reservation(
+    dispatch: &RaftDispatch,
+    intent: &Intent,
+    history: &CellHistory,
+) -> Result<PrepareRead> {
+    require_intent_owner(dispatch, intent)?;
     let now = u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| CommandFailure::Unavailable)?;
     command::with(|connection| {
-        as_framework_sql(|| authorize_dispatch_in(connection, intent, history, now))
+        as_framework_sql(|| open_reservation_in(connection, intent, history, now))
     })
-    .ok_or_else(|| anyhow::anyhow!("cell binding has no active command"))?
+    .ok_or_else(|| anyhow::anyhow!(CommandFailure::Unavailable))?
 }
 
-fn authorize_dispatch_in(
+/// Advance the destination counter only when this exact open intent has a
+/// target reservation proof. The caller proves the resulting checkpoint
+/// before presenting the returned arm to the target business writer.
+pub(crate) fn arm_reservation(
+    dispatch: &RaftDispatch,
+    intent: &Intent,
+    history: &CellHistory,
+    receipt: &TargetReceipt,
+) -> Result<PrepareRead> {
+    let source = require_intent_owner(dispatch, intent)?;
+    let schema = dispatch.source_schema()?;
+    let now = u64::try_from(crate::asyncrt::wall_ms()).map_err(|_| CommandFailure::Unavailable)?;
+    command::with(|connection| {
+        as_framework_sql(|| {
+            arm_reservation_in(
+                connection,
+                intent,
+                history,
+                (&source.history, schema),
+                now,
+                receipt,
+            )
+        })
+    })
+    .ok_or_else(|| anyhow::anyhow!(CommandFailure::Unavailable))?
+}
+
+fn require_intent_owner(dispatch: &RaftDispatch, intent: &Intent) -> Result<Source> {
+    let source = dispatch.binding_source()?;
+    ensure!(
+        source.parent == intent.parent
+            && source.history.incarnation.bytes() == intent.epoch
+            && source.group == intent.source_group
+            && source.term == intent.source_term
+            && source.durability == intent.source_durability
+            && source.deadline_unix_ms == Some(intent.deadline_unix_ms)
+            && source.retry_until_ms == intent.retry_until_ms,
+        CommandFailure::CommandConflict
+    );
+    Ok(source)
+}
+
+fn open_reservation_in(
     connection: &Connection,
     intent: &Intent,
     history: &CellHistory,
     now: u64,
-) -> Result<()> {
+) -> Result<PrepareRead> {
+    use super::raft_binding_recovery::{read, Key};
+
+    exact_reservation_destination(connection, intent, history, now)?;
+    let key = Key {
+        client: intent.parent.client.bytes(),
+        sequence: intent.parent.sequence(),
+        ordinal: intent.ordinal,
+        fingerprint: intent.fingerprint,
+    };
+    let selected = history.incarnation.bytes();
+    let body = wire(intent)?;
+    reservation_savepoint(connection, || {
+        let changed = connection.execute(
+            "UPDATE __sys_raft_binding_intents SET phase=7,selected=?5
+             WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND body=?6
+             AND ((phase=0 AND selected IS NULL AND ?7) OR (phase=2 AND selected=?5))
+             AND EXISTS (SELECT 1 FROM __sys_raft_binding_lanes WHERE epoch=?8 AND lane=?9 AND sequence=?10 AND busy=1)",
+            rusqlite::params![key.client.as_slice(), key.sequence.to_be_bytes().as_slice(),
+                key.ordinal.to_be_bytes().as_slice(), key.fingerprint.as_slice(), selected.as_slice(),
+                body, history == &intent.candidate, intent.epoch.as_slice(), intent.lane, intent.serial.to_be_bytes().as_slice()],
+        )?;
+        ensure!(changed == 1, CommandFailure::CommandConflict);
+        let (pending, phase) = read(connection, &key)?.ok_or(CommandFailure::CorruptState)?;
+        ensure!(
+            phase == 7 && pending.selected == Some(selected),
+            CommandFailure::CorruptState
+        );
+        PrepareRead::from_pending(&pending)
+    })
+}
+
+fn arm_reservation_in(
+    connection: &Connection,
+    intent: &Intent,
+    history: &CellHistory,
+    (source, schema): (&CellHistory, [u8; 32]),
+    now: u64,
+    receipt: &TargetReceipt,
+) -> Result<PrepareRead> {
+    use super::raft_binding_recovery::{read, Key};
+    use crate::raft::execution::binding_seal::ExpectedSourceDecision;
+
+    let destination = exact_reservation_destination(connection, intent, history, now)?;
+    let key = Key {
+        client: intent.parent.client.bytes(),
+        sequence: intent.parent.sequence(),
+        ordinal: intent.ordinal,
+        fingerprint: intent.fingerprint,
+    };
+    let (pending, phase) = read(connection, &key)?.ok_or(CommandFailure::CommandConflict)?;
+    ensure!(
+        phase == 7 && pending.selected == Some(history.incarnation.bytes()),
+        CommandFailure::CommandConflict
+    );
+    let mut prepared = PrepareRead::from_pending(&pending)?;
+    let source_minimum = pending.body.source_durability;
+    let arm = receipt.arm_digest(PrepareSource::new(
+        source,
+        schema,
+        source_minimum,
+        prepared.clone(),
+    ))?;
+    reservation_savepoint(connection, || {
+        let changed = connection.execute(
+            "UPDATE __sys_raft_binding_intents SET phase=8,reservation_arm=?7
+             WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND body=?5
+             AND phase=7 AND selected=?6
+             AND EXISTS (SELECT 1 FROM __sys_raft_binding_lanes WHERE epoch=?8 AND lane=?9 AND sequence=?10 AND busy=1)",
+            rusqlite::params![key.client.as_slice(), key.sequence.to_be_bytes().as_slice(),
+                key.ordinal.to_be_bytes().as_slice(), key.fingerprint.as_slice(), wire(intent)?,
+                history.incarnation.bytes().as_slice(), arm.as_slice(), intent.epoch.as_slice(),
+                intent.lane, intent.serial.to_be_bytes().as_slice()],
+        )?;
+        ensure!(changed == 1, CommandFailure::CommandConflict);
+        destination.advance(connection)?;
+        prepared.expected = ExpectedSourceDecision::Armed(arm);
+        Ok(prepared)
+    })
+}
+
+fn exact_reservation_destination<'a>(
+    connection: &Connection,
+    intent: &Intent,
+    history: &'a CellHistory,
+    now: u64,
+) -> Result<DestinationSequence<'a>> {
     ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
     ensure!(
         now < intent.deadline_unix_ms.min(intent.retry_until_ms),
@@ -202,54 +340,36 @@ fn authorize_dispatch_in(
             && history.cell == intent.route.cell,
         CommandFailure::WrongIncarnation
     );
-    control(connection, "SAVEPOINT __sys_raft_binding_dispatch")?;
-    let result = (|| {
-        let destination =
-            DestinationSequence::tentative(connection, intent.epoch, intent.lane, history)?;
-        ensure!(
-            destination.next == intent.child.sequence(),
-            CommandFailure::CommandConflict
-        );
-        let changed = connection.execute(
-                "UPDATE __sys_raft_binding_intents SET phase=6,selected=?5
-                 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND body=?6
-                 AND ((phase=2 AND selected=?5) OR (phase=0 AND selected IS NULL AND ?7))
-                 AND EXISTS (SELECT 1 FROM __sys_raft_binding_lanes WHERE epoch=?8 AND lane=?9 AND sequence=?10 AND busy=1)",
-                rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
-                    intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice(),
-                    wire(intent)?, history == &intent.candidate, intent.epoch.as_slice(), intent.lane, intent.serial.to_be_bytes().as_slice()],
-            )?;
-        ensure!(changed == 1, CommandFailure::CommandConflict);
-        destination.advance(connection)
-    })();
-    if result.is_ok() {
-        if let Err(error) = control(connection, "RELEASE __sys_raft_binding_dispatch") {
-            command::poison(format!("binding dispatch release failed: {error}"));
-            return Err(error.into());
-        }
-    } else if let Err(error) = control(
-        connection,
-        "ROLLBACK TO __sys_raft_binding_dispatch; RELEASE __sys_raft_binding_dispatch",
-    ) {
-        command::poison(format!("binding dispatch rollback failed: {error}"));
+    let destination =
+        DestinationSequence::tentative(connection, intent.epoch, intent.lane, history)?;
+    ensure!(
+        destination.next == intent.child.sequence(),
+        CommandFailure::CommandConflict
+    );
+    Ok(destination)
+}
+
+fn reservation_savepoint<T>(
+    connection: &Connection,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    control(connection, "SAVEPOINT __sys_raft_binding_reservation")?;
+    let result = write();
+    let finished = if result.is_ok() {
+        control(connection, "RELEASE __sys_raft_binding_reservation")
+    } else {
+        control(
+            connection,
+            "ROLLBACK TO __sys_raft_binding_reservation; RELEASE __sys_raft_binding_reservation",
+        )
+    };
+    if let Err(error) = finished {
+        command::poison(format!(
+            "binding reservation savepoint cleanup failed: {error}"
+        ));
         return Err(error.into());
     }
     result
-}
-
-/// The target did not admit the sequence. It cannot be reused for different
-/// input or skipped by the next request, so retain both intent and busy lane.
-/// Reconciliation must seal that target sequence before physical retirement.
-pub(crate) fn refuse(intent: &Intent, history: &CellHistory) -> Result<()> {
-    command::with(|connection| as_framework_sql(|| {
-        let changed = connection.execute(
-            "UPDATE __sys_raft_binding_intents SET phase=1 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=6 AND selected=?5",
-            rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
-                intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice()],
-        )?;
-        ensure!(changed == 1, "cell binding refusal is stale");
-        Ok(())
-    })).ok_or_else(|| anyhow::anyhow!("cell binding has no active command"))?
 }
 
 pub(crate) fn complete(intent: &Intent, history: &CellHistory, result: &[u8]) -> Result<()> {
@@ -259,7 +379,7 @@ pub(crate) fn complete(intent: &Intent, history: &CellHistory, result: &[u8]) ->
         control(connection, "SAVEPOINT __sys_raft_binding_complete")?;
         let result = (|| {
         let changed = connection.execute(
-            "UPDATE __sys_raft_binding_intents SET phase=3,result_digest=?6 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=6 AND selected=?5",
+            "UPDATE __sys_raft_binding_intents SET phase=3,result_digest=?6,reservation_arm=NULL WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=8 AND selected=?5",
             rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
                 intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice(), digest.as_slice()],
         )?;

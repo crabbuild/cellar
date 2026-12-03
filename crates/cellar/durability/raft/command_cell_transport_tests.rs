@@ -116,6 +116,7 @@ async fn stale_command(cut: Cut) -> anyhow::Result<()> {
             };
             let deadline = state.domain.mono_ms()?.saturating_add(5_000);
             let call = CellCommandCall {
+                binding_arm: None,
                 request: CellCommandRequest {
                     id: CommandId::new(ClientId::new([21; 16])?, 1)?,
                     contract: OperationContract {

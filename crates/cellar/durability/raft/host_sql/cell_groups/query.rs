@@ -107,6 +107,20 @@ pub struct CellSqlQueryResult {
 }
 
 impl CellSqlQueryResult {
+    pub(super) fn binding_settlement(
+        proof: crate::raft::execution::CellBindingSettlement,
+        mut bytes: Arc<Bytes>,
+    ) -> Self {
+        Bytes::retain_joined(&mut bytes);
+        Self {
+            result: vec![proof.outcome as u8],
+            replica: proof.replica,
+            observation: proof.observation,
+            _retention: OutputRetention::Sql { _bytes: bytes },
+            _archive: None,
+        }
+    }
+
     // Call only after receiving the physical SQL worker's reply. The callback,
     // immutable database, image pin and work guard have then joined. Delivery
     // keeps the same byte reservations and cannot occupy another SQL item.
@@ -745,6 +759,26 @@ pub(super) fn run(
                     observation.version.sequence.get(),
                 )?;
                 Ok(Output::Query(if reserved { vec![1] } else { Vec::new() }))
+            }
+            binding_seal::TargetRead::Abort | binding_seal::TargetRead::RetireReservation => {
+                if !writer_idle || !query.authority.is_local_leader_read() {
+                    return Err(ExecutionError::Busy);
+                }
+                let outcome = crate::raft::receipts::observe_binding_settlement(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    if kind == binding_seal::TargetRead::Abort {
+                        crate::raft::receipts::BindingReservationDecision::AbortedBeforeArm
+                    } else {
+                        crate::raft::receipts::BindingReservationDecision::Armed
+                    },
+                    &query.options.limits(),
+                    observation.version.sequence.get(),
+                )?;
+                Ok(Output::Query(
+                    outcome.map_or_else(Vec::new, |outcome| vec![outcome as u8]),
+                ))
             }
         },
         Callback::BindingSource {

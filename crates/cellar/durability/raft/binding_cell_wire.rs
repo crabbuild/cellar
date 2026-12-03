@@ -1,9 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Private idempotent retirement has its own authenticated request purpose.
+//! Exact private binding maintenance has action-specific authenticated envelopes.
 use super::*;
 use crate::raft::cell_groups::CellCommandResponse;
-use crate::raft::execution::binding_seal;
+use crate::raft::execution::binding_seal::{self, TargetRead};
 use crate::raft::leader_advice::MutationDisposition;
 use crate::raft::version::CellVersionToken;
 use cellar_logic::{
@@ -57,22 +57,28 @@ impl Call {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::raft) struct ReservationCall {
+pub(in crate::raft) struct SourceCall {
     pub source: binding_seal::PrepareSource,
     pub timeout_ms: u64,
     pub route_epoch: u64,
     pub birth_digest: [u8; 32],
 }
 
-impl ReservationCall {
-    fn validate(&self) -> Result<(), TransportError> {
+impl SourceCall {
+    fn validate(&self, kind: TargetRead) -> Result<(), TransportError> {
+        let decision_matches = match kind {
+            TargetRead::Reservation => matches!(
+                self.source.request.expected,
+                binding_seal::ExpectedSourceDecision::Prepared
+            ),
+            TargetRead::Abort => self.source.abort_claim().is_some(),
+            TargetRead::RetireReservation => self.source.retiring_claim().is_some(),
+            TargetRead::Retirement => false,
+        };
         if self.route_epoch == 0
             || self.birth_digest == [0; 32]
             || !(1..=binding_seal::MAX_PREPARE_WAIT_MS).contains(&self.timeout_ms)
-            || !matches!(
-                self.source.request.expected,
-                binding_seal::ExpectedSourceDecision::Prepared
-            )
+            || !decision_matches
             || self.source.schema == [0; 32]
             || !(1..=2).contains(&self.source.minimum)
             || self.source.request.target_schema == [0; 32]
@@ -84,9 +90,9 @@ impl ReservationCall {
         validate_original(&self.source.request.target)
     }
 
-    pub fn encode(&self, limit: usize) -> Result<Vec<u8>, TransportError> {
-        self.validate()?;
-        let mut bytes = b"CLGBVR01".to_vec();
+    pub fn encode(&self, limit: usize, kind: TargetRead) -> Result<Vec<u8>, TransportError> {
+        self.validate(kind)?;
+        let mut bytes = source_marker(kind)?.to_vec();
         bytes.extend(serde_json::to_vec(self).map_err(|_| TransportError::Protocol)?);
         if bytes.len() > limit.min(8192) {
             return Err(TransportError::Limit);
@@ -94,16 +100,25 @@ impl ReservationCall {
         Ok(bytes)
     }
 
-    pub fn decode(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
+    pub fn decode(bytes: &[u8], limit: usize, kind: TargetRead) -> Result<Self, TransportError> {
         if bytes.len() > limit.min(8192) {
             return Err(TransportError::Limit);
         }
         let encoded = bytes
-            .strip_prefix(b"CLGBVR01")
+            .strip_prefix(source_marker(kind)?)
             .ok_or(TransportError::Protocol)?;
         let call: Self = serde_json::from_slice(encoded).map_err(|_| TransportError::Protocol)?;
-        call.validate()?;
+        call.validate(kind)?;
         Ok(call)
+    }
+}
+
+fn source_marker(kind: TargetRead) -> Result<&'static [u8; 8], TransportError> {
+    match kind {
+        TargetRead::Reservation => Ok(b"CLGBVR01"),
+        TargetRead::Abort => Ok(b"CLGBAR01"),
+        TargetRead::RetireReservation => Ok(b"CLGBTR01"),
+        TargetRead::Retirement => Err(TransportError::Protocol),
     }
 }
 
@@ -115,13 +130,9 @@ pub(in crate::raft) struct TargetCall {
 }
 
 impl TargetCall {
-    pub fn decode(
-        bytes: &[u8],
-        limit: usize,
-        kind: binding_seal::TargetRead,
-    ) -> Result<Self, TransportError> {
+    pub fn decode(bytes: &[u8], limit: usize, kind: TargetRead) -> Result<Self, TransportError> {
         match kind {
-            binding_seal::TargetRead::Retirement => {
+            TargetRead::Retirement => {
                 let call = Call::decode(bytes, limit)?;
                 Ok(Self {
                     operation: binding_seal::TargetOperation::Retire(call.request),
@@ -130,10 +141,19 @@ impl TargetCall {
                     birth_digest: call.birth_digest,
                 })
             }
-            binding_seal::TargetRead::Reservation => {
-                let call = ReservationCall::decode(bytes, limit)?;
+            TargetRead::Reservation | TargetRead::Abort | TargetRead::RetireReservation => {
+                let call = SourceCall::decode(bytes, limit, kind)?;
+                let source = Box::new(call.source);
+                let operation = match kind {
+                    TargetRead::Reservation => binding_seal::TargetOperation::Reserve(source),
+                    TargetRead::Abort => binding_seal::TargetOperation::Abort(source),
+                    TargetRead::RetireReservation => {
+                        binding_seal::TargetOperation::RetireReservation(source)
+                    }
+                    TargetRead::Retirement => return Err(TransportError::Protocol),
+                };
                 Ok(Self {
-                    operation: binding_seal::TargetOperation::Reserve(Box::new(call.source)),
+                    operation,
                     timeout_ms: call.timeout_ms,
                     route_epoch: call.route_epoch,
                     birth_digest: call.birth_digest,
@@ -151,13 +171,15 @@ impl TargetCall {
                 birth_digest: self.birth_digest,
             }
             .encode(limit),
-            binding_seal::TargetOperation::Reserve(source) => ReservationCall {
+            binding_seal::TargetOperation::Reserve(source)
+            | binding_seal::TargetOperation::Abort(source)
+            | binding_seal::TargetOperation::RetireReservation(source) => SourceCall {
                 source: source.as_ref().clone(),
                 timeout_ms: self.timeout_ms,
                 route_epoch: self.route_epoch,
                 birth_digest: self.birth_digest,
             }
-            .encode(limit),
+            .encode(limit, self.operation.kind()),
         }
     }
 }
@@ -186,6 +208,9 @@ pub(in crate::raft) fn encode_reply(
     operation: &binding_seal::TargetOperation,
     limit: usize,
 ) -> Result<Vec<u8>, TransportError> {
+    if !operation.kind().accepts_command_proof() && result.is_ok() {
+        return Err(TransportError::Protocol);
+    }
     let request = operation.request();
     let mut bytes = command_marker(operation.kind()).to_vec();
     bytes.extend_from_slice(&digest(operation)?);
@@ -226,11 +251,11 @@ pub(in crate::raft) fn encode_observation(
     operation: &binding_seal::TargetOperation,
     limit: usize,
 ) -> Result<Vec<u8>, TransportError> {
-    let [state @ (1 | 2)] = outcome else {
+    let [state] = outcome else {
         return Err(TransportError::Protocol);
     };
     let kind = operation.kind();
-    if kind == binding_seal::TargetRead::Reservation && *state != 1 {
+    if !kind.accepts_observation(outcome) {
         return Err(TransportError::Protocol);
     }
     let mut bytes = observation_marker(kind).to_vec();
@@ -275,7 +300,7 @@ pub(in crate::raft) fn decode_reply(
             return Err(TransportError::Authentication);
         }
         let state = reader.byte()?;
-        if state != 1 && (kind != binding_seal::TargetRead::Retirement || state != 2) {
+        if !kind.accepts_observation(&[state]) {
             return Err(TransportError::Protocol);
         }
         let token = CellVersionToken::from_encoded(&reader.string(4096)?)
@@ -308,8 +333,9 @@ pub(in crate::raft) fn decode_reply(
     )?;
     let value = reply.result.map_err(TransportError::Command)?;
     let valid_state = match kind {
-        binding_seal::TargetRead::Retirement => matches!(value.value.result.as_slice(), [0..=2]),
-        binding_seal::TargetRead::Reservation => matches!(value.value.result.as_slice(), [0 | 1]),
+        TargetRead::Retirement => matches!(value.value.result.as_slice(), [0..=2]),
+        TargetRead::Reservation => matches!(value.value.result.as_slice(), [0 | 1]),
+        TargetRead::Abort | TargetRead::RetireReservation => false,
     };
     if id.client != crate::raft::effects::system_client(cell).map_err(TransportError::Command)?
         || !valid_state
@@ -324,16 +350,20 @@ pub(in crate::raft) fn decode_reply(
     })
 }
 
-fn command_marker(kind: binding_seal::TargetRead) -> &'static [u8; 8] {
+fn command_marker(kind: TargetRead) -> &'static [u8; 8] {
     match kind {
-        binding_seal::TargetRead::Retirement => b"CLGBRS01",
-        binding_seal::TargetRead::Reservation => b"CLGBVS01",
+        TargetRead::Retirement => b"CLGBRS01",
+        TargetRead::Reservation => b"CLGBVS01",
+        TargetRead::Abort => b"CLGBAS01",
+        TargetRead::RetireReservation => b"CLGBTS01",
     }
 }
 
-fn observation_marker(kind: binding_seal::TargetRead) -> &'static [u8; 8] {
+fn observation_marker(kind: TargetRead) -> &'static [u8; 8] {
     match kind {
-        binding_seal::TargetRead::Retirement => b"CLGBRD01",
-        binding_seal::TargetRead::Reservation => b"CLGBVD01",
+        TargetRead::Retirement => b"CLGBRD01",
+        TargetRead::Reservation => b"CLGBVD01",
+        TargetRead::Abort => b"CLGBAD01",
+        TargetRead::RetireReservation => b"CLGBTD01",
     }
 }

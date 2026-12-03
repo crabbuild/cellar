@@ -29,6 +29,37 @@ pub(super) fn prepare(
     {
         return Ok(Admission::Duplicate);
     }
+    // An owner transition exchanges a reservation for its receipt. The final
+    // check sees both changes in the same transaction, including stale work.
+    let operation = attempt.request.operation.as_str();
+    let reserved = invocation_owner == Some(attempt.request.id.client)
+        && (operation == receipts::SETTLE_INVOCATION
+            || crate::storage::raft_binding_recovery::uses_reserved_receipt(operation));
+    prepare_new(connection, limits, cursor, attempt, allow_new, reserved)
+}
+
+pub(super) fn prepare_reserved_binding(
+    connection: &rusqlite::Connection,
+    limits: ExecutionLimits,
+    cursor: &mut Option<ClientId>,
+    attempt: &CommandAttempt,
+    allow_new: bool,
+    source_claim: [u8; 32],
+) -> Result<Admission, ExecutionError> {
+    if receipts::preflight_binding_rpc(connection, &attempt.request, source_claim, &limits)? {
+        return Ok(Admission::Duplicate);
+    }
+    prepare_new(connection, limits, cursor, attempt, allow_new, true)
+}
+
+fn prepare_new(
+    connection: &rusqlite::Connection,
+    limits: ExecutionLimits,
+    cursor: &mut Option<ClientId>,
+    attempt: &CommandAttempt,
+    allow_new: bool,
+    reserved: bool,
+) -> Result<Admission, ExecutionError> {
     let count = receipts::occupied_slots(connection)?;
     let ceiling = limits.max_retained_receipts;
     let maintenance = match limits.receipt_maintenance {
@@ -47,12 +78,6 @@ pub(super) fn prepare(
     let removed = maintenance
         .as_ref()
         .map_or(0, |plan| plan.reclaimed_slots());
-    // An owner transition exchanges a reservation for its receipt. The final
-    // check sees both changes in the same transaction, including stale work.
-    let operation = attempt.request.operation.as_str();
-    let reserved = invocation_owner == Some(attempt.request.id.client)
-        && (operation == receipts::SETTLE_INVOCATION
-            || crate::storage::raft_binding_recovery::uses_reserved_receipt(operation));
     if count
         .checked_sub(removed)
         .and_then(|count| count.checked_add(usize::from(!reserved)))

@@ -21,6 +21,7 @@ type VerificationCallback =
 
 pub(super) enum Callback {
     Verification(VerificationCallback),
+    BindingSettlement(crate::raft::execution::BindingSettlement),
     Registered {
         class: Arc<crate::application::consensus::RaftClass>,
         input: Box<[u8]>,
@@ -78,7 +79,9 @@ pub(super) enum Action {
     Resume(ProposalId),
     Submit(ProposalId),
     Finish(Box<CellExecutionAuthority>),
+    FinishBinding(Box<CellExecutionAuthority>),
     Reconcile(ProposalId, Box<CellReconciliationAuthority>),
+    ReconcileBinding(ProposalId, Box<CellReconciliationAuthority>),
     Reject(Box<CellSqlRejection>),
     Query(Box<super::query::Query>),
 }
@@ -211,7 +214,9 @@ impl Cells {
                 crate::raft::performance::Operation::SqlStage
             }
             Action::Finish(_)
+            | Action::FinishBinding(_)
             | Action::Reconcile(..)
+            | Action::ReconcileBinding(..)
             | Action::ResolveEnrollment(..)
             | Action::Reject(_) => crate::raft::performance::Operation::SqlPublish,
             Action::Query(_) => crate::raft::performance::Operation::SqlQuery,
@@ -219,7 +224,9 @@ impl Cells {
         };
         let publication = match &action {
             Action::Finish(_) => Some("finish"),
+            Action::FinishBinding(_) => Some("finish-binding"),
             Action::Reconcile(..) => Some("reconcile"),
+            Action::ReconcileBinding(..) => Some("reconcile-binding"),
             Action::ResolveEnrollment(..) => Some("resolve-enrollment"),
             Action::Reject(_) => Some("reject"),
             _ => None,
@@ -250,7 +257,10 @@ impl Cells {
                         );
                         return;
                     }
-                    action @ (Action::Finish(_) | Action::Reconcile(..)) => {
+                    action @ (Action::Finish(_)
+                    | Action::FinishBinding(_)
+                    | Action::Reconcile(..)
+                    | Action::ReconcileBinding(..)) => {
                         self.start_settlement(
                             cell,
                             action,
@@ -383,7 +393,10 @@ impl Cells {
                 }
                 Ok(CellSqlOutcome::Submitted)
             }
-            Action::Finish(_) | Action::Reconcile(..) => {
+            Action::Finish(_)
+            | Action::FinishBinding(_)
+            | Action::Reconcile(..)
+            | Action::ReconcileBinding(..) => {
                 Err(ExecutionError::Invalid("settlement worker dispatch"))
             }
         }

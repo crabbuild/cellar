@@ -62,11 +62,35 @@ pub async fn run(
     durability: Durability,
     store: Arc<catalog_fault::Store>,
 ) -> Result<()> {
+    run_case(rooted, durability, store, None).await
+}
+
+pub(super) async fn qualify_at_capacity() -> Result<()> {
+    run_case(
+        false,
+        Durability::Quorum,
+        Arc::new(catalog_fault::Store::default()),
+        Some(bindings::RecoveryCapacity {
+            retained_receipts: 12,
+            clients: 3,
+        }),
+    )
+    .await
+}
+
+async fn run_case(
+    rooted: bool,
+    durability: Durability,
+    store: Arc<catalog_fault::Store>,
+    capacity: Option<bindings::RecoveryCapacity>,
+) -> Result<()> {
     let checkpoint = Arc::new(Notify::new());
-    let mut cluster = Box::pin(bindings::start_with_checkpoint(
+    let mut cluster = Box::pin(bindings::start_with_recovery_observer(
         rooted,
         store,
         checkpoint.clone(),
+        None,
+        capacity,
     ))
     .await?;
     let domain = cluster.fixtures[0].domain.clone();
@@ -89,6 +113,12 @@ pub async fn run(
                     TIMEOUT,
                 )
                 .await?;
+            let pressure = match capacity {
+                Some(capacity) => {
+                    Some(preload_target(&cluster, leader, durability, capacity).await?)
+                }
+                None => None,
+            };
             let original = bindings::options(1, durability)?;
             ensure!(original.timeout == TIMEOUT);
             let original_call = source
@@ -153,6 +183,27 @@ pub async fn run(
                 value.result == b"1",
                 "target checkpoint committed before the lost response"
             );
+            if let Some((last, expected_result)) = pressure {
+                interrupted(
+                    &source,
+                    &source.contract("Abandon")?,
+                    b"{}".to_vec(),
+                    original,
+                )
+                .await?;
+                let probe = source
+                    .command(
+                        &source.contract("RecoveryProbe")?,
+                        b"{}".to_vec(),
+                        bindings::options(2, durability)?,
+                    )
+                    .await?;
+                ensure!(
+                    probe.result == b"true",
+                    "settlement left a source obligation"
+                );
+                return verify_target_at_capacity(&target, last, expected_result).await;
+            }
             drop((target, value));
             // Give the node-owned due worker time to act without any client retry.
             cellar::asyncrt::sleep(Duration::from_secs(2)).await;
@@ -237,4 +288,79 @@ pub async fn run(
     cluster.fixtures[0].domain.shutdown().await;
     work?;
     joined
+}
+
+async fn preload_target(
+    cluster: &ManagedCluster,
+    leader: usize,
+    durability: Durability,
+    capacity: bindings::RecoveryCapacity,
+) -> Result<(CommandOptions, Vec<u8>)> {
+    let group = cluster.history;
+    let target = cluster.hosts[leader].cell(CellHistory {
+        cluster: group.cluster,
+        namespace: group.namespace,
+        cell: bindings::identity("held-target")?,
+        incarnation: IncarnationId::new([133; 16])?,
+    })?;
+    target
+        .enroll(
+            CellEnrollmentRequest {
+                creation: ProposalId::new([134; 16])?,
+                durability,
+            },
+            TIMEOUT,
+        )
+        .await?;
+    // The system client writes the reservation receipt. The binding client
+    // uses its reserved receipt and its unfinished owner's settlement slot.
+    let count = u64::try_from(capacity.retained_receipts - 3)?;
+    let mut last = bindings::options(1, durability)?;
+    last.retry_until_ms = u64::try_from(cellar::asyncrt::wall_ms())? + 180_000;
+    let add = target.contract("Add")?;
+    let mut result = Vec::new();
+    for sequence in 1..=count {
+        last.id = CommandId::new(last.id.client, sequence)?;
+        let receipt = target.command(&add, b"0".to_vec(), last.clone()).await?;
+        ensure!(serde_json::from_slice::<serde_json::Value>(&receipt.result)?["value"] == json!(0));
+        result = receipt.result;
+    }
+    Ok((last, result))
+}
+
+async fn verify_target_at_capacity(
+    target: &RaftCellHandle,
+    last: CommandOptions,
+    expected_result: Vec<u8>,
+) -> Result<()> {
+    let add = target.contract("Add")?;
+    let duplicate = target.command(&add, b"0".to_vec(), last.clone()).await?;
+    ensure!(
+        duplicate.result == expected_result,
+        "recovery changed a retained result"
+    );
+
+    // Advancing the existing client would add another receipt. Its refusal
+    // demonstrates that the settled target is still at its receipt ceiling.
+    let mut next = last;
+    next.id = CommandId::new(next.id.client, next.id.sequence() + 1)?;
+    let refused = target
+        .command(&add, b"1000".to_vec(), next)
+        .await
+        .err()
+        .context("target admitted an ordinary command at the receipt ceiling")?;
+    ensure!(refused.cause.refusal() == Some(&CommandFailure::Overloaded));
+    let value = target
+        .query(
+            ProposalId::new([131; 16])?,
+            &target.contract("Get")?,
+            vec![],
+            QueryOptions::default(),
+        )
+        .await?;
+    ensure!(
+        value.result == b"1",
+        "recovery changed the committed business state"
+    );
+    Ok(())
 }

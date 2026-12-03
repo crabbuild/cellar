@@ -21,6 +21,7 @@ pub use archive::{
 mod checkpoints;
 pub use checkpoints::CellGroupCheckpointPolicy;
 mod binding_recovery;
+mod binding_settlement;
 mod commands;
 mod queries;
 mod query_routes;

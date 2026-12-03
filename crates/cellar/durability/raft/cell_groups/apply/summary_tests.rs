@@ -83,7 +83,7 @@ fn call_obligations_schedule_recovery_and_unresolved_calls_prevent_idle() {
         "confirmation-only work must prevent idle retirement"
     );
     assert_eq!(read(&db, 4).unwrap().next_due_unix_millis(), Some(20));
-    for phase in [6, 7] {
+    for phase in [6, 7, 8] {
         db.execute("UPDATE __sys_raft_binding_intents SET phase=?1", [phase])
             .unwrap();
         let summary = read(&db, 4).unwrap();
@@ -91,7 +91,7 @@ fn call_obligations_schedule_recovery_and_unresolved_calls_prevent_idle() {
         assert_eq!(summary.next_due_unix_millis(), Some(20));
     }
     for phase in [
-        Value::Integer(8),
+        Value::Integer(9),
         Value::Real(6.5),
         Value::Text("6".into()),
         Value::Null,

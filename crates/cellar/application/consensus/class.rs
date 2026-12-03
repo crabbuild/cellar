@@ -453,6 +453,10 @@ impl CommandAdmission {
         matches!(self, Self::Event | Self::BindingEvent)
     }
 
+    pub(crate) fn is_binding(self) -> bool {
+        matches!(self, Self::Binding | Self::BindingEvent)
+    }
+
     pub(crate) fn validate_client(
         self,
         client: super::ClientId,
@@ -461,8 +465,7 @@ impl CommandAdmission {
         if self.is_system() {
             return Ok(());
         }
-        let binding = matches!(self, Self::Binding | Self::BindingEvent);
-        if binding != client.bytes().starts_with(b"RCB1") {
+        if self.is_binding() != client.bytes().starts_with(b"RCB1") {
             return Err(super::CommandFailure::UnsupportedCapability);
         }
         Ok(())
@@ -2130,6 +2133,8 @@ impl RaftClass {
                 operation,
                 crate::storage::raft_binding_recovery::CLAIM
                     | crate::storage::raft_binding_recovery::SETTLE
+                    | crate::storage::raft_binding_recovery::SETTLE_ABORT
+                    | crate::storage::raft_binding_recovery::SETTLE_ARMED
                     | crate::storage::raft_binding_recovery::CONFIRM
             ) {
                 let domain = if operation == crate::storage::raft_binding_recovery::CLAIM {
@@ -2376,6 +2381,8 @@ impl RaftClass {
             contract.operation.as_str(),
             crate::storage::raft_binding_recovery::CLAIM
                 | crate::storage::raft_binding_recovery::SETTLE
+                | crate::storage::raft_binding_recovery::SETTLE_ABORT
+                | crate::storage::raft_binding_recovery::SETTLE_ARMED
                 | crate::storage::raft_binding_recovery::CONFIRM
         ) {
             let _guard = CallbackGuard::enter()?;
@@ -2722,6 +2729,8 @@ impl RaftClass {
             hash.update(crate::raft::execution::binding_seal::prepare_query_contract().digest);
             hash.update(crate::storage::raft_binding_recovery::CLAIM_CONTRACT_DOMAIN);
             hash.update(crate::storage::raft_binding_recovery::SETTLE.as_bytes());
+            hash.update(crate::storage::raft_binding_recovery::SETTLE_ABORT.as_bytes());
+            hash.update(crate::storage::raft_binding_recovery::SETTLE_ARMED.as_bytes());
             hash.update(crate::storage::raft_binding_recovery::CONFIRM.as_bytes());
             hash.update(b"binding-dispatch-checkpoint-and-settlement-confirmation-1");
         }

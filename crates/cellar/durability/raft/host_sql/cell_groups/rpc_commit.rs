@@ -19,6 +19,7 @@ pub(crate) struct RpcCommitContext {
     /// Captured by command admission and retained with every continuation.
     pub admission: CommandAdmission,
     pub bindings: Option<Arc<dyn crate::application::cell_bindings::Host>>,
+    pub reserved_binding: Option<[u8; 32]>,
 }
 
 enum AuthorityPhase {

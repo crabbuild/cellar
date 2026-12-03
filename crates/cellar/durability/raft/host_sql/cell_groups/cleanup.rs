@@ -5,7 +5,7 @@
 use super::super::cleanup_task::CleanupTask;
 use super::*;
 use crate::raft::cell_groups::CellActivationFence;
-use crate::raft::execution::CellPrivateRetirement;
+use crate::raft::execution::{BindingSettlementReconciliation, CellPrivateRetirement};
 use cellar_logic::cell_group::CellVersion;
 use std::task::{Context, Poll, Waker};
 
@@ -14,6 +14,7 @@ enum Settlement {
         receipt: Box<CellCommittedReceipt>,
         fence: Box<CellActivationFence>,
     },
+    Binding(BindingSettlementReconciliation),
     Reconciled {
         resolution: CellReconciliation,
         expected: Option<CellVersion>,
@@ -24,6 +25,7 @@ impl Settlement {
     fn action(&self) -> &'static str {
         match self {
             Self::Finished { .. } => "finish",
+            Self::Binding(..) => "finish-binding",
             Self::Reconciled { .. } => "reconcile",
         }
     }
@@ -49,6 +51,22 @@ impl Settlement {
                         _bytes: prepared._bytes,
                     },
                 })))
+            }
+            Self::Binding(resolution) => {
+                if let Some(activation) = activation {
+                    activation.close()?;
+                    return Err(ExecutionError::Invalid(
+                        "binding settlement opened an activation",
+                    ));
+                }
+                Ok(match resolution {
+                    BindingSettlementReconciliation::Observed(proof) => CellSqlOutcome::Queried(
+                        CellSqlQueryResult::binding_settlement(*proof, prepared._bytes),
+                    ),
+                    BindingSettlementReconciliation::Excluded => {
+                        CellSqlOutcome::Reconciled(CellSqlReconciliation::NotCommitted)
+                    }
+                })
             }
             Self::Reconciled {
                 resolution,
@@ -227,6 +245,31 @@ impl Cells {
                     },
                     retirement,
                 )
+            }
+            Action::FinishBinding(authority) => {
+                let (proof, retirement) = pending
+                    .producer
+                    .command()?
+                    .finish_binding_for_cleanup(*authority)?;
+                (
+                    Settlement::Binding(BindingSettlementReconciliation::Observed(Box::new(proof))),
+                    retirement,
+                )
+            }
+            Action::ReconcileBinding(proposal, authority) => {
+                let (resolution, retirement) = match pending
+                    .producer
+                    .command()?
+                    .reconcile_binding_for_cleanup(proposal, *authority)
+                {
+                    Ok(Some(resolution)) => resolution,
+                    Ok(None) => return Ok(Prepared::Pending),
+                    Err(ExecutionError::Uncertain) if pending.prepared.proposal() == proposal => {
+                        return Ok(Prepared::Retained)
+                    }
+                    Err(error) => return Err(error),
+                };
+                (Settlement::Binding(resolution), retirement)
             }
             Action::Reconcile(proposal, authority) => {
                 let expected = pending.producer.command()?.prepared_final_version();

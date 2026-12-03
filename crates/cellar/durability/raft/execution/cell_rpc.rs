@@ -56,6 +56,8 @@ pub(crate) struct CellRpcDispatch {
 
 pub(crate) struct CellRpcEnvironment<'a> {
     pub admission: CommandAdmission,
+    /// The source claim after the target authenticates its durable arm.
+    pub reserved_binding: Option<[u8; 32]>,
     pub activation: &'a mut Option<crate::application::consensus::CellRpcActivation>,
     pub reserve: &'a mut dyn FnMut() -> Result<(), ExecutionError>,
     pub dispatch: Option<CellRpcDispatch>,
@@ -66,6 +68,7 @@ pub(crate) struct CellRpcTurn {
     output: Option<anyhow::Result<Vec<u8>>>,
     transaction: ActiveCommand,
     attempt: CommandAttempt,
+    reserved_binding: Option<[u8; 32]>,
     preparation: Option<StagePreparation>,
     step: u64,
     due: Option<u64>,
@@ -174,6 +177,12 @@ impl CellPrivateExecutor {
         independent: bool,
         environment: CellRpcEnvironment<'_>,
     ) -> Result<CellRpcStart, ExecutionError> {
+        let reserved_binding = environment.reserved_binding;
+        if reserved_binding.is_some() != environment.admission.is_binding() {
+            return Err(ExecutionError::Refused(
+                CommandFailure::UnsupportedCapability,
+            ));
+        }
         let contract = super::super::registered::validate_admission(
             self.options.limits,
             self.options.application_digest,
@@ -183,7 +192,7 @@ impl CellPrivateExecutor {
             input,
             environment.admission,
         )?;
-        let mut preparation = match self.prepare_stage(&attempt, allow_new)? {
+        let mut preparation = match self.prepare_stage(&attempt, allow_new, reserved_binding)? {
             StageAdmission::Duplicate(receipt) => return Ok(CellRpcStart::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
@@ -292,6 +301,7 @@ impl CellPrivateExecutor {
             output: None,
             transaction,
             attempt,
+            reserved_binding,
             preparation: Some(preparation),
             step: 0,
             due,
@@ -320,6 +330,7 @@ impl CellPrivateExecutor {
             output: _,
             transaction,
             attempt,
+            reserved_binding,
             preparation,
             step,
             due: _,
@@ -385,13 +396,23 @@ impl CellPrivateExecutor {
                         return Err(CommandFailure::Overloaded.into());
                     }
                     let connection = tx.framework()?;
-                    receipts::complete_rpc(
-                        &connection,
-                        &attempt.request,
-                        &self.options.limits,
-                        step,
-                        result,
-                    )?;
+                    if let Some(source_claim) = reserved_binding.filter(|_| step == 0) {
+                        receipts::complete_reserved_rpc(
+                            &connection,
+                            &attempt.request,
+                            source_claim,
+                            &self.options.limits,
+                            result,
+                        )?;
+                    } else {
+                        receipts::complete_rpc(
+                            &connection,
+                            &attempt.request,
+                            &self.options.limits,
+                            step,
+                            result,
+                        )?;
+                    }
                     command::check_capacity(self.options.limits, &connection)
                 })
             });
@@ -438,13 +459,23 @@ impl CellPrivateExecutor {
         turn.transaction
             .turn(|tx| {
                 let connection = tx.framework()?;
-                receipts::record_rpc_step(
-                    &connection,
-                    &turn.attempt.request,
-                    &self.options.limits,
-                    step,
-                    due,
-                )?;
+                if let Some(source_claim) = turn.reserved_binding.filter(|_| step == 1) {
+                    receipts::record_reserved_rpc_step(
+                        &connection,
+                        &turn.attempt.request,
+                        source_claim,
+                        &self.options.limits,
+                        due,
+                    )?;
+                } else {
+                    receipts::record_rpc_step(
+                        &connection,
+                        &turn.attempt.request,
+                        &self.options.limits,
+                        step,
+                        due,
+                    )?;
+                }
                 if let Some(owner) = owner {
                     receipts::check_owner_identity_capacity(
                         &connection,

@@ -13,6 +13,12 @@ pub(super) struct RecoveryObserver {
     pub(super) next_phase: AtomicUsize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RecoveryCapacity {
+    pub(super) retained_receipts: usize,
+    pub(super) clients: usize,
+}
+
 struct BoundCounter(Storage, Arc<Notify>, Option<Arc<RecoveryObserver>>);
 
 fn graph() -> StructuredValue {
@@ -308,7 +314,7 @@ pub(super) async fn start_with_checkpoint(
     store: Arc<catalog_fault::Store>,
     checkpoint: Arc<Notify>,
 ) -> Result<ManagedCluster> {
-    start_with_recovery_observer(rooted, store, checkpoint, None).await
+    start_with_recovery_observer(rooted, store, checkpoint, None, None).await
 }
 
 pub(super) async fn start_with_recovery_observer(
@@ -316,6 +322,7 @@ pub(super) async fn start_with_recovery_observer(
     store: Arc<catalog_fault::Store>,
     checkpoint: Arc<Notify>,
     observer: Option<Arc<RecoveryObserver>>,
+    capacity: Option<RecoveryCapacity>,
 ) -> Result<ManagedCluster> {
     let mut class = RaftClass::new("Counter", 1, [111; 32])?
         .initializer([112; 32], |_, tx| {
@@ -362,6 +369,10 @@ pub(super) async fn start_with_recovery_observer(
     let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
     fixture.configuration = Some(declared);
     fixture.sql_workers = 1;
+    if let Some(capacity) = capacity {
+        fixture.max_retained_receipts = Some(capacity.retained_receipts);
+        fixture.max_client_identities = capacity.clients;
+    }
     Box::pin(ManagedCluster::start_with_applications(
         fixture,
         &[],
