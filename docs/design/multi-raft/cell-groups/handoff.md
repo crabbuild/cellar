@@ -747,7 +747,13 @@ run before choosing a settlement fix.
 
 The selected native binaries built at `6e093ca88`. At that revision, the
 retained-restart capacity drill still returned an ambiguous deadline before
-the target business checkpoint. The unmanaged replacement drill reproduced
+the target business checkpoint in memory and with RustFS at Quorum. The
+target reservation and source arm committed in the native run, but the
+target's armed-source read repeatedly returned `Runtime(Overloaded)`. The
+same refusal blocked EventStream Ack after retained restart. Both commands
+can retain the two ordinary controller slots while the proof read asks that
+budget for a third. Record controller admission alongside the proof before
+assigning its capacity. The unmanaged replacement drill reproduced
 a panic in directory inspection when called outside an execution domain.
 The preflight and begin path now poll that inspection in the owning Raft
 domain under the original deadline. Rerun replacement, then verify durable
@@ -829,6 +835,9 @@ same profile and deadlines as the family fault drills.
    `1eb92fe98` and managed extent/S3 KV `retry` at `c06bd071b`, each at
    occupancy one on SDK, Native HTTP and Axum. Finish the
    [constrained matrices](primitive-runner.md#constrained-kv-retry-and-retained-readback).
+   The exact-boundary native TTL fixture stopped before serving because it
+   omitted the node payload bank required by the ordinary KV class. The
+   fixture now uses the same payload limits as the other public KV drills.
    Include cross-voter SQL bookmarks, rollback and history-qualified KV
    revisions. Carry absolute TTL and a rearmed value across clock rollback,
    replacement and retained restart. The managed materialized/Quorum clock

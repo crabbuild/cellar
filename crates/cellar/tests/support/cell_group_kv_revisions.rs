@@ -288,12 +288,7 @@ async fn run(
     fixture.sql_workers = 1;
     fixture.max_input_bytes = 16 * 1024;
     fixture.max_client_identities = 4;
-    fixture.payloads = Some(CellGroupPayloadLimits {
-        max_operations: 2,
-        max_retained_bytes: 600 * 1024 * 1024,
-        max_payload_bytes: 64 * 1024 * 1024 + 4096,
-        io_timeout: Duration::from_secs(10),
-    });
+    fixture.payloads = Some(PAYLOAD_LIMITS);
     let clocks = clock_drill
         .then(|| controlled_clocks(&mut fixture))
         .transpose()?;

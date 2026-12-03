@@ -46,10 +46,16 @@ impl CellGroupController {
         let bytes = bytes
             .checked_add(commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?)
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
-        let permit = shared
-            .commands
-            .acquire(bytes)
-            .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+        let permit = shared.commands.acquire(bytes).ok_or_else(|| {
+            tracing::debug!(
+                target: "cellar::raft::dispatch_admission",
+                bytes,
+                usage = ?shared.commands.usage(),
+                limits = ?shared.commands.capacity(),
+                "query refused by the controller command budget"
+            );
+            CellDispatchError::Runtime(RuntimeError::Overloaded)
+        })?;
         let (reply, receiver) = oneshot::channel();
         shared
             .requests
