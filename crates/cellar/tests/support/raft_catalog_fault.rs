@@ -192,7 +192,7 @@ pub async fn gate_read<T>(
     GATED_READ.scope((path, gate), work).await
 }
 
-// Shared fault adapter: only catalog work-count regressions use this scope.
+// Count exact object reads on this foreground task.
 #[allow(dead_code)]
 pub async fn count_reads<T>(
     work: impl std::future::Future<Output = T>,

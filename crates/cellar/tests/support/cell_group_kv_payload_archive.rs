@@ -4,8 +4,8 @@
 
 use super::*;
 use cellar::application::consensus::verification::cell_groups::{
-    CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellGroupPayloadPool,
-    CellGroupPayloadReference, CellImagePin, RangeDirectory,
+    CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellGroupPayloadError,
+    CellGroupPayloadPool, CellGroupPayloadReference, CellImagePin, RangeDirectory,
 };
 use cellar_ltx::{
     generation::ReadServices,
@@ -173,6 +173,20 @@ pub(super) async fn qualify(
         ensure!(original
             .filename()
             .is_some_and(|name| name.ends_with(&digest)));
+        // The second binding published the same bytes under another key. A
+        // missing-object result here proves the restored row uses this exact
+        // allocation. The fault applies only to this foreground read.
+        let (missing, reads) = domain
+            .run(catalog_fault::count_reads(catalog_fault::missing_read(
+                original.to_string(),
+                payloads.get(&leaf.version.history, &reference, TIMEOUT),
+            )))
+            .await?;
+        ensure!(
+            matches!(missing, Err(CellGroupPayloadError::Missing))
+                && reads.get(original.as_ref()) == Some(&1),
+            "restored KV reference did not require the original allocation"
+        );
         let bytes = domain
             .run(payloads.get(&leaf.version.history, &reference, TIMEOUT))
             .await??;

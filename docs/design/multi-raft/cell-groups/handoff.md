@@ -701,10 +701,13 @@ failed baseline so each family drill can establish that it reached its fault.
    either fault. The older-cut run at `5792841ab` passed the public refusal
    and restored live reads in memory. It then timed out awaiting coverage of
    applied indices 45 and 46. The retained registry selected indices 37 and
-   38 respectively. Capture per-voter publisher status at that boundary before
-   trying the older-cut readback again. The final gate needs fresh voters to
-   serve the old cut and bounded collection around live readers, pending uploads
-   and other retained cuts.
+   38 respectively. The leader journals held reservation intents while the
+   follower journals were still acquiring those published cuts. Capture
+   per-voter publisher status and archive stage traces at that boundary. Once
+   replay reaches the value, hide only the original object from the restored
+   row's reader and require a missing-payload refusal before the successful
+   readback. The final gate needs fresh voters to serve the old cut and bounded
+   collection around live readers, pending uploads and other retained cuts.
 
 The shared run still owes the case 21 storage-owner and no-fallback checks,
 cases 3 and 22 interrupted callbacks, nested transactions and output gates,

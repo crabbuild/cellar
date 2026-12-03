@@ -564,6 +564,12 @@ pub async fn qualify_inline_read_boundaries() -> Result<()> {
 }
 
 pub async fn qualify_payload_recovery(real_rustfs: bool, external: bool) -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     qualify_case(real_rustfs, external, Coverage::PayloadRecovery).await
 }
 
