@@ -10,6 +10,8 @@ mod cli;
 mod identified_put;
 #[path = "cell_group_operator_ingress.rs"]
 mod ingress;
+#[path = "cell_group_kv_payload_archive.rs"]
+mod payload_archive;
 #[path = "cell_group_kv_payload_fault.rs"]
 mod payload_fault;
 #[path = "cell_group_kv_revisions.rs"]
@@ -126,6 +128,22 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
         "Contract" => kv_contract::basic(context, &namespace).await?,
         "Large" => kv_contract::large(context, &namespace).await?,
         "PublicLarge" => kv_contract::large(context, &context.kv("SIDE")?).await?,
+        "ReplaceLarge" => {
+            namespace
+                .put_text(
+                    context,
+                    "large",
+                    payload_archive::REPLACEMENT,
+                    Default::default(),
+                )
+                .await?;
+        }
+        "ReadReplacement" => {
+            let current = namespace.get(context, "large", ReadType::Text).await?;
+            ensure!(
+                matches!(current, Some(ReadValue::Text(value)) if value == payload_archive::REPLACEMENT)
+            );
+        }
         "StreamDeadline" => {
             streams::deadline(context).await?;
             streams::publication_deadline(context).await?;
@@ -962,6 +980,7 @@ async fn run(
             public_ok(&cluster, 2, "ReadLarge").await?;
             if let Some(original_payload) = original_payload {
                 payload_fault::qualify(&cluster, &original_payload).await?;
+                Box::pin(payload_archive::qualify(&cluster, kv_group, &original_payload)).await?;
                 payload_recovery_usage(&cluster, "restored")?;
                 return Ok(());
             }
