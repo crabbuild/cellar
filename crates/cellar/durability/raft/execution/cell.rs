@@ -685,7 +685,7 @@ impl CellPrivateExecutor {
         &self,
         committed: &CellExecutionAuthority,
     ) -> Result<CellCommittedReceipt, ExecutionError> {
-        let pending = self.exact_commit(committed)?;
+        let pending = self.exact_commit(committed, authority_failure)?;
         if pending.receipt_settlement.is_some() {
             return Err(ExecutionError::Invalid(
                 "binding settlement is not a command receipt",
@@ -708,6 +708,7 @@ impl CellPrivateExecutor {
     fn exact_commit(
         &self,
         committed: &CellExecutionAuthority,
+        map_authority_error: fn(RuntimeError) -> ExecutionError,
     ) -> Result<&PendingCell, ExecutionError> {
         let pending = self
             .pending
@@ -721,8 +722,8 @@ impl CellPrivateExecutor {
         }
         committed
             .check_committed_entry(pending.prepared.bytes())
-            .map_err(authority_failure)?;
-        committed.check().map_err(authority_failure)?;
+            .map_err(map_authority_error)?;
+        committed.check().map_err(map_authority_error)?;
         Ok(pending)
     }
 
@@ -745,7 +746,7 @@ impl CellPrivateExecutor {
         &mut self,
         committed: CellExecutionAuthority,
     ) -> Result<(CellReceiptSettlement, CellPrivateRetirement), ExecutionError> {
-        let pending = self.exact_commit(&committed)?;
+        let pending = self.exact_commit(&committed, settlement_authority_failure)?;
         let settlement = pending
             .receipt_settlement
             .as_ref()
@@ -774,7 +775,7 @@ impl CellPrivateExecutor {
                 "binding settlement image contains a business receipt",
             ));
         }
-        committed.check().map_err(authority_failure)?;
+        committed.check().map_err(settlement_authority_failure)?;
         let proof = CellReceiptSettlement::new(&committed, outcome);
         Ok((proof, self.defer_retirement()?))
     }
@@ -801,7 +802,7 @@ impl CellPrivateExecutor {
             .ok_or(ExecutionError::Invalid(
                 "binding settlement producer required",
             ))?;
-        authority.check().map_err(authority_failure)?;
+        authority.check().map_err(settlement_authority_failure)?;
         let cell = authority.cell();
         let inspect = |connection: &rusqlite::Connection| {
             settlement.work.observe(
@@ -815,7 +816,7 @@ impl CellPrivateExecutor {
             && cell.version == pending.result
             && authority
                 .retains_committed_entry(pending.prepared.bytes())
-                .map_err(authority_failure)?
+                .map_err(settlement_authority_failure)?
         {
             inspect(self.frozen_connection()?)?
         } else {
@@ -826,7 +827,7 @@ impl CellPrivateExecutor {
                 .map_err(storage)?;
             inspect(database.connection())?
         };
-        authority.check().map_err(authority_failure)?;
+        authority.check().map_err(settlement_authority_failure)?;
         let resolution = match observed {
             Some(outcome) => {
                 ReceiptSettlementReconciliation::Observed(Box::new(CellReceiptSettlement {
@@ -1142,5 +1143,44 @@ pub(crate) fn authority_failure(error: RuntimeError) -> ExecutionError {
             ExecutionError::Refused(CommandFailure::Unavailable)
         }
         other => storage(other),
+    }
+}
+
+fn settlement_authority_failure(error: RuntimeError) -> ExecutionError {
+    match error {
+        RuntimeError::NotReady | RuntimeError::NotLeader | RuntimeError::StaleCompletion => {
+            // The selected cut advanced before the SQL worker finished the
+            // proof. Keep its admitted producer for a fresh observation.
+            ExecutionError::Uncertain
+        }
+        error => authority_failure(error),
+    }
+}
+
+#[cfg(test)]
+mod settlement_authority_tests {
+    use super::*;
+    use crate::raft::storage::LogError;
+
+    #[test]
+    fn a_stale_settlement_cut_retains_the_producer_but_pool_loss_is_fatal() {
+        for error in [
+            RuntimeError::NotReady,
+            RuntimeError::NotLeader,
+            RuntimeError::StaleCompletion,
+        ] {
+            assert!(matches!(
+                settlement_authority_failure(error),
+                ExecutionError::Uncertain
+            ));
+        }
+        assert!(matches!(
+            settlement_authority_failure(RuntimeError::Closed),
+            ExecutionError::Refused(CommandFailure::Unavailable)
+        ));
+        assert!(matches!(
+            settlement_authority_failure(RuntimeError::Storage(LogError::Closed)),
+            ExecutionError::Storage(_)
+        ));
     }
 }

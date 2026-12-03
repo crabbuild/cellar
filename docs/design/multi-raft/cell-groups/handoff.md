@@ -99,6 +99,23 @@ JavaScript and 592 Python cells.
    commitments in the new term for the extent case. The target preserved the
    full 128 KiB image and protected receipt bytes, refused a fresh client,
    reused one released settlement slot and refused the next ordinary receipt.
+   A separate managed materialized Quorum development run on RustFS used
+   three independent voter processes. The driver seeded nine receipts,
+   observed the full 128 KiB target and one committed child checkpoint from
+   a follower, killed voter 2 in term 3 and confirmed voter 0 in term 4.
+   Public reconciliation timed out after 60 seconds. The two survivor disks
+   retained the exact terminal child with one checkpoint and the unfinished
+   parent with two checkpoints. Both survivor logs retained the source claim
+   at term 4 index 20 and the target terminal repack at index 21. The source
+   settlement and confirmation placeholders were unused, and neither log
+   recorded a source settlement proposal or a later term. The recovery path
+   could report a stale cut during receipt settlement as a lost SQL pool.
+   A stale cut now retains the admitted producer for fresh reconciliation.
+   A closed SQL pool or storage engine triggers node-wide failure. The
+   independent rerun will check source settlement after this change. The
+   first run used native fixture `ac2928a0a` and verifier
+   `3f84e4f3`. It leaves independent S3, receipt-byte and WAL capture limits
+   open.
    A separate direct SDK test now exercises the WAL capture limit. It
    rewrites already allocated SQLite pages against a 32-page fixture
    limit, with a small command result and unchanged image size. A bundled
