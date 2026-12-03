@@ -22,6 +22,7 @@ axum.workspace = true
 cellar.workspace = true
 cellar-admin.workspace = true
 cellar-axum.workspace = true
+cellar-container.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 object_store = { workspace = true, features = ["aws"] }

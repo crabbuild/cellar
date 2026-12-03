@@ -3,6 +3,7 @@
 //! The application under test: one registered Raft class for the `sdk` path,
 //! a native fetch handler and an Axum router on the same public listener.
 use crate::configuration::{worker_options, Namespace, Target, PROBE, SCRIPT};
+use crate::container_port;
 use crate::kv;
 use crate::queue;
 use crate::sql::{self, Request};
@@ -13,6 +14,7 @@ use cellar::sdk::{
     consensus::*, Application, Cell, CellIdentity, Context, DeploymentGraph, HandlerFuture,
     Invocation, Output, RaftClass, Registry,
 };
+use cellar_container::controller::NativeContainerAdapter;
 use futures_util::TryStreamExt as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -82,7 +84,7 @@ fn digest(label: &str) -> [u8; 32] {
 
 /// The `sdk` path's class: each scripted operation is a JSON cell RPC,
 /// so its result is retained in the command receipt.
-fn probe(target: Target) -> Result<RaftClass> {
+fn probe(target: Target, adapter: Option<Arc<NativeContainerAdapter>>) -> Result<RaftClass> {
     let mut class = RaftClass::new(PROBE, 1, digest("schema"))?
         .initializer(digest("initializer"), |_, _| Ok(()))?;
     let operations: &[&str] = match target {
@@ -92,6 +94,11 @@ fn probe(target: Target) -> Result<RaftClass> {
     };
     for &operation in operations {
         class = class.json_cell_rpc(operation, digest(operation))?;
+    }
+    if let Some(adapter) = adapter {
+        class = class
+            .container_adapter(adapter)?
+            .json_cell_rpc(container_port::OPERATION, digest(container_port::OPERATION))?;
     }
     Ok(class)
 }
@@ -109,6 +116,12 @@ impl Cell for Probe {
             else {
                 anyhow::bail!("probe cells accept JSON cell RPC only")
             };
+            if method == container_port::OPERATION {
+                let result = container_port::execute(&context, &input).await?;
+                return Ok(Output::Rpc(RpcData::Json(
+                    json!({"ok": result}).to_string(),
+                )));
+            }
             if self.0 == Target::Kv {
                 let request: kv::Request = serde_json::from_str(&input)?;
                 anyhow::ensure!(
@@ -209,14 +222,20 @@ fn path(url: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn application(token: Arc<str>, target: Target) -> Result<Arc<dyn Application>> {
+pub fn application(
+    token: Arc<str>,
+    target: Target,
+    adapter: Option<Arc<NativeContainerAdapter>>,
+) -> Result<Arc<dyn Application>> {
     let bearer = token.clone();
     let native = Arc::new(
         Registry::new(move |context, invocation| {
             Box::pin(native_request(context, invocation, bearer.clone(), target))
         })
         .raft_primitives()?
-        .raft_cell(probe(target)?, move |_, _| Ok(Arc::new(Probe(target))))?,
+        .raft_cell(probe(target, adapter)?, move |_, _| {
+            Ok(Arc::new(Probe(target)))
+        })?,
     );
     let router = axum::Router::new()
         .fallback(axum_request)
