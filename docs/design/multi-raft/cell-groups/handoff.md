@@ -4,7 +4,41 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
-## Current CG-17 handoff through main `fe32495d9`
+## Current CG-17 handoff through main `ca24c2440`
+
+Main includes the forwarded SQL refusal fix (#287), V8 and CPython storage
+voter candidates (#288), target receipt and client reservation (#290), and
+public KV revision and expiry coverage (#291). Formal acceptance remains
+**0/32**. The reviewed inventory still schedules 592 JavaScript and 592 Python
+Raft cells.
+
+1. Finish exact invocation settlement. PRs
+   [#292](https://github.com/crabbuild/cellar/pull/292) and
+   [#296](https://github.com/crabbuild/cellar/pull/296) address the private
+   source proof limit and first-checkpoint due index. The retained fixture's
+   source proof was 1,295 bytes against a 1,024-byte public request limit. An
+   isolated SQLite control exhausted the previous due index at the page
+   limit. Twelve scoped receipt tests passed with the reserved index key.
+   General expiry, physically large results and independent owner loss under
+   combined count and byte pressure still need closure.
+2. Make public SQL and KV the shared physical test fixture. Extend the 48
+   Docker SQL `retry` cells into independent leader loss, minority refusal,
+   catch-up, replacement and retained restart on RustFS. Cover bookmarks,
+   sessions, TTL and large values through ordinary SDK, native and Axum entry
+   points. Reproduce startup and read failures within the existing deadlines.
+3. Exercise provider and guest ownership across process loss. The existing
+   port and interception tests cover hosted RF3. The next physical cut
+   separates voter, socket owner and provider controller. Review the proposed
+   volume contract against restore and retention evidence.
+   PR [#297](https://github.com/crabbuild/cellar/pull/297) adds a V8 storage
+   diagnostic to the Docker runner. Its 120 runner and coverage tests passed.
+   Docker execution, forwarded Queue and extent/S3 fault coverage, guest
+   lifecycle and the full 1,184-cell language schedule remain due.
+
+Use the same physical controls for the remaining public primitives. Preserve
+each family's independent result, effect, byte or expiry oracle. CG-15 owns
+combined fault and load qualification. CG-16 owns the public default switch.
+
 ## Reserved dependent-call dispatch checkpoint
 
 The local follow-up to #281 on main `34b210fbb` connects the
