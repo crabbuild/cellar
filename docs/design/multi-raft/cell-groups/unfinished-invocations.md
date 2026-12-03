@@ -530,10 +530,18 @@ separate capture limits on dirty pages.
 
 Independent owner loss still needs qualification with full receipt count,
 client count and physical bytes. Initial intent and destination admission
-and variable business results can need new pages. Authenticated pre-arm
-abort already proves a vacant sequence without a write. Armed retirement
-refuses vacancy and keeps the original identity unresolved. A focused test
-exercises both outcomes at concurrent receipt, client and byte ceilings.
+and variable business results can need new pages. A terminal named RPC
+commits its result and pending application changes in one transaction. At
+the image ceiling, a result that needs new pages rolls back the pending
+changes. Recovery seals the tentative target if no target checkpoint
+committed. After a checkpoint it can settle the original target as
+`Interrupted` and preserve the earlier committed changes. The capped
+storage test exercises both outcomes with a valid-size result.
+
+Authenticated pre-arm abort proves a vacant sequence without a write.
+Armed retirement refuses vacancy and keeps the original identity unresolved.
+A focused test exercises both outcomes at concurrent receipt, client and
+byte ceilings.
 The separate dirty-page capture limit still needs coverage.
 
 **Fault oracle.** Fill the target's receipt, client and physical byte budgets

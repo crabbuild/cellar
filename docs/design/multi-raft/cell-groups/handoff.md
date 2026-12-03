@@ -61,14 +61,18 @@ JavaScript and 592 Python cells.
    existing receipt allowance. An unrelated maintenance write must preserve
    the remaining placeholders or roll back. Capped controls exercised two
    interleaved intents, an unrelated binary result and a refused stale
-   transition. All 73 focused receipt, capacity and effect tests passed.
+   transition. All 74 focused receipt, capacity and effect tests passed.
    Cellar and its downstream admin crate passed metadata checks on `3520d2ebb`.
    Initial destination preparation and ordinary business results still
    need space. At full receipt, client and byte limits, a proved pre-arm
    abort observes vacancy without allocating a target row. Armed vacancy
    refuses and preserves the original obligation. Legacy retirement can
-   still prove an existing receipt or an expired floor. WAL capture ceilings
-   and independent owner-loss evidence remain due.
+   still prove an existing receipt or an expired floor. A full-image result
+   write rolls back pending changes. A target without a committed checkpoint
+   can be sealed. A target with a committed checkpoint returns the exact
+   `Interrupted` outcome and retains its committed changes. WAL capture
+   ceilings and independent owner-loss evidence remain due. Cellar and the admin
+   crate passed a metadata check on the retirement change at `233b61cdb`.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -98,8 +102,8 @@ JavaScript and 592 Python cells.
    clock step within 5,500 ms. It keeps separate before/after samples and
    checks each concurrent public read against its own original expiry. The
    original receipt replay and request deadlines still apply. Retained
-   timing shows serial peer confirmations consumed 2,051 ms. The corrected
-   fixture still needs both physical runs.
+   timing shows serial peer confirmations consumed 2,051 ms. Quorum and S3
+   reruns with the corrected fixture are queued behind the port campaign.
    Bookmarks, sessions, TTL and large values still need physical coverage.
    A retained real RustFS EventStream activation trace reached native work
    and captured the exact active catalog at index 5 before the caller
@@ -125,7 +129,7 @@ JavaScript and 592 Python cells.
    term change. The driver now stages only the voter executable for these
    probes. The voter and controller images share one Rust build and retain
    their independent image identities, committed source manifests and
-   executable checksums. All 154 focused port, coverage and runner tests
+   executable checksums. All 155 focused port, coverage and runner tests
    pass. Sixteen independent port diagnostics are queued for the serial
    Docker lab at `86fc7ebed`, starting with materialized Quorum. The driver
    now supports both image forms and durability minima, verifies the profile

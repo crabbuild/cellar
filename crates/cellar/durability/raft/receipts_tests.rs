@@ -2121,6 +2121,122 @@ fn admitted_binding_enters_and_seals_in_place_at_the_page_ceiling() -> anyhow::R
 }
 
 #[test]
+fn full_image_result_rolls_back_before_exact_binding_retirement() -> anyhow::Result<()> {
+    for step in [0, 1] {
+        let mut connection = Connection::open_in_memory()?;
+        connection.pragma_update(None, "page_size", 512)?;
+        install(&connection)?;
+        connection.execute_batch(
+            "CREATE TABLE business(value INTEGER NOT NULL); INSERT INTO business VALUES(10);",
+        )?;
+        let mut target = binding(1);
+        target.durability = Durability::S3;
+        let maintenance = request(1, 2000);
+        let limits = ExecutionLimits {
+            max_client_identities: 2,
+            max_retained_receipts: 3,
+            ..Default::default()
+        };
+        let tx = connection.transaction()?;
+        assert!(reserve_binding_sequence(
+            &tx,
+            &target,
+            SOURCE_CLAIM,
+            RESERVATION_DUE,
+            maintenance.id.client,
+            &limits,
+        )?);
+        record(&tx, &maintenance, vec![1])?;
+        if step == 1 {
+            tx.execute("UPDATE business SET value=11", [])?;
+            record_reserved_rpc_step(&tx, &target, SOURCE_CLAIM, &limits, RESERVATION_DUE)?;
+        }
+        tx.commit()?;
+        assert_eq!(client_count(&connection)?, limits.max_client_identities);
+        assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
+        assert_eq!(
+            connection.query_row("PRAGMA freelist_count", [], |row| row.get::<_, u64>(0))?,
+            0
+        );
+        let pages: u64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        connection.pragma_update(None, "max_page_count", pages)?;
+
+        let tx = connection.transaction()?;
+        tx.execute("UPDATE business SET value=12", [])?;
+        let result = vec![7; limits.max_result_bytes];
+        if step == 0 {
+            let error =
+                complete_reserved_rpc(&tx, &target, SOURCE_CLAIM, &limits, result).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<ExecutionError>(),
+                Some(ExecutionError::Refused(CommandFailure::StorageFull))
+            ));
+        } else {
+            let error = complete_rpc(&tx, &target, &limits, step, result).unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code),
+                Some(rusqlite::ErrorCode::DiskFull)
+            );
+        }
+        drop(tx);
+        assert!(connection.is_autocommit());
+        assert_eq!(client(&connection, target.id.client)?, Some((step, 0)));
+
+        let tx = connection.transaction()?;
+        assert!(settle_binding_reservation(
+            &tx,
+            &target,
+            SOURCE_CLAIM,
+            BindingReservationDecision::Armed,
+            &limits,
+            RESERVATION_DUE,
+        )?);
+        tx.commit()?;
+        let expected = if step == 0 {
+            assert!(matches!(
+                lookup_identity(&connection, &target, &limits),
+                Err(ExecutionError::Uncertain)
+            ));
+            BindingSettlementOutcome::Sealed
+        } else {
+            let receipt = lookup_identity(&connection, &target, &limits)?.unwrap();
+            assert!(receipt.result.is_empty());
+            assert_eq!(
+                receipt.interruption(),
+                Some(CommandFailure::Interrupted {
+                    command: target.id,
+                    checkpoints: step
+                })
+            );
+            BindingSettlementOutcome::Interrupted
+        };
+        assert_eq!(
+            observe_binding_settlement(
+                &connection,
+                &target,
+                SOURCE_CLAIM,
+                BindingReservationDecision::Armed,
+                &limits,
+                1,
+            )?,
+            Some(expected)
+        );
+        assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+        assert_eq!(
+            connection.query_row("SELECT value FROM business", [], |row| row.get::<_, u64>(0))?,
+            10 + step
+        );
+        assert_eq!(
+            connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))?,
+            pages
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn source_recovery_receipts_preserve_normal_lookup_and_prune_across_both_trees(
 ) -> anyhow::Result<()> {
     use crate::storage::raft_binding_recovery::{ClaimOutcome, ReceiptReference, CLAIM, CONFIRM};
