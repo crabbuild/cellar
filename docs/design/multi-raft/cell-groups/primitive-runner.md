@@ -657,6 +657,22 @@ The retained attempt manifest has SHA-256
 `2efd222f244838d2dca2ed1a1ec7f6ca4d2948f827368de13117b3a518127dda`.
 The runner now opens the mailbox for clock executions with three voters.
 
+The managed materialized/Quorum Docker SQL leader pilot at `bfb95113b`
+observed the dependent SQL commit, killed the owning container with exit 137
+and verified the original parent's typed `Interrupted` receipt with one
+checkpoint and one retained child effect. The second voter was disconnected
+for the minority check. Its object-store node lease expired, the process
+self-fenced, and the planned bridge reconnect failed because the process
+had exited. The run stopped before replacement and produced no cell evidence.
+The attempt manifest has SHA-256
+`230b253662ab6f052caec829a6d2fcf5a5fca706efcdee53bdebf4aeafade55f`.
+
+The case 14 driver now uses the documented second-voter kill and retained
+restart for minority admission and catch-up on both platforms. The same
+minority request and applied-position checks still gate advancement. A
+separate partition drill needs to isolate Raft traffic while retaining
+object-store lease access.
+
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);

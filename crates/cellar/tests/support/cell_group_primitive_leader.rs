@@ -331,14 +331,10 @@ pub(super) async fn run(
             .recover_child(deployment, probe_leader, faults)
             .await?;
     }
-    match plan.platform {
-        Platform::Docker => {
-            lab.action(Action::Disconnect, FOLLOWER as u64).await?;
-        }
-        Platform::Development => {
-            ensure!(lab.action(Action::Kill, FOLLOWER as u64).await?.exit_code == Some(killed));
-        }
-    }
+    // The Docker bridge also carries the node's object-store lease traffic.
+    // Kill the second voter explicitly so its retained recovery starts from
+    // a known stopped process, regardless of the minority request deadline.
+    ensure!(lab.action(Action::Kill, FOLLOWER as u64).await?.exit_code == Some(killed));
     phase(
         drivers,
         Phase::Minority { survivor: SURVIVOR },
@@ -351,14 +347,7 @@ pub(super) async fn run(
     // Wait for each boot to root before proceeding. Wait for full group
     // readiness only after both voters can reach the survivor.
     lab.action(Action::Start, REMOVED as u64).await?;
-    lab.action(
-        match plan.platform {
-            Platform::Docker => Action::Connect,
-            Platform::Development => Action::Start,
-        },
-        FOLLOWER as u64,
-    )
-    .await?;
+    lab.action(Action::Start, FOLLOWER as u64).await?;
     for cut in &successor_cuts {
         settled(deployment, INITIAL, &cut.namespace, |replicas, leader| {
             leader.history() == cut.history()
