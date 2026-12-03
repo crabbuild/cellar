@@ -4,13 +4,16 @@
 //! never-reused generation keys make concurrent publication/delayed DELETE safe.
 use super::{
     graph::{Graph, Key, Kind},
+    ownership::Protection,
     *,
 };
-use futures_util::TryStreamExt;
+use futures_util::{stream::BoxStream, TryStreamExt};
+use object_store::ObjectMeta;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CellGroupArchiveCollectionLimits {
-    /// Maximum complete inventory. Exceeding it refuses the pass before deletion.
+    /// Maximum objects processed in one scan turn. `collect` requires the
+    /// entire inventory to fit. A continued scan can span multiple turns.
     pub max_scan_objects: usize,
     pub max_delete_objects: usize,
 }
@@ -31,6 +34,30 @@ pub struct CellGroupArchiveCollectionReport {
     pub scanned_objects: usize,
     pub deleted_objects: usize,
     pub deleted_bytes: u64,
+}
+
+/// One admitted inventory of an exact registry. The opaque store listing and
+/// verified mark stay live between turns. Drop this value to abandon the scan
+/// and release admission. A new process restarts with a fresh inventory.
+#[must_use]
+pub struct CellGroupArchiveCollectionScan {
+    registry: CellGroupArchiveRegistry,
+    limits: CellGroupArchiveCollectionLimits,
+    prefix: Path,
+    objects: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    next_object: Option<ObjectMeta>,
+    protection: Protection,
+    marked: Graph,
+    candidates: Vec<(Key, u64)>,
+    report: CellGroupArchiveCollectionReport,
+    _retained: Arc<Permit>,
+}
+
+/// A bounded turn either returns the live inventory or completes the sweep.
+#[must_use]
+pub enum CellGroupArchiveCollectionProgress {
+    Pending(Box<CellGroupArchiveCollectionScan>),
+    Complete(CellGroupArchiveCollectionReport),
 }
 
 fn parse(path: &str, prefix: &Path, registry: [u8; 32]) -> Result<Key> {
@@ -94,6 +121,23 @@ impl CellGroupArchiveRegistry {
         tails: &CellGroupArchiveTailPool,
         limits: CellGroupArchiveCollectionLimits,
     ) -> Result<CellGroupArchiveCollectionReport> {
+        let scan = self.begin_collection(domain, owners, tails, limits).await?;
+        match scan.scan_next(domain).await? {
+            CellGroupArchiveCollectionProgress::Complete(report) => Ok(report),
+            CellGroupArchiveCollectionProgress::Pending(_) => Err(CellGroupArchiveError::Limit),
+        }
+    }
+
+    /// Start a continued inventory. The verified mark fixes the revision
+    /// watermark for the scan. New allocations have higher generations and
+    /// can inherit older keys only from roots protected by this mark.
+    pub async fn begin_collection(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        owners: &CellGroupArchiveUploadPool,
+        tails: &CellGroupArchiveTailPool,
+        limits: CellGroupArchiveCollectionLimits,
+    ) -> Result<Box<CellGroupArchiveCollectionScan>> {
         if !(1..=65_536).contains(&limits.max_scan_objects)
             || limits.max_delete_objects == 0
             || limits.max_delete_objects > limits.max_scan_objects
@@ -126,7 +170,7 @@ impl CellGroupArchiveRegistry {
                     }
                 }
                 marked.verify(&self.archive, tails.limits).await?;
-                let mut report = CellGroupArchiveCollectionReport {
+                let report = CellGroupArchiveCollectionReport {
                     revision: protection.revision,
                     protected_objects: marked.objects.len(),
                     ..Default::default()
@@ -137,56 +181,101 @@ impl CellGroupArchiveRegistry {
                     .child("registries")
                     .child(hex::encode(self.id()))
                     .child("generations");
-                let mut objects = self.archive.store.list(Some(&prefix));
-                let mut candidates = Vec::new();
-                self.archive
+                Ok(Box::new(CellGroupArchiveCollectionScan {
+                    registry: self.clone(),
+                    limits,
+                    objects: self.archive.store.list(Some(&prefix)),
+                    prefix,
+                    next_object: None,
+                    protection,
+                    marked,
+                    candidates: Vec::new(),
+                    report,
+                    _retained: retained,
+                }))
+            })
+            .await
+            .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+}
+
+impl CellGroupArchiveCollectionScan {
+    /// Advance the provider's listing by one bounded turn. No deletion occurs
+    /// until the listing ends. A listing error or cancellation discards the
+    /// continuation. If deletion has started, a fresh scan can reconcile it.
+    pub async fn scan_next(
+        mut self: Box<Self>,
+        domain: &impl CellGroupArchiveExecution,
+    ) -> Result<CellGroupArchiveCollectionProgress> {
+        domain
+            .run(async move {
+                let archive = &self.registry.archive;
+                let _io = archive.admit()?;
+                let exhausted = archive
                     .io(async {
-                        // The store does not guarantee listing order. Returning
-                        // success for a prefix can hide garbage behind live keys
-                        // on every pass.
-                        while let Some(object) = objects
-                            .try_next()
-                            .await
-                            .map_err(CellGroupArchiveError::Storage)?
-                        {
-                            if report.scanned_objects == limits.max_scan_objects {
-                                return Err(CellGroupArchiveError::Limit);
-                            }
-                            report.scanned_objects += 1;
-                            let key = parse(object.location.as_ref(), &prefix, self.id())?;
-                            if key.object.generation <= protection.revision
-                                && !protection
+                        for _ in 0..self.limits.max_scan_objects {
+                            let object = match self.next_object.take() {
+                                Some(object) => Some(object),
+                                None => self
+                                    .objects
+                                    .try_next()
+                                    .await
+                                    .map_err(CellGroupArchiveError::Storage)?,
+                            };
+                            let Some(object) = object else {
+                                return Ok(true);
+                            };
+                            let key =
+                                parse(object.location.as_ref(), &self.prefix, self.registry.id())?;
+                            self.report.scanned_objects = self
+                                .report
+                                .scanned_objects
+                                .checked_add(1)
+                                .ok_or(CellGroupArchiveError::Limit)?;
+                            if key.object.generation <= self.protection.revision
+                                && !self
+                                    .protection
                                     .pending_generations
                                     .contains(&key.object.generation)
-                                && !marked.objects.contains(&key)
-                                && candidates.len() < limits.max_delete_objects
+                                && !self.marked.objects.contains(&key)
+                                && self.candidates.len() < self.limits.max_delete_objects
                             {
-                                candidates.push((key, object.size));
+                                self.candidates.push((key, object.size));
                             }
                         }
-                        Ok(())
+                        // Keep the first object in the next window without
+                        // assuming that the provider lists keys in any order.
+                        self.next_object = self
+                            .objects
+                            .try_next()
+                            .await
+                            .map_err(CellGroupArchiveError::Storage)?;
+                        Ok(self.next_object.is_none())
                     })
                     .await?;
-                // New reservations can inherit only roots protected by this mark;
-                // their own generation is newer than its watermark. Released or
-                // aborted allocations cannot resurrect an unmarked old key.
-                for (key, bytes) in candidates {
-                    let path = self.archive.object_path(key.kind.name(), &key.object);
-                    self.archive
+                if !exhausted {
+                    return Ok(CellGroupArchiveCollectionProgress::Pending(self));
+                }
+                // Delete only after the listing ends. Deleting entries while
+                // the provider paginates could skip keys in later pages.
+                for (key, bytes) in self.candidates {
+                    let path = archive.object_path(key.kind.name(), &key.object);
+                    archive
                         .io(async {
-                            match self.archive.store.delete(&path).await {
+                            match archive.store.delete(&path).await {
                                 Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
                                 Err(error) => Err(CellGroupArchiveError::Storage(error)),
                             }
                         })
                         .await?;
-                    report.deleted_objects += 1;
-                    report.deleted_bytes = report
+                    self.report.deleted_objects += 1;
+                    self.report.deleted_bytes = self
+                        .report
                         .deleted_bytes
                         .checked_add(bytes)
                         .ok_or(CellGroupArchiveError::Limit)?;
                 }
-                Ok(report)
+                Ok(CellGroupArchiveCollectionProgress::Complete(self.report))
             })
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)?

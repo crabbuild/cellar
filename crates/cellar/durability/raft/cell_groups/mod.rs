@@ -22,7 +22,8 @@ pub(crate) use archive::ControllerExecution as ArchiveExecution;
 pub(crate) mod archive_compaction;
 pub use archive::{
     CellGroupArchive, CellGroupArchiveCheckpointReceiver, CellGroupArchiveCollectionLimits,
-    CellGroupArchiveCollectionReport, CellGroupArchiveCoverage, CellGroupArchiveCreation,
+    CellGroupArchiveCollectionProgress, CellGroupArchiveCollectionReport,
+    CellGroupArchiveCollectionScan, CellGroupArchiveCoverage, CellGroupArchiveCreation,
     CellGroupArchiveError, CellGroupArchiveExecution, CellGroupArchiveHold, CellGroupArchiveIntent,
     CellGroupArchiveLimits, CellGroupArchivePool, CellGroupArchiveReference,
     CellGroupArchiveRegistry, CellGroupArchiveStore, CellGroupArchiveTailLimits,

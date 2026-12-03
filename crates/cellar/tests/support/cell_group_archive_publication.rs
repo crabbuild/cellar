@@ -573,14 +573,36 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
         "an independent reader hold protects the old root"
     );
     s.registry.release(&s.archive_domain, &reader).await?;
-    s.collect().await?;
-    assert!(
-        s.remote.get(&first_root).await.is_ok(),
-        "pending child retains its exact parent"
-    );
+    let limits = CellGroupArchiveCollectionLimits {
+        max_scan_objects: 1,
+        max_delete_objects: 1,
+    };
+    let scan = s
+        .gc_registry
+        .begin_collection(&s.gc_domain, &s.gc_owners, &s.gc_tails, limits)
+        .await?;
+    let CellGroupArchiveCollectionProgress::Pending(mut scan) =
+        scan.scan_next(&s.gc_domain).await?
+    else {
+        anyhow::bail!("the archive inventory must span multiple turns");
+    };
+    assert!(s.remote.get(&first_root).await.is_ok());
     s.registry
         .abort(&s.archive_domain, &pending.ticket())
         .await?;
+    // Release the parent between turns. This inventory must still protect
+    // the entire cut captured by its original verified mark.
+    let pinned = loop {
+        match scan.scan_next(&s.gc_domain).await? {
+            CellGroupArchiveCollectionProgress::Pending(next) => scan = next,
+            CellGroupArchiveCollectionProgress::Complete(report) => break report,
+        }
+    };
+    assert!(pinned.scanned_objects > 1);
+    assert!(
+        s.remote.get(&first_root).await.is_ok(),
+        "the scan lost the pending child's parent from its captured mark"
+    );
     // All old bytes still exist, but the current head's complete checkpoint
     // no longer owns the old checkpoint index. A new publisher cannot resurrect
     // that arbitrary old reference, even after successful physical replay.
@@ -620,22 +642,29 @@ pub(super) async fn holds_and_pending_parents(rooted: bool) -> Result<()> {
     let deletes = s.remote.deletes.load(Ordering::Acquire);
     assert!(matches!(
         s.gc_registry
-            .collect(
-                &s.gc_domain,
-                &s.gc_owners,
-                &s.gc_tails,
-                CellGroupArchiveCollectionLimits {
-                    max_scan_objects: 1,
-                    max_delete_objects: 1,
-                },
-            )
+            .collect(&s.gc_domain, &s.gc_owners, &s.gc_tails, limits,)
             .await,
         Err(CellGroupArchiveError::Limit)
     ));
     assert_eq!(s.remote.deletes.load(Ordering::Acquire), deletes);
     assert!(s.remote.get(&first_root).await.is_ok());
-    let report = s.collect().await?;
-    assert!(report.deleted_objects > 0);
+    let mut scan = s
+        .gc_registry
+        .begin_collection(&s.gc_domain, &s.gc_owners, &s.gc_tails, limits)
+        .await?;
+    let reclaimed = loop {
+        match scan.scan_next(&s.gc_domain).await? {
+            CellGroupArchiveCollectionProgress::Pending(next) => {
+                assert_eq!(s.remote.deletes.load(Ordering::Acquire), deletes);
+                scan = next;
+            }
+            CellGroupArchiveCollectionProgress::Complete(report) => break report,
+        }
+    };
+    assert!(reclaimed.revision > pinned.revision);
+    assert!(reclaimed.scanned_objects > 1);
+    assert_eq!(reclaimed.deleted_objects, 1);
+    s.collect().await?;
     assert!(matches!(
         s.remote.get(&first_root).await,
         Err(object_store::Error::NotFound { .. })

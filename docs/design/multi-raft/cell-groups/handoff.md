@@ -1145,8 +1145,13 @@ and repeat both RustFS startup paths within their original deadlines.
    selected root. A focused object-store probe reproduced the incomplete
    success and verified that the revised pass refuses before deletion. An
    inventory exactly at the limit deleted the retired object and kept the
-   selected, pending and above-watermark generations. The public native and
-   RustFS protocol runs remain due.
+   selected, pending and above-watermark generations. Large archive inventories
+   can carry the same provider listing and verified root mark across bounded
+   turns. No turn deletes until the listing ends. A registry change between
+   turns cannot remove a root from that mark or make a generation above its
+   watermark collectible. A new scan can retire roots released during the
+   previous inventory. The retained-root fixture checks these boundaries with
+   one object per turn. The public native and RustFS protocol runs remain due.
    Filesystem collection now uses the persisted inode version and oldest
    truncate cutoff to give both orphan cleanup and discarded ranges a turn.
    The direct SQLite regression reproduced a stalled 64 KiB orphan on the
