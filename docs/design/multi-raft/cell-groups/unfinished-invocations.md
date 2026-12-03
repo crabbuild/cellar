@@ -288,6 +288,13 @@ reference with the settlement receipt. The final confirmation releases that
 receipt and clears the intent. These transitions share the original parent and
 child identities, including after the normal receipt retry horizon.
 
+Before retirement, a separate bounded read checks the source intent under a
+fresh quorum grant. It requires the same intent digest, busy lane and exact
+claim reference as the proven receipt. The original command receipt supplies
+the durability proof at the recorded minimum. Release the source read before
+dispatching retirement so a same-group target can acquire the same SQL credit.
+The read and retirement share the existing retirement deadline.
+
 The claim command binds the intent key and the digest of its immutable body
 and selected target. The source writer compares both with its current row
 before changing phase. The receipt's one-byte result proves whether the claim

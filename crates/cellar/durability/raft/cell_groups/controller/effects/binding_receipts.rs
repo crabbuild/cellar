@@ -3,11 +3,13 @@
 //! Recover a dependent call with the exact receipts of its source transitions.
 use super::{turn, Registration, Shared};
 use crate::raft::cell_groups::{
-    CellCommandResponse, CellEffectAuthority, CellExecutionAuthority, CellReceiptRequest,
-    CellRoutingLimits, CellSqlOptions,
+    CellCommandResponse, CellEffectAuthority, CellExecutionAuthority, CellReadConsistency,
+    CellReceiptRequest, CellRoutingLimits, CellSqlOptions,
 };
+use crate::raft::completion::RuntimeError;
 use crate::storage::raft_binding_recovery::{
     self as recovery, Confirmation, Pending, ReceiptReference, RecoveryReceipt, Settlement,
+    SourceDecision,
 };
 use cellar_logic::{
     cell_group::{CellHistory, GroupRoute},
@@ -17,6 +19,24 @@ use std::{sync::Arc, time::Duration};
 
 /// Created only from an actual command response or fresh receipt proof.
 struct Proven(Confirmation);
+
+pub(super) fn receipt_reference(
+    committed: &crate::raft::execution::CellCommittedReceipt,
+    candidate_lost: bool,
+) -> ReceiptReference {
+    let receipt = &committed.receipt;
+    ReceiptReference {
+        client: receipt.command().client.bytes(),
+        sequence: receipt.command().sequence(),
+        retry_until_ms: receipt.retry_until_ms(),
+        durability: if receipt.minimum_durability() == Durability::S3 {
+            2
+        } else {
+            1
+        },
+        candidate_lost,
+    }
+}
 
 async fn settled(
     shared: &Arc<Shared>,
@@ -39,17 +59,7 @@ async fn settled(
     {
         return Err(turn::Error::Invalid("settlement response proof"));
     }
-    let receipt = ReceiptReference {
-        client: local.receipt.command().client.bytes(),
-        sequence: local.receipt.command().sequence(),
-        retry_until_ms: local.receipt.retry_until_ms(),
-        durability: if local.receipt.minimum_durability() == Durability::S3 {
-            2
-        } else {
-            1
-        },
-        candidate_lost,
-    };
+    let receipt = receipt_reference(local, candidate_lost);
     let proven = Proven(Confirmation {
         key: pending.key,
         digest: pending.digest,
@@ -164,7 +174,7 @@ pub(super) async fn resume(
             cell,
             options,
             (route, authority),
-            claimed,
+            (claimed, receipt.clone()),
         )
         .await;
     }
@@ -192,19 +202,62 @@ pub(super) async fn retire_claim(
     cell: &CellHistory,
     options: CellSqlOptions,
     (route, authority): (GroupRoute, CellEffectAuthority),
-    pending: Pending,
+    (pending, proven_claim): (Pending, ReceiptReference),
 ) -> Result<(), turn::Error> {
     authority.check().map_err(turn::Error::Runtime)?;
+    let deadline = turn::clock(shared)?
+        .checked_add(registration.options.operation_timeout_ms)
+        .ok_or(turn::Error::Invalid("binding retirement deadline"))?;
+    let read = shared
+        .runtime
+        .read_authority(
+            route.history,
+            cell.clone(),
+            CellReadConsistency::Linearizable,
+            deadline,
+        )
+        .await
+        .map_err(turn::Error::Runtime)?;
+    if read.route() != &route || read.cell().version.history != *cell {
+        return Err(turn::Error::Runtime(RuntimeError::NotReady));
+    }
+    let sql = shared
+        .sql
+        .upgrade()
+        .ok_or(turn::Error::Runtime(RuntimeError::Closed))?;
+    let minimum = recovery::durability(proven_claim.durability)
+        .map_err(|_| turn::Error::Invalid("binding source decision policy"))?;
+    let selected = sql
+        .observe_binding_source(
+            options.clone(),
+            read,
+            (
+                pending.claim_request(),
+                SourceDecision::Claimed(proven_claim),
+            ),
+            minimum,
+        )
+        .await
+        .map_err(turn::Error::Execution)?;
+    // The proven command receipt supplies the claim's durability. A fresh
+    // read also requires that the same intent still refers to that claim.
+    if selected.result() != [1] {
+        return Err(turn::Error::Runtime(RuntimeError::NotReady));
+    }
+    // Release the source response credit before a same-group target uses it.
+    drop(selected);
+    authority.check().map_err(turn::Error::Runtime)?;
+    let remaining = deadline
+        .checked_sub(turn::clock(shared)?)
+        .filter(|ms| *ms != 0)
+        .ok_or(turn::Error::Runtime(RuntimeError::DeadlineExceeded))?;
     let host = registration
         .dispatcher
         .bindings
         .get()
         .ok_or(turn::Error::Invalid("binding recovery host"))?;
     let candidate_lost = host
-        .retire(
-            pending.clone(),
-            Duration::from_millis(registration.options.operation_timeout_ms),
-        )
+        .retire(pending.clone(), Duration::from_millis(remaining))
         .await
         .map_err(turn::Error::BindingRetirement)?;
     authority.check().map_err(turn::Error::Runtime)?;

@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::raft::cell_groups::{CellImagePin, CellReadAuthority};
+use crate::storage::raft_binding_recovery as binding;
 use cellar_logic::cell_group::CellVersion;
+use cellar_logic::consensus::{CommandFailure, Durability};
 use std::panic::AssertUnwindSafe;
 
 type VerificationCallback = Box<
@@ -33,6 +35,11 @@ enum Callback {
     BindingRetirement {
         request: crate::raft::execution::CommandRequest,
         source_claim: [u8; 32],
+    },
+    BindingSource {
+        request: binding::Claim,
+        expected: binding::SourceDecision,
+        minimum: Durability,
     },
     Verification(VerificationCallback),
     Registered {
@@ -289,6 +296,37 @@ impl CellGroupSqlPool {
         }
     }
 
+    /// Read the exact bound intent under a fresh quorum grant on the source.
+    /// The selected image remains attached to the result for proof checking.
+    pub(crate) async fn observe_binding_source(
+        &self,
+        options: CellSqlOptions,
+        authority: CellReadAuthority,
+        (request, expected): (binding::Claim, binding::SourceDecision),
+        minimum: Durability,
+    ) -> Result<CellSqlQueryResult, ExecutionError> {
+        if authority.barrier().is_none() {
+            return Err(ExecutionError::Invalid(
+                "binding source requires quorum read",
+            ));
+        }
+        match self
+            .query_callback(
+                options,
+                authority,
+                Callback::BindingSource {
+                    request,
+                    expected,
+                    minimum,
+                },
+            )
+            .await?
+        {
+            CellSqlOutcome::Queried(output) => Ok(output),
+            _ => Err(ExecutionError::Invalid("binding source reply")),
+        }
+    }
+
     /// Invoke the namespace's compiled query against the exact selected cell
     /// image and version witness. The existing query owner enforces the original
     /// deadline, cancellation, read-only SQL, output budget and joined cleanup.
@@ -461,6 +499,11 @@ impl CellGroupSqlPool {
                 request,
                 source_claim,
             } => (request.operation.len() + source_claim.len(), 1),
+            Callback::BindingSource { .. } => (
+                binding::MAX_METADATA
+                    + std::mem::size_of::<(binding::Claim, binding::SourceDecision)>(),
+                1,
+            ),
         };
         let bytes = self.inner.admission.reserve_read(
             authority.route().history,
@@ -647,6 +690,38 @@ pub(super) fn run(
             Ok(Output::Query(
                 state.map_or_else(Vec::new, |state| vec![state as u8]),
             ))
+        }
+        Callback::BindingSource {
+            request,
+            expected,
+            minimum,
+        } => {
+            let barrier = query
+                .authority
+                .barrier()
+                .ok_or(ExecutionError::Invalid("binding source barrier"))?;
+            let state = binding::observe_source_decision(
+                database.connection(),
+                &observation.version.history,
+                binding::Origin {
+                    group: query.authority.route().history,
+                    term: barrier.term.get(),
+                },
+                crate::asyncrt::wall_ms().max(0) as u64,
+                minimum,
+                &request,
+            )
+            .map_err(|error| {
+                error.downcast_ref::<CommandFailure>().cloned().map_or_else(
+                    || crate::raft::execution::storage(error),
+                    ExecutionError::Refused,
+                )
+            })?;
+            Ok(Output::Query(if state == Some(expected) {
+                vec![1]
+            } else {
+                Vec::new()
+            }))
         }
         Callback::Registered {
             class,
