@@ -274,8 +274,8 @@ pub struct Outcome {
     pub result_sha256: String,
     pub state_sha256: String,
     pub error_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoints: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<std::num::NonZeroU64>,
 }
 
 impl Outcome {
@@ -295,14 +295,10 @@ impl Outcome {
         }
     }
 
-    pub fn interrupted(checkpoints: u64, result: &[u8], state: &[u8]) -> Result<Self> {
-        ensure!(
-            checkpoints != 0,
-            "an interruption requires a committed checkpoint"
-        );
-        let mut outcome = Self::new(OutcomeKind::Interrupted, result, state, Some("Interrupted"));
+    pub fn interrupted(checkpoints: std::num::NonZeroU64, state: &[u8]) -> Self {
+        let mut outcome = Self::new(OutcomeKind::Interrupted, b"", state, Some("Interrupted"));
         outcome.checkpoints = Some(checkpoints);
-        Ok(outcome)
+        outcome
     }
 }
 
@@ -328,11 +324,40 @@ struct Payload {
     restored: Artifact,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct MembershipCut {
+    pub history: String,
+    pub responder: String,
+    pub voters: Vec<String>,
+    pub term: u64,
+    pub index: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Replacement {
+    pub initial: MembershipCut,
+    pub joined: MembershipCut,
+    pub retained: MembershipCut,
+}
+
 #[derive(Debug, Serialize)]
 struct Group {
     history: String,
     voters: Vec<String>,
     cells: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement: Option<Replacement>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(super) struct ClockCut {
+    pub offset_before_ms: i64,
+    pub offset_after_ms: i64,
+    pub wall_before_ms: i64,
+    pub wall_after_ms: i64,
+    pub mono_before_ms: u64,
+    pub mono_after_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -340,6 +365,8 @@ struct Event {
     sequence: u64,
     kind: String,
     subjects: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock: Option<ClockCut>,
 }
 
 #[derive(Serialize)]
@@ -588,12 +615,34 @@ impl Evidence {
             history: history.to_owned(),
             voters: voters.iter().map(|voter| (*voter).to_owned()).collect(),
             cells,
+            replacement: None,
         });
+        Ok(())
+    }
+
+    /// Attach the three quorum membership observations to their group history.
+    pub(super) fn replacement(&mut self, proof: &Replacement) -> Result<()> {
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|group| group.history == proof.initial.history)
+            .context("replacement without an observed group")?;
+        ensure!(group.replacement.is_none(), "duplicate group replacement");
+        group.replacement = Some(proof.clone());
         Ok(())
     }
 
     /// Append one fault the run actually caused or observed, in order.
     pub fn event(&mut self, kind: &str, subjects: &[&str]) -> Result<()> {
+        self.event_with_clock(kind, subjects, None)
+    }
+
+    pub(super) fn event_with_clock(
+        &mut self,
+        kind: &str,
+        subjects: &[&str],
+        clock: Option<ClockCut>,
+    ) -> Result<()> {
         ensure!(!subjects.is_empty(), "fault event without subjects");
         self.events.push(Event {
             sequence: self.events.len() as u64 + 1,
@@ -602,6 +651,7 @@ impl Evidence {
                 .iter()
                 .map(|subject| (*subject).to_owned())
                 .collect(),
+            clock,
         });
         Ok(())
     }

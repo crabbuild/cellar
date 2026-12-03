@@ -18,6 +18,8 @@ struct Checkpoint {
     intents: u64,
     reserved: bool,
     minimum: u8,
+    deadline: u64,
+    last_child_deadline: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -98,10 +100,16 @@ impl Files {
         }
         let first = 1u64.to_be_bytes();
         let receipt = db.query_row(
-            "SELECT count(*),min(minimum_durability) FROM __sys_raft_receipts
+            "SELECT count(*),min(minimum_durability),min(rpc_due_at) FROM __sys_raft_receipts
              WHERE operation='__sys_raft_native_work' AND rpc_step=?1",
             [first.as_slice()],
-            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Option<u8>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, Option<u8>>(1)?,
+                    r.get::<_, Option<u64>>(2)?,
+                ))
+            },
         )?;
         if receipt.0 == 0 {
             return Ok(None);
@@ -111,16 +119,16 @@ impl Files {
             [],
             |r| r.get(0),
         )?;
-        let intents = if has_intents {
+        let (intents, last_child_deadline) = if has_intents {
             db.query_row(
-                "SELECT count(*) FROM __sys_raft_binding_intents i JOIN __sys_raft_receipts r
+                "SELECT count(*), max(i.next_at) FROM __sys_raft_binding_intents i JOIN __sys_raft_receipts r
              ON i.parent_client=r.client_id AND i.parent_sequence=r.sequence
              WHERE r.operation='__sys_raft_native_work' AND r.rpc_step=?1 AND i.phase=0",
                 [first.as_slice()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?
         } else {
-            0
+            (0, None)
         };
         let reserved = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_outbox_lanes WHERE dispatch_generation=1 AND attempts=1 AND retry_at_ms>0)",
@@ -131,6 +139,8 @@ impl Files {
             intents,
             reserved,
             minimum: receipt.1.context("work receipt minimum")?,
+            deadline: receipt.2.context("checkpoint invocation deadline")?,
+            last_child_deadline,
         }))
     }
 }
@@ -280,8 +290,8 @@ pub fn qualify_observer() -> Result<()> {
         INSERT INTO __sys_outbox_lanes VALUES(0,0,0);
         CREATE TABLE __sys_raft_native_work(reason,claimed);
         INSERT INTO __sys_raft_native_work VALUES('outbox',1);
-        CREATE TABLE __sys_raft_receipts(operation,rpc_step,minimum_durability);
-        INSERT INTO __sys_raft_receipts VALUES('__sys_raft_native_work',x'0000000000000001',0);",
+        CREATE TABLE __sys_raft_receipts(operation,rpc_step,minimum_durability,rpc_due_at);
+        INSERT INTO __sys_raft_receipts VALUES('__sys_raft_native_work',x'0000000000000001',0,500);",
     )?;
     drop(db);
     let bytes = DirectFileSystem.read(&fixture)?;
@@ -309,7 +319,11 @@ pub fn qualify_observer() -> Result<()> {
         .as_ref()
         .map_err(|error| anyhow::anyhow!(error.clone()))?;
     ensure!(
-        checkpoint.intents == 0 && !checkpoint.reserved && checkpoint.minimum == 0,
+        checkpoint.intents == 0
+            && !checkpoint.reserved
+            && checkpoint.minimum == 0
+            && checkpoint.deadline == 500
+            && checkpoint.last_child_deadline.is_none(),
         "observer did not inspect its completed image: {checkpoint:?}"
     );
     Ok(())
@@ -472,6 +486,7 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                 let options =
                     CommandOptions::new(CommandId::new(ClientId::new([228; 16])?, 1)?, retry);
                 let emit = cell.contract("Emit")?;
+                let started = u64::try_from(cellar::asyncrt::wall_ms())?;
                 let emitted = admitted(&cell, &emit, b"[]", &options).await;
                 if let Err(error) = emitted {
                     ensure!(
@@ -501,6 +516,11 @@ pub async fn qualify(real_rustfs: bool) -> Result<()> {
                             && checkpoint.reserved
                             && checkpoint.minimum == u8::from(minimum == Durability::S3),
                         "first outbox proof split claim from intent: {checkpoint:?}"
+                    );
+                    ensure!(
+                        checkpoint.last_child_deadline.is_some_and(|child|
+                            (started..=checkpoint.deadline).contains(&child)),
+                        "first outbox proof did not bind the original invocation deadline: {checkpoint:?}"
                     );
                 }
                 if minimum == Durability::S3 {

@@ -12,6 +12,15 @@ pub(crate) use public::{
 };
 use std::collections::BTreeMap;
 
+const FILE_CHUNK: usize = 64 * 1024;
+
+fn sparse_bytes(tail: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![7; FILE_CHUNK];
+    bytes.resize(2 * FILE_CHUNK, 0);
+    bytes.extend_from_slice(tail);
+    bytes
+}
+
 pub(in super::super) struct ReceiptWorkload {
     pub(in super::super) class: Arc<RaftClass>,
     calls: Arc<AtomicUsize>,
@@ -54,12 +63,37 @@ impl ReceiptWorkload {
                         fs.read_file("/value")? == previous.repeat(4096),
                         "recovered filesystem bytes differ from business state"
                     );
+                    let expected = sparse_bytes(&previous);
+                    ensure!(
+                        fs.read_file("/sparse")? == expected,
+                        "recovered image changed the rewritten extent or sparse hole"
+                    );
+                    let allocated = fs.statvfs()?.allocated_bytes;
+                    ensure!(
+                        fs.collect_garbage()? > 0,
+                        "recovered image lost pending chunk GC"
+                    );
+                    ensure!(
+                        fs.statvfs()?.allocated_bytes + FILE_CHUNK as u64 <= allocated
+                            && fs.read_file("/sparse")? == expected,
+                        "chunk GC lost live bytes or retained a discarded chunk"
+                    );
                 }
                 let bytes = result.repeat(4096);
                 fs.write_file("/staged", &bytes)?;
                 fs.rename("/staged", "/value")?;
+                fs.write_file("/staged-sparse", &vec![7; 3 * FILE_CHUNK])?;
+                let file = fs.open(
+                    "/staged-sparse",
+                    cellar::sdk::filesystem::OpenOptions::read_write(),
+                )?;
+                file.ftruncate(FILE_CHUNK as u64)?;
+                ensure!(file.pwrite(&result, (2 * FILE_CHUNK) as u64)? == result.len());
+                file.close()?;
+                fs.rename("/staged-sparse", "/sparse")?;
                 storage.put_json("filesystem-seed", &serde_json::json!(result))?;
                 ensure!(fs.read_file("/value")? == bytes);
+                ensure!(fs.read_file("/sparse")? == sparse_bytes(&result));
             }
             Ok(result)
         })?);
@@ -98,122 +132,11 @@ impl ReceiptWorkload {
             .run(async { cellar::asyncrt::wall_ms().max(0) as u64 })
             .await?;
         for (name, sequence) in [("alpha", 1), ("alpha", 2), ("alpha", 3), ("beta", 1)] {
-            let cell = history(cluster.birth.route(), name)?;
-            let authority = cluster.voters[0]
-                .owner
-                .as_ref()
-                .context("source owner")?
-                .execution_authority(&cell)?;
-            let voter = &cluster.voters[0];
-            let services = ReadServices {
-                now_unix_millis: Arc::new(|| 10),
-                fill_random: Arc::new(|bytes| bytes.fill(17)),
-            };
-            let images = match &voter.extents {
-                Some(images) => CellGroupApplyImages::Extents {
-                    images: images.clone(),
-                    services,
-                    limits: Default::default(),
-                    cache_directory: cluster._root.path().join("node-1/source-query-cache"),
-                    cache_pool: ScratchPool::new(ScratchLimits {
-                        max_bytes: 2 * EXTENT_BYTES,
-                        max_files: 2,
-                    })?,
-                    cache: CacheLimits {
-                        max_cached_bytes: EXTENT_BYTES,
-                        max_cached_extents: 1,
-                    },
-                },
-                None => CellGroupApplyImages::Materialized {
-                    images: voter.images.clone(),
-                    services,
-                },
-            };
-            let mut options = sql_options(
-                images,
-                cluster
-                    ._root
-                    .path()
-                    .join(format!("node-1/source-sql-{name}")),
-                self.class.schema_digest(),
-            )?;
-            match &mut options {
-                CellSqlOptions::Materialized(o) => o.limits.max_retained_receipts = 2,
-                CellSqlOptions::Extents(o) => o.limits.max_retained_receipts = 2,
-            }
-            let input = vec![sequence as u8];
-            let mut request = self.request(sequence, &input)?;
-            request.durability = if name == "alpha" && sequence >= 2 {
-                Durability::S3
-            } else {
-                Durability::Quorum
-            };
-            if name == "alpha" && sequence == 1 {
-                request.retry_until_ms = self.now - 1000;
-            }
-            let attempt = CommandAttempt {
-                request: CommandRequest {
-                    id: request.id,
-                    operation: "Add".into(),
-                    contract_digest: [85; 32],
-                    request_digest: command_request_digest(&input),
-                    durability: request.durability,
-                    retry_until_ms: request.retry_until_ms,
-                },
-                proposal: ProposalId::new([100 + self.calls.load(Ordering::Acquire) as u8; 16])?,
-                preview: ImageId::new([100 + self.calls.load(Ordering::Acquire) as u8; 16])?,
-                inputs: CommandInputs {
-                    now_unix_millis: if sequence <= 2 && name == "alpha" {
-                        self.now - 2000
-                    } else {
-                        self.now
-                    },
-                    random: [17; 32],
-                },
-            };
-            let class = self.class.clone();
-            let (executor, prepared) = cluster
-                .domain
-                .blocking(move || -> Result<_> {
-                    let mut executor =
-                        open_private(options, authority).context("open source command image")?;
-                    let CellStageOutcome::Prepared(prepared) = executor
-                        .stage_registered(attempt, &class, &input, true)
-                        .with_context(|| format!("stage source receipt sequence={sequence}"))?
-                    else {
-                        anyhow::bail!("source command must execute once")
-                    };
-                    executor.mark_submitted(prepared.proposal())?;
-                    Ok((executor, prepared))
-                })?
-                .await??;
-            let CellSubmissionOutcome::Accepted(accepted) = cluster.voters[0]
-                .owner
-                .as_mut()
-                .context("source owner")?
-                .submit(prepared)?
-            else {
-                anyhow::bail!("source command refused")
-            };
-            cluster.drive(false).await?;
-            let authority = cluster.voters[0]
-                .owner
-                .as_ref()
-                .context("source owner")?
-                .execution_authority(&cell)?;
-            assert!(authority.cell().last_mutation.index >= accepted.position.index);
-            let receipt = cluster
-                .domain
-                .blocking(move || -> Result<_> {
-                    let mut executor = executor;
-                    let receipt = executor.finish(authority)?;
-                    executor.close()?;
-                    Ok(receipt)
-                })?
-                .await??;
-            self.results
-                .insert((name.into(), sequence), receipt.receipt.result().to_vec());
-            self.old.insert(name.into(), receipt.observation());
+            let (result, observation) = self
+                .apply_source(cluster, name, sequence, vec![sequence as u8])
+                .await?;
+            self.results.insert((name.into(), sequence), result);
+            self.old.insert(name.into(), observation);
             expected.insert(
                 name.into(),
                 image_bytes(
@@ -230,6 +153,157 @@ impl ReceiptWorkload {
         }
         assert_eq!(self.calls.load(Ordering::Acquire), 4);
         Ok(())
+    }
+
+    async fn apply_source(
+        &self,
+        cluster: &mut Cluster,
+        name: &str,
+        sequence: u64,
+        input: Vec<u8>,
+    ) -> Result<(Vec<u8>, CellVersionObservation)> {
+        let cell = history(cluster.birth.route(), name)?;
+        let authority = cluster.voters[0]
+            .owner
+            .as_ref()
+            .context("source owner")?
+            .execution_authority(&cell)?;
+        let voter = &cluster.voters[0];
+        let services = ReadServices {
+            now_unix_millis: Arc::new(|| 10),
+            fill_random: Arc::new(|bytes| bytes.fill(17)),
+        };
+        let images = match &voter.extents {
+            Some(images) => CellGroupApplyImages::Extents {
+                images: images.clone(),
+                services,
+                limits: Default::default(),
+                cache_directory: cluster._root.path().join("node-1/source-query-cache"),
+                cache_pool: ScratchPool::new(ScratchLimits {
+                    max_bytes: 2 * EXTENT_BYTES,
+                    max_files: 2,
+                })?,
+                cache: CacheLimits {
+                    max_cached_bytes: EXTENT_BYTES,
+                    max_cached_extents: 1,
+                },
+            },
+            None => CellGroupApplyImages::Materialized {
+                images: voter.images.clone(),
+                services,
+            },
+        };
+        let mut options = sql_options(
+            images,
+            cluster
+                ._root
+                .path()
+                .join(format!("node-1/source-sql-{name}")),
+            self.class.schema_digest(),
+        )?;
+        match &mut options {
+            CellSqlOptions::Materialized(o) => o.limits.max_retained_receipts = 2,
+            CellSqlOptions::Extents(o) => o.limits.max_retained_receipts = 2,
+        }
+        let mut request = self.request(sequence, &input)?;
+        request.durability = if name == "alpha" && sequence >= 2 {
+            Durability::S3
+        } else {
+            Durability::Quorum
+        };
+        if name == "alpha" && sequence == 1 {
+            request.retry_until_ms = self.now - 1000;
+        }
+        let attempt = CommandAttempt {
+            request: CommandRequest {
+                id: request.id,
+                operation: "Add".into(),
+                contract_digest: [85; 32],
+                request_digest: command_request_digest(&input),
+                durability: request.durability,
+                retry_until_ms: request.retry_until_ms,
+            },
+            proposal: ProposalId::new([100 + self.calls.load(Ordering::Acquire) as u8; 16])?,
+            preview: ImageId::new([100 + self.calls.load(Ordering::Acquire) as u8; 16])?,
+            inputs: CommandInputs {
+                now_unix_millis: if sequence <= 2 && name == "alpha" {
+                    self.now - 2000
+                } else {
+                    self.now
+                },
+                random: [17; 32],
+            },
+        };
+        let class = self.class.clone();
+        let (executor, prepared) = cluster
+            .domain
+            .blocking(move || -> Result<_> {
+                let mut executor =
+                    open_private(options, authority).context("open source command image")?;
+                let CellStageOutcome::Prepared(prepared) = executor
+                    .stage_registered(attempt, &class, &input, true)
+                    .with_context(|| format!("stage source receipt sequence={sequence}"))?
+                else {
+                    anyhow::bail!("source command must execute once")
+                };
+                executor.mark_submitted(prepared.proposal())?;
+                Ok((executor, prepared))
+            })?
+            .await??;
+        let CellSubmissionOutcome::Accepted(accepted) = cluster.voters[0]
+            .owner
+            .as_mut()
+            .context("source owner")?
+            .submit(prepared)?
+        else {
+            anyhow::bail!("source command refused")
+        };
+        cluster.drive(false).await?;
+        let authority = cluster.voters[0]
+            .owner
+            .as_ref()
+            .context("source owner")?
+            .execution_authority(&cell)?;
+        assert!(authority.cell().last_mutation.index >= accepted.position.index);
+        let receipt = cluster
+            .domain
+            .blocking(move || -> Result<_> {
+                let mut executor = executor;
+                let receipt = executor.finish(authority)?;
+                executor.close()?;
+                Ok(receipt)
+            })?
+            .await??;
+        Ok((receipt.receipt.result().to_vec(), receipt.observation()))
+    }
+
+    pub(in super::super) fn has_filesystem(&self) -> bool {
+        self.filesystem
+    }
+
+    pub(in super::super) async fn overwrite_after_archive(
+        &self,
+        cluster: &mut Cluster,
+    ) -> Result<(Vec<u8>, LogIndex)> {
+        // Use different bytes for the source's sequence four. Recovery into a
+        // fresh incarnation must use the selected older image and receipts.
+        let (result, observed) = self.apply_source(cluster, "alpha", 4, vec![0xb7]).await?;
+        ensure!(
+            result.ends_with(&[0xb7])
+                && result != self.results[&("alpha".into(), 3)]
+                && observed.version.history == self.old["alpha"].version.history
+                && observed.version.sequence > self.old["alpha"].version.sequence,
+            "the source did not replace the archived filesystem version"
+        );
+        let manifest = cluster.voters[0]
+            .owner
+            .as_ref()
+            .context("source owner")?
+            .manifest();
+        Ok((
+            image_bytes(cluster, manifest, "alpha").await?,
+            observed.witness.position.index,
+        ))
     }
 }
 
@@ -718,9 +792,10 @@ fn serving_phase<'a>(
                     .observation()
             );
         }
+        let source_calls = 4 + usize::from(w.has_filesystem());
         assert_eq!(
             w.calls.load(Ordering::Acquire),
-            if ordinal == 0 { 4 } else { 5 }
+            source_calls + usize::from(ordinal != 0)
         );
         let floor = serving
             .command(s, quorum, w, "alpha", 1, &[1])
@@ -797,7 +872,7 @@ fn serving_phase<'a>(
                 2
             );
         }
-        assert_eq!(w.calls.load(Ordering::Acquire), 5);
+        assert_eq!(w.calls.load(Ordering::Acquire), source_calls + 1);
         serving.close().await
     })
 }

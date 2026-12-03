@@ -273,6 +273,7 @@
         "command",
         "journal",
         "observations",
+        "journal",
         "ledger"
       ],
       "properties": {
@@ -319,10 +320,10 @@
         "command": {
           "$ref": "#/$defs/command"
         },
-        "journal": {
+        "observations": {
           "$ref": "#/$defs/artifact"
         },
-        "observations": {
+        "journal": {
           "$ref": "#/$defs/artifact"
         },
         "ledger": {

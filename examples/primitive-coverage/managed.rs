@@ -1,11 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Fleet-managed namespaces. `provision` declares both namespaces and the three
-//! nodes. One voter serves the fleet operator API, through which the runner's
+//! Fleet-managed namespaces. `provision` declares both namespaces and the
+//! configured nodes. One voter serves the fleet operator API, through which the runner's
 //! compiled CLI admits each node's capacity and creates each namespace's first
 //! group. Every voter then starts both first groups and grants its peers their
 //! namespace origins.
-use crate::configuration::{id, limits, Admin, Config, FLEET, PROVISIONING, STARTUP, TIMEOUT};
+use crate::configuration::{
+    id, limits, Admin, Config, FLEET, INITIAL_VOTERS, PROVISIONING, STARTUP, TIMEOUT,
+};
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
     consensus::*, fleet_operations::*, Application, ExecutionDomain, NativeRaftCells,
@@ -33,10 +35,11 @@ fn namespaces(
     application: &dyn Application,
 ) -> Result<Vec<RaftNamespaceRegistration>> {
     config
+        .target
         .namespaces()
-        .into_iter()
-        .map(|namespace| {
-            let class = application.resolve_raft_class(namespace.class())?;
+        .iter()
+        .map(|&namespace| {
+            let class = namespace.definition(application)?;
             Ok(RaftNamespaceRegistration {
                 namespace: fleet
                     .bind_namespace(config.namespace(namespace.id()?, class.schema_digest())?)?,
@@ -53,7 +56,8 @@ fn physical_host() -> Result<IncarnationId> {
     Ok(IncarnationId::new(digest[..16].try_into()?)?)
 }
 
-/// Declare the fleet, both namespaces and all allocated nodes before startup.
+/// Declare the fleet, both namespaces and the configured nodes. Runs once, before
+/// any voter starts.
 pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
@@ -64,8 +68,8 @@ pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Re
                 .await?;
             let adapter = Catalog::new(config.store()?, config.catalog())?;
             let mut declarations = Vec::new();
-            for (index, namespace) in (0u8..).zip(config.namespaces()) {
-                let class = application.resolve_raft_class(namespace.class())?;
+            for (index, &namespace) in (0u8..).zip(config.target.namespaces()) {
+                let class = namespace.definition(application.as_ref())?;
                 let revision = fleet.read(TIMEOUT).await?.revision();
                 declarations.push(
                     fleet
@@ -118,6 +122,13 @@ pub async fn prepare(
     let declarations = namespaces(&config, &fleet, native.application.as_ref())?;
     let mut peer = config.peer(config.slot)?;
     peer.label = native.node;
+    // A retained restart keeps its registered node and disk, and publishes a
+    // fresh process generation. Discovery fences the previous boot.
+    let generation = cellar::machine::random_process_generation();
+    let generation = generation
+        .get(..32)
+        .context("16-byte Raft process generation")?;
+    peer.process = ProcessGeneration::new(id(generation)?)?;
     let snapshot = fleet.read(TIMEOUT).await?;
     let authorization = fleet
         .authorize_host(&snapshot, peer.node, TIMEOUT)
@@ -128,7 +139,7 @@ pub async fn prepare(
         data: tokio::net::TcpListener::bind(peer.data_address).await?,
         query: tokio::net::TcpListener::bind(peer.query_address).await?,
     };
-    let shared = limits(config.binding);
+    let shared = limits(config.target);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         peer.node,
@@ -288,7 +299,10 @@ pub async fn operator(
         Permission::FleetCapacity,
         Permission::FleetTopology,
     ];
-    let router = cellar_admin::router(Console {
+    let token = config.token()?;
+    let replacements =
+        crate::replacement::router(config, token.clone(), domain, service, declarations).await?;
+    let admin = cellar_admin::router(Console {
         domain: domain.clone(),
         fleets: BTreeMap::from([(
             FLEET.to_owned(),
@@ -304,62 +318,125 @@ pub async fn operator(
         )]),
         principals: vec![Principal::new(
             config.principal().into(),
-            &config.token()?,
+            &token,
             BTreeMap::from([(FLEET.to_owned(), grants)]),
         )?],
         audit: AuditStore::open(&admin.state.join("audit.sqlite"))?,
         assets: admin.state.join("assets"),
         origins: vec![],
     })?;
-    if config.voters.len() > crate::configuration::INITIAL_VOTERS {
-        return Ok(
-            router.merge(crate::replacement::router(config, domain, service, declarations).await?)
-        );
+    let router = admin.merge(replacements);
+    if config.voters.len() > INITIAL_VOTERS {
+        return Ok(router.merge(
+            crate::replacement_diagnostic::router(config, domain, service, declarations).await?,
+        ));
     }
     Ok(router)
 }
 
-/// Wait for the operator to create both first groups, start them on this
-/// voter, then grant each peer its explicit namespace origins after observing
-/// that peer's current boot.
+/// Start the first groups on the initial voters. Every host grants its
+/// configured peers explicit namespace origins after observing their boots.
 pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCells) -> Result<()> {
-    if config.standby() {
-        // The operator grants membership only after this empty boot has rooted.
-        return Ok(());
+    // The standby roots a host boot without starting an initial replica.
+    // Joining either group requires its own fleet membership authorization.
+    if !config.is_standby() {
+        start_first_groups(config, service).await?;
     }
+    // Origin grants are host policy, independent of group membership. The
+    // standby must install them on each boot so the surviving voters can
+    // forward ordinary binding calls if it becomes their new leader.
     let cluster = crate::configuration::cluster()?;
-    let deadline = Instant::now() + PROVISIONING;
-    for namespace in config.namespaces() {
-        // One startup call waits at most a minute for the operator's first
-        // group; until it exists the call refuses at its deadline.
-        let started = loop {
-            match service
-                .start_managed_namespace_first_group(cluster, namespace.id()?, STARTUP)
-                .await
-            {
-                Err(CellGroupStartupError::Refused(CellGroupControllerError::Runtime(
-                    RuntimeError::DeadlineExceeded,
-                ))) if Instant::now() < deadline => continue,
-                started => {
-                    break started
-                        .with_context(|| format!("start the {} first group", namespace.name()))?
-                }
-            }
-        };
-        ensure!(
-            started == namespace.group()?,
-            "managed namespace {} started another group",
-            namespace.name()
-        );
-    }
     let revision = config.fleet(domain)?.read(TIMEOUT).await?.revision();
-    for peer in (0..crate::configuration::INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
+    for peer in (0..INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
         let node = config.node(peer)?;
         inspect(service, node, revision).await?;
-        for namespace in config.namespaces() {
+        for &namespace in config.target.namespaces() {
             service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
             service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
         }
     }
     Ok(())
+}
+
+async fn start_first_groups(config: &Config, service: &RaftCells) -> Result<()> {
+    let deadline = Instant::now() + PROVISIONING;
+    for &namespace in config.target.namespaces() {
+        let history = namespace.group()?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "startup expired before {} first group",
+                namespace.name()
+            );
+            match service
+                .start_managed_first_group(history, remaining.min(STARTUP))
+                .await
+            {
+                Ok(()) => break,
+                Err(error) if retry_group_start(&error) && Instant::now() < deadline => {
+                    // Reattach only the same catalog-authorized history after
+                    // an unconfirmed result. The API revalidates its birth,
+                    // local attachment and fresh quorum on every attempt.
+                    let pause = std::time::Duration::from_millis(25);
+                    tokio::time::sleep(
+                        pause.min(deadline.saturating_duration_since(Instant::now())),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("start the {} first group", namespace.name()))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn retry_group_start(error: &CellGroupStartupError) -> bool {
+    match error {
+        CellGroupStartupError::Refused(cause) | CellGroupStartupError::Unconfirmed(cause) => {
+            match cause {
+                CellGroupControllerError::Runtime(
+                    RuntimeError::DeadlineExceeded | RuntimeError::Overloaded,
+                ) => true,
+                CellGroupControllerError::Catalog(cause) => match cause.as_ref() {
+                    CatalogError::Unconfirmed => true,
+                    CatalogError::FleetAuthority(cause) => matches!(
+                        cause.as_ref(),
+                        FleetCatalogError::Unconfirmed | FleetCatalogError::Overloaded
+                    ),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_history_retry_is_limited_to_transient_startup_outcomes() {
+        let catalog = |error| CellGroupControllerError::Catalog(Arc::new(error));
+        let fleet = |error| catalog(CatalogError::FleetAuthority(Box::new(error)));
+        assert!(retry_group_start(&CellGroupStartupError::Refused(
+            RuntimeError::DeadlineExceeded.into()
+        )));
+        assert!(retry_group_start(&CellGroupStartupError::Unconfirmed(
+            fleet(FleetCatalogError::Unconfirmed)
+        )));
+        assert!(!retry_group_start(&CellGroupStartupError::Unconfirmed(
+            catalog(CatalogError::Fenced)
+        )));
+        assert!(!retry_group_start(&CellGroupStartupError::Unconfirmed(
+            fleet(FleetCatalogError::Conflict)
+        )));
+        assert!(!retry_group_start(&CellGroupStartupError::Unconfirmed(
+            RuntimeError::GroupQuarantined.into()
+        )));
+    }
 }

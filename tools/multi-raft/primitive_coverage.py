@@ -37,6 +37,8 @@ DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
 FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
             "filesystem", "payload", "http-rpc", "websocket", "container", "other"}
 STATEFUL_FAMILIES = FAMILIES - {"http-rpc", "websocket", "other"}
+CLOCK_ENTRIES = {"kv-binding", "queue", "workflow", "alarms-cron"}
+CLOCK_DIRECTIONS = {"clock-forward", "clock-backward"}
 FEATURES = ("native", "native-no-default", "python", "javascript", "mixed")
 AXES = {"image": ["materialized", "extents"], "namespace": ["managed", "unmanaged"],
         "minimum": ["quorum", "s3"], "occupancy": [1, 2]}
@@ -52,13 +54,16 @@ SCENARIOS = {
                  {"old-writers-fenced", "voter-disk-erased", "fresh-incarnation", "fresh-quorum", "old-token-refused"}),
     "shutdown": ("primitives_cancellation_capacity_and_joined_shutdown",
                  {"request-cancelled", "capacity-refused", "owner-revoked", "joined-close", "obligations-resumed"}),
+    "clock": ("primitives_clock_discontinuities_and_timer_generations",
+              {"clock-forward", "clock-backward", "clock-leader-changed",
+               "process-suspended", "process-resumed", "timer-recovered"}),
 }
 EPHEMERAL_SCENARIOS = ("retry", "leader", "movement", "shutdown")
 FORWARDED_SCENARIOS = ("retry", "leader", "shutdown")
 LANGUAGE_SCENARIOS = {
-    "cell-storage": tuple(SCENARIOS),
-    "alarms-cron": tuple(SCENARIOS),
-    "filesystem": tuple(SCENARIOS),
+    "cell-storage": tuple(name for name in SCENARIOS if name != "clock"),
+    "alarms-cron": tuple(name for name in SCENARIOS if name != "clock"),
+    "filesystem": tuple(name for name in SCENARIOS if name != "clock"),
     "websocket": EPHEMERAL_SCENARIOS,
     "sql-binding": FORWARDED_SCENARIOS,
     "kv-binding": FORWARDED_SCENARIOS,
@@ -364,6 +369,8 @@ def cells(inventory):
                 EPHEMERAL_SCENARIOS if state == "ephemeral" else ("retry",))
         else:
             scenarios = LANGUAGE_SCENARIOS[entry["native_entry"]]
+        if entry["id"] not in CLOCK_ENTRIES:
+            scenarios = tuple(scenario for scenario in scenarios if scenario != "clock")
         for scenario, image, namespace, minimum, occupancy, path in itertools.product(
                 scenarios, AXES["image"], AXES["namespace"], AXES["minimum"], AXES["occupancy"], entry["paths"]):
             config = {"backend": "cell-group-raft", "feature": feature, "image": image, "namespace": namespace,
@@ -435,6 +442,51 @@ def exact_test(output, case, expected):
                 "Primitive test output lacks matching configuration and artifact provenance")
 
 
+def check_replacement(group, processes, replacements, restarts):
+    proof = group["replacement"]
+    fields(proof, "initial joined retained", "group replacement")
+    for cut in proof.values():
+        fields(cut, "history responder voters term index revision", "quorum membership cut")
+        voters = unique(array(cut["voters"], 3, "membership voters"), "membership voter")
+        require(cut["history"] == group["history"] and len(voters) == 3 and voters <= processes
+                and text(cut["responder"]) and cut["responder"] in voters
+                and all(type(cut[field]) is int and cut[field] > 0 for field in ("term", "index", "revision")),
+                "Invalid quorum membership cut")
+    initial, joined, retained = (proof[phase] for phase in ("initial", "joined", "retained"))
+    original = set(initial["voters"])
+    current = set(joined["voters"])
+    require(original == set(group["voters"]) and len(original - current) == len(current - original) == 1,
+            "Replacement must preserve two original voters in each group")
+    removed, = original - current
+    joining, = current - original
+    require((removed, joining) in replacements and joined["responder"] == joining
+            and joined["term"] >= initial["term"] and joined["index"] > initial["index"]
+            and joined["revision"] > initial["revision"], "Joined voter lacks an advanced membership cut")
+    require(restarts.get(joining, 0) > replacements[(removed, joining)]
+            and retained["responder"] == joining and set(retained["voters"]) == current
+            and retained["term"] >= joined["term"] and retained["index"] >= joined["index"]
+            and retained["revision"] == joined["revision"], "Retained voter lacks its joined membership cut")
+    return removed, joining
+
+
+def check_clock_cut(event, voters):
+    cut = event["clock"]
+    fields(cut, "offset_before_ms offset_after_ms wall_before_ms wall_after_ms mono_before_ms mono_after_ms",
+           "voter clock cut")
+    require(all(type(number) is int for number in cut.values())
+            and all(abs(cut[field]) <= 86_400_000 for field in ("offset_before_ms", "offset_after_ms"))
+            and cut["wall_before_ms"] > 0 and cut["wall_after_ms"] > 0
+            and 0 <= cut["mono_before_ms"] <= cut["mono_after_ms"]
+            and len(event["subjects"]) == 1 and event["subjects"][0] in voters,
+            "Invalid voter clock sample or process")
+    offset = cut["offset_after_ms"] - cut["offset_before_ms"]
+    elapsed = cut["mono_after_ms"] - cut["mono_before_ms"]
+    wall_delta = cut["wall_after_ms"] - cut["wall_before_ms"]
+    require(abs(offset) >= 50 and (offset > 0) == (event["kind"] == "clock-forward")
+            and abs(wall_delta - elapsed - offset) <= 30,
+            "Clock samples do not prove the requested jump relative to monotonic time")
+
+
 def check_observations(observation, config, binaries, revision, case, faults, development=False):
     fields(observation, "format platform source_revision case configuration binaries groups processes events",
            "physical observations")
@@ -461,8 +513,10 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     unique([process["disk"] for process in processes], "voter disk")
     unique([process["cgroup"] for process in processes], "voter cgroup")
     histories, source_voters = [], set()
+    has_replacement = "voter-replaced" in faults
     for group in groups:
-        fields(group, "history voters cells", "replicated group")
+        fields(group, "history voters cells replacement" if has_replacement else "history voters cells",
+               "replicated group")
         require(text(group["history"]) and type(group["cells"]) is int and group["cells"] == config["occupancy"]
                 and len(unique(array(group["voters"], 3, "group voters"), "group voter")) == 3
                 and set(group["voters"]) <= voters, "Invalid RF3 group/occupancy proof")
@@ -471,22 +525,55 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     unique(histories, "group history")
     events = observation["events"]
     require(isinstance(events, list) and len(events) <= 16384, "Invalid observed fault schedule")
-    seen, erased, fenced = set(), set(), set()
+    seen, erased, fenced, lost_replies = set(), set(), set(), set()
+    replacements, restarts = {}, {}
+    suspended = set()
     leader_faults = []
     previous = 0
     for event in events:
-        fields(event, "sequence kind subjects", "fault event")
+        is_clock = isinstance(event, dict) and isinstance(event.get("kind"), str) and event["kind"] in CLOCK_DIRECTIONS
+        fields(event, "sequence kind subjects clock" if is_clock else "sequence kind subjects", "fault event")
         require(type(event["sequence"]) is int and event["sequence"] > previous
                 and matches(event["kind"], ID), "Invalid or unordered fault event")
         previous = event["sequence"]
         subjects = unique(array(event["subjects"], 1024, "fault subjects"), "fault subject")
         require(all(text(subject) for subject in subjects), "Empty fault subject")
+        if is_clock:
+            check_clock_cut(event, voters)
         if event["kind"] in ("leader-killed", "voter-disk-erased", "old-writers-fenced"):
             require(subjects <= voters, "Fault targets an unobserved voter process")
+        if event["kind"] == "voter-replaced":
+            require(len(subjects) == 2 and subjects <= voters,
+                    "Replacement must name the removed voter and joining process")
+            removed, joining = event["subjects"]
+            require(any(removed in group["voters"] and joining not in group["voters"] for group in groups),
+                    "Replacement must remove an initial voter and add a new member of its group")
+            pair = (removed, joining)
+            require(pair not in replacements, "Repeated replacement fault")
+            replacements[pair] = event["sequence"]
+        if event["kind"] == "retained-restart":
+            require(subjects and subjects <= voters, "Retained restart must name an observed voter process")
+            for process in subjects:
+                restarts[process] = event["sequence"]
+        if event["kind"] == "process-suspended":
+            require(subjects and subjects <= voters and subjects.isdisjoint(suspended),
+                    "Suspension must name a running observed voter")
+            suspended.update(subjects)
+        if event["kind"] == "process-resumed":
+            require(subjects and subjects <= suspended,
+                    "Resume must name a preceding suspension of the same voter")
+            suspended.difference_update(subjects)
         if event["kind"] == "voter-disk-erased":
             erased |= subjects
         if event["kind"] == "old-writers-fenced":
             fenced |= subjects
+        if event["kind"] == "commit-reply-lost":
+            require(subjects, "Lost reply has no operation identity")
+            lost_replies.update(subjects)
+        if event["kind"] == "same-id-reconciled":
+            require(subjects and subjects <= lost_replies,
+                    "Reconciliation must name a preceding lost reply for the same identity")
+            lost_replies.difference_update(subjects)
         if event["kind"] in LEADER_FAULT_ORDER:
             leader_faults.append(event["kind"])
         if event["kind"] == "voter-replaced":
@@ -494,6 +581,12 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             replacement_standby(subjects, source_voters)
         seen.add(event["kind"])
     require(faults <= seen, f"Missing physical fault observations: {sorted(faults - seen)}")
+    require(not suspended, "Observed process suspension has no matching resume")
+    if has_replacement:
+        witnessed = {check_replacement(group, voters, replacements, restarts) for group in groups}
+        require(witnessed == set(replacements), "Replacement fault lacks matching group membership cuts")
+    if "same-id-reconciled" in faults:
+        require(not lost_replies, "Lost reply identities are still unreconciled")
     if set(LEADER_FAULT_ORDER) <= faults:
         require(tuple(leader_faults) == LEADER_FAULT_ORDER, "Physical leader faults ran in the wrong order")
     if "voter-disk-erased" in faults:
@@ -516,23 +609,15 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
         identities.add(row["identity"])
         expected = row["expected"]
         interrupted = isinstance(expected, dict) and expected.get("outcome") == "interrupted"
-        outcome_fields = "outcome result_sha256 state_sha256 error_code"
-        fields(expected, outcome_fields + (" checkpoints" if interrupted else ""), "expected state")
+        names = "outcome result_sha256 state_sha256 error_code"
+        fields(expected, f"{names} checkpoints" if interrupted else names, "expected state")
         require(expected["outcome"] in ("committed", "observed", "refused", "unresolved", "interrupted")
                 and matches(expected["result_sha256"], SHA) and matches(expected["state_sha256"], SHA)
                 and (expected["error_code"] is None or text(expected["error_code"]))
                 and row["observed"] == expected, "State/result or unresolved outcome mismatch")
         # Python equates True and 1. Check the observed checkpoint count's type
         # as well as its equality with the independently expected count.
-        if interrupted:
-            require(config["backend"] == "cell-group-raft" and scenario != "retry",
-                    "Interrupted cannot qualify this backend or the retry scenario")
-            require(expected["error_code"] == "Interrupted"
-                    and type(expected["checkpoints"]) is int and 0 < expected["checkpoints"] < 2**64
-                    and type(row["observed"]["checkpoints"]) is int,
-                    "Interrupted must name a nonzero committed checkpoint count")
-        else:
-            require(expected["error_code"] != "Interrupted", "Interrupted must record its partial commit")
+        require(interrupted or expected["error_code"] != "Interrupted", "Interrupted must record its partial commit")
         require(expected["outcome"] != "unresolved" or scenario not in ("retry", "leader"),
                 "The scenario must settle the operation under its original identity")
         require(expected["outcome"] != "refused" or text(expected["error_code"]), "Missing typed primitive refusal")
@@ -541,10 +626,19 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
                     "Documented primitive refusal changed")
         require(type(row["duplicate_commits"]) is int and row["duplicate_commits"] == 0,
                 "Duplicate committed primitive mutation")
-        if expected["outcome"] == "committed":
+        if interrupted:
+            require(scenario == "leader" and config["backend"] == "cell-group-raft"
+                    and entry["state"] == "replicated",
+                    "Interruption is allowed only in a replicated Raft leader scenario")
+            require(expected["error_code"] == "Interrupted"
+                    and type(expected["checkpoints"]) is int and 0 < expected["checkpoints"] < 2**64
+                    and type(row["observed"]["checkpoints"]) is int
+                    and expected["result_sha256"] == sha(b""),
+                    "Interruption must carry proven checkpoints and no final result")
+        elif expected["outcome"] == "committed":
             committed += 1
-        if expected["outcome"] == "committed" or interrupted:
-            allowed = ({"quorum", "s3"} if config["minimum"] == "quorum" else {config["minimum"]})
+        if expected["outcome"] in ("committed", "interrupted"):
+            allowed = {"quorum", "s3"} if config["minimum"] == "quorum" else {config["minimum"]}
             require(text(row["proof"]) and row["proof"] in allowed,
                     "Primitive outcome lacks the required durability proof")
         else:
@@ -560,6 +654,121 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
         fields(payload, "expected_sha256 restored", "payload reconciliation")
         artifacts.path(payload["restored"], allow_empty=True)
         require(payload["restored"]["sha256"] == payload["expected_sha256"], "Restored payload bytes differ")
+
+
+def check_held_sql_child(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["path"]) != ("sql-binding", "leader", "sdk"):
+        return
+    interrupted = [row for row in ledger["records"] if row["expected"]["outcome"] == "interrupted"]
+    require(len(interrupted) == 1, "SQL leader scenario needs one interrupted parent")
+    parent = interrupted[0]
+    require(parent["symbol"] == "cellar::sdk::sql::PreparedStatement::run"
+            and parent["expected"]["checkpoints"] == 1
+            and parent["expected"]["state_sha256"] == sha(b"1"),
+            "Interrupted parent must retain its checkpoint and one dependent SQL commit")
+    required = ["dependent-commit-observed", "leader-killed", "parent-interrupted"]
+    events = [event for event in observations["events"] if event["kind"] in required]
+    require([event["kind"] for event in events] == required
+            and events[0]["subjects"] == events[2]["subjects"] == [parent["identity"]],
+            "SQL owner loss must fall between the child's commit and the same parent interruption")
+
+
+def check_kv_operator_replacement(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["path"]) != ("kv-operator-revisions", "leader", "admin"):
+        return
+    expected = ["kv-edit-reply-lost", "leader-killed", "retained-restart", "kv-revision-recovered"]
+    events = [event for event in observations["events"] if event["kind"] in expected]
+    require([event["kind"] for event in events] == expected, "Missing or unordered KV operator replacement evidence")
+    revision = events[0]["subjects"]
+    require(len(revision) == 1 and re.fullmatch(r"cg1:[0-9a-f]{64}:[1-9][0-9]*", revision[0])
+            and revision == events[-1]["subjects"],
+            "KV operator replacement must recover the original qualified revision")
+    records = [row for row in ledger["records"] if row["identity"] == revision[0]]
+    require(len(records) == 1 and records[0]["symbol"] == "cellar::sdk::kv::EditExpiration"
+            and records[0]["expected"]["outcome"] == "committed",
+            "Retained KV revision lacks a committed edit in its original ledger")
+
+
+def check_queue_groups(observations, entry, scenario, config):
+    if entry["id"] != "queue" or scenario not in {"retry", "clock"} or config["backend"] != "cell-group-raft":
+        return
+    groups = [group["history"].split("/") for group in observations["groups"]]
+    require(len(groups) == 3 and all(len(group) == 3 and all(group) for group in groups)
+            and {group[0] for group in groups} == {"probe", "queue", "dlq"}
+            and len({group[1] for group in groups}) == 3,
+            "Queue coverage needs separate probe, source and dead-letter histories")
+
+
+def check_queue_owner_loss(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["backend"]) != ("queue", "retry", "cell-group-raft"):
+        return
+    kinds = {"queue-crash-lease", "leader-killed", "queue-crash-recovered",
+             "queue-crash-successor", "retained-restart"}
+    sdk = config["path"] == "sdk"
+    events = [event for event in observations["events"] if event["kind"] in kinds]
+    expected = ["leader-killed", "queue-crash-successor", "retained-restart"]
+    if sdk:
+        expected = ["queue-crash-lease"] * 2 + expected[:1] + ["queue-crash-recovered"] * 2 + expected[1:]
+    require([event["kind"] for event in events] == expected and all(len(event["subjects"]) == 1 for event in events),
+            "Missing or unordered Queue owner loss evidence")
+    subjects = {}
+    for event in events:
+        subjects.setdefault(event["kind"], []).extend(event["subjects"])
+    queue = next(group for group in observations["groups"] if group["history"].startswith("queue/"))
+    owner, = subjects["leader-killed"]
+    successor, = subjects["queue-crash-successor"]
+    require(owner != successor and {owner, successor} <= set(queue["voters"])
+            and subjects["retained-restart"] == [owner],
+            "Queue recovery must name a distinct successor and restart the original owner")
+    if not sdk:
+        return
+    original = subjects["queue-crash-lease"]
+    require(len(set(original)) == 2 and subjects["queue-crash-recovered"] == original,
+            "Queue recovery lost, duplicated or substituted an original batch member")
+    for message, action, result in zip(original, ("ack", "retry"), ("acknowledged", "dead-lettered")):
+        symbol = f"cellar::sdk::queue::Message::{action}"
+        state = (f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}').encode()
+        records = [row for row in ledger["records"] if row["identity"] == f"crash-batch/{message}/{symbol}"]
+        require(len(records) == 1 and records[0]["symbol"] == symbol
+                and records[0]["observed"]["outcome"] == "observed"
+                and records[0]["observed"]["state_sha256"] == sha(state),
+                "Queue batch member lacks its successor settlement")
+
+def check_queue_clock(ledger, observations, entry, scenario, config):
+    if (entry["id"], scenario, config["backend"]) != ("queue", "clock", "cell-group-raft"):
+        return
+    kinds = {"queue-delayed-delivered", "clock-leader-changed", "timer-recovered"}
+    sdk = config["path"] == "sdk"
+    if sdk:
+        kinds |= {"queue-lease-observed", "queue-lease-recovered"}
+    events = [event for event in observations["events"] if event["kind"] in kinds]
+    expected = ["clock-leader-changed", "queue-delayed-delivered", "timer-recovered"]
+    if sdk:
+        expected.insert(0, "queue-lease-observed")
+        expected.insert(-1, "queue-lease-recovered")
+    require([event["kind"] for event in events] == expected, "Missing or unordered Queue timer evidence")
+    subjects = {event["kind"]: event["subjects"] for event in events}
+    leaders = subjects["clock-leader-changed"]
+    queue = next(group for group in observations["groups"] if group["history"].startswith("queue/"))
+    require(len(leaders) == 2 and len(set(leaders)) == 2 and set(leaders) <= set(queue["voters"])
+            and subjects["timer-recovered"] == leaders[1:],
+            "Queue timers must recover under the successor of the original source group")
+
+    def bind(event, prefix, symbol, state):
+        ids = subjects[event]
+        require(len(ids) == 1, "Queue timer event needs one message ID")
+        rows = [row for row in ledger["records"] if row["identity"] == f"{prefix}/{ids[0]}/{symbol}"]
+        require(len(rows) == 1 and rows[0]["symbol"] == symbol
+                and rows[0]["expected"]["outcome"] == "observed"
+                and rows[0]["expected"]["state_sha256"] == sha(state),
+                "Queue timer event lacks the matching message outcome")
+
+    bind("queue-delayed-delivered", "clock-delay", "cellar::sdk::queue::Producer::send", b"1")
+    if sdk:
+        require(subjects["queue-lease-observed"] == subjects["queue-lease-recovered"],
+                "Queue recovery changed the original lease message ID")
+        bind("queue-lease-recovered", "clock-lease", "cellar::sdk::queue::Event::ack_all",
+             b'{"attempts":2,"generation":2,"stale_refused":true}')
 
 
 def verify_report(root, report_item, contract_bytes, cases, revision, source_inputs, test_sha256):
@@ -627,6 +836,11 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_observations(observations, config, selected, revision, case, faults)
         check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
+        check_held_sql_child(ledger, observations, entry, scenario, config)
+        check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+        check_queue_groups(observations, entry, scenario, config)
+        check_queue_owner_loss(ledger, observations, entry, scenario, config)
+        check_queue_clock(ledger, observations, entry, scenario, config)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
 
@@ -635,16 +849,19 @@ RUN_CONTEXT = ("format platform cell entry scenario case source_revision configu
 
 # The runner streams `docker events --format '{{json .}}'` for its execution.
 # Each physical fault an observation records needs these Docker actions, after
-# those of the fault before it. A subject that names an observed voter must
-# match one alternative ("all"), or at least one such subject must ("any").
+# those of the fault before it. Each subject must match one alternative.
 SIGKILL = {"9", "KILL", "SIGKILL"}
 JOURNAL_RULES = {
-    "leader-killed": ("all", ((("container", "kill", "signal", SIGKILL), ("container", "die", "exitCode", {"137"})),)),
-    "quorum-refused": ("all", ((("container", "die", None, None),), (("network", "disconnect", None, None),))),
-    "follower-caught-up": ("all", ((("container", "start", None, None),), (("network", "connect", None, None),))),
-    "retained-restart": ("all", ((("container", "start", None, None),),)),
-    "old-writers-fenced": ("all", ((("container", "destroy", None, None),),)),
-    "joined-close": ("all", ((("container", "die", "exitCode", {"0"}),),)),
+    "leader-killed": ((("container", "kill", "signal", SIGKILL),
+                       ("container", "die", "exitCode", {"137"})),),
+    "quorum-refused": ((("container", "die", None, None),), (("network", "disconnect", None, None),)),
+    "follower-caught-up": ((("container", "start", None, None),), (("network", "connect", None, None),)),
+    "retained-restart": ((("container", "die", None, None), ("container", "start", None, None)),),
+    "voter-replaced": ((("container", "start", None, None),),),
+    "process-suspended": ((("container", "pause", None, None),),),
+    "process-resumed": ((("container", "unpause", None, None),),),
+    "old-writers-fenced": ((("container", "destroy", None, None),),),
+    "joined-close": ((("container", "die", "exitCode", {"0"}),),),
 }
 # The execution's RustFS container carries this role label.
 ROLE_LABEL = "io.cellar.primitive.role"
@@ -668,6 +885,7 @@ def read_journal(data):
         # Network events name the container in their attributes.
         subject = attributes.get("container") if event["Type"] == "network" else actor.get("ID")
         entries.append((event["Type"], event["Action"], subject, attributes))
+    require(entries, "Empty Docker event journal")
     return entries
 
 
@@ -702,9 +920,20 @@ def check_journal(entries, observation):
                   and attrs.get(ROLE_LABEL) == "voter" and matches(attrs.get(EXECUTION_LABEL), ID)}
     require(len(executions) <= 1, "Docker journal mixes voter executions")
     network = next((f"cprim-{execution}" for execution in executions), None)
-    cursor = 0
+    cursor = clock_cursor = 0
     for event in observation["events"]:
         kind = event["kind"]
+        if kind in CLOCK_DIRECTIONS:
+            subject, = event["subjects"]
+            before = str(event["clock"]["offset_before_ms"])
+            after = str(event["clock"]["offset_after_ms"])
+            end = next((index + 1 for index in range(clock_cursor, len(entries))
+                        if entries[index][:3] == ("runner-clock", "offset", subject)
+                        and entries[index][3].get("before") == before
+                        and entries[index][3].get("after") == after), None)
+            require(end is not None, f"Runner journal lacks {kind} offset readback for the selected voter")
+            clock_cursor = end
+            continue
         if kind in RUSTFS_RULES:
             end = journal_match(entries, cursor, (("container", RUSTFS_RULES[kind], None, None),))
             require(end is not None, f"Docker journal lacks {kind} after the preceding fault")
@@ -720,15 +949,15 @@ def check_journal(entries, observation):
             continue
         if kind not in JOURNAL_RULES:
             continue
-        quantifier, alternatives = JOURNAL_RULES[kind]
+        alternatives = JOURNAL_RULES[kind]
         ends = []
-        for subject in (subject for subject in event["subjects"] if subject in voters):
+        subjects = event["subjects"]
+        for subject in (subject for subject in subjects if subject in voters):
             matched = [end for steps in alternatives
                        if (end := journal_match(entries, cursor, steps, subject, network)) is not None]
-            require(matched or quantifier == "any",
+            require(matched,
                     f"Docker journal lacks {kind} for voter {subject[:12]} after the preceding fault")
-            if matched:
-                ends.append(min(matched))
+            ends.append(min(matched))
         require(ends, f"Docker journal lacks {kind} for any observed voter")
         cursor = max(ends)
 
@@ -776,6 +1005,11 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     if journal_path is not None:
         check_journal(read_journal(Path(journal_path).read_bytes()), observations)
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
+    check_held_sql_child(ledger, observations, entry, scenario, config)
+    check_kv_operator_replacement(ledger, observations, entry, scenario, config)
+    check_queue_groups(observations, entry, scenario, config)
+    check_queue_owner_loss(ledger, observations, entry, scenario, config)
+    check_queue_clock(ledger, observations, entry, scenario, config)
     markers, _ = evidence_markers(Path(output_path).read_text())
     require(markers.get(context["cell"]) == {
         "cell": context["cell"], "source_revision": revision, "configuration": config,

@@ -67,5 +67,21 @@ Consult source and existing integration tests before adopting an unfamiliar
 binding. API availability does not imply a global transaction, exactly-once
 external effect, tenant sandbox or automatic production resource envelope.
 
+In Quorum mode, keep the command ID and input after an ambiguous cell command
+failure. A resend waits for the required durability before it can return
+`CommandFailure::Interrupted { command, checkpoints }`. The checkpoint
+transactions remain committed and the invocation has ended. A receipt lookup
+can expose the same outcome through `CellReceiptResponse::interruption()`,
+along with its selected version and achieved durability. See the
+[invocation recovery contract](design/multi-raft/cell-groups/unfinished-invocations.md#contract).
+
+A stateless Quorum KV handler can resolve an enrolled binding with
+`Namespace::raft_history` and write inline text with
+`Namespace::put_text_with_identity`. Keep the original history, client,
+sequence, text, options and Unix-millisecond retry horizon for a resend.
+Replaying the retained receipt keeps the original revision and expiry.
+Different input at the same retained sequence returns `CommandConflict`.
+A different target incarnation returns `WrongIncarnation`.
+
 Next: [SDK lifetimes](05-sdk-and-lifetimes.md), [configuration](11-configuration.md),
 [integrations](09-integrations.md).

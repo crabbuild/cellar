@@ -3,25 +3,24 @@
 # Primitive coverage application
 
 This is the representative application for CG-17 primitive coverage. It is an
-ordinary compiled daemon: one `Host` registration, the public SDK, and two
-cell-group Raft namespaces on three voters. The
+ordinary compiled daemon: one `Host` registration, the public SDK, and cell-group Raft namespaces on three voters. The
 [primitive runner](../../docs/design/multi-raft/cell-groups/primitive-runner.md)
-starts it as every voter of an execution, and the
-`native_cell_groups_primitives` test drives it. The application supports SQL
-retry evidence and a focused public KV diagnostic.
+starts it as every voter of an execution. The application serves SQL, KV and
+Queue. The `native_cell_groups_primitives` cases drive those binding paths.
 
 ## What it serves
 
-Each voter hosts two namespaces, each with one all-range RF3 group:
+Each namespace has one all-range RF3 group. A Queue deployment includes
+separate source and dead-letter namespaces.
 
 - **`Probe`**, a registered Raft class. Each of its JSON cell RPC operations
-  calls the selected binding, and its result is retained in the command receipt.
-- **The runtime's selected service class**. SQL binds `primitive/d0` and
-  `primitive/d1` as `DB0` and `DB1`. KV binds `primitive/k0` and `primitive/k1`
-  as `CACHE0` and `CACHE1`.
+  calls the selected binding and retains its result in the command receipt.
+- **The selected binding class** serves either the SQL databases
+  `primitive/d0` and `primitive/d1` (`DB0` and `DB1`) or the KV namespaces
+  `primitive/k0` and `primitive/k1` (`KV0` and `KV1`).
 
-Every public path calls the same scripted operations in
-[`sql.rs`](sql.rs), with its own tables in the shared database:
+Every SQL path calls the same scripted operations, with its own tables in
+the shared database. [SQL handler](sql.rs)
 
 | Path | Route | Identity |
 | --- | --- | --- |
@@ -40,12 +39,18 @@ namespace a probe command waits for archive coverage of its checkpoint, of each
 dependent binding call and of its own receipt, which can exceed the SDK's
 five-second default. The ingress listener also serves `POST /enroll/{p0,p1}` to
 create probe cells and `GET /observe`, which reports this voter's deployment and
-its replica of each group. `POST /leadership/{probe,sql}` accepts a target
-member, expected term and membership revision from that observation. Check
-`/observe` again to confirm an election after a handoff is accepted. During
+its replica of each group. During
 managed startup, `POST /capacity` returns this
 voter's capacity attestation: the runner supplies the limits it verified and the
 evidence naming them, and the voter supplies its observed boot and profile.
+`POST /transfer/{namespace}` requests that the current leader hand off to the
+`member` in the observed `term`. An accepted request returns 202. The caller
+checks the new leader and term through `/observe` on multiple replicas.
+`GET /observe/{namespace}` samples a single local group so the driver can
+follow one group after the same process has left another.
+`GET /membership/{namespace}` returns the member that supplied the fresh
+quorum observation, the committed revision and the incoming, outgoing and
+learner sets.
 Every route needs the bearer token.
 
 ### Focused KV run
@@ -62,6 +67,11 @@ same-identity retry remain separate acceptance work.
 ## Configuration
 
 `CELLAR_PRIMITIVE_COVERAGE` names a JSON file the runner writes for each
+voter. It holds the voter's slot, the namespace mode (`managed` or
+`unmanaged`), the binding target (`sql` by default or `kv`), the image form,
+durability minimum, the initial voters' identities and peer endpoints, an
+optional managed standby, the RustFS bucket and prefix, and the paths of the
+private bearer-token and version-key files. In managed mode, one voter's `admin`
 voter. It holds the voter's slot, the optional `binding` selector (`sql` by
 default or `kv`), the namespace mode (`managed` or
 `unmanaged`), image form, durability minimum, the three voters' identities and
@@ -78,15 +88,24 @@ CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json \
   cellar-primitive-coverage provision /private/provision
 ```
 
-- **Managed** declares the fleet, both namespaces and the three nodes. The
+- **Managed** declares the fleet, both namespaces and the configured nodes. The
   voter with `admin` serves the fleet operator API: the management server's
   existing-root connection, which names each namespace's durability minimum,
-  with that running voter as its node observer. Once every voter has started,
-  the runner's compiled CLI admits each node's capacity
+  with that running voter as its node observer. Once the three initial voters
+  have started, the runner's compiled CLI admits their capacity
   (`cellar raft fleet nodes qualify` and `activate`) and creates each
   namespace's first group (`cellar raft fleet first-group apply`), replaying
-  any request whose outcome is unknown. Every voter waits for both groups,
-  starts them and grants its peers their namespace origins.
+  any request whose outcome is unknown. Each initial voter waits for both
+  groups, starts them and grants its peers their namespace origins. A managed
+  standby can boot and attest capacity later. Its observation has an empty
+  group list until it joins a group through fleet membership control.
+  For a four-slot deployment the operator listener serves
+  `POST /primitive/replacement/reserve` and
+  `POST /primitive/replacement/advance`. Reservation uses the caller's fleet
+  and membership revisions and its attestation of the standby boot.
+  The caller retains the original reservation identity and request across
+  ambiguous replies, checks for a settled `Complete` turn, then observes
+  quorum membership independently on the joined voter.
 - **Unmanaged** publishes each namespace's group and initializes its archive.
   Each voter lists its peers and their namespace origins in its configuration.
 

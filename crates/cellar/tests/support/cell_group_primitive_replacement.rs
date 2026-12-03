@@ -5,8 +5,8 @@
 
 use super::{
     evidence,
+    primitive_docker_lab::Lab,
     primitive_driver::{Deployment, ObservedGroup, Slot},
-    primitive_lab::Lab,
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
@@ -40,7 +40,7 @@ pub(super) async fn replace(
         .as_ref()
         .context("managed replacement needs a plan standby")?;
     let operator = Operator { admin, deployment };
-    lab.act(standby.index, super::primitive_lab::Action::Start)
+    lab.act(standby.index, super::primitive_docker_lab::Action::Start)
         .await?;
     let capacity = operator
         .qualify(lab, standby, Instant::now() + BOOT_TIMEOUT)
@@ -76,7 +76,7 @@ pub(super) async fn replace(
     let active: Vec<_> = deployment
         .slots
         .iter()
-        .filter(|slot| slot.index != outgoing)
+        .filter(|slot| slot.index != outgoing && slot.index < 3)
         .chain(std::iter::once(standby))
         .collect();
     let repaired = deployment.caught_up_on(&active).await?;
@@ -99,7 +99,7 @@ struct Operator<'a> {
 }
 
 struct Usage {
-    sample: super::primitive_lab::CapacityEvidence,
+    sample: super::primitive_docker_lab::CapacityEvidence,
     digest: [u8; 32],
     reference: String,
 }
@@ -283,7 +283,7 @@ impl Operator<'_> {
                             .as_u64()
                             .is_some_and(|n| n > group.membership_revision)
                     {
-                        lab.act(old_leader, super::primitive_lab::Action::Start)
+                        lab.act(old_leader, super::primitive_docker_lab::Action::Start)
                             .await?;
                         let retained = self
                             .deployment

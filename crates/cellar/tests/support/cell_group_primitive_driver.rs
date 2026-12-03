@@ -10,7 +10,10 @@
 // Runner-owned host paths and the test process's own clock, outside every
 // node's execution domain.
 #![allow(clippy::disallowed_methods)]
-use super::{evidence, primitive_lab, primitive_replacement, primitive_sql};
+use super::{
+    evidence, primitive_docker_lab, primitive_leader, primitive_operator::Operator,
+    primitive_replacement, primitive_sql,
+};
 use anyhow::{ensure, Context as _, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -26,35 +29,42 @@ pub enum Path {
     Native,
     /// An `AxumApplication` handler on the same listener.
     Axum,
+    /// The peer-authenticated operator entrance on the node listener.
+    Admin,
 }
 
 impl Path {
-    pub const ALL: [Self; 3] = [Self::Sdk, Self::Native, Self::Axum];
+    pub const APPLICATION: [Self; 3] = [Self::Sdk, Self::Native, Self::Axum];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Sdk => "sdk",
             Self::Native => "native",
             Self::Axum => "axum",
+            Self::Admin => "admin",
         }
     }
 
     pub fn parse(name: &str) -> Result<Self> {
-        Self::ALL
+        Self::APPLICATION
             .into_iter()
+            .chain([Self::Admin])
             .find(|path| path.name() == name)
             .with_context(|| format!("no driver path {name}"))
     }
 }
 
-/// The scenario steps a family driver runs. Retry is the only scenario with
-/// a delivered driver; physical scenarios add their phases with their slices.
+/// Steps around a reply loss, with an optional physical fault between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// Create resources and run every symbol's baseline operation.
     Baseline,
-    /// Lose a committed reply and reconcile it with the original identity.
-    Retry,
+    /// Lose a committed reply. The leader scenario supplies the serving slot.
+    LoseReplies { leader: Option<usize> },
+    /// Observe refusal before either of the unavailable voters returns.
+    Minority { survivor: usize },
+    /// Reconcile the original identity. After replacement, use the joined voter.
+    Reconcile { joined: Option<usize> },
 }
 
 /// One ledger record, before it is written into its cell.
@@ -68,15 +78,50 @@ pub struct Record {
     pub duplicate_commits: u64,
 }
 
-/// Faults a driver caused, in order, for every cell of the execution.
+/// Faults in execution order. Process controls affect all public paths.
 #[derive(Default)]
 pub struct Faults {
-    events: Vec<(&'static str, Vec<String>)>,
+    events: Vec<Fault>,
+}
+
+struct Fault {
+    path: Option<Path>,
+    kind: &'static str,
+    subjects: Vec<String>,
+    clock: Option<evidence::ClockCut>,
 }
 
 impl Faults {
-    pub fn push(&mut self, kind: &'static str, subject: &str) {
-        self.events.push((kind, vec![subject.to_owned()]));
+    pub fn push(&mut self, path: Path, kind: &'static str, subject: &str) {
+        self.events.push(Fault {
+            path: Some(path),
+            kind,
+            subjects: vec![subject.to_owned()],
+            clock: None,
+        });
+    }
+
+    pub(super) fn physical(&mut self, kind: &'static str, subjects: &[&Slot]) {
+        self.events.push(Fault {
+            path: None,
+            kind,
+            subjects: subjects.iter().map(|slot| slot.process.clone()).collect(),
+            clock: None,
+        });
+    }
+
+    pub(super) fn clock(&mut self, slot: &Slot, cut: evidence::ClockCut) {
+        let kind = if cut.offset_after_ms > cut.offset_before_ms {
+            "clock-forward"
+        } else {
+            "clock-backward"
+        };
+        self.events.push(Fault {
+            path: None,
+            kind,
+            subjects: vec![slot.process.clone()],
+            clock: Some(cut),
+        });
     }
 }
 
@@ -96,6 +141,42 @@ pub trait FamilyDriver: Send {
         deployment: &'a Deployment,
         faults: &'a mut Faults,
     ) -> BoxFuture<'a, Result<()>>;
+
+    fn hold_child<'a>(
+        &'a mut self,
+        _deployment: &'a Deployment,
+        _leader: usize,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recover_child<'a>(
+        &'a mut self,
+        _deployment: &'a Deployment,
+        _leader: usize,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn clock<'a>(
+        &'a mut self,
+        _plan: &'a evidence::Plan,
+        _deployment: &'a Deployment,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { anyhow::bail!("this family has no durable clock driver") })
+    }
+
+    fn verify_retry_recovery<'a>(
+        &'a mut self,
+        _plan: &'a evidence::Plan,
+        _deployment: &'a Deployment,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// The records for one cell's public path.
     fn records(&mut self, path: Path) -> Result<Vec<Record>>;
@@ -170,6 +251,7 @@ pub struct Deployment {
     pub client: reqwest::Client,
     pub configuration: evidence::Configuration,
     pub execution: String,
+    operator: Option<Operator>,
     pub(super) standby: Option<Slot>,
     pub(super) admin: Option<String>,
 }
@@ -189,23 +271,53 @@ pub struct ObservedGroup {
 }
 
 impl Deployment {
-    pub(super) fn open(execution: &evidence::Execution) -> Result<Self> {
+    pub async fn enroll_probes(&self, timeout: Duration) -> Result<()> {
+        let cells = self.configuration.occupancy;
+        ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
+        for cell in 0..cells {
+            let mut enrolled = false;
+            for attempt in 0..30 {
+                let slot = &self.slots[attempt % 3];
+                let response = self
+                    .client
+                    .post(format!("{}/enroll/p{cell}", slot.command))
+                    .bearer_auth(&self.token)
+                    .header("x-creation-id", hex::encode([0x30 + cell as u8; 16]))
+                    .header("x-command-timeout-ms", timeout.as_millis().to_string())
+                    .send()
+                    .await?;
+                if response.status() == 200 {
+                    enrolled = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            ensure!(enrolled, "probe cell p{cell} did not enroll");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn open(
+        execution: &evidence::Execution,
+        leader: bool,
+        use_operator: bool,
+    ) -> Result<Self> {
         let plan = execution.plan();
         let secrets =
             std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets directory")?;
         let token = std::fs::read_to_string(std::path::Path::new(&secrets).join("token"))?
             .trim()
             .to_owned();
-        let mut slots: Vec<_> = plan
-            .slots
-            .iter()
-            .filter(|slot| slot.role == "voter")
-            .map(Slot::from)
-            .collect();
+        let mut slots: Vec<_> = plan.slots.iter().map(Slot::from).collect();
         slots.sort_by_key(|slot| slot.index);
         ensure!(
-            slots.len() == 3 && slots.iter().enumerate().all(|(n, slot)| slot.index == n),
-            "the retry scenario needs three voter slots"
+            slots.len() == (if leader { 4 } else { 3 })
+                && slots.iter().enumerate().all(|(n, slot)| slot.index == n)
+                && plan
+                    .slots
+                    .iter()
+                    .all(|slot| slot.role == if slot.slot < 3 { "voter" } else { "standby" }),
+            "invalid initial voters or standby for the scenario"
         );
         let mut configurations = execution.cells().iter().map(|cell| cell.configuration());
         let first = configurations.next().context("execution without cells")?;
@@ -219,6 +331,11 @@ impl Deployment {
                 "an execution's cells must share every axis but the path"
             );
         }
+        let operator = if use_operator {
+            Some(Operator::open(plan).await?)
+        } else {
+            None
+        };
         Ok(Self {
             slots,
             token,
@@ -230,6 +347,7 @@ impl Deployment {
                 .build()?,
             configuration: shared,
             execution: plan.execution.clone(),
+            operator,
             standby: plan
                 .slots
                 .iter()
@@ -243,20 +361,42 @@ impl Deployment {
         })
     }
 
+    pub(super) fn operator(&self) -> Result<&Operator> {
+        self.operator
+            .as_ref()
+            .context("execution has no signed operator access")
+    }
+
     pub async fn get(&self, url: &str) -> Result<(u16, Value)> {
         let response = self.client.get(url).bearer_auth(&self.token).send().await?;
         let status = response.status().as_u16();
         Ok((status, response.json().await.unwrap_or(Value::Null)))
     }
 
-    /// Observe every slot until both groups have one ready leader in one term
+    pub(super) async fn post(&self, url: &str, body: &Value) -> Result<(u16, Value)> {
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await?;
+        Ok((response.status().as_u16(), response.json().await?))
+    }
+
+    /// Observe every slot until each planned group has one ready leader in one term
     /// and every replica holds exactly `cells` cells.
-    pub async fn groups(&self, cells: u64, timeout: Duration) -> Result<Vec<ObservedGroup>> {
+    pub async fn groups(
+        &self,
+        namespaces: &[&str],
+        cells: u64,
+        timeout: Duration,
+    ) -> Result<Vec<ObservedGroup>> {
         let deadline = Instant::now() + timeout;
-        let slots: Vec<_> = self.slots.iter().collect();
+        let slots: Vec<_> = self.slots[..3].iter().collect();
         loop {
             let mut observed = Vec::new();
-            for slot in &self.slots {
+            for slot in &self.slots[..3] {
                 let (status, body) = self.get(&slot.observation).await?;
                 ensure!(
                     status == 200,
@@ -273,7 +413,7 @@ impl Deployment {
                 );
                 observed.push(body);
             }
-            if let Some(groups) = settled(&observed, &slots, cells)? {
+            if let Some(groups) = settled(&observed, &slots, namespaces, cells)? {
                 return Ok(groups);
             }
             ensure!(
@@ -302,7 +442,9 @@ impl Deployment {
                 !remaining.is_zero(),
                 "both groups must elect slot {target} before the cut"
             );
-            let groups = self.groups(self.configuration.occupancy, remaining).await?;
+            let groups = self
+                .groups(&["probe", "sql"], self.configuration.occupancy, remaining)
+                .await?;
             require_same_groups(initial, &groups)?;
             let Some(group) = groups.iter().find(|group| group.leader_slot != target) else {
                 return Ok((target, groups));
@@ -314,13 +456,13 @@ impl Deployment {
             let base = &self.slots[group.leader_slot].command;
             let response = self
                 .client
-                .post(format!("{base}/leadership/{}", group.namespace))
+                .post(format!("{base}/transfer/{}", group.namespace))
                 .bearer_auth(&self.token)
                 .timeout(remaining.min(Duration::from_secs(6)))
                 .json(&json!({
-                    "target": target_member,
-                    "expected_term": group.term,
-                    "expected_revision": group.membership_revision,
+                    "member": target_member,
+                    "term": group.term,
+                    "revision": group.membership_revision,
                 }))
                 .send()
                 .await?;
@@ -328,7 +470,7 @@ impl Deployment {
             let reply: Value = response.json().await?;
             match status {
                 202 => ensure!(
-                    reply["target"] == target_member,
+                    reply["member"] == target_member,
                     "handoff accepted another voter"
                 ),
                 409 | 503 => ensure!(
@@ -350,7 +492,7 @@ impl Deployment {
         let slots: Vec<_> = self
             .slots
             .iter()
-            .filter(|slot| Some(slot.index) != stopped)
+            .filter(|slot| slot.index < 3 && Some(slot.index) != stopped)
             .collect();
         self.caught_up_on(&slots).await
     }
@@ -373,7 +515,12 @@ impl Deployment {
                 }
             }
             if observed.len() == slots.len() {
-                if let Some(groups) = settled(&observed, slots, self.configuration.occupancy)? {
+                if let Some(groups) = settled(
+                    &observed,
+                    slots,
+                    &["probe", "sql"],
+                    self.configuration.occupancy,
+                )? {
                     if groups.iter().all(|group| group.caught_up) {
                         return Ok(groups);
                     }
@@ -402,24 +549,30 @@ pub(super) async fn probe_leader(case: &str, replace: bool) -> Result<()> {
         }),
         "the minority probe requires SQL leader cells"
     );
-    let deployment = Deployment::open(&execution)?;
+    let deployment = Deployment::open(&execution, replace, false).await?;
     ensure!(
         !replace || deployment.configuration.namespace == "managed",
         "the replacement probe requires a managed namespace"
     );
-    let lab = primitive_lab::Lab::new(execution.plan())?;
+    let lab = primitive_docker_lab::Lab::new(execution.plan())?;
     sql.prepare(&deployment).await?;
     sql.phase(Phase::Baseline, &deployment, &mut Faults::default())
         .await?;
     let initial = deployment
-        .groups(deployment.configuration.occupancy, Duration::from_secs(60))
+        .groups(
+            &["probe", "sql"],
+            deployment.configuration.occupancy,
+            Duration::from_secs(60),
+        )
         .await?;
     let (leader, aligned) = deployment.align_leaders(&initial).await?;
     let follower = if leader == 1 { 2 } else { 1 };
-    lab.act(leader, primitive_lab::Action::Kill).await?;
-    lab.act(follower, primitive_lab::Action::Disconnect).await?;
+    lab.act(leader, primitive_docker_lab::Action::Kill).await?;
+    lab.act(follower, primitive_docker_lab::Action::Disconnect)
+        .await?;
     sql.assert_minority_refuses(&deployment, 0).await?;
-    lab.act(follower, primitive_lab::Action::Connect).await?;
+    lab.act(follower, primitive_docker_lab::Action::Connect)
+        .await?;
     let caught_up = deployment.caught_up(Some(leader)).await?;
     require_same_groups(&aligned, &caught_up)?;
     ensure!(
@@ -436,7 +589,7 @@ pub(super) async fn probe_leader(case: &str, replace: bool) -> Result<()> {
         eprintln!("managed SQL replacement preserved both groups and their original state");
         return Ok(());
     }
-    lab.act(leader, primitive_lab::Action::Start).await?;
+    lab.act(leader, primitive_docker_lab::Action::Start).await?;
     require_same_groups(&aligned, &deployment.caught_up(None).await?)?;
     sql.assert_recovered_state(&deployment, leader).await?;
     eprintln!("SQL probe observed minority refusal on all paths and recovered the original state after catch-up");
@@ -457,7 +610,12 @@ fn require_same_groups(before: &[ObservedGroup], after: &[ObservedGroup]) -> Res
 }
 
 /// Every group with one agreed ready leader and `cells` cells on each replica.
-fn settled(observed: &[Value], slots: &[&Slot], cells: u64) -> Result<Option<Vec<ObservedGroup>>> {
+fn settled(
+    observed: &[Value],
+    slots: &[&Slot],
+    namespaces: &[&str],
+    cells: u64,
+) -> Result<Option<Vec<ObservedGroup>>> {
     let mut histories: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     for body in observed {
         for group in body["groups"].as_array().context("observed groups")? {
@@ -470,7 +628,14 @@ fn settled(observed: &[Value], slots: &[&Slot], cells: u64) -> Result<Option<Vec
             histories.entry(history).or_default().push(group);
         }
     }
-    ensure!(histories.len() == 2, "expected two groups: {histories:?}");
+    let seen: BTreeSet<_> = histories
+        .keys()
+        .filter_map(|history| history.split_once('/').map(|(name, _)| name))
+        .collect();
+    ensure!(
+        histories.len() == namespaces.len() && seen == namespaces.iter().copied().collect(),
+        "expected groups {namespaces:?}: {histories:?}"
+    );
     let mut groups = Vec::new();
     for (history, replicas) in histories {
         ensure!(replicas.len() == slots.len(), "{history} lacks a replica");
@@ -558,12 +723,12 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     );
     let scenario = execution.cells()[0].context().scenario.clone();
     ensure!(
-        scenario == "retry"
+        matches!(scenario.as_str(), "retry" | "leader" | "clock")
             && execution
                 .cells()
                 .iter()
                 .all(|cell| cell.context().scenario == scenario),
-        "only the retry scenario has delivered drivers"
+        "expected a single deployed scenario"
     );
     drivers.retain(|driver| {
         driver
@@ -574,30 +739,78 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
     for driver in &drivers {
         check_coverage(driver.as_ref())?;
     }
-    let deployment = Deployment::open(&execution)?;
+    let leader = scenario == "leader";
+    let use_operator = entries.contains("kv-operator-revisions")
+        || (matches!(scenario.as_str(), "clock" | "retry") && entries.contains("queue"));
+    let deployment = Deployment::open(&execution, leader, use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
         driver.prepare(&deployment).await?;
     }
     // Occupancy is verified by observation before any scenario step.
+    let namespaces: &[&str] = if entries.contains("queue") {
+        &["probe", "queue", "dlq"]
+    } else if entries.contains("sql-binding") {
+        &["probe", "sql"]
+    } else {
+        &["probe", "kv"]
+    };
     let groups = deployment
-        .groups(deployment.configuration.occupancy, Duration::from_secs(60))
+        .groups(
+            namespaces,
+            deployment.configuration.occupancy,
+            Duration::from_secs(60),
+        )
         .await?;
-    for phase in [Phase::Baseline, Phase::Retry] {
+    phase(&mut drivers, Phase::Baseline, &deployment, &mut faults).await?;
+    let replacements = if leader {
+        primitive_leader::run(execution.plan(), &deployment, &mut drivers, &mut faults).await?
+    } else if scenario == "clock" {
         for driver in &mut drivers {
-            driver.phase(phase, &deployment, &mut faults).await?;
+            driver
+                .clock(execution.plan(), &deployment, &mut faults)
+                .await?;
         }
-    }
-    for (kind, subjects) in &faults.events {
-        let subjects: Vec<_> = subjects.iter().map(String::as_str).collect();
-        execution.event(kind, &subjects)?;
-    }
+        Vec::new()
+    } else {
+        phase(
+            &mut drivers,
+            Phase::LoseReplies { leader: None },
+            &deployment,
+            &mut faults,
+        )
+        .await?;
+        phase(
+            &mut drivers,
+            Phase::Reconcile { joined: None },
+            &deployment,
+            &mut faults,
+        )
+        .await?;
+        for driver in &mut drivers {
+            driver
+                .verify_retry_recovery(execution.plan(), &deployment, &mut faults)
+                .await?;
+        }
+        Vec::new()
+    };
     for cell in execution.cells_mut() {
         for group in &groups {
             let voters: Vec<_> = group.voters.iter().map(String::as_str).collect();
             cell.group(&group.history, &voters, group.cells)?;
         }
+        for replacement in &replacements {
+            cell.replacement(replacement)?;
+        }
         let path = Path::parse(&cell.configuration().path)?;
+        for event in faults
+            .events
+            .iter()
+            .filter(|event| event.path.is_none_or(|other| other == path))
+        {
+            let subjects: Vec<_> = event.subjects.iter().map(String::as_str).collect();
+            cell.event_with_clock(event.kind, &subjects, event.clock)?;
+        }
         let entry = cell.context().entry.clone();
         let driver = drivers
             .iter_mut()
@@ -615,5 +828,17 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
         }
     }
     execution.finish()?;
+    Ok(())
+}
+
+pub(super) async fn phase(
+    drivers: &mut [Box<dyn FamilyDriver>],
+    phase: Phase,
+    deployment: &Deployment,
+    faults: &mut Faults,
+) -> Result<()> {
+    for driver in drivers {
+        driver.phase(phase, deployment, faults).await?;
+    }
     Ok(())
 }

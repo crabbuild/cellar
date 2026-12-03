@@ -41,7 +41,10 @@ Sleep, event and retry deadlines become new committed alarm generations. They
 release the physical callback instead of retaining a per-instance idle task.
 Late completion cannot clear a replacement installation or write another
 Workflow generation's journal. Retained startup rediscovers work without client
-traffic. Raft alarm visibility hides only the active claimed installation.
+traffic when the persisted installation becomes due. A claimed installation
+keeps its original lease across restart, and the pending Workflow journal
+entry keeps its logical attempt. Raft alarm visibility hides only the active
+claimed installation.
 
 A timed-out callback remains physically owned through its retained continuation.
 The driver checkpoints the logical outcome while retaining the old callback,
@@ -207,6 +210,25 @@ for exact records, earlier failures and resource limits.
 Full-size params/results, longer
 continuous callbacks, provider I/O, clock faults, deployment changes,
 split/merge, placement and fenced disk-loss recovery require their own qualifications.
+The compensation restart drill covers the incompatible definition refusal
+in both image modes and has a separate real-RustFS test. It holds pending
+compensation, attempts to open the retained voter with a changed definition,
+checks the typed contract mismatch and restarts the original deployment. The
+completed compensation keeps its original effect and the pending step resumes under its
+original identity.
+The fixture follows the bounded operator history pages during the hold,
+after the refused startup and retained restart, and after completion. These
+checks bind the resumed attempt to the original definition, generation and
+event prefix, and require the rejected deployment to enter zero callbacks.
+The live-election variant transfers the Workflow group while a compensation
+callback waits. It requires fresh quorum membership in the next term and
+unchanged voter boots. The old callback must drop before the successor enters
+the original pending attempt. The exact history prefix and the independently
+committed compensation effects verify that the completed step stays complete.
+The native tests at `671db0bc4` passed live transfer in 95.589 s and retained
+restart in 92.379 s across both image modes. Real RustFS and separate OS
+processes still need their own runs.
+
 The common callback budget is bounded to 300 seconds; long sleeps and event
 waits release that owner, but continuous callback work must fit its admitted
 budget. Full Workflow/CG-17 acceptance remains open until its complete public

@@ -19,7 +19,11 @@ fn namespace(
     class_name: &str,
     initialize: bool,
 ) -> Result<RaftNamespaceConfig> {
-    let class = application.resolve_raft_class(class_name)?;
+    let class = if class_name == namespace.class() {
+        namespace.definition(application)?
+    } else {
+        application.resolve_raft_class(class_name)?
+    };
     Ok(RaftNamespaceConfig {
         namespace: config.namespace(namespace.id()?, class.schema_digest())?,
         class: class_name.into(),
@@ -29,6 +33,8 @@ fn namespace(
                     operation: ProposalId::new(match namespace {
                         Namespace::Probe => [10; 16],
                         Namespace::Sql | Namespace::Kv => [11; 16],
+                        Namespace::Queue => [12; 16],
+                        Namespace::DeadLetter => [13; 16],
                     })?,
                     groups: vec![namespace.birth(config)?],
                 })
@@ -45,8 +51,12 @@ pub async fn provision(
     directory: &Path,
 ) -> Result<()> {
     let declarations = config
+        .target
         .namespaces()
-        .map(|namespace| (namespace, namespace.class()));
+        .iter()
+        .copied()
+        .map(|namespace| (namespace, namespace.class()))
+        .collect::<Vec<_>>();
     provision_namespaces(config, application, directory, &declarations).await
 }
 
@@ -70,7 +80,7 @@ pub async fn provision_namespaces(
                 config.store()?,
                 config.catalog(),
                 namespace(config, application.as_ref(), selected, class, true)?,
-                limits(config.binding).directory,
+                limits(config.target).directory,
                 CellGroupArchiveLimits::default(),
             )
             .await?;
@@ -95,8 +105,12 @@ pub async fn provision_namespaces(
 /// Host resources for one statically configured voter.
 pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<NativeRaftCells> {
     let declarations = config
+        .target
         .namespaces()
-        .map(|namespace| (namespace, namespace.class()));
+        .iter()
+        .copied()
+        .map(|namespace| (namespace, namespace.class()))
+        .collect::<Vec<_>>();
     prepare_namespaces(config, native, &declarations).await
 }
 
@@ -116,7 +130,7 @@ pub async fn prepare_namespaces(
         data: tokio::net::TcpListener::bind(local.data_address).await?,
         query: tokio::net::TcpListener::bind(local.query_address).await?,
     };
-    let shared = limits(config.binding);
+    let shared = limits(config.target);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         local.node,
@@ -153,7 +167,7 @@ pub async fn prepare_namespaces(
         )?);
         groups.push(RaftGroupAssignment {
             history: selected.group()?,
-            placement: if config.standby() {
+            placement: if config.is_standby() {
                 RaftGroupPlacement::QueryRouter
             } else {
                 RaftGroupPlacement::Replica

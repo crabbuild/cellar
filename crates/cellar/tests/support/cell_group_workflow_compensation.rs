@@ -1,0 +1,385 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! The committed compensation prefix survives restart and leader transfer.
+use super::*;
+
+const INSTANCE: &str = "cancel-restart";
+const DEFINITION_VERSION: &str = "cancel-restart-v1";
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Cut {
+    RetainedRestart,
+    LiveTransfer,
+}
+
+pub(super) fn original_definition() -> cellar::sdk::workflow::Definition {
+    definition(DEFINITION_VERSION)
+}
+
+fn definition(version: &str) -> cellar::sdk::workflow::Definition {
+    use cellar::sdk::workflow::{Definition, DefinitionEdge, DefinitionKind, DefinitionNode};
+    Definition {
+        version: version.into(),
+        nodes: ["reserve", "charge"]
+            .into_iter()
+            .map(|name| DefinitionNode {
+                id: name.into(),
+                label: name.into(),
+                kind: DefinitionKind::Activity,
+                step: Some(name.into()),
+                description: String::new(),
+            })
+            .collect(),
+        edges: vec![DefinitionEdge {
+            from: "reserve".into(),
+            to: "charge".into(),
+            label: String::new(),
+        }],
+    }
+}
+
+async fn refuse_changed_definition(cluster: &ManagedCluster, generation: u8) -> Result<()> {
+    let signals = Arc::new(contract::Signals::default());
+    let (application, configuration) = application_with_sink(
+        signals.clone(),
+        false,
+        true,
+        [95; 32],
+        Some(definition("replacement")),
+    )?;
+    let mut candidate = cluster.fixtures[0].clone();
+    candidate.application = application;
+    candidate.configuration = Some(configuration);
+    let node = candidate.start_node(cluster.roots[0].path()).await?;
+    let attempt = Box::pin(async {
+        let (mut config, services) = candidate
+            .config(&node, LogOpenMode::Resume, generation)
+            .await?;
+        managed_fixture::archives::configure(&mut config);
+        Ok::<_, anyhow::Error>(node.start_raft_cells(config, services).await)
+    })
+    .await;
+    node.shutdown(cellar::sdk::ShutdownMode::Preserve).await?;
+    let error = match attempt? {
+        Ok(_) => anyhow::bail!("changed Workflow definition admitted over pending compensation"),
+        Err(error) => error,
+    };
+    ensure!(
+        matches!(
+            error.downcast_ref::<RegistrationError>(),
+            Some(RegistrationError::ContractMismatch)
+        ),
+        "changed Workflow definition refused for another reason: {error:#}"
+    );
+    ensure!(
+        signals.v2_forward.load(Ordering::SeqCst) == 0
+            && signals.v2_rollback.lock().unwrap().is_empty(),
+        "the refused deployment entered an original Workflow callback"
+    );
+    Ok(())
+}
+
+async fn generation(cluster: &ManagedCluster) -> Result<String> {
+    let (status, body) = operator(
+        cluster,
+        INSTANCE,
+        json!({"operation":"inspect"}),
+        None,
+        true,
+    )
+    .await?;
+    ensure!(
+        status == 200,
+        "Workflow compensation inspect: {status} {body}"
+    );
+    Ok(body["result"]["generation"]
+        .as_str()
+        .context("Workflow compensation generation")?
+        .to_owned())
+}
+
+async fn history_snapshot(cluster: &ManagedCluster) -> Result<serde_json::Value> {
+    let mut cursor = 0u64;
+    let mut events = Vec::new();
+    let mut definitions = serde_json::Map::new();
+    for _ in 0..64 {
+        let (status, body) = operator(
+            cluster,
+            INSTANCE,
+            json!({"operation":"history","cursor":cursor}),
+            None,
+            true,
+        )
+        .await?;
+        let page = &body["result"];
+        ensure!(
+            status == 200 && page["instanceId"] == INSTANCE && page["cursor"] == cursor,
+            "Workflow compensation history page at {cursor}: {status} {body}"
+        );
+        let done = page["done"]
+            .as_bool()
+            .context("Workflow history completion")?;
+        let batch = page["events"]
+            .as_array()
+            .context("Workflow history events")?;
+        ensure!(page["count"] == batch.len());
+        for event in batch {
+            cursor += 1;
+            ensure!(
+                event["eventId"].as_f64() == Some(cursor as f64),
+                "Workflow history omitted or repeated event {cursor}: {event}"
+            );
+        }
+        events.extend_from_slice(batch);
+        for (generation, definition) in page["definitions"]
+            .as_object()
+            .context("Workflow history definitions")?
+        {
+            if let Some(previous) = definitions.insert(generation.clone(), definition.clone()) {
+                ensure!(
+                    &previous == definition,
+                    "Workflow definition for {generation} changed between history pages"
+                );
+            }
+        }
+        if batch.is_empty() || done {
+            return Ok(json!({"events":events,"definitions":definitions,"done":done}));
+        }
+    }
+    anyhow::bail!("Workflow compensation history exceeded the fixture's page bound")
+}
+
+async fn transfer_owner(
+    cluster: &ManagedCluster,
+    history: GroupHistory,
+    previous: usize,
+) -> Result<()> {
+    let successor = (previous + 1) % cluster.hosts.len();
+    let member = MemberId::new(u64::try_from(successor)? + 1)?;
+    let sender = cluster.hosts[previous].group(history)?;
+    let target = cluster.hosts[successor].group(history)?;
+    let before = sender.replication_status(TIMEOUT).await?;
+    sender
+        .transfer_leadership(
+            LeadershipTransfer {
+                target: member,
+                expected_term: before.term,
+                expected_revision: before.membership_revision,
+            },
+            TIMEOUT,
+        )
+        .await
+        .context("transfer the active compensation owner")?;
+    let cut = cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            let state = target.status().await?;
+            let former = sender.status().await?;
+            if state.ready && state.leader == Some(member.get()) && former.leader == state.leader {
+                break Ok::<_, anyhow::Error>(target.quorum_membership(TIMEOUT).await?);
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("election while the previous Workflow owner is still running")??;
+    ensure!(
+        cut.configuration().voters == [1, 2, 3],
+        "Workflow election changed RF3 membership"
+    );
+    Ok(())
+}
+
+pub(super) async fn exercise(
+    cluster: &mut ManagedCluster,
+    signals: &contract::Signals,
+    group: GroupHistory,
+    cut: Cut,
+) -> Result<()> {
+    call(cluster, "create", INSTANCE).await?;
+    state(cluster, INSTANCE, "waiting").await?;
+    let original = generation(cluster).await?;
+    ensure!(signals.v2_forward.load(Ordering::SeqCst) == 2);
+    call(cluster, "terminate-rollback", INSTANCE).await?;
+    if let Err(error) = cellar::asyncrt::timeout(TIMEOUT, signals.rollback_started.notified()).await
+    {
+        let attempts = signals.v2_rollback.lock().unwrap().clone();
+        let observed = call(cluster, "status", INSTANCE).await;
+        return Err(error).context(format!(
+            "first owner never entered the pending compensation: attempts={attempts:?} status={observed:?}"
+        ));
+    }
+    let held_at = cellar::asyncrt::mono_ms();
+    let first = [
+        ("charge".into(), 1),
+        ("charge".into(), 2),
+        ("reserve".into(), 1),
+    ];
+    ensure!(signals.v2_rollback.lock().unwrap().as_slice() == first);
+    ensure!(sink_effects(cluster, 149).await? == json!(["undo-charge"]));
+    let pending = history_snapshot(cluster).await?;
+    let prefix = pending["events"].as_array().context("pending history")?;
+    let definition = original_definition();
+    let expected_definition =
+        json!({"definition": &definition, "revision": definition.revision()?});
+    ensure!(
+        pending["done"] == false
+            && pending["definitions"][original.as_str()] == expected_definition
+            && prefix.iter().all(|event| event["generation"] == original),
+        "pending history lost its original Workflow definition or generation"
+    );
+    for (kind, step, attempt) in [
+        ("rollback_step_completed", "charge", 2.0),
+        ("rollback_attempt_started", "reserve", 1.0),
+    ] {
+        ensure!(
+            prefix
+                .iter()
+                .filter(|event| event["type"] == kind
+                    && event["stepName"] == step
+                    && event["attempt"].as_f64() == Some(attempt))
+                .count()
+                == 1,
+            "missing or repeated Workflow event {kind} for {step} attempt {attempt}"
+        );
+    }
+
+    let old_leader = managed_fixture::leader(&cluster.hosts, group).await?;
+    let old_term = cluster.hosts[old_leader]
+        .group(group)?
+        .replication_status(TIMEOUT)
+        .await?
+        .term;
+    let boots: Vec<_> = cluster
+        .hosts
+        .iter()
+        .map(|host| host.identity().process)
+        .collect();
+    match cut {
+        Cut::RetainedRestart => {
+            named_service::restart_with_probe(cluster, |cluster, generation| {
+                Box::pin(refuse_changed_definition(cluster, generation))
+            })
+            .await?;
+            ensure!(
+                signals.hung_dropped.load(Ordering::SeqCst),
+                "old callback was not joined"
+            );
+        }
+        Cut::LiveTransfer => {
+            transfer_owner(cluster, group, old_leader).await?;
+            cellar::asyncrt::timeout(TIMEOUT, async {
+                while !signals.hung_dropped.load(Ordering::SeqCst) {
+                    cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("the live election did not fence the old Workflow callback")?;
+        }
+    }
+    // The claim already holds a persisted lease for the original callback
+    // budget plus one second. Let that lease become due and keep the ordinary
+    // observation budget. No request to the instance can wake it here.
+    let elapsed = Duration::from_millis(cellar::asyncrt::mono_ms().saturating_sub(held_at));
+    let lease = Duration::from_millis(CALLBACK_TIMEOUT_MS + 1000);
+    let remaining = (lease + TIMEOUT).saturating_sub(elapsed);
+    cellar::asyncrt::timeout(remaining, signals.rollback_started.notified())
+        .await
+        .context("compensation did not resume by the original lease bound")?;
+    ensure!(
+        !signals.compensation_overlap.load(Ordering::SeqCst),
+        "two owners entered the same pending compensation before the previous callback joined"
+    );
+    let observed_boots: Vec<_> = cluster
+        .hosts
+        .iter()
+        .map(|host| host.identity().process)
+        .collect();
+    match cut {
+        Cut::RetainedRestart => ensure!(boots
+            .iter()
+            .zip(&observed_boots)
+            .all(|(before, after)| before != after)),
+        Cut::LiveTransfer => ensure!(
+            boots == observed_boots,
+            "a voter restarted during live Workflow transfer"
+        ),
+    }
+    let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+    ensure!(
+        cluster.hosts[leader]
+            .group(group)?
+            .replication_status(TIMEOUT)
+            .await?
+            .term
+            > old_term
+    );
+    ensure!(generation(cluster).await? == original);
+    ensure!(signals.v2_forward.load(Ordering::SeqCst) == 2);
+    let mut expected = first.to_vec();
+    expected.push(("reserve".into(), 1));
+    ensure!(signals.v2_rollback.lock().unwrap().as_slice() == expected);
+    ensure!(sink_effects(cluster, 150).await? == json!(["undo-charge"]));
+    ensure!(
+        history_snapshot(cluster).await? == pending,
+        "owner cut {cut:?} changed the proven history prefix"
+    );
+
+    signals.release_rollback.notify_one();
+    let final_status = state(cluster, INSTANCE, "terminated").await?;
+    ensure!(
+        final_status["rollback"]["outcome"] == "complete",
+        "{final_status}"
+    );
+    ensure!(sink_effects(cluster, 151).await? == json!(["undo-charge", "undo-reserve"]));
+    let terminal = history_snapshot(cluster).await?;
+    let events = terminal["events"].as_array().context("terminal history")?;
+    ensure!(
+        terminal["done"] == true
+            && terminal["definitions"] == pending["definitions"]
+            && events.starts_with(prefix)
+            && events[prefix.len()..]
+                .iter()
+                .filter(|event| event["type"] == "rollback_step_completed"
+                    && event["stepName"] == "reserve"
+                    && event["attempt"].as_f64() == Some(1.0)
+                    && event["generation"] == original)
+                .count()
+                == 1,
+        "completion changed prior history or did not settle the retained reserve attempt"
+    );
+    let history = call_at(cluster, leader, "history", INSTANCE).await?;
+    let completed: Vec<_> = history
+        .as_array()
+        .context("Workflow compensation history")?
+        .iter()
+        .filter(|event| event["type"] == "rollback_step_completed")
+        .map(|event| &event["step"])
+        .collect();
+    ensure!(
+        completed == [&json!("charge"), &json!("reserve")],
+        "{history}"
+    );
+
+    call(cluster, "delete", INSTANCE).await?;
+    call(cluster, "create", INSTANCE).await?;
+    state(cluster, INSTANCE, "waiting").await?;
+    ensure!(generation(cluster).await? != original);
+    let (status, body) = operator(
+        cluster,
+        INSTANCE,
+        json!({"operation":"terminate", "rollback":true}),
+        Some(&original),
+        true,
+    )
+    .await?;
+    ensure!(
+        status == 400
+            && body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("generation changed")),
+        "stale cancellation: {status} {body}"
+    );
+    state(cluster, INSTANCE, "waiting").await?;
+    ensure!(sink_effects(cluster, 152).await? == json!(["undo-charge", "undo-reserve"]));
+    Ok(())
+}

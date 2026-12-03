@@ -814,6 +814,8 @@ The [immutable payload storage contract](payload-storage.md) specifies the
 namespace-bound publication/read-back layer and its deliberate retention of
 older references. Its protocol gates do not replace ordinary KV integration,
 complete payload recovery closure or root-aware collection qualification.
+The [shared-group filesystem and payload qualification proposal](filesystem-qualification.md)
+maps cases 8, 25 and 27 to their public APIs, proof boundaries and fault cuts.
 
 Derive a feasible capability profile from the intersection of public application
 limits and actual envelope, result/receipt, private image, staging, worker,

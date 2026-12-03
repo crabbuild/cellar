@@ -502,6 +502,47 @@ def capture_raft_failure(bases, token):
     return evidence
 
 
+def queue_failure_evidence(row):
+    """Join ambiguous batches to observations from the current probe rounds."""
+    deliveries_by_node = {
+        int(node) + 1: probe['messages']
+        for node, probe in row['delivery_observations'].items()
+        if probe['round'] == row['delivery_probe_round']
+    }
+    batches = []
+    for failure in row['errors']:
+        identity = failure['identity']
+        entity = failure['entity']
+        offered = row['attempted_batches'][identity]
+        deliveries = []
+        for message in offered:
+            message_id = message['id']
+            digest = hashlib.sha256(message['value'].encode()).hexdigest()
+            for node, observed in sorted(deliveries_by_node.items()):
+                if message_id in observed:
+                    body, count = observed[message_id]
+                    deliveries.append({'identity': message_id, 'node': node,
+                                       'body_matches': body == digest, 'count': count})
+        metrics = row['queue_metric_observations'].get(str(entity))
+        batches.append({
+            'identity': identity,
+            'entity': entity,
+            'expected_messages': len(offered),
+            'delivery_observations': deliveries,
+            'queue_metrics': (metrics['metrics']
+                              if metrics and metrics['round'] == row['queue_metrics_probe_round'] else None),
+        })
+    return {
+        'observed_nodes': sorted(deliveries_by_node),
+        'delivery_probe_complete': row['delivery_probe_complete'],
+        'queue_metrics_probe_complete': row['queue_metrics_probe_complete'],
+        'acknowledged_messages_without_matching_observation': sorted(
+            identity for identity, digest in row['acknowledged_message_hashes'].items()
+            if not any(seen.get(identity, (None, 0))[0] == digest for seen in deliveries_by_node.values())),
+        'unconfirmed_batches': batches,
+    }
+
+
 def record_load_evidence(case_dir, record):
     """Index emitted windows even when a controller failure bypassed normal collection."""
     log_path = case_dir / 'load.log'
@@ -512,6 +553,9 @@ def record_load_evidence(case_dir, record):
     else:
         save(index, rows)
     record['windows'] = [{key:value for key,value in row.items() if key not in ('attempt_latency_us','success_latency_us','refusal_latency_us','attempted_batches')} for row in rows]
+    for row, window in zip(rows, record['windows']):
+        if row['family'] == 'queue' and not row['verified']:
+            window['queue_failure_evidence'] = queue_failure_evidence(row)
     # Unmeasured setup retries of idempotent seeding remain visible evidence.
     record['setup'] = [json.loads(line.removeprefix('PRIMITIVE_SETUP ')) for line in log_path.read_text().splitlines()
                        if line.startswith('PRIMITIVE_SETUP ')]

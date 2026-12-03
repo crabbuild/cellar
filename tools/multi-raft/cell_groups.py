@@ -334,12 +334,14 @@ SUITES = {
     "ordinary-event-stream": (
         "native_cell_groups_primitives",
         ("rustfs_event_stream_publication_subscriptions_and_outbox_recover_through_quorum",
-         "rustfs_axum_event_stream_publication_subscriptions_and_outbox_recover_through_quorum"),
+         "rustfs_axum_event_stream_publication_subscriptions_and_outbox_recover_through_quorum",
+         "rustfs_event_stream_prunes_only_the_acknowledged_prefix"),
         "EventStream publishing, leased subscriptions and autonomous outbox/inbox recovery",
         "Materialized and extent images, Quorum source commands and S3 destination minima, "
         "atomic business/outbox rollback, bounded wire admission, distinct logical source lanes, "
         "blocked destination archive followed by retained restart, inbox deduplication, "
-        "lease replay/retry/extension, acknowledgement replay, pause/resume, terminal seals, "
+        "lease replay/retry/extension, acknowledgement replay, required-prefix pruning with cursor "
+        "continuation and receipt rollover after retained restart, pause/resume, terminal seals, "
         "native HTTP/Axum reads and empty polling, and quorum refusal. Three host-native TLS "
         "voters share a process. No operator CLI, name-only selectors, cross-deployment "
         "grant changes, movement/wake, independent voter limits, sustained load or "
@@ -351,7 +353,9 @@ SUITES = {
          "rustfs_axum_workflows_use_shared_quorum",
          "rustfs_scheduled_workflows_use_shared_quorum",
          "rustfs_axum_scheduled_workflows_use_shared_quorum",
-         "rustfs_workflow_status_reads_progress_during_checkpoints_and_restart"),
+         "rustfs_workflow_status_reads_progress_during_checkpoints_and_restart",
+         "rustfs_workflow_cancellation_recovers_pending_compensation",
+         "rustfs_workflow_cancellation_compensation_survives_live_transfer"),
         "ordinary Workflow SDK/native/Axum execution over shared RF3 with real RustFS",
         "Both image forms with one SQL worker per node. Retained restart, durable "
         "step replay, retries, timeout continuations, compensation, stateless/stateful "
@@ -360,6 +364,10 @@ SUITES = {
         "autonomously create instances and retain their completed steps across restart. "
         "Eight retry/delete/recreate cycles after restart retain two concurrent status "
         "readers, followed by stream completion, within the original budgets. "
+        "The native compensation drill refuses a changed definition during retained "
+        "startup and resumes pending compensation under the original definition. "
+        "A live election must drop the old compensation callback while keeping all voter boots "
+        "and resume the original attempt without rewriting its history prefix or repeating its effect. "
         "RF3 voters share a host process. No operator CLI, full-size boundary, clock faults, movement/wake, "
         "independent voter limits or disk-loss recovery is qualified by this suite.",
     ),
@@ -561,6 +569,14 @@ SUITES = {
         "restart, archive PUT refusal, RF3 voter replacement through a standby, park/wake and quorum refusal. Host-native TLS voters share a process; "
         "no HTTP/operator CLI, independent voter limits, sustained load or all-voter disk loss is qualified by this suite.",
     ),
+    "filesystem-conformance": (
+        "native_cell_groups_primitives",
+        ("rustfs_filesystem_native_conformance_uses_shared_group_storage",),
+        "Native filesystem conformance assertions on shared RF3 storage",
+        "Both image forms and Quorum/S3 namespace minima. Runs the native transaction, metadata, "
+        "directory, quota, sync affinity and partial I/O assertions through the shared backend. "
+        "Confirms independent file bytes and atomic business state before and after retained restart.",
+    ),
     "ordinary-alarms": (
         "native_cell_groups_primitives",
         ("rustfs_ordinary_alarms_recover_through_shared_quorum",
@@ -587,7 +603,8 @@ SUITES = {
     "ordinary-kv-bindings": (
         "native_cell_groups_primitives",
         ("rustfs_ordinary_kv_bindings_use_managed_shared_groups",
-         "rustfs_axum_kv_bindings_use_managed_shared_groups"),
+         "rustfs_axum_kv_bindings_use_managed_shared_groups",
+         "rustfs_kv_revision_conditions_cannot_cross_cell_histories"),
         "ordinary KV SDK and authenticated operator/CLI on shared RF3 with real RustFS",
         "Both image modes, separate source/KV groups, one SQL worker per node, "
         "16-KiB command inputs and unchanged result limits. Native and Axum ingress, "
@@ -595,6 +612,8 @@ SUITES = {
         "with 20-second parents), 1-MiB and 25-MiB values, immutable "
         "wire transport, conditional revisions, autonomous expiration, retained restart, "
         "receipt replay, archive-write outage and quorum refusal are checked. "
+        "The revision drill replays identified native writes across leadership transfer "
+        "at both durability minima and checks the original value, expiry and revision. "
         "Large values require the payload provider. Voters share one host process; "
         "interrupted large calls, external-object recovery closure, root-aware reclamation, "
         "independent voter limits, load and disk-loss recovery remain separate gates.",
@@ -620,13 +639,18 @@ SUITES = {
         "native_cell_groups_primitives",
         ("rustfs_queue_transfer_receipts_bind_payload_after_purge_and_restart",
          "rustfs_axum_queue_transfer_receipts_bind_payload_after_purge_and_restart",
-         "rustfs_queue_cross_deployment_faults_preserve_quorum"),
+         "rustfs_queue_transfer_receipt_expires_after_purge_without_traffic",
+         "rustfs_axum_queue_transfer_receipt_expires_after_purge_without_traffic",
+         "rustfs_queue_cross_deployment_faults_preserve_quorum",
+         "rustfs_queue_axum_cross_deployment_faults_preserve_quorum"),
         "Queue transfer payload identity through public SDK/native/Axum and retained RF3 restart",
         "Both image forms and one SQL worker per voter. Ordinary producer/consumer delivery "
         "creates a DLQ receipt; purge removes its message, archive catch-up precedes retained "
         "restart, and exact replay must not resurrect it. Changed bytes, content type, message "
         "identity and provenance refuse; a mixed batch rolls back its preceding message and "
-        "receipt. The native cross-deployment fault case covers partial retries, stale generations, "
+        "receipt. The retention check verifies idle receipt expiry after purge and a new delivery "
+        "under the original transfer identity. Native and Axum cross-deployment faults cover partial retries, "
+        "stale generations, "
         "active purge, a lost cross-group S3 DLQ reply, retained restart and retention. "
         "Native voters share one process. Independent voter crashes, "
         "clock/deployment changes, load and disk-loss recovery remain separate gates.",
@@ -1450,7 +1474,7 @@ def main():
                         help="collect every standalone primitive case; any failure keeps the campaign failed")
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
-    if args.keep_going and not docker_suite and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
+    if args.keep_going and not docker_suite and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "queue-primitives", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
     if not args.target_directory.is_absolute():
@@ -1525,7 +1549,7 @@ def main():
         if docker_suite:
             env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
                        CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
-        if docker_suite or args.suite in ADAPTER_PACKAGES or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets"):
+        if docker_suite or args.suite in ADAPTER_PACKAGES or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
                        CARGO_PROFILE_TEST_OVERFLOW_CHECKS="true")
@@ -1536,17 +1560,18 @@ def main():
         cargo = ["cargo", "+1.98.1", "test", "-p", package,
                  *(["--features", features] if features else []),
                  "--locked", "--test", target, "--"]
-        if args.suite in ("ordinary-filesystem", "ordinary-event-stream", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster"):
+        if args.suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-event-stream", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster"):
             # Large coroutine layouts make incremental cache serialization a
             # poor fit for the constrained local qualification machine.
             env.update(CARGO_INCREMENTAL="0", CARGO_BUILD_JOBS="1")
             record["build_environment"] = {key: env[key] for key in ("CARGO_INCREMENTAL", "CARGO_BUILD_JOBS")}
         operator_cli = None
+        isolated_cases = docker_suite or args.suite in ("native-docker", "queue-primitives")
         for number, selection in enumerate(("--list", *cases)):
             # Each standalone RustFS case must start from its own catalog
             # namespace. Reusing one prefix makes a later case observe an
             # earlier case's committed identities and fail with PayloadConflict.
-            if (docker_suite or args.suite == "queue-primitives") and number != 0:
+            if isolated_cases and number != 0:
                 # Standalone cases reuse deterministic catalog identities with
                 # different declared minima. They must not inherit each other's
                 # catalog, receipts or archive state within the same campaign.
@@ -1557,7 +1582,7 @@ def main():
                 argv.append("--nocapture")
             elif number and (docker_suite or args.suite in ROUTING_SUITES or args.suite in ADAPTER_PACKAGES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
-                             or args.suite in ("controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
+                             or args.suite in ("controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
                 # Keep successful diagnostics without splitting libtest's exact
                 # result line. One decision: libtest exits 101 on a repeated
                 # --show-output. The strict success verifier remains unchanged.
@@ -1583,7 +1608,7 @@ def main():
             record["commands"].append({"argv": argv, "exit_code": result.returncode,
                                        "elapsed_seconds": round(time.monotonic() - started, 3),
                                        "output": log.name, "sha256": sha(log)})
-            if docker_suite:
+            if isolated_cases:
                 record["commands"][-1]["store_prefix"] = env["CELLAR_CELL_GROUPS_RUSTFS_PREFIX"]
             match = re.search(rf"Running [^\n]*\(([^\n)]+/{re.escape(target)}-[a-f0-9]+)\)", output)
             if match:

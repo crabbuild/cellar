@@ -385,6 +385,12 @@ checkpoint; only a validated acknowledgement does. Consumers commit inbox
 receipts and local effects together, call `Storage::sync`, then acknowledge.
 Retained inbox receipts suppress repeated local effects after redelivery.
 
+The latest acknowledgment within a subscription generation replays as
+`AlreadyAcknowledged`. After a later acknowledgment advances the checkpoint
+and replaces that exact receipt, requests for the older range return
+`Obsolete`. The checkpoint remains authoritative. Resetting the subscription
+fences both receipts from the earlier generation.
+
 For shared groups, empty long polling runs in the consumer adapter. Each broker
 fetch has zero wait and releases its logical writer after its required proof.
 The consumer waits outside that writer and repeats with the same fetch ID until
@@ -410,6 +416,15 @@ Run the source-pinned real-object-store campaign with
 RustFS backend. The campaign records exact native and Axum cases and both image
 forms. Its three TLS voters share one host-native process; this does not prove
 independent voter cgroup limits or host failure domains.
+
+The broker retention case uses a required consumer and a short configured
+record age. Both original records must remain readable while unacknowledged.
+After the first acknowledgement, its old cursor must return `CursorExpired`
+at the exact new floor, and the earlier continuation must still return the
+second record byte for byte. A retained restart must preserve the pruned
+frontier, both inbox effects and the difference between the superseded and
+latest Ack receipts. This covers logical cursor continuation. An in-flight
+physical reader across image reclamation remains a separate gate.
 
 Name-only selectors, operator catalog inventory/retirement proof routing,
 cross-deployment grant changes, movement/wake, sustained capacity and all-voter

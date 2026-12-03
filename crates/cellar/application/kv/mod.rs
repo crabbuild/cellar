@@ -14,7 +14,8 @@ pub(crate) mod read;
 mod validation;
 mod wire;
 pub use options::{
-    EditExpiration, ListOptions, ListResult, ListedKey, PutOptions, ReadType, RevisionCondition,
+    EditExpiration, ListOptions, ListResult, ListedKey, PutIdentity, PutOptions, ReadType,
+    RevisionCondition,
 };
 
 use super::storage::{SqlRow, SqlValue};
@@ -38,6 +39,8 @@ use std::sync::{
 };
 
 pub(crate) const OPERATOR: &str = "__kvOperator";
+pub(crate) const PUT_IDENTIFIED: &str = "__kvPutIdentified";
+pub(crate) const PUT_IDENTITY_PREFIX: &[u8; 4] = b"KVI1";
 
 #[derive(Clone, Debug)]
 pub struct Namespace {
@@ -155,6 +158,31 @@ fn decode_value(bytes: Vec<u8>, kind: ReadType) -> Result<ReadValue> {
             )))
         }
     })
+}
+
+fn inline_put_request(
+    entry: Entry,
+    ttl: Option<i64>,
+    retry_until_ms: Option<u64>,
+) -> Result<StructuredValue> {
+    let mut request = json!({
+        "entries":[{
+            "key": entry.key,
+            "value": null,
+            "tag": entry.tag,
+            "metadata": entry.metadata,
+            "expiresAt": entry.expires,
+            "expirationTtlMs": ttl,
+        }]
+    });
+    if let Some(retry_until_ms) = retry_until_ms {
+        request["retryUntilMs"] = json!(retry_until_ms.to_string());
+    }
+    let mut graph = StructuredValue::from_json(json!([request]))?;
+    let body = wire::array(&graph, &graph.root)?[0].clone();
+    let target = wire::array(&graph, wire::field(&graph, &body, "entries"))?[0].clone();
+    wire::set_bytes(&mut graph, &target, "value", entry.value)?;
+    Ok(graph)
 }
 
 impl Namespace {
@@ -299,6 +327,43 @@ impl Namespace {
         }
     }
 
+    /// Resolve the enrolled target for an identified stateless Raft write.
+    /// Keep this history with the request through all retries.
+    pub async fn raft_history(
+        &self,
+        context: &Context,
+    ) -> Result<Option<super::consensus::CellHistory>> {
+        self.check_stateless_raft_binding(context)?;
+        let deadline = raft_wire::deadline(context)?;
+        context.io.charge_subrequest().map_err(anyhow::Error::msg)?;
+        let history = crate::asyncrt::services()
+            .raft_lifecycle()
+            .application_service()?
+            .resolve_kv_history(
+                &policy_scope(&self.identity),
+                raft_wire::remaining(deadline)?,
+            )
+            .await?;
+        raft_wire::remaining(deadline)?;
+        context.check_binding_turn()?;
+        Ok(history)
+    }
+
+    fn check_stateless_raft_binding(&self, context: &Context) -> Result<()> {
+        context.check_binding_turn()?;
+        ensure!(
+            context.identity().is_none()
+                && context.raft_storage.is_none()
+                && context.state.raft_kv
+                && context
+                    .kv_bindings
+                    .values()
+                    .any(|identity| identity == self.identity.as_ref()),
+            super::consensus::CommandFailure::UnsupportedCapability
+        );
+        Ok(())
+    }
+
     async fn put_at(
         &self,
         context: &Context,
@@ -341,12 +406,18 @@ impl Namespace {
                 .await;
             }
         }
-        let mut args = StructuredValue::from_json(
-            json!([{ "entries":[{ "key":key, "value":null, "tag":tag, "metadata":metadata, "expiresAt":expires,"expirationTtlMs":ttl }] }]),
+        let args = inline_put_request(
+            Entry {
+                key: key.into(),
+                value: bytes,
+                reference: None,
+                tag: tag.into(),
+                metadata,
+                expires,
+            },
+            ttl,
+            None,
         )?;
-        let body = wire::array(&args, &args.root)?[0].clone();
-        let entry = wire::array(&args, wire::field(&args, &body, "entries"))?[0].clone();
-        wire::set_bytes(&mut args, &entry, "value", bytes)?;
         if let Some(deadline) = deadline {
             raft_wire::call_at(
                 context,
@@ -379,6 +450,69 @@ impl Namespace {
             deadline,
         )
         .await
+    }
+
+    /// Write inline text through a stateless Raft binding using its original
+    /// target, command identity and retry horizon. A resend uses the retained
+    /// command receipt and preserves the original revision and expiry.
+    pub async fn put_text_with_identity(
+        &self,
+        context: &Context,
+        key: &str,
+        text: &str,
+        options: PutOptions,
+        identity: PutIdentity,
+    ) -> Result<()> {
+        self.check_stateless_raft_binding(context)?;
+        let deadline = raft_wire::deadline(context)?;
+        check_key(key)?;
+        check_value(text.len())?;
+        ensure!(
+            text.len() <= policy::MAX_INLINE_VALUE_BYTES,
+            super::consensus::CommandFailure::UnsupportedCapability
+        );
+        let metadata = options
+            .metadata
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        if let Some(metadata) = &metadata {
+            check_metadata(metadata)?;
+        }
+        // Keep the request bytes stable across callers and clocks. The target
+        // checks absolute expiry on first execution and samples relative TTL.
+        let expiry = expiry(0, options.expiration, options.expiration_ttl)?;
+        let (expires, ttl) = if options.expiration_ttl.is_some() {
+            (None, expiry)
+        } else {
+            (expiry, None)
+        };
+        let request = inline_put_request(
+            Entry {
+                key: key.into(),
+                value: text.as_bytes().to_vec(),
+                reference: None,
+                tag: "text".into(),
+                metadata,
+                expires,
+            },
+            ttl,
+            Some(identity.retry_until_ms),
+        )?;
+        let mut scope = crate::host_rpc::CallScope::in_context(context, Some(deadline), None);
+        scope.kv_put_identity = Some(identity);
+        let reply = super::consensus::native_ingress::rpc(
+            context,
+            policy_scope(&self.identity),
+            Some(policy::cell_name(&self.identity, 0)),
+            PUT_IDENTIFIED.into(),
+            encode_rpc(&request)?,
+            scope,
+        )
+        .await?;
+        decode_rpc_result(&reply)?;
+        raft_wire::remaining(deadline)?;
+        context.check_binding_turn()
     }
 
     pub async fn put_bytes(
@@ -1159,8 +1293,14 @@ impl NamespaceCell {
                 )
                 .await?
             }
-            "__kvPut" => {
-                let entries = wire::array(&graph, field("entries"))?
+            "__kvPut" | PUT_IDENTIFIED => {
+                let identified = method == PUT_IDENTIFIED;
+                let entries = wire::array(&graph, field("entries"))?;
+                ensure!(
+                    !identified || (self.storage.is_raft() && entries.len() == 1),
+                    super::consensus::CommandFailure::UnsupportedCapability
+                );
+                let entries = entries
                     .iter()
                     .map(|entry| {
                         let field = |name| wire::field(&graph, entry, name);
@@ -1176,7 +1316,14 @@ impl NamespaceCell {
                                     .ok_or_else(|| error("expiration overflow"))?,
                             )
                         } else {
-                            wire::optional_number(field("expiresAt"))?
+                            let expires = wire::optional_number(field("expiresAt"))?;
+                            if identified {
+                                ensure!(
+                                    expires.is_none_or(|at| at > now()),
+                                    "KV_ERROR: expiration is in the past"
+                                );
+                            }
+                            expires
                         };
                         let reference = wire::optional_string(field("externalValue"))?;
                         let value = if reference.is_some() {
@@ -1192,11 +1339,19 @@ impl NamespaceCell {
                         } else {
                             wire::bytes(&graph, field("value"))?
                         };
+                        let tag = wire::string(field("tag"))?;
+                        ensure!(
+                            !identified
+                                || (reference.is_none()
+                                    && tag == "text"
+                                    && value.len() <= policy::MAX_INLINE_VALUE_BYTES),
+                            super::consensus::CommandFailure::UnsupportedCapability
+                        );
                         Ok(Entry {
                             key: wire::string(field("key"))?,
                             value,
                             reference,
-                            tag: wire::string(field("tag"))?,
+                            tag,
                             metadata: wire::optional_string(field("metadata"))?,
                             expires,
                         })

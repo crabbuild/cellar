@@ -111,6 +111,42 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
             Ok(json!({"count": result.count}))
         }
         "migrations" => Ok(json!(database.migrations(context, &ledger).await?)),
+        "prepare-held-child" => {
+            database
+                .exec(
+                    context,
+                    "CREATE TABLE held_child(id INTEGER PRIMARY KEY, commits INTEGER NOT NULL); \
+                     INSERT INTO held_child VALUES(1, 0);",
+                )
+                .await?;
+            Ok(Value::Null)
+        }
+        "held-child-state" => database
+            .prepare_read_only("SELECT commits FROM held_child WHERE id = 1")
+            .first(context, Some("commits"))
+            .await?
+            .ok_or_else(|| invalid("held child counter missing")),
+        "hold-child" => {
+            if request.path != "sdk" {
+                return Err(invalid("holding a child requires the probe cell"));
+            }
+            let storage = context.storage().map_err(sql::Error::from_error)?;
+            storage
+                .put_json("held-child-parent", &json!(request.key))
+                .map_err(sql::Error::from_error)?;
+            // The dependent binding's first source checkpoint admits the
+            // intent and the private parent write before it sends the child.
+            let committed = database
+                .prepare("UPDATE held_child SET commits = commits + 1 WHERE id = 1")
+                .run(context)
+                .await?;
+            if committed.meta.changes != 1 {
+                return Err(invalid("held child failed to commit once"));
+            }
+            // The fixture kills the parent leader after an independent read
+            // sees the dependent commit. This handler never returns a result.
+            std::future::pending().await
+        }
         "write" => {
             // The key and the effect commit in one batch, so a retry with the
             // same key returns the recorded result and never repeats the effect.
@@ -118,31 +154,48 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
                 .key
                 .clone()
                 .ok_or_else(|| invalid("operation key required"))?;
-            let recorded = database
-                .prepare(format!("SELECT result FROM {ops} WHERE key = ?1"))
-                .bind([BindValue::from(key.as_str())])
-                .first(context, Some("result"))
-                .await?;
-            if let Some(Value::String(recorded)) = recorded {
-                return serde_json::from_str(&recorded).map_err(|error| invalid(error.to_string()));
-            }
             let (id, value) = (request.integer("id")?, request.text("v")?);
             let result = json!({"id": id, "v": value});
+            let receipt = format!("SELECT result FROM {ops} WHERE key = ?1");
+            if let Some(recorded) = database
+                .prepare_read_only(&receipt)
+                .bind([BindValue::from(key.as_str())])
+                .first(context, Some("result"))
+                .await?
+            {
+                return check_receipt(&recorded, &result);
+            }
+            // A concurrent retry can see the key absent in its pinned read.
+            // Recheck in the write transaction before applying the effect.
             let applied = database
                 .batch(
                     context,
                     &[
                         database
-                            .prepare(format!("INSERT INTO {items}(id, v) VALUES(?1, ?2)"))
-                            .bind_json([json!(id), json!(value)])?,
+                            .prepare(format!(
+                                "INSERT INTO {items}(id, v) SELECT ?1, ?2
+                                 WHERE NOT EXISTS (SELECT 1 FROM {ops} WHERE key = ?3)"
+                            ))
+                            .bind_json([json!(id), json!(value), json!(key)])?,
                         database
-                            .prepare(format!("INSERT INTO {ops}(key, result) VALUES(?1, ?2)"))
-                            .bind([BindValue::from(key), BindValue::from(result.to_string())]),
+                            .prepare(format!(
+                                "INSERT INTO {ops}(key, result) VALUES(?1, ?2)
+                                 ON CONFLICT(key) DO NOTHING"
+                            ))
+                            .bind([
+                                BindValue::from(key.as_str()),
+                                BindValue::from(result.to_string()),
+                            ]),
+                        database.prepare(receipt).bind([BindValue::from(key)]),
                     ],
                 )
                 .await?;
-            changed(&applied, 2)?;
-            Ok(result)
+            let recorded = applied
+                .get(2)
+                .and_then(|result| result.results.first())
+                .and_then(|row| row.get("result"))
+                .ok_or_else(|| invalid("committed batch returned no operation receipt"))?;
+            check_receipt(recorded, &result)
         }
         "run" => {
             let result = database
@@ -208,6 +261,66 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
                 .all(context)
                 .await?;
             Ok(json!({"before": before, "rows": rows.results, "bookmark": session.get_bookmark()}))
+        }
+        "session_rollback" => {
+            let session = database.with_session(Some("first-unconstrained"))?;
+            let failure = session
+                .batch(
+                    context,
+                    &[
+                        session.prepare(format!("UPDATE {items} SET n = n + 1 WHERE id = 10")),
+                        session.prepare(format!(
+                            "INSERT INTO {items}(id, v) VALUES(10, 'duplicate')"
+                        )),
+                    ],
+                )
+                .await
+                .err()
+                .ok_or_else(|| invalid("session batch accepted a duplicate key"))?;
+            if unresolved(&failure) {
+                return Err(failure);
+            }
+            Ok(json!({
+                "family": failure.family,
+                "duplicate": failure.cause().contains("UNIQUE constraint failed"),
+                "bookmark": session.get_bookmark(),
+            }))
+        }
+        "foreign_batch" => {
+            let foreign_binding = if request.database == "d0" {
+                "DB1"
+            } else {
+                "DB0"
+            };
+            let foreign = context
+                .sql(foreign_binding)
+                .map_err(sql::Error::from_error)?;
+            let statements = [
+                database.prepare(format!("UPDATE {items} SET n = n + 1 WHERE id = 10")),
+                foreign.prepare(format!("UPDATE {items} SET n = n + 1 WHERE id = 11")),
+            ];
+            let direct = database
+                .batch(context, &statements)
+                .await
+                .err()
+                .ok_or_else(|| invalid("database accepted a foreign statement"))?;
+            if unresolved(&direct) {
+                return Err(direct);
+            }
+            let session = database.with_session(Some("first-primary"))?;
+            let bound = session
+                .batch(context, &statements)
+                .await
+                .err()
+                .ok_or_else(|| invalid("session accepted a foreign statement"))?;
+            if unresolved(&bound) {
+                return Err(bound);
+            }
+            Ok(json!({
+                "database": direct.family,
+                "session": bound.family,
+                "bookmark": session.get_bookmark(),
+            }))
         }
         "database_isolation" => database
             .prepare_read_only(
@@ -358,8 +471,22 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
     }
 }
 
+fn check_receipt(recorded: &Value, expected: &Value) -> Result<Value> {
+    let recorded = recorded
+        .as_str()
+        .ok_or_else(|| invalid("invalid operation receipt"))?;
+    let recorded =
+        serde_json::from_str::<Value>(recorded).map_err(|error| invalid(error.to_string()))?;
+    if recorded != *expected {
+        return Err(invalid(
+            "operation key was already used with different input",
+        ));
+    }
+    Ok(recorded)
+}
+
 /// Every operation the probe class registers for the `sdk` path.
-pub const OPERATIONS: [&str; 16] = [
+pub const OPERATIONS: [&str; 19] = [
     "migrate",
     "migrations",
     "write",
@@ -368,6 +495,8 @@ pub const OPERATIONS: [&str; 16] = [
     "batch_refused",
     "session",
     "session_resume",
+    "session_rollback",
+    "foreign_batch",
     "database_isolation",
     "reads",
     "read_only",
@@ -376,6 +505,7 @@ pub const OPERATIONS: [&str; 16] = [
     "bind_values",
     "limits",
     "state",
+    "hold-child",
 ];
 
 /// How a failed operation ended.
@@ -399,8 +529,9 @@ pub fn classify(error: sql::Error) -> Failure {
 }
 
 /// Whether a consensus or dispatch failure in the error's source chain left
-/// the call's outcome unknown. Both a named binding call and a shared ingress
-/// route can retain the failure behind an `Arc`.
+/// the call unresolved. A failed binding call can wrap a command error, while
+/// a pinned read can return a shared dispatch error directly. The shared
+/// error's source does not expose the wrapped error as a separate chain item.
 fn unresolved(error: &sql::Error) -> bool {
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
@@ -411,6 +542,7 @@ fn unresolved(error: &sql::Error) -> bool {
             || cause.is::<CellDispatchError>()
             || cause.is::<Arc<CellDispatchError>>()
             || cause.is::<CellCommandError>()
+            || cause.is::<Arc<CellCommandError>>()
         {
             return true;
         }
@@ -444,18 +576,31 @@ mod tests {
 
     #[test]
     fn only_host_failures_leave_a_call_unresolved() -> anyhow::Result<()> {
-        let deadline = CellDispatchError::Runtime(RuntimeError::DeadlineExceeded);
-        let same_message = sql::Error::from_message(deadline.to_string());
-        let host_failure = sql::Error::from_error(anyhow::Error::new(Arc::new(deadline)));
         let answer = anyhow::anyhow!("SQL_ERROR: no such table: missing");
         for (error, expected) in [
             (lost_reply()?, true),
-            (host_failure, true),
-            (same_message, false),
             (sql::Error::from_error(answer), false),
         ] {
             anyhow::ensure!(unresolved(&error) == expected, "{error}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_read_deadline_is_not_a_sql_refusal() {
+        let deadline = CellDispatchError::Runtime(RuntimeError::DeadlineExceeded);
+        let failure = sql::Error::from_error(anyhow::Error::new(Arc::new(deadline)));
+        assert!(matches!(classify(failure), Failure::Unresolved(_)));
+    }
+
+    #[test]
+    fn receipt_replay_requires_the_original_write_input() -> anyhow::Result<()> {
+        let original = json!({"id": 1, "v": "one"});
+        let recorded = Value::String(original.to_string());
+        assert_eq!(check_receipt(&recorded, &original)?, original);
+        let failure = check_receipt(&recorded, &json!({"id": 2, "v": "two"})).unwrap_err();
+        assert_eq!(failure.family, "SQL_TYPE_ERROR");
+        assert!(failure.cause().contains("different input"));
         Ok(())
     }
 }

@@ -1,0 +1,559 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Case 4 through the public producer and Queue consumer on independent brokers.
+#![allow(clippy::disallowed_methods)] // Outer fixture deadlines run outside all voters.
+
+use super::{
+    evidence::{Outcome, OutcomeKind},
+    primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record},
+    primitive_relay::Relay,
+};
+use anyhow::{ensure, Context as _, Result};
+use base64::Engine as _;
+use futures_util::future::BoxFuture;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, time::Duration};
+
+#[path = "cell_group_primitive_queue_clock.rs"]
+mod clock;
+#[path = "cell_group_primitive_queue_crash.rs"]
+mod crash;
+
+const SEND: &[&str] = &[
+    "cellar::sdk::Context::queue",
+    "cellar::sdk::queue",
+    "cellar::sdk::queue::Producer",
+    "cellar::sdk::queue::Producer::name",
+    "cellar::sdk::queue::Producer::send",
+    "cellar::sdk::queue::SendOptions",
+    "cellar::sdk::queue::SendResult",
+];
+const VALUE: &[&str] = &["cellar::sdk::queue::Producer::send_value"];
+const BATCH: &[&str] = &[
+    "cellar::sdk::queue::Producer::send_batch",
+    "cellar::sdk::queue::BatchEntry",
+];
+const METRICS: &[&str] = &[
+    "cellar::sdk::queue::Producer::metrics",
+    "cellar::sdk::queue::QueueMetrics",
+    "cellar::sdk::QueueLimits",
+    "cellar::sdk::QueueLimits::unrestricted",
+    "cellar::sdk::QueueLimits::validate",
+];
+const DELIVERY: &[&str] = &[
+    "cellar::sdk::Invocation::Queue",
+    "cellar::sdk::queue::Body",
+    "cellar::sdk::queue::dispatch",
+    "cellar::sdk::queue::Event",
+    "cellar::sdk::queue::Event::ack_all",
+    "cellar::sdk::queue::Event::messages",
+    "cellar::sdk::queue::Event::metrics",
+    "cellar::sdk::queue::Event::queue",
+    "cellar::sdk::queue::Event::retry_all",
+    "cellar::sdk::queue::Message",
+    "cellar::sdk::queue::Message::ack",
+    "cellar::sdk::queue::Message::retry",
+    "cellar::sdk::queue::QueueContentType",
+    "cellar::sdk::queue::QueueContentType::as_str",
+];
+
+#[derive(Default)]
+pub struct Queue {
+    records: BTreeMap<Path, Vec<Record>>,
+    pending: BTreeMap<Path, Operation>,
+}
+
+struct Operation {
+    path: Path,
+    name: &'static str,
+    identity: String,
+    retry_until: u64,
+    body: Value,
+}
+
+impl Operation {
+    fn new(
+        path: Path,
+        name: &'static str,
+        binding: &str,
+        input: Value,
+        delay: Option<u32>,
+    ) -> Result<Self> {
+        let mut client = [0u8; 16];
+        getrandom::fill(&mut client)
+            .map_err(|error| anyhow::anyhow!("Queue command identity: {error}"))?;
+        Ok(Self {
+            path,
+            name,
+            identity: format!("{}:1", hex::encode(client)),
+            retry_until: u64::try_from(cellar::asyncrt::wall_ms())? + 120_000,
+            body: json!({"path":path.name(),"operation":name,"binding":binding,"input":input,"delay_seconds":delay}),
+        })
+    }
+
+    fn base<'a>(&self, deployment: &'a Deployment, slot: usize) -> &'a str {
+        let slot = &deployment.slots[slot];
+        if self.path == Path::Sdk {
+            &slot.command
+        } else {
+            &slot.public
+        }
+    }
+
+    async fn send(&self, deployment: &Deployment, base: &str) -> Result<Value> {
+        let request = match self.path {
+            Path::Sdk => deployment
+                .client
+                .post(format!("{base}/sdk/p0/queue-{}", self.name))
+                .header("x-command-id", &self.identity)
+                .header("x-retry-until-ms", self.retry_until.to_string())
+                .header("x-command-timeout-ms", "30000"),
+            Path::Native | Path::Axum => {
+                deployment
+                    .client
+                    .post(format!("{base}/{}/queue/{}", self.path.name(), self.name))
+            }
+            Path::Admin => anyhow::bail!("operator path cannot send a Queue binding request"),
+        };
+        let response = request
+            .bearer_auth(&deployment.token)
+            .json(&self.body)
+            .send()
+            .await?;
+        let status = response.status();
+        let value: Value = response.json().await?;
+        ensure!(
+            status == 200,
+            "{} Queue {}: {status} {value}",
+            self.path.name(),
+            self.name
+        );
+        let result = if self.path == Path::Sdk {
+            ensure!(
+                value["durability"] == deployment.configuration.minimum
+                    && value["sequence"].as_u64().is_some_and(|value| value > 0),
+                "Queue SDK command lacks its durability proof: {value}"
+            );
+            &value["result"]
+        } else {
+            &value
+        };
+        result.get("ok").cloned().context("Queue result")
+    }
+}
+
+async fn backlog(deployment: &Deployment, slot: usize, binding: &str) -> Result<Value> {
+    let request = Operation::new(Path::Native, "metrics", binding, Value::Null, None)?;
+    request
+        .send(deployment, request.base(deployment, slot))
+        .await
+}
+
+async fn peek(
+    deployment: &Deployment,
+    slot: usize,
+    queue: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let reply = deployment
+        .operator()?
+        .call(
+            deployment,
+            slot,
+            &cellar::engine_api::queue_cell_scope(queue),
+            queue,
+            &json!({"op":"peek","limit":limit}),
+        )
+        .await?;
+    Ok(reply["messages"]
+        .as_array()
+        .context("Queue peek rows")?
+        .clone())
+}
+
+fn message_row<'a>(rows: &'a [Value], body: &str) -> Result<&'a Value> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(body);
+    let mut rows = rows.iter().filter(|row| row["bodyBase64"] == encoded);
+    let row = rows
+        .next()
+        .with_context(|| format!("missing Queue body {body}"))?;
+    ensure!(rows.next().is_none(), "duplicate Queue body {body}");
+    Ok(row)
+}
+
+fn count(metrics: &Value) -> Result<f64> {
+    metrics["metrics"]["count"]
+        .as_f64()
+        .context("finite Queue backlog")
+}
+
+#[derive(Deserialize)]
+struct DeliveredBatch {
+    queue: String,
+    wall_ms: i64,
+    backlog_count: f64,
+    messages: Vec<Message>,
+    settlement: String,
+    stale_refused: bool,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    identity: String,
+    body: Value,
+    content_type: String,
+    timestamp_ms: i64,
+    attempts: u16,
+}
+
+async fn deliveries(deployment: &Deployment) -> Result<Vec<DeliveredBatch>> {
+    let mut batches = Vec::new();
+    for slot in &deployment.slots[..3] {
+        batches.extend(deliveries_on(deployment, slot.index).await?);
+    }
+    Ok(batches)
+}
+
+async fn deliveries_on(deployment: &Deployment, slot: usize) -> Result<Vec<DeliveredBatch>> {
+    let (status, value) = deployment
+        .get(&format!("{}/observe-queue", deployment.slots[slot].command))
+        .await?;
+    ensure!(
+        status == 200,
+        "voter {slot} Queue observations: {status} {value}"
+    );
+    Ok(serde_json::from_value(value)?)
+}
+
+async fn drain(deployment: &Deployment, observer: usize, dead_count: f64) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if count(&backlog(deployment, observer, "Q0").await?)? == 0.0
+                && count(&backlog(deployment, observer, "D0").await?)? == dead_count
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("Queue delivery and settlement did not finish")?
+}
+
+fn check_deliveries(batches: &[DeliveredBatch], path: Path) -> Result<()> {
+    let tag = path.name();
+    let groups = [
+        (json!(format!("single/{tag}")), 1, "text"),
+        (json!({"value":tag}), 1, "structured"),
+        (json!(format!("good/{tag}")), 1, "text"),
+        (json!(format!("retry/{tag}")), 2, "text"),
+        (json!(format!("dead/{tag}")), 2, "text"),
+        (json!(format!("retry-all/{tag}/first")), 2, "text"),
+        (json!(format!("retry-all/{tag}/second")), 2, "text"),
+    ];
+    for (input, expected_attempts, encoding) in &groups {
+        let mut matches: Vec<_> = batches
+            .iter()
+            .filter(|batch| batch.queue == "primitive-q0")
+            .flat_map(|batch| batch.messages.iter().map(move |message| (batch, message)))
+            .filter(|(_, message)| &message.body == input)
+            .collect();
+        matches.sort_by_key(|(_, message)| message.attempts);
+        ensure!(
+            matches.len() == *expected_attempts,
+            "{tag} {input} deliveries: {}",
+            matches.len()
+        );
+        let identity = &matches[0].1.identity;
+        for (n, (batch, message)) in matches.iter().enumerate() {
+            ensure!(
+                !identity.is_empty()
+                    && &message.identity == identity
+                    && message.attempts as usize == n + 1
+                    && message.content_type == *encoding
+                    && batch.stale_refused
+                    && batch.backlog_count >= 0.0,
+                "{tag} {input} delivery identity, attempt, encoding, metrics or retired handle"
+            );
+            if input == &groups[0].0 {
+                ensure!(
+                    batch.wall_ms - message.timestamp_ms >= 1000,
+                    "delayed message dispatched before its due time"
+                );
+            }
+            if *input == groups[3].0 && n == 0 {
+                ensure!(
+                    batch.settlement == "per-message"
+                        && batch
+                            .messages
+                            .iter()
+                            .any(|message| message.body == groups[2].0),
+                    "the original partial batch must contain its acknowledged and retried members"
+                );
+            }
+            if input == &groups[5].0 || input == &groups[6].0 {
+                ensure!(
+                    batch.messages.len() == 2
+                        && batch.settlement == if n == 0 { "retry-all" } else { "ack-all" },
+                    "batch-wide retry and acknowledgement must settle the same pair"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Queue {
+    fn record(
+        &mut self,
+        path: Path,
+        symbols: &[&'static str],
+        step: &str,
+        kind: OutcomeKind,
+        expected: &Value,
+        actual: &Value,
+        proof: &str,
+    ) -> Result<()> {
+        ensure!(expected == actual, "{} Queue {step}: {actual}", path.name());
+        let expected = serde_json::to_vec(expected)?;
+        let actual = serde_json::to_vec(actual)?;
+        self.records
+            .entry(path)
+            .or_default()
+            .extend(symbols.iter().map(|&symbol| Record {
+                symbol,
+                identity: format!("{step}/{symbol}"),
+                expected: Outcome::new(kind, &expected, &expected, None),
+                observed: Outcome::new(kind, &actual, &actual, None),
+                proof: proof.into(),
+                duplicate_commits: 0,
+            }));
+        Ok(())
+    }
+
+    async fn baseline(&mut self, deployment: &Deployment, slot: usize, path: Path) -> Result<()> {
+        let tag = path.name();
+        let observer = (slot + 1) % 3;
+        let script = [
+            ("send", SEND, json!(format!("single/{tag}")), Some(1)),
+            ("send-value", VALUE, json!({"value":tag}), None),
+            (
+                "send-batch",
+                BATCH,
+                json!([
+                    format!("good/{tag}"),
+                    format!("retry/{tag}"),
+                    format!("dead/{tag}")
+                ]),
+                None,
+            ),
+            (
+                "send-batch",
+                &[][..],
+                json!([
+                    format!("retry-all/{tag}/first"),
+                    format!("retry-all/{tag}/second")
+                ]),
+                None,
+            ),
+        ];
+        for (name, symbols, input, delay) in script {
+            let operation = Operation::new(path, name, "Q0", input, delay)?;
+            let reply = operation
+                .send(deployment, operation.base(deployment, slot))
+                .await?;
+            ensure!(count(&reply)? >= 0.0 && reply["limits_validated"] == true);
+            self.record(
+                path,
+                symbols,
+                name,
+                OutcomeKind::Committed,
+                &json!("primitive-q0"),
+                &reply["queue"],
+                &deployment.configuration.minimum,
+            )?;
+            let expected_dead = (slot + usize::from(name == "send-batch")) as f64;
+            drain(deployment, observer, expected_dead).await?;
+        }
+        check_deliveries(&deliveries(deployment).await?, path)?;
+        let operation = Operation::new(path, "metrics", "Q0", Value::Null, None)?;
+        let observed = operation
+            .send(deployment, operation.base(deployment, slot))
+            .await?;
+        let expected = json!({"queue":"primitive-q0","metrics":{"count":0.0,"bytes":0.0},"limits_validated":true});
+        self.record(
+            path,
+            METRICS,
+            "metrics",
+            OutcomeKind::Observed,
+            &expected,
+            &observed,
+            "none",
+        )?;
+        self.record(
+            path,
+            DELIVERY,
+            "delivery",
+            OutcomeKind::Observed,
+            &expected,
+            &backlog(deployment, observer, "Q0").await?,
+            "none",
+        )
+    }
+
+    async fn lose(
+        &mut self,
+        deployment: &Deployment,
+        slot: usize,
+        path: Path,
+        faults: &mut Faults,
+    ) -> Result<()> {
+        let transfer = format!("lost-{}", path.name());
+        let operation = Operation::new(
+            path,
+            "transfer",
+            "D0",
+            json!([{
+                "transferId": transfer, "deadLetterSource": "primitive-q0",
+                "entry":{"id":transfer,"body":[1,2,3],"contentType":"bytes","size":3}
+            }]),
+            None,
+        )?;
+        let upstream = operation
+            .base(deployment, slot)
+            .strip_prefix("http://")
+            .context("Queue relay upstream")?;
+        let relay = Relay::start(upstream.parse()?).await?;
+        let observer = (slot + 1) % 3;
+        let before = count(&backlog(deployment, observer, "D0").await?)?;
+        relay.arm();
+        let lost = operation
+            .send(deployment, &format!("http://{}", relay.address()))
+            .await;
+        ensure!(lost.is_err(), "Queue relay returned the reply");
+        relay.settled(1)?;
+        ensure!(
+            count(&backlog(deployment, observer, "D0").await?)? == before + 1.0,
+            "destination did not independently observe one accepted transfer"
+        );
+        faults.push(path, "commit-reply-lost", &transfer);
+        self.pending.insert(path, operation);
+        Ok(())
+    }
+
+    async fn recover(
+        &mut self,
+        deployment: &Deployment,
+        slot: usize,
+        path: Path,
+        faults: &mut Faults,
+    ) -> Result<()> {
+        let pending = self
+            .pending
+            .remove(&path)
+            .context("missing lost Queue transfer")?;
+        let identity = pending.body["input"][0]["transferId"]
+            .as_str()
+            .context("transfer identity")?;
+        let observer = (slot + 2) % 3;
+        let before = count(&backlog(deployment, observer, "D0").await?)?;
+        ensure!(
+            before == 6.0,
+            "expected the three dead letters and three accepted transfer IDs"
+        );
+        let reply = pending
+            .send(deployment, pending.base(deployment, (slot + 1) % 3))
+            .await?;
+        ensure!(reply == json!({"queue":"primitive-dlq0","accepted":true}));
+        let after = count(&backlog(deployment, observer, "D0").await?)?;
+        ensure!(
+            after == before,
+            "same transfer identity duplicated the accepted DLQ message"
+        );
+        faults.push(path, "same-id-reconciled", identity);
+        self.record(
+            path,
+            &["cellar::sdk::queue::Producer::metrics"],
+            identity,
+            OutcomeKind::Observed,
+            &json!(before),
+            &json!(after),
+            "none",
+        )
+    }
+}
+
+impl FamilyDriver for Queue {
+    fn entries(&self) -> &'static [&'static str] {
+        &["queue"]
+    }
+
+    fn coverage(&self) -> Vec<(&'static str, Vec<Path>)> {
+        [SEND, VALUE, BATCH, METRICS, DELIVERY]
+            .into_iter()
+            .flatten()
+            .map(|&symbol| (symbol, Path::APPLICATION.to_vec()))
+            .collect()
+    }
+
+    fn prepare<'a>(&'a mut self, deployment: &'a Deployment) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            deployment.enroll_probes(Duration::from_secs(30)).await?;
+            for cell in 0..deployment.configuration.occupancy {
+                for prefix in ["Q", "D"] {
+                    let result = backlog(deployment, 0, &format!("{prefix}{cell}")).await?;
+                    ensure!(count(&result)? == 0.0, "fresh Queue is not empty: {result}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn phase<'a>(
+        &'a mut self,
+        phase: Phase,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
+                match phase {
+                    Phase::Baseline => self.baseline(deployment, slot, path).await?,
+                    Phase::LoseReplies { leader: None } => {
+                        self.lose(deployment, slot, path, faults).await?
+                    }
+                    Phase::Reconcile { joined: None } => {
+                        self.recover(deployment, slot, path, faults).await?
+                    }
+                    _ => anyhow::bail!("Queue retry driver received {phase:?}"),
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn records(&mut self, path: Path) -> Result<Vec<Record>> {
+        self.records
+            .remove(&path)
+            .context("missing Queue proof records")
+    }
+
+    fn verify_retry_recovery<'a>(
+        &'a mut self,
+        plan: &'a crate::evidence::Plan,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(crash::exercise(self, plan, deployment, faults))
+    }
+
+    fn clock<'a>(
+        &'a mut self,
+        plan: &'a crate::evidence::Plan,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(clock::exercise(self, plan, deployment, faults))
+    }
+}

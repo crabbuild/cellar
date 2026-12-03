@@ -1973,6 +1973,17 @@ impl RaftClass {
         } else {
             super::native_rpc::has_ingress_nonce(input)
         };
+        if self.name == crate::deploy::KV_CLASS
+            && contract.operation == super::super::kv::PUT_IDENTIFIED
+        {
+            anyhow::ensure!(
+                id.client
+                    .bytes()
+                    .starts_with(super::super::kv::PUT_IDENTITY_PREFIX)
+                    && !nonce,
+                super::CommandFailure::UnsupportedCapability
+            );
+        }
         let ingress_class = matches!(
             self.name.as_str(),
             crate::deploy::SQL_CLASS

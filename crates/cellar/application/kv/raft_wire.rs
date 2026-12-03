@@ -382,8 +382,9 @@ pub(super) async fn published_value(encoded: &str) -> Result<(String, usize)> {
         crate::storage::capture_raft_dispatch()?.ok_or(CommandFailure::UnsupportedCapability)?;
     let source = dispatch.binding_source()?;
     let history = source.history.clone();
+    let command = source.parent;
     let guard = crate::storage::raft_payloads::record(
-        source.parent,
+        command,
         &source.history,
         history.clone(),
         object.clone(),
@@ -394,21 +395,28 @@ pub(super) async fn published_value(encoded: &str) -> Result<(String, usize)> {
         .kv_payload_store(&history, source.configuration)?;
     let pin_history = history.clone();
     let pin_object = object.clone();
+    tracing::debug!(target: "cellar::raft::kv_payload", ?command, phase = "checkpoint-before-pin");
     dispatch
         .schedule_io(move |timeout| async move {
-            store
+            tracing::debug!(target: "cellar::raft::kv_payload", ?command, phase = "pin-entered",
+                remaining_ms = timeout.as_millis());
+            let result = store
                 .protect_command(&pin_history, &pin_object, guard, false, timeout)
-                .await
+                .await;
+            tracing::debug!(target: "cellar::raft::kv_payload", ?command, phase = "pin-returned",
+                success = result.is_ok());
+            result
         })
         .future
         .await??;
     crate::storage::raft_payloads::record(
-        source.parent,
+        command,
         &source.history,
         history.clone(),
         object.clone(),
         true,
     )?;
+    tracing::debug!(target: "cellar::raft::kv_payload", ?command, phase = "guard-confirmed");
     Ok((
         serde_json::to_string(&Reference {
             format: 1,

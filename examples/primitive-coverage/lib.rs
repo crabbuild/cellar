@@ -4,4 +4,5 @@
 #![allow(clippy::disallowed_methods)]
 
 pub mod configuration;
+pub mod queue;
 pub mod unmanaged;
