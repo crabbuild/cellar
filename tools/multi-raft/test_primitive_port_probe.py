@@ -17,7 +17,7 @@ def observation(slot, term, leader, committed):
     return {
         "namespace": "probe", "group": "05" * 16, "incarnation": "04" * 16,
         "membership_revision": 1, "member": slot + 1, "term": term,
-        "leader": leader + 1, "committed": committed, "ready": True,
+        "leader": leader + 1, "committed": committed, "applied": committed, "ready": True,
     }
 
 
@@ -351,6 +351,7 @@ class LeasedWebSocketTests(unittest.TestCase):
             probe.exercise_leased(lab, lab.processes, record)
         self.assertNotIn("socket_owner_kill", record)
 
+
     def test_journal_requires_one_retained_restart_for_the_first_leader(self):
         process = "f" * 64
         start = event("start", process)
@@ -376,3 +377,85 @@ class LeasedWebSocketTests(unittest.TestCase):
             lab.frames = frames
             with self.assertRaises(RunnerError):
                 probe.wait_frames(lab, 0, 77, ["0", "1", "2"])
+
+
+class FakeInvocationRelayLab(FakeLeasedLab):
+    def __init__(self, refusal=503):
+        super().__init__()
+        self.refusal = refusal
+        self.hits = 0
+        self.opened = threading.Event()
+        self.transferred = threading.Event()
+
+    def request(self, slot, path, timeout, **kwargs):
+        result = super().request(slot, path, timeout, **kwargs)
+        if path == "/transfer/probe":
+            self.transferred.set()
+        return result
+
+    def action(self, slot, operation):
+        if operation == "invocation-relays":
+            assert slot == self.leader
+            self.hits += 1
+            return {"tcp": "0", "websocket": "1"}
+        if operation == "socket-endpoint":
+            return {"generation": 1, "hits": self.hits, "resource": "a" * 64}
+        return super().action(slot, operation)
+
+    def command(self, slot, operation, client, sequence, timeout_ms):
+        assert slot == 0 and operation == "hold-invocation-relays"
+        assert sequence == 1 and timeout_ms == probe.HELD_INVOCATION_MS
+        self.hits += 1
+        self.opened.set()
+        assert self.transferred.wait(5), "Test driver did not transfer leadership"
+        return self.refusal, {"failure": "NotReady", "ambiguous": False}
+
+    def relays(self, resource, timeout):
+        if self.opened.is_set() and not self.transferred.is_set():
+            return [{"pid": pid, "start_ticks": 300} for pid in (60, 61)]
+        return []
+
+    def websocket_upgrades(self, resource, timeout):
+        return self.hits
+
+
+class InvocationRelayTests(unittest.TestCase):
+    def test_term_change_ends_both_relays_with_every_process_alive(self):
+        lab, record = FakeInvocationRelayLab(), {}
+        probe.exercise_invocation_relays(lab, lab.processes, record)
+        self.assertEqual([relay["pid"] for relay in record["before"]["relays"]], [60, 61])
+        self.assertEqual(record["transfer"]["voters"][1]["term"], 4)
+        self.assertEqual(record["transfer"]["endpoint"]["hits"], 2)
+        self.assertEqual(record["after"]["endpoint"]["hits"], 3)
+        self.assertTrue(record["destroyed"])
+        self.assertFalse(any(call[0] == "kill" for call in lab.calls))
+
+    def test_a_late_success_from_the_original_invocation_refuses_the_probe(self):
+        lab, record = FakeInvocationRelayLab(refusal=200), {}
+        with self.assertRaisesRegex(RunnerError, "public refusal"):
+            probe.exercise_invocation_relays(lab, lab.processes, record)
+        self.assertNotIn("after", record)
+
+    def test_relay_processes_alone_do_not_start_the_cut(self):
+        lab, record = FakeInvocationRelayLab(), {}
+        with patch.object(lab, "websocket_upgrades", side_effect=[1, 2]) as hits:
+            probe.exercise_invocation_relays(lab, lab.processes, record)
+        self.assertEqual(hits.call_count, 2)
+        self.assertTrue(record["destroyed"])
+
+    def test_transfer_waits_for_the_intended_voter_to_apply_the_leader_floor(self):
+        class SlowTarget(FakeInvocationRelayLab):
+            candidate_reads = 0
+
+            def request(self, slot, path, timeout, **kwargs):
+                status, response = super().request(slot, path, timeout, **kwargs)
+                if path == "/observe/probe" and slot == 1 and self.opened.is_set() and self.term == 3:
+                    self.candidate_reads += 1
+                    if self.candidate_reads == 1:
+                        response["applied"] -= 1
+                if path == "/transfer/probe":
+                    assert self.candidate_reads == 2
+                return status, response
+
+        lab = SlowTarget()
+        probe.exercise_invocation_relays(lab, lab.processes, {})

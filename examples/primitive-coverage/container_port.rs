@@ -6,7 +6,8 @@ use cellar::sdk::{
         BindingJournal, BindingObservation, Container, ExecOptions, FilePath, StartOptions,
     },
     http::{Headers, OutboundRequest},
-    websocket::{Message, UpgradeResponse},
+    sockets::SocketOptions,
+    websocket::{Message, SocketEvent, UpgradeResponse},
     Context, ExecutionDomain, Invocation, Output,
 };
 use cellar_container::{
@@ -87,6 +88,8 @@ enum Action {
     Upgrade,
     Send(String),
     SocketEndpoint,
+    InvocationRelays,
+    HoldInvocationRelays,
     Destroy,
 }
 
@@ -104,6 +107,9 @@ done
 case "$target" in
 /decline)
   printf 'HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' ;;
+/invocation-tcp)
+  printf 0
+  cat >/dev/null ;;
 /socket)
   [ -n "$key" ]
   accept=$(printf '%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11' "$key" | sha1sum | cut -d ' ' -f 1 | xxd -r -p | base64)
@@ -207,6 +213,50 @@ async fn endpoint(context: &Context, container: &Container, path: &str) -> Resul
     }))
 }
 
+async fn invocation_relays(context: &Context, container: &Container, hold: bool) -> Result<Value> {
+    let port = container.port(context, PORT)?;
+    let tcp = port.connect(context, SocketOptions::default())?;
+    tcp.opened().await?;
+    let writer = tcp.writable.get_writer()?;
+    writer
+        .write(
+            context,
+            b"GET /invocation-tcp HTTP/1.1\r\nHost: container\r\n\r\n".to_vec(),
+        )
+        .await?;
+    writer.release_lock();
+    let reader = tcp.readable.get_reader()?;
+    ensure!(reader.read(context).await? == b"0", "unexpected TCP reply");
+    reader.release_lock();
+
+    let headers = Headers::new();
+    headers.set("sec-websocket-protocol", PROTOCOL)?;
+    let UpgradeResponse::Upgraded(websocket) = port
+        .connect_websocket(context, "ws://container/socket", headers)
+        .await?
+    else {
+        anyhow::bail!("invocation WebSocket upgrade declined");
+    };
+    ensure!(websocket.protocol() == PROTOCOL);
+    ensure!(matches!(
+        websocket.next(context).await?,
+        SocketEvent::Text(frame) if frame == "0"
+    ));
+    if hold {
+        // Wait with both transports open and no response until the driver
+        // transfers leadership. The server cannot send a second frame unasked.
+        let _ = websocket.next(context).await?;
+        anyhow::bail!("invocation WebSocket ended before returning a receipt");
+    }
+    websocket.send_text(context, "1")?;
+    ensure!(matches!(
+        websocket.next(context).await?,
+        SocketEvent::Text(frame) if frame == "1"
+    ));
+    tcp.close(context).await?;
+    Ok(json!({"tcp":"0","websocket":"1"}))
+}
+
 pub(crate) async fn execute(context: &Context, input: &str) -> Result<Value> {
     let container = context.container()?;
     match serde_json::from_str(input)? {
@@ -289,6 +339,14 @@ pub(crate) async fn execute(context: &Context, input: &str) -> Result<Value> {
             Ok(json!({"id":state.id}))
         }
         Action::SocketEndpoint => endpoint(context, &container, UPGRADE_HITS).await,
+        action @ (Action::InvocationRelays | Action::HoldInvocationRelays) => {
+            invocation_relays(
+                context,
+                &container,
+                matches!(action, Action::HoldInvocationRelays),
+            )
+            .await
+        }
         Action::Destroy => {
             container.destroy(context).await?;
             Ok(json!({"destroyed":true}))

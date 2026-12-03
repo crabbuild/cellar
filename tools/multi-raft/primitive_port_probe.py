@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""One diagnostic: public Docker Port fetches around an RF3 leader SIGKILL.
+"""Public Docker Port diagnostics with independent RF3 voters.
 
 Use a dedicated, available Colima lab and committed source. The voter and
 controller images must both carry that revision and its source inventory.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -35,6 +36,7 @@ SOCKET_STATE = "/sdk/p0/container-port-socket-state"
 PROVIDER_LEASE_SECONDS = 90
 CONTROLLER_PORT = 7801
 SDK_TIMEOUT_MS = 5000
+HELD_INVOCATION_MS = 30_000
 OBSERVE_SECONDS = 90
 DEPLOYMENT = {"feature": "native", "target": "sql", "image": "materialized",
               "minimum": "quorum", "namespace": "unmanaged", "occupancy": 1}
@@ -129,18 +131,21 @@ class PortLab(Docker):
 
     def action(self, slot, operation):
         self.command_sequence += 1
-        expiry = int(self.lab.run("date +%s%3N", timeout=5)) + 60_000
-        status, body = self.request(slot, "/sdk/p0/container-port", 10, body=operation, headers={
-            "x-command-id": f"{self.client}:{self.command_sequence}",
-            "x-command-timeout-ms": str(SDK_TIMEOUT_MS),
-            "x-retry-until-ms": str(expiry),
-        })
+        status, body = self.command(slot, operation, self.client, self.command_sequence, SDK_TIMEOUT_MS)
         require(status == 200 and body.get("durability") == "quorum"
                 and type(body.get("sequence")) is int,
                 f"Public container {operation} did not return a quorum receipt: {status} {body}")
         result = body.get("result", {}).get("ok")
         require(isinstance(result, dict), f"Public container {operation} did not return an outcome")
         return {"sequence": body["sequence"], **result}
+
+    def command(self, slot, operation, client, sequence, timeout_ms):
+        expiry = int(self.lab.run("date +%s%3N", timeout=5)) + 60_000
+        return self.request(slot, "/sdk/p0/container-port", timeout_ms / 1000 + 5, body=operation, headers={
+            "x-command-id": f"{client}:{sequence}",
+            "x-command-timeout-ms": str(timeout_ms),
+            "x-retry-until-ms": str(expiry),
+        })
 
     def process_state(self, process):
         output = self.lab.docker("inspect", "--format", "{{json .State}}", process, timeout=15)
@@ -159,15 +164,30 @@ class PortLab(Docker):
         return {"resource": resource, "pid": pid, "start_ticks": listener_start(stat, pid)}
 
     def relay(self, resource, timeout=15):
+        relays = self.relays(resource, timeout)
+        require(len(relays) <= 1, "More than one physical port relay is running")
+        return relays[0] if relays else None
+
+    def relays(self, resource, timeout):
         require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
         output = self.lab.docker("top", resource, "-eo", "pid,args", timeout=timeout)
-        pids = matching_pids(output, RELAY)
-        require(len(pids) <= 1, "More than one physical port relay is running")
-        if not pids:
-            return None
-        pid, = pids
-        stat = self.lab.run(f"cat /proc/{pid}/stat", timeout=timeout).strip()
-        return {"pid": pid, "start_ticks": listener_start(stat, pid)}
+        relays = []
+        for pid in sorted(matching_pids(output, RELAY)):
+            path = f"/proc/{pid}/stat"
+            stat = self.lab.run(f"if test -e {path}; then cat {path} || test ! -e {path}; fi",
+                                timeout=timeout).strip()
+            if stat:
+                relays.append({"pid": pid, "start_ticks": listener_start(stat, pid)})
+        return relays
+
+    def websocket_upgrades(self, resource, timeout):
+        require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
+        output = self.lab.docker("exec", resource, "/bin/busybox", "wc", "-c",
+                                 "/workspace/container-port-upgrades", timeout=timeout).split()
+        require(len(output) == 2 and output[0].isdecimal()
+                and output[1] == "/workspace/container-port-upgrades",
+                "The Engine did not report the WebSocket handshake count")
+        return int(output[0])
 
     def clean_provider(self):
         owned = self.lab.docker("ps", "--all", "--quiet", "--filter",
@@ -244,7 +264,7 @@ def agreed_leader(views, *, previous=None):
     return member - 1
 
 
-def settled(lab, slots, *, previous=None, deadline=None):
+def settled(lab, slots, *, previous=None, deadline=None, transfer_target=None):
     if deadline is None:
         deadline = time.monotonic() + OBSERVE_SECONDS
     while time.monotonic() < deadline:
@@ -263,7 +283,13 @@ def settled(lab, slots, *, previous=None, deadline=None):
         if len(views) == len(slots):
             leader = agreed_leader(views, previous=previous)
             if leader is not None:
-                return leader, views
+                if transfer_target is None:
+                    return leader, views
+                committed = views[leader]["committed"]
+                applied = views[transfer_target].get("applied")
+                if (views[leader].get("applied") == committed
+                        and type(applied) is int and applied >= committed):
+                    return leader, views
         time.sleep(0.2)
     raise RunnerError("The independent Probe voters did not agree on a ready leader")
 
@@ -345,16 +371,18 @@ def kill_voter(lab, processes, voters, slot, term):
     return {"slot": slot, "term": term, "pid": alive["pid"], **cut}
 
 
-def transfer(lab, slots, leader, views, target):
+def transfer(lab, slots, leader, views, target, *, deadline=None):
     if leader == target:
         return leader, views
     previous = views[leader]
-    status, result = lab.request(leader, "/transfer/probe", 10, body={
+    timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+    require(timeout > 0, "The port invocation expired before leadership transfer")
+    status, result = lab.request(leader, "/transfer/probe", timeout, body={
         "member": target + 1, "term": previous["term"], "revision": previous["membership_revision"],
     })
     require(status == 202 and result == {"member": target + 1, "term": previous["term"]},
             "Probe leadership transfer did not accept the observed term")
-    successor, voters = settled(lab, slots, previous=previous)
+    successor, voters = settled(lab, slots, previous=previous, deadline=deadline)
     require(successor == target, "The intended transfer target did not become leader")
     return successor, voters
 
@@ -505,6 +533,91 @@ def exercise_leased(lab, processes, record):
     record["destroyed"] = True
 
 
+def wait_relays(lab, resource, count, deadline, *, pending=None, upgrades=None):
+    while (remaining := deadline - time.monotonic()) > 0:
+        if pending is not None:
+            require(not pending.done(), "The held invocation finished before leadership transfer")
+        relays = lab.relays(resource, min(3, remaining))
+        require(len(relays) <= 2, "Unexpected additional invocation relays")
+        if len(relays) == count:
+            if upgrades is None:
+                ready = True
+            else:
+                hits = lab.websocket_upgrades(resource, min(3, remaining))
+                require(hits <= upgrades, "The held invocation exceeded its WebSocket handshake count")
+                ready = hits == upgrades
+            if ready and time.monotonic() < deadline:
+                return relays
+        time.sleep(0.1)
+    raise RunnerError(f"The Engine did not show {count} invocation relays before the deadline")
+
+
+def exercise_invocation_relays(lab, processes, record):
+    slots = list(range(INITIAL_VOTERS))
+    controller_state, voters = start_fixture(lab, processes, record)
+    leader, views = settled(lab, slots)
+    expected_exchange = {"tcp": "0", "websocket": "1"}
+    initial = lab.action(leader, "invocation-relays")
+    require({key: initial.get(key) for key in expected_exchange} == expected_exchange,
+            "The original invocation did not exchange bytes over both relays")
+    before = lab.action(leader, "socket-endpoint")
+    require(before["generation"] > 0 and before["hits"] == 1, "Expected one invocation upgrade")
+    resource = before["resource"]
+    listener = lab.listener(resource)
+    wait_relays(lab, resource, 0, time.monotonic() + SDK_TIMEOUT_MS / 1000)
+
+    client = secrets.token_hex(16)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        deadline = time.monotonic() + HELD_INVOCATION_MS / 1000
+        pending = worker.submit(lab.command, leader, "hold-invocation-relays",
+                                client, 1, HELD_INVOCATION_MS)
+        relays = wait_relays(lab, resource, 2, deadline, pending=pending, upgrades=2)
+        target = (leader + 1) % INITIAL_VOTERS
+        owner, opening = settled(lab, slots, deadline=deadline, transfer_target=target)
+        remaining = deadline - time.monotonic()
+        require(owner == leader and opening[owner]["term"] == views[leader]["term"] and remaining > 0
+                and lab.relays(resource, min(3, remaining)) == relays and not pending.done(),
+                "The original term, relays, or invocation changed before the cut")
+        record["before"] = {"voters": opening, "endpoint": before, "listener": listener,
+                            "relays": relays, "exchange": initial}
+        successor, moved = transfer(lab, slots, leader, opening, target, deadline=deadline)
+        # A new-term SDK operation reconciles the controller while the old
+        # invocation's original deadline is still live.
+        reconciled = lab.action(successor, "socket-endpoint")
+        wait_relays(lab, resource, 0, deadline)
+        closed_with_ms_left = int((deadline - time.monotonic()) * 1000)
+        status, refusal = pending.result()
+        require(status in (409, 503, 504)
+                and isinstance(refusal.get("failure"), str)
+                and type(refusal.get("ambiguous")) is bool,
+                "The old invocation did not return a public refusal")
+        if status == 409:
+            require(refusal.get("command") == f"{client}:1" and refusal.get("ambiguous") is False,
+                    "Interruption did not prove the original invocation")
+        record["transfer"] = {"voters": moved, "endpoint": reconciled,
+                              "closed_with_ms_left": closed_with_ms_left,
+                              "refusal": {"status": status, **refusal}}
+
+    require(reconciled["resource"] == resource and reconciled["generation"] == before["generation"]
+            and reconciled["hits"] == 2 and lab.listener(resource) == listener,
+            "A term change replaced the container or changed the original handshakes")
+    latest = lab.action(successor, "invocation-relays")
+    require({key: latest.get(key) for key in expected_exchange} == expected_exchange,
+            "The successor did not exchange bytes over fresh invocation relays")
+    after = lab.action(successor, "socket-endpoint")
+    wait_relays(lab, resource, 0, time.monotonic() + SDK_TIMEOUT_MS / 1000)
+    require(after["resource"] == resource and after["generation"] == before["generation"]
+            and after["hits"] == 3 and lab.listener(resource) == listener,
+            "The successor changed the physical server or performed extra WebSocket handshakes")
+    require(lab.process_state(lab.containers["port-controller"]) == controller_state
+            and all(lab.process_state(processes[slot]["id"]) == voters[slot] for slot in slots),
+            "A process changed during the term-only relay cut")
+    record["after"] = {"endpoint": after, "listener": listener, "exchange": latest}
+    require(lab.action(successor, "destroy").get("destroyed") is True, "The public container did not destroy")
+    lab.clean_provider()
+    record["destroyed"] = True
+
+
 def verify_journal(data, process, *, restarted=False):
     entries = read_journal(data)
     cut = journal_match(entries, 0, JOURNAL_RULES["leader-killed"][0], subject=process)
@@ -524,14 +637,18 @@ def main():
         parser.add_argument(f"--{name}", required=True)
     for name in ("colima-home", "report", "private"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--leased-websocket", action="store_true",
-                        help="exercise public leased WebSocket leadership and socket-owner loss")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--leased-websocket", action="store_const", dest="case", const="leased-websocket",
+                       help="exercise public leased WebSocket leadership and socket-owner loss")
+    cases.add_argument("--invocation-relays", action="store_const", dest="case", const="invocation-relays",
+                       help="exercise public invocation TCP and WebSocket relays across a term change")
+    parser.set_defaults(case="fetch")
     args = parser.parse_args()
     report, private = args.report.resolve(), args.private.resolve()
     platform = None
     created_report = False
     record = {"format": 1, "scope": "diagnostic", "configuration": DEPLOYMENT, "status": "failed",
-              "case": "leased-websocket" if args.leased_websocket else "fetch"}
+              "case": args.case}
     try:
         require(not private.is_relative_to(report) and not report.is_relative_to(private),
                 "Keep private state and the report in separate roots")
@@ -562,7 +679,9 @@ def main():
         record["run"] = ident
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, digests["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)
-        (exercise_leased if args.leased_websocket else exercise)(platform, processes, record)
+        probes = {"fetch": exercise, "leased-websocket": exercise_leased,
+                  "invocation-relays": exercise_invocation_relays}
+        probes[args.case](platform, processes, record)
         record["status"] = "passed"
     except (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         record["failure"] = redact(str(error), platform.secret_values() if platform else ())
@@ -574,7 +693,8 @@ def main():
                 record["teardown"] = teardown
                 require("teardown" not in teardown, "The Docker diagnostic teardown failed")
                 if record["status"] == "passed":
-                    killed = record.get("socket_owner_kill", record["kill"])["slot"]
+                    cut = record.get("socket_owner_kill", record.get("kill"))
+                    killed = cut["slot"] if cut is not None else None
                     require(all(teardown.get(slot) == (137 if slot == killed else 0)
                                 for slot in range(INITIAL_VOTERS)),
                             "The physical voter shutdown statuses changed")

@@ -94,3 +94,14 @@ socket owner. Both remaining voters must still agree on a ready leader.
 The public state read must show one abnormal close with code 1006 and the
 original ordered frames. The original relay must disappear within 90 seconds
 while the listener and the single upgrade count remain stable.
+
+Add `--invocation-relays` to exercise `Port::connect` and
+`Port::connect_websocket`. The first leader exchanges bytes over both SDK
+transports, then holds both open in a second invocation. The driver records
+the two Engine relay processes and the server's handshake count before
+transferring leadership with all voters running. A new-term SDK call must
+reconcile the controller, both old relays must disappear within the original
+invocation's deadline, and that invocation must return a refusal. The
+successor exchanges bytes through fresh relays on the same container
+generation and listener. The server records one WebSocket handshake per
+invocation.
