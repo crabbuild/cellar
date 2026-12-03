@@ -2,6 +2,7 @@
 
 //! Command payloads are accepted only under an authenticated command-purpose route.
 use super::*;
+use crate::application::consensus::CommandAdmission;
 use crate::raft::cell_groups::{CellCommandRequest, CellCommandResponse};
 use crate::raft::leader_advice::{LeaderAdvice, MutationDisposition};
 use crate::storage::CommandInputs;
@@ -128,6 +129,20 @@ impl CellCommandCall {
         self.encode_kind(limit, b"CLGCEQ01")
     }
 
+    pub fn encode_admitted(
+        &self,
+        limit: usize,
+        admission: CommandAdmission,
+    ) -> Result<Vec<u8>, TransportError> {
+        match admission {
+            CommandAdmission::Public => self.encode(limit),
+            CommandAdmission::Event => self.encode_event(limit),
+            CommandAdmission::Binding => self.encode_kind(limit, b"CLGCBA01"),
+            CommandAdmission::BindingEvent => self.encode_kind(limit, b"CLGCBE01"),
+            CommandAdmission::System => Err(TransportError::Protocol),
+        }
+    }
+
     fn encode_kind(&self, limit: usize, magic: &[u8; 8]) -> Result<Vec<u8>, TransportError> {
         let r = &self.request;
         if self.route_epoch == 0 || self.birth_digest == [0; 32] {
@@ -173,6 +188,20 @@ impl CellCommandCall {
 
     pub fn decode_event(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
         Self::decode_kind(bytes, limit, b"CLGCEQ01")
+    }
+
+    pub fn decode_admitted(
+        bytes: &[u8],
+        limit: usize,
+        admission: CommandAdmission,
+    ) -> Result<Self, TransportError> {
+        match admission {
+            CommandAdmission::Public => Self::decode(bytes, limit),
+            CommandAdmission::Event => Self::decode_event(bytes, limit),
+            CommandAdmission::Binding => Self::decode_kind(bytes, limit, b"CLGCBA01"),
+            CommandAdmission::BindingEvent => Self::decode_kind(bytes, limit, b"CLGCBE01"),
+            CommandAdmission::System => Err(TransportError::Protocol),
+        }
     }
 
     fn decode_kind(bytes: &[u8], limit: usize, magic: &[u8; 8]) -> Result<Self, TransportError> {
@@ -234,6 +263,34 @@ pub(super) fn command_id(body: &mut Reader<'_>) -> Result<CommandId, TransportEr
     CommandId::new(client, u64::from_be_bytes(body.array()?)).map_err(|_| TransportError::Identity)
 }
 
+pub(super) fn put_command_id(body: &mut Vec<u8>, id: CommandId) {
+    body.extend_from_slice(&id.client.bytes());
+    body.extend_from_slice(&id.sequence().to_be_bytes());
+}
+
+pub(super) fn read_invocation_failure(
+    body: &mut Reader<'_>,
+    interrupted: bool,
+    expected: CommandId,
+) -> Result<CommandFailure, TransportError> {
+    let command = command_id(body)?;
+    if command != expected {
+        return Err(TransportError::Authentication);
+    }
+    if interrupted {
+        let checkpoints = u64::from_be_bytes(body.array()?);
+        if checkpoints == 0 {
+            return Err(TransportError::Protocol);
+        }
+        Ok(CommandFailure::Interrupted {
+            command,
+            checkpoints,
+        })
+    } else {
+        Ok(CommandFailure::Ambiguous { command })
+    }
+}
+
 pub(in crate::raft) fn encode_reply(
     result: &Result<CellCommandResponse, CommandFailure>,
     disposition: MutationDisposition,
@@ -286,6 +343,27 @@ pub(in crate::raft) fn encode_reply(
         Err(CommandFailure::NotLeader { leader }) => {
             body.push(12);
             body.extend_from_slice(&leader.map_or(0, MemberId::get).to_be_bytes());
+        }
+        Err(CommandFailure::Ambiguous { command }) => {
+            body.push(14);
+            put_command_id(&mut body, *command);
+        }
+        Err(CommandFailure::Interrupted {
+            command,
+            checkpoints,
+        }) => {
+            if *checkpoints == 0 || disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            body.push(15);
+            put_command_id(&mut body, *command);
+            body.extend_from_slice(&checkpoints.to_be_bytes());
+        }
+        Err(CommandFailure::ApplicationOverloaded) => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            body.push(16);
         }
         Err(error) => body.push(failure_code(error)),
     }
@@ -361,6 +439,22 @@ pub(in crate::raft) fn decode_reply(
                     Some(MemberId::new(id).map_err(|_| TransportError::Identity)?)
                 },
             })
+        }
+        status @ (14 | 15) => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            Err(read_invocation_failure(
+                &mut body,
+                status == 15,
+                expected.0,
+            )?)
+        }
+        16 => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            Err(CommandFailure::ApplicationOverloaded)
         }
         status => Err(decode_failure(status)?),
     };

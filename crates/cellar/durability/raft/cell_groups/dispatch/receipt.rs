@@ -666,6 +666,11 @@ impl<'a> ReceiptExecution<'a> {
                 .check(self.dispatcher.domain.mono_ms().map_err(|_| closed())?)
                 .map_err(CellDispatchError::Runtime)?;
         }
+        if let Some(failure) = selected.receipt().and_then(StoredReceipt::interruption) {
+            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                failure,
+            )));
+        }
         Ok(CellReceiptResponse {
             output: ReceiptOutput::Local {
                 command: self.request.id,
@@ -718,6 +723,9 @@ impl<'a> ReceiptExecution<'a> {
             .await
             .map_err(|_| closed())?
             .map_err(|error| match error {
+                crate::raft::transport::TransportError::Command(CommandFailure::Ambiguous {
+                    ..
+                }) => CellDispatchError::Execution(ExecutionError::Uncertain),
                 crate::raft::transport::TransportError::Command(failure) => {
                     CellDispatchError::Execution(ExecutionError::Refused(failure))
                 }

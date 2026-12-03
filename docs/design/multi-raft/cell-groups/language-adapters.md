@@ -369,9 +369,17 @@ A WebSocket class needs `cell_fetch`, `durable_callbacks` and
 | Application `queue(batch, ctx)` and `settle` | Raft Queue consumers call the Registry's application handler (`native_services.rs:121-170`), which forwards to the adapter |
 | Application `scheduled` and `noRetry` | Raft cron calls the same handler (`mod.rs:750-781`) |
 
-An application without shared cells that uses Raft SQL, KV, Queue or cron from
-stateless handlers would declare the equivalent of `Registry::raft_primitives`
-(`mod.rs:493-506`). This is part of decision 1.
+An application without shared cells can select Raft SQL, KV, Queue and cron for
+stateless handlers with the JavaScript or Python `Source::raft_primitives()`
+builder. The composed Registry validates the configured services and the
+deployment names their Raft namespaces. A `SharedCell` declaration already
+selects the same service adapters.
+
+Queue and cron keep their configured callback deadlines. A dependent mutating
+binding call pins its deadline to the earlier of the source deadline, any
+shorter explicit call deadline and the routing layer's one-minute ceiling.
+Target resolution, enrollment, submission and same-identity retries share
+that deadline.
 
 ### Other bridge APIs
 
@@ -490,12 +498,12 @@ keeps the interpreter serving until the host thread finishes, then joins that
 thread (`crates/cellar-python/runtime/mod.rs:686-723`). In both adapters, the
 runtime outlives every shared owner that can poll it.
 
-**Capacity.** The JavaScript adapter refuses a full invocation budget with an
-untyped error (`crates/cellar-javascript/application.rs:416-421`), and Python
-returns `ApplicationOverloaded` (`crates/cellar-python/application.rs:368-380`).
-Either refusal fails a command that has already entered. JavaScript should
-adopt `ApplicationOverloaded`; whether shared ingress maps it to 503 is
-unverified. The JavaScript limits of 64 invocations and 4,096 retained objects
+**Capacity.** JavaScript and Python return `ApplicationOverloaded` when their
+invocation budget is full. Native HTTP ingress maps a propagated adapter
+refusal to 503 and reports an unknown mutation outcome. The caller may have
+committed a checkpoint before a nested invocation is refused. Shared-group
+saturation, cancellation and reuse of the released capacity still need runtime
+qualification. The JavaScript limits of 64 invocations and 4,096 retained objects
 (`crates/cellar-javascript/README.md:556`) must be sized against the number of
 cells a process leads.
 
@@ -526,8 +534,8 @@ forms and both minima. None qualifies a formal case.
    cron through the forwarded handler, in both languages.
 5. **Lifecycle.** Guest handlers held across deadline expiry, cancellation,
    capacity saturation, leader loss and joined shutdown, as CG17-08 requires.
-   Measure parks and resumes per invocation (risk 1), and type JavaScript's
-   overload refusal.
+   Measure parks and resumes per invocation (risk 1), and verify JavaScript's
+   typed overload refusal through shared-group ingress.
 6. **Coverage and runner.** The requirement change chosen under decision 6,
    language inventory entries, and JavaScript and Python application packages
    for the [runner](primitive-runner.md#components), where the application is
@@ -632,6 +640,25 @@ Implemented on branch `claude/cg17-python-shared-cells`:
 Not covered yet: Python through the Axum `CellarService` ingress, process
 kills, owner partitions and the CG17-08 lifecycle matrix.
 
+### Increment 4 development fixtures
+
+`shared_bindings` exercises buffered and streamed child fetch, SQL, KV and Queue
+bindings, and forwarded Queue and cron handlers. The guest, SQL, KV, Queue and
+cron namespaces each have their own RF3 group. One voter reads the completed
+cron history entry and another serves the guest-written value for that exact
+occurrence through native ingress.
+
+`shared_typed_rpc` uses the existing generated Counter clients and provider
+registrations. It checks exact i64 values, replays the business receipt after
+moving provider leadership, verifies a changed delta conflicts with the
+original operation ID, and reads the count through a separate ingress.
+Build the JavaScript bundles and install the pinned Python protobuf distribution
+using the [named RPC fixture instructions](../../../../tools/rpc/README.md).
+
+The `javascript-bindings`, `python-bindings`, `javascript-typed-rpc` and
+`python-typed-rpc` RustFS suites select the V8, Node and CPython fixtures in
+both image forms and at both namespace minima. Runtime evidence remains pending.
+
 ## Qualification
 
 - **Native RF3.** Three voters, two groups per node and at least two cells per
@@ -650,16 +677,15 @@ kills, owner partitions and the CG17-08 lifecycle matrix.
   form and minimum. Case 10 also needs the CG17-08 lifecycle matrix and a
   complete ledger.
 - **Python parity.** The same scenarios with a Python `Room` and counter.
-- **Coverage-ledger entries.** No cell-group Raft cell exists for `python` or
-  `javascript` (`primitive_coverage.py:264-293`), and the current matrix has
-  4,872 cells. Nine inventory entries are reachable through the bridges: cell
-  storage, SQL and KV bindings, Queue, alarms and cron, filesystem, HTTP and
-  RPC, named bindings, and WebSockets. Expanding them with the current scenario
-  and axis rules on the `native` path adds 800 cells per language, 1,600 in
-  all. Limiting language cells to `retry`, `leader` and `shutdown` adds 432 per
-  language. Language cells need language symbols, such as `@cellar/sdk` and
-  `cellar` facade methods, because a JavaScript driver cannot exercise
-  Rust-only symbols like `Storage::sql_cursor`.
+- **Coverage ledger.** The inventory and verifier schedule 592 Raft cells each
+  for `javascript` and `python`. For each language, cell storage, alarms and
+  cron, and filesystem each require 96 cells. WebSockets require 64. SQL, KV,
+  Queue, HTTP and RPC, and named calls each require 48. Each run must reconcile
+  the declared guest-facing symbols on the `sdk` path, with evidence from the
+  matching feature package. The catalog pins the SDK declaration and facade
+  hashes to the report's source inputs. The runner can plan these deployments.
+  Building the guest application packages, exercising V8 and Node and CPython
+  in the physical lab, and producing the ledgers remain open.
 
 ## Risks
 

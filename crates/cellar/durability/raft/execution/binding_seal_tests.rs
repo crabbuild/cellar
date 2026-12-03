@@ -2,12 +2,22 @@
 
 use super::*;
 use crate::storage::CommandDatabase;
+use cellar_logic::{
+    cell_group::CellId,
+    consensus::{ClusterId, IncarnationId, NamespaceId},
+};
 
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow::Result<()> {
     let class = RaftClass::new("Counter", 1, [21; 32])?.json_cell_rpc("Add", [22; 32])?;
     let target = class.contract("Add").unwrap();
+    let history = CellHistory {
+        cluster: ClusterId::new([24; 16])?,
+        namespace: NamespaceId::new([25; 16])?,
+        cell: CellId::new("Counter:target")?,
+        incarnation: IncarnationId::new([26; 16])?,
+    };
     let maintenance = CommandId::new(ClientId::new([23; 16])?, 1)?;
     let mut client = [26; 16];
     client[..4].copy_from_slice(b"RCB1");
@@ -21,6 +31,8 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
     };
     let input = serde_json::to_vec(&Request {
         format: 1,
+        target_history: cell_image_history_digest(&history),
+        source_claim: [29; 32],
         client,
         sequence: 1,
         operation: target.operation,
@@ -43,9 +55,77 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
         now_unix_millis: 1000,
         random: [28; 32],
     };
+    assert!(class.validate_operation(&reservation_contract()).is_err());
+    let expired_reservation = database
+        .transaction(inputs, |tx| {
+            reserve(
+                &class,
+                &history,
+                maintenance,
+                Durability::S3,
+                tx,
+                &input,
+                limits,
+            )
+        })
+        .unwrap_err();
+    assert_eq!(
+        expired_reservation.downcast_ref::<CommandFailure>(),
+        Some(&CommandFailure::CommandExpired)
+    );
+    let before_expiry = CommandInputs {
+        now_unix_millis: 5,
+        ..inputs
+    };
+    let reservation: anyhow::Result<()> = database.transaction(before_expiry, |tx| {
+        assert_eq!(
+            reserve(
+                &class,
+                &history,
+                maintenance,
+                Durability::S3,
+                tx,
+                &input,
+                limits
+            )?,
+            [1]
+        );
+        assert_eq!(
+            reserve(
+                &class,
+                &history,
+                maintenance,
+                Durability::S3,
+                tx,
+                &input,
+                limits
+            )?,
+            [0]
+        );
+        let premature = execute(
+            &class,
+            &history,
+            maintenance,
+            Durability::S3,
+            tx,
+            &input,
+            limits,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            premature.downcast_ref::<ExecutionError>(),
+            Some(ExecutionError::Refused(
+                CommandFailure::UnsupportedCapability
+            ))
+        ));
+        anyhow::bail!("outer reservation proof failed")
+    });
+    assert!(reservation.is_err());
+    assert!(receipts::client(database.framework(), original.id.client)?.is_none());
     assert!(database
         .transaction(inputs, |tx| execute(
             &class,
+            &history,
             maintenance,
             Durability::Quorum,
             tx,
@@ -53,10 +133,37 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
             limits
         ))
         .is_err());
+    let mut different = history.clone();
+    different.incarnation = IncarnationId::new([30; 16])?;
+    let wrong_history = database
+        .transaction(inputs, |tx| {
+            execute(
+                &class,
+                &different,
+                maintenance,
+                Durability::S3,
+                tx,
+                &input,
+                limits,
+            )
+        })
+        .unwrap_err();
+    assert_eq!(
+        wrong_history.downcast_ref::<CommandFailure>(),
+        Some(&CommandFailure::WrongIncarnation)
+    );
     assert!(receipts::client(database.framework(), original.id.client)?.is_none());
     let rolled_back: anyhow::Result<()> = database.transaction(inputs, |tx| {
         assert_eq!(
-            execute(&class, maintenance, Durability::S3, tx, &input, limits)?,
+            execute(
+                &class,
+                &history,
+                maintenance,
+                Durability::S3,
+                tx,
+                &input,
+                limits
+            )?,
             [0]
         );
         anyhow::bail!("outer maintenance failed")
@@ -64,7 +171,15 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
     assert!(rolled_back.is_err());
     assert!(receipts::client(database.framework(), original.id.client)?.is_none());
     let result = database.transaction(inputs, |tx| {
-        execute(&class, maintenance, Durability::S3, tx, &input, limits)
+        execute(
+            &class,
+            &history,
+            maintenance,
+            Durability::S3,
+            tx,
+            &input,
+            limits,
+        )
     })?;
     assert_eq!(result, [0]);
     assert!(matches!(
@@ -72,13 +187,22 @@ fn binding_seal_checks_policy_and_rolls_back_with_outer_transaction() -> anyhow:
         Err(ExecutionError::Uncertain)
     ));
     let result = database.transaction(inputs, |tx| {
-        execute(&class, maintenance, Durability::S3, tx, &input, limits)
+        execute(
+            &class,
+            &history,
+            maintenance,
+            Durability::S3,
+            tx,
+            &input,
+            limits,
+        )
     })?;
     assert_eq!(result, [1]);
     for invalid in [vec![b' '; MAX_INPUT + 1], b"{}".to_vec()] {
         assert!(database
             .transaction(inputs, |tx| execute(
                 &class,
+                &history,
                 maintenance,
                 Durability::S3,
                 tx,

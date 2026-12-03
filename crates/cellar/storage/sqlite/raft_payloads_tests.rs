@@ -70,29 +70,30 @@ fn partial_turn_and_unknown_child_keep_dependencies_until_retirement() -> Result
         ],
     )?;
     assert!(!prunable(&connection, parent.client, 1)?);
-    let key = due(&connection)?.expect("abandoned partial turn");
     assert!(
-        retire(&connection, &key).is_err(),
+        retire(&connection, parent).is_err(),
         "retirement requires a writer transaction"
     );
     for phase in [0, 2, 4] {
         connection.execute(
             "INSERT INTO __sys_raft_binding_intents VALUES(?1,?2,?3)",
-            rusqlite::params![key.client.as_slice(), 1_u64.to_be_bytes().as_slice(), phase],
+            rusqlite::params![
+                parent.client.bytes().as_slice(),
+                1_u64.to_be_bytes().as_slice(),
+                phase
+            ],
         )?;
-        assert!(due(&connection)?.is_none());
         assert!(!prunable(&connection, parent.client, 1)?);
         connection.execute_batch("BEGIN")?;
         assert!(
-            retire(&connection, &key).is_err(),
+            retire(&connection, parent).is_err(),
             "unknown child input was retired"
         );
         connection.execute_batch("ROLLBACK; DELETE FROM __sys_raft_binding_intents")?;
     }
     connection.execute_batch("BEGIN")?;
-    retire(&connection, &key)?;
+    retire(&connection, parent)?;
     connection.execute_batch("COMMIT")?;
-    assert!(due(&connection)?.is_none());
     assert!(prunable(&connection, parent.client, 1)?);
     assert!(
         record_in(

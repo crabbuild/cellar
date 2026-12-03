@@ -63,6 +63,11 @@ impl CellCommandInvocation {
             return self.finish_output().await;
         }
         let token = self.output_token(&receipt).await?;
+        if let Some(failure) = receipt.receipt().receipt.interruption() {
+            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                failure,
+            )));
+        }
         Ok(CellCommandResponse {
             output: CommandOutput::Local {
                 receipt,
@@ -146,6 +151,11 @@ impl CellCommandInvocation {
             .ok_or(CellDispatchError::Invalid("consumed committed output"))?;
         if let Some(invocation) = self.archive_invocation.take() {
             invocation.completed(output.receipt.receipt().position.index);
+        }
+        if let Some(failure) = output.receipt.receipt().receipt.interruption() {
+            return Err(CellDispatchError::Execution(ExecutionError::Refused(
+                failure,
+            )));
         }
         Ok(CellCommandResponse {
             output: CommandOutput::Local {

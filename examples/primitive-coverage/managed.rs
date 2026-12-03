@@ -5,9 +5,7 @@
 //! compiled CLI admits each node's capacity and creates each namespace's first
 //! group. Every voter then starts both first groups and grants its peers their
 //! namespace origins.
-use crate::configuration::{
-    id, limits, Admin, Config, Namespace, FLEET, PROVISIONING, STARTUP, TIMEOUT,
-};
+use crate::configuration::{id, limits, Admin, Config, FLEET, PROVISIONING, STARTUP, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{
     consensus::*, fleet_operations::*, Application, ExecutionDomain, NativeRaftCells,
@@ -34,7 +32,8 @@ fn namespaces(
     fleet: &FleetCatalog,
     application: &dyn Application,
 ) -> Result<Vec<RaftNamespaceRegistration>> {
-    Namespace::ALL
+    config
+        .namespaces()
         .into_iter()
         .map(|namespace| {
             let class = application.resolve_raft_class(namespace.class())?;
@@ -54,8 +53,7 @@ fn physical_host() -> Result<IncarnationId> {
     Ok(IncarnationId::new(digest[..16].try_into()?)?)
 }
 
-/// Declare the fleet, both namespaces and the three nodes. Runs once, before
-/// any voter starts.
+/// Declare the fleet, both namespaces and all allocated nodes before startup.
 pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
@@ -66,7 +64,7 @@ pub async fn provision(config: &Config, application: Arc<dyn Application>) -> Re
                 .await?;
             let adapter = Catalog::new(config.store()?, config.catalog())?;
             let mut declarations = Vec::new();
-            for (index, namespace) in (0u8..).zip(Namespace::ALL) {
+            for (index, namespace) in (0u8..).zip(config.namespaces()) {
                 let class = application.resolve_raft_class(namespace.class())?;
                 let revision = fleet.read(TIMEOUT).await?.revision();
                 declarations.push(
@@ -130,7 +128,7 @@ pub async fn prepare(
         data: tokio::net::TcpListener::bind(peer.data_address).await?,
         query: tokio::net::TcpListener::bind(peer.query_address).await?,
     };
-    let shared = limits();
+    let shared = limits(config.binding);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         peer.node,
@@ -290,7 +288,7 @@ pub async fn operator(
         Permission::FleetCapacity,
         Permission::FleetTopology,
     ];
-    cellar_admin::router(Console {
+    let router = cellar_admin::router(Console {
         domain: domain.clone(),
         fleets: BTreeMap::from([(
             FLEET.to_owned(),
@@ -312,16 +310,26 @@ pub async fn operator(
         audit: AuditStore::open(&admin.state.join("audit.sqlite"))?,
         assets: admin.state.join("assets"),
         origins: vec![],
-    })
+    })?;
+    if config.voters.len() > crate::configuration::INITIAL_VOTERS {
+        return Ok(
+            router.merge(crate::replacement::router(config, domain, service, declarations).await?)
+        );
+    }
+    Ok(router)
 }
 
 /// Wait for the operator to create both first groups, start them on this
 /// voter, then grant each peer its explicit namespace origins after observing
 /// that peer's current boot.
 pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCells) -> Result<()> {
+    if config.standby() {
+        // The operator grants membership only after this empty boot has rooted.
+        return Ok(());
+    }
     let cluster = crate::configuration::cluster()?;
     let deadline = Instant::now() + PROVISIONING;
-    for namespace in Namespace::ALL {
+    for namespace in config.namespaces() {
         // One startup call waits at most a minute for the operator's first
         // group; until it exists the call refuses at its deadline.
         let started = loop {
@@ -345,10 +353,10 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
         );
     }
     let revision = config.fleet(domain)?.read(TIMEOUT).await?.revision();
-    for peer in (0..3).filter(|peer| *peer != config.slot) {
+    for peer in (0..crate::configuration::INITIAL_VOTERS).filter(|peer| *peer != config.slot) {
         let node = config.node(peer)?;
         inspect(service, node, revision).await?;
-        for namespace in Namespace::ALL {
+        for namespace in config.namespaces() {
             service.grant_managed_query_origin(cluster, namespace.id()?, node, 1)?;
             service.grant_managed_command_origin(cluster, namespace.id()?, node, 1)?;
         }

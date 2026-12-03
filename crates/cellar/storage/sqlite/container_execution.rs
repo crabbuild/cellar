@@ -78,7 +78,7 @@ fn validate_owner(owner: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read(connection: &Connection, binding: &str) -> anyhow::Result<Option<Claim>> {
+pub(super) fn read(connection: &Connection, binding: &str) -> anyhow::Result<Option<Claim>> {
     if !SCHEMA.check(connection)? {
         return Ok(None);
     }
@@ -98,7 +98,7 @@ fn read(connection: &Connection, binding: &str) -> anyhow::Result<Option<Claim>>
         .optional()?)
 }
 
-fn reserve(
+pub(super) fn reserve(
     connection: &Connection,
     binding: &str,
     expected: &BindingCheckpoint,
@@ -144,6 +144,7 @@ fn reserve_for(
         "INSERT INTO __sys_container_execution(binding,sequence,generation,binding_revision,owner) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(binding) DO UPDATE SET sequence=excluded.sequence,generation=excluded.generation,binding_revision=excluded.binding_revision,owner=excluded.owner",
         rusqlite::params![binding, claim.sequence, claim.generation, claim.binding_revision, claim.owner],
     )?;
+    super::container_outbound::remove_binding(connection, binding)?;
     Ok(claim)
 }
 
@@ -187,7 +188,7 @@ pub(crate) fn check(scope: &str, binding: &str, claim: &Claim) -> anyhow::Result
         as_framework_sql(|| {
             anyhow::ensure!(
                 read(connection, binding)?.as_ref() == Some(claim),
-                "provider execution claim has been superseded"
+                crate::application::containers::ExecutionControllerFailure::StaleClaim
             );
             Ok(())
         })

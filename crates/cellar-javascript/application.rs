@@ -89,6 +89,7 @@ pub struct Source {
     /// Registry so that both catalogs hold the same contracts.
     rpc_registrations: Vec<RpcRegistration>,
     shared: std::collections::BTreeMap<String, SharedCell>,
+    raft_primitives: bool,
 }
 
 impl Source {
@@ -116,7 +117,16 @@ impl Source {
             rpc: Catalog::new(),
             rpc_registrations: Vec::new(),
             shared: Default::default(),
+            raft_primitives: false,
         }
+    }
+
+    /// Use shared-group SQL, KV, Queue and cron services in stateless handlers.
+    /// Declare their matching Raft namespaces in the deployment. Shared cell
+    /// declarations already select these services.
+    pub fn raft_primitives(mut self) -> Self {
+        self.raft_primitives = true;
+        self
     }
 
     /// Register a cell class with a fetch handler. Use [`Self::cell_events`]
@@ -247,25 +257,25 @@ impl Source {
     }
 
     fn validate_shared(&self) -> Result<()> {
-        if self.shared.is_empty() {
+        if self.shared.is_empty() && !self.raft_primitives {
             return Ok(());
         }
         // Both lifetimes drive work through `wait_until`, which a shared
         // command refuses outside Workflow turns.
         ensure!(
-            !self.workers_lifetimes && !self.workers_http_streams,
+            self.shared.is_empty() || (!self.workers_lifetimes && !self.workers_http_streams),
             "the Workers profile is unavailable to shared-group cells"
         );
         ensure!(
             self.sandbox_executors.is_empty(),
-            "sandbox execution classes are unavailable with shared-group cells"
+            "sandbox execution classes are unavailable in shared-group mode"
         );
         // In shared mode every class a deployment names must be a Raft cell
         // class, so a Fleet class beside a shared one could never serve.
         for class in &self.classes {
             ensure!(
                 self.shared.contains_key(class),
-                "a source with shared-group cells cannot declare Fleet class {class}"
+                "a source in shared-group mode cannot declare Fleet class {class}"
             );
         }
         for class in self.shared_classes()? {
@@ -425,20 +435,22 @@ impl JavaScriptApplication {
             rpc_sessions: Default::default(),
             raft: None,
         });
-        let raft = if proxy.source.shared.is_empty() {
+        let raft = if proxy.source.shared.is_empty() && !proxy.source.raft_primitives {
             None
         } else {
             let cells = proxy.clone();
             let factory: shared::Factory =
                 Arc::new(move |_, identity| Self::cell(cells.clone(), identity, true));
             let handler = proxy.clone();
-            Some(Arc::new(shared::registry(
+            let registry = shared::registry(
                 backend,
                 proxy.source.shared_classes()?,
                 &proxy.source.rpc_registrations,
                 move |context, invocation| handler.clone().invoke(context, invocation),
                 factory,
-            )?))
+            )?
+            .raft_primitives()?;
+            Some(Arc::new(registry))
         };
         Ok(Self {
             runtime: proxy.runtime.clone(),
@@ -558,12 +570,7 @@ impl JavaScriptApplication {
         state.container_bindings = self.source.container_bindings.sessions();
         let state = Arc::new(state);
         let callbacks = Arc::new(crate::callbacks::Callbacks::default());
-        let _permit = self
-            .runtime
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("JavaScript invocation capacity exhausted"))?;
+        let _permit = self.runtime.admit_invocation()?;
 
         let mut body = None;
         let mut rpc_prepared = None;

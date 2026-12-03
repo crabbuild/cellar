@@ -235,6 +235,14 @@ impl std::error::Error for ExecutionControllerFailure {}
 /// never start work or mutate resources. Provider fencing must survive its own
 /// restart or refuse service until independently re-established.
 pub trait ExecutionControllerBackend: Send + Sync + 'static {
+    /// Whether this registered backend owns interception for the protocol.
+    fn supports_outbound(
+        &self,
+        _protocol: crate::application::containers::ContainerOutboundProtocol,
+    ) -> bool {
+        false
+    }
+
     fn identity(&self) -> BackendIdentity;
 
     /// Revoke previous grants, pending submissions and invocation streams.
@@ -307,6 +315,21 @@ pub trait ExecutionControllerBackend: Send + Sync + 'static {
         _claim: ExecutionClaim,
         _opening: [u8; 16],
         _token: [u8; 32],
+        _payload: Vec<u8>,
+    ) -> crate::application::HandlerFuture<Vec<u8>> {
+        Box::pin(async {
+            Err(crate::application::consensus::CommandFailure::UnsupportedCapability.into())
+        })
+    }
+
+    /// Exchange data on the transport installed by an original Configure.
+    /// The backend admits the call only while that opening and its exact claim
+    /// own the transport. Revocation closes and joins it before activation of a
+    /// successor. Ordinary configuration operations may have no transport.
+    fn configured_session(
+        self: std::sync::Arc<Self>,
+        _claim: ExecutionClaim,
+        _opening: [u8; 16],
         _payload: Vec<u8>,
     ) -> crate::application::HandlerFuture<Vec<u8>> {
         Box::pin(async {

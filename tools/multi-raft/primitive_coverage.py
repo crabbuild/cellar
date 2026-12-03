@@ -10,6 +10,7 @@ producer's symbol list.
 import argparse
 import hashlib
 import heapq
+import io
 import itertools
 import json
 import os
@@ -19,14 +20,19 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
-
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path("docs/design/multi-raft/cell-groups")
 CONTRACTS = ("primitive-inventory.json", "primitive-coverage-requirements.json",
              "primitive-coverage.schema.json")
-SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs"}
+LANGUAGE_ROOTS = {
+    "javascript": {"packages/cellar-sdk/index.d.ts", "packages/cellar-sdk/rpc/index.d.ts",
+                   "packages/cellar-sdk/rpc/client.d.ts"},
+    "python": {"crates/cellar-python/python/cellar.py", "crates/cellar-python/python/cellar_rpc.pyi"},
+}
+SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs"}.union(*LANGUAGE_ROOTS.values())
 DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
 FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
             "filesystem", "payload", "http-rpc", "websocket", "container", "other"}
@@ -47,6 +53,20 @@ SCENARIOS = {
     "shutdown": ("primitives_cancellation_capacity_and_joined_shutdown",
                  {"request-cancelled", "capacity-refused", "owner-revoked", "joined-close", "obligations-resumed"}),
 }
+EPHEMERAL_SCENARIOS = ("retry", "leader", "movement", "shutdown")
+FORWARDED_SCENARIOS = ("retry", "leader", "shutdown")
+LANGUAGE_SCENARIOS = {
+    "cell-storage": tuple(SCENARIOS),
+    "alarms-cron": tuple(SCENARIOS),
+    "filesystem": tuple(SCENARIOS),
+    "websocket": EPHEMERAL_SCENARIOS,
+    "sql-binding": FORWARDED_SCENARIOS,
+    "kv-binding": FORWARDED_SCENARIOS,
+    "queue": FORWARDED_SCENARIOS,
+    "http-rpc": FORWARDED_SCENARIOS,
+    "named-cell-bindings": FORWARDED_SCENARIOS,
+}
+LEADER_FAULT_ORDER = ("leader-killed", "quorum-refused", "follower-caught-up", "voter-replaced", "retained-restart")
 ROLES = {"application", "voter", "cli", "test"}
 # Only constrained Docker voters are evidence. Development runs execute the same
 # drivers against unconstrained native processes to check flow and shape.
@@ -58,7 +78,17 @@ REVISION = re.compile(r"[0-9a-f]{40}")
 MAX_JSON = 32 * 1024 * 1024
 MAX_CELLS = 32768
 SYMBOL_ROOTS = ("cellar::sdk::", "cellar_container::")
+LANGUAGE_SYMBOL_ROOTS = {"javascript": ("@cellar/sdk::", "@cellar/sdk/rpc::"),
+                         "python": ("cellar.", "cellar_rpc.")}
 MAX_UNCLASSIFIED = 32768
+NODE_STORAGE_ENTRY = "javascript-cell-storage"
+NODE_STORAGE_FILES = {
+    "app.mjs": "examples/primitive-guest-storage/app.mjs",
+    "package.json": "examples/primitive-guest-storage/package.json",
+    "node_modules/@cellar/sdk/index.js": "packages/cellar-sdk/index.js",
+    "node_modules/@cellar/sdk/package.json": "packages/cellar-sdk/package.json",
+}
+MAX_PACKAGE_BYTES = 1024 * 1024
 
 # The compiled export audit. Rustdoc JSON is unstable; the pinned toolchain's
 # format is accepted only after the walker below is reviewed against it.
@@ -130,6 +160,46 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def pack_node_storage(files):
+    """Encode the runtime files in a reproducible, regular-file-only tar."""
+    require(set(files) == set(NODE_STORAGE_FILES), "Unexpected Node storage package members")
+    require(sum(len(data) for data in files.values()) <= MAX_PACKAGE_BYTES,
+            "Node storage package exceeds its size bound")
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as package:
+        for name, data in sorted(files.items()):
+            member = tarfile.TarInfo(name)
+            member.size, member.mode = len(data), 0o644
+            package.addfile(member, io.BytesIO(data))
+    archive = output.getvalue()
+    require(len(archive) <= MAX_PACKAGE_BYTES, "Node storage package exceeds its size bound")
+    return archive
+
+
+def verify_node_storage(data, source_inputs):
+    """Check the archive and every member against verified source-input digests."""
+    require(0 < len(data) <= MAX_PACKAGE_BYTES, "Node storage package exceeds its size bound")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            members = archive.getmembers()
+            require([member.name for member in members] == sorted(NODE_STORAGE_FILES),
+                    "Unexpected or duplicate Node storage package member")
+            files = {}
+            for member in members:
+                name = member.name
+                source = NODE_STORAGE_FILES[name]
+                require(member.isfile() and 0 < member.size <= MAX_PACKAGE_BYTES,
+                        f"Expected a bounded regular package member at {name}")
+                contents = archive.extractfile(member).read()
+                require(sha(contents) == source_inputs.get(source),
+                        f"Node storage package differs from committed source at {source}")
+                files[name] = contents
+    except tarfile.TarError as error:
+        raise CoverageError("Invalid Node storage package archive") from error
+    require(data == pack_node_storage(files), "Noncanonical Node storage package archive")
+    return files
+
+
 def source_digest(source_inputs):
     """Bind to the source inputs already verified by the task evidence gate."""
     return sha(json.dumps(sorted(source_inputs, key=lambda row: row["path"]),
@@ -194,19 +264,33 @@ def load_contracts(contract_bytes, cases):
             "Incomplete SDK root provenance")
     entries = array(inventory["entries"], 1024, "primitive inventory")
     seen_ids, seen_symbols, refusals = set(), set(), {}
+    native_entries, language_entries = {}, {}
     for entry in entries:
-        fields(entry, "id family symbols owners schemas bindings refusals state provider paths permission proof ordering recovery case",
-               "primitive entry")
+        member_fields = "id family symbols owners schemas bindings refusals state provider paths permission proof ordering recovery case"
+        if isinstance(entry, dict) and "language" in entry:
+            fields(entry, member_fields + " language native_entry", "language primitive entry")
+            language = entry["language"]
+            base = entry["native_entry"]
+            require(text(language) and language in LANGUAGE_ROOTS and text(base) and base in LANGUAGE_SCENARIOS
+                    and entry["id"] == f"{language}-{base}" and entry["paths"] == ["sdk"],
+                    "Invalid language primitive applicability")
+            symbol_roots = LANGUAGE_SYMBOL_ROOTS[language]
+            language_entries[(language, base)] = entry
+        else:
+            fields(entry, member_fields, "primitive entry")
+            symbol_roots = SYMBOL_ROOTS
         ident = entry["id"]
         require(matches(ident, ID) and ident not in seen_ids, "Duplicate/invalid primitive ID")
         seen_ids.add(ident)
+        if "language" not in entry:
+            native_entries[ident] = entry
         require(text(entry["family"]) and entry["family"] in FAMILIES
                 and entry["state"] in ("replicated", "ephemeral", "stateless"),
                 "Unclassified primitive family/state")
         require(entry["provider"] in ("none", "rustfs", "container", "external-service"),
                 "Unclassified primitive provider")
         symbols = unique(array(entry["symbols"], 2048, "public symbols"), "public symbol")
-        require(all(symbol.startswith(SYMBOL_ROOTS) and text(symbol) for symbol in symbols)
+        require(all(text(symbol) and symbol.startswith(symbol_roots) for symbol in symbols)
                 and not symbols & seen_symbols, "Invalid/duplicate qualified public API")
         require(not any(symbol.startswith("cellar_container::") for symbol in symbols)
                 or (entry["family"] == "container" and "crates/cellar-container/lib.rs" in entry["owners"]),
@@ -227,6 +311,14 @@ def load_contracts(contract_bytes, cases):
         require(all(text(entry[key]) for key in ("permission", "proof", "ordering", "recovery")),
                 "Missing primitive contract")
         require(matches(entry["case"], CASE) and entry["case"] in cases, "Unknown primitive case")
+    require({entry["family"] for entry in native_entries.values()} == FAMILIES, "Missing required primitive family")
+    require(set(language_entries) == set(itertools.product(LANGUAGE_ROOTS, LANGUAGE_SCENARIOS)),
+            "Incomplete hybrid language inventory")
+    for (language, base), entry in language_entries.items():
+        counterpart = native_entries.get(base)
+        require(counterpart and all(entry[key] == counterpart[key] for key in ("family", "state", "provider", "case")),
+                f"Language primitive classification differs from {base}")
+        require(set(entry["owners"]) & LANGUAGE_ROOTS[language], f"Missing language API owner for {entry['id']}")
     # Compiled exports not yet assigned to an entry. `audit-exports` requires
     # this list to equal the audit's result, so it can only shrink by review.
     pending = inventory["unclassified"]
@@ -235,22 +327,23 @@ def load_contracts(contract_bytes, cases):
             and pending == sorted(set(pending)), "Invalid unclassified export list")
     require(not set(pending) & seen_symbols, "Unclassified export is also classified")
     require(inventory["status"] == "partial" or not pending, "Reviewed inventory retains unclassified exports")
-    require({entry["family"] for entry in entries} == FAMILIES, "Missing required primitive family")
     require(all(refusals.get(symbol) == code for symbol, code in DOCUMENTED_REFUSALS.items()),
             "Missing documented SDK refusal")
-    require(STATEFUL_FAMILIES <= {entry["family"] for entry in entries if entry["state"] == "replicated"},
+    require(STATEFUL_FAMILIES <= {entry["family"] for entry in native_entries.values() if entry["state"] == "replicated"},
             "Missing stateful primitive family coverage")
     require(any(entry["family"] == "container" and entry["provider"] == "container" for entry in entries)
             and any(entry["family"] == "payload" and entry["provider"] == "rustfs" for entry in entries),
             "Missing required real provider")
 
-    fields(requirements, "format axes features scenarios", "primitive requirements")
+    fields(requirements, "format axes features scenarios language_scenarios", "primitive requirements")
     require(format_one(requirements["format"]) and requirements["axes"] == AXES
             and all(type(value) is int for value in requirements["axes"]["occupancy"])
             and requirements["features"] == list(FEATURES), "Incomplete primitive configuration axes")
     require(requirements["scenarios"] == {
         key: {"case": case, "faults": sorted(faults)} for key, (case, faults) in SCENARIOS.items()
     }, "Incomplete primitive fault schedule")
+    require(requirements["language_scenarios"] == {entry: list(scenarios) for entry, scenarios in LANGUAGE_SCENARIOS.items()},
+            "Incomplete hybrid language fault schedule")
     require(all(case is None or case in cases for case, _ in SCENARIOS.values()),
             "Primitive fault case is not in the task plan")
     require({"primitives_feature_modes_and_cutover", "primitives_fleet_bucket_regression_and_no_fallback"} <= cases,
@@ -265,17 +358,23 @@ def cells(inventory):
     """Expand the reviewed axes. A report cannot declare its own applicability."""
     for entry in inventory["entries"]:
         state = entry["state"]
-        scenarios = tuple(SCENARIOS) if state == "replicated" else (
-            ("retry", "leader", "movement", "shutdown") if state == "ephemeral" else ("retry",))
+        feature = entry.get("language", "native")
+        if feature == "native":
+            scenarios = tuple(SCENARIOS) if state == "replicated" else (
+                EPHEMERAL_SCENARIOS if state == "ephemeral" else ("retry",))
+        else:
+            scenarios = LANGUAGE_SCENARIOS[entry["native_entry"]]
         for scenario, image, namespace, minimum, occupancy, path in itertools.product(
                 scenarios, AXES["image"], AXES["namespace"], AXES["minimum"], AXES["occupancy"], entry["paths"]):
-            config = {"backend": "cell-group-raft", "feature": "native", "image": image, "namespace": namespace,
+            config = {"backend": "cell-group-raft", "feature": feature, "image": image, "namespace": namespace,
                       "minimum": minimum, "occupancy": occupancy, "path": path, "provider": entry["provider"]}
             case, faults = SCENARIOS[scenario]
             if state != "replicated" and scenario == "retry":
                 faults = set()
             yield cell_id(entry, scenario, config), (entry, scenario, case or entry["case"], config, faults)
 
+        if feature != "native":
+            continue
         # Preserve ordinary durability and feature configurations independently
         # of the RF3 matrix; a Fleet result cannot satisfy a Raft cell.
         for backend, feature in itertools.product(("fleet", "bucket"), FEATURES):
@@ -329,8 +428,11 @@ def exact_test(output, case, expected):
             and len(re.findall(r"^test result:", output, re.M)) == 1
             and re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;", output, re.M),
             "Primitive command did not pass its exact required case")
-    require(markers.get(expected["cell"]) == expected,
-            "Primitive test output lacks matching configuration and artifact provenance")
+    if expected is None:
+        require(not markers, "A diagnostic must not emit evidence markers")
+    else:
+        require(markers.get(expected["cell"]) == expected,
+                "Primitive test output lacks matching configuration and artifact provenance")
 
 
 def check_observations(observation, config, binaries, revision, case, faults, development=False):
@@ -370,6 +472,7 @@ def check_observations(observation, config, binaries, revision, case, faults, de
     events = observation["events"]
     require(isinstance(events, list) and len(events) <= 16384, "Invalid observed fault schedule")
     seen, erased, fenced = set(), set(), set()
+    leader_faults = []
     previous = 0
     for event in events:
         fields(event, "sequence kind subjects", "fault event")
@@ -384,8 +487,15 @@ def check_observations(observation, config, binaries, revision, case, faults, de
             erased |= subjects
         if event["kind"] == "old-writers-fenced":
             fenced |= subjects
+        if event["kind"] in LEADER_FAULT_ORDER:
+            leader_faults.append(event["kind"])
+        if event["kind"] == "voter-replaced":
+            require(subjects <= voters, "Replacement names an unobserved process")
+            replacement_standby(subjects, source_voters)
         seen.add(event["kind"])
     require(faults <= seen, f"Missing physical fault observations: {sorted(faults - seen)}")
+    if set(LEADER_FAULT_ORDER) <= faults:
+        require(tuple(leader_faults) == LEADER_FAULT_ORDER, "Physical leader faults ran in the wrong order")
     if "voter-disk-erased" in faults:
         require(source_voters <= erased and source_voters <= fenced,
                 "Disaster observation omits source voter fence/disk erasure")
@@ -405,11 +515,26 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
         require(text(row["identity"]) and row["identity"] not in identities, "Duplicate/empty operation identity")
         identities.add(row["identity"])
         expected = row["expected"]
-        fields(expected, "outcome result_sha256 state_sha256 error_code", "expected state")
-        require(expected["outcome"] in ("committed", "observed", "refused", "unresolved")
+        interrupted = isinstance(expected, dict) and expected.get("outcome") == "interrupted"
+        outcome_fields = "outcome result_sha256 state_sha256 error_code"
+        fields(expected, outcome_fields + (" checkpoints" if interrupted else ""), "expected state")
+        require(expected["outcome"] in ("committed", "observed", "refused", "unresolved", "interrupted")
                 and matches(expected["result_sha256"], SHA) and matches(expected["state_sha256"], SHA)
                 and (expected["error_code"] is None or text(expected["error_code"]))
                 and row["observed"] == expected, "State/result or unresolved outcome mismatch")
+        # Python equates True and 1. Check the observed checkpoint count's type
+        # as well as its equality with the independently expected count.
+        if interrupted:
+            require(config["backend"] == "cell-group-raft" and scenario != "retry",
+                    "Interrupted cannot qualify this backend or the retry scenario")
+            require(expected["error_code"] == "Interrupted"
+                    and type(expected["checkpoints"]) is int and 0 < expected["checkpoints"] < 2**64
+                    and type(row["observed"]["checkpoints"]) is int,
+                    "Interrupted must name a nonzero committed checkpoint count")
+        else:
+            require(expected["error_code"] != "Interrupted", "Interrupted must record its partial commit")
+        require(expected["outcome"] != "unresolved" or scenario not in ("retry", "leader"),
+                "The scenario must settle the operation under its original identity")
         require(expected["outcome"] != "refused" or text(expected["error_code"]), "Missing typed primitive refusal")
         if symbol in entry["refusals"]:
             require(expected["outcome"] == "refused" and expected["error_code"] == entry["refusals"][symbol],
@@ -418,9 +543,10 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
                 "Duplicate committed primitive mutation")
         if expected["outcome"] == "committed":
             committed += 1
+        if expected["outcome"] == "committed" or interrupted:
             allowed = ({"quorum", "s3"} if config["minimum"] == "quorum" else {config["minimum"]})
             require(text(row["proof"]) and row["proof"] in allowed,
-                    "Primitive committed without the required durability proof")
+                    "Primitive outcome lacks the required durability proof")
         else:
             require(row["proof"] in ("none", "quorum", "s3", "fleet", "bucket", "provider"), "Unknown proof kind")
     if entry["state"] == "replicated":
@@ -465,11 +591,12 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
     runs = array(report["runs"], len(expected), "primitive runs")
     covered = set()
     for run in runs:
-        fields(run, "cell case configuration binaries command observations ledger", "primitive run")
+        fields(run, "cell case configuration binaries command journal observations ledger", "primitive run")
         cell = run["cell"]
         require(text(cell) and cell in expected and cell not in covered, "Unknown/duplicate primitive coverage cell")
         covered.add(cell)
     require(covered == set(expected), f"Missing {len(set(expected) - covered)} mandatory primitive coverage cells")
+    verified_guests = set()
     for run in runs:
         entry, scenario, case, config, faults = expected[run["cell"]]
         require(run["case"] == case and same_config(run["configuration"], config),
@@ -482,6 +609,13 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
             selected[role] = binaries[ident]
         require(config["feature"] != "native" or selected["test"]["artifact"]["sha256"] == test_sha256,
                 "Native primitive test executable differs from task evidence")
+        if entry["id"] == NODE_STORAGE_ENTRY:
+            application = selected["application"]
+            require(application["artifact"]["sha256"] != selected["voter"]["artifact"]["sha256"],
+                    "The Node storage application must be a separate voter package")
+            if application["id"] not in verified_guests:
+                verify_node_storage(artifacts.bytes(application["artifact"]), inputs)
+                verified_guests.add(application["id"])
         command = run["command"]
         fields(command, "argv exit_code output", "primitive command")
         require(type(command["exit_code"]) is int and command["exit_code"] == 0 and command["argv"] == [
@@ -491,6 +625,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         ledger = artifacts.json(run["ledger"])
         exact_test(artifacts.bytes(command["output"]).decode(), case, run_provenance(run, revision))
         check_observations(observations, config, selected, revision, case, faults)
+        check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
     return {"entries": len(inventory["entries"]), "covered_cells": len(covered)}
 
@@ -508,12 +643,13 @@ JOURNAL_RULES = {
     "quorum-refused": ("all", ((("container", "die", None, None),), (("network", "disconnect", None, None),))),
     "follower-caught-up": ("all", ((("container", "start", None, None),), (("network", "connect", None, None),))),
     "retained-restart": ("all", ((("container", "start", None, None),),)),
-    "voter-replaced": ("any", ((("container", "start", None, None),),)),
     "old-writers-fenced": ("all", ((("container", "destroy", None, None),),)),
     "joined-close": ("all", ((("container", "die", "exitCode", {"0"}),),)),
 }
 # The execution's RustFS container carries this role label.
 ROLE_LABEL = "io.cellar.primitive.role"
+SLOT_ROLE_LABEL = "io.cellar.primitive.slot-role"
+EXECUTION_LABEL = "io.cellar.primitive.run"
 RUSTFS_RULES = {"rustfs-unavailable": "die", "rustfs-returned": "start"}
 
 
@@ -535,7 +671,7 @@ def read_journal(data):
     return entries
 
 
-def journal_match(entries, start, steps, subject=None):
+def journal_match(entries, start, steps, subject=None, network=None):
     """Return the position after `steps` occur in order from `start`, or None."""
     position = start
     for kind, action, attribute, values in steps:
@@ -543,15 +679,29 @@ def journal_match(entries, start, steps, subject=None):
                          if entries[index][:2] == (kind, action)
                          and (entries[index][2] == subject if subject is not None
                               else entries[index][3].get(ROLE_LABEL) == "rustfs")
+                         and (kind != "network" or (network is not None and entries[index][3].get("name") == network))
                          and (attribute is None or entries[index][3].get(attribute) in values)), None)
         if position is None:
             return None
     return position
 
 
+def replacement_standby(subjects, source_voters):
+    subjects = set(subjects)
+    standby = subjects - source_voters
+    require(len(subjects) == 2 and len(standby) == 1,
+            "Replacement must name one initial voter and one standby")
+    return next(iter(standby))
+
+
 def check_journal(entries, observation):
     """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
     voters = {process["id"] for process in observation["processes"]}
+    executions = {attrs[EXECUTION_LABEL] for kind, action, subject, attrs in entries
+                  if (kind, action) == ("container", "create") and subject in voters
+                  and attrs.get(ROLE_LABEL) == "voter" and matches(attrs.get(EXECUTION_LABEL), ID)}
+    require(len(executions) <= 1, "Docker journal mixes voter executions")
+    network = next((f"cprim-{execution}" for execution in executions), None)
     cursor = 0
     for event in observation["events"]:
         kind = event["kind"]
@@ -560,13 +710,21 @@ def check_journal(entries, observation):
             require(end is not None, f"Docker journal lacks {kind} after the preceding fault")
             cursor = end
             continue
+        if kind == "voter-replaced":
+            source_voters = {voter for group in observation["groups"] for voter in group["voters"]}
+            standby = replacement_standby(event["subjects"], source_voters)
+            require(standby in voters, "Replacement names an unobserved standby")
+            end = journal_match(entries, cursor, (("container", "start", SLOT_ROLE_LABEL, {"standby"}),), standby)
+            require(end is not None, "Docker journal lacks voter-replaced standby start after the preceding fault")
+            cursor = end
+            continue
         if kind not in JOURNAL_RULES:
             continue
         quantifier, alternatives = JOURNAL_RULES[kind]
         ends = []
         for subject in (subject for subject in event["subjects"] if subject in voters):
             matched = [end for steps in alternatives
-                       if (end := journal_match(entries, cursor, steps, subject)) is not None]
+                       if (end := journal_match(entries, cursor, steps, subject, network)) is not None]
             require(matched or quantifier == "any",
                     f"Docker journal lacks {kind} for voter {subject[:12]} after the preceding fault")
             if matched:
@@ -638,10 +796,15 @@ def check_catalog(root):
     for entry in inventory["entries"]:
         for owner in entry["owners"]:
             require(inside(root.resolve(), owner).is_file(), f"Missing primitive owner: {owner}")
+    required_cells = list(cells(inventory))
+    language_cells = dict.fromkeys(LANGUAGE_ROOTS, 0)
+    for _, (entry, _, _, _, _) in required_cells:
+        if "language" in entry:
+            language_cells[entry["language"]] += 1
     return {"inventory_status": inventory["status"], "entries": len(inventory["entries"]),
             "public_symbols": sum(len(entry["symbols"]) for entry in inventory["entries"]),
             "unclassified_exports": len(inventory["unclassified"]),
-            "required_cells_for_listed_entries": sum(1 for _ in cells(inventory))}
+            "required_cells_for_listed_entries": len(required_cells), "language_raft_cells": language_cells}
 
 
 def item_kind(item):
@@ -887,7 +1050,7 @@ def audit_symbols(inventory, exports):
 
     Naming one variant of an enum makes every variant of that enum required.
     """
-    classified = {symbol for entry in inventory["entries"] for symbol in entry["symbols"]}
+    classified = {symbol for entry in inventory["entries"] if "language" not in entry for symbol in entry["symbols"]}
     pending = set(inventory["unclassified"])
     touched = {exports[symbol]["enum"] for symbol in classified if symbol in exports and exports[symbol]["enum"]}
     required = {symbol for symbol, facts in exports.items() if facts["required"] or facts["enum"] in touched}

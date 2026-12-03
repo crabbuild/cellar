@@ -16,18 +16,19 @@ fn namespace(
     config: &Config,
     application: &dyn Application,
     namespace: Namespace,
+    class_name: &str,
     initialize: bool,
 ) -> Result<RaftNamespaceConfig> {
-    let class = application.resolve_raft_class(namespace.class())?;
+    let class = application.resolve_raft_class(class_name)?;
     Ok(RaftNamespaceConfig {
         namespace: config.namespace(namespace.id()?, class.schema_digest())?,
-        class: namespace.class().into(),
+        class: class_name.into(),
         initialize: initialize
             .then(|| -> Result<_> {
                 Ok(RaftNamespaceInitialization {
                     operation: ProposalId::new(match namespace {
                         Namespace::Probe => [10; 16],
-                        Namespace::Sql => [11; 16],
+                        Namespace::Sql | Namespace::Kv => [11; 16],
                     })?,
                     groups: vec![namespace.birth(config)?],
                 })
@@ -43,6 +44,19 @@ pub async fn provision(
     application: Arc<dyn Application>,
     directory: &Path,
 ) -> Result<()> {
+    let declarations = config
+        .namespaces()
+        .map(|namespace| (namespace, namespace.class()));
+    provision_namespaces(config, application, directory, &declarations).await
+}
+
+/// Publish the explicit namespace and class declarations of an unmanaged voter.
+pub async fn provision_namespaces(
+    config: &Config,
+    application: Arc<dyn Application>,
+    directory: &Path,
+    declarations: &[(Namespace, &str)],
+) -> Result<()> {
     ensure!(
         directory.is_absolute(),
         "provisioning needs an absolute private directory"
@@ -50,13 +64,13 @@ pub async fn provision(
     std::fs::create_dir_all(directory)?;
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = async {
-        for selected in Namespace::ALL {
+        for &(selected, class) in declarations {
             let setup = RaftNamespaceProvisioning::open(
                 &domain,
                 config.store()?,
                 config.catalog(),
-                namespace(config, application.as_ref(), selected, true)?,
-                limits().directory,
+                namespace(config, application.as_ref(), selected, class, true)?,
+                limits(config.binding).directory,
                 CellGroupArchiveLimits::default(),
             )
             .await?;
@@ -80,7 +94,19 @@ pub async fn provision(
 
 /// Host resources for one statically configured voter.
 pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<NativeRaftCells> {
-    let mut peers = (0..3)
+    let declarations = config
+        .namespaces()
+        .map(|namespace| (namespace, namespace.class()));
+    prepare_namespaces(config, native, &declarations).await
+}
+
+/// Open the provisioned namespaces with the same class manifest used at birth.
+pub async fn prepare_namespaces(
+    config: Arc<Config>,
+    native: NativeRaftNode,
+    declarations: &[(Namespace, &str)],
+) -> Result<NativeRaftCells> {
+    let mut peers = (0..config.voters.len())
         .map(|index| config.peer(index))
         .collect::<Result<Vec<_>>>()?;
     peers[config.slot].label = native.node;
@@ -90,7 +116,7 @@ pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<Nati
         data: tokio::net::TcpListener::bind(local.data_address).await?,
         query: tokio::net::TcpListener::bind(local.query_address).await?,
     };
-    let shared = limits();
+    let shared = limits(config.binding);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         local.node,
@@ -117,16 +143,21 @@ pub async fn prepare(config: Arc<Config>, native: NativeRaftNode) -> Result<Nati
     let mut groups = Vec::new();
     let mut query_origins = Vec::new();
     let mut command_origins = Vec::new();
-    for selected in Namespace::ALL {
+    for &(selected, class) in declarations {
         namespaces.push(namespace(
             &config,
             native.application.as_ref(),
             selected,
+            class,
             false,
         )?);
         groups.push(RaftGroupAssignment {
             history: selected.group()?,
-            placement: RaftGroupPlacement::Replica,
+            placement: if config.standby() {
+                RaftGroupPlacement::QueryRouter
+            } else {
+                RaftGroupPlacement::Replica
+            },
         });
         for peer in &remote {
             query_origins.push(NamespaceQueryOrigin {

@@ -5,6 +5,7 @@ use super::*;
 use crate::raft::cell_groups::CellCommandResponse;
 use crate::raft::execution::binding_seal;
 use crate::raft::leader_advice::MutationDisposition;
+use crate::raft::version::CellVersionToken;
 use cellar_logic::{
     cell_group::CellHistory,
     consensus::{ClientId, CommandId},
@@ -101,6 +102,27 @@ pub(in crate::raft) fn encode_reply(
     Ok(bytes)
 }
 
+pub(in crate::raft) fn encode_observation(
+    token: &CellVersionToken,
+    durability: Durability,
+    outcome: &[u8],
+    request: &binding_seal::Request,
+    limit: usize,
+) -> Result<Vec<u8>, TransportError> {
+    let [state @ (1 | 2)] = outcome else {
+        return Err(TransportError::Protocol);
+    };
+    let mut bytes = b"CLGBRD01".to_vec();
+    bytes.extend_from_slice(&digest(request)?);
+    bytes.push(durability_code(durability));
+    bytes.push(*state);
+    string(&mut bytes, token.as_str())?;
+    if bytes.len() > limit {
+        return Err(TransportError::Limit);
+    }
+    Ok(bytes)
+}
+
 pub(in crate::raft) fn decode_reply(
     bytes: &[u8],
     context: (
@@ -112,21 +134,45 @@ pub(in crate::raft) fn decode_reply(
         usize,
         MemberId,
     ),
-) -> Result<super::command::CellCommandValue, TransportError> {
+) -> Result<(), TransportError> {
     let (request, cell, schema, keys, now, limit, served_by) = context;
     if bytes.len() > limit {
         return Err(TransportError::Limit);
     }
+    request
+        .check_target(cell)
+        .map_err(|_| TransportError::Authentication)?;
     let mut reader = Reader(bytes);
-    if reader.take(8)? != b"CLGBRS01" || reader.array::<32>()? != digest(request)? {
+    let kind = reader.take(8)?;
+    if reader.array::<32>()? != digest(request)? {
         return Err(TransportError::Authentication);
     }
-    let id = super::command::command_id(&mut reader)?;
     let minimum = match request.durability {
         1 => Durability::Quorum,
         2 => Durability::S3,
         _ => return Err(TransportError::Protocol),
     };
+    if kind == b"CLGBRD01" {
+        let achieved = read_durability(&mut reader)?;
+        if achieved < minimum {
+            return Err(TransportError::Authentication);
+        }
+        if !matches!(reader.take(1)?, [1 | 2]) {
+            return Err(TransportError::Protocol);
+        }
+        let token = CellVersionToken::from_encoded(&reader.string(4096)?)
+            .map_err(|_| TransportError::Authentication)?;
+        keys.authenticate_cell(&token, cell, schema, now)
+            .map_err(|_| TransportError::Authentication)?;
+        if !reader.0.is_empty() {
+            return Err(TransportError::Protocol);
+        }
+        return Ok(());
+    }
+    if kind != b"CLGBRS01" {
+        return Err(TransportError::Protocol);
+    }
+    let id = super::command::command_id(&mut reader)?;
     let reply = super::command::decode_reply(
         reader.0,
         (id, cell, minimum),
@@ -143,5 +189,5 @@ pub(in crate::raft) fn decode_reply(
     {
         return Err(TransportError::Authentication);
     }
-    Ok(value)
+    Ok(())
 }

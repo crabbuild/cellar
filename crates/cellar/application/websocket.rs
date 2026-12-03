@@ -72,6 +72,7 @@ pub(crate) struct SocketState {
     transferred: bool,
     attachment: Option<Vec<u8>>,
     shared: bool,
+    port: Option<Weak<super::websocket_port::PortSocket>>,
 }
 
 impl SocketState {
@@ -169,7 +170,12 @@ impl WebSocket {
 
     pub fn ready_state(&self) -> ReadyState {
         let state = self.state.lock().unwrap();
-        if state.closed {
+        if state.closed
+            || state
+                .port
+                .as_ref()
+                .is_some_and(|port| port.upgrade().is_none_or(|port| port.is_closed()))
+        {
             ReadyState::Closed
         } else if state.closing {
             ReadyState::Closing
@@ -285,6 +291,31 @@ impl WebSocket {
         }
     }
 
+    pub(super) fn dialed_port(
+        context: &Context,
+        protocol: String,
+        upgrade_headers: Vec<(String, String)>,
+        url: String,
+        stream: Box<dyn super::containers::ContainerPortStream>,
+    ) -> Result<Self> {
+        let id = super::websocket_shared::new_id(context)?;
+        let port = super::websocket_port::PortSocket::open(context, stream)?;
+        Ok(Self {
+            id,
+            owner: Owner::new(context),
+            state: Arc::new(Mutex::new(SocketState {
+                accepted: true,
+                protocol,
+                upgrade_headers: Some(upgrade_headers),
+                url: Some(url),
+                polled: true,
+                event_owner: Some(Arc::downgrade(&context.state)),
+                port: Some(port),
+                ..SocketState::default()
+            })),
+        })
+    }
+
     fn restored_shared(
         context: &Context,
         row: crate::storage::websocket_sessions::SessionRow,
@@ -354,6 +385,10 @@ impl WebSocket {
     /// cell instance. Facet routes retain their original opening proof.
     pub fn accept_hibernating(&self, context: &Context, tags: Vec<String>) -> Result<()> {
         self.check(context)?;
+        anyhow::ensure!(
+            self.state.lock().unwrap().port.is_none(),
+            super::consensus::CommandFailure::UnsupportedCapability
+        );
         if self.is_shared() {
             let mut state = self.state.lock().unwrap();
             super::websocket_shared::accept(context, self.id, tags, state.attachment.clone())?;
@@ -405,6 +440,12 @@ impl WebSocket {
         if state.shared {
             return super::websocket_shared::stage(context, self.id, frame);
         }
+        if let Some(port) = &state.port {
+            return port
+                .upgrade()
+                .ok_or_else(|| anyhow!("WebSocket is closed"))?
+                .send(context, frame);
+        }
         emit(context, self.id, frame);
         Ok(())
     }
@@ -428,6 +469,16 @@ impl WebSocket {
             state.closing = true;
             return Ok(());
         }
+        if let Some(port) = &state.port {
+            if state.closing || state.closed {
+                return Ok(());
+            }
+            port.upgrade()
+                .ok_or_else(|| anyhow!("WebSocket is closed"))?
+                .send(context, ws::WsOut::Close(code, reason))?;
+            state.closing = true;
+            return Ok(());
+        }
         // Inbound sockets may answer a peer close after their close event.
         state.closing = true;
         emit(context, self.id, ws::WsOut::Close(code, reason));
@@ -443,7 +494,7 @@ impl WebSocket {
             if state.accepted {
                 super::websocket_shared::set_attachment(context, self.id, &bytes)?;
             }
-        } else if state.accepted {
+        } else if state.accepted && state.port.is_none() {
             host::attachment_set(self.id, bytes.clone());
         }
         state.attachment = Some(bytes);
@@ -463,6 +514,10 @@ impl WebSocket {
 
     pub fn tags(&self, context: &Context) -> Result<Vec<String>> {
         self.check(context)?;
+        anyhow::ensure!(
+            self.state.lock().unwrap().port.is_none(),
+            super::consensus::CommandFailure::UnsupportedCapability
+        );
         if self.is_shared() {
             return super::websocket_shared::load(context, self.id)?
                 .map(|row| row.tags)
@@ -480,6 +535,9 @@ impl WebSocket {
 
     pub fn auto_response_timestamp(&self, context: &Context) -> Result<Option<f64>> {
         self.check(context)?;
+        if self.state.lock().unwrap().port.is_some() {
+            return Ok(None);
+        }
         if self.is_shared() {
             return super::websocket_shared::auto_response_timestamp(context, self.id);
         }
@@ -489,6 +547,9 @@ impl WebSocket {
     /// Observe transport retirement independently of a blocked frame consumer.
     /// Only an endpoint using event-owned pull delivery supports this wait.
     pub fn closed(&self, context: &Context) -> HandlerFuture<SocketEvent> {
+        if self.state.lock().unwrap().port.is_some() {
+            return self.poll_port(context, true);
+        }
         let prepared = self
             .check(context)
             .and_then(|()| self.refuse_shared())
@@ -529,6 +590,9 @@ impl WebSocket {
     /// Stateless and explicitly polled server sockets receive frames through
     /// their opening event; ordinary cell sockets use WebSocket invocations.
     pub fn next(&self, context: &Context) -> HandlerFuture<SocketEvent> {
+        if self.state.lock().unwrap().port.is_some() {
+            return self.poll_port(context, false);
+        }
         let prepared = self
             .check(context)
             .and_then(|()| self.refuse_shared())
@@ -568,6 +632,32 @@ impl WebSocket {
             state.lock().unwrap().check_event(&context)?;
             if matches!(&event, SocketEvent::Close(..)) {
                 state.lock().unwrap().closed = true;
+            }
+            Ok(event)
+        })
+    }
+
+    fn poll_port(&self, context: &Context, closed: bool) -> HandlerFuture<SocketEvent> {
+        let caller = context.clone();
+        let socket = self.clone();
+        Box::pin(async move {
+            socket.check(&caller)?;
+            let port = socket
+                .state
+                .lock()
+                .unwrap()
+                .port
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| anyhow!("WebSocket is closed"))?;
+            let event = if closed {
+                port.closed(&caller).await?
+            } else {
+                port.next(&caller).await?
+            };
+            socket.check(&caller)?;
+            if matches!(event, SocketEvent::Close(..)) {
+                socket.state.lock().unwrap().closed = true;
             }
             Ok(event)
         })

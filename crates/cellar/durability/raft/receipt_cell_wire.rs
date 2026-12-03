@@ -144,6 +144,21 @@ pub(in crate::raft) fn encode_result(
             body.push(12);
             body.extend_from_slice(&leader.map_or(0, MemberId::get).to_be_bytes());
         }
+        Err(CommandFailure::Ambiguous { command }) => {
+            body.push(14);
+            command::put_command_id(&mut body, *command);
+        }
+        Err(CommandFailure::Interrupted {
+            command,
+            checkpoints,
+        }) => {
+            if *checkpoints == 0 {
+                return Err(TransportError::Protocol);
+            }
+            body.push(15);
+            command::put_command_id(&mut body, *command);
+            body.extend_from_slice(&checkpoints.to_be_bytes());
+        }
         Err(error) => body.push(failure_code(error)),
     }
     if body.len() > limit {
@@ -226,6 +241,11 @@ pub(in crate::raft) fn decode_result(
                 },
             })
         }
+        status @ (14 | 15) => Err(command::read_invocation_failure(
+            &mut body,
+            status == 15,
+            expected.0,
+        )?),
         status => Err(decode_failure(status)?),
     };
     if !body.0.is_empty() {

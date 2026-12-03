@@ -78,21 +78,15 @@ impl CellCommandInvocation {
             .map_err(|e| self.error(CellDispatchError::Routing(e)))?;
         self.dispatched = true;
         self.ambiguous = true;
-        let event = self.admission_kind == CommandAdmission::Event;
+        let admission = self.admission_kind;
         let cell = self.cell.clone();
         let keys = self.dispatcher.keys.clone();
         let deadline = self.session.deadline_ms();
         let route = attempt.route();
         let dispatched = async move {
-            if event {
-                transport
-                    .event_cell(route, &cell, member, call, keys, deadline)
-                    .await
-            } else {
-                transport
-                    .command_cell(route, &cell, member, call, keys, deadline)
-                    .await
-            }
+            transport
+                .command_cell(route, &cell, member, (call, admission), keys, deadline)
+                .await
         };
         let result = self
             .dispatcher
@@ -113,6 +107,9 @@ impl CellCommandInvocation {
                 self.ambiguous = previous_ambiguity;
             }
             self.error(match error {
+                TransportError::Command(CommandFailure::Ambiguous { .. }) => {
+                    CellDispatchError::Execution(ExecutionError::Uncertain)
+                }
                 TransportError::Command(failure) | TransportError::CommandRejected(failure) => {
                     CellDispatchError::Execution(ExecutionError::Refused(failure))
                 }

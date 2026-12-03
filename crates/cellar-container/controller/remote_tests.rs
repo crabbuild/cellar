@@ -125,6 +125,15 @@ impl ExecutionControllerBackend for Backend {
             Ok([opening.as_slice(), &payload].concat())
         })
     }
+
+    fn configured_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        self.session(claim, opening, payload)
+    }
 }
 
 struct Credentials {
@@ -904,6 +913,52 @@ async fn tls_session_calls_are_receipt_free_and_claim_checked() -> Result<()> {
             expected
         );
     }
+    let configuration = domain
+        .run(async {
+            ExecutionOperation::new(
+                [13; 16],
+                ExecutionOperationKind::Configure,
+                b"configure",
+                u64::try_from(cellar::asyncrt::wall_ms())? + 1_000,
+            )
+        })
+        .await??;
+    client
+        .clone()
+        .execute(old.clone(), configuration.clone(), b"configure".to_vec())
+        .await?;
+    for (id, configured) in [(opening.id, true), (configuration.id, false)] {
+        let result = if configured {
+            client
+                .clone()
+                .configured_session(old.clone(), id, b"read".to_vec())
+        } else {
+            client.clone().session(old.clone(), id, b"read".to_vec())
+        };
+        failure(
+            result.await.unwrap_err(),
+            ExecutionControllerFailure::StaleClaim,
+        );
+    }
+    domain
+        .run(async {
+            let remaining = configuration
+                .expires_unix_ms
+                .saturating_sub(u64::try_from(cellar::asyncrt::wall_ms())?);
+            cellar::asyncrt::sleep(Duration::from_millis(remaining + 1)).await;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    let expected = [configuration.id.as_slice(), b"read"].concat();
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .clone()
+                .configured_session(old.clone(), configuration.id, b"read".to_vec())
+                .await?,
+            expected
+        );
+    }
     assert!(client.clone().pending(old.clone()).await?.is_empty());
     failure(
         client
@@ -920,14 +975,22 @@ async fn tls_session_calls_are_receipt_free_and_claim_checked() -> Result<()> {
         failure(
             client
                 .clone()
-                .session(stale, opening.id, b"read".to_vec())
+                .session(stale.clone(), opening.id, b"read".to_vec())
+                .await
+                .unwrap_err(),
+            ExecutionControllerFailure::StaleClaim,
+        );
+        failure(
+            client
+                .clone()
+                .configured_session(stale, configuration.id, b"read".to_vec())
                 .await
                 .unwrap_err(),
             ExecutionControllerFailure::StaleClaim,
         );
     }
-    assert_eq!(backend.sessions.load(Ordering::Acquire), 2);
-    assert_eq!(backend.calls.load(Ordering::Acquire), 1);
+    assert_eq!(backend.sessions.load(Ordering::Acquire), 4);
+    assert_eq!(backend.calls.load(Ordering::Acquire), 2);
     server.shutdown().await?;
     controller.shutdown().await?;
     domain.shutdown().await;

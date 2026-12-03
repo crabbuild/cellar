@@ -7,17 +7,18 @@ ordinary compiled daemon: one `Host` registration, the public SDK, and two
 cell-group Raft namespaces on three voters. The
 [primitive runner](../../docs/design/multi-raft/cell-groups/primitive-runner.md)
 starts it as every voter of an execution, and the
-`native_cell_groups_primitives` test drives it. It grows one family at a time;
-today it serves the SQL binding (`sql-binding`).
+`native_cell_groups_primitives` test drives it. The application supports SQL
+retry evidence and a focused public KV diagnostic.
 
 ## What it serves
 
 Each voter hosts two namespaces, each with one all-range RF3 group:
 
 - **`Probe`**, a registered Raft class. Each of its JSON cell RPC operations
-  calls the SQL binding, so its result is retained in the command receipt.
-- **The runtime's SQL database class**, holding the bound databases
-  `primitive/d0` and `primitive/d1` (bindings `DB0` and `DB1`).
+  calls the selected binding, and its result is retained in the command receipt.
+- **The runtime's selected service class**. SQL binds `primitive/d0` and
+  `primitive/d1` as `DB0` and `DB1`. KV binds `primitive/k0` and `primitive/k1`
+  as `CACHE0` and `CACHE1`.
 
 Every public path calls the same scripted operations in
 [`sql.rs`](sql.rs), with its own tables in the shared database:
@@ -39,15 +40,30 @@ namespace a probe command waits for archive coverage of its checkpoint, of each
 dependent binding call and of its own receipt, which can exceed the SDK's
 five-second default. The ingress listener also serves `POST /enroll/{p0,p1}` to
 create probe cells and `GET /observe`, which reports this voter's deployment and
-its replica of each group. During managed startup, `POST /capacity` returns this
+its replica of each group. `POST /leadership/{probe,sql}` accepts a target
+member, expected term and membership revision from that observation. Check
+`/observe` again to confirm an election after a handoff is accepted. During
+managed startup, `POST /capacity` returns this
 voter's capacity attestation: the runner supplies the limits it verified and the
 evidence naming them, and the voter supplies its observed boot and profile.
 Every route needs the bearer token.
 
+### Focused KV run
+
+Use the same platform arguments as a regular runner execution and select one
+deployment with `--entry kv-binding --scenario retry --only kv-binding-retry-mmq1
+--probe kv-public-binding`. The probe uses the same SDK command route and the
+ordinary native and Axum `/kv/{operation}` routes. It verifies metadata, bulk
+reads, an external streamed value, cursor continuation, the TTL assigned by
+the write, and single and bulk deletes. The runner records the exact test and
+its deployment as a diagnostic. Conditional edits, observed expiry and
+same-identity retry remain separate acceptance work.
+
 ## Configuration
 
 `CELLAR_PRIMITIVE_COVERAGE` names a JSON file the runner writes for each
-voter. It holds the voter's slot, the namespace mode (`managed` or
+voter. It holds the voter's slot, the optional `binding` selector (`sql` by
+default or `kv`), the namespace mode (`managed` or
 `unmanaged`), image form, durability minimum, the three voters' identities and
 peer endpoints, the RustFS bucket and prefix, and the paths of the private
 bearer-token and version-key files. In managed mode, one voter's `admin`

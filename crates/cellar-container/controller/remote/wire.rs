@@ -42,6 +42,10 @@ pub(super) enum Action {
         token: [u8; 32],
         payload: Vec<u8>,
     },
+    ConfiguredSession {
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    },
 }
 
 impl Action {
@@ -53,7 +57,9 @@ impl Action {
                 operation.kind,
                 ExecutionOperationKind::Read | ExecutionOperationKind::Inspect
             ),
-            Self::Session { .. } | Self::LeasedSession { .. } => true,
+            Self::Session { .. } | Self::LeasedSession { .. } | Self::ConfiguredSession { .. } => {
+                true
+            }
             _ => false,
         }
     }

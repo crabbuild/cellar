@@ -23,15 +23,33 @@ import subprocess
 import tarfile
 import time
 
+from primitive_coverage import NODE_STORAGE_FILES
 from primitive_lab import (CPU_MILLIS, GIB, MEMORY_BYTES, RESTARTS, TLS, Operator, RunnerError, evidence,
                            free_ports, probe_bucket, redact, require, slot_configuration)
 
 LABEL = "io.cellar.primitive.run"
 ROLE = "io.cellar.primitive.role"
+SLOT_ROLE = "io.cellar.primitive.slot-role"
 RUSTFS_IMAGE = ("ghcr.io/rustfs/rustfs@sha256:"
                 "bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858")
 BINARIES = {"voter": "cellar-primitive-coverage", "cli": "cellar", "test": "native_cell_groups_primitives"}
+NODE_BINARIES = {"voter": "cellar-primitive-node-storage", "cli": "cellar", "test": "primitive_node_storage_test"}
+NODE_VOTER = f"/usr/local/bin/{NODE_BINARIES['voter']}"
+NODE_PREFIX = "/opt/cellar/primitive-node"
+NODE_APP = f"{NODE_PREFIX}/app"
 MANIFEST = "primitive-source.sha256"
+STANDBY_ENTRYPOINT = '''
+if [ ! -f "$CELLAR_PRIMITIVE_STANDBY_FLAG" ]; then
+    ready="$CELLAR_PRIMITIVE_STANDBY_FLAG.measuring"
+    sleep infinity &
+    child=$!
+    trap 'kill "$child"; wait "$child" 2>/dev/null; rm -f "$ready"; exit 0' TERM INT
+    : > "$ready" || exit 1
+    wait "$child"
+    exit $?
+fi
+exec /usr/local/bin/cellar-primitive-coverage "$@"
+'''
 
 
 def docker_process(container, disk, cgroup, limits, voter_sha256):
@@ -115,7 +133,7 @@ class Colima:
 
 
 class Docker:
-    """One execution's constrained voters, RustFS and network on a Colima lab.
+    """One execution's constrained voters, RustFS and bridges on a Colima lab.
 
     Each voter is a container with one CPU, 3 GiB and no swap, a read-only
     root, a private /tmp, no capabilities, a non-root user and one bind-mounted
@@ -128,13 +146,20 @@ class Docker:
     PORTS = {"public": 8080, "internal": 8081, "ingress": 8090, "admin": 8091,
              "control": 7001, "data": 7002, "query": 7003}
 
-    def __init__(self, lab, image, guest_root, private, mode, deployment, ident, log="warn"):
+    def __init__(self, lab, image, guest_root, private, mode, deployment, ident, log="warn", *, package_files=None):
         self.lab, self.image, self.private, self.log = lab, image, Path(private), log
         self.mode, self.deployment, self.ident = mode, deployment, ident
+        self.feature = deployment.get("feature", "native")
+        require(self.feature == "native" or (self.feature == "javascript" and mode == "unmanaged"
+                                             and package_files is not None
+                                             and set(package_files) == set(NODE_STORAGE_FILES)),
+                "Invalid Docker voter feature or guest package")
+        self.package_files = package_files
         self.root = f"{guest_root}/{ident}"
         self.report = f"{guest_root}/report"
         self.private.mkdir(parents=True)
         self.voters, self.containers, self.restarts, self.events = [], {}, {}, None
+        self.networks = []
         self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
         self.labels = ["--label", f"{LABEL}={ident}"]
@@ -160,27 +185,40 @@ class Docker:
         for name in self.lab.docker("network", "ls", "--format", "{{.ID}}").split():
             used.update(re.findall(r"10\.231\.(\d+)\.0/24", self.lab.docker(
                 "network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", name)))
-        octet = next(octet for octet in range(1, 255) if str(octet) not in used)
-        self.prefix = f"10.231.{octet}"
+        available = [octet for octet in range(1, 255) if str(octet) not in used]
+        require(len(available) >= 2, "The Docker lab needs two available execution subnets")
+        self.prefix, self.storage_prefix = (f"10.231.{octet}" for octet in available[:2])
         self.network_name = f"cprim-{self.ident}"
+        self.storage_network = f"{self.network_name}-objects"
         self.lab.docker("network", "create", "--driver", "bridge", "--subnet", f"{self.prefix}.0/24",
                         *self.labels, self.network_name)
+        self.networks.append(self.network_name)
+        self.lab.docker("network", "create", "--driver", "bridge", "--internal",
+                        "--subnet", f"{self.storage_prefix}.0/24", *self.labels, self.storage_network)
+        self.networks.append(self.storage_network)
+
+    def storage_endpoint(self):
+        return f"http://{self.storage_prefix}.2:9000"
+
+    def attachments(self, suffix):
+        return ["--network", f"name={self.network_name},ip={self.prefix}.{suffix}",
+                "--network", f"name={self.storage_network},ip={self.storage_prefix}.{suffix}"]
 
     def start_rustfs(self):
         port, = free_ports(1)
         name = f"cprim-{self.ident}-rustfs"
         self.containers["rustfs"] = self.lab.docker(
             "run", "--detach", "--name", name, *self.labels, "--label", f"{ROLE}=rustfs",
-            "--network", self.network_name, "--ip", f"{self.prefix}.2", "--cpus", "1", "--memory", "2g",
+            *self.attachments(2), "--cpus", "1", "--memory", "2g",
             "--memory-swap", "2g", "--restart", "no", "--publish", f"127.0.0.1:{port}:9000",
             "--env", "RUSTFS_ACCESS_KEY", "--env", "RUSTFS_SECRET_KEY", "--env", "RUSTFS_CONSOLE_ENABLE=false",
             "--env", "RUSTFS_OBS_LOGGER_LEVEL=error", "--mount", f"type=volume,src={name}-objects,dst=/data",
             RUSTFS_IMAGE, "/data",
             environment={"RUSTFS_ACCESS_KEY": self.secrets["access"], "RUSTFS_SECRET_KEY": self.secrets["secret"]})
-        # The host reaches RustFS through Colima's loopback forward; voters
-        # reach it on the execution's bridge.
+        # The host reaches RustFS through Colima's loopback forward. A voter
+        # keeps its internal storage interface when its Raft bridge is detached.
         self.bucket = probe_bucket(f"http://127.0.0.1:{port}", self.secrets)
-        return {"endpoint": f"http://{self.prefix}.2:9000", "bucket": self.bucket, "prefix": "run"}
+        return {"endpoint": self.storage_endpoint(), "bucket": self.bucket, "prefix": "run"}
 
     def address(self, slot, port):
         return f"{self.prefix}.{10 + slot}:{self.PORTS[port]}"
@@ -216,6 +254,9 @@ class Docker:
 
     def provision(self):
         """Declare the namespaces with the voter's `provision` mode, from the guest."""
+        if self.feature == "javascript":
+            self.provision_node()
+            return
         config = shlex.quote(self.voters[0]["disk"] + "/config.json")
         code, output, errors = self.lab.guest(
             f"export CELLAR_PRIMITIVE_COVERAGE={config} AWS_ACCESS_KEY_ID={self.secrets['access']} "
@@ -227,25 +268,61 @@ class Docker:
                                                            self.secret_values()))
         require(code == 0, f"provisioning failed ({code}); see {self.private / 'provision.log'}")
 
+    def node_mount(self):
+        return f"type=bind,src={self.root}/application,dst={NODE_APP},readonly"
+
+    def provision_node(self):
+        """Load the same mounted package in the one-shot namespace provisioner."""
+        self.lab.push(f"{self.root}/application",
+                      {name: (data, 0o644) for name, data in self.package_files.items()})
+        directory = f"{self.root}/provision"
+        self.lab.run(f"mkdir -m 700 {shlex.quote(directory)}")
+        slot = self.voters[0]["disk"]
+        environment = {**self.keys(), "AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true",
+                       "CELLAR_PRIMITIVE_COVERAGE": f"{slot}/config.json", "RUST_LOG": self.log}
+        env_options = [option for key in environment for option in ("--env", key)]
+        container = self.lab.docker(
+            "create", "--name", f"cprim-{self.ident}-provision", *self.labels, "--label", f"{ROLE}=provisioner",
+            *self.attachments(9), "--user", self.user, "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728",
+            "--mount", f"type=bind,src={slot},dst={slot},readonly",
+            "--mount", f"type=bind,src={directory},dst=/provision",
+            "--mount", self.node_mount(), "--entrypoint", NODE_VOTER, *env_options,
+            self.image, "provision", "/provision", environment=environment)
+        self.containers["provisioner"] = container
+        self.lab.docker("start", "--attach", container, timeout=300)
+        status = self.lab.docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", container)
+        require(status == "exited 0", "Node namespace provisioning did not exit successfully")
+
     def create(self, voter):
         disk, slot = voter["disk"], voter["slot"]
         environment = {**self.keys(), "AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true",
                        "CELLAR_PRIMITIVE_COVERAGE": f"{disk}/config.json", "RUST_LOG": self.log,
                        "CELLAR_NODE": voter["identity"]["label"], "CELLAR_TOKIO_THREADS": "2",
                        "CELLAR_SHUTDOWN_TOTAL_MS": "10000", "CELLAR_SHUTDOWN_REPORT_JSON": "1"}
+        role = voter.get("role", "voter")
         arguments = ["create", "--name", f"cprim-{self.ident}-slot-{slot}", *self.labels, "--label", f"{ROLE}=voter",
-                     "--label", f"io.cellar.primitive.slot={slot}", "--network", self.network_name,
-                     "--ip", f"{self.prefix}.{10 + slot}", "--restart", "no", "--cpus", "1",
+                     "--label", f"io.cellar.primitive.slot={slot}", *self.attachments(10 + slot),
+                     "--restart", "no", "--cpus", "1",
                      "--memory", str(MEMORY_BYTES), "--memory-swap", str(MEMORY_BYTES), "--cap-drop", "ALL",
                      "--security-opt", "no-new-privileges", "--read-only",
                      "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728", "--user", self.user,
                      "--log-driver", "local", "--log-opt", "max-size=8m", "--log-opt", "max-file=2",
                      "--mount", f"type=bind,src={disk},dst={disk}"]
+        arguments += ["--label", f"{SLOT_ROLE}={role}"]
+        if role == "standby":
+            environment["CELLAR_PRIMITIVE_STANDBY_FLAG"] = f"{disk}/start-voter"
+            arguments += ["--entrypoint", "/bin/sh"]
+        if self.feature == "javascript":
+            arguments += ["--mount", self.node_mount(), "--entrypoint", NODE_VOTER]
         for key in environment:
             arguments += ["--env", key]
-        arguments += [self.image, "--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
+        arguments.append(self.image)
+        if role == "standby":
+            arguments += ["-c", STANDBY_ENTRYPOINT, "cellar-primitive-standby"]
+        arguments += ["--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
                       "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
-                      "--endpoint", f"http://{self.prefix}.2:9000", "--region", "us-east-1"]
+                      "--endpoint", self.storage_endpoint(), "--region", "us-east-1"]
         voter["container"] = self.lab.docker(*arguments, environment=environment)
         self.containers[f"slot-{slot}"] = voter["container"]
 
@@ -255,11 +332,16 @@ class Docker:
         A container that exits first gets a retained restart: `docker start`
         of the same container keeps its identity, disk and cgroup.
         """
-        address = self.address(voter["slot"], "ingress")
+        if self.feature == "javascript":
+            url = f"http://{self.address(voter['slot'], 'public')}/cells/one"
+            curl_limit = "--noproxy '*' --max-time 2 "
+        else:
+            url = f"http://{self.address(voter['slot'], 'ingress')}/observe"
+            curl_limit = ""
         script = f'''deadline=$(( $(date +%s) + {int(timeout)} ))
 while :; do
   [ "$(docker inspect -f '{{{{.State.Running}}}}' {voter["container"]})" = true ] || {{ echo exited; exit 0; }}
-  code=$(curl -s -o /dev/null -w '%{{http_code}}' -H "authorization: Bearer $TOKEN" http://{address}/observe || true)
+  code=$(curl {curl_limit}-s -o /dev/null -w '%{{http_code}}' -H "authorization: Bearer $TOKEN" {url} || true)
   if [ "$code" = 200 ] || {{ [ "$code" != 000 ] && [ -z "$READY" ]; }}; then echo "$code"; exit 0; fi
   [ "$(date +%s)" -lt "$deadline" ] || {{ echo timeout; exit 0; }}
   sleep 0.25
@@ -280,6 +362,10 @@ done'''
         """The slot's process record, from the guest's view of its cgroup."""
         container = voter["container"]
         pid = self.lab.docker("inspect", "--format", "{{.State.Pid}}", container)
+        require(pid.isdigit() and int(pid) > 0, f"slot {voter['slot']} has no live container process")
+        if self.feature == "javascript":
+            actual = self.lab.docker("exec", container, "sha256sum", "/proc/1/exe")
+            require(actual == f"{voter_sha256}  /proc/1/exe", "Running Node voter executable differs from the staged digest")
         lines = self.lab.run(f'''cgroup=$(sed -n 's/^0:://p' /proc/{int(pid)}/cgroup)
 echo "$cgroup"
 for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(cat /sys/fs/cgroup$cgroup/$name)"; done''').splitlines()
@@ -290,7 +376,7 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
     def execute(self, argv, environment):
         settings = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in environment.items())
         code, output, errors = self.lab.guest(
-            settings + f"exec {shlex.quote(self.report)}/binaries/native/cli " + " ".join(map(shlex.quote, argv))
+            settings + f"exec {shlex.quote(self.report)}/binaries/{self.feature}/cli " + " ".join(map(shlex.quote, argv))
             + "\n", timeout=180)
         return code, output.decode(errors="replace"), errors.decode(errors="replace")
 
@@ -317,33 +403,75 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
                      f"http://{self.address(index, 'ingress')}/capacity <<'BODY'\n{body}\nBODY\n", timeout=120)
         return path
 
-    def deploy(self, slots, voter_sha256, execution, timeout=600):
+    def observe_standby(self, voter, voter_sha256):
+        """Measure the container before arming its daemon for a later Docker start."""
+        container = voter["container"]
+        flag = shlex.quote(f"{voter['disk']}/start-voter")
+        ready = shlex.quote(f"{voter['disk']}/start-voter.measuring")
+        self.lab.run(f"test ! -e {flag} && test ! -e {ready}")
+        self.lab.docker("start", container)
+        try:
+            self.lab.run(f'''deadline=$(( $(date +%s) + 10 ))
+while [ ! -f {ready} ]; do
+    [ "$(date +%s)" -lt "$deadline" ] || exit 1
+    sleep 0.1
+done''', timeout=20)
+            process = self.identity(voter, voter_sha256)
+        finally:
+            self.lab.docker("stop", "--time", "5", container)
+        require(self.lab.docker("inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}",
+                                container) == "false 0",
+                f"standby slot {voter['slot']} did not join after measurement")
+        self.lab.run(f"test ! -e {ready} && umask 077 && touch {flag}")
+        return process
+
+    def deploy(self, slots, voter_sha256, execution, timeout=600, *, initial_voters=3):
+        require(initial_voters == 3 and slots in (3, 4), "Expected three initial voters and at most one standby")
+        require(self.feature != "javascript" or slots == initial_voters, "Node storage has no standby driver")
         self.journal()
         self.network()
         store = self.start_rustfs()
         self.configure(slots, store)
         self.provision()
+        initial = self.voters[:initial_voters]
+        standby = self.voters[initial_voters:]
+        for voter in initial:
+            voter["role"] = "voter"
+        for voter in standby:
+            voter["role"] = "standby"
         for voter in self.voters:
             self.create(voter)
+        for voter in standby:
+            voter["process"] = self.observe_standby(voter, voter_sha256)
         started = time.monotonic()
-        for voter in self.voters:
+        for voter in initial:
             self.lab.docker("start", voter["container"])
-            self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=False)
-        for voter in self.voters:
-            voter["process"] = self.identity(voter, voter_sha256)
+            if self.feature == "native":
+                self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=False)
+        if self.feature == "native":
+            for voter in initial:
+                voter["process"] = self.identity(voter, voter_sha256)
         if self.mode == "managed":
             Operator(self.execute, self.put, f"http://{self.address(0, 'admin')}", self.secrets["token"]).provision(
-                [voter["identity"]["node"] for voter in self.voters], self.capacity)
-        for voter in self.voters:
+                [voter["identity"]["node"] for voter in initial], self.capacity)
+        for voter in initial:
             self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
         # A retained restart keeps the container, disk and cgroup; read the
         # record again in case startup restarted a voter.
-        processes = [self.identity(voter, voter_sha256) for voter in self.voters]
-        records = [{"slot": voter["slot"], "role": "voter", "process": process["id"], "endpoints": {
-            "public": f"http://{self.address(voter['slot'], 'public')}",
-            "command": f"http://{self.address(voter['slot'], 'ingress')}",
-            "observation": f"http://{self.address(voter['slot'], 'ingress')}/observe",
-            "peer": self.address(voter["slot"], "internal")}} for voter, process in zip(self.voters, processes)]
+        for voter in initial:
+            voter["process"] = self.identity(voter, voter_sha256)
+        processes = [voter["process"] for voter in self.voters]
+        records = []
+        for voter, process in zip(self.voters, processes):
+            slot = voter["slot"]
+            public = f"http://{self.address(slot, 'public')}"
+            command = f"http://{self.address(slot, 'ingress')}" if self.feature == "native" else public
+            observation = command + ("/observe" if self.feature == "native" else "/cells/one")
+            records.append({"slot": slot, "role": voter["role"], "process": process["id"], "endpoints": {
+                "public": public, "command": command, "observation": observation,
+                "peer": self.address(slot, "internal")}})
+        if self.mode == "managed":
+            records[0]["endpoints"]["admin"] = f"http://{self.address(0, 'admin')}"
         return processes, records, {"container": self.containers["rustfs"], **store}
 
     def run_test(self, report, ident, argv, timeout):
@@ -399,6 +527,10 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
                                                  timeout=120) is not None:
                 code = attempt(self.lab.docker, "inspect", "--format", "{{.State.ExitCode}}", container)
                 results[voter["slot"]] = None if code is None else int(code)
+        if "provisioner" in self.containers:
+            container = self.containers["provisioner"]
+            if attempt(self.lab.docker, "inspect", "--format", "{{.State.Running}}", container) == "true":
+                attempt(self.lab.docker, "stop", "--time", "10", container)
         for name, container in self.containers.items():
             logs = attempt(subprocess.run, ["docker", "--context", self.lab.context, "logs", container],
                            capture_output=True, timeout=120)
@@ -409,8 +541,8 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
             attempt(self.lab.docker, "stop", "--time", "30", self.containers["rustfs"], timeout=120)
         for container in self.containers.values():
             attempt(self.lab.docker, "rm", container)
-        if getattr(self, "network_name", None):
-            attempt(self.lab.docker, "network", "rm", self.network_name)
+        for network in reversed(self.networks):
+            attempt(self.lab.docker, "network", "rm", network)
         if self.events is not None:
             # The daemon delivers the last events shortly after the action.
             time.sleep(2)
@@ -421,10 +553,30 @@ for name in cpu.max memory.max memory.swap.max memory.current; do echo "$name $(
         return results
 
 
-def preflight(lab, image, revision, manifest):
+def check_node_image(lab, image, isolated, manifest, driver_sha256):
+    require(driver_sha256 == manifest.get("tools/multi-raft/primitive_node_storage_test.sh"),
+            "The Node diagnostic driver differs from committed source")
+    inventory = json.loads(lab.docker(*isolated, "cat", image, "/usr/local/bin/node-inventory.json"))
+    executable = f"{NODE_PREFIX}/bin/node"
+    require(isinstance(inventory, dict) and inventory.get("prefix") == NODE_PREFIX
+            and inventory.get("executable") == executable and inventory.get("entry") == f"{NODE_APP}/app.mjs"
+            and inventory.get("working_directory") == NODE_APP, "Unexpected fixed Node runtime paths")
+    files = inventory.get("files")
+    require(isinstance(files, dict) and set(files) == {executable, *(f"{NODE_APP}/{name}" for name in NODE_STORAGE_FILES)}
+            and all(isinstance(file, dict) for file in files.values()), "Unexpected Node inventory files")
+    for name, source in NODE_STORAGE_FILES.items():
+        member = files[f"{NODE_APP}/{name}"]
+        require(member.get("executable") is False and member.get("sha256") == manifest.get(source)
+                and source in manifest, f"Node inventory differs from committed source at {source}")
+    executable_digest = lab.docker(*isolated, "sha256sum", image, executable).split()[0]
+    require(files[executable].get("executable") is True and files[executable].get("sha256") == executable_digest,
+            "The image Node executable differs from its inventory")
+
+
+def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"):
     """Check the lab and the image before any resource exists.
 
-    The lab is Linux with cgroup v2 and room for three voters, RustFS, the test
+    The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
     and the CLI. No other execution's container is live. The image was built
     from this committed source, and its embedded manifest matches it.
     Returns each role's executable digest inside the image.
@@ -432,8 +584,10 @@ def preflight(lab, image, revision, manifest):
     os_type, cgroups, cpus, memory = lab.docker(
         "info", "--format", "{{.OSType}} {{.CgroupVersion}} {{.NCPU}} {{.MemTotal}}").split()
     require(os_type == "linux" and cgroups == "2", "The lab needs Linux with cgroup v2")
-    require(int(cpus) >= 5 and int(memory) >= 3 * MEMORY_BYTES + 2 * GIB + GIB // 2,
-            "The lab needs five CPUs and 11.5 GiB for three voters, RustFS, the test and the CLI")
+    required_cpus = voter_slots + 2
+    required_gib = 3 * voter_slots + 2.5
+    require(int(cpus) >= required_cpus and int(memory) >= voter_slots * MEMORY_BYTES + 2 * GIB + GIB // 2,
+            f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
     require(lab.docker("image", "inspect", "--format",
@@ -445,20 +599,27 @@ def preflight(lab, image, revision, manifest):
         digest, path = line.split("  ", 1)
         embedded[path] = digest
     require(embedded == manifest, "The image's embedded source manifest differs from this checkout")
+    binaries = NODE_BINARIES if feature == "javascript" else BINARIES
     digests = {role: lab.docker(*isolated, "sha256sum", image, f"/usr/local/bin/{name}").split()[0]
-               for role, name in BINARIES.items()}
+               for role, name in binaries.items()}
     require(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests.values()),
             "Invalid executable digest inside the image")
+    if feature == "javascript":
+        check_node_image(lab, image, isolated, manifest, digests["test"])
     return digests
 
 
-def stage_image(lab, image, report, guest_report, digests):
+def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
-    directory = report / "binaries" / "native"
+    binaries = NODE_BINARIES if feature == "javascript" else BINARIES
+    if feature == "javascript":
+        require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)
+                and application not in digests.values(), "Node application must be a distinct verified artifact")
+    directory = report / "binaries" / feature
     directory.mkdir(parents=True, exist_ok=True)
     helper = lab.docker("create", "--network", "none", "--label", f"{LABEL}=staging", image)
     try:
-        for role, name in BINARIES.items():
+        for role, name in binaries.items():
             target = directory / role
             if not target.exists():
                 lab.docker("cp", f"{helper}:/usr/local/bin/{name}", str(target))
@@ -466,13 +627,13 @@ def stage_image(lab, image, report, guest_report, digests):
             with open(target, "rb") as stream:
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == digests[role],
                         f"The report binds a different {role} executable; use a new report")
-        quoted = shlex.quote(guest_report)
-        lab.run(f"mkdir -p -m 700 {quoted}/binaries/native && " + " && ".join(
-            f"docker cp {helper}:/usr/local/bin/{name} {quoted}/binaries/native/{role}"
-            for role, name in BINARIES.items()))
+        quoted = shlex.quote(f"{guest_report}/binaries/{feature}")
+        lab.run(f"mkdir -p -m 700 {quoted} && " + " && ".join(
+            f"docker cp {helper}:/usr/local/bin/{name} {quoted}/{role}"
+            for role, name in binaries.items()))
         listed = dict(reversed(line.split("  ", 1)) for line in lab.run(
-            f"cd {quoted}/binaries/native && sha256sum voter cli test").splitlines())
-        require(all(listed[role] == digests[role] for role in BINARIES), "The guest mirror's executables differ")
+            f"cd {quoted} && sha256sum voter cli test").splitlines())
+        require(all(listed.get(role) == digests[role] for role in binaries), "The guest mirror's executables differ")
     finally:
         lab.docker("rm", helper)
-    return {**digests, "application": digests["voter"]}
+    return {**digests, "application": application if feature == "javascript" else digests["voter"]}

@@ -59,6 +59,8 @@ pub struct ExecutionLimits {
     pub max_image_bytes: u64,
     pub max_result_bytes: usize,
     pub max_client_identities: usize,
+    /// Retained receipts plus the slots owned by unfinished invocation and
+    /// dependent-call recovery.
     pub max_retained_receipts: usize,
     /// Outstanding async transaction callbacks and explicit sync requests
     /// within one private RPC. Zero disables scheduling either kind of work.
@@ -352,17 +354,43 @@ pub struct StoredReceipt {
     pub(super) result: Vec<u8>,
     pub(super) minimum_durability: Durability,
     pub(super) retry_until_ms: u64,
-    /// A private invocation checkpoint is never a completed RPC response.
-    pub(super) rpc_step: Option<u64>,
+    pub(super) rpc: RpcReceiptState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::raft) enum RpcReceiptState {
+    Completed,
+    Unfinished { step: u64, due: u64 },
+    Interrupted { step: u64 },
+    Sealed,
 }
 
 impl StoredReceipt {
     /// A final committed receipt can reject a different input at this exact ID.
     /// Intermediate RPC checkpoints cannot establish a completed invocation.
     pub(crate) fn final_request_identity(&self) -> Option<(CommandId, [u8; 32])> {
-        self.rpc_step
-            .is_none()
-            .then_some((self.id, self.request_digest))
+        matches!(
+            self.rpc,
+            RpcReceiptState::Completed | RpcReceiptState::Interrupted { .. }
+        )
+        .then_some((self.id, self.request_digest))
+    }
+
+    pub(super) fn unfinished_step(&self) -> Option<u64> {
+        match self.rpc {
+            RpcReceiptState::Unfinished { step, .. } => Some(step),
+            _ => None,
+        }
+    }
+
+    pub(in crate::raft) fn interruption(&self) -> Option<CommandFailure> {
+        match self.rpc {
+            RpcReceiptState::Interrupted { step } => Some(CommandFailure::Interrupted {
+                command: self.id,
+                checkpoints: step,
+            }),
+            _ => None,
+        }
     }
 
     pub fn command(&self) -> CommandId {
@@ -811,6 +839,7 @@ impl PrivateExecutor {
             &mut self.receipt_cursor,
             &attempt,
             allow_new,
+            None,
         )? {
             command::Admission::Duplicate => {
                 let receipt = self.read_committed(

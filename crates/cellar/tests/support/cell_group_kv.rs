@@ -12,9 +12,15 @@ mod ingress;
 mod revisions;
 #[path = "cell_group_kv_stream.rs"]
 mod streams;
+#[path = "cell_group_kv_ttl.rs"]
+mod ttl;
 
 pub(super) async fn revision_scope(real_rustfs: bool) -> Result<()> {
     revisions::qualify(real_rustfs).await
+}
+
+pub(super) async fn ttl_boundary() -> Result<()> {
+    ttl::qualify().await
 }
 
 #[path = "cell_group_kv_inline_read.rs"]
@@ -220,6 +226,14 @@ async fn operation(context: &Context, method: &str) -> Result<serde_json::Value>
                 matches!(namespace.get(context, "warm", ReadType::Text).await?, Some(ReadValue::Text(value)) if value == "quorum")
             );
         }
+        "RevisionSeedPrimary" => revisions::seed(context, &namespace, b'A').await?,
+        "RevisionSeedOther" => revisions::seed(context, &context.kv("SIDE")?, b'B').await?,
+        "RevisionReadPrimary" => return revisions::read(context, &namespace).await,
+        "RevisionReadOther" => return revisions::read(context, &context.kv("SIDE")?).await,
+        "TtlSeedControl" => ttl::seed_control(context, &namespace, &context.kv("SIDE")?).await?,
+        "TtlWrite" => ttl::write(context, &namespace).await?,
+        "TtlRead" => return ttl::read(context, &namespace).await,
+        "TtlReadOther" => return ttl::read(context, &context.kv("SIDE")?).await,
         "Delete" => {
             namespace
                 .delete_many(context, &["A/one".into(), "missing".into()])

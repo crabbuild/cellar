@@ -59,6 +59,7 @@ pub(crate) use controller::{
 mod disaster;
 mod dispatch;
 pub use disaster::CellGroupPermanentFenceAuthority;
+pub(crate) use dispatch::BindingRetirement;
 mod host;
 pub(crate) use apply::images::image_id as materialized_image_id;
 pub(crate) use apply::{ApplyPreparation, PrefetchedApply};

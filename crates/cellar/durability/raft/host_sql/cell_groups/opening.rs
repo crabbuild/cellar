@@ -143,8 +143,11 @@ impl Cells {
                             | crate::storage::raft_binding_recovery::CLAIM
                             | crate::storage::raft_binding_recovery::SETTLE
                             | crate::storage::raft_binding_recovery::CONFIRM
-                            | crate::storage::raft_payloads::RETIRE
-                    ) && self.suspended.iter().any(|rpc| rpc.belongs_to(&cell))
+                            | crate::raft::receipts::SETTLE_INVOCATION
+                    ) && (self.suspended.iter().any(|rpc| rpc.belongs_to(&cell))
+                        || self.opening.iter().any(|frame| frame.cell == cell)
+                        || self.preparing.iter().any(|frame| frame.cell == cell)
+                        || self.retiring.iter().any(|frame| frame.cell == cell))
                     {
                         return Err(ExecutionError::Busy);
                     }

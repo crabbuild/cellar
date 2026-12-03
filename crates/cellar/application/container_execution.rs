@@ -13,6 +13,19 @@ use cellar_logic::cell_group::CellHistory;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+fn execution_owner(source: &super::cell_bindings::Source) -> String {
+    let mut owner = Sha256::new();
+    owner.update(b"cellar-provider-execution-owner-1");
+    owner.update(crate::raft::cell_groups::cell_image_history_digest(
+        &source.history,
+    ));
+    owner.update(source.group.group.bytes());
+    owner.update(source.group.incarnation.bytes());
+    owner.update(source.term.to_be_bytes());
+    owner.update(source.configuration);
+    hex::encode(owner.finalize())
+}
+
 /// One proven ownership claim. This is metadata for a trusted controller, not
 /// a bearer credential, distributed lease or proof that a process has stopped.
 /// Authenticate the host/controller channel and enforce this claim on *every*
@@ -337,6 +350,87 @@ impl ExecutionGrant {
 }
 
 impl BindingJournal {
+    pub(super) fn prepare_outbound_grant(
+        &self,
+        context: &Context,
+        lifecycle: &BindingLifecycleGuard,
+        authority: Arc<dyn ExecutionFenceAuthority>,
+    ) -> Result<ExecutionGrant> {
+        let claim = self.prepare_execution_claim(context, lifecycle, authority.as_ref())?;
+        Ok(ExecutionGrant {
+            journal: self.clone(),
+            claim,
+            lifecycle: Some(Arc::new(lifecycle.retained())),
+            authority,
+        })
+    }
+
+    /// Verify a provider route against the current turn as well as the stored
+    /// claim. A newly elected leader may see the old claim in SQLite before
+    /// reserve has had a reason to advance it.
+    pub(in crate::application) fn check_outbound_claim(
+        &self,
+        context: &Context,
+        claim: &ExecutionClaim,
+    ) -> Result<()> {
+        let scope = self.check(context)?;
+        let dispatch = crate::storage::capture_raft_dispatch()?
+            .ok_or(super::consensus::CommandFailure::UnsupportedCapability)?;
+        let source = dispatch.binding_source()?;
+        ensure!(
+            self.name.as_ref() == claim.binding()
+                && source.history == claim.history
+                && execution_owner(&source) == claim.owner_digest()
+                && self.load(context)?.as_ref() == Some(claim.checkpoint()),
+            super::containers::ExecutionControllerFailure::StaleClaim
+        );
+        crate::storage::container_execution::check(scope, claim.binding(), &claim.claim)
+    }
+
+    /// Prepare and schedule one provider mutation of a synchronous SDK
+    /// opening. The same owned effect proves the reserved claim, activates
+    /// it, and submits the original operation. It has no SQLite authority.
+    pub fn dispatch_prepared_execution<T, F, Fut>(
+        &self,
+        context: &Context,
+        lifecycle: BindingLifecycleGuard,
+        authority: Arc<dyn ExecutionFenceAuthority>,
+        payload: Vec<u8>,
+        submit: F,
+    ) -> Result<HandlerFuture<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(ExecutionClaim, super::containers::ExecutionOperation, Vec<u8>) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        let claim = self.prepare_execution_claim(context, &lifecycle, authority.as_ref())?;
+        let grant = ExecutionGrant {
+            journal: self.clone(),
+            claim,
+            lifecycle: Some(Arc::new(lifecycle)),
+            authority,
+        };
+        let operation = grant.next_operation(
+            context,
+            super::containers::ExecutionOperationKind::Execute,
+            &payload,
+        )?;
+        let dispatch = crate::storage::capture_raft_dispatch()?
+            .ok_or(super::consensus::CommandFailure::UnsupportedCapability)?;
+        let call = dispatch.try_schedule_effect(move |_| async move {
+            let claim = grant.claim.clone();
+            grant.authority.clone().activate(claim.clone()).await?;
+            // Keep the original local lifecycle admission until the provider
+            // opening settled. Subsequent transport calls do not own it.
+            let result = submit(claim, operation, payload).await;
+            drop(grant);
+            result
+        })?;
+        Ok(Box::pin(async move { call.future.await? }))
+    }
+
     pub(super) fn inspect_execution<T, F, Fut>(
         &self,
         context: &Context,
@@ -445,14 +539,7 @@ impl BindingJournal {
             "execution fence authority configuration mismatch"
         );
         let history_digest = crate::raft::cell_groups::cell_image_history_digest(&source.history);
-        let mut owner = Sha256::new();
-        owner.update(b"cellar-provider-execution-owner-1");
-        owner.update(history_digest);
-        owner.update(source.group.group.bytes());
-        owner.update(source.group.incarnation.bytes());
-        owner.update(source.term.to_be_bytes());
-        owner.update(source.configuration);
-        let owner = hex::encode(owner.finalize());
+        let owner = execution_owner(&source);
         let claim = match purpose {
             crate::storage::container_execution::ClaimPurpose::Execute => {
                 crate::storage::container_execution::claim(scope, &self.name, &checkpoint, &owner)?

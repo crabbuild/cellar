@@ -8,6 +8,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 #[allow(dead_code)]
 pub(super) mod fixture;
 
+pub(super) const SCRIPT: &str = "javascript-test";
+
 #[allow(dead_code)] // Shared tests select either the default or mixed-class host.
 pub async fn start(path: &Path, application: Arc<dyn Application>) -> Result<(Node, String)> {
     start_configured(path, application, |_, _, _| {}).await
@@ -48,15 +50,7 @@ pub async fn start_with_configuration(
     bindings: Vec<(String, String)>,
     configure: impl FnOnce(&mut NodeConfig, &mut NodeServices, &mut cellar::generation::DeploymentGraph),
 ) -> Result<(Node, String)> {
-    start_named_configuration(
-        path,
-        application,
-        "javascript-test",
-        classes,
-        bindings,
-        configure,
-    )
-    .await
+    start_named_configuration(path, application, SCRIPT, classes, bindings, configure).await
 }
 
 /// Distinct authenticated identities for a real multi-node adapter fixture.
@@ -175,12 +169,11 @@ pub async fn prepare_named(
         containers: None,
         metrics: None,
     };
-    let mut graph = fixture::graph("javascript-test", "", classes);
+    let mut graph = fixture::graph(SCRIPT, "", classes);
     graph.primary.options.bindings = bindings;
     graph.primary.options.vars = vec![("DOMAIN_MARKER".into(), name.into())];
-    let applications =
-        CompiledApplications::default()
-            .register("javascript-test", "test", move || Ok(application.clone()))?;
+    let applications = CompiledApplications::default()
+        .register(SCRIPT, "test", move || Ok(application.clone()))?;
     Ok(Prepared {
         config,
         services,

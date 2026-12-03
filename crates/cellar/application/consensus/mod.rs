@@ -22,6 +22,7 @@ mod native_applications;
 pub use native_applications::RaftApplications;
 mod native_cell;
 mod native_configuration;
+pub(crate) mod native_container_outbound;
 mod native_event_enrollment;
 pub(crate) mod native_event_query;
 pub(crate) mod native_event_rpc;
@@ -194,6 +195,7 @@ pub use group_client::{
     CellGroupStartupError, CommandOptions, CommandReceipt, LearnerActivation, MutationOutcomes,
     QueryConsistency, QueryOptions, QueryResult, QueryRouting, RaftCellHandle, RaftCells,
     RaftCloseError, RaftCloseReport, RaftGroupCloseReport, RaftGroupHandle, StaleReadPolicy,
+    UnmanagedReplacementPreflight,
 };
 
 pub use crate::raft::version::CellVersionObservation;

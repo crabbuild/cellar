@@ -577,6 +577,7 @@ pub(crate) async fn start(
                 keys.clone(),
                 limits.dispatch,
             )?
+            .with_effect_row_limit(limits.max_effect_rows)
             .with_s3(&controller)?;
             let config = namespace.directory.namespace_config();
             let storage = CellGroupNamespaceStorage::new(images.sql(config, &options)?)?;
@@ -585,7 +586,11 @@ pub(crate) async fn start(
                     .effects
                     .or_else(|| {
                         (namespace.class.has_binding_maintenance()
-                            || namespace.class.has_native_callbacks())
+                            || namespace.class.has_native_callbacks()
+                            || namespace
+                                .class
+                                .system_contract(crate::raft::receipts::SETTLE_INVOCATION)
+                                .is_some())
                         .then(crate::raft::effects::RaftEffectOptions::default)
                     })
                     .ok_or_else(|| anyhow::anyhow!("effects require a scheduler"))?;

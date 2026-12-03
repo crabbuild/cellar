@@ -75,8 +75,8 @@ impl CellCheckpointGrant {
         match &self.receipt {
             Some(receipt) => {
                 if pending.request.durability != Durability::S3
-                    || receipt.rpc_step != pending.rpc_step
-                    || receipt.rpc_step.is_none()
+                    || receipt.unfinished_step() != pending.rpc_step
+                    || receipt.unfinished_step().is_none()
                     || !receipt.result().is_empty()
                     || receipt.id != pending.request.id
                     || receipt.operation != pending.request.operation

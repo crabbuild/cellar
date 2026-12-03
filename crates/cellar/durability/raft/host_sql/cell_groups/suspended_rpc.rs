@@ -687,6 +687,7 @@ impl Cells {
                                 domain: domain.clone(),
                                 deadline: commits.deadline,
                                 bindings: commits.bindings.clone(),
+                                max_unfinished_invocations: commits.max_unfinished_invocations,
                             }),
                         },
                     )
@@ -897,7 +898,7 @@ impl Cells {
             if yield_io {
                 // The SQL owner observes contention even if remote owned I/O
                 // has not woken. Yield before polling application continuation.
-                match rpc.try_park(&self.activations, now) {
+                match rpc.try_park(&self.activations, now, performance) {
                     Ok(()) => {
                         self.suspended.push_back(rpc);
                         timer.finish(true);
@@ -959,7 +960,7 @@ impl Cells {
                         if rpc.retention.lease.contended() {
                             // Keep the existing FIFO handoff at a proven root.
                             // A reply made ready above stays ready across park.
-                            if let Err(error) = rpc.try_park(&self.activations, now) {
+                            if let Err(error) = rpc.try_park(&self.activations, now, performance) {
                                 timer.finish(self.finish_suspended(
                                     rpc,
                                     Err(error.into()),
@@ -1031,7 +1032,7 @@ impl Cells {
                     // worker; process proofs in the normal continuation turn.
                     rpc.begin_checkpoint(reply, domain, stopped.clone())
                 } else if !rpc.ready.0.load(Ordering::Acquire) || rpc.retention.lease.contended() {
-                    rpc.try_park(&self.activations, now)
+                    rpc.try_park(&self.activations, now, performance)
                 } else {
                     Ok(())
                 };

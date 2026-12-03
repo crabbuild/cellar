@@ -2,6 +2,7 @@
 
 //! Physical backend restart/fence checks using trusted host metadata. The
 //! separate public-driver cases establish the actual Raft source admission.
+use super::docker_execution::LostReply;
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
@@ -15,9 +16,14 @@ use cellar_container::{
     },
     Operation,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 #[path = "cell_group_docker_receipts.rs"]
 pub(super) mod receipts;
@@ -168,6 +174,7 @@ pub async fn qualify_failed_shutdown() -> Result<()> {
         max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
+        outbound: None,
     };
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     let backend =
@@ -261,10 +268,8 @@ pub async fn qualify_failed_shutdown() -> Result<()> {
     Ok(())
 }
 
-pub async fn qualify() -> Result<()> {
-    let root = tempfile::tempdir()?.keep();
-    eprintln!("retained physical Docker qualification: {}", root.display());
-    let options = DockerOptions {
+fn physical_options(root: &Path) -> Result<DockerOptions> {
+    Ok(DockerOptions {
         directory: root.join("backend"),
         socket: PathBuf::from(std::env::var("CELLAR_DOCKER_BACKEND_SOCKET")?),
         image: std::env::var("CELLAR_DOCKER_BACKEND_IMAGE")?,
@@ -279,7 +284,254 @@ pub async fn qualify() -> Result<()> {
         max_sessions: 4,
         max_body_bytes: 4096,
         max_operation_ms: 5000,
+        outbound: None,
+    })
+}
+
+const OWNER_KILL_ROOT: &str = "CELLAR_DOCKER_OWNER_KILL_ROOT";
+const OWNER_CHECKPOINT: &str = "owner-kill-ready.json";
+
+#[derive(Deserialize, Serialize)]
+struct OwnerCheckpoint {
+    controller_id: [u8; 16],
+    original: ExecutionPendingOperation,
+    command: Vec<u8>,
+    resource: String,
+    reply: Vec<u8>,
+}
+
+async fn hold_docker_owner(root: &Path) -> Result<()> {
+    let options = physical_options(root)?;
+    let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
+    let backend = DockerBackend::create(domain.clone(), options, Arc::new(RefuseHistory)).await?;
+    let fault = Arc::new(LostReply::new(backend.clone()));
+    let controller = ExecutionController::create(
+        domain.clone(),
+        ExecutionControllerOptions {
+            directory: root.join("controller"),
+            controller_id: [0; 16],
+            backend: backend.identity(),
+            limits: ExecutionControllerLimits::default(),
+        },
+        fault.clone(),
+        [33; 32],
+    )
+    .await?;
+    let start = payload(
+        Operation::Start,
+        json!({"options":{"entrypoint":null,"env":[],"labels":[],"enable_internet":false}}),
+    )?;
+    let create = operation(&domain, 1, ExecutionOperationKind::Create, &start).await?;
+    let parameters = hex::encode(create.payload_digest);
+    let identity = controller.identity();
+    let first = claim(&identity, 3, 1, None, &parameters)?;
+    controller.clone().activate(first.clone()).await?;
+    let resource = result(&controller, &first, create, start)
+        .await?
+        .resource_id;
+    let current = claim(&identity, 3, 2, Some(&resource), &parameters)?;
+    controller.clone().activate(current.clone()).await?;
+    let command = payload(
+        Operation::ExecOutput,
+        json!({"options":{"cmd":["/bin/sh","-c","printf x >> /workspace/once; printf original"]},"max_bytes":4096}),
+    )?;
+    let request = operation(&domain, 2, ExecutionOperationKind::Execute, &command).await?;
+    fault.lose_next();
+    let lost = controller
+        .execute(current.clone(), request.clone(), command.clone())
+        .await
+        .err()
+        .context("the original provider reply reached the controller")?;
+    ensure!(
+        lost.downcast_ref::<ExecutionControllerFailure>()
+            == Some(&ExecutionControllerFailure::UnknownOperation)
+    );
+    let original = ExecutionPendingOperation {
+        claim: current.clone(),
+        operation: request,
     };
+    ensure!(
+        controller.pending(current.clone()).await? == [original.clone()],
+        "the controller lost the original operation debt"
+    );
+    let Some(ExecutionOutcome::Completed(reply)) = backend
+        .clone()
+        .reconcile(current.clone(), original.clone())
+        .await?
+    else {
+        anyhow::bail!("the provider did not retain the original completion");
+    };
+    let completed: Reply = serde_json::from_slice(&reply)?;
+    ensure!(
+        completed.value["exit_code"] == 0
+            && completed.value["stdout"] == STANDARD.encode("original")
+            && completed.resource_id == resource
+    );
+    ensure!(read(&controller, &domain, &current, 3, "/workspace/once").await? == b"x");
+    let prepared = serde_json::to_vec(&OwnerCheckpoint {
+        controller_id: controller.options().controller_id,
+        original,
+        command,
+        resource,
+        reply,
+    })?;
+    let pending = root.join("owner-kill-ready.pending");
+    tokio::fs::write(&pending, prepared).await?;
+    tokio::fs::rename(pending, root.join(OWNER_CHECKPOINT)).await?;
+    // Only the parent can end this process. Keep both journal owners alive
+    // until SIGKILL so their ordinary shutdown paths cannot help the test.
+    let () = std::future::pending().await;
+    drop((backend, controller));
+    Ok(())
+}
+
+pub async fn qualify_owner_kill() -> Result<()> {
+    if let Some(root) = std::env::var_os(OWNER_KILL_ROOT) {
+        return hold_docker_owner(Path::new(&root)).await;
+    }
+    let root = tempfile::tempdir()?.keep();
+    eprintln!(
+        "retained Docker owner kill qualification: {}",
+        root.display()
+    );
+    let options = physical_options(&root)?;
+    let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
+    let outcome = async {
+        let mut child = tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "docker_backend_reopens_exact_receipt_after_owner_kill",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(OWNER_KILL_ROOT, &root)
+            .kill_on_drop(true)
+            .spawn()?;
+        let ready = tokio::time::timeout(Duration::from_secs(30), async {
+            let checkpoint = root.join(OWNER_CHECKPOINT);
+            loop {
+                ensure!(
+                    child.try_wait()?.is_none(),
+                    "Docker owner exited before the fault"
+                );
+                match tokio::fs::read(&checkpoint).await {
+                    Ok(bytes) => {
+                        break Ok::<_, anyhow::Error>(serde_json::from_slice::<OwnerCheckpoint>(
+                            &bytes,
+                        )?)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("Docker owner did not publish a checkpoint")
+        .and_then(std::convert::identity);
+        let ready = async {
+            let checkpoint = ready?;
+            let running = process_state(&domain, &options, &checkpoint.resource).await?;
+            ensure!(
+                running["Running"] == true && running["Pid"].as_u64().is_some_and(|pid| pid > 0)
+            );
+            Ok::<_, anyhow::Error>((checkpoint, running["Pid"].clone()))
+        }
+        .await;
+        if child.try_wait()?.is_none() {
+            child.start_kill()?;
+        }
+        let status = child.wait().await?;
+        let ready = async {
+            let (checkpoint, pid) = ready?;
+            ensure!(
+                !status.success(),
+                "Docker owner exited cleanly before the crash cut"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt as _;
+                ensure!(
+                    status.signal() == Some(9),
+                    "Docker owner did not exit by SIGKILL: {status}"
+                );
+            }
+            let orphan = process_state(&domain, &options, &checkpoint.resource).await?;
+            ensure!(
+                orphan["Running"] == true && orphan["Pid"] == pid,
+                "owner kill changed the retained Engine process"
+            );
+            Ok::<_, anyhow::Error>(checkpoint)
+        }
+        .await;
+        let backend =
+            DockerBackend::open(domain.clone(), options.clone(), Arc::new(RefuseHistory)).await?;
+        let reconciled = async {
+            let checkpoint = ready?;
+            let joined = process_state(&domain, &options, &checkpoint.resource).await?;
+            ensure!(
+                joined["Running"] == false && joined["Pid"] == 0,
+                "reopen left the orphan alive: {joined}"
+            );
+            let controller = ExecutionController::open(
+                domain.clone(),
+                ExecutionControllerOptions {
+                    directory: root.join("controller"),
+                    controller_id: checkpoint.controller_id,
+                    backend: backend.identity(),
+                    limits: ExecutionControllerLimits::default(),
+                },
+                backend.clone(),
+            )
+            .await?;
+            let observed = async {
+                ensure!(
+                    controller
+                        .pending(checkpoint.original.claim.clone())
+                        .await?
+                        .is_empty(),
+                    "controller reopen left the original receipt unsettled"
+                );
+                let replay = controller
+                    .execute(
+                        checkpoint.original.claim.clone(),
+                        checkpoint.original.operation,
+                        checkpoint.command,
+                    )
+                    .await?;
+                ensure!(
+                    replay == ExecutionOutcome::Completed(checkpoint.reply),
+                    "controller reopen changed the original provider receipt"
+                );
+                ensure!(
+                    read(
+                        &controller,
+                        &domain,
+                        &checkpoint.original.claim,
+                        4,
+                        "/workspace/once"
+                    )
+                    .await?
+                        == b"x",
+                    "reopening the original controller replayed a physical mutation"
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            observed.and(controller.shutdown().await)
+        }
+        .await;
+        reconciled.and(backend.shutdown().await)
+    }
+    .await;
+    domain.shutdown().await;
+    outcome
+}
+
+pub async fn qualify() -> Result<()> {
+    let root = tempfile::tempdir()?.keep();
+    eprintln!("retained physical Docker qualification: {}", root.display());
+    let options = physical_options(&root)?;
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     let backend =
         DockerBackend::create(domain.clone(), options.clone(), Arc::new(RefuseHistory)).await?;
@@ -349,11 +601,20 @@ pub async fn qualify() -> Result<()> {
     );
     ensure!(read(&controller, &domain, &current, 3, "/workspace/once").await? == b"x");
     controller.shutdown().await?;
-    backend.shutdown().await?;
+    let running = process_state(&domain, &options, &resource).await?;
+    ensure!(running["Running"] == true && running["Pid"].as_u64().is_some_and(|pid| pid > 0));
+    // Drop the owner without its normal joined backend shutdown. The process
+    // remains on the Engine until the reopened backend fences it.
     drop(controller);
     drop(backend);
 
-    let backend = DockerBackend::open(domain.clone(), options, Arc::new(RefuseHistory)).await?;
+    let backend =
+        DockerBackend::open(domain.clone(), options.clone(), Arc::new(RefuseHistory)).await?;
+    let joined = process_state(&domain, &options, &resource).await?;
+    if joined["Running"] != false || joined["Pid"] != 0 {
+        backend.shutdown().await?;
+        anyhow::bail!("Docker reopen returned before joining its old process: {joined}");
+    }
     let controller =
         ExecutionController::open(domain.clone(), configuration, backend.clone()).await?;
     let replay = result(&controller, &current, request, command).await?;

@@ -90,6 +90,50 @@ async fn replacement_becomes_visible_only_after_ack_and_retirement_joins_waiters
 }
 
 #[tokio::test]
+async fn clearing_awaits_helper_ack_and_keeps_the_namespace_ready_for_a_new_owner() -> Result<()> {
+    let (client, routes, controller, _driver) = setup();
+    let (host, mut peer) = tokio::io::duplex(1024);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let owner = async {
+            client.ready().await?;
+            client.install(target(), "old".into()).await?;
+            client.clear().await?;
+            ensure!(route(&routes).is_none());
+            client.install(target(), "successor".into()).await?;
+            ensure!(*route(&routes).unwrap() == "successor");
+            routes.retire();
+            Ok::<_, anyhow::Error>(())
+        };
+        let helper = async {
+            wire::write_open(&mut peer, &Open::Control { session: SESSION }).await?;
+            read_install(&mut peer, 1).await?;
+            ack(&mut peer, 1).await?;
+            ensure!(
+                wire::read_control(&mut peer).await?
+                    == Control::Install {
+                        revision: 2,
+                        targets: Vec::new(),
+                    }
+            );
+            ensure!(*route(&routes).unwrap() == "old");
+            ack(&mut peer, 2).await?;
+            read_install(&mut peer, 3).await?;
+            ensure!(route(&routes).is_none());
+            ack(&mut peer, 3).await?;
+            ensure!(peer.read(&mut [0]).await? == 0);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (native, owner, helper) = tokio::join!(controller.run(host), owner, helper);
+        native?;
+        owner?;
+        helper?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_waiter_does_not_cancel_entered_installation() -> Result<()> {
     let (client, routes, controller, _driver) = setup();
     let (host, mut peer) = tokio::io::duplex(1024);

@@ -49,11 +49,16 @@ pub(super) struct Plan {
     prefixes: Vec<Prefix>,
     pub next_cursor: Option<ClientId>,
     pub rows_removed: usize,
+    reservations_removed: usize,
     pub clients_scanned: usize,
     pub rows_scanned: usize,
 }
 
 impl Plan {
+    pub fn reclaimed_slots(&self) -> usize {
+        self.rows_removed + self.reservations_removed
+    }
+
     /// Apply only inside the same command transaction and captured input clock.
     /// The normal receipt check revalidates deadlines and contiguous floors.
     pub fn apply(&self, connection: &Connection, now: u64) -> Result<(), ExecutionError> {
@@ -136,12 +141,35 @@ fn read_clients(
         let id = ClientId::new(id.try_into().map_err(|_| corrupt())?).map_err(|_| corrupt())?;
         let last = number(row.get(1).map_err(storage)?)?;
         let floor = number(row.get(2).map_err(storage)?)?;
-        if last == 0 || floor > last {
+        if floor > last || (last == 0 && !receipts::has_tentative_binding(connection, id, 1)?) {
             return Err(corrupt());
         }
         selected.push(Client { id, last, floor });
     }
     Ok(())
+}
+
+/// A hold blocks every prefix that reaches it. Find the last prefix before
+/// the hold within the already scanned records, with bounded extra probes.
+fn prunable_through(
+    connection: &Connection,
+    client: &Client,
+    through: u64,
+) -> Result<u64, ExecutionError> {
+    if through == client.floor || receipts::dependents_prunable(connection, client.id, through)? {
+        return Ok(through);
+    }
+    let mut free = client.floor;
+    let mut blocked = through;
+    while blocked - free > 1 {
+        let candidate = free + (blocked - free) / 2;
+        if receipts::dependents_prunable(connection, client.id, candidate)? {
+            free = candidate;
+        } else {
+            blocked = candidate;
+        }
+    }
+    Ok(free)
 }
 
 pub(super) fn plan(
@@ -156,6 +184,7 @@ pub(super) fn plan(
         prefixes: Vec::new(),
         next_cursor: cursor,
         rows_removed: 0,
+        reservations_removed: 0,
         clients_scanned: 0,
         rows_scanned: 0,
     };
@@ -201,8 +230,21 @@ pub(super) fn plan(
         if !retained && visited != maximum {
             return Err(corrupt());
         }
+        let through = prunable_through(connection, &client, through)?;
         if through > client.floor {
             plan.rows_removed += usize::try_from(through - client.floor).map_err(|_| corrupt())?;
+            plan.reservations_removed += connection
+                .query_row(
+                    "SELECT count(*) FROM __sys_raft_receipts
+                     WHERE client_id=?1 AND sequence>?2 AND sequence<=?3 AND rpc_owner=1",
+                    params![
+                        client.id.bytes().as_slice(),
+                        client.floor.to_be_bytes().as_slice(),
+                        through.to_be_bytes().as_slice()
+                    ],
+                    |row| row.get::<_, usize>(0),
+                )
+                .map_err(storage)?;
             plan.prefixes.push(Prefix {
                 client: client.id,
                 last: client.last,

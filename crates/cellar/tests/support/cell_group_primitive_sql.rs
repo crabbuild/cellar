@@ -25,7 +25,7 @@ const PROBE: &str = "p0";
 const DATABASE: &str = "d0";
 
 /// Each scripted operation and the public symbols it exercises.
-pub const OPERATIONS: [(&str, &[&str]); 13] = [
+pub const OPERATIONS: [(&str, &[&str]); 15] = [
     (
         "migrate",
         &[
@@ -86,6 +86,22 @@ pub const OPERATIONS: [(&str, &[&str]); 13] = [
             "cellar::sdk::sql::ReadOnlyStatement::raw",
             "cellar::sdk::sql::ReadResultSet",
             "cellar::sdk::sql::ReadMeta",
+        ],
+    ),
+    (
+        "session_resume",
+        &[
+            "cellar::sdk::sql::Database::with_session",
+            "cellar::sdk::sql::Session::prepare",
+            "cellar::sdk::sql::Session::get_bookmark",
+            "cellar::sdk::sql::PreparedStatement::all",
+        ],
+    ),
+    (
+        "database_isolation",
+        &[
+            "cellar::sdk::sql::Database::prepare_read_only",
+            "cellar::sdk::sql::ReadOnlyStatement::first",
         ],
     ),
     ("dump", &["cellar::sdk::sql::Database::dump"]),
@@ -216,6 +232,19 @@ impl Model {
                     json!({"before": null, "rows": self.rows(i64::MIN), "bookmark": "cellar:primary"}),
                 )
             }
+            "session_resume" => {
+                ensure!(
+                    input["bookmark"] == "cellar:primary",
+                    "unexpected source bookmark"
+                );
+                observed(json!({
+                    "before": "cellar:primary",
+                    "rows": self.rows(i64::MIN),
+                    "bookmark": "cellar:primary",
+                }))
+            }
+            // d1 was enrolled, but no path has migrated the d0 tables there.
+            "database_isolation" => observed(json!({"matching_tables": 0})),
             "reads" => {
                 let rows = self.rows(i64::MIN);
                 let mut raw = vec![json!(["id", "v", "n"])];
@@ -342,6 +371,7 @@ struct PathState {
     model: Model,
     records: Vec<Record>,
     sequence: u64,
+    bookmark: Option<String>,
 }
 
 #[derive(Default)]
@@ -413,7 +443,12 @@ fn command_id() -> Result<String> {
 
 impl SqlBinding {
     /// Send one request through its path to `base`, a slot's endpoint or a relay.
-    async fn send(&self, deployment: &Deployment, base: &str, call: &Call<'_>) -> Result<Response> {
+    async fn send_raw(
+        &self,
+        deployment: &Deployment,
+        base: &str,
+        call: &Call<'_>,
+    ) -> Result<(u16, Value)> {
         let Call {
             path,
             operation,
@@ -443,6 +478,14 @@ impl SqlBinding {
             .await?;
         let status = response.status().as_u16();
         let reply: Value = response.json().await?;
+        Ok((status, reply))
+    }
+
+    async fn send(&self, deployment: &Deployment, base: &str, call: &Call<'_>) -> Result<Response> {
+        let (status, reply) = self.send_raw(deployment, base, call).await?;
+        let Call {
+            path, operation, ..
+        } = *call;
         let (outcome, proof) = match (path, status) {
             (Path::Sdk, 200) => (
                 reply["result"].clone(),
@@ -571,7 +614,12 @@ impl SqlBinding {
     /// Every path records its operation identity with its effect: the
     /// command ID on `sdk`, the application operation key elsewhere.
     fn body(path: Path, operation: &str, identity: &str, input: &Value) -> Value {
-        json!({"path": path.name(), "database": DATABASE, "operation": operation,
+        let database = if operation == "database_isolation" {
+            "d1"
+        } else {
+            DATABASE
+        };
+        json!({"path": path.name(), "database": database, "operation": operation,
                "key": identity, "input": input})
     }
 
@@ -582,6 +630,25 @@ impl SqlBinding {
             .find(|(name, _)| *name == exchange.operation)
             .map(|(_, symbols)| *symbols)
             .context("unlisted operation")?;
+        ensure!(
+            exchange.observed.kind == exchange.expected.kind
+                && exchange.observed.result == exchange.expected.result
+                && exchange.observed.error.as_deref() == exchange.expected.error,
+            "{} {} returned {:?}, expected {:?}",
+            self.paths[index].path.name(),
+            exchange.operation,
+            exchange.observed,
+            exchange.expected,
+        );
+        ensure!(
+            exchange.observed_state == exchange.expected_state && exchange.duplicates == 0,
+            "{} {} read back {}, expected {}, with {} duplicate commits",
+            self.paths[index].path.name(),
+            exchange.operation,
+            exchange.observed_state,
+            exchange.expected_state,
+            exchange.duplicates,
+        );
         let proof = if exchange.expected.kind == OutcomeKind::Committed {
             exchange.observed.proof.clone()
         } else {
@@ -614,7 +681,7 @@ impl SqlBinding {
         &mut self,
         deployment: &Deployment,
         index: usize,
-        slot: usize,
+        slots: [usize; 2],
         operation: &str,
         input: Value,
     ) -> Result<()> {
@@ -625,6 +692,7 @@ impl SqlBinding {
             .expect(operation, &input, &identity)?;
         let expected_state = self.paths[index].model.state();
         let body = Self::body(path, operation, &identity, &input);
+        let [slot, observer] = slots;
         let base = match path {
             Path::Sdk => deployment.slots[slot % 3].command.clone(),
             Path::Native | Path::Axum => deployment.slots[slot % 3].public.clone(),
@@ -640,7 +708,7 @@ impl SqlBinding {
             .reconcile(deployment, &base, &call)
             .await
             .with_context(|| format!("{} {operation}", path.name()))?;
-        let observed_state = self.state(deployment, path, slot + 1).await?;
+        let observed_state = self.state(deployment, path, observer).await?;
         let duplicates =
             self.paths[index]
                 .model
@@ -656,7 +724,31 @@ impl SqlBinding {
                 observed_state: &observed_state,
                 duplicates,
             },
-        )
+        )?;
+        if operation == "session" {
+            self.paths[index].bookmark = Some(
+                observed.result["bookmark"]
+                    .as_str()
+                    .context("session did not return its bookmark")?
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn resume_session(
+        &mut self,
+        deployment: &Deployment,
+        index: usize,
+        slots: [usize; 2],
+    ) -> Result<()> {
+        let bookmark = self.paths[index]
+            .bookmark
+            .as_deref()
+            .context("no observed bookmark to resume")?;
+        let input = json!({"bookmark": bookmark});
+        self.operation(deployment, index, slots, "session_resume", input)
+            .await
     }
 
     /// Lose one committed write's reply, verify the commit independently,
@@ -777,8 +869,86 @@ impl SqlBinding {
             ("limits", Value::Null),
         ];
         for (step, (operation, input)) in script.into_iter().enumerate() {
-            self.operation(deployment, index, index + step, operation, input)
+            let slot = index + step;
+            self.operation(deployment, index, [slot, slot + 1], operation, input)
                 .await?;
+            if operation == "session" {
+                self.resume_session(deployment, index, [slot + 1, slot + 2])
+                    .await?;
+            }
+        }
+        if deployment.configuration.occupancy == 2 {
+            self.operation(
+                deployment,
+                index,
+                [index, index + 1],
+                "database_isolation",
+                Value::Null,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn assert_minority_refuses(
+        &mut self,
+        deployment: &Deployment,
+        slot: usize,
+    ) -> Result<()> {
+        for index in 0..self.paths.len() {
+            let path = self.paths[index].path;
+            let base = match path {
+                Path::Sdk => &deployment.slots[slot].command,
+                Path::Native | Path::Axum => &deployment.slots[slot].public,
+            };
+            for (operation, input) in [
+                ("state", Value::Null),
+                ("write", json!({"id": 97, "v": "minority"})),
+            ] {
+                let identity = self.identity(index, deployment, operation)?;
+                let body = Self::body(path, operation, &identity, &input);
+                let call = Call {
+                    path,
+                    operation,
+                    identity: &identity,
+                    body: &body,
+                    retry_until: retry_until()?,
+                };
+                let (status, reply) = self
+                    .send_raw(deployment, base, &call)
+                    .await
+                    .with_context(|| format!("minority {} {operation}", path.name()))?;
+                let refused = match path {
+                    Path::Sdk => matches!(status, 503 | 504) && reply["failure"].is_string(),
+                    Path::Native | Path::Axum => status == 503 && reply["unresolved"].is_string(),
+                };
+                ensure!(
+                    refused,
+                    "minority {} {operation} returned {status}: {reply}",
+                    path.name()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn assert_recovered_state(
+        &mut self,
+        deployment: &Deployment,
+        slot: usize,
+    ) -> Result<()> {
+        for index in 0..self.paths.len() {
+            self.resume_session(deployment, index, [slot, slot]).await?;
+            if deployment.configuration.occupancy == 2 {
+                self.operation(
+                    deployment,
+                    index,
+                    [slot, slot],
+                    "database_isolation",
+                    Value::Null,
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -854,6 +1024,7 @@ impl FamilyDriver for SqlBinding {
                     model: Model::default(),
                     records: Vec::new(),
                     sequence: 0,
+                    bookmark: None,
                 })
                 .collect();
             self.create(deployment).await

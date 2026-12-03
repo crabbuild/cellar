@@ -414,12 +414,16 @@ impl CellPrivateExecutor {
             .working
             .as_ref()
             .ok_or(ExecutionError::RebuildRequired)?;
+        let invocation_owner =
+            crate::raft::effects::system_client(&self.authority.cell().version.history)
+                .map_err(ExecutionError::Refused)?;
         let maintenance = match command::prepare(
             working.database().framework(),
             self.options.limits,
             &mut self.receipt_cursor,
             attempt,
             allow_new,
+            Some(invocation_owner),
         )? {
             command::Admission::Duplicate => {
                 return self
@@ -611,8 +615,11 @@ impl CellPrivateExecutor {
             if let Some(step) = pending.rpc_step {
                 receipts::lookup_rpc_identity(connection, &pending.request, &self.options.limits)
                     .map(|receipt| {
-                        receipt
-                            .filter(|receipt| receipt.rpc_step.is_none_or(|actual| actual >= step))
+                        receipt.filter(|receipt| match receipt.rpc {
+                            RpcReceiptState::Completed => true,
+                            RpcReceiptState::Unfinished { step: actual, .. } => actual >= step,
+                            RpcReceiptState::Interrupted { .. } | RpcReceiptState::Sealed => false,
+                        })
                     })
             } else {
                 receipts::lookup_identity(connection, &pending.request, &self.options.limits)
@@ -658,8 +665,11 @@ impl CellPrivateExecutor {
                         &self.options.limits,
                     )
                     .map(|receipt| {
-                        receipt
-                            .filter(|receipt| receipt.rpc_step.is_none_or(|actual| actual >= step))
+                        receipt.filter(|receipt| match receipt.rpc {
+                            RpcReceiptState::Completed => true,
+                            RpcReceiptState::Unfinished { step: actual, .. } => actual >= step,
+                            RpcReceiptState::Interrupted { .. } | RpcReceiptState::Sealed => false,
+                        })
                     })
                 } else {
                     receipts::lookup_identity(connection, &pending.request, &self.options.limits)

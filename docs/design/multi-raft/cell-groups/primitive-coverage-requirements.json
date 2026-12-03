@@ -85,5 +85,62 @@
         "request-cancelled"
       ]
     }
+  },
+  "language_scenarios": {
+    "cell-storage": [
+      "retry",
+      "leader",
+      "movement",
+      "archive",
+      "disaster",
+      "shutdown"
+    ],
+    "alarms-cron": [
+      "retry",
+      "leader",
+      "movement",
+      "archive",
+      "disaster",
+      "shutdown"
+    ],
+    "filesystem": [
+      "retry",
+      "leader",
+      "movement",
+      "archive",
+      "disaster",
+      "shutdown"
+    ],
+    "websocket": [
+      "retry",
+      "leader",
+      "movement",
+      "shutdown"
+    ],
+    "sql-binding": [
+      "retry",
+      "leader",
+      "shutdown"
+    ],
+    "kv-binding": [
+      "retry",
+      "leader",
+      "shutdown"
+    ],
+    "queue": [
+      "retry",
+      "leader",
+      "shutdown"
+    ],
+    "http-rpc": [
+      "retry",
+      "leader",
+      "shutdown"
+    ],
+    "named-cell-bindings": [
+      "retry",
+      "leader",
+      "shutdown"
+    ]
   }
 }

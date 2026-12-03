@@ -7,6 +7,7 @@ use super::storage::{RaftDispatch, RaftDispatchIo};
 use super::{consensus::*, HandlerFuture};
 use super::{Context, Storage};
 use crate::engine_api::RpcData;
+use crate::raft::cell_groups::CellRoutingLimits;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -34,6 +35,14 @@ pub(crate) struct Route {
 pub(crate) type BufferLease = Arc<dyn Send + Sync>;
 
 pub(crate) trait Host: Send + Sync {
+    fn container_outbound(
+        &self,
+        history: CellHistory,
+        fence: crate::raft::cell_groups::CellActivationFence,
+        call: super::consensus::native_container_outbound::Call,
+        timeout: Duration,
+    ) -> HandlerFuture<crate::engine_api::HttpResponse>;
+
     /// Immutable declared execution policy only; no enrollment or I/O authority.
     fn sandbox_configuration(
         &self,
@@ -767,8 +776,12 @@ fn admitted<T: Send + 'static>(
         if let Some(signal) = &call_scope.signal {
             signal.throw_if_aborted()?;
         }
+        // A durable callback can own a longer turn than an ordinary child
+        // route accepts. Pin the smaller window before resolving, enrolling
+        // or submitting the same child identity.
         let mut dispatch = crate::storage::capture_raft_dispatch()?
-            .ok_or(CommandFailure::UnsupportedCapability)?;
+            .ok_or(CommandFailure::UnsupportedCapability)?
+            .limit_source(Duration::from_millis(CellRoutingLimits::MAX_TIMEOUT_MS))?;
         if let Some(deadline) = call_scope.deadline_ms {
             let remaining = deadline
                 .checked_sub(crate::asyncrt::mono_ms())
@@ -1168,11 +1181,12 @@ async fn run(
         }
         Err(cause) => {
             *source.hint.lock().unwrap() = None;
-            let known = !uncertain
-                && cause
-                    .downcast_ref::<Arc<CellCommandError>>()
-                    .is_some_and(|error| !error.ambiguous);
-            if known {
+            let command_error = cause.downcast_ref::<Arc<CellCommandError>>();
+            let interrupted =
+                command_error.is_some_and(|error| error.proves_interruption(intent.child));
+            let known =
+                interrupted || (!uncertain && command_error.is_some_and(|error| !error.ambiguous));
+            if known && !interrupted {
                 // Non-admission did not consume the target sequence. Preserve
                 // that reservation until target reconciliation can seal it.
                 io.resume_writer().await?;

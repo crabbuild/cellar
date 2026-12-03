@@ -39,6 +39,17 @@ impl Program {
         internet: bool,
         https: bool,
     ) -> Result<Self> {
+        Self::render(targets, http_port, dns_port, internet, https, false)
+    }
+
+    pub(crate) fn render(
+        targets: &[HttpTarget],
+        http_port: u16,
+        dns_port: u16,
+        internet: bool,
+        https: bool,
+        isolate_inbound: bool,
+    ) -> Result<Self> {
         ensure!(
             http_port != 0
                 && dns_port != 0
@@ -97,6 +108,18 @@ impl Program {
         } else {
             "    ip daddr 127.0.0.11 drop\n"
         };
+        let inbound_fence = if isolate_inbound {
+            "  chain inbound_fence {\n    type filter hook input priority 0; policy drop;\n    iifname \"lo\" accept\n    ct state established,related accept\n  }\n"
+        } else {
+            ""
+        };
+        // The Docker provider's loopback port relay uses this exact address.
+        // Offline hostname answers use 127.0.0.2 and ::1 instead.
+        let local_relay = if isolate_inbound {
+            "    ip daddr 127.0.0.1 return\n"
+        } else {
+            ""
+        };
         // add is idempotent; flush and the replacement are in the same -f
         // transaction. Never flush unrelated tables or Docker's own chains.
         let source = format!(
@@ -108,7 +131,7 @@ table inet {TABLE} {{
     meta mark {SOCKET_MARK:#x} return
     udp dport 53 redirect to :{dns_port}
     tcp dport 53 redirect to :{dns_port}
-    tcp dport {{ {ports} }} redirect to :{http_port}
+{local_relay}    tcp dport {{ {ports} }} redirect to :{http_port}
   }}
   chain outbound_fence {{
     type filter hook output priority 0; policy {policy};
@@ -120,7 +143,7 @@ table inet {TABLE} {{
     oifname "lo" accept
     ct state established,related accept
   }}
-}}
+{inbound_fence}}}
 "#
         );
         Ok(Self { source })

@@ -5,13 +5,13 @@
 use super::*;
 use crate::raft::cell_groups::dispatch::mutation_route::MutationSelectionError;
 use crate::raft::cell_groups::{
-    CellCommandRequest, CellCommandResponse, CellDispatchError, CellGroupDispatcher,
+    BindingRetirement, CellCommandRequest, CellDispatchError, CellGroupDispatcher,
     CellReadConsistency, CellRoutingLimits, CellSqlOptions,
 };
 use crate::raft::execution::binding_seal;
 use cellar_logic::{
     cell_group::{CellHistory, GroupRoute},
-    consensus::{CommandFailure, CommandId},
+    consensus::{ClientId, CommandFailure, CommandId},
 };
 
 impl CellGroupController {
@@ -120,6 +120,24 @@ impl CellGroupController {
         next_system(&self.handle.0, dispatcher, options, cell, route, deadline).await
     }
 
+    pub(crate) async fn container_outbound_next(
+        &self,
+        options: CellSqlOptions,
+        cell: CellHistory,
+        route: GroupRoute,
+        deadline: u64,
+    ) -> Result<CommandId, CellDispatchError> {
+        next_local_client(
+            &self.handle.0,
+            options,
+            cell,
+            route,
+            deadline,
+            crate::application::consensus::native_container_outbound::client(),
+        )
+        .await
+    }
+
     pub(crate) async fn binding_retire_local(
         &self,
         dispatcher: &CellGroupDispatcher,
@@ -127,7 +145,7 @@ impl CellGroupController {
         cell: CellHistory,
         target: (GroupRoute, u64),
         request: binding_seal::Request,
-    ) -> Result<CellCommandResponse, CellDispatchError> {
+    ) -> Result<BindingRetirement, CellDispatchError> {
         let shared = &self.handle.0;
         let _work = shared
             .registration()
@@ -135,6 +153,23 @@ impl CellGroupController {
             .work
             .take();
         let (route, deadline) = target;
+        let sql = shared
+            .sql
+            .upgrade()
+            .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
+        if let Some(proof) = dispatcher
+            .observe_binding_retirement(
+                &shared.runtime,
+                &sql,
+                options.clone(),
+                &cell,
+                (&route, deadline),
+                &request,
+            )
+            .await?
+        {
+            return Ok(proof);
+        }
         let minimum = crate::storage::raft_binding_recovery::durability(request.durability)
             .map_err(|_| CellDispatchError::Invalid("binding retirement policy"))?;
         let id = self
@@ -203,7 +238,7 @@ impl CellGroupController {
         {
             return Err(CellDispatchError::Invalid("binding retirement proof"));
         }
-        Ok(response)
+        Ok(BindingRetirement::Command(response))
     }
 }
 
@@ -221,12 +256,23 @@ pub(super) async fn next_system(
             crate::application::consensus::RegistrationError::ContractMismatch,
         ));
     }
+    let client = crate::raft::effects::system_client(&cell)
+        .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
+    next_local_client(shared, options, cell, route, deadline, client).await
+}
+
+async fn next_local_client(
+    shared: &Shared,
+    options: CellSqlOptions,
+    cell: CellHistory,
+    route: GroupRoute,
+    deadline: u64,
+    client: ClientId,
+) -> Result<CommandId, CellDispatchError> {
     let sql = shared
         .sql
         .upgrade()
         .ok_or(CellDispatchError::Runtime(RuntimeError::Closed))?;
-    let client = crate::raft::effects::system_client(&cell)
-        .map_err(|failure| CellDispatchError::Execution(ExecutionError::Refused(failure)))?;
     loop {
         let selected = async {
             let authority = shared
@@ -246,10 +292,10 @@ pub(super) async fn next_system(
             // command admission or inspect effect payloads to read one counter;
             // active business commands must be able to coexist with discovery.
             let read = sql
-                .query(options.clone(), authority, |database, version| {
-                    Ok(crate::raft::effects::scan::next_command(
+                .query(options.clone(), authority, move |database, _| {
+                    Ok(crate::raft::effects::scan::next_client_command(
                         database.connection(),
-                        &version.history,
+                        client,
                     )?
                     .sequence()
                     .to_be_bytes()
@@ -258,16 +304,18 @@ pub(super) async fn next_system(
                 .await
                 .map_err(CellDispatchError::Execution)?;
             if read.version().history != cell {
-                return Err(CellDispatchError::Invalid("binding allocator history"));
+                return Err(CellDispatchError::Invalid(
+                    "local command allocator history",
+                ));
             }
             let sequence = u64::from_be_bytes(
                 read.result()
                     .try_into()
-                    .map_err(|_| CellDispatchError::Invalid("binding allocator result"))?,
+                    .map_err(|_| CellDispatchError::Invalid("local command allocator result"))?,
             );
             drop(read);
             CommandId::new(client, sequence)
-                .map_err(|_| CellDispatchError::Invalid("binding allocator sequence"))
+                .map_err(|_| CellDispatchError::Invalid("local command allocator sequence"))
         }
         .await;
         match selected {

@@ -32,6 +32,7 @@ v8 = { workspace = true, optional = true }
 async-trait.workspace = true
 axum.workspace = true
 cellar-axum.workspace = true
+cellar-primitive-coverage.workspace = true
 object_store.workspace = true
 sha2.workspace = true
 cellar-container.workspace = true
@@ -55,6 +56,11 @@ required-features = ["embed"]
 [[bin]]
 name = "cellar-node-example"
 path = "../../examples/node/main.rs"
+required-features = ["node"]
+
+[[example]]
+name = "cellar-primitive-node-storage"
+path = "../../examples/primitive-guest-storage/node_voter.rs"
 required-features = ["node"]
 
 [[bin]]

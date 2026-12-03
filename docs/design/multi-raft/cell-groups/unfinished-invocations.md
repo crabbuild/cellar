@@ -7,8 +7,9 @@ Purpose: Define the durable owner that drives every unfinished cell invocation t
 Status: design for CG17-03 and CG17-04 and formal cases 3, 9, 22 and 23,
 proposed on 2026-12-02, when the user chose to design an owner first. The user
 decided every open question the same day and accepted each recommendation; see
-[Decisions](#decisions). Dependent-call retries are implemented. The receipt
-owner and public outcome remain open.
+[Decisions](#decisions). Dependent-call retries are on main. This worktree
+implements the receipt owner and public outcome through a format-1 hard
+cutover. Qualification remains in progress.
 References are `path:line` at `main` revision `9d6107c0b`. Statements marked
 *inferred* follow from reading the code and are not covered by a test.
 
@@ -270,11 +271,171 @@ The owner recovers no child itself. A child is resolved by its own identity:
 by the binding task's retries within the deadline, then by binding recovery's
 seal or observation of the exact child sequence. The owner only waits for both.
 
+Retirement first queries the target's committed image under a fresh quorum
+grant. An exact terminal receipt proves the sequence was consumed. An
+unfinished receipt or expired-through floor also requires a current local
+leader and an idle SQL writer. The worker checks for opening, suspended,
+preparing, pending and retiring frames during that read. The floor proves
+consumption after the retained horizon. The query reads receipt metadata and
+returns a retirement status without loading the original business result or
+creating another receipt or client row. At an S3 minimum it also proves
+archive coverage of the observed image.
+
+The source's claim transition retains its own receipt reference in the binding
+intent. A later turn or leader proves the original receipt at its recorded
+minimum before trying target retirement again. Settlement replaces the claim
+reference with the settlement receipt. The final confirmation releases that
+receipt and clears the intent. These transitions share the original parent and
+child identities, including after the normal receipt retry horizon.
+
+The claim command binds the intent key and the digest of its immutable body
+and selected target. The source writer compares both with its current row
+before changing phase. The receipt's one-byte result proves whether the claim
+entered. On restart, receipt lookup independently verifies the exact claim
+input and minimum before it authorizes recovery of that same intent. The claim
+no longer duplicates the metadata in the receipt or needs a callback result
+budget larger than one byte. The private claim contract and shared class digest
+change together under the format-1 cutover.
+
+The target retirement request includes the exact logical target history and
+the digest of the proven source claim input. The route, committed read and
+target SQL writer check the target history. The forwarded response binds
+the whole request, including the source claim digest, original child identity,
+retry horizon and durability. This gives an exact retirement envelope that
+survives physical group movement. A source claim digest alone grants no
+target reservation or business admission.
+The target writes the source claim digest into the sealed receipt in the
+same transaction that advances the client's sequence. The writer and the committed
+read both require that digest when proving a retained seal. At the expired
+floor, the proof returns sequence consumption only. The receipt schema and
+its class digest change together under the format-1 cutover.
+
 Other work that a checkpoint committed keeps its own owner: outbox and
 EventStream deliveries, provider operations and Workflow steps. Canonical SDK
 calls from an RPC are not journaled by the framework; the caller persists their
 identity and input ([qualification](qualification.md#shared-execution-and-proof-contract)).
 *Interrupted* makes no claim about them; see [decision 4](#decisions).
+
+#### Vacant target sequence admission
+
+The current protocol keeps the source lane busy when the target has no
+receipt or floor for the sequence and cannot admit a seal. Source expiry
+allows recovery to claim its local intent. It does not fence the target
+writer. An older request may already hold target admission or be waiting in
+transport or the target SQL queue. A quorum absence read proves what was in
+one committed image. It leaves that delayed request eligible under the current
+protocol, and neither fills the sequence gap nor authorizes different input
+at the same identity.
+
+**Proposed cutover.** Introduce a target reservation and an explicit source
+arming step for ordinary dependent commands. This is new admission authority
+on both groups.
+
+1. The source proves a prepared intent identifying the tentative next lane
+   sequence, exact target history, contract, input digest, minimum and original
+   deadline. Preparation grants enrollment and reservation authority. It
+   leaves the source's committed destination counter unchanged and grants no
+   business entry. If the candidate changes, select the replacement through
+   the existing proved source transition before reserving its sequence.
+2. The current target writer may reserve that next sequence for the exact
+   prepared intent. A private reservation binds the source history, intent
+   key and digest, selected target incarnation, client and sequence, target
+   policy and original deadline. Admission charges target client, receipt
+   and physical-byte headroom for eventual retirement. The target returns a
+   Quorum or S3 proof of that same reservation. An exact retry can recover it
+   after response loss. Conflicting and stale reservations refuse separately.
+3. The source installs an arm only after verifying the target reservation
+   proof and checking the original intent and expiry. Arming and the pre-arm
+   abort serialize on the source writer. An arm advances the source's
+   destination counter and authenticates the exact target reservation to
+   the business request. Every local and forwarded target business entry
+   must verify that arm and the matching live reservation. A historical
+   prepare proof, ordinary command grant or delayed request lacking this
+   proof cannot enter. The target writer orders business entry, retries and
+   sealing against the same reservation. A successor either returns the
+   original receipt or proves that the reserved sequence was sealed. It
+   cannot redirect an armed request or substitute another identity.
+4. A proven pre-arm abort closes the source intent without advancing either
+   counter or claiming a target business outcome. Even if reservation
+   admission was delayed or its response lost, the aborted prepare can
+   never acquire an arm. A tentative target reservation can be removed only
+   after authenticating that exact source abort. A delayed reservation must
+   check the source's current prepare state. An admission racing the abort
+   may leave a temporary reservation for cleanup, and still cannot authorize
+   business entry. Keep the abort proof until that cleanup is established
+   with the original reservation authority. Only preparations that never
+   armed can be replaced at the same tentative sequence. The target serializes
+   replacement against any remaining tentative reservation.
+
+Reservation and cleanup share a bounded, per-target-writer turn. The target
+owner obtains the turn before proving the live source prepare and holds it
+through reservation apply or joined rollback. Cleanup waits for the same turn
+and obtains a current target barrier before certifying absence. A successor
+revalidates the source prepare under its own target turn. This closes the gap
+where a queued positive prepare read could outlive the abort proof.
+The turn must allow a source read when both cells share a group and the SQL
+pool has one slot. Acquire the reservation turn before taking a target SQL
+lease. Park the originating writer at its proved checkpoint while the target
+reads the prepare. Resume that writer to commit the arm, then park it again
+before target business dispatch.
+
+Private binding commands now use binding-specific authenticated peer purposes
+and target admission. The arm adds a second proof to that admission. A
+purpose-separated source read must bind the exact arm row to the selected
+source version and independently establish archive coverage at an S3 minimum.
+The target writer then checks the corresponding reservation before business
+entry. The existing cell version token authenticates the image and witness.
+The source read must also authenticate the row and achieved durability.
+After waiting for archive coverage, recheck the exact source decision under a
+fresh quorum read. A later image can contain an abort or a changed selection.
+Its higher sequence alone cannot renew a prepare proof from the earlier image.
+
+The target receipt layout can hold a tentative child at its final
+`(client, sequence)` key. A virgin lane holds a zero client watermark until
+the writer publishes a seal. This format-1 cutover changes the shared class
+digest. A tentative receipt consumes a real slot and its physical pages.
+Initial reservation admission also accounts for its outer receipt and
+maintenance client. The ordinary command writer blocks entry while that
+reservation is tentative. Storage tests exercise abort that removes the
+tentative row and releases a virgin client slot, plus an armed seal that
+changes the receipt owner and client watermark in place. Sealing keeps the
+same keys, encoded widths and index membership. Publishing either transition
+requires its dedicated owning mutation and proof path. The existing claim-only
+seal refuses a tentative row.
+
+Reservations, arms, abort evidence and their cleanup must survive leader
+changes, restarts and movement at the recorded minima. Define how the existing
+receipt horizon, source floor and target cleanup preserve these proofs before
+admitting this format. A compacted floor may preserve sequence exclusion.
+It cannot establish that an earlier source intent never armed. Bind reserved
+space to each live obligation and prove that its in-transaction release makes
+room for the terminal state under the existing image and receipt caps. Receipt
+counts and a one-byte result alone do not establish SQLite page-level capacity.
+
+**Fault oracle.** Fill the target's receipt, client and physical byte budgets
+independently and together, including protected latest receipts. Use the
+normal named-binding path and hold the exact original frames at these cuts:
+
+- Delay the reservation before target admission and kill the source leader.
+  A successor may prove a pre-arm abort. The delayed reservation and an old
+  unarmed business request must produce no target business effect or sequence
+  advance.
+- Lose the reservation reply after target commitment. Exercise both sides
+  of the source arm/abort race. A successor either reuses the original
+  reservation and child identity or proves pre-arm closure and removes the
+  tentative reservation. A different input must not take a live reservation.
+- Lose the business reply after target commitment. Move or kill the target
+  leader, replenish ordinary work up to the remaining caps and reconcile the
+  exact armed identity. The target returns the original result if it
+  committed, or publishes the exact seal if it did not enter. The source
+  returns a proven *Interrupted* after its abandoned parent and children
+  settle. Independently read committed business state and both counters to
+  verify the outcome and the next call's contiguous sequence.
+- Replay the old prepare, arm and business frames after cleanup, retained
+  restart and placement movement. Repeat at Quorum and S3, including a
+  lost S3 acknowledgement and an archive outage. Exact proof stays pending
+  at an S3 minimum until independently verified coverage reaches the
+  selected reservation, seal or original receipt.
 
 ## Resend outcomes by stage
 
@@ -387,10 +548,31 @@ invocation keeps every checkpoint it continued past
 it. Resends receive it until maintenance prunes the row and `CommandExpired`
 afterwards, the documented post-horizon behavior of case
 [28](primitive-acceptance-cases.md#28-primitives_receipt_retention_pruning_and_recreation).
-The owner pins nothing. A row pruned while still *Unfinished* ends the
-parent's obligation; its intents are keyed separately and stay with binding
-recovery. An unfinished parent's payload dependencies already block pruning of
-its client prefix (`raft_payloads.rs:233-256`) until settlement retires them.
+Pruning an expired *Unfinished* receipt advances the original client's floor
+and clears the parent's completed child rows in the same transaction.
+Unresolved intents stay with binding recovery. An unfinished parent's live
+payloads and a binding's claimed or unconfirmed settlement receipt can hold the
+prefix. Automatic maintenance counts only the expired rows before those holds
+toward capacity and can reclaim a different client's eligible prefix in the
+same transaction.
+
+**Receipt admission.** The first checkpoint charges its own receipt and one
+slot for settlement against the retained-receipt limit. It also leaves room
+for the cell's private owner identity if the owner has yet to issue a command.
+Subsequent admissions account for these reservations. Completing or pruning
+the parent releases its slot. The owner can use it for its maintenance
+receipt when the same transaction changes the parent to *Interrupted*.
+A stale selection that leaves the parent *Unfinished* cannot spend the slot.
+The target of a dependent call owns its own receipt budget, and the namespace's
+byte quota also applies to recovery.
+
+A pending child intent reserves three source slots for claim, settlement and
+confirmation. Each committed transition exchanges one reservation for its
+maintenance receipt. A retention hold protects the current proof across
+target outages. A vacant target sequence still needs a write under the target
+writer's admission check. An absent row gives no evidence about delayed
+target admission and must keep the source lane reserved when the target
+cannot admit the seal.
 
 **Deadlines, clocks and cancellation.** The due time is the original wall
 deadline, pinned once. A wall-clock jump moves only this hint: a backward jump

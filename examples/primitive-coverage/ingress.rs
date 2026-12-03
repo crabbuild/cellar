@@ -7,7 +7,9 @@
 //! reconciled by sending the same identity again, which replays the original
 //! receipt. `POST
 //! /enroll/{cell}` creates a probe cell, and `GET /observe` reports this
-//! voter's replica of each namespace group. During managed startup,
+//! voter's replica of each namespace group. `POST /leadership/{namespace}`
+//! asks the current leader to hand off to a caught-up incoming voter.
+//! During managed startup,
 //! `POST /capacity` returns this voter's capacity attestation for the limits
 //! the runner verified.
 use crate::configuration::{Config, Namespace, PROBE, TIMEOUT};
@@ -32,6 +34,7 @@ pub struct Ingress {
     token: Arc<str>,
     durability: Durability,
     slot: usize,
+    namespaces: [Namespace; 2],
     deployment: Value,
 }
 
@@ -46,6 +49,7 @@ impl Ingress {
             token,
             durability: config.durability()?,
             slot: config.slot,
+            namespaces: config.namespaces(),
             deployment: json!({
                 "mode": match config.mode {
                     crate::configuration::Mode::Managed => "managed",
@@ -247,7 +251,7 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
         Err(reply) => return reply,
     };
     let mut groups = Vec::new();
-    for namespace in Namespace::ALL {
+    for namespace in ingress.namespaces {
         let observed = async {
             let history = namespace.group()?;
             let observed = service.group(history)?.observe(TIMEOUT).await?;
@@ -258,6 +262,7 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
                 "incarnation": hex::encode(history.incarnation.bytes()),
                 "member": observed.replica.member.get(),
                 "term": observed.status.term.get(),
+                "membership_revision": observed.membership_revision.get(),
                 "leader": observed.status.leader,
                 "ready": observed.status.ready,
                 "applied": observed.status.applied.index.get(),
@@ -286,6 +291,64 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
             "groups": groups,
         })),
     )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferRequest {
+    target: u64,
+    expected_term: u64,
+    expected_revision: u64,
+}
+
+async fn transfer_leadership(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<TransferRequest>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let Some(namespace) = ingress
+        .namespaces
+        .into_iter()
+        .find(|namespace| namespace.name() == name)
+    else {
+        return failure(StatusCode::NOT_FOUND, "unknown namespace", false);
+    };
+    let Ok(target) = MemberId::new(request.target) else {
+        return failure(StatusCode::BAD_REQUEST, "invalid target member", false);
+    };
+    let group = match namespace
+        .group()
+        .and_then(|history| Ok(service.group(history)?))
+    {
+        Ok(group) => group,
+        Err(error) => {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("{error:#}"),
+                false,
+            )
+        }
+    };
+    let transfer = LeadershipTransfer {
+        target,
+        expected_term: Term::new(request.expected_term),
+        expected_revision: LogIndex::new(request.expected_revision),
+    };
+    match group.transfer_leadership(transfer, TIMEOUT).await {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"target": request.target})),
+        ),
+        Err(
+            error @ (RuntimeError::NotLeader | RuntimeError::NotReady | RuntimeError::Invalid(_)),
+        ) => failure(StatusCode::CONFLICT, &format!("{error:?}"), false),
+        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &format!("{error:?}"), true),
+    }
 }
 
 async fn capacity(
@@ -321,6 +384,7 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
         .route("/sdk/{cell}/{operation}", post(command))
         .route("/enroll/{cell}", post(enroll))
         .route("/observe", get(observe))
+        .route("/leadership/{namespace}", post(transfer_leadership))
         .route("/capacity", post(capacity))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(ingress)

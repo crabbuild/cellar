@@ -29,6 +29,7 @@ pub struct RemoteController {
     pin: [u8; 32],
     capacity: Semaphore,
     observations: Semaphore,
+    outbound: Option<bool>,
 }
 
 impl RemoteController {
@@ -55,7 +56,35 @@ impl RemoteController {
             pin,
             capacity: Semaphore::new(options.max_connections),
             observations: Semaphore::new(options.max_connections - 1),
+            outbound: None,
         }))
+    }
+
+    /// Configure the host side with the same immutable Docker policy as the
+    /// remote provider. The supplied controller identity and TLS pin still
+    /// fence every call at the server.
+    pub fn new_with_docker_outbound(
+        domain: Arc<ExecutionDomain>,
+        options: RemoteOptions,
+        identity: BackendIdentity,
+        limits: ExecutionControllerLimits,
+        tls: ClientTls,
+        docker: &crate::controller::docker::DockerOptions,
+    ) -> Result<Arc<Self>> {
+        let backend = docker.identity()?;
+        ensure!(
+            backend.binding == identity.binding && backend.provider == identity.provider,
+            "Docker outbound policy belongs to a different provider"
+        );
+        let outbound = docker
+            .outbound
+            .as_ref()
+            .ok_or(ExecutionControllerFailure::ConflictingRequest)?;
+        let mut endpoint = Self::new(domain, options, identity, limits, tls)?;
+        Arc::get_mut(&mut endpoint)
+            .expect("new controller endpoint is exclusive")
+            .outbound = Some(outbound.https);
+        Ok(endpoint)
     }
 
     async fn call(&self, claim: ExecutionClaim, action: Action) -> Result<Value> {
@@ -145,6 +174,11 @@ impl ExecutionFenceAuthority for RemoteController {
 }
 
 impl ControllerEndpoint for RemoteController {
+    fn supports_outbound(&self, protocol: ContainerOutboundProtocol) -> bool {
+        self.outbound
+            .is_some_and(|https| protocol == ContainerOutboundProtocol::Http || https)
+    }
+
     fn limits(&self) -> ExecutionControllerLimits {
         self.limits
     }
@@ -262,6 +296,23 @@ impl ControllerEndpoint for RemoteController {
                         payload,
                     },
                 )
+                .await?
+            {
+                Value::Session(value) => Ok(value),
+                _ => Err(ExecutionControllerFailure::UnknownOperation.into()),
+            }
+        })
+    }
+
+    fn configured_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            match self
+                .call(claim, Action::ConfiguredSession { opening, payload })
                 .await?
             {
                 Value::Session(value) => Ok(value),

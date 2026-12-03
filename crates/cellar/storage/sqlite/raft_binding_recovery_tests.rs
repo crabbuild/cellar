@@ -4,7 +4,7 @@
 use super::*;
 use cellar_logic::{
     cell_group::CellId,
-    consensus::{ClusterId, NamespaceId},
+    consensus::{ClientId, ClusterId, CommandId, NamespaceId},
 };
 
 fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
@@ -86,13 +86,21 @@ fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
 fn maintenance() -> crate::raft::execution::CommandRequest {
     use cellar_logic::consensus::{ClientId, CommandId};
     crate::raft::execution::CommandRequest {
-        id: CommandId::new(ClientId::new([31; 16]).unwrap(), 1).unwrap(),
+        id: CommandId::new(ClientId::new([31; 16]).unwrap(), 2).unwrap(),
         operation: SETTLE.into(),
         contract_digest: [32; 32],
         request_digest: [33; 32],
         durability: Durability::S3,
         retry_until_ms: 2000,
     }
+}
+
+fn claim_request(durability: Durability) -> CommandRequest {
+    let mut request = maintenance();
+    request.id = CommandId::new(request.id.client, 1).unwrap();
+    request.operation = CLAIM.into();
+    request.durability = durability;
+    request
 }
 
 fn busy(db: &Connection) -> Result<bool> {
@@ -113,16 +121,88 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     assert!(due(&db, 999)?.is_none());
     let discovered = due(&db, 1000)?.unwrap();
     assert!(serde_json::to_vec(&discovered)?.len() < MAX_METADATA);
+    let claim_input = discovered.claim_request();
+    let command =
+        crate::raft::effects::scan::DueEffect::Binding(Box::new(discovered.clone())).command()?;
+    assert_eq!(command.0, CLAIM);
+    assert_eq!(command.1, serde_json::to_vec(&claim_input)?);
+    assert_eq!(reserved_slots(&db)?, 3);
+    let request = claim_request(Durability::S3);
     db.execute_batch("BEGIN")?;
-    assert!(claim(&db, &scope, origin, Durability::Quorum, 1000, &key).is_err());
-    assert!(claim(&db, &scope, origin, Durability::S3, 999, &key).is_err());
-    let pending = claim(&db, &scope, origin, Durability::S3, 1000, &key)?.unwrap();
+    assert!(claim(
+        &db,
+        &scope,
+        origin,
+        1000,
+        &claim_input,
+        &claim_request(Durability::Quorum)
+    )
+    .is_err());
+    assert!(claim(&db, &scope, origin, 999, &claim_input, &request).is_err());
+    let mut changed = claim_input.clone();
+    changed.digest[0] ^= 1;
+    assert!(claim(&db, &scope, origin, 1000, &changed, &request).is_err());
+    assert!(due(&db, 1000)?.unwrap().recovery.is_none());
+    assert!(claim(&db, &scope, origin, 1000, &claim_input, &request)?);
     assert_eq!(
         db.query_row("SELECT phase FROM __sys_raft_binding_intents", [], |r| r
             .get::<_, u8>(0))?,
         4
     );
     db.execute_batch("COMMIT; BEGIN")?;
+    let rediscovered = due(&db, 3000)?.unwrap();
+    assert_eq!(rediscovered.digest, discovered.digest);
+    assert_eq!(
+        serde_json::to_vec(&rediscovered.claim_request())?,
+        command.1
+    );
+    let target = CellHistory {
+        cell: CellId::new(&rediscovered.body.cell)?,
+        incarnation: IncarnationId::new(rediscovered.body.candidate)?,
+        ..scope.clone()
+    };
+    let retirement =
+        crate::raft::execution::binding_seal::Request::for_claim(&rediscovered, &target)?;
+    assert_eq!(
+        retirement.source_claim,
+        crate::application::consensus::command_request_digest(&command.1)
+    );
+    assert_eq!(retirement.durability, rediscovered.body.durability);
+    assert_eq!(retirement.retry_until_ms, rediscovered.body.retry_until_ms);
+    assert!(
+        crate::raft::execution::binding_seal::Request::for_claim(&rediscovered, &scope).is_err()
+    );
+    let mut fresh = scope.clone();
+    fresh.incarnation = IncarnationId::new([20; 16])?;
+    assert!(validate_source(&rediscovered, &fresh, origin, Durability::S3).is_err());
+    assert!(validate_source(&rediscovered, &scope, origin, Durability::S3).is_ok());
+    assert!(
+        crate::raft::effects::scan::DueEffect::Binding(Box::new(rediscovered.clone()))
+            .command()
+            .is_err()
+    );
+    assert!(
+        matches!(rediscovered.recovery, Some(RecoveryReceipt::Claim(ref receipt))
+        if receipt.client == request.id.client.bytes() && receipt.sequence == request.id.sequence()
+        && receipt.retry_until_ms == request.retry_until_ms && receipt.durability == 2)
+    );
+    assert!(!prunable(&db, request.id.client, request.id.sequence())?);
+    assert_eq!(reserved_slots(&db)?, 2);
+    let mut successor_claim = request.clone();
+    successor_claim.id = CommandId::new(request.id.client, 2)?;
+    assert!(claim(
+        &db,
+        &scope,
+        Origin {
+            term: origin.term + 1,
+            ..origin
+        },
+        3000,
+        &claim_input,
+        &successor_claim
+    )
+    .is_err());
+    assert!(due(&db, 3000)?.unwrap().recovery == rediscovered.recovery);
     let mut settlement = Settlement {
         key: key.clone(),
         digest: [99; 32],
@@ -138,7 +218,7 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     )
     .is_err());
     assert!(busy(&db)?);
-    settlement.digest = pending.digest;
+    settlement.digest = discovered.digest;
     assert!(settle(
         &db,
         &scope,
@@ -161,11 +241,22 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     // ownership remain until the independent output proof is confirmed.
     assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 1);
     let waiting = due(&db, 1000)?.unwrap();
-    let reference = waiting.confirmation.clone().unwrap();
+    let Some(RecoveryReceipt::Settlement(reference)) = waiting.recovery.clone() else {
+        anyhow::bail!("expected the settlement's receipt pin");
+    };
     assert_eq!(reference.client, maintenance().id.client.bytes());
-    assert!(!prunable(&db, maintenance().id.client, 1)?);
-    assert!(claim(&db, &scope, origin, Durability::S3, 1000, &key)?.is_none());
-    assert!(due(&db, 1000)?.unwrap().confirmation.is_some());
+    assert!(prunable(&db, request.id.client, request.id.sequence())?);
+    assert!(!prunable(
+        &db,
+        maintenance().id.client,
+        maintenance().id.sequence()
+    )?);
+    assert_eq!(reserved_slots(&db)?, 1);
+    assert!(!claim(&db, &scope, origin, 1000, &claim_input, &request)?);
+    assert!(matches!(
+        due(&db, 1000)?.unwrap().recovery,
+        Some(RecoveryReceipt::Settlement(_))
+    ));
     assert_eq!(
         db.query_row(
             "SELECT length(args) FROM __sys_raft_binding_intents",
@@ -205,7 +296,12 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     confirm(&db, &scope, origin, Durability::S3, &confirmation)?;
     assert!(busy(&db)?, "confirmation GC released a reused lane");
     assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 0);
-    assert!(prunable(&db, maintenance().id.client, 1)?);
+    assert!(prunable(
+        &db,
+        maintenance().id.client,
+        maintenance().id.sequence()
+    )?);
+    assert_eq!(reserved_slots(&db)?, 0);
     confirm(&db, &scope, origin, Durability::S3, &confirmation)?;
     db.execute_batch("COMMIT")?;
     Ok(())
@@ -215,6 +311,7 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
 fn recovery_rejects_unclaimed_or_wrong_lineage_and_handles_physical_movement() -> Result<()> {
     let (db, scope, origin, key) = fixture(0)?;
     let pending = due(&db, 1000)?.unwrap();
+    let claim_input = pending.claim_request();
     db.execute_batch("BEGIN")?;
     let settlement = Settlement {
         key: key.clone(),
@@ -232,14 +329,15 @@ fn recovery_rejects_unclaimed_or_wrong_lineage_and_handles_physical_movement() -
     .is_err());
     let mut fresh = scope.clone();
     fresh.incarnation = IncarnationId::new([20; 16])?;
-    assert!(claim(&db, &fresh, origin, Durability::S3, 1000, &key).is_err());
+    let request = claim_request(Durability::S3);
+    assert!(claim(&db, &fresh, origin, 1000, &claim_input, &request).is_err());
     assert!(claim(
         &db,
         &scope,
         Origin { term: 6, ..origin },
-        Durability::S3,
         1000,
-        &key
+        &claim_input,
+        &request
     )
     .is_err());
     let moved = Origin {
@@ -249,7 +347,7 @@ fn recovery_rejects_unclaimed_or_wrong_lineage_and_handles_physical_movement() -
         },
         term: 1,
     };
-    assert!(claim(&db, &scope, moved, Durability::S3, 1000, &key)?.is_some());
+    assert!(claim(&db, &scope, moved, 1000, &claim_input, &request)?);
     assert!(busy(&db)?);
     db.execute_batch("ROLLBACK")?;
     Ok(())
@@ -258,8 +356,16 @@ fn recovery_rejects_unclaimed_or_wrong_lineage_and_handles_physical_movement() -
 #[test]
 fn candidate_retirement_and_outer_failure_do_not_publish_half_settlement() -> Result<()> {
     let (db, scope, origin, key) = fixture(0)?;
+    let pending = due(&db, 1000)?.unwrap();
     db.execute_batch("BEGIN")?;
-    let pending = claim(&db, &scope, origin, Durability::S3, 1000, &key)?.unwrap();
+    assert!(claim(
+        &db,
+        &scope,
+        origin,
+        1000,
+        &pending.claim_request(),
+        &claim_request(Durability::S3),
+    )?);
     db.execute_batch("COMMIT; BEGIN")?;
     let settlement = Settlement {
         key: key.clone(),
@@ -299,14 +405,27 @@ fn candidate_retirement_and_outer_failure_do_not_publish_half_settlement() -> Re
 }
 
 #[test]
-fn orphaned_resolved_intent_cleanup_never_releases_a_reused_lane() -> Result<()> {
+fn resolved_intents_belong_to_the_parent_and_cleanup_preserves_a_reused_lane() -> Result<()> {
     let (db, scope, origin, key) = fixture(3)?;
+    let claim_input = read(&db, &key)?.unwrap().0.claim_request();
     db.execute(
         "UPDATE __sys_raft_binding_lanes SET sequence=?1,busy=1",
         [2_u64.to_be_bytes().as_slice()],
     )?;
     db.execute_batch("BEGIN")?;
-    assert!(claim(&db, &scope, origin, Durability::S3, 1000, &key)?.is_none());
+    assert!(!claim(
+        &db,
+        &scope,
+        origin,
+        1000,
+        &claim_input,
+        &claim_request(Durability::S3)
+    )?);
+    assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 1);
+    crate::storage::raft_bindings::clear_resolved(
+        &db,
+        CommandId::new(ClientId::new(key.client)?, key.sequence)?,
+    )?;
     db.execute_batch("COMMIT")?;
     assert!(busy(&db)?);
     assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 0);

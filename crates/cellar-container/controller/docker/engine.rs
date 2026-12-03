@@ -2,8 +2,8 @@
 
 //! Physical operations use full immutable IDs and independently checked labels.
 use super::{
-    journal, relay,
-    session::{self, Process as _, Reservation},
+    journal, network, relay,
+    session::{self, Reservation},
     upgrade, DockerBackend, DockerOptions, Reply, Request,
 };
 use crate::Operation;
@@ -11,7 +11,7 @@ use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
     container::{exec_identity, EngineFiles, FilePath},
-    docker::{ContainerId, Docker},
+    docker::{ContainerId, Docker, Stream},
     sdk::{
         containers::{ExecutionClaim, ExecutionControllerFailure, ExecutionOperation},
         HandlerFuture,
@@ -20,23 +20,29 @@ use cellar::{
 use rand::RngCore as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, OnceLock, Weak};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 use tokio::io::AsyncReadExt;
 
-const OWNER: &str = "cellar.execution.owner";
-const KEY: &str = "cellar.execution.resource";
-const GENERATION: &str = "cellar.execution.generation";
-const REQUEST: &str = "cellar.execution.request";
+pub(super) const OWNER: &str = "cellar.execution.owner";
+pub(super) const KEY: &str = "cellar.execution.resource";
+pub(super) const GENERATION: &str = "cellar.execution.generation";
+pub(super) const REQUEST: &str = "cellar.execution.request";
 const VOLUME: &str = "cellar.execution.volume";
 const ENVIRONMENT: &str = "cellar.execution.environment";
+pub(super) const NETWORK: &str = "cellar.execution.network";
+pub(super) const NETWORK_OWNER: &str = "cellar.execution.network-owner";
 const CONTROL_BYTES: usize = 1024 * 1024;
 /// A port exchange ends this long before its operation's deadline.
 const EXCHANGE_MARGIN_MS: u64 = 500;
 
 pub(super) struct Engine {
-    docker: Docker,
-    options: DockerOptions,
+    pub(super) docker: Docker,
+    pub(super) options: DockerOptions,
     identity: OnceLock<String>,
+    pub(super) networks: Mutex<BTreeMap<String, Arc<network::Run>>>,
 }
 
 impl Engine {
@@ -45,10 +51,16 @@ impl Engine {
             docker: Docker::new(options.socket.clone()),
             options: options.clone(),
             identity: OnceLock::new(),
+            networks: Mutex::new(BTreeMap::new()),
         }
     }
 
-    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+    pub(super) async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
         if self.identity.get().is_some() {
             self.check_identity().await?;
         }
@@ -68,7 +80,7 @@ impl Engine {
         }
     }
 
-    async fn check_identity(&self) -> Result<()> {
+    pub(super) async fn check_identity(&self) -> Result<()> {
         let expected = self
             .identity
             .get()
@@ -262,7 +274,7 @@ impl Engine {
                 && value["Config"]["Image"].as_str() == Some(&self.options.image)
                 && value["HostConfig"]["RestartPolicy"]["Name"].as_str() == Some("no")
                 && value["HostConfig"]["ReadonlyRootfs"].as_bool() == Some(true)
-                && value["HostConfig"]["NetworkMode"].as_str() == Some("none")
+                && self.valid_network_attachment(&value)
                 && value["HostConfig"]["Privileged"].as_bool() == Some(false)
                 && value["HostConfig"]["CapDrop"] == json!(["ALL"])
                 && value["Config"]["Entrypoint"] == json!(["/bin/sleep"])
@@ -275,6 +287,27 @@ impl Engine {
     }
 
     pub async fn stop_all(&self, key: Option<&str>) -> Result<()> {
+        let detached = async {
+            let mut result = Ok(());
+            for run in self.take_networks(key)? {
+                result = result.and(run.shutdown().await);
+            }
+            result
+        }
+        .await;
+        let applications = self.stop_applications(key).await;
+        let helpers = async {
+            let mut result = Ok(());
+            for helper in self.network_inventory(key).await? {
+                result = result.and(self.stop_helper(&helper, key).await);
+            }
+            result
+        }
+        .await;
+        detached.and(applications).and(helpers)
+    }
+
+    async fn stop_applications(&self, key: Option<&str>) -> Result<()> {
         for id in self.resources(key).await? {
             let Some(value) = self.inspect(&id, key).await? else {
                 continue;
@@ -339,11 +372,9 @@ impl Engine {
             return Ok(());
         }
         let (id, state) = self.resource(claim).await?;
-        if preserve_running && state["State"]["Running"].as_bool() == Some(true) {
-            return Ok(());
-        }
+        let running = state["State"]["Running"].as_bool() == Some(true);
         ensure!(
-            state["State"]["Running"].as_bool() == Some(false),
+            preserve_running || !running,
             "old Docker process tree remains running"
         );
         // This is a fixed read-only infrastructure process, with no caller
@@ -360,6 +391,12 @@ impl Engine {
             );
             Ok(())
         })?;
+        if self.options.outbound.is_some() {
+            self.resume_network(claim, &id, &state, running).await?;
+        }
+        if running {
+            return Ok(());
+        }
         self.call("POST", &format!("/containers/{id}/start"), None)
             .await?;
         Ok(())
@@ -374,7 +411,7 @@ impl Engine {
         backend.check_operation(claim, operation)
     }
 
-    async fn resource(&self, claim: &ExecutionClaim) -> Result<(ContainerId, Value)> {
+    pub(super) async fn resource(&self, claim: &ExecutionClaim) -> Result<(ContainerId, Value)> {
         let record = &claim.checkpoint().record;
         let id = ContainerId::new(
             record
@@ -460,11 +497,24 @@ impl Engine {
         )
         .await?;
         self.before(backend, claim, operation)?;
+        let run = if self.options.outbound.is_some() {
+            Some(self.create_network(claim, &volume).await?)
+        } else {
+            None
+        };
+        let network_mode = match &run {
+            Some(run) => {
+                labels[NETWORK] = json!(run.helper.as_str());
+                format!("container:{}", run.helper)
+            }
+            None => "none".into(),
+        };
+        self.before(backend, claim, operation)?;
         let name = volume.clone();
         let created = self.call("POST", &format!("/containers/create?name={name}"), Some(json!({
             "Image":self.options.image,"Entrypoint":["/bin/sleep"],"Cmd":["2147483647"],"User":"0:0",
             "Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
-            "Labels":labels,"HostConfig":{"NetworkMode":"none","RestartPolicy":{"Name":"no"},
+            "Labels":labels,"HostConfig":{"NetworkMode":network_mode,"RestartPolicy":{"Name":"no"},
             "CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],"Privileged":false,
             "ReadonlyRootfs":true,"Mounts":[{"Type":"volume","Source":volume,"Target":"/workspace","VolumeOptions":{"NoCopy":true}}],
             "Memory":self.options.memory_bytes,"MemorySwap":self.options.memory_bytes,
@@ -474,6 +524,10 @@ impl Engine {
         self.inspect(&id, Some(&journal::key(claim)))
             .await?
             .context("created Docker resource missing")?;
+        if let Some(run) = run {
+            self.before(backend, claim, operation)?;
+            self.activate_network(&id, &run).await?;
+        }
         self.before(backend, claim, operation)?;
         self.call("POST", &format!("/containers/{id}/start"), None)
             .await?;
@@ -499,6 +553,9 @@ impl Engine {
     ) -> Result<ContainerId> {
         if state["State"]["Running"].as_bool() != Some(true) {
             self.before(backend, claim, operation)?;
+            if self.options.outbound.is_some() {
+                self.require_network(claim, state).await?;
+            }
             self.call("POST", &format!("/containers/{id}/start"), None)
                 .await?;
         }
@@ -530,6 +587,15 @@ impl Engine {
             .transpose()?
             .unwrap_or_default();
         env.extend(overrides);
+        if self
+            .options
+            .outbound
+            .as_ref()
+            .is_some_and(|options| options.https)
+        {
+            env.retain(|value| !value.starts_with("CELLAR_EGRESS_CA="));
+            env.push(format!("CELLAR_EGRESS_CA={}", network::PUBLIC_CA_PATH));
+        }
         let mut body = json!({
             "AttachStdout":true,"AttachStderr":true,"AttachStdin":interactive,"Tty":!terminal.is_null(),
             "Cmd":options["cmd"],"Env":env,"WorkingDir":options["cwd"].as_str().unwrap_or(""),"User":options["user"].as_str().unwrap_or("")
@@ -838,30 +904,41 @@ impl Engine {
         relay::exchange(stream, port, &request, self.options.max_body_bytes, until).await
     }
 
-    async fn upgrade_port(
+    async fn open_port(
         &self,
         backend: &Arc<DockerBackend>,
         claim: &ExecutionClaim,
         operation: &ExecutionOperation,
         resource: &(ContainerId, Value),
-        input: &Value,
+        request: &Request,
         reservation: Reservation,
     ) -> Result<Value> {
+        let input = &request.input;
         let port = u16::try_from(input["port"].as_u64().context("container port missing")?)?;
+        let websocket = Operation::parse(&request.operation)? == Operation::ConnectWebSocket;
         let mut rng = cellar::asyncrt::rng("docker-port-websocket");
-        let mut key_bytes = [0; 16];
-        rng.fill_bytes(&mut key_bytes);
-        let key = STANDARD.encode(key_bytes);
-        let outgoing = upgrade::request(input, &key)?;
+        let upgrade = websocket
+            .then(|| {
+                let mut key_bytes = [0; 16];
+                rng.fill_bytes(&mut key_bytes);
+                let key = STANDARD.encode(key_bytes);
+                let outgoing = upgrade::request(input, &key)?;
+                Ok::<_, anyhow::Error>((key, outgoing))
+            })
+            .transpose()?;
         if !self.has_file(&resource.0, relay::RELAY).await? || !self.has_shell(&resource.0).await? {
             return Ok(relay::failure("relay"));
         }
         let relay_id = super::hex(&operation.id);
         let marker = format!("CELLAR_PORT_RELAY={relay_id}");
-        let mut options = relay::relay(port);
+        let mut options = if websocket {
+            relay::relay(port)
+        } else {
+            relay::connect(port)
+        };
         let argv: Vec<String> = serde_json::from_value(options["cmd"].clone())?;
         options["cmd"] = json!(exec_identity::command(&argv)?);
-        options["env"] = json!([["CELLAR_PORT_RELAY", relay_id]]);
+        options["env"] = json!([["CELLAR_PORT_RELAY", relay_id], ["LC_ALL", "C"]]);
         let exec = self
             .create_exec(backend, claim, operation, resource, &options, true)
             .await?;
@@ -874,10 +951,6 @@ impl Engine {
             )
             .await?;
         let identity = exec_identity::receive(&mut stream).await?;
-        ensure!(
-            identity.stdout.is_empty(),
-            "relay sent bytes before the upgrade"
-        );
         let process = Arc::new(ExecProcess {
             backend: Arc::downgrade(backend),
             claim: claim.clone(),
@@ -885,19 +958,49 @@ impl Engine {
             exec,
             relay: Some((u32::try_from(identity.pid)?, marker)),
         });
-        let until = backend
-            .job_deadline(claim, operation)?
-            .saturating_sub(EXCHANGE_MARGIN_MS);
-        let (mut head, stream) =
+        let deadline = backend.job_deadline(claim, operation)?;
+        let until = deadline.saturating_sub(EXCHANGE_MARGIN_MS);
+        let mut stdout = identity.stdout.to_vec();
+        let (mut head, stream): (_, Box<dyn Stream>) = if let Some((key, outgoing)) = upgrade {
+            ensure!(stdout.is_empty(), "relay sent bytes before the upgrade");
             match upgrade::open(stream, outgoing, &key, self.options.max_body_bytes, until).await {
                 upgrade::Opened::Ended(result) => {
-                    process.close_relay().await?;
+                    session::join_relay(process.as_ref()).await?;
                     return Ok(result);
                 }
-                upgrade::Opened::Upgraded { head, stream } => (head, stream),
-            };
-        let mut token = [0; 32];
-        rng.fill_bytes(&mut token);
+                upgrade::Opened::Upgraded { head, stream } => (head, Box::new(stream)),
+            }
+        } else {
+            let connected = cellar::asyncrt::timeout_at(
+                until,
+                relay::confirm_connect(
+                    &mut stream,
+                    port,
+                    self.options.max_body_bytes,
+                    &mut stdout,
+                    identity.stderr.concat(),
+                ),
+            )
+            .await;
+            if !matches!(connected, Ok(Ok(()))) {
+                drop(stream);
+                session::join_relay(process.as_ref()).await?;
+                return Ok(relay::failure(if connected.is_err() {
+                    "timeout"
+                } else {
+                    "connect"
+                }));
+            }
+            (json!({}), Box::new(relay::Demux::new(stream)))
+        };
+        let custody = if input["custody"] == "leased" {
+            let mut token = [0; 32];
+            rng.fill_bytes(&mut token);
+            head["lease_token"] = json!(super::hex(&token));
+            session::Custody::leased(token, session::LEASE_MS)
+        } else {
+            session::Custody::InvocationRelay(deadline)
+        };
         backend
             .sessions
             .start(
@@ -910,8 +1013,8 @@ impl Engine {
                     pid: None,
                     terminal: false,
                     combined: false,
-                    custody: session::Custody::leased(token, session::LEASE_MS),
-                    stdout: Vec::new(),
+                    custody,
+                    stdout,
                     stderr: Vec::new(),
                 },
                 process,
@@ -919,7 +1022,6 @@ impl Engine {
             )
             .await?;
         head["id"] = json!(super::hex(&operation.id));
-        head["lease_token"] = json!(super::hex(&token));
         Ok(head)
     }
 
@@ -965,6 +1067,7 @@ impl Engine {
                     .is_none(),
                 "Docker deletion not confirmed"
             );
+            self.delete_network(claim).await?;
             if self.volume(claim).await?.is_some() {
                 self.before(backend, claim, operation)?;
                 self.call(
@@ -998,13 +1101,13 @@ impl Engine {
             )?)
         };
         let value = match method {
-            Operation::ConnectWebSocket => {
-                self.upgrade_port(
+            Operation::Connect | Operation::ConnectWebSocket => {
+                self.open_port(
                     backend,
                     claim,
                     operation,
                     &resource,
-                    input,
+                    &request,
                     session.context("Docker relay session reservation missing")?,
                 )
                 .await?

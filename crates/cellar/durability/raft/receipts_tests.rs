@@ -62,7 +62,7 @@ fn sql_ingress_reuses_one_floor_and_proves_only_other_consumed_requests() -> any
     // A partial committed receipt still fixes its immutable request identity.
     let mut parked = request(33, 1000);
     parked.id = CommandId::new(ingress::client(), 33)?;
-    record_rpc_step(&connection, &parked, &limits, 1)?;
+    record_rpc_step(&connection, &parked, &limits, 1, 900)?;
     let parked = Observation::decode(&ingress::observe(&connection, 34, &33u64.to_be_bytes())?)?;
     assert!(parked.consumed_other(33, [99; 32]));
     Ok(())
@@ -144,7 +144,7 @@ fn committed_lookup_does_not_admit_new_client_at_capacity() -> anyhow::Result<()
     absent.id = CommandId::new(ClientId::new([9; 16])?, 1)?;
     assert!(lookup_identity(&connection, &absent, &limits)?.is_none());
     assert!(matches!(
-        preflight_identity(&connection, &absent, &limits),
+        preflight_identity(&connection, &absent, &limits, None),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert_eq!(
@@ -155,7 +155,7 @@ fn committed_lookup_does_not_admit_new_client_at_capacity() -> anyhow::Result<()
     );
     // Existing client admission remains independent from the new-client bound;
     // the separate retained-receipt ceiling still refuses a new command.
-    assert!(preflight_identity(&connection, &request(2, 1000), &limits)?.is_none());
+    assert!(preflight_identity(&connection, &request(2, 1000), &limits, None)?.is_none());
     assert!(matches!(
         preflight(&connection, &request(2, 1000), &limits),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
@@ -264,7 +264,7 @@ fn rpc_checkpoints_never_become_completed_or_absent_receipts() -> anyhow::Result
     let request = request(1, 1000);
     let limits = ExecutionLimits::default();
     connection.execute_batch("BEGIN")?;
-    record_rpc_step(&connection, &request, &limits, 1)?;
+    record_rpc_step(&connection, &request, &limits, 1, 900)?;
     connection.execute_batch("COMMIT")?;
     assert_eq!(retained_count(&connection)?, 1);
     assert_eq!(client(&connection, request.id.client)?, Some((1, 0)));
@@ -277,7 +277,7 @@ fn rpc_checkpoints_never_become_completed_or_absent_receipts() -> anyhow::Result
         Err(ExecutionError::Uncertain)
     ));
     assert_eq!(
-        rpc_receipt(&connection, &request, &limits, 1)?.rpc_step,
+        rpc_receipt(&connection, &request, &limits, 1)?.unfinished_step(),
         Some(1)
     );
     let mut conflict = request.clone();
@@ -286,18 +286,18 @@ fn rpc_checkpoints_never_become_completed_or_absent_receipts() -> anyhow::Result
         lookup_identity(&connection, &conflict, &limits),
         Err(ExecutionError::Refused(CommandFailure::CommandConflict))
     ));
-    assert!(record_rpc_step(&connection, &request, &limits, 3).is_err());
+    assert!(record_rpc_step(&connection, &request, &limits, 3, 900).is_err());
     assert!(complete_rpc(&connection, &request, &limits, 2, vec![4]).is_err());
     assert_eq!(
-        rpc_receipt(&connection, &request, &limits, 1)?.rpc_step,
+        rpc_receipt(&connection, &request, &limits, 1)?.unfinished_step(),
         Some(1)
     );
-    record_rpc_step(&connection, &request, &limits, 2)?;
+    record_rpc_step(&connection, &request, &limits, 2, 900)?;
     assert!(rpc_receipt(&connection, &request, &limits, 1).is_err());
     complete_rpc(&connection, &request, &limits, 2, vec![4])?;
     let complete = lookup_identity(&connection, &request, &limits)?.unwrap();
     assert_eq!(complete.result(), &[4]);
-    assert_eq!(complete.rpc_step, None);
+    assert_eq!(complete.unfinished_step(), None);
     assert_eq!(retained_count(&connection)?, 1);
     Ok(())
 }
@@ -307,11 +307,15 @@ fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
     let connection = Connection::open_in_memory()?;
     install(&connection)?;
     let command = request(1, 1000);
-    record_rpc_step(&connection, &command, &ExecutionLimits::default(), 1)?;
+    record_rpc_step(&connection, &command, &ExecutionLimits::default(), 1, 900)?;
     assert!(matches!(
         prune(&connection, command.id.client, 1, 1000),
         Err(ExecutionError::RetentionNotExpired)
     ));
+    let (selection, minimum) = due_invocation(&connection, 900)?.unwrap();
+    connection.execute_batch("BEGIN")?;
+    assert!(settle_invocation(&connection, selection, minimum, 900)?);
+    connection.execute_batch("COMMIT")?;
     prune(&connection, command.id.client, 1, 1001)?;
     assert!(matches!(
         lookup_identity(&connection, &command, &ExecutionLimits::default()),
@@ -321,6 +325,109 @@ fn interrupted_rpc_retains_the_original_expiry_floor() -> anyhow::Result<()> {
     assert_eq!(retained_count(&connection)?, 0);
     Ok(())
 }
+
+#[test]
+fn expired_invocation_prunes_completed_children_and_preserves_pending_work() -> anyhow::Result<()> {
+    let mut connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    crate::storage::raft_bindings::install(&connection)?;
+    let command = request(1, 1000);
+    let limits = ExecutionLimits::default();
+    record_rpc_step(&connection, &command, &limits, 1, 900)?;
+    let (selection, minimum) = due_invocation(&connection, 900)?.unwrap();
+    connection.execute(
+        "INSERT INTO __sys_raft_binding_intents
+         (parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,next_at)
+         VALUES(?1,?2,?2,1,zeroblob(32),x'',x'',3,900),
+               (?1,?2,?3,1,zeroblob(32),x'',x'',1,900)",
+        params![
+            command.id.client.bytes().as_slice(),
+            1_u64.to_be_bytes().as_slice(),
+            2_u64.to_be_bytes().as_slice()
+        ],
+    )?;
+
+    let transaction = connection.transaction()?;
+    prune(&transaction, command.id.client, 1, 1001)?;
+    assert!(!settle_invocation(&transaction, selection, minimum, 1001)?);
+    assert!(matches!(
+        lookup_rpc_identity(&transaction, &command, &limits),
+        Err(ExecutionError::Refused(CommandFailure::CommandExpired))
+    ));
+    assert!(record_rpc_step(&transaction, &command, &limits, 2, 900).is_err());
+    let children: (u64, u8) = transaction.query_row(
+        "SELECT count(*),min(phase) FROM __sys_raft_binding_intents",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(children, (1, 1));
+    transaction.commit()?;
+    assert_eq!(client(&connection, command.id.client)?, Some((1, 1)));
+    Ok(())
+}
+
+#[test]
+fn settlement_observes_deadline_step_child_phase_and_original_minimum() -> anyhow::Result<()> {
+    let db = Connection::open_in_memory()?;
+    install(&db)?;
+    db.execute_batch(
+        "CREATE TABLE __sys_raft_binding_intents(parent_client,parent_sequence,format,phase);",
+    )?;
+    let mut invocation = request(1, 1000);
+    invocation.durability = Durability::S3;
+    let limits = ExecutionLimits::default();
+    record_rpc_step(&db, &invocation, &limits, 1, 900)?;
+    assert_eq!(invocation_summary(&db, 1)?, (1, Some(900)));
+    assert!(invocation_summary(&db, 0).is_err());
+    assert!(due_invocation(&db, 899)?.is_none());
+    let (stale, minimum) = due_invocation(&db, 900)?.unwrap();
+    assert_eq!(minimum, Durability::S3);
+    assert!(record_rpc_step(&db, &invocation, &limits, 2, 901).is_err());
+    record_rpc_step(&db, &invocation, &limits, 2, 900)?;
+    let (current, _) = due_invocation(&db, 950)?.unwrap();
+    assert!(settle_invocation(&db, current, minimum, 950).is_err());
+    db.execute(
+        "INSERT INTO __sys_raft_binding_intents VALUES(?1,?2,1,5)",
+        params![
+            invocation.id.client.bytes().as_slice(),
+            1_u64.to_be_bytes().as_slice()
+        ],
+    )?;
+    assert!(due_invocation(&db, 950)?.is_none());
+    db.execute_batch("BEGIN")?;
+    assert!(!settle_invocation(&db, stale, minimum, 950)?);
+    assert!(!settle_invocation(&db, current, minimum, 899)?);
+    assert!(!settle_invocation(&db, current, minimum, 950)?);
+    assert!(settle_invocation(&db, current, Durability::Quorum, 950).is_err());
+    db.execute("UPDATE __sys_raft_binding_intents SET phase=3", [])?;
+    assert_eq!(due_invocation(&db, 950)?, Some((current, minimum)));
+    assert!(settle_invocation(&db, current, minimum, 950)?);
+    assert!(!settle_invocation(&db, current, minimum, 950)?);
+    assert!(rpc_receipt(&db, &invocation, &limits, 2).is_err());
+    assert!(record_rpc_step(&db, &invocation, &limits, 3, 900).is_err());
+    assert!(complete_rpc(&db, &invocation, &limits, 2, vec![8]).is_err());
+    let interrupted = preflight(&db, &invocation, &limits)?.unwrap();
+    assert_eq!(
+        interrupted.interruption(),
+        Some(CommandFailure::Interrupted {
+            command: invocation.id,
+            checkpoints: 2
+        })
+    );
+    assert_eq!(invocation_summary(&db, 1)?, (0, None));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM __sys_raft_binding_intents",
+            [],
+            |row| row.get::<_, u64>(0)
+        )?,
+        0
+    );
+    db.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+const SOURCE_CLAIM: [u8; 32] = [32; 32];
 
 fn binding(sequence: u64) -> CommandRequest {
     let mut request = request(sequence, 1000);
@@ -339,16 +446,51 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
     let original = binding(1);
     let limits = ExecutionLimits::default();
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::SealedUnused
     );
     assert_eq!(client(&connection, original.id.client)?, Some((1, 0)));
+    assert_eq!(
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, false)?,
+        Some(BindingSequenceState::Retained)
+    );
+    let wrong_claim = [31; 32];
+    assert!(matches!(
+        observe_binding_retirement(&connection, &original, wrong_claim, &limits, 2, true),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert!(matches!(
+        seal_binding_sequence(
+            &connection,
+            &original,
+            wrong_claim,
+            request(1, 2000).id.client,
+            &limits,
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert_eq!(retained_count(&connection)?, 1);
+    assert!(connection
+        .execute("UPDATE __sys_raft_receipts SET binding_claim=NULL", [])
+        .is_err());
     assert!(matches!(
         lookup_identity(&connection, &original, &limits),
         Err(ExecutionError::Uncertain)
     ));
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::Retained
     );
     assert!(preflight(&connection, &binding(2), &limits)?.is_none());
@@ -358,6 +500,7 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
         seal_binding_sequence(
             &connection,
             &conflicting,
+            SOURCE_CLAIM,
             request(1, 2000).id.client,
             &limits
         ),
@@ -367,6 +510,7 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
         seal_binding_sequence(
             &connection,
             &binding(3),
+            SOURCE_CLAIM,
             request(1, 2000).id.client,
             &limits
         ),
@@ -391,7 +535,13 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
     let original = binding(1);
     record(&connection, &original, vec![7, 8])?;
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::Retained
     );
     assert_eq!(
@@ -401,15 +551,29 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
         &[7, 8]
     );
     let partial = binding(2);
-    record_rpc_step(&connection, &partial, &limits, 1)?;
+    record_rpc_step(&connection, &partial, &limits, 1, 900)?;
     assert_eq!(
-        seal_binding_sequence(&connection, &partial, request(1, 2000).id.client, &limits)?,
+        observe_binding_retirement(&connection, &partial, SOURCE_CLAIM, &limits, 2, false)?,
+        None
+    );
+    assert_eq!(
+        observe_binding_retirement(&connection, &partial, SOURCE_CLAIM, &limits, 2, true)?,
+        Some(BindingSequenceState::Retained)
+    );
+    assert_eq!(
+        seal_binding_sequence(
+            &connection,
+            &partial,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::Retained
     );
     assert_eq!(
         lookup_rpc_identity(&connection, &partial, &limits)?
             .unwrap()
-            .rpc_step,
+            .unfinished_step(),
         Some(1)
     );
     assert!(matches!(
@@ -427,13 +591,33 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
         },
     ] {
         assert!(matches!(
-            seal_binding_sequence(&connection, &mutated, request(1, 2000).id.client, &limits),
+            seal_binding_sequence(
+                &connection,
+                &mutated,
+                SOURCE_CLAIM,
+                request(1, 2000).id.client,
+                &limits
+            ),
             Err(ExecutionError::Refused(CommandFailure::CommandConflict))
         ));
     }
     prune(&connection, original.id.client, 1, 1001)?;
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, false)?,
+        None
+    );
+    assert_eq!(
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, true)?,
+        Some(BindingSequenceState::Expired)
+    );
+    assert_eq!(
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::Expired
     );
     assert!(matches!(
@@ -445,6 +629,354 @@ fn binding_seal_preserves_complete_partial_and_expired_outcomes() -> anyhow::Res
 }
 
 #[test]
+fn binding_reservation_accounts_for_the_outer_receipt_and_client_before_writing(
+) -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    connection.execute_batch("BEGIN")?;
+    let target = binding(1);
+    let maintenance = request(1, 2000).id.client;
+    for (max_retained_receipts, max_client_identities) in [(1, 2), (2, 1)] {
+        let limits = ExecutionLimits {
+            max_retained_receipts,
+            max_client_identities,
+            ..Default::default()
+        };
+        assert!(matches!(
+            reserve_binding_sequence(&connection, &target, [71; 32], maintenance, &limits),
+            Err(ExecutionError::Refused(CommandFailure::Overloaded))
+        ));
+        assert_eq!(client_count(&connection)?, 0);
+        assert_eq!(occupied_slots(&connection)?, 0);
+    }
+    let mut unrelated = request(1, 2000);
+    unrelated.id = CommandId::new(ClientId::new([12; 16])?, 1)?;
+    record(&connection, &target, vec![1])?;
+    record(&connection, &unrelated, vec![2])?;
+    let limits = ExecutionLimits {
+        max_retained_receipts: 4,
+        max_client_identities: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        reserve_binding_sequence(&connection, &binding(2), [71; 32], maintenance, &limits),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+    assert_eq!(occupied_slots(&connection)?, 2);
+    connection.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn armed_binding_seals_resident_rows_at_full_client_receipt_and_page_capacity() -> anyhow::Result<()>
+{
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    connection.execute_batch("CREATE TABLE pressure(payload BLOB)")?;
+    let limits = ExecutionLimits {
+        max_retained_receipts: 2,
+        max_client_identities: 2,
+        ..Default::default()
+    };
+    let target = binding(1);
+    let claim = [71; 32];
+    let maintenance = request(1, 2000).id.client;
+    connection.execute_batch("BEGIN")?;
+    assert!(reserve_binding_sequence(
+        &connection,
+        &target,
+        claim,
+        maintenance,
+        &limits
+    )?);
+    assert!(!reserve_binding_sequence(
+        &connection,
+        &target,
+        claim,
+        maintenance,
+        &limits
+    )?);
+    assert_eq!(client(&connection, target.id.client)?, Some((0, 0)));
+    assert_eq!(retained_count(&connection)?, 1);
+    assert!(lookup_identity(&connection, &target, &limits)?.is_none());
+    assert!(lookup_rpc_identity(&connection, &target, &limits)?.is_none());
+    assert!(observe_binding_retirement(&connection, &target, claim, &limits, 2, true)?.is_none());
+    assert!(matches!(
+        preflight_identity(&connection, &target, &limits, Some(maintenance)),
+        Err(ExecutionError::Uncertain)
+    ));
+    let outer = request(1, 2000);
+    assert!(preflight(&connection, &outer, &limits)?.is_none());
+    record(&connection, &outer, vec![7])?;
+    let changed_claim = [72; 32];
+    assert!(matches!(
+        reserve_binding_sequence(&connection, &target, changed_claim, maintenance, &limits),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
+    assert_eq!(client_count(&connection)?, limits.max_client_identities);
+    let plan = crate::raft::receipt_maintenance::plan(
+        &connection,
+        3000,
+        crate::raft::receipt_maintenance::ReceiptMaintenanceLimits::default(),
+        None,
+    )?;
+    assert_eq!(plan.reclaimed_slots(), 0);
+    connection.execute_batch("COMMIT")?;
+
+    let pages: u64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    connection.pragma_update(None, "max_page_count", pages)?;
+    let pressure = connection
+        .execute("INSERT INTO pressure VALUES(zeroblob(1 << 20))", [])
+        .unwrap_err();
+    assert_eq!(
+        pressure.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    let receipt_pages = |db: &Connection| {
+        db.query_row(
+            "SELECT sum(pgsize) FROM dbstat
+             WHERE name IN ('__sys_raft_receipts','__sys_raft_clients','__sys_raft_receipts_due')",
+            [],
+            |row| row.get::<_, u64>(0),
+        )
+    };
+    let before = receipt_pages(&connection)?;
+    connection.execute_batch("BEGIN")?;
+    assert!(matches!(
+        seal_binding_sequence(&connection, &target, claim, maintenance, &limits),
+        Err(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability
+        ))
+    ));
+    assert!(matches!(
+        settle_binding_reservation(
+            &connection,
+            &target,
+            changed_claim,
+            BindingReservationDecision::Armed,
+            &limits,
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert!(settle_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        BindingReservationDecision::Armed,
+        &limits,
+    )?);
+    assert!(!settle_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        BindingReservationDecision::Armed,
+        &limits,
+    )?);
+    assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+    assert_eq!(
+        observe_binding_retirement(&connection, &target, claim, &limits, 2, true)?,
+        Some(BindingSequenceState::Retained)
+    );
+    assert!(matches!(
+        lookup_identity(&connection, &target, &limits),
+        Err(ExecutionError::Uncertain)
+    ));
+    assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
+    assert_eq!(client_count(&connection)?, limits.max_client_identities);
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(receipt_pages(&connection)?, before);
+    assert_eq!(
+        connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))?,
+        pages
+    );
+    Ok(())
+}
+
+#[test]
+fn prearm_abort_recovers_a_client_slot_and_preserves_an_existing_floor() -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    install(&connection)?;
+    connection.execute_batch("BEGIN")?;
+    let limits = ExecutionLimits::default();
+    let target = binding(1);
+    let claim = [81; 32];
+    let replacement = [82; 32];
+    let maintenance = request(1, 2000).id.client;
+    assert!(reserve_binding_sequence(
+        &connection,
+        &target,
+        claim,
+        maintenance,
+        &limits
+    )?);
+    record(&connection, &request(1, 2000), vec![1])?;
+    assert!(settle_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        BindingReservationDecision::AbortedBeforeArm,
+        &limits,
+    )?);
+    assert!(!settle_binding_reservation(
+        &connection,
+        &target,
+        claim,
+        BindingReservationDecision::AbortedBeforeArm,
+        &limits,
+    )?);
+    assert_eq!(client(&connection, target.id.client)?, None);
+    assert_eq!(occupied_slots(&connection)?, 1);
+    assert!(reserve_binding_sequence(
+        &connection,
+        &target,
+        replacement,
+        maintenance,
+        &limits
+    )?);
+    record(&connection, &request(2, 2000), vec![1])?;
+    assert!(matches!(
+        settle_binding_reservation(
+            &connection,
+            &target,
+            claim,
+            BindingReservationDecision::AbortedBeforeArm,
+            &limits,
+        ),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert!(settle_binding_reservation(
+        &connection,
+        &target,
+        replacement,
+        BindingReservationDecision::Armed,
+        &limits,
+    )?);
+    let second = binding(2);
+    assert!(reserve_binding_sequence(
+        &connection,
+        &second,
+        claim,
+        maintenance,
+        &limits
+    )?);
+    record(&connection, &request(3, 2000), vec![1])?;
+    assert!(settle_binding_reservation(
+        &connection,
+        &second,
+        claim,
+        BindingReservationDecision::AbortedBeforeArm,
+        &limits,
+    )?);
+    assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+    assert_eq!(occupied_slots(&connection)?, 4);
+    assert!(preflight_identity(&connection, &second, &limits, Some(maintenance))?.is_none());
+    connection.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+#[test]
+fn binding_observation_proves_terminal_identity_at_full_capacity() -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    let limits = ExecutionLimits {
+        max_retained_receipts: 1,
+        max_client_identities: 1,
+        ..Default::default()
+    };
+    let original = binding(1);
+    assert_eq!(
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 1, true)?,
+        None
+    );
+    assert!(
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, true).is_err()
+    );
+    install(&connection)?;
+    record(&connection, &original, vec![3])?;
+    assert!(matches!(
+        preflight(&connection, &request(1, 2000), &limits),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert_eq!(
+        observe_binding_retirement(&connection, &original, SOURCE_CLAIM, &limits, 2, false)?,
+        Some(BindingSequenceState::Retained)
+    );
+    assert_eq!(
+        observe_binding_retirement(&connection, &binding(2), SOURCE_CLAIM, &limits, 2, true)?,
+        None
+    );
+    for conflicting in [
+        CommandRequest {
+            request_digest: [99; 32],
+            ..original.clone()
+        },
+        CommandRequest {
+            retry_until_ms: original.retry_until_ms + 1,
+            ..original.clone()
+        },
+        CommandRequest {
+            durability: Durability::S3,
+            ..original.clone()
+        },
+    ] {
+        assert!(matches!(
+            observe_binding_retirement(&connection, &conflicting, SOURCE_CLAIM, &limits, 2, true),
+            Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+        ));
+    }
+    assert_eq!(client_count(&connection)?, 1);
+    assert_eq!(retained_count(&connection)?, 1);
+    Ok(())
+}
+
+#[test]
+fn binding_observation_checks_idle_writer_for_expired_and_unfinished_at_full_capacity(
+) -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    let limits = ExecutionLimits {
+        max_retained_receipts: 2,
+        max_client_identities: 1,
+        ..Default::default()
+    };
+    install(&connection)?;
+    let expired = binding(1);
+    let unfinished = binding(2);
+    record(&connection, &expired, vec![3])?;
+    record_rpc_step(&connection, &unfinished, &limits, 1, 900)?;
+    prune(&connection, expired.id.client, 1, 1001)?;
+    assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
+    assert_eq!(client_count(&connection)?, limits.max_client_identities);
+
+    for (original, state) in [
+        (&expired, BindingSequenceState::Expired),
+        (&unfinished, BindingSequenceState::Retained),
+    ] {
+        assert_eq!(
+            observe_binding_retirement(&connection, original, SOURCE_CLAIM, &limits, 3, false)?,
+            None
+        );
+        assert_eq!(
+            observe_binding_retirement(&connection, original, SOURCE_CLAIM, &limits, 3, true)?,
+            Some(state)
+        );
+    }
+    let mut wrong = unfinished.clone();
+    wrong.request_digest = [41; 32];
+    assert!(matches!(
+        observe_binding_retirement(&connection, &wrong, SOURCE_CLAIM, &limits, 3, true),
+        Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+    ));
+    assert_eq!(
+        observe_binding_retirement(&connection, &binding(3), SOURCE_CLAIM, &limits, 3, true)?,
+        None
+    );
+    assert_eq!(client(&connection, expired.id.client)?, Some((2, 1)));
+    assert_eq!(retained_count(&connection)?, 1);
+    Ok(())
+}
+
+#[test]
 fn binding_seal_reserves_both_receipts_and_rolls_back_with_maintenance() -> anyhow::Result<()> {
     let connection = Connection::open_in_memory()?;
     install(&connection)?;
@@ -452,6 +984,7 @@ fn binding_seal_reserves_both_receipts_and_rolls_back_with_maintenance() -> anyh
     assert!(seal_binding_sequence(
         &connection,
         &original,
+        SOURCE_CLAIM,
         request(1, 2000).id.client,
         &ExecutionLimits::default()
     )
@@ -462,20 +995,38 @@ fn binding_seal_reserves_both_receipts_and_rolls_back_with_maintenance() -> anyh
         ..Default::default()
     };
     assert!(matches!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits),
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        ),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert!(client(&connection, original.id.client)?.is_none());
     limits.max_retained_receipts = 2;
     limits.max_client_identities = 1;
     assert!(matches!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits),
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        ),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert!(client(&connection, original.id.client)?.is_none());
     limits.max_client_identities = 2;
     assert_eq!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits)?,
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        )?,
         BindingSequenceState::SealedUnused
     );
     record(&connection, &request(1, 2000), vec![0])?;
@@ -484,14 +1035,25 @@ fn binding_seal_reserves_both_receipts_and_rolls_back_with_maintenance() -> anyh
     assert!(client(&connection, original.id.client)?.is_none());
     assert_eq!(retained_count(&connection)?, 0);
     let public = request(1, 1000);
-    assert!(
-        seal_binding_sequence(&connection, &public, request(1, 2000).id.client, &limits).is_err()
-    );
+    assert!(seal_binding_sequence(
+        &connection,
+        &public,
+        SOURCE_CLAIM,
+        request(1, 2000).id.client,
+        &limits
+    )
+    .is_err());
     limits.max_client_identities = 1;
     record(&connection, &public, vec![1])?;
     limits.max_retained_receipts = 3;
     assert!(matches!(
-        seal_binding_sequence(&connection, &original, request(1, 2000).id.client, &limits),
+        seal_binding_sequence(
+            &connection,
+            &original,
+            SOURCE_CLAIM,
+            request(1, 2000).id.client,
+            &limits
+        ),
         Err(ExecutionError::Refused(CommandFailure::Overloaded))
     ));
     assert!(client(&connection, original.id.client)?.is_none());
@@ -506,7 +1068,7 @@ fn binding_confirmation_pins_expired_receipts_until_proven_cleanup() -> anyhow::
     crate::storage::raft_bindings::install(&db)?;
     let original = request(1, 1000);
     record(&db, &original, vec![1])?;
-    db.execute("INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at,settlement,settlement_client,settlement_sequence) VALUES(?1,?2,?2,1,?3,?4,X'',5,NULL,NULL,0,?4,?1,?2)",
+    db.execute("INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at,recovery_receipt,recovery_client,recovery_sequence) VALUES(?1,?2,?2,1,?3,?4,X'',5,NULL,NULL,0,?4,?1,?2)",
         params![original.id.client.bytes().as_slice(),1_u64.to_be_bytes().as_slice(),[9_u8;32].as_slice(),b"{}".as_slice()])?;
     assert!(matches!(
         prune(&db, original.id.client, 1, 1001),

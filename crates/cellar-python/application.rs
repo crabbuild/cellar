@@ -72,6 +72,7 @@ pub struct Source {
     /// Registry so that both catalogs hold the same contracts.
     rpc_registrations: Vec<RpcRegistration>,
     shared: std::collections::BTreeMap<String, SharedCell>,
+    raft_primitives: bool,
 }
 
 impl Source {
@@ -91,7 +92,16 @@ impl Source {
             initial_reads: Default::default(),
             rpc_registrations: Vec::new(),
             shared: Default::default(),
+            raft_primitives: false,
         }
+    }
+
+    /// Use shared-group SQL, KV, Queue and cron services in stateless handlers.
+    /// Declare their matching Raft namespaces in the deployment. Shared cell
+    /// declarations already select these services.
+    pub fn raft_primitives(mut self) -> Self {
+        self.raft_primitives = true;
+        self
     }
 
     /// Enable explicit cell filesystem access for an already registered class.
@@ -214,19 +224,19 @@ impl Source {
     }
 
     fn validate_shared(&self) -> Result<()> {
-        if self.shared.is_empty() {
+        if self.shared.is_empty() && !self.raft_primitives {
             return Ok(());
         }
         ensure!(
             self.sandbox_executors.is_empty(),
-            "sandbox execution classes are unavailable with shared-group cells"
+            "sandbox execution classes are unavailable in shared-group mode"
         );
         // In shared mode every class a deployment names must be a Raft cell
         // class, so a Fleet class beside a shared one could never serve.
         for class in &self.classes {
             ensure!(
                 self.shared.contains_key(class),
-                "a source with shared-group cells cannot declare Fleet class {class}"
+                "a source in shared-group mode cannot declare Fleet class {class}"
             );
         }
         for class in self.shared_classes()? {
@@ -411,20 +421,22 @@ impl PythonApplication {
             source: Arc::new(source),
             raft: None,
         });
-        let raft = if proxy.source.shared.is_empty() {
+        let raft = if proxy.source.shared.is_empty() && !proxy.source.raft_primitives {
             None
         } else {
             let cells = proxy.clone();
             let factory: shared::Factory =
                 Arc::new(move |_, identity| Self::cell(cells.clone(), identity, true));
             let handler = proxy.clone();
-            Some(Arc::new(shared::registry(
+            let registry = shared::registry(
                 shared::Backend::Python,
                 proxy.source.shared_classes()?,
                 &proxy.source.rpc_registrations,
                 move |context, invocation| handler.clone().invoke(context, invocation),
                 factory,
-            )?))
+            )?
+            .raft_primitives()?;
+            Some(Arc::new(registry))
         };
         Ok(Self {
             runtime: proxy.runtime.clone(),

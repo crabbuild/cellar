@@ -105,3 +105,12 @@ fn shared_sources_refuse_what_shared_groups_cannot_serve() {
     .validate()
     .unwrap();
 }
+
+#[test]
+fn stateless_raft_opt_in_validates_and_refuses_a_fleet_cell_declaration() {
+    let source = Source::new("x=1", "services.py")
+        .events([EventKind::Fetch, EventKind::Queue, EventKind::Scheduled])
+        .raft_primitives();
+    source.validate().unwrap();
+    assert!(source.cell("Room").validate().is_err());
+}

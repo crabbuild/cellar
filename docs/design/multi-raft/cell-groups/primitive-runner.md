@@ -26,8 +26,8 @@ cell's entry. Nothing produces that today. This document defines the producer:
   and covers every cell in its plan. Those cells share the case and the
   deployment axes: backend, feature, image and namespace mode. They may differ in
   entry, minimum, occupancy and path. The default batch is one entry, minimum and
-  occupancy across all of that entry's public paths: 1,736 executions for the
-  current 4,872 cells.
+  occupancy across all of that entry's public paths. The plan has 2,920
+  executions for 6,056 listed cells, including 1,184 guest executions.
 - **Physical facts.** The runner creates every process slot a scenario needs
   before the test starts. It starts the initial voters, checks their effective
   limits and provisions the deployment. Every process identity therefore exists
@@ -100,7 +100,8 @@ occupancy and path. The deployment hosts two groups for each entry, minimum and
 occupancy in the plan, and all of that entry's paths use those groups.
 
 All cells of one execution pass or fail together, because they cite one libtest
-result. Batching therefore trades isolation for fewer deployments:
+result. Batching therefore trades isolation for fewer deployments. These
+counts cover the original 4,872 cells:
 
 | Cells batched into one execution | Executions | Largest execution |
 | --- | ---: | ---: |
@@ -110,13 +111,23 @@ result. Batching therefore trades isolation for fewer deployments:
 | Every entry of the case, across all minima and occupancies | 88 | 212 cells |
 
 The default stays per entry while families are delivered, so an unfinished
-family cannot fail another family's cells.
+family cannot fail another family's cells. The [language hybrid](language-adapters.md#qualification)
+adds one execution per cell. Planning includes both language features and
+their SDK path. Running those plans requires feature-specific application and
+driver packages with language evidence.
 
 ### Process slots
 
 The plan names every process, so every slot that a scenario uses exists before
 the test starts. The runner starts the initial voters. The driver starts the
 others through the lab handle, which checks their effective limits the same way.
+
+The Docker launcher measures a standby in its own container with the daemon
+gated. The shell joins on SIGTERM after the launcher reads the effective
+cgroup limits. The launcher arms the daemon after confirming a clean exit.
+The standby keeps that container identity and disk for the driver's later
+start. Managed first groups and unmanaged birth records name the three
+initial voters.
 
 | Scenario | Slots | Initial voters |
 | --- | --- | --- |
@@ -271,15 +282,15 @@ count. The plan maps a leader to its process identity.
 
 ## Faults
 
-The driver causes every fault at the point its oracle needs. A lab handle in
-test support, `cell_group_primitive_lab.rs`, loads the plan. It offers `kill`,
-`stop`, `start`, `disconnect`, `connect` and `erase` for slots, and `stop` and
-`start` for the execution's RustFS. Each action:
+The driver causes every fault at the point its oracle needs. The lab handle
+in `cell_group_primitive_lab.rs` checks the execution, role, slot and retained
+disk before it kills, starts, disconnects or reconnects a voter. A reconnect
+restores the slot's original address, and a restart checks the effective
+cgroup limits. The later fault drivers also need these controls:
 
-- names a container from the plan and checks its labels before acting, and
-  refuses anything else;
-- for `erase`, refuses a running slot;
-- for `start`, checks the effective limits, as the runner does.
+- Stop a voter with SIGTERM and verify the joined exit.
+- Erase a stopped voter's disk.
+- Stop and start the execution's RustFS.
 
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
@@ -288,7 +299,7 @@ test support, `cell_group_primitive_lab.rs`, loads the plan. It offers `kill`,
 | `leader-killed` | Move the cell's group leaders to one slot, then `kill` it | Process ID | `kill` with signal 9, then `die` with exit code 137 |
 | `quorum-refused` | `disconnect` or `kill` a second voter. Minority writes and strong reads refuse. | The unavailable process IDs | `disconnect` or `die` of each |
 | `follower-caught-up` | `connect` or `start` it again. Its applied index reaches the commit index. | Process ID | `connect` or `start` |
-| `voter-replaced` | Replace a member with the standby through the public membership API | Both process IDs | `start` of either, in practice the standby |
+| `voter-replaced` | Replace a member with the standby through the public membership API | The removed voter and the standby | `start` of the observed container labelled `io.cellar.primitive.slot-role=standby` |
 | `retained-restart` | `start` the same container on its retained disk | Process ID | `start` |
 | `rustfs-unavailable`, `rustfs-returned` | `stop`, then `start`, the execution's RustFS container | RustFS | `die`, then `start`, of the container labelled `io.cellar.primitive.role=rustfs` |
 | `old-writers-fenced` | Revoke the source generation, remove its containers and probe restarts through the [CG-13 launcher](../../../../tools/multi-raft/group_fence.py) | Every source process ID | `destroy` of each |
@@ -304,8 +315,8 @@ label into `journal.jsonl`. `check-run --journal` refuses a run whose physical
 fault events lack their matching Docker events, each found after those of the
 fault before it. A Docker run must supply its journal. The journal comes from
 the Docker daemon, not from the test, so a test cannot claim a fault that did
-not happen. A later report format can carry the journal, so that the report
-verifier checks it too.
+not happen. The assembled report retains the hashed journal and the independent
+report verifier checks it again.
 
 Fencing uses the CG-13 launcher's ledger and signing key. As in CG-13, both stay
 on the lab host and never enter a container. The launcher is Python, so the
@@ -396,6 +407,14 @@ for review.
 After each execution, the runner stores the exit code, the redacted output and
 the journal. It then runs `check-run`, with the journal, on every cell.
 
+A settled partial commit on shared Raft uses the ledger outcome
+`interrupted`, error code `Interrupted`, and a positive `checkpoints` count.
+The observation must match the predicted count, result and state under the
+original command identity and carry its required Quorum or S3 proof. A partial
+commit does not count as a fully committed operation. The `retry` scenario
+requires the original operation to settle without interruption. Both `retry`
+and `leader` refuse unresolved operations.
+
 - **Failures.** A failed execution keeps its directory, and its attempt never
   satisfies a cell.
 - **Reruns.** A rerun gets a new execution ID.
@@ -407,7 +426,7 @@ the journal. It then runs `check-run`, with the journal, on every cell.
 - the source revision and source input digest;
 - the contract digests;
 - one executable manifest per role and feature;
-- one run per cell, with its command, output, observations and ledger.
+- one run per cell, with its command, output, Docker journal, observations and ledger.
 
 The report's status is `acceptance` only when the inventory is reviewed and every
 cell has a passing run; otherwise it is `failed` or `diagnostic`.
@@ -477,6 +496,41 @@ This slice qualifies only those 48 cells, on the Docker platform. Other
 scenarios, entries and feature modes stay open.
 
 ## Development status
+
+The third increment's Docker slice passed all 16 SQL `retry` executions and
+48 independently checked cells at `8c0b576d3`. It used independent voter
+containers and real RustFS in both namespace modes, image modes, durability
+minima and occupancies. The assembled report has diagnostic status. The
+[handoff checkpoint](handoff.md#runner-verification-checkpoint) records the
+source and evidence location.
+
+The diagnostic `primitive_sql_leader_minority_probe` prepares all three SQL
+paths, places both group leaders on one voter through the public transfer
+API and cuts it and a second voter from the quorum. It checks that the
+remaining voter refuses writes and strong reads, reconnects the follower,
+waits for fresh terms and catch-up, then checks the original state before and
+after the killed voter's retained restart. It emits no acceptance marker.
+
+`primitive_sql_managed_replacement_probe` also measures and qualifies the
+standby, then uses fleet reserve and reconcile operations for each namespace.
+It replaces the reconnected follower. After a fresh quorum read shows the
+standby in the first stable roster, the driver restarts and requalifies the
+killed voter. The fleet needs live closure probes from former seed owners
+before it settles the movement. The probe rechecks both original group
+histories and the SQL state after both moves complete. The overlap needs six
+CPUs and at least 14.5 GiB in the Linux lab. The probe still needs a Docker
+run. Unmanaged membership and full `leader` acceptance remain open.
+
+An unmanaged group's static birth record authorizes the initial physical
+roster. Its learner seed and membership controls are internal. Unmanaged
+replacement needs a public operator authorization for the exact new node,
+member, disk, process and current history and membership revision. It must
+durably resume seeding, catch-up and joint promotion after a lost reply, prove
+the new stable roster to a fresh quorum, and fence later starts by the removed
+voter. The [unmanaged recovery fence](protocols.md#zero-quorum-recovery-and-transition-closure) serves
+whole-group disaster recovery with a fresh history. The leader-loss case
+requires preserving the existing history. Its oracle must also restart a
+different, still-authorized voter on the retained disk.
 
 The second increment delivers the slice in development form:
 

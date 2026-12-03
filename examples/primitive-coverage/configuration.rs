@@ -88,6 +88,9 @@ pub struct Config {
     pub mode: Mode,
     pub image: String,
     pub minimum: String,
+    /// The service class in the second group of this isolated deployment.
+    #[serde(default)]
+    pub binding: Binding,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -99,8 +102,11 @@ pub struct Config {
     /// Set on the one managed voter that serves the fleet operator API.
     #[serde(default)]
     pub admin: Option<Admin>,
+    /// Initial voters appear first, followed by the optional standby.
     pub voters: Vec<Voter>,
 }
+
+pub const INITIAL_VOTERS: usize = 3;
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -109,8 +115,9 @@ impl Config {
         let config: Self = serde_json::from_slice(&bytes)?;
         ensure!(config.format == 1, "unsupported configuration format");
         ensure!(
-            config.voters.len() == 3 && config.slot < 3,
-            "exactly three voter slots required"
+            (INITIAL_VOTERS..=INITIAL_VOTERS + 1).contains(&config.voters.len())
+                && config.slot < config.voters.len(),
+            "three initial voters and at most one standby required"
         );
         config.image_storage()?;
         config.durability()?;
@@ -130,6 +137,14 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let path = std::env::var_os(ENV).with_context(|| format!("set {ENV}"))?;
         Self::load(Path::new(&path))
+    }
+
+    pub fn standby(&self) -> bool {
+        self.slot >= INITIAL_VOTERS
+    }
+
+    pub fn namespaces(&self) -> [Namespace; 2] {
+        [Namespace::Probe, self.binding.namespace()]
     }
 
     pub fn image_storage(&self) -> Result<RaftImageStorage> {
@@ -274,6 +289,23 @@ impl Config {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Binding {
+    #[default]
+    Sql,
+    Kv,
+}
+
+impl Binding {
+    pub fn namespace(self) -> Namespace {
+        match self {
+            Self::Sql => Namespace::Sql,
+            Self::Kv => Namespace::Kv,
+        }
+    }
+}
+
 pub fn id(value: &str) -> Result<[u8; 16]> {
     let mut bytes = [0; 16];
     hex::decode_to_slice(value, &mut bytes).context("16-byte hex identity")?;
@@ -300,15 +332,15 @@ pub fn log_mode(data_dir: &Path) -> LogOpenMode {
 pub enum Namespace {
     Probe,
     Sql,
+    Kv,
 }
 
 impl Namespace {
-    pub const ALL: [Self; 2] = [Self::Probe, Self::Sql];
-
     pub fn id(self) -> Result<NamespaceId> {
         Ok(NamespaceId::new(match self {
             Self::Probe => [2; 16],
-            Self::Sql => [3; 16],
+            // Every execution has its own catalog and selects exactly one service.
+            Self::Sql | Self::Kv => [3; 16],
         })?)
     }
 
@@ -316,6 +348,7 @@ impl Namespace {
         match self {
             Self::Probe => PROBE,
             Self::Sql => cellar::deploy::SQL_CLASS,
+            Self::Kv => cellar::deploy::KV_CLASS,
         }
     }
 
@@ -323,6 +356,7 @@ impl Namespace {
         match self {
             Self::Probe => "probe",
             Self::Sql => "sql",
+            Self::Kv => "kv",
         }
     }
 
@@ -330,7 +364,7 @@ impl Namespace {
     pub fn group(self) -> Result<GroupHistory> {
         let (group, incarnation) = match self {
             Self::Probe => ([5; 16], [4; 16]),
-            Self::Sql => ([6; 16], [7; 16]),
+            Self::Sql | Self::Kv => ([6; 16], [7; 16]),
         };
         Ok(GroupHistory {
             cluster: cluster()?,
@@ -347,9 +381,9 @@ impl Namespace {
             epoch: RouteEpoch::new(1)?,
             creation: ProposalId::new(match self {
                 Self::Probe => [12; 16],
-                Self::Sql => [13; 16],
+                Self::Sql | Self::Kv => [13; 16],
             })?,
-            voters: (0..3)
+            voters: (0..INITIAL_VOTERS)
                 .map(|index| {
                     Ok(InitialMember {
                         node: config.node(index)?,
@@ -363,9 +397,15 @@ impl Namespace {
 }
 
 /// Bounds for two single-group namespaces of at most a few cells each.
-pub fn limits() -> CellGroupNodeLimits {
+pub fn limits(binding: Binding) -> CellGroupNodeLimits {
     CellGroupNodeLimits {
-        payloads: None,
+        payloads: (binding == Binding::Kv).then_some(CellGroupPayloadLimits {
+            // Admission retains copies across sender, commit and archive proof.
+            max_operations: 2,
+            max_retained_bytes: 600 * 1024 * 1024,
+            max_payload_bytes: 64 * 1024 * 1024 + 4096,
+            io_timeout: Duration::from_secs(10),
+        }),
         namespaces: CellGroupHostLimits {
             max_namespaces: 2,
             namespace_bytes: 32 * 1024 * 1024,

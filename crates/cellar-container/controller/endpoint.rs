@@ -9,6 +9,10 @@ use std::sync::Arc;
 pub trait ControllerEndpoint: ExecutionFenceAuthority {
     fn limits(&self) -> ExecutionControllerLimits;
 
+    fn supports_outbound(&self, _protocol: ContainerOutboundProtocol) -> bool {
+        false
+    }
+
     fn execute(
         self: Arc<Self>,
         claim: ExecutionClaim,
@@ -65,11 +69,27 @@ pub trait ControllerEndpoint: ExecutionFenceAuthority {
             Err(cellar::sdk::consensus::CommandFailure::UnsupportedCapability.into())
         })
     }
+
+    /// Exchange data on a claim-bound transport created by a Configure receipt.
+    fn configured_session(
+        self: Arc<Self>,
+        _claim: ExecutionClaim,
+        _opening: [u8; 16],
+        _payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async {
+            Err(cellar::sdk::consensus::CommandFailure::UnsupportedCapability.into())
+        })
+    }
 }
 
 impl ControllerEndpoint for ExecutionController {
     fn limits(&self) -> ExecutionControllerLimits {
         self.options().limits
+    }
+
+    fn supports_outbound(&self, protocol: ContainerOutboundProtocol) -> bool {
+        ExecutionController::supports_outbound(self, protocol)
     }
 
     fn execute(
@@ -132,6 +152,17 @@ impl ControllerEndpoint for ExecutionController {
     ) -> HandlerFuture<Vec<u8>> {
         Box::pin(async move {
             ExecutionController::leased_session(&self, claim, opening, token, payload).await
+        })
+    }
+
+    fn configured_session(
+        self: Arc<Self>,
+        claim: ExecutionClaim,
+        opening: [u8; 16],
+        payload: Vec<u8>,
+    ) -> HandlerFuture<Vec<u8>> {
+        Box::pin(async move {
+            ExecutionController::configured_session(&self, claim, opening, payload).await
         })
     }
 }

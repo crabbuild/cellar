@@ -20,13 +20,17 @@ which acceptance refuses, so a development run is never primitive evidence.
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 
 import primitive_coverage as coverage
@@ -34,12 +38,20 @@ from primitive_docker import Colima, Docker, preflight, stage_image
 from primitive_lab import Development, RunnerError, redact, require, write_json
 
 ROOT = coverage.ROOT
-sys.path.insert(0, str(ROOT / "tools/perf"))
-from raft_run import source_manifest  # noqa: E402
 
 TEST = "native_cell_groups_primitives"
-# Process slots and initial voters per scenario. Every slot exists, with its
-# process identity, before the test starts.
+KV_PUBLIC_PROBE = "primitive_kv_public_binding_probe"
+NODE_STORAGE_PROBE = "primitive_node_storage_probe"
+SQL_MINORITY_PROBE = "primitive_sql_leader_minority_probe"
+SQL_REPLACEMENT_PROBE = "primitive_sql_managed_replacement_probe"
+PROBE_COMPLETION = {
+    KV_PUBLIC_PROBE: "KV public binding probe checked SDK, native and Axum",
+    NODE_STORAGE_PROBE: "Node storage checked writes, independent cells and original results across voters",
+    SQL_MINORITY_PROBE: "SQL probe observed minority refusal on all paths and recovered the original state after catch-up",
+    SQL_REPLACEMENT_PROBE: "managed SQL replacement preserved both groups and their original state",
+}
+# Process slots and initial voters per scenario. A standby has an observed
+# container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3)}
 # The deployment axes every cell of an execution shares, plus the batched
@@ -51,6 +63,39 @@ ROLES = ("application", "cli", "test", "voter")
 def sha_file(path):
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def source_manifest(repository=ROOT, revision="HEAD"):
+    """Hash the committed inputs copied into the primitive Docker image."""
+    command = ["git", "archive", revision, "--", "Cargo.toml", "Cargo.lock", "crates", "vendor",
+               "examples", "tools", "packages/cellar-sdk"]
+    inputs = {}
+    links = {}
+    with subprocess.Popen(command, cwd=repository, stdout=subprocess.PIPE) as archive:
+        with tarfile.open(fileobj=archive.stdout, mode="r|") as files:
+            for entry in files:
+                if entry.isfile():
+                    with files.extractfile(entry) as stream:
+                        inputs[entry.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                elif entry.issym():
+                    links[entry.name] = posixpath.normpath(posixpath.join(posixpath.dirname(entry.name), entry.linkname))
+        require(archive.wait() == 0 and inputs, "Could not read primitive source from Git archive")
+
+    def staged(name):
+        path = Path(name)
+        return (not set(path.parts) & {".git", ".cellar", "node_modules", "__pycache__"}
+                and path.name != ".DS_Store" and path.suffix != ".pyc")
+
+    for name in links:
+        if staged(name):
+            target = links[name]
+            seen = {name}
+            while target in links and target not in seen:
+                seen.add(target)
+                target = links[target]
+            require(target in inputs, f"Could not hash primitive source link {name}")
+            inputs[name] = inputs[target]
+    return {name: digest for name, digest in inputs.items() if staged(name)}
 
 
 def load_inventory(repository=ROOT):
@@ -104,6 +149,49 @@ def execution_id(report, name, private=None):
     ident = f"{name}-{attempt}"
     require(coverage.matches(ident, coverage.ID) and len(ident) <= 64, f"Invalid execution identity {ident}")
     return ident
+
+
+def voter_deployment(execution):
+    """Select the representative service without changing the evidence axes."""
+    deployment = execution["deployment"]
+    if execution["entry"] == "kv-binding":
+        return {**deployment, "binding": "kv"}
+    return deployment
+
+
+def kv_probe(execution):
+    require(execution["entry"] == "kv-binding" and execution["scenario"] == "retry",
+            "The KV public probe needs a KV retry deployment")
+    return {**execution, "case": KV_PUBLIC_PROBE, "diagnostic": True}
+
+
+def node_storage_probe(execution):
+    deployment = execution["deployment"]
+    require(execution["entry"] == coverage.NODE_STORAGE_ENTRY and execution["scenario"] == "retry"
+            and deployment["feature"] == "javascript" and deployment["namespace"] == "unmanaged"
+            and deployment["image"] == "materialized" and deployment["minimum"] == "quorum"
+            and deployment["occupancy"] == 1,
+            "The Node storage probe needs the unmanaged materialized Quorum storage retry deployment")
+    return {**execution, "case": NODE_STORAGE_PROBE, "diagnostic": True}
+
+
+def sql_probe(execution, replace):
+    require(execution["entry"] == "sql-binding" and execution["scenario"] == "leader",
+            "The SQL probe needs a SQL leader deployment")
+    require(not replace or execution["deployment"]["namespace"] == "managed",
+            "The replacement probe needs a managed namespace")
+    case = SQL_REPLACEMENT_PROBE if replace else SQL_MINORITY_PROBE
+    return {**execution, "case": case, "diagnostic": True}
+
+
+def execution_slots(planned):
+    require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
+    slots, initial = SLOTS[planned["scenario"]]
+    if planned.get("diagnostic") and planned["case"] == SQL_MINORITY_PROBE:
+        return initial, initial
+    require(slots == initial or (planned.get("diagnostic") and planned["case"] == SQL_REPLACEMENT_PROBE),
+            f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
+    return slots, initial
 
 
 def stage_binaries(report, voter, cli, test):
@@ -166,6 +254,54 @@ def source_revision(repository=ROOT):
     return revision, dirty
 
 
+def node_storage_from_revision(repository, revision):
+    """Stage only the app and runtime SDK files recorded by the selected commit."""
+    raw = subprocess.check_output(
+        ["git", "archive", revision, "--", *coverage.NODE_STORAGE_FILES.values()], cwd=repository)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        files = {}
+        for name, source in coverage.NODE_STORAGE_FILES.items():
+            member = archive.getmember(source)
+            require(member.isfile() and 0 < member.size <= coverage.MAX_PACKAGE_BYTES,
+                    f"Expected a bounded regular source file at {source}")
+            files[name] = archive.extractfile(member).read()
+    return coverage.pack_node_storage(files)
+
+
+def write_guest_artifact(path, data):
+    """Publish a complete file once and refuse incompatible reuse of the report."""
+    with tempfile.NamedTemporaryFile(dir=path.parent) as pending:
+        pending.write(data)
+        pending.flush()
+        try:
+            os.link(pending.name, path)
+        except FileExistsError:
+            require(not path.is_symlink() and path.read_bytes() == data,
+                    f"The report binds a different guest artifact at {path.name}. Use a new report.")
+
+
+def stage_guest(report, repository=ROOT):
+    """Prepare the Node storage application role for a source-bound physical run."""
+    revision, _ = source_revision(repository)
+    try:
+        package = node_storage_from_revision(repository, revision)
+    except (coverage.CoverageError, KeyError, tarfile.TarError) as error:
+        raise RunnerError(str(error)) from error
+    directory = report / "binaries/javascript"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "application.tar"
+    manifest = {"id": "javascript-node-storage-application", "role": "application", "feature": "javascript",
+                "source_revision": revision,
+                "artifact": {"path": str(target.relative_to(report)), "sha256": coverage.sha(package)}}
+    record = directory / "application.json"
+    encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    if record.exists():
+        require(record.read_bytes() == encoded, "The report binds a different guest manifest. Use a new report.")
+    write_guest_artifact(target, package)
+    write_guest_artifact(record, encoded)
+    return manifest
+
+
 def record_attempt(report, attempt):
     path = report / "attempts.json"
     attempts = json.loads(path.read_text()) if path.exists() else []
@@ -189,14 +325,13 @@ def check_cells(report, directory, contexts, platform):
 
 def run_execution(platform, report, planned, binaries, revision, dirty, timeout):
     """Deploy one planned execution on `platform`, run its exact case and check every cell."""
-    require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
-    slots, initial = SLOTS[planned["scenario"]]
-    require(slots == initial, "The runner starts every slot before the test; standby slots are not delivered")
+    slots, _ = execution_slots(planned)
     ident = platform.ident
+    diagnostic = planned.get("diagnostic", False)
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,
-               "dirty_source": dirty, "evidence": False, "passed": False}
+               "dirty_source": dirty, "evidence": False, "passed": False, "diagnostic": diagnostic}
     directory = report / "executions" / ident
     started = time.monotonic()
     contexts = []
@@ -204,7 +339,12 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
         processes, slot_records, rustfs = platform.deploy(slots, binaries["voter"], ident)
         _, contexts = write_plan(report, ident, planned, platform.name, revision, binaries, processes,
                                  slot_records, rustfs)
-        argv = ["binaries/native/test", planned["case"], "--exact", "--test-threads=1", "--nocapture"]
+        feature = planned["deployment"]["feature"]
+        argv = [f"binaries/{feature}/test", planned["case"]]
+        if planned["case"] == NODE_STORAGE_PROBE:
+            argv.extend(slot["endpoints"]["public"] for slot in slot_records)
+        else:
+            argv.extend(("--exact", "--test-threads=1", "--nocapture"))
         # libtest's status lines and the evidence markers are the command's
         # standard output, which the verifier reads intact. Diagnostics and
         # failures go to standard error, kept beside it.
@@ -221,9 +361,24 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     if getattr(platform, "journal_path", None) is not None and directory.exists():
         shutil.copy2(platform.journal_path, directory / "journal.jsonl")
     if contexts and attempt.get("exit_code") == 0:
-        attempt["checks"] = check_cells(report, directory, contexts, platform.name)
-        attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
-    attempt["evidence"] = attempt["passed"] and platform.name == "docker" and not dirty
+        if diagnostic:
+            try:
+                output = (directory / "output.log").read_text()
+                if planned["case"] == NODE_STORAGE_PROBE:
+                    require(output.splitlines() == [NODE_STORAGE_PROBE], "The Node driver did not complete its exact probe")
+                    require(attempt["voter_exits"] == {slot: 0 for slot in range(slots)},
+                            "The Node probe's voters did not exit cleanly")
+                else:
+                    coverage.exact_test(output, planned["case"], None)
+                require(PROBE_COMPLETION[planned["case"]] in (directory / "stderr.log").read_text().splitlines(),
+                        "The probe did not exercise its deployment")
+                attempt["passed"] = True
+            except (OSError, ValueError, RunnerError) as error:
+                attempt["error"] = str(error)
+        else:
+            attempt["checks"] = check_cells(report, directory, contexts, platform.name)
+            attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
+    attempt["evidence"] = attempt["passed"] and not diagnostic and platform.name == "docker" and not dirty
     if directory.exists():
         write_json(directory / "attempt.json", attempt)
     record_attempt(report, attempt)
@@ -243,18 +398,22 @@ def assemble(report, repository=ROOT):
     otherwise. Development runs are never cited.
     """
     attempts = json.loads((report / "attempts.json").read_text())
-    passing = [attempt for attempt in attempts if attempt["passed"] and attempt["evidence"]]
+    passing = [attempt for attempt in attempts
+               if attempt["passed"] and attempt["evidence"] and not attempt.get("diagnostic")]
     revisions = {attempt["source_revision"] for attempt in passing}
     require(len(revisions) <= 1, "Passing runs come from more than one source revision")
     inventory = load_inventory(repository)
     expected = dict(coverage.cells(inventory))
-    binaries = [{"id": f"native-{role}", "role": role, "source_revision": next(iter(revisions), None),
-                 "feature": "native", "artifact": artifact(report, report / "binaries/native" / role)}
-                for role in ("voter", "cli", "test")]
-    binaries.append({**binaries[0], "id": "native-application", "role": "application"})
+    binaries = []
+    if passing or (report / "binaries/native").is_dir():
+        binaries = [{"id": f"native-{role}", "role": role, "source_revision": next(iter(revisions), None),
+                     "feature": "native", "artifact": artifact(report, report / "binaries/native" / role)}
+                    for role in ("voter", "cli", "test")]
+        binaries.append({**binaries[0], "id": "native-application", "role": "application"})
     runs, cited = [], set()
     for attempt in passing:
         directory = report / "executions" / attempt["execution"]
+        journal = artifact(report, directory / "journal.jsonl")
         for context_path in sorted(attempt["checks"]):
             context = json.loads((report / context_path).read_text())
             if context["cell"] in cited:
@@ -265,9 +424,10 @@ def assemble(report, repository=ROOT):
                          "binaries": {binary["role"]: binary["id"] for binary in binaries},
                          "command": {"argv": attempt["argv"], "exit_code": attempt["exit_code"],
                                      "output": artifact(report, directory / "output.log")},
+                         "journal": journal,
                          "observations": artifact(report, artifacts / "observations.json"),
                          "ledger": artifact(report, artifacts / "ledger.json")})
-    attempted = {cell for attempt in attempts for cell in attempt["cells"]}
+    attempted = {cell for attempt in attempts if not attempt.get("diagnostic") for cell in attempt["cells"]}
     if inventory["status"] == "reviewed" and cited == set(expected):
         status = "acceptance"
     elif attempted - cited:
@@ -276,10 +436,12 @@ def assemble(report, repository=ROOT):
         status = "diagnostic"
     # The source inputs are the image's embedded manifest, which preflight
     # matched to this checkout; a task evidence record carries the same list.
-    inputs = [{"path": path, "sha256": digest} for path, digest in sorted(source_manifest(repository).items())]
+    revision = next(iter(revisions), None)
+    manifest = source_manifest(repository, revision or "HEAD")
+    inputs = [{"path": path, "sha256": digest} for path, digest in sorted(manifest.items())]
     write_json(report / "source-inputs.json", inputs)
     package = repository / coverage.PACKAGE
-    value = {"format": 1, "status": status, "source_revision": next(iter(revisions), None),
+    value = {"format": 1, "status": status, "source_revision": revision,
              "source_inputs_sha256": coverage.source_digest(inputs),
              "contracts": {name: coverage.sha((package / name).read_bytes()) for name in coverage.CONTRACTS},
              "binaries": binaries, "runs": sorted(runs, key=lambda run: run["cell"])}
@@ -298,11 +460,13 @@ def main():
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, interrupted)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("plan", "run", "assemble"))
+    parser.add_argument("command", choices=("plan", "run", "assemble", "stage-guest"))
     parser.add_argument("--entry", action="append", help="limit to these inventory entries")
     parser.add_argument("--scenario", action="append", help="limit to these scenarios")
     parser.add_argument("--namespace", action="append", choices=("managed", "unmanaged", "ordinary"))
     parser.add_argument("--only", action="append", help="run: only these planned execution names")
+    parser.add_argument("--probe", choices=("kv-public-binding", "node-storage", "sql-minority", "sql-managed-replacement"),
+                        help="run: diagnose one selected execution without recording acceptance evidence")
     parser.add_argument("--platform", choices=("docker", "development"), help="run: where the voters run")
     parser.add_argument("--report", type=Path, help="run, assemble: the report root")
     parser.add_argument("--private", type=Path, help="run: private per-execution state, outside the report")
@@ -319,6 +483,12 @@ def main():
     docker.add_argument("--colima-home", type=Path, help="the Colima home that holds the profile")
     args = parser.parse_args()
     try:
+        require(args.probe is None or args.command == "run", "--probe requires run")
+        if args.command == "stage-guest":
+            require(args.report is not None and args.entry == [coverage.NODE_STORAGE_ENTRY],
+                    f"stage-guest needs --report and --entry {coverage.NODE_STORAGE_ENTRY}")
+            print(json.dumps(stage_guest(args.report.resolve()), indent=2))
+            return 0
         if args.command == "assemble":
             require(args.report is not None, "assemble needs --report")
             print(json.dumps(assemble(args.report.resolve()), indent=2))
@@ -338,6 +508,19 @@ def main():
             executions = [execution for execution in executions if execution["name"] in args.only]
             require(len(executions) == len(set(args.only)), "Unknown planned execution name")
         require(executions, "No planned execution selected")
+        if args.probe is not None:
+            require(len(executions) == 1, "--probe requires exactly one execution selected by --only")
+            if args.probe == "kv-public-binding":
+                executions = [kv_probe(executions[0])]
+            elif args.probe == "node-storage":
+                require(args.platform == "docker", "The Node storage probe requires Docker")
+                executions = [node_storage_probe(executions[0])]
+            else:
+                require(args.platform == "docker", "The SQL leader probes require the Docker platform")
+                executions = [sql_probe(executions[0], replace=args.probe == "sql-managed-replacement")]
+        feature = "javascript" if args.probe == "node-storage" else "native"
+        unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {feature})
+        require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
         report.mkdir(parents=True, exist_ok=True)
         revision, dirty = source_revision()
         if args.platform == "docker":
@@ -346,13 +529,23 @@ def main():
             require(not dirty, "The Docker platform runs only a committed, clean source")
             lab = Colima(args.colima_profile, args.colima_home)
             guest = lab.run('printf %s "$HOME"') + f"/cellar-primitive/{report.name}"
-            binaries = stage_image(lab, args.image, report, f"{guest}/report",
-                                   preflight(lab, args.image, revision, source_manifest()))
+            voter_slots = max(execution_slots(planned)[0] for planned in executions)
+            manifest = source_manifest(revision=revision)
+            digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature)
+            package_files, application = None, None
+            if feature == "javascript":
+                guest_manifest = stage_guest(report)
+                require(guest_manifest["source_revision"] == revision, "The staged package comes from another revision")
+                application = guest_manifest["artifact"]["sha256"]
+                data = coverage.Artifacts(report).bytes(guest_manifest["artifact"])
+                package_files = coverage.verify_node_storage(data, manifest)
+            binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
+                                   feature=feature, application=application)
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
-                              planned["deployment"], ident, args.voter_log)
+                              voter_deployment(planned), ident, args.voter_log, package_files=package_files)
         else:
             require(None not in (args.voter, args.cli, args.test),
                     "the development platform needs --voter, --cli and --test")
@@ -361,7 +554,7 @@ def main():
 
             def platform(planned, ident):
                 return Development(private / ident, staged, args.rustfs, planned["deployment"]["namespace"],
-                                   planned["deployment"], args.voter_log)
+                                   voter_deployment(planned), args.voter_log)
         failed = 0
         for planned in executions:
             ident = execution_id(report, planned["name"], private)
@@ -372,7 +565,7 @@ def main():
             print(json.dumps({key: attempt.get(key) for key in ("execution", "passed", "exit_code", "seconds",
                                                                  "restarts", "error")}), flush=True)
         print(json.dumps({"executions": len(executions), "failed": failed, "platform": args.platform,
-                          "evidence": args.platform == "docker" and not dirty}))
+                          "evidence": args.platform == "docker" and not dirty and args.probe is None}))
         return 1 if failed else 0
     except (OSError, ValueError, RunnerError, subprocess.SubprocessError) as error:
         print(f"primitive runner: {error}", file=sys.stderr)

@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! The representative application for CG-17 primitive coverage: an ordinary
-//! compiled daemon that serves the public SQL binding on every public path.
+//! compiled daemon that serves the selected public binding on every public path.
 //!
 //! Usage, with `CELLAR_PRIMITIVE_COVERAGE` naming the runner's configuration:
 //!
@@ -12,14 +12,15 @@
 // The runner's configuration and private files live on the host filesystem.
 #![allow(clippy::disallowed_methods)]
 mod application;
-mod configuration;
 mod ingress;
+mod kv;
 mod managed;
+mod replacement;
 mod sql;
-mod unmanaged;
 
 use anyhow::{Context as _, Result};
 use cellar::sdk::{ExecutionDomain, Host};
+use cellar_primitive_coverage::{configuration, unmanaged};
 use configuration::{Config, Mode, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
@@ -47,8 +48,8 @@ fn main() -> Result<()> {
 /// Create the deployment's namespaces once, before any voter starts.
 fn provision(directory: PathBuf) -> Result<()> {
     let config = Config::from_env()?;
-    let application = application::application(config.token()?.into())?;
-    application.validate_deployment(&application::deployment().primary)?;
+    let application = application::application(config.token()?.into(), config.binding)?;
+    application.validate_deployment(&application::deployment(config.binding).primary)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -76,9 +77,11 @@ fn serve() -> Result<()> {
     let servers = Arc::new(Mutex::new(Vec::new()));
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
-    let host = Host::local(application::deployment()).register(SCRIPT, VERSION, move || {
-        application::application(factory.clone())
-    })?;
+    let binding = config.binding;
+    let host =
+        Host::local(application::deployment(binding)).register(SCRIPT, VERSION, move || {
+            application::application(factory.clone(), binding)
+        })?;
     let prepare = {
         let (config, domain, declarations) = (config.clone(), domain.clone(), declarations.clone());
         move |native| async move {

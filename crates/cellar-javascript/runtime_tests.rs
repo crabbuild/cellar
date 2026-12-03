@@ -62,6 +62,28 @@ fn source(body: &str) -> Source {
 }
 
 #[test]
+fn invocation_capacity_refuses_with_a_typed_error_and_recovers() -> Result<()> {
+    let options = Options {
+        max_invocations: 1,
+        ..Options::default()
+    };
+    crate::JavaScriptRuntime::run(options, source("return null;"), |application| {
+        let runtime = &application.runtime;
+        let invocation = runtime.admit_invocation()?;
+        ensure!(application.bridge_usage().active_invocations == 1);
+        let overload = runtime.admit_invocation().unwrap_err();
+        ensure!(overload.is::<cellar::sdk::ApplicationOverloaded>());
+        drop(invocation);
+        ensure!(application.bridge_usage().active_invocations == 0);
+        drop(runtime.admit_invocation()?);
+        runtime.stop(StopReason::Shutdown);
+        let closed = runtime.admit_invocation().unwrap_err();
+        ensure!(!closed.is::<cellar::sdk::ApplicationOverloaded>());
+        Ok(())
+    })
+}
+
+#[test]
 fn filesystem_replies_preserve_unknown_outcomes_and_prefixes() -> Result<()> {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../cellar/tests/support/filesystem_reply_cases.json"

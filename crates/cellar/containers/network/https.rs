@@ -22,7 +22,8 @@ use std::{
 
 const MAX_IDENTITIES: usize = 64;
 
-pub(super) struct Authority {
+/// Provider-owned ephemeral TLS authority for one interception run.
+pub struct Authority {
     // A weak origin check avoids a host -> container -> authority -> host cycle.
     origin: Box<dyn Fn() -> bool + Send + Sync>,
     issuer: Issuer<'static, KeyPair>,
@@ -34,6 +35,11 @@ pub(super) struct Authority {
 }
 
 impl Authority {
+    /// Public trust material for the application container.
+    pub fn pem(&self) -> &str {
+        &self.pem
+    }
+
     pub async fn new() -> Result<Arc<Self>> {
         crate::asyncrt::try_blocking(|| {
             let now = now()?;

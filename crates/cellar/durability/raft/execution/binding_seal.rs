@@ -1,28 +1,43 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Private sequence retirement. This is not a business-command retry or a proof
-//! that earlier independent transactions did not execute.
+//! Private sequence reservation and retirement for exact dependent commands.
 
 use super::*;
+use crate::raft::cell_groups::cell_image_history_digest;
+use crate::storage::raft_binding_recovery::Pending;
+use cellar_logic::cell_group::CellHistory;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const OPERATION: &str = "__sys_raft_binding_seal";
+pub(crate) const RESERVE: &str = "__sys_raft_binding_reserve";
 const MAX_INPUT: usize = 4096;
 
 pub(crate) fn contract() -> OperationContract {
     OperationContract {
         operation: OPERATION.into(),
         kind: OperationKind::Command,
-        digest: Sha256::digest(b"cellar-binding-sequence-seal-1").into(),
+        digest: Sha256::digest(b"cellar-binding-sequence-seal-exact-claim-1").into(),
     }
 }
 
-/// The owning recovery adapter supplies the immutable original target identity.
-/// Its own maintenance deadline/retry horizon is independent of business expiry.
+pub(crate) fn reservation_contract() -> OperationContract {
+    OperationContract {
+        operation: RESERVE.into(),
+        kind: OperationKind::Command,
+        digest: Sha256::digest(b"cellar-binding-sequence-reservation-1").into(),
+    }
+}
+
+/// The owning binding adapter supplies the immutable original target identity.
+/// Its maintenance deadline and retry horizon are independent of business expiry.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub format: u8,
+    pub target_history: [u8; 32],
+    /// Stable digest of the exact source intent and key. The target
+    /// authenticates its retirement reply against this whole envelope.
+    pub source_claim: [u8; 32],
     pub client: [u8; 16],
     pub sequence: u64,
     pub operation: String,
@@ -32,57 +47,143 @@ pub(crate) struct Request {
     pub retry_until_ms: u64,
 }
 
-pub(crate) fn execute(
+impl Request {
+    pub(crate) fn for_claim(pending: &Pending, target: &CellHistory) -> anyhow::Result<Self> {
+        let body = &pending.body;
+        anyhow::ensure!(
+            body.cluster == target.cluster.bytes()
+                && body.namespace == target.namespace.bytes()
+                && body.cell == target.cell.as_str()
+                && pending.selected.unwrap_or(body.candidate) == target.incarnation.bytes(),
+            CommandFailure::WrongIncarnation
+        );
+        let claim = serde_json::to_vec(&pending.claim_request())?;
+        Ok(Self {
+            format: 1,
+            target_history: cell_image_history_digest(target),
+            source_claim: command_request_digest(&claim),
+            client: body.child_client,
+            sequence: body.child_sequence,
+            operation: body.operation.clone(),
+            contract: body.contract,
+            request_digest: body.request_digest,
+            durability: body.durability,
+            retry_until_ms: body.retry_until_ms,
+        })
+    }
+
+    pub(crate) fn check_target(&self, target: &CellHistory) -> Result<(), CommandFailure> {
+        if self.target_history != cell_image_history_digest(target) {
+            return Err(CommandFailure::WrongIncarnation);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn original(
+        &self,
+        class: &RaftClass,
+        target: &CellHistory,
+    ) -> anyhow::Result<CommandRequest> {
+        self.check_target(target)?;
+        anyhow::ensure!(
+            self.format == 1 && self.client.starts_with(b"RCB1") && self.operation.len() <= 128,
+            CommandFailure::UnsupportedCapability
+        );
+        let contract = OperationContract {
+            operation: self.operation.clone(),
+            kind: OperationKind::Command,
+            digest: self.contract,
+        };
+        if class.event_contract().as_ref() == Some(&contract) {
+            class.validate_command_admission(&contract, CommandAdmission::Event)?;
+        } else {
+            class.validate_operation(&contract)?;
+        }
+        anyhow::ensure!(
+            class.is_cell_rpc(&self.operation),
+            CommandFailure::UnsupportedCapability
+        );
+        Ok(CommandRequest {
+            id: CommandId::new(ClientId::new(self.client)?, self.sequence)?,
+            operation: self.operation.clone(),
+            contract_digest: self.contract,
+            request_digest: self.request_digest,
+            durability: crate::storage::raft_binding_recovery::durability(self.durability)?,
+            retry_until_ms: self.retry_until_ms,
+        })
+    }
+}
+
+fn admitted_original(
     class: &RaftClass,
+    target: &CellHistory,
+    maintenance: CommandId,
+    durability: Durability,
+    input: &[u8],
+) -> anyhow::Result<(CommandRequest, [u8; 32])> {
+    anyhow::ensure!(input.len() <= MAX_INPUT, CommandFailure::Overloaded);
+    let request: Request = serde_json::from_slice(input)?;
+    let original = request.original(class, target)?;
+    anyhow::ensure!(
+        durability >= original.durability,
+        CommandFailure::UnsupportedCapability
+    );
+    anyhow::ensure!(
+        original.id.client != maintenance.client,
+        CommandFailure::CommandConflict
+    );
+    Ok((original, request.source_claim))
+}
+
+/// Stage a reservation under the ordinary system-command transaction. The
+/// controller holds the target turn and proves the current source prepare
+/// before starting this command. Its outer receipt proves the same commit as
+/// the child's reserved slot and client floor.
+pub(crate) fn reserve(
+    class: &RaftClass,
+    target: &CellHistory,
     maintenance: CommandId,
     durability: Durability,
     transaction: &CommandTransaction<'_>,
     input: &[u8],
     limits: ExecutionLimits,
 ) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(input.len() <= MAX_INPUT, CommandFailure::Overloaded);
-    let request: Request = serde_json::from_slice(input)?;
+    let (original, source_claim) =
+        admitted_original(class, target, maintenance, durability, input)?;
     anyhow::ensure!(
-        request.format == 1
-            && request.client.starts_with(b"RCB1")
-            && request.operation.len() <= 128,
-        CommandFailure::UnsupportedCapability
-    );
-    let contract = OperationContract {
-        operation: request.operation.clone(),
-        kind: OperationKind::Command,
-        digest: request.contract,
-    };
-    if class.event_contract().as_ref() == Some(&contract) {
-        class.validate_command_admission(&contract, CommandAdmission::Event)?;
-    } else {
-        class.validate_operation(&contract)?;
-    }
-    anyhow::ensure!(
-        class.is_cell_rpc(&request.operation),
-        CommandFailure::UnsupportedCapability
-    );
-    let minimum = match request.durability {
-        1 => Durability::Quorum,
-        2 => Durability::S3,
-        _ => anyhow::bail!(CommandFailure::CorruptState),
-    };
-    anyhow::ensure!(durability >= minimum, CommandFailure::UnsupportedCapability);
-    let original = CommandRequest {
-        id: CommandId::new(ClientId::new(request.client)?, request.sequence)?,
-        operation: request.operation,
-        contract_digest: request.contract,
-        request_digest: request.request_digest,
-        durability: minimum,
-        retry_until_ms: request.retry_until_ms,
-    };
-    anyhow::ensure!(
-        original.id.client != maintenance.client,
-        CommandFailure::CommandConflict
+        transaction.inputs().now_unix_millis < original.retry_until_ms,
+        CommandFailure::CommandExpired
     );
     let connection = transaction.framework()?;
-    let state =
-        receipts::seal_binding_sequence(&connection, &original, maintenance.client, &limits)?;
+    let installed = receipts::reserve_binding_sequence(
+        &connection,
+        &original,
+        source_claim,
+        maintenance.client,
+        &limits,
+    )?;
+    Ok(vec![u8::from(installed)])
+}
+
+pub(crate) fn execute(
+    class: &RaftClass,
+    target: &CellHistory,
+    maintenance: CommandId,
+    durability: Durability,
+    transaction: &CommandTransaction<'_>,
+    input: &[u8],
+    limits: ExecutionLimits,
+) -> anyhow::Result<Vec<u8>> {
+    let (original, source_claim) =
+        admitted_original(class, target, maintenance, durability, input)?;
+    let connection = transaction.framework()?;
+    let state = receipts::seal_binding_sequence(
+        &connection,
+        &original,
+        source_claim,
+        maintenance.client,
+        &limits,
+    )?;
     // 0: unused sequence consumed without business execution; 1: an exact
     // complete/partial/sealed receipt already consumed it. Neither is a child
     // business result. 2 reports only a replicated expired-through floor.

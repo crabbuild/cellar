@@ -146,6 +146,9 @@ pub struct Endpoints {
     pub observation: String,
     /// The node's peer listener.
     pub peer: String,
+    /// The managed operator listener, on the first initial voter only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<String>,
 }
 
 /// One process slot the runner created before the test started.
@@ -205,15 +208,16 @@ impl Plan {
         validate_shared(&self.source_revision, &self.binaries, &self.processes)?;
         let processes: BTreeSet<_> = self.processes.iter().map(|p| p.id.as_str()).collect();
         let mut slots = BTreeSet::new();
+        let mut assigned = BTreeSet::new();
         for slot in &self.slots {
             ensure!(
-                slots.insert(slot.slot) && processes.contains(slot.process.as_str()),
+                slots.insert(slot.slot) && assigned.insert(slot.process.as_str()),
                 "plan slot {} repeats or names an unlisted process",
                 slot.slot
             );
         }
         ensure!(
-            slots.len() == processes.len(),
+            assigned == processes,
             "every planned process needs exactly one slot"
         );
         ensure!(!self.cells.is_empty(), "primitive plan names no cells");
@@ -259,6 +263,7 @@ pub enum OutcomeKind {
     Observed,
     Refused,
     Unresolved,
+    Interrupted,
 }
 
 /// Outcome, exact result and resulting state of one operation.
@@ -269,10 +274,12 @@ pub struct Outcome {
     pub result_sha256: String,
     pub state_sha256: String,
     pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<u64>,
 }
 
 impl Outcome {
-    /// Hash the exact result and state bytes. `error_code` is only for refusals.
+    /// Hash the exact result and state bytes.
     pub fn new(
         outcome: OutcomeKind,
         result: &[u8],
@@ -284,7 +291,18 @@ impl Outcome {
             result_sha256: sha256(result),
             state_sha256: sha256(state),
             error_code: error_code.map(str::to_owned),
+            checkpoints: None,
         }
+    }
+
+    pub fn interrupted(checkpoints: u64, result: &[u8], state: &[u8]) -> Result<Self> {
+        ensure!(
+            checkpoints != 0,
+            "an interruption requires a committed checkpoint"
+        );
+        let mut outcome = Self::new(OutcomeKind::Interrupted, result, state, Some("Interrupted"));
+        outcome.checkpoints = Some(checkpoints);
+        Ok(outcome)
     }
 }
 

@@ -376,7 +376,13 @@ impl CellEnrollmentInvocation {
     ) -> Result<CellEnrollmentResponse, CellEnrollmentError> {
         let transport = routing.transport;
         self.started = true;
+        tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "controller_entry",
+            creation = ?self.creation, at_ms = self.dispatcher.domain.mono_ms().ok(),
+            deadline_ms = self.session.deadline_ms());
         let mut attempt = self.begin_owned().await.map_err(|e| self.error(e))?;
+        tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "route_observed",
+            creation = ?self.creation, group = ?attempt.route().history,
+            at_ms = self.dispatcher.domain.mono_ms().ok());
         if self.route_remote && self.remote_route.is_none() {
             let member = loop {
                 let selected = Box::pin(super::mutation_route::mutation_peer(
@@ -427,6 +433,8 @@ impl CellEnrollmentInvocation {
                     Err(error) => return Err(self.error(error.into_dispatch())),
                 }
             };
+            tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "member_selected",
+                creation = ?self.creation, ?member, at_ms = self.dispatcher.domain.mono_ms().ok());
             if let Some(member) = member {
                 self.attempt = Some(attempt);
                 let response = self.execute_remote(transport, member).await?;

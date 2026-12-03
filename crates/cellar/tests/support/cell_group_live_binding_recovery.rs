@@ -200,16 +200,10 @@ async fn run_case(
                 value.result == before,
                 "recovery executed or repeated the child business mutation"
             );
-            let replay = source.command(&contract, b"{}".to_vec(), original).await;
             match cut {
-                Cut::Checkpoint => ensure!(
-                    replay
-                        .err()
-                        .context("original parent result must stay unknown")?
-                        .ambiguous
-                ),
+                Cut::Checkpoint => binding_recovery::interrupted(&source, &contract, b"{}".to_vec(), original).await?,
                 Cut::Unused => ensure!(
-                    replay?.result == b"true",
+                    source.command(&contract, b"{}".to_vec(), original).await?.result == b"true",
                     "recovery changed the completed parent receipt"
                 ),
             }

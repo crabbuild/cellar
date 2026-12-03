@@ -377,6 +377,26 @@ pub(crate) async fn connect_in(
     result
 }
 
+pub(crate) async fn attach_relay(
+    service: &TcpService,
+    id: u64,
+    stream: Duplex,
+    hostname: String,
+    secure: bool,
+) -> Result<(), String> {
+    let owner = lifetime_in(service, id)?;
+    owner
+        .run(async {
+            let stream = if secure {
+                handshake(service, stream, hostname).await?
+            } else {
+                stream
+            };
+            publish_in(service, id, &owner, stream)
+        })
+        .await
+}
+
 pub(crate) async fn read_in(
     service: &TcpService,
     id: u64,
