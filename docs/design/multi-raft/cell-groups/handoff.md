@@ -41,7 +41,8 @@ combined fault and load qualification. CG-16 owns the public default switch.
 
 ## Reserved dependent-call dispatch checkpoint
 
-The local follow-up to #281 on main `34b210fbb` connects the
+The [follow-up to #281](https://github.com/crabbuild/cellar/pull/290) on
+main `fe32495d9` connects the
 [reservation protocol](unfinished-invocations.md#increments) to ordinary
 dependent commands. The source proves prepare, reservation-open and arm
 checkpoints. The target obtains a fresh proof of that arm and uses the reserved
@@ -67,6 +68,14 @@ Native integration and the independent process-kill cut at full target
 capacity remain due. First-checkpoint due-index growth, large result pages
 and general invocation expiry still need physical byte-cap coverage.
 Formal CG-17 acceptance remains **0/32**.
+
+The retained-restart fixture twice stopped before the reservation committed.
+Each retained voter image reproduced a 1,295-byte source proof. The
+dispatcher checked that private request against the fixture's 1,024-byte
+application limit before checking the 2,048-byte proof limit. The same
+failure prevented callback entry in the uncapped receipt fixture. The
+dispatcher now selects the private limit for authenticated prepare reads.
+The native rerun still uses the original checkpoint deadline.
 
 ## Current CG-17 handoff through main `f10a22fbf940`
 
