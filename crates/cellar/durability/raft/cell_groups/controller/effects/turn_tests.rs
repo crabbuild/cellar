@@ -394,6 +394,36 @@ fn dequeued_group_returns_on_its_next_observation() -> anyhow::Result<()> {
 }
 
 #[test]
+fn follower_completion_preserves_a_newer_due_publication() -> anyhow::Result<()> {
+    let follower = group(5);
+    let mut manager = Manager::default();
+    let previous = LogIndex::new(7);
+    manager
+        .observe(follower, previous, Some(10))
+        .map_err(observed)?;
+    manager.promote(10);
+    let completed = Completed {
+        group: follower,
+        hint_position: previous,
+        cell: None,
+        invocation_first: false,
+        interval: 100,
+        result: Err(Error::Runtime(RuntimeError::NotLeader)),
+    };
+    assert_eq!(manager.after_completed_turn(&completed), AfterTurn::Dequeue);
+
+    manager
+        .observe(follower, LogIndex::new(8), Some(10))
+        .map_err(observed)?;
+    let next = manager.after_completed_turn(&completed);
+    manager.schedule(follower, None, next, (1_000, Some(100)), 100);
+    assert!(manager.waiting.contains(&(10, follower)));
+    manager.promote(100);
+    assert!(manager.ready.contains(&follower));
+    Ok(())
+}
+
+#[test]
 fn released_callback_slot_skips_the_remaining_interval() {
     let mut manager = Manager {
         next_at: 5_000,
