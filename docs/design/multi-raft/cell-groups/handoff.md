@@ -42,9 +42,10 @@ in their existing plans. Keep the closeout changes together in
    unmanaged Quorum deployments per feature. At `a3f603f2b`, Node passed
    both cuts on independent Docker voters and RustFS at materialized
    Quorum with one cell per group. The CPython and additional profile runs
-   are still due. Reuse the
-   existing runtime lifecycle evidence and track the remaining scenarios in
-   the 1,184-cell inventory.
+   are still due. A Node run of the two-cell extent profiles for both
+   drivers is queued at `800199586`. The hosted CPython admission test
+   passed typed overload, cancellation and fresh admission in the original
+   term. Track the remaining runtime scenarios in the 1,184-cell inventory.
 
 Main #312 adds separate local and forwarded binding-proof admission. Both
 lanes now contribute to the shutdown retained-call count and to the reported

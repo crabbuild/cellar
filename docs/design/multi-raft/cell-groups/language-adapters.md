@@ -841,6 +841,16 @@ refused a write with `ContextExpired/not_committed`. Both committed markers
 survived and a fresh same-cell write and read succeeded. All three voters
 shared one host process.
 
+The opt-in case `python_counter_refuses_overload_and_reuses_shared_capacity`
+in `shared_cells` passed in 13.05 seconds on hosted materialized Quorum
+with the development store. With three admission permits it verified a
+typed refusal before a follower-routed target entered Python, HTTP 503
+when all permits were held, and fresh public admission after cancelling a
+parked invocation. Both committed markers remained readable, the retired
+context refused mutation, and the runtime and bridge joined. Invoke the
+standalone target with
+`--ignored --exact python_counter_refuses_overload_and_reuses_shared_capacity`.
+
 The hosted `javascript-guest-deadline` suite ran the same native ingress
 fault on owned RustFS at materialized Quorum. Bundled V8 and packaged
 Node returned the sanitized HTTP 500 after 5.006 and 5.007 seconds.

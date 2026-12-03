@@ -4,15 +4,30 @@
 counter scenario that the JavaScript counter also serves."""
 
 import asyncio
+import threading
 
-from cellar import Request, Response, SDKError
+from cellar import Overloaded, Request, Response, SDKError
 
 
 _held = None
+_admission_lock = threading.Lock()
+_admission_hold = None
+_admission_visits = 0
+
+
+def snapshot():
+    with _admission_lock:
+        return {"application_held": _admission_hold is not None, "target_visits": _admission_visits}
+
+
+def release_admission():
+    with _admission_lock:
+        loop, event = _admission_hold
+        loop.call_soon_threadsafe(event.set)
 
 
 async def fetch(request, ctx):
-    global _held
+    global _held, _admission_hold
     route = f"{request.method} {request.path}"
     if route == "GET /lifecycle/ready":
         return Response.json(_held is not None and not _held[0].done())
@@ -28,14 +43,33 @@ async def fetch(request, ctx):
         except SDKError as error:
             return Response.json({"code": error.code, "outcome": error.outcome})
         raise AssertionError("retired context accepted a storage mutation")
-    # Every node's ingress forwards to the one named cell.
+    if route == "GET /admission-ready":
+        return Response.json(True)
+    if route == "GET /hold-application":
+        event = asyncio.Event()
+        with _admission_lock:
+            assert _admission_hold is None
+            _admission_hold = (asyncio.get_running_loop(), event)
+        try:
+            await event.wait()
+        finally:
+            with _admission_lock:
+                _admission_hold = None
+        return Response.json(True)
+    if request.path == "/admission-target":
+        target = ctx.namespace("COUNTERS").get_by_name("bob")
+        path = "/admission-attempt" if request.method == "POST" else "/"
+        try:
+            return await target.fetch(Request("http://counter" + path, method=request.method))
+        except Overloaded as error:
+            return Response.json({"code": error.code, "outcome": error.outcome})
     return await ctx.namespace("COUNTERS").get_by_name("alice").fetch(
         Request("http://counter" + request.path, method=request.method))
 
 
 class Counter:
     async def fetch(self, request, ctx):
-        global _held
+        global _held, _admission_visits
         route = f"{request.method} {request.path}"
         if route == "POST /lifecycle/hold":
             assert _held is None
@@ -58,7 +92,10 @@ class Counter:
                 "neighbor": snapshots["lifecycle-neighbor"].value,
                 "forbidden_present": snapshots["lifecycle-forbidden"].present,
             })
-        if route == "POST /increment":
+        if route in ("POST /increment", "POST /admission-attempt"):
+            if route == "POST /admission-attempt":
+                with _admission_lock:
+                    _admission_visits += 1
             # Captured before dispatch, in this command's turn on the leader.
             snapshot = ctx.initial_storage["count"]
             count = (snapshot.value if snapshot.present else 0) + 1

@@ -21,6 +21,8 @@ mod rustfs;
 mod shared_cases;
 #[path = "../../cellar-javascript/tests/support/shared_cluster.rs"]
 mod shared_cluster;
+#[path = "support/shared_deadline.rs"]
+mod shared_deadline;
 #[path = "support/shared_lifecycle.rs"]
 mod shared_lifecycle;
 #[path = "../../cellar-javascript/tests/support/primitive_guest_storage.rs"]
@@ -117,7 +119,7 @@ fn run_lifecycle(application: Arc<PythonApplication>, deadline: bool) -> Result<
             )
             .await?;
             let checked = if deadline {
-                shared_lifecycle::exercise_deadline(&application, &cluster).await
+                shared_deadline::exercise_deadline(&application, &cluster).await
             } else {
                 shared_lifecycle::exercise(&cluster).await
             };
