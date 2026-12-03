@@ -340,7 +340,13 @@ JavaScript and 592 Python cells.
    that host and RustFS passed both materialized and extent-backed Quorum
    configurations. Both S3 configurations returned HTTP 500 on the first
    combined SQL, KV and Queue write. Neither reached the leader transfer.
-   The public path keeps its original deadline.
+   A materialized S3 trace reproduced the first round with the original
+   five-second ingress deadline. SQL returned its child result at 1,547 ms
+   and KV at 3,239 ms. The Queue child submitted at 4,763 ms after its
+   source arm was proved. The fetch deadline expired at 5,000 ms before
+   its receipt was returned. The next Queue-group archive upload resumed
+   after that cutoff. This trace reached target submission, later than
+   the earlier failure before Queue entry.
    A hosted CPython 3.14.6 fixture used generated RPC from a guest caller
    cell to a guest provider in a separate RF3 group. After the target advanced
    to a higher term and accepted a later write, replay returned the original
