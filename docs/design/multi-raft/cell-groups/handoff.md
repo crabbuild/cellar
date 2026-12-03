@@ -670,14 +670,14 @@ materialized Quorum diagnostic after the already queued child-reply and
 binding-capacity cuts. Preserve the exact callback-before-ingress witness and
 check the original and deleted alarms at the same deadline.
 
-The pinned independent Engine port campaign at `3f5f8906b` passed materialized
-Quorum fetch, leased generation and explicit close. Supervised Destroy retained
-the pending delete through an original-owner SIGKILL and a higher-term successor,
-then expired without removing the Engine resource. Leased WebSocket failed its
-close-and-remove oracle. Provider restart failed to fence the original resource,
-invocation relays timed out on a guest control request, and outbound interception
-failed the successor's preservation check. Keep these failures open while the
-serial campaign completes the other image and durability combinations.
+The independent Engine port campaign at `3f5f8906b` sealed 28 reports.
+Fetch, leased generation and explicit close passed across both image
+forms and durability minima. Leased owner-loss cleanup and provider
+restart failed in all four configurations. Supervised Destroy retained
+the original pending intent through SIGKILL and successor election in
+both selected configurations without removing the original resource.
+The first three invocation-relay and outbound cases failed. The
+extent/S3 reports for those two cases were missing when the runner exited.
 In the Destroy run, the successor reached its first failed maintenance
 attempt about 60 seconds after the held voter's refusal. The fixture now uses a
 two-second inspection interval so the successor can retry during the original
