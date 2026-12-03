@@ -41,6 +41,7 @@ DESTROY_RECOVERY_OWNER = 0
 HELD_INVOCATION_MS = 30_000
 OUTBOUND_TIMEOUT_MS = 15_000
 OBSERVE_SECONDS = 90
+OBSERVATION_ERRORS = (RunnerError, OSError, ValueError, KeyError, subprocess.SubprocessError)
 DEPLOYMENT = {"feature": "native", "target": "sql", "image": "materialized",
               "minimum": "quorum", "namespace": "unmanaged", "occupancy": 1}
 
@@ -220,6 +221,18 @@ class PortLab(Docker):
             require(boots == 1, "The controller was unexpectedly reopened more than once")
             time.sleep(0.1)
         raise RunnerError("The reopened controller did not bind its original listener")
+
+    def resource_state(self, resource, timeout):
+        require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
+        meta = self.lab.docker(
+            "inspect", "--format",
+            '{{.Id}} {{.Image}} {{.State.Running}} {{.State.Pid}} {{index .Config.Labels "cellar.execution.owner"}}',
+            resource, timeout=timeout,
+        ).split()
+        require(len(meta) == 5 and meta[:2] == [resource, self.scaffold_image]
+                and meta[2] in ("true", "false") and meta[3].isdecimal()
+                and meta[4] == self.provider_owner, "The Engine resource is not the original owned scaffold")
+        return {"resource": resource, "image": meta[1], "running": meta[2] == "true", "pid": int(meta[3])}
 
     def listener(self, resource):
         require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
@@ -469,6 +482,16 @@ def exercise(lab, processes, record):
     record["destroyed"] = True
 
 
+def record_failure_observation(lab, record, resource, observation):
+    # Sample before teardown for diagnosis only. This may be past the acceptance
+    # deadline and cannot turn a failure into a success.
+    try:
+        engine = lab.resource_state(resource, timeout=5)
+    except OBSERVATION_ERRORS:
+        engine = None
+    record["failure_observation"] = {"resource": resource, **observation, "engine_after_failure": engine}
+
+
 def exercise_destroy_recovery(lab, processes, record):
     controller, voters = start_fixture(lab, processes, record, initialize_listener=False)
     slots = list(range(INITIAL_VOTERS))
@@ -507,17 +530,23 @@ def exercise_destroy_recovery(lab, processes, record):
 
     survivors = [slot for slot in slots if slot != owner]
     deadline = time.monotonic() + OBSERVE_SECONDS
-    successor, after_kill = settled(lab, survivors, previous=previous, deadline=deadline)
-    record["after_kill"] = {"leader": successor, "voters": after_kill}
-    while (remaining := deadline - time.monotonic()) > 0:
-        owned = lab.owned_resources(min(5, remaining))
-        if not owned:
-            require(time.monotonic() <= deadline, "Provider cleanup was first observed after its deadline")
-            break
-        require(owned == [resource], "Provider recovery changed the original Engine resource")
-        time.sleep(0.1)
-    else:
-        raise RunnerError("Autonomous provider recovery did not remove the original Engine resource")
+    observation = {}
+    try:
+        successor, after_kill = settled(lab, survivors, previous=previous, deadline=deadline)
+        record["after_kill"] = {"leader": successor, "voters": after_kill}
+        while (remaining := deadline - time.monotonic()) > 0:
+            owned = lab.owned_resources(min(5, remaining))
+            observation["original_last_listed"] = resource in owned
+            if not owned:
+                require(time.monotonic() <= deadline, "Provider cleanup was first observed after its deadline")
+                break
+            require(owned == [resource], "Provider recovery changed the original Engine resource")
+            time.sleep(0.1)
+        else:
+            raise RunnerError("Autonomous provider recovery did not remove the original Engine resource")
+    except OBSERVATION_ERRORS:
+        record_failure_observation(lab, record, resource, observation)
+        raise
     serving, after_cleanup = settled(lab, survivors, previous=previous, deadline=deadline)
     require(serving == successor
             and after_cleanup[successor]["term"] == after_kill[successor]["term"]
@@ -589,18 +618,21 @@ def wait_frames(lab, leader, socket, frames):
     raise RunnerError(f"The public leased socket did not commit frames {frames}, last opened state {opened}")
 
 
-def await_owner_close(lab, leader, socket, expected_frames, endpoint, expected_relay, deadline):
+def await_owner_close(lab, leader, socket, expected_frames, endpoint, expected_relay, deadline, *, observation):
     closed = gone = None
     while time.monotonic() < deadline:
         left = deadline - time.monotonic()
         if gone is None:
             relay = lab.relay(endpoint["resource"], min(5, left))
             require(relay is None or relay == expected_relay, "Socket-owner loss replaced the provider relay")
+            observation["last_relay"] = relay
             if relay is None:
                 gone = time.monotonic()
+                observation["relay_gone_ms"] = int((gone - deadline + PROVIDER_LEASE_SECONDS) * 1000)
         left = deadline - time.monotonic()
         if closed is None and left > 0:
             state = socket_state(lab, leader, min(5, left), allow_unavailable=True)
+            observation["last_socket_read"] = "unavailable" if state is None else "observed"
             if state is not None:
                 require(state["id"] == socket and state["frames"] == expected_frames,
                         "The leased socket changed while awaiting owner loss")
@@ -608,6 +640,11 @@ def await_owner_close(lab, leader, socket, expected_frames, endpoint, expected_r
                     require(state["closes"] == [{"code": 1006, "reason": "", "was_clean": False}],
                             "Socket-owner loss must commit exactly one abnormal close")
                     closed = time.monotonic()
+                    observation["close_ms"] = int((closed - deadline + PROVIDER_LEASE_SECONDS) * 1000)
+                if state["closes"] == [] or closed is not None:
+                    observation["last_socket_state"] = {
+                        "id": socket, "frames": state["frames"], "closes": state["closes"],
+                    }
         if closed is not None and gone is not None:
             require(max(closed, gone) <= deadline, "Socket or relay loss was observed past the lease")
             return {"state": state, "close_ms": int((closed - deadline + PROVIDER_LEASE_SECONDS) * 1000),
@@ -691,12 +728,18 @@ def exercise_leased(lab, processes, record):
     deadline = time.monotonic() + PROVIDER_LEASE_SECONDS
     record["socket_owner_kill"] = kill_voter(lab, processes, voters, owner, joined[owner]["term"])
     survivors = [slot for slot in slots if slot != owner]
-    final_leader, final = settled(lab, survivors, deadline=deadline)
-    require(group_identity(final[final_leader]) == group_identity(joined[owner])
-            and final[final_leader]["term"] >= joined[owner]["term"],
-            "The socket-owner loss changed the Probe group or regressed its term")
-    record["owner_loss"] = {"voters": final, **await_owner_close(
-        lab, final_leader, socket, frames, endpoint, relay, deadline)}
+    observation = {}
+    try:
+        final_leader, final = settled(lab, survivors, deadline=deadline)
+        require(group_identity(final[final_leader]) == group_identity(joined[owner])
+                and final[final_leader]["term"] >= joined[owner]["term"],
+                "The socket-owner loss changed the Probe group or regressed its term")
+        owner_loss = await_owner_close(
+            lab, final_leader, socket, frames, endpoint, relay, deadline, observation=observation)
+    except OBSERVATION_ERRORS:
+        record_failure_observation(lab, record, resource, observation)
+        raise
+    record["owner_loss"] = {"voters": final, **owner_loss}
     require(socket_state(lab, final_leader, 5) == record["owner_loss"]["state"],
             "The committed close or ordered frame history changed")
     final_endpoint = lab.action(final_leader, "socket-endpoint")

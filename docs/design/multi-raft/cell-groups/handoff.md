@@ -678,6 +678,13 @@ close-and-remove oracle. Provider restart failed to fence the original resource,
 invocation relays timed out on a guest control request, and outbound interception
 failed the successor's preservation check. Keep these failures open while the
 serial campaign completes the other image and durability combinations.
+In the Destroy run, the successor reached its first failed maintenance
+attempt about 60 seconds after the held voter's refusal. The fixture now uses a
+two-second inspection interval so the successor can retry during the original
+90-second observation window. Framework logs identify the fenced stage and
+typed controller failure. Failed port reports preserve whichever close or
+relay observation completed and sample the verified Engine resource before
+teardown. Rerun the failing physical cases with these diagnostics.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target

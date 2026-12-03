@@ -143,7 +143,9 @@ pub(crate) fn fixture(
         supervision.register_fenced(
             backend,
             MaintenancePolicy {
-                inspect_interval_ms: 60_000,
+                // Exercise more than one successor attempt inside the probe's
+                // existing observation window. Slot 0 still refuses all attempts.
+                inspect_interval_ms: 2_000,
                 maximum_lifetime_ms: 86_400_000,
                 attempt_timeout_ms: 15_000,
                 idle_timeout_ms: None,
