@@ -21,9 +21,13 @@ class BindingProbe {
     if (path === "/chunk") {
       return { status: 200, headers: [], body: ctx._encode("chunk") };
     }
-    if (path === "/setup") {
-      await db.query("CREATE TABLE writes (id TEXT PRIMARY KEY)");
-      await db.query("CREATE TABLE deliveries (id TEXT NOT NULL)");
+    if (path === "/setup" || path === "/setup/writes" || path === "/setup/deliveries") {
+      if (path !== "/setup/deliveries") {
+        await db.query("CREATE TABLE writes (id TEXT PRIMARY KEY)");
+      }
+      if (path !== "/setup/writes") {
+        await db.query("CREATE TABLE deliveries (id TEXT NOT NULL)");
+      }
       return json(ctx, { ready: true });
     }
     if (path === "/children") {

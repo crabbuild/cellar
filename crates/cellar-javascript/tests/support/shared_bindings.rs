@@ -41,8 +41,10 @@ pub fn enable_tracing() -> Result<()> {
         .map_err(anyhow::Error::msg)
 }
 
-fn configure(deployment: &mut cellar::fleet::LoadedDeployment) {
-    deployment.crons.push(CRON.into());
+fn configure(deployment: &mut cellar::fleet::LoadedDeployment, run_cron: bool) {
+    if run_cron {
+        deployment.crons.push(CRON.into());
+    }
     let options = &mut deployment.options;
     // The cron namespace is declared by the schedule, separately from cell classes.
     options.do_classes.extend(
@@ -147,13 +149,16 @@ async fn delivery_diagnostics(
     format!("Queue broker peek {queue:?}. DLQ peek {dead:?}")
 }
 
-async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &str) -> Result<()> {
+async fn check_children(client: &reqwest::Client, cluster: &Cluster, voter: usize) -> Result<()> {
     let child = send(client, cluster, voter, reqwest::Method::GET, "/children").await?;
     ensure!(
         child == json!({"buffered": 7, "streamed": "chunk"}),
         "child results: {child}"
     );
+    Ok(())
+}
 
+async fn round(client: &reqwest::Client, cluster: &Cluster, voter: usize, key: &str) -> Result<()> {
     let written = send(
         client,
         cluster,
@@ -304,6 +309,13 @@ async fn run_scenario(
     store: Option<Arc<dyn object_store::ObjectStore>>,
     first_queue_round: bool,
 ) -> Result<()> {
+    let run_cron = !first_queue_round;
+    // Cron is the final service in the full fixture, with its own namespace.
+    let services: &[&str] = if run_cron {
+        &SERVICES
+    } else {
+        &SERVICES[..SERVICES.len() - 1]
+    };
     let cluster = shared_cluster::start_with_bindings(
         application,
         Deployment {
@@ -315,8 +327,8 @@ async fn run_scenario(
             ingress: Ingress::Native,
             store,
         },
-        &SERVICES,
-        configure,
+        services,
+        |deployment| configure(deployment, run_cron),
     )
     .await?;
     let outcome = async {
@@ -325,19 +337,28 @@ async fn run_scenario(
             .no_proxy()
             .timeout(TIMEOUT)
             .build()?;
-        let ready = send(&client, &cluster, leader, reqwest::Method::POST, "/setup").await?;
-        ensure!(ready == json!({"ready": true}), "binding setup: {ready}");
-        round(
-            &client,
-            &cluster,
-            (leader + 1) % cluster.urls.len(),
-            "before",
-        )
-        .await?;
+        let setup_paths: &[&str] = if first_queue_round {
+            &["/setup/writes", "/setup/deliveries"]
+        } else {
+            &["/setup"]
+        };
+        for path in setup_paths {
+            let ready = send(&client, &cluster, leader, reqwest::Method::POST, path).await?;
+            ensure!(
+                ready == json!({"ready": true}),
+                "binding setup {path}: {ready}"
+            );
+        }
+        let follower = (leader + 1) % cluster.urls.len();
+        if !first_queue_round {
+            check_children(&client, &cluster, follower).await?;
+        }
+        round(&client, &cluster, follower, "before").await?;
         if first_queue_round {
             return Ok(());
         }
         let successor = cluster.move_leader().await?;
+        check_children(&client, &cluster, leader).await?;
         round(&client, &cluster, leader, "after").await?;
         let retained = send(
             &client,
