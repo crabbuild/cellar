@@ -591,9 +591,13 @@ JavaScript and 592 Python cells.
    exact original child receipt at Quorum before and after a later write,
    compares the returned row and receipt digest, and requires
    `CommandConflict` for changed command bytes under that child identity.
-   The outer HTTP fault still drops the application reply. The updated
-   witness needs an independent run. Formal SQL retry acceptance also
-   needs a lost response at the framework child boundary.
+   The updated witness passed for packaged Node 24.13.1, bundled V8 and
+   CPython 3.14 on three hosted voters at materialized Quorum with the
+   development store and host `004aacbdc`. The relay dropped the completed
+   public HTTP response in each run. The selected receipt retained its
+   original result after a later write and refused the changed-input
+   read. Independent voters, RustFS and a lost response at the framework
+   child boundary remain due for the updated fixture.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
