@@ -19,6 +19,7 @@ use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq as _;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+
 type Reply = (StatusCode, Json<Value>);
 
 struct Operator {

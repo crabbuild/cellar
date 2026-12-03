@@ -2,12 +2,71 @@
 
 //! A committed child Ack does not make an interrupted parent's result known.
 use super::*;
+use futures_util::future::BoxFuture;
 
 #[derive(Default)]
 pub(super) struct AckCut {
     pub(super) committed: Notify,
     pub(super) receipt: Mutex<Option<String>>,
     pub(super) calls: AtomicUsize,
+}
+
+impl AckCut {
+    pub(super) async fn hold<T: std::fmt::Debug>(
+        &self,
+        parent: BoxFuture<'static, T>,
+    ) -> Result<BoxFuture<'static, T>> {
+        cellar::asyncrt::timeout(TIMEOUT, async {
+            match futures_util::future::select(parent, self.committed.notified().boxed()).await {
+                futures_util::future::Either::Left((result, _)) => {
+                    anyhow::bail!("parent completed before committed Ack cut: {result:?}")
+                }
+                futures_util::future::Either::Right(((), parent)) => Ok(parent),
+            }
+        })
+        .await
+        .context("child Ack within original parent deadline")?
+    }
+}
+
+pub(super) async fn wait_for_settlement(
+    cluster: &ManagedCluster,
+    initial: &[RaftPerformanceSnapshot],
+    retained: bool,
+) -> Result<()> {
+    // No application request or receipt lookup may drive recovery here.
+    cellar::asyncrt::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut settled = false;
+            for (host, before) in cluster.hosts.iter().zip(initial) {
+                let after = host.performance();
+                ensure!(
+                    before.available && after.available && !before.saturated && !after.saturated
+                );
+                if !retained {
+                    ensure!(before.source == after.source, "a live voter restarted");
+                }
+                let count = |snapshot: &RaftPerformanceSnapshot| {
+                    snapshot
+                        .counters
+                        .iter()
+                        .find(|c| c.name == "cell_binding_recovery_settlements")
+                        .map_or(0, |c| c.value)
+                };
+                settled |= if retained {
+                    count(&after) > 0
+                } else {
+                    count(&after) > count(before)
+                };
+            }
+            if settled {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("autonomous Ack obligation settlement without traffic")?
 }
 
 pub(super) async fn qualify(real: bool, minimum: Durability) -> Result<()> {
@@ -30,7 +89,7 @@ pub(super) async fn qualify(real: bool, minimum: Durability) -> Result<()> {
     Ok(())
 }
 
-fn options(sequence: u64, minimum: Durability) -> Result<CommandOptions> {
+pub(super) fn options(sequence: u64, minimum: Durability) -> Result<CommandOptions> {
     let mut options = CommandOptions::new(
         CommandId::new(ClientId::new([228; 16])?, sequence)?,
         u64::try_from(cellar::asyncrt::wall_ms())? + 600_000,
@@ -203,16 +262,7 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
             let call = source
                 .command(&contract, input.clone(), original.clone())
                 .boxed();
-            let call = cellar::asyncrt::timeout(TIMEOUT, async {
-                match futures_util::future::select(call, cut.committed.notified().boxed()).await {
-                    futures_util::future::Either::Left((result, _)) => {
-                        anyhow::bail!("parent completed before committed Ack cut: {result:?}")
-                    }
-                    futures_util::future::Either::Right(((), call)) => Ok(call),
-                }
-            })
-            .await
-            .context("child Ack within original parent deadline")??;
+            let call = cut.hold(call).await?;
             let result = if retained {
                 let (joined, result) = futures_util::future::join(
                     Box::pin(named_service::restart(&mut cluster)),
@@ -236,42 +286,7 @@ async fn run(real: bool, rooted: bool, retained: bool, minimum: Durability) -> R
                 .unwrap()
                 .clone()
                 .context("actual committed Ack receipt")?;
-            // No application request or receipt lookup may drive recovery here.
-            cellar::asyncrt::timeout(Duration::from_secs(60), async {
-                loop {
-                    let mut settled = false;
-                    for (host, before) in cluster.hosts.iter().zip(&initial) {
-                        let after = host.performance();
-                        ensure!(
-                            before.available
-                                && after.available
-                                && !before.saturated
-                                && !after.saturated
-                        );
-                        if !retained {
-                            ensure!(before.source == after.source, "a live voter restarted");
-                        }
-                        let count = |snapshot: &RaftPerformanceSnapshot| {
-                            snapshot
-                                .counters
-                                .iter()
-                                .find(|c| c.name == "cell_binding_recovery_settlements")
-                                .map_or(0, |c| c.value)
-                        };
-                        settled |= if retained {
-                            count(&after) > 0
-                        } else {
-                            count(&after) > count(before)
-                        };
-                    }
-                    if settled {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    cellar::asyncrt::sleep(Duration::from_millis(100)).await;
-                }
-            })
-            .await
-            .context("autonomous Ack obligation settlement without traffic")??;
+            wait_for_settlement(&cluster, &initial, retained).await?;
             let ready = invoke(&cluster, &sink, 2, minimum, "RecoveryReady", json!(null)).await?;
             ensure!(
                 ready.result == b"true",

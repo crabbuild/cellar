@@ -13,7 +13,10 @@ use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 #[path = "cell_group_primitive_queue_clock.rs"]
 mod clock;
@@ -102,6 +105,7 @@ impl Operation {
     }
 
     async fn send(&self, deployment: &Deployment, base: &str) -> Result<Value> {
+        let started = Instant::now();
         let request = match self.path {
             Path::Sdk => deployment
                 .client
@@ -116,18 +120,33 @@ impl Operation {
             }
             Path::Admin => anyhow::bail!("operator path cannot send a Queue binding request"),
         };
+        let request_context = || {
+            let elapsed = started.elapsed().as_millis();
+            let path = self.path.name();
+            let operation = self.name;
+            match self.path {
+                Path::Sdk => format!(
+                    "{path} Queue {operation} at {base} after {elapsed} ms (command {})",
+                    self.identity
+                ),
+                _ => format!("{path} Queue {operation} at {base} after {elapsed} ms"),
+            }
+        };
         let response = request
             .bearer_auth(&deployment.token)
             .json(&self.body)
             .send()
-            .await?;
+            .await
+            .with_context(request_context)?;
         let status = response.status();
-        let value: Value = response.json().await?;
+        let value: Value = response
+            .json()
+            .await
+            .with_context(|| format!("{} returned unreadable HTTP {status}", request_context()))?;
         ensure!(
             status == 200,
-            "{} Queue {}: {status} {value}",
-            self.path.name(),
-            self.name
+            "{} returned HTTP {status} {value}",
+            request_context()
         );
         let result = if self.path == Path::Sdk {
             ensure!(

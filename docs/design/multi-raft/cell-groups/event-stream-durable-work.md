@@ -419,12 +419,25 @@ independent voter cgroup limits or host failure domains.
 
 The broker retention case uses a required consumer and a short configured
 record age. Both original records must remain readable while unacknowledged.
+The fixture transfers the broker while the first lease holds the entire
+prefix. The successor must return the same lease, encoded event and inbox
+effect count for the original fetch ID.
 After the first acknowledgement, its old cursor must return `CursorExpired`
 at the exact new floor, and the earlier continuation must still return the
-second record byte for byte. A retained restart must preserve the pruned
-frontier, both inbox effects and the difference between the superseded and
-latest Ack receipts. This covers logical cursor continuation. An in-flight
-physical reader across image reclamation remains a separate gate.
+second record byte for byte. For the second acknowledgement, the broker must
+prove the original lease receipt at S3 while the parent response is withheld.
+After retained restart, the original parent must settle as `Interrupted`
+without replaying the callback. The same run checks the pruned frontier, both
+inbox effects, and the superseded and latest Ack receipts. Physical voter
+kills, broker reply loss and in-flight readers across image reclamation
+still need dedicated runs.
+
+At `ef6931a71`, the materialized native pilot completed the transfer, lease
+replay, Ack interruption and retained prune checks. Its later subscription
+configuration returned an ambiguous deadline. The fixture now reconciles that
+operation through the catalog status within the existing confirmation window
+and requires the exact resource and operation before accepting the active
+state.
 
 Name-only selectors, operator catalog inventory/retirement proof routing,
 cross-deployment grant changes, movement/wake, sustained capacity and all-voter

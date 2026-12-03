@@ -621,8 +621,14 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
 #### Priorities for PR #276
 
 1. Finish runner increment 4 (cases 2, 22, 26 and 30). Carry the checked
-   48-cell SQL retry campaign forward from `313acc57b` and qualify constrained
-   KV retry and both SQL and KV leader scenarios on the combined source.
+   48-cell SQL retry campaign forward from `313acc57b`. The first constrained
+   SQL leader run at `1eb92fe98` passed SDK, Native and Axum in the managed
+   materialized/Quorum profile at occupancy one across two groups. The
+   independent verifier checked 187 records through reply loss, quorum
+   refusal, standby replacement and retained restart. The first constrained
+   KV retry profile passed all three paths. Finish the KV retry and SQL/KV
+   leader matrices, including retained KV readback, on the
+   [constrained runner](primitive-runner.md#constrained-kv-retry-and-retained-readback).
    Exercise cross-voter bookmarks, write rollback, history-qualified revisions
    and TTL with different voter clocks before and after standby replacement
    and retained restart. The signed KV operator condition protects against
@@ -637,16 +643,18 @@ and tasks CG17-04, CG17-05 and CG17-06 in [tasks.json](tasks.json) own them.
    different group. Compare the original message IDs, lease generations and
    DLQ contents with independent reads before and after receipt expiry.
 3. Close Workflow's external boundary (cases 6, 23, 24, 29 and 30). Scoped
-   native live transfer and retained restart passed in both image modes for
-   pending compensation and callback fencing. Repeat the exact pending step
-   under an independent process kill and RustFS. Check the provider's receipt
-   or generation fence, then exercise the supported deployment transition
+   live transfer and retained restart passed in both image modes for pending
+   compensation and callback fencing, including the host-native run against
+   RustFS at `ef6931a71`. Repeat the exact pending step under an independent
+   process kill. Check the provider's receipt or generation fence, then
+   exercise the supported deployment transition
    with durable work pending and verify that stale executors refuse.
 4. Prove the older recovery cut through public storage (cases 8, 25 and 27).
    The filesystem fixture now overwrites the live value, seeds fresh voters
-   from the older archive and checks file and business bytes. Its runtime
-   result is pending. Pair it with ordinary external KV and Blob reads from
-   the older cut after the newer value has been replaced or deleted. Check
+   from the older archive and checks file and business bytes. The native run
+   at `0dbd70d78` passed both image modes under the two-receipt limit. Repeat
+   on the combined source and with RustFS. Pair it with ordinary external KV
+   and Blob reads from the older cut after replacement or deletion. Check
    missing and corrupt payload refusal, and verify bounded reclamation while
    readers, pending uploads or other archive cuts protect their own references.
 5. Combine EventStream replay and pruning with physical recovery (cases 5,

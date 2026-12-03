@@ -483,7 +483,11 @@ pub(crate) fn directory_mutation(fs: &Filesystem) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn foreign_directory(context: &Context, foreign: &Directory) -> Result<()> {
+pub(crate) fn foreign_directory(
+    context: &Context,
+    foreign: &Directory,
+    errno: Errno,
+) -> Result<()> {
     let fs = context.fs()?;
     fs.mkdir("/at-authority", 0o700)?;
     fs.mkdir("/at-authority/empty", 0o700)?;
@@ -513,7 +517,7 @@ pub(crate) fn foreign_directory(context: &Context, foreign: &Directory) -> Resul
         let empty = format!("{prefix}empty");
         let created = format!("{prefix}created");
         let refuse = |result: cellar::sdk::filesystem::Result<()>, operation: &'static str| {
-            namespace_refusal(result, operation, Errno::ESTALE);
+            namespace_refusal(result, operation, errno);
             assert_eq!(snapshot().unwrap(), before);
         };
         refuse(
@@ -571,7 +575,7 @@ pub(crate) fn foreign_directory(context: &Context, foreign: &Directory) -> Resul
         namespace_refusal(
             result.map_err(|error| error.downcast::<Error>().unwrap()),
             "filesystem.renameat",
-            Errno::ESTALE,
+            errno,
         );
         assert!(storage.get_json("foreign-at-must-rollback")?.is_none());
         assert_eq!(snapshot()?, before);

@@ -4,7 +4,7 @@
 
 use super::*;
 use cellar::sdk::{
-    filesystem::{Directory, Filesystem, Policy},
+    filesystem::{Directory, Errno, Filesystem, Policy},
     Storage,
 };
 use std::{sync::atomic::AtomicI64, time::Instant};
@@ -14,14 +14,7 @@ mod contracts;
 #[path = "cell_group_filesystem_sync_cut.rs"]
 mod sync_cut;
 
-const PHASES: &[&str] = &[
-    "Transactions",
-    "Metadata",
-    "Namespace",
-    "Permissions",
-    "Io",
-    "Capture",
-];
+const PHASES: &[&str] = &["Transactions", "Metadata", "Namespace", "Permissions", "Io"];
 
 struct Clock {
     start: Instant,
@@ -50,6 +43,7 @@ impl Clock {
 
     fn metadata(&self, fs: &Filesystem) -> Result<()> {
         struct Unfreeze<'a>(&'a AtomicI64);
+
         impl Drop for Unfreeze<'_> {
             fn drop(&mut self) {
                 self.0.store(0, Ordering::SeqCst);
@@ -70,9 +64,10 @@ struct Retained {
     directory: Directory,
 }
 
-#[derive(Default)]
 struct Observed {
-    retained: Mutex<Option<Retained>>,
+    retained: Mutex<Option<Arc<Retained>>>,
+    capture_ready: Notify,
+    capture_release: Notify,
     calls: AtomicUsize,
     sync: sync_cut::Signals,
 }
@@ -103,17 +98,33 @@ impl Cell for Conformance {
                 "Io" => contracts::io_and_partial_outcomes(&context, &fs).await?,
                 sync_cut::METHOD => return self.observed.sync.invoke(&context).await,
                 "Capture" => {
-                    let retained = Retained {
+                    let retained = Arc::new(Retained {
                         directory: fs.opendir("/")?,
                         fs,
                         storage: context.storage()?,
+                    });
+                    let snapshot = || -> Result<_> {
+                        Ok((
+                            retained.fs.stat("/")?,
+                            retained.fs.statvfs()?,
+                            retained.directory.telldir()?,
+                        ))
                     };
-                    let mut saved = self.observed.retained.lock().unwrap();
+                    let original = snapshot()?;
+                    {
+                        let mut saved = self.observed.retained.lock().unwrap();
+                        ensure!(
+                            saved.is_none(),
+                            "filesystem capabilities were captured twice"
+                        );
+                        *saved = Some(retained.clone());
+                    }
+                    self.observed.capture_ready.notify_one();
+                    self.observed.capture_release.notified().await;
                     ensure!(
-                        saved.is_none(),
-                        "filesystem capabilities were captured twice"
+                        snapshot()? == original,
+                        "foreign operation changed the owner"
                     );
-                    *saved = Some(retained);
                 }
                 "Foreign" => {
                     let previous = self
@@ -121,11 +132,21 @@ impl Cell for Conformance {
                         .retained
                         .lock()
                         .unwrap()
-                        .take()
+                        .clone()
                         .context("retained filesystem capabilities")?;
                     contracts::preflight_authority(&context, &previous.fs, &previous.storage)
                         .await?;
-                    contracts::foreign_directory(&context, &previous.directory)?;
+                    contracts::foreign_directory(&context, &previous.directory, Errno::ESTALE)?;
+                }
+                "Expired" => {
+                    let previous = self
+                        .observed
+                        .retained
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .context("retired filesystem capabilities")?;
+                    contracts::foreign_directory(&context, &previous.directory, Errno::EBADF)?;
                 }
                 _ => anyhow::bail!("unknown filesystem conformance phase"),
             }
@@ -155,7 +176,7 @@ fn application(clock: Arc<Clock>, observed: Arc<Observed>) -> Result<Arc<Registr
     for (index, method) in PHASES
         .iter()
         .copied()
-        .chain(["Foreign", sync_cut::METHOD])
+        .chain(["Capture", "Foreign", sync_cut::METHOD, "Expired"])
         .enumerate()
     {
         class = class.json_cell_rpc(method, [184 + u8::try_from(index)?; 32])?;
@@ -219,7 +240,13 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
         catalog_fault::Store::default()
     });
     let clock = Arc::new(Clock::new());
-    let observed = Arc::new(Observed::default());
+    let observed = Arc::new(Observed {
+        retained: Mutex::default(),
+        capture_ready: Notify::new(),
+        capture_release: Notify::new(),
+        calls: AtomicUsize::new(0),
+        sync: sync_cut::Signals::new(store.clone()),
+    });
     let app = application(clock.clone(), observed.clone())?;
     let declared = configuration::options("quorum-filesystem-conformance");
     app.validate_configuration(&declared)?;
@@ -297,26 +324,62 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
                 }
             }
             let other = cluster.hosts[leader].cell(second.clone())?;
-            let foreign = other
+            let mut capture = Box::pin(owner.command(
+                &owner.contract("Capture")?,
+                b"null".to_vec(),
+                CommandOptions {
+                    durability: minimum,
+                    ..CommandOptions::new(
+                        CommandId::new(ClientId::new([200; 16])?, PHASES.len() as u64 + 1)?,
+                        horizon,
+                    )
+                },
+            ));
+            let foreign_client = ClientId::new([201; 16])?;
+            let foreign = async {
+                observed.capture_ready.notified().await;
+                other
+                    .command(
+                        &other.contract("Foreign")?,
+                        b"null".to_vec(),
+                        CommandOptions {
+                            durability: minimum,
+                            ..CommandOptions::new(CommandId::new(foreign_client, 1)?, horizon)
+                        },
+                    )
+                    .await
+                    .context("live foreign shared-group filesystem capabilities")
+            };
+            let foreign = tokio::select! {
+                result = &mut capture => anyhow::bail!("filesystem capture ended before the foreign probe: {result:?}"),
+                result = foreign => result,
+            };
+            observed.capture_release.notify_one();
+            let captured = capture.await;
+            let foreign = foreign?;
+            ensure!(serde_json::from_slice::<String>(&foreign.result)? == "Foreign");
+            ensure!(
+                serde_json::from_slice::<String>(
+                    &captured.context("joining filesystem capture")?.result
+                )? == "Capture"
+            );
+            let expired = other
                 .command(
-                    &other.contract("Foreign")?,
+                    &other.contract("Expired")?,
                     b"null".to_vec(),
                     CommandOptions {
                         durability: minimum,
-                        ..CommandOptions::new(
-                            CommandId::new(ClientId::new([201; 16])?, 1)?,
-                            horizon,
-                        )
+                        ..CommandOptions::new(CommandId::new(foreign_client, 2)?, horizon)
                     },
                 )
                 .await
-                .context("foreign shared-group filesystem capabilities")?;
-            ensure!(serde_json::from_slice::<String>(&foreign.result)? == "Foreign");
+                .context("expired shared-group filesystem directory")?;
+            ensure!(serde_json::from_slice::<String>(&expired.result)? == "Expired");
             let (options, original) = persisted.context("missing I/O receipt")?;
             check_state(&cluster, &first, &original).await?;
             let sync = if minimum == Durability::S3 {
                 Some(
-                    sync_cut::lose_response(&cluster, &second, &store, &observed.sync, horizon)
+                    sync_cut::lose_response(&cluster, &second, &observed.sync, horizon)
                         .await
                         .context("filesystem fsync archive proof and response loss")?,
                 )
@@ -337,7 +400,7 @@ async fn run(real: bool, rooted: bool, minimum: Durability) -> Result<()> {
             }
             ensure!(
                 observed.calls.load(Ordering::Acquire)
-                    == PHASES.len() + 1 + usize::from(sync.is_some()),
+                    == PHASES.len() + 3 + usize::from(sync.is_some()),
                 "the filesystem conformance receipt re-executed application code"
             );
             check_state(&cluster, &first, &replay).await

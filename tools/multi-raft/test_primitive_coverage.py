@@ -56,6 +56,60 @@ def leader_events(processes):
             for sequence, (kind, subjects) in enumerate(schedule, 1)]
 
 
+def kv_readback_rows():
+    stream = bytes([165]) * 1048613
+    probes = [
+        ("get", b'{"bytes":1048613,"sha256":"' + coverage.sha(stream).encode() + b'"}'),
+        ("get", b"bytes"), ("get", b"json"), ("get_with_metadata", b"metadata"),
+        ("get_many", b"bulk"), ("get_many_with_metadata", b"bulk with metadata"),
+        ("list", b"continued page"),
+    ]
+    records = []
+    for index, (name, value) in enumerate(probes):
+        outcome = {"outcome": "observed", "result_sha256": coverage.sha(value),
+                   "state_sha256": coverage.sha(value), "error_code": None}
+        row = {"symbol": f"cellar::sdk::kv::Namespace::{name}", "expected": outcome,
+               "observed": outcome, "proof": "none", "duplicate_commits": 0}
+        records.extend(({**row, "identity": f"baseline-read-{index}"},
+                        {**copy.deepcopy(row), "identity": f"retained/read-{index}"}))
+    return records
+
+
+def kv_clock_fixture(path, voters):
+    original, successor, follower = voters
+    key = f"case30/clock/{path}"
+
+    def clock(voter, before, after):
+        return {"kind": "clock-forward" if after > before else "clock-backward",
+                "subjects": [voter], "clock": clock_cut(before, after)}
+
+    events = [
+        clock(original, 0, 120),
+        clock(successor, 0, -120),
+        {"kind": "process-suspended", "subjects": [follower]},
+        {"kind": "clock-leader-changed", "subjects": [original, successor]},
+        {"kind": "process-resumed", "subjects": [follower]},
+        clock(successor, -120, 200),
+        {"kind": "timer-recovered", "subjects": [successor]},
+        *(clock(voter, offset, -2000) for voter, offset in zip(voters, (120, 200, 0))),
+        {"kind": "kv-ttl-absent", "subjects": [key]},
+        {"kind": "kv-ttl-rearmed", "subjects": [key]},
+        *(clock(voter, -2000, 250) for voter in voters),
+        {"kind": "kv-ttl-survived", "subjects": [key]},
+    ]
+    for index, event in enumerate(events, 1):
+        event["sequence"] = index
+    symbol = "cellar::sdk::kv::Namespace::get"
+    records = []
+    for prefix, result, state in (("", b"null", b"null"),
+                                  ("rearmed/", b'{"text":"rearmed"}', b"expired and rearmed state")):
+        outcome = {"outcome": "observed", "result_sha256": coverage.sha(result),
+                   "state_sha256": coverage.sha(state), "error_code": None}
+        records.append({"symbol": symbol, "identity": f"{prefix}{key}/{symbol}",
+                        "expected": outcome, "observed": outcome, "proof": "none", "duplicate_commits": 0})
+    return events, records
+
+
 class CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -207,6 +261,17 @@ class CoverageTests(unittest.TestCase):
                 ordered.append({"kind": "kv-revision-recovered", "subjects": [revision]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
+            if (entry["id"], scenario) == ("kv-binding", "leader"):
+                records.extend(kv_readback_rows())
+                events = observations["events"]
+                events.append({"sequence": len(events) + 1, "kind": "kv-retained-readback",
+                               "subjects": [process_ids[3]]})
+            if (entry["id"], scenario, config["backend"]) == ("kv-binding", "clock", "cell-group-raft"):
+                clock_events, clock_rows = kv_clock_fixture(config["path"], process_ids[:3])
+                observations["groups"][1]["history"] = "kv/range-b/initial"
+                observations["groups"][1]["voters"] = process_ids[:3]
+                observations["events"] = clock_events
+                records.extend(clock_rows)
             ledger = {**header, "records": records,
                       "payloads": [{"expected_sha256": cls.payload["sha256"], "restored": cls.payload}]
                       if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster")
@@ -1110,6 +1175,51 @@ class RunCheckTests(unittest.TestCase):
         events[-1]["subjects"] = [revision]
         record["symbol"] = "cellar::sdk::kv::RevisionCondition"
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
+            check()
+
+    def test_kv_readback_requires_original_reads_and_the_restarted_voter(self):
+        records = kv_readback_rows()
+        events = [{"kind": "retained-restart", "subjects": ["joined"]},
+                  {"kind": "kv-retained-readback", "subjects": ["joined"]}]
+
+        def check():
+            coverage.check_kv_retained_readback({"records": records}, {"events": events},
+                                               {"id": "kv-binding"}, "leader")
+
+        check()
+        events[1]["subjects"] = ["survivor"]
+        with self.assertRaisesRegex(coverage.CoverageError, "retained replacement process"):
+            check()
+        events[1]["subjects"] = ["joined"]
+        stream = records[1]["observed"]
+        stream.update(result_sha256="b" * 64, state_sha256="b" * 64)
+        with self.assertRaisesRegex(coverage.CoverageError, "original values"):
+            check()
+        records[0]["observed"].update(stream)
+        with self.assertRaisesRegex(coverage.CoverageError, "external stream bytes"):
+            check()
+
+    def test_kv_clock_recovery_requires_both_clock_cuts_and_the_newer_value(self):
+        voters = ["original", "successor", "follower"]
+        events, records = kv_clock_fixture("native", voters)
+        groups = [{"history": "kv/group/initial", "voters": voters}]
+
+        def check():
+            coverage.check_kv_clock_recovery(
+                {"records": records}, {"events": events, "groups": groups},
+                {"id": "kv-binding"}, "clock", {"backend": "cell-group-raft", "path": "native"})
+
+        check()
+        removed = events.pop(-2)
+        with self.assertRaisesRegex(coverage.CoverageError, "measured clock changes on all voters"):
+            check()
+        events.insert(-1, removed)
+        events[-1]["subjects"] = ["substituted"]
+        with self.assertRaisesRegex(coverage.CoverageError, "changed the original key"):
+            check()
+        events[-1]["subjects"] = ["case30/clock/native"]
+        records[1]["observed"]["result_sha256"] = coverage.sha(b"null")
+        with self.assertRaisesRegex(coverage.CoverageError, "newer value"):
             check()
 
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
