@@ -96,7 +96,7 @@ const state = await build.reconcile();
 | Discovery | `await ctx.containers.list()` returns names and per-slot capabilities; no remote resource allocation or credential exposure |
 | Names | 1–128 ASCII letters/digits/`-_.`; at most 63 additional slots |
 | Unknown slot | Refuse before provider effects; no default-provider fallback |
-| Durable identity | Provider `binding_name()` must equal the registered slot; E2B/Vercel use their configured journal name |
+| Durable identity | Provider `binding_name()` must equal the registered slot; E2B, Vercel, Cloudflare and Daytona use their configured journal name |
 | Conflicts | Duplicate names, mismatched identities and default/named journal collisions refuse; startup revalidates after later builder overrides |
 | Native engine | Owns the existing default slot; extra slots require providers declaring their own binding identity |
 | Handles | Process/socket/response facades carry the selected slot through later calls; invocation handles expire with their original event |

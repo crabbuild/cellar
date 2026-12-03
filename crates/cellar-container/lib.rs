@@ -7,9 +7,13 @@
 mod bindings;
 mod capabilities;
 mod child_executor;
+pub mod cloudflare;
 pub mod controller;
+pub mod daytona;
 pub mod e2b;
 mod files;
+mod linux_helper;
+mod named_remote;
 mod native;
 mod native_profile;
 mod outbound;

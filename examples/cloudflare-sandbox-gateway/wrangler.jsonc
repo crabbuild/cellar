@@ -1,0 +1,21 @@
+{
+  "name": "cellar-sandbox-gateway",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-02",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "CELLAR_PROFILE": "cellar-python-v1",
+    "CELLAR_INSTANCE_TYPE": "lite",
+    "CELLAR_ALLOW_INTERNET": "false"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "SANDBOXES", "class_name": "SandboxGateway" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SandboxGateway"] }],
+  "containers": [{
+    "class_name": "SandboxGateway",
+    "scheduling_policy": "durable_object",
+    "images": { "base": { "dockerfile": "./Dockerfile" } }
+  }]
+}

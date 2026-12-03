@@ -30,6 +30,8 @@ container engine. Selecting `Native` keeps the same Docker/Podman execution path
 | Existing Workers/Durable Object application APIs | Optional `@cellar/cloudflare` package | Experimental API compatibility above the same provider boundary |
 | A hosted E2B sandbox | Experimental [`e2b::E2b`](e2b.md) provider | Bounded commands/files and durable lifecycle reconciliation; explicit weaker ownership profile |
 | A hosted Vercel sandbox | Experimental [`vercel::Vercel`](vercel.md) provider | Bounded commands/files, durable named-resource identity and pinned sessions; explicit weaker ownership |
+| A hosted Cloudflare Container | Experimental [`cloudflare::Cloudflare`](cloudflare.md) provider | Authenticated Worker gateway, bounded commands/files and durable lifecycle |
+| A hosted Daytona sandbox | Experimental [`daytona::Daytona`](daytona.md) provider | Direct REST/toolbox, bounded commands/files and durable lifecycle |
 | Another hosted sandbox | A dedicated Rust `Provider` implementation | Extend the same boundary; additional providers remain planned |
 
 Like celld, a durable object/cell owns container controls and the node executes
@@ -55,7 +57,7 @@ Selection never falls back to a different provider when a slot is missing.
 For remote resources that outlive requests, enable
 [host-managed cleanup](supervision.md). Native internal work observes the original
 resource and retires it at its configured maximum/idle deadline, independently
-of application alarms. E2B and Vercel supply optional maintenance backends.
+of application alarms. E2B, Vercel, Cloudflare and Daytona supply maintenance backends.
 
 For durable remote resources, all four language facades expose
 [`reconcile()`](bindings.md#reconcile-from-a-later-invocation): recover a matching
@@ -75,7 +77,9 @@ adapter does not move SDK effects onto the Python, Node or V8 runtime thread.
 | Local Cloudflare Workers / Containers / Sandbox APIs | Experimental compatibility slices in a separate package; full application/image conformance remains pending | [Cloudflare facade](../../packages/cellar-cloudflare/README.md) |
 | E2B control API + envd | Experimental bounded execution/files; explicit weaker ownership, local protocol tests; live account qualification pending | [E2B configuration and recovery](e2b.md) |
 | Vercel named sandbox + session API | Experimental bounded execution/files with image-local helper; local protocol/runtime tests; live VM qualification pending | [Vercel configuration and recovery](vercel.md) |
-| Hosted Cloudflare, Daytona and Modal | Planned | [Delivery plan](../../docs/design/sandbox-provider-compatibility.md) |
+| Hosted Cloudflare Containers | Experimental gateway and portable provider | [Cloudflare configuration and recovery](cloudflare.md) |
+| Daytona management and toolbox APIs | Experimental bounded execution/files | [Daytona configuration and recovery](daytona.md) |
+| Modal | Planned | [Delivery plan](../../docs/design/sandbox-provider-compatibility.md) |
 | Dynamic Worker isolates, PTY and snapshots | Planned features; the current operation set does not implement them | [Implementation ledger](../../docs/design/sandbox-provider-progress.md) |
 
 **Tested Sandbox baseline:** 0.12.9 SDK + matching image; unchanged exec, file,
