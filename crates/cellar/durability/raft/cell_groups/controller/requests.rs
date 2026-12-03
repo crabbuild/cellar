@@ -13,12 +13,14 @@ pub(super) enum Request {
     Reclamation(Box<source_reclaim::Request>),
     Provision(Box<provision::Request>),
     Command(Box<commands::Request>),
+    BindingSettlement(Box<binding_settlement::Request>),
     Query(Box<queries::Request>),
     Enrollment(Box<enrollments::Request>),
 }
 
 pub(super) enum Completed {
     Command(Box<commands::Completed>),
+    BindingSettlement(Box<binding_settlement::Unresolved>),
     Enrollment(Box<enrollments::Completed>),
     Query,
 }
@@ -27,6 +29,7 @@ impl Completed {
     pub fn group(&self) -> Option<cellar_logic::cell_group::GroupHistory> {
         match self {
             Self::Command(done) => done.invocation.as_ref().and_then(|i| i.unresolved_group()),
+            Self::BindingSettlement(done) => Some(done.group),
             Self::Enrollment(done) => done.invocation.unresolved_group(),
             Self::Query => None,
         }
@@ -57,6 +60,7 @@ impl Completed {
                     CellGroupControllerError::Enrollment,
                 ))
             }
+            Self::BindingSettlement(done) => Some(done.failure.clone()),
             _ => None,
         }
     }
@@ -83,6 +87,7 @@ pub(super) async fn drive(
         Request::Command(request) => Completed::Command(Box::new(
             commands::drive(*request, runtime, sql, shared, progress, transport).await,
         )),
+        Request::BindingSettlement(request) => request.drive(runtime, sql, &shared, progress).await,
         Request::Enrollment(request) => Completed::Enrollment(Box::new(
             enrollments::drive(*request, runtime, sql, shared, progress, transport).await,
         )),

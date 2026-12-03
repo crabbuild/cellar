@@ -3,7 +3,7 @@
 //! Registered and verification SQL capture shares the native RPC image owner.
 
 use super::*;
-use crate::raft::execution::CellStageCapture;
+use crate::raft::execution::{BindingSettlementCapture, CellStageCapture};
 
 impl Cells {
     pub(super) fn capture_stage(
@@ -44,6 +44,26 @@ impl Cells {
                         mode.allows_new(),
                         admission,
                     )
+                }
+            }
+            Callback::BindingSettlement(settlement) => {
+                match executor.capture_binding_settlement(attempt, settlement) {
+                    Ok(BindingSettlementCapture::Captured(input)) => {
+                        Ok(CellStageCapture::Captured(input))
+                    }
+                    Ok(BindingSettlementCapture::Observed(proof)) => {
+                        let closed = executor.close();
+                        drop(lease);
+                        let success = closed.is_ok();
+                        let result = closed.map(|()| {
+                            CellSqlOutcome::Queried(CellSqlQueryResult::binding_settlement(
+                                *proof, bytes,
+                            ))
+                        });
+                        let _ = reply.send(result);
+                        return success;
+                    }
+                    Err(error) => Err(error),
                 }
             }
         };

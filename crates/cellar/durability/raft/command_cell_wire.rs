@@ -4,6 +4,7 @@
 use super::*;
 use crate::application::consensus::CommandAdmission;
 use crate::raft::cell_groups::{CellCommandRequest, CellCommandResponse};
+use crate::raft::execution::binding_seal::PrepareSource;
 use crate::raft::leader_advice::{LeaderAdvice, MutationDisposition};
 use crate::storage::CommandInputs;
 use cellar_logic::{
@@ -13,6 +14,7 @@ use cellar_logic::{
 
 pub(in crate::raft) struct CellCommandCall {
     pub request: CellCommandRequest,
+    pub binding_arm: Option<PrepareSource>,
     pub inputs: CommandInputs,
     pub timeout_ms: u64,
     pub route_epoch: u64,
@@ -122,11 +124,11 @@ pub(in crate::raft) struct CellCommandValue {
 
 impl CellCommandCall {
     pub fn encode(&self, limit: usize) -> Result<Vec<u8>, TransportError> {
-        self.encode_kind(limit, b"CLGCCQ01")
+        self.encode_kind(limit, b"CLGCCQ01", false)
     }
 
     pub fn encode_event(&self, limit: usize) -> Result<Vec<u8>, TransportError> {
-        self.encode_kind(limit, b"CLGCEQ01")
+        self.encode_kind(limit, b"CLGCEQ01", false)
     }
 
     pub fn encode_admitted(
@@ -137,13 +139,18 @@ impl CellCommandCall {
         match admission {
             CommandAdmission::Public => self.encode(limit),
             CommandAdmission::Event => self.encode_event(limit),
-            CommandAdmission::Binding => self.encode_kind(limit, b"CLGCBA01"),
-            CommandAdmission::BindingEvent => self.encode_kind(limit, b"CLGCBE01"),
+            CommandAdmission::Binding => self.encode_kind(limit, b"CLGCBA01", true),
+            CommandAdmission::BindingEvent => self.encode_kind(limit, b"CLGCBE01", true),
             CommandAdmission::System => Err(TransportError::Protocol),
         }
     }
 
-    fn encode_kind(&self, limit: usize, magic: &[u8; 8]) -> Result<Vec<u8>, TransportError> {
+    fn encode_kind(
+        &self,
+        limit: usize,
+        magic: &[u8; 8],
+        binding: bool,
+    ) -> Result<Vec<u8>, TransportError> {
         let r = &self.request;
         if self.route_epoch == 0 || self.birth_digest == [0; 32] {
             return Err(TransportError::Identity);
@@ -168,6 +175,17 @@ impl CellCommandCall {
         body.extend_from_slice(&self.inputs.now_unix_millis.to_be_bytes());
         body.extend_from_slice(&self.inputs.random);
         body.extend_from_slice(&self.timeout_ms.to_be_bytes());
+        if binding != self.binding_arm.is_some() {
+            return Err(TransportError::Protocol);
+        }
+        if let Some(arm) = &self.binding_arm {
+            let source = serde_json::to_vec(arm).map_err(|_| TransportError::Protocol)?;
+            if source.len() > MAX_BINDING_ARM_BYTES {
+                return Err(TransportError::Limit);
+            }
+            body.extend_from_slice(&(source.len() as u16).to_be_bytes());
+            body.extend_from_slice(&source);
+        }
         let length = u32::try_from(r.input.len()).map_err(|_| TransportError::Limit)?;
         if body
             .len()
@@ -183,11 +201,11 @@ impl CellCommandCall {
     }
 
     pub fn decode(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
-        Self::decode_kind(bytes, limit, b"CLGCCQ01")
+        Self::decode_kind(bytes, limit, b"CLGCCQ01", false)
     }
 
     pub fn decode_event(bytes: &[u8], limit: usize) -> Result<Self, TransportError> {
-        Self::decode_kind(bytes, limit, b"CLGCEQ01")
+        Self::decode_kind(bytes, limit, b"CLGCEQ01", false)
     }
 
     pub fn decode_admitted(
@@ -198,13 +216,18 @@ impl CellCommandCall {
         match admission {
             CommandAdmission::Public => Self::decode(bytes, limit),
             CommandAdmission::Event => Self::decode_event(bytes, limit),
-            CommandAdmission::Binding => Self::decode_kind(bytes, limit, b"CLGCBA01"),
-            CommandAdmission::BindingEvent => Self::decode_kind(bytes, limit, b"CLGCBE01"),
+            CommandAdmission::Binding => Self::decode_kind(bytes, limit, b"CLGCBA01", true),
+            CommandAdmission::BindingEvent => Self::decode_kind(bytes, limit, b"CLGCBE01", true),
             CommandAdmission::System => Err(TransportError::Protocol),
         }
     }
 
-    fn decode_kind(bytes: &[u8], limit: usize, magic: &[u8; 8]) -> Result<Self, TransportError> {
+    fn decode_kind(
+        bytes: &[u8],
+        limit: usize,
+        magic: &[u8; 8],
+        binding: bool,
+    ) -> Result<Self, TransportError> {
         if bytes.len() > limit {
             return Err(TransportError::Limit);
         }
@@ -237,6 +260,15 @@ impl CellCommandCall {
         if !(1..=3_600_000).contains(&timeout_ms) {
             return Err(TransportError::Protocol);
         }
+        let binding_arm = if binding {
+            let length = u16::from_be_bytes(body.array()?) as usize;
+            if length > MAX_BINDING_ARM_BYTES {
+                return Err(TransportError::Limit);
+            }
+            Some(serde_json::from_slice(body.take(length)?).map_err(|_| TransportError::Protocol)?)
+        } else {
+            None
+        };
         let length = u32::from_be_bytes(body.array()?) as usize;
         let input = body.take(length)?.to_vec();
         if !body.0.is_empty() {
@@ -250,6 +282,7 @@ impl CellCommandCall {
                 durability,
                 retry_until_ms,
             },
+            binding_arm,
             inputs,
             timeout_ms,
             route_epoch,
@@ -257,6 +290,8 @@ impl CellCommandCall {
         })
     }
 }
+
+const MAX_BINDING_ARM_BYTES: usize = 4096;
 
 pub(super) fn command_id(body: &mut Reader<'_>) -> Result<CommandId, TransportError> {
     let client = ClientId::new(body.array()?).map_err(|_| TransportError::Identity)?;

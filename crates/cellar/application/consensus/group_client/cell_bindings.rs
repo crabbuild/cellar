@@ -415,6 +415,7 @@ impl Host for BindingHost {
         input: Vec<u8>,
         options: CommandOptions,
         admission: super::super::CommandAdmission,
+        arm: binding_seal::PrepareSource,
     ) -> HandlerFuture<CommandReceipt> {
         let prepared = require_framework_dispatch()
             .and_then(|()| self.owner())
@@ -425,9 +426,14 @@ impl Host for BindingHost {
                     CommandAdmission::Event => CommandAdmission::BindingEvent,
                     _ => anyhow::bail!(super::super::CommandFailure::UnsupportedCapability),
                 };
-                Ok(owner
-                    .cell(history)?
-                    .command_direct_admitted(&contract, input, options, admission))
+                Ok(owner.cell(history)?.command_retaining_admitted(
+                    &contract,
+                    input,
+                    options,
+                    None,
+                    admission,
+                    Some(arm),
+                ))
             });
         Box::pin(async move { prepared?.await.map_err(anyhow::Error::from) })
     }

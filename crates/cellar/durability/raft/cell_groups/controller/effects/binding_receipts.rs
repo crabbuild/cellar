@@ -8,6 +8,9 @@ use crate::raft::cell_groups::{
     CellReceiptRequest, CellRoutingLimits, CellSqlOptions,
 };
 use crate::raft::completion::RuntimeError;
+use crate::raft::execution::binding_seal::{
+    self, ExpectedSourceDecision, PrepareRead, PrepareSource,
+};
 use crate::raft::host_sql::cell_groups::ReadRetention;
 use crate::storage::raft_binding_recovery::{
     self as recovery, ClaimOutcome, Confirmation, Pending, ReceiptReference, RecoveryReceipt,
@@ -15,7 +18,7 @@ use crate::storage::raft_binding_recovery::{
 };
 use cellar_logic::{
     cell_group::{CellHistory, GroupRoute},
-    consensus::{ClientId, CommandFailure, CommandId, Durability},
+    consensus::{ClientId, CommandId, Durability},
 };
 use std::{sync::Arc, time::Duration};
 
@@ -97,7 +100,7 @@ pub(super) async fn resume(
         ),
         RecoveryReceipt::Settlement(reference) => (
             reference,
-            recovery::SETTLE,
+            reference.outcome.settlement_operation(),
             serde_json::to_vec(&Settlement {
                 key: pending.key.clone(),
                 digest: pending.digest,
@@ -240,7 +243,7 @@ pub(super) async fn retire_claim(
             read,
             (
                 pending.claim_request(),
-                SourceDecision::Claimed(proven_claim),
+                SourceDecision::Claimed(proven_claim.clone()),
             ),
             minimum,
             ReadRetention::new(metadata.clone()),
@@ -255,25 +258,69 @@ pub(super) async fn retire_claim(
     // Release the source response credit before a same-group target uses it.
     drop(selected);
     authority.check().map_err(turn::Error::Runtime)?;
+    let remaining = || -> Result<Duration, turn::Error> {
+        let remaining = deadline
+            .checked_sub(turn::clock(shared)?)
+            .filter(|ms| *ms != 0)
+            .ok_or(turn::Error::Runtime(RuntimeError::DeadlineExceeded))?;
+        Ok(Duration::from_millis(remaining))
+    };
     let candidate_lost = match outcome {
         ClaimOutcome::BeforeDispatch => false,
-        ClaimOutcome::AbortReservation => {
-            // This receipt still owns a possibly installed target reservation.
-            // An ordinary retirement would consume the unarmed sequence.
-            return Err(turn::Error::Effect(CommandFailure::Unavailable));
+        ClaimOutcome::AbortReservation | ClaimOutcome::RetireReservation => {
+            let target = pending.target_history().map_err(turn::effect)?;
+            let mut request = PrepareRead::from_pending(&pending).map_err(turn::effect)?;
+            let retired_arm = outcome == ClaimOutcome::RetireReservation;
+            request.expected = if retired_arm {
+                ExpectedSourceDecision::Retiring {
+                    arm: pending
+                        .reservation_arm
+                        .ok_or(turn::Error::Invalid("binding retirement arm"))?,
+                    claim: proven_claim.clone(),
+                }
+            } else {
+                ExpectedSourceDecision::Aborted(proven_claim.clone())
+            };
+            let source = Box::new(PrepareSource::new(
+                cell,
+                route.schema_digest,
+                proven_claim.durability,
+                request,
+            ));
+            let operation = if retired_arm {
+                binding_seal::TargetOperation::RetireReservation(source)
+            } else {
+                binding_seal::TargetOperation::Abort(source)
+            };
+            let kind = operation.kind();
+            let operation_digest = operation.proof_digest().map_err(turn::effect)?;
+            let host = registration
+                .dispatcher
+                .bindings
+                .get()
+                .ok_or(turn::Error::Invalid("binding settlement host"))?;
+            let proved = host
+                .binding_target(target.clone(), pending.body.schema, operation, remaining()?)
+                .await
+                .map_err(turn::Error::BindingRetirement)?;
+            if proved.kind != kind
+                || proved.operation_digest != operation_digest
+                || proved.observation.version.history != target
+                || proved.durability
+                    < recovery::durability(pending.body.durability).map_err(turn::effect)?
+            {
+                return Err(turn::Error::Invalid("binding settlement proof"));
+            }
+            false
         }
         ClaimOutcome::Gone => return Err(turn::Error::Invalid("binding claim removed the intent")),
         ClaimOutcome::RetireChild => {
-            let remaining = deadline
-                .checked_sub(turn::clock(shared)?)
-                .filter(|ms| *ms != 0)
-                .ok_or(turn::Error::Runtime(RuntimeError::DeadlineExceeded))?;
             let host = registration
                 .dispatcher
                 .bindings
                 .get()
                 .ok_or(turn::Error::Invalid("binding recovery host"))?;
-            host.retire(pending.clone(), Duration::from_millis(remaining))
+            host.retire(pending.clone(), remaining()?)
                 .await
                 .map_err(turn::Error::BindingRetirement)?
         }
@@ -314,7 +361,7 @@ pub(super) async fn retire_claim(
         turn::request(
             registration,
             next,
-            recovery::SETTLE,
+            outcome.settlement_operation(),
             input,
             minimum,
             retry_until,

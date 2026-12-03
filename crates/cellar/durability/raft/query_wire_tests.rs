@@ -752,6 +752,7 @@ fn shared_command_result_tolerates_bounded_issuer_clock_lead() {
 
 fn command_call() -> command::CellCommandCall {
     command::CellCommandCall {
+        binding_arm: None,
         request: crate::raft::cell_groups::CellCommandRequest {
             id: CommandId::new(ClientId::new([71; 16]).unwrap(), 3).unwrap(),
             contract: OperationContract {
@@ -827,10 +828,26 @@ fn private_event_commands_bind_purpose_and_refuse_public_command_bodies() {
 #[test]
 fn binding_commands_authenticate_distinct_peer_purposes_and_bodies() {
     use crate::application::consensus::CommandAdmission;
+    use crate::raft::execution::binding_seal::ExpectedSourceDecision;
     let mut call = command_call();
     let mut client = [71; 16];
     client[..4].copy_from_slice(b"RCB1");
     call.request.id = CommandId::new(ClientId::new(client).unwrap(), 3).unwrap();
+    assert!(call
+        .encode_admitted(4096, CommandAdmission::Binding)
+        .is_err());
+    let mut source = binding_source_call(&cell_observation().version.history).source;
+    source.request.expected = ExpectedSourceDecision::Armed([82; 32]);
+    source.request.target.client = client;
+    source.request.target.sequence = 3;
+    source.request.target.contract = call.request.contract.digest;
+    source.request.target.request_digest =
+        crate::application::consensus::command_request_digest(&call.request.input);
+    source.request.target.durability = 1;
+    source.request.target.retry_until_ms = call.request.retry_until_ms;
+    call.binding_arm = Some(source);
+    assert!(call.encode(4096).is_err());
+    assert!(call.encode_event(4096).is_err());
     let auth = PeerAuth::new([17; 32], "node-1").unwrap();
     let options = TransportOptions::default();
     let kinds = [
@@ -846,6 +863,10 @@ fn binding_commands_authenticate_distinct_peer_purposes_and_bodies() {
         let body = call.encode_admitted(4096, admission).unwrap();
         let decoded = command::CellCommandCall::decode_admitted(&body, 4096, admission).unwrap();
         assert_eq!(decoded.request.id, call.request.id);
+        assert!(matches!(
+            decoded.binding_arm.as_ref().unwrap().request.expected,
+            ExpectedSourceDecision::Armed(arm) if arm == [82; 32]
+        ));
         assert_eq!(decoded.timeout_ms, call.timeout_ms);
         assert_eq!(decoded.encode_admitted(4096, admission).unwrap(), body);
         let request = RequestHead::new(binding_route, 4, &body);
@@ -1740,14 +1761,11 @@ fn shared_name_lookup_purpose_is_read_only_and_authenticated() {
     }
 }
 
-#[test]
-fn binding_reservation_uses_its_own_bounded_authenticated_request() {
+fn binding_source_call(history: &CellHistory) -> binding::SourceCall {
     use crate::raft::execution::binding_seal::{
-        ExpectedSourceDecision, PrepareRead, PrepareSource, Request, TargetOperation, TargetRead,
+        ExpectedSourceDecision, PrepareRead, PrepareSource, Request,
     };
-    use crate::storage::raft_binding_recovery::{ClaimOutcome, ReceiptReference};
 
-    let history = cell_observation().version.history;
     let mut client = [19; 16];
     client[..4].copy_from_slice(b"RCB1");
     let parent = [19_u8; 16];
@@ -1758,7 +1776,7 @@ fn binding_reservation_uses_its_own_bounded_authenticated_request() {
         "digest": intent_digest,
     }))
     .unwrap();
-    let call = binding::ReservationCall {
+    binding::SourceCall {
         source: PrepareSource {
             cluster: history.cluster.bytes(),
             namespace: history.namespace.bytes(),
@@ -1771,7 +1789,7 @@ fn binding_reservation_uses_its_own_bounded_authenticated_request() {
                 intent,
                 target: Request {
                     format: 1,
-                    target_history: crate::raft::cell_groups::cell_image_history_digest(&history),
+                    target_history: crate::raft::cell_groups::cell_image_history_digest(history),
                     source_claim: [24; 32],
                     client,
                     sequence: 1,
@@ -1788,11 +1806,22 @@ fn binding_reservation_uses_its_own_bounded_authenticated_request() {
         timeout_ms: 500,
         route_epoch: 3,
         birth_digest: [84; 32],
+    }
+}
+
+#[test]
+fn binding_reservation_uses_its_own_bounded_authenticated_request() {
+    use crate::raft::execution::binding_seal::{
+        ExpectedSourceDecision, TargetOperation, TargetRead,
     };
-    let bytes = call.encode(8192).unwrap();
-    assert!(binding::ReservationCall::decode(&bytes, bytes.len() - 1).is_err());
+    use crate::storage::raft_binding_recovery::{ClaimOutcome, ReceiptReference};
+
+    let history = cell_observation().version.history;
+    let call = binding_source_call(&history);
+    let bytes = call.encode(8192, TargetRead::Reservation).unwrap();
+    assert!(binding::SourceCall::decode(&bytes, bytes.len() - 1, TargetRead::Reservation).is_err());
     assert!(binding::Call::decode(&bytes, 8192).is_err());
-    let decoded = binding::ReservationCall::decode(&bytes, 8192).unwrap();
+    let decoded = binding::SourceCall::decode(&bytes, 8192, TargetRead::Reservation).unwrap();
     assert!(decoded.source.request.target == call.source.request.target);
     assert_eq!(decoded.source.request.deadline_unix_ms, 5000);
     let mut aborted = decoded;
@@ -1804,15 +1833,17 @@ fn binding_reservation_uses_its_own_bounded_authenticated_request() {
         candidate_lost: false,
         outcome: ClaimOutcome::AbortReservation,
     });
-    assert!(aborted.encode(8192).is_err());
+    assert!(aborted.encode(8192, TargetRead::Reservation).is_err());
     let mut invalid_reserve = bytes[..8].to_vec();
     invalid_reserve.extend(serde_json::to_vec(&aborted).unwrap());
-    assert!(binding::ReservationCall::decode(&invalid_reserve, 8192).is_err());
+    assert!(binding::SourceCall::decode(&invalid_reserve, 8192, TargetRead::Reservation).is_err());
     let mut routed = binding::TargetCall::decode(&bytes, 8192, TargetRead::Reservation).unwrap();
     assert!(matches!(&routed.operation, TargetOperation::Reserve(_)));
     assert_eq!(routed.encode(8192).unwrap(), bytes);
     routed.timeout_ms = 250;
-    let retry = binding::ReservationCall::decode(&routed.encode(8192).unwrap(), 8192).unwrap();
+    let retry =
+        binding::SourceCall::decode(&routed.encode(8192).unwrap(), 8192, TargetRead::Reservation)
+            .unwrap();
     assert_eq!(retry.timeout_ms, 250);
     assert_eq!(
         serde_json::to_vec(&retry.source).unwrap(),
@@ -1891,6 +1922,290 @@ fn binding_reservation_uses_its_own_bounded_authenticated_request() {
             Err(TransportError::Authentication)
         ));
     }
+}
+
+#[test]
+fn binding_abort_requires_its_purpose_and_exact_pre_arm_claim() {
+    use crate::raft::execution::binding_seal::{
+        ExpectedSourceDecision, TargetOperation, TargetRead,
+    };
+    use crate::storage::raft_binding_recovery::{ClaimOutcome, ReceiptReference};
+
+    let observation = cell_observation();
+    let history = &observation.version.history;
+    let mut call = binding_source_call(history);
+    call.source.request.deadline_unix_ms = 1;
+    call.source.request.target.retry_until_ms = 2;
+    assert!(call.encode(8192, TargetRead::Abort).is_err());
+    let claim = ReceiptReference {
+        client: [32; 16],
+        sequence: 2,
+        retry_until_ms: 60_000,
+        durability: 2,
+        candidate_lost: false,
+        outcome: ClaimOutcome::AbortReservation,
+    };
+    call.source.request.expected = ExpectedSourceDecision::Aborted(claim.clone());
+    let bytes = call.encode(8192, TargetRead::Abort).unwrap();
+    let routed = binding::TargetCall::decode(&bytes, 8192, TargetRead::Abort).unwrap();
+    assert_eq!(routed.timeout_ms, 500);
+    assert_eq!(routed.encode(8192).unwrap(), bytes);
+    assert!(binding::TargetCall::decode(&bytes, bytes.len() - 1, TargetRead::Abort).is_err());
+    assert!(binding::TargetCall::decode(&bytes, 8192, TargetRead::Retirement).is_err());
+    assert!(binding::TargetCall::decode(&bytes, 8192, TargetRead::Reservation).is_err());
+    let mut wrong_claim = claim.clone();
+    wrong_claim.outcome = ClaimOutcome::RetireChild;
+    let mut candidate_lost = claim.clone();
+    candidate_lost.candidate_lost = true;
+    for invalid in [wrong_claim, candidate_lost] {
+        call.source.request.expected = ExpectedSourceDecision::Aborted(invalid);
+        assert!(call.encode(8192, TargetRead::Abort).is_err());
+        let mut malformed = bytes[..8].to_vec();
+        malformed.extend(serde_json::to_vec(&call).unwrap());
+        assert!(binding::TargetCall::decode(&malformed, 8192, TargetRead::Abort).is_err());
+    }
+
+    let route = route().for_binding_abort().unwrap();
+    assert!(route.is_binding_abort() && route.requires_command_grant());
+    let auth = PeerAuth::new([17; 32], "node-1").unwrap();
+    let options = TransportOptions::default();
+    let request = RequestHead::new(route, 4, &bytes);
+    let head = request_head(&auth, &[3; 32], &request, &bytes, &options).unwrap();
+    assert!(read_request(&head, &auth, &[3; 32], &options).is_ok());
+    for purpose in [
+        "Query",
+        "BindingRetirement",
+        "BindingReservation",
+        "BindingPrepare",
+    ] {
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["route"]["purpose"] = serde_json::json!(purpose);
+        let changed = FrameHead {
+            prefix: head.prefix,
+            header: serde_json::to_vec(&value).unwrap(),
+            tag: head.tag,
+            payload_len: head.payload_len,
+        };
+        assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
+    }
+
+    let keys = keys();
+    let token = keys.issue_cell(&observation, [9; 32], 1000).unwrap();
+    let operation = routed.operation;
+    assert!(matches!(&operation, TargetOperation::Abort(_)));
+    let reply =
+        binding::encode_observation(&token, Durability::S3, &[3], &operation, 8192).unwrap();
+    let decode = |bytes: &[u8], operation: &TargetOperation| {
+        binding::decode_reply(
+            bytes,
+            operation,
+            (
+                history,
+                [9; 32],
+                &keys,
+                1000,
+                8192,
+                MemberId::new(2).unwrap(),
+            ),
+        )
+    };
+    let verified = decode(&reply, &operation).unwrap();
+    assert!(verified.kind == TargetRead::Abort);
+    assert_eq!(verified.observation, observation);
+    assert_eq!(verified.operation_digest, operation.proof_digest().unwrap());
+    assert_eq!(verified.durability, Durability::S3);
+    for state in [0, 1, 2] {
+        assert!(
+            binding::encode_observation(&token, Durability::S3, &[state], &operation, 8192)
+                .is_err()
+        );
+        let mut wrong_outcome = reply.clone();
+        wrong_outcome[8 + 32 + 1] = state;
+        assert!(matches!(
+            decode(&wrong_outcome, &operation),
+            Err(TransportError::Protocol)
+        ));
+    }
+    let weaker =
+        binding::encode_observation(&token, Durability::Quorum, &[3], &operation, 8192).unwrap();
+    assert!(matches!(
+        decode(&weaker, &operation),
+        Err(TransportError::Authentication)
+    ));
+    let mut changed_claim = claim;
+    changed_claim.sequence += 1;
+    call.source.request.expected = ExpectedSourceDecision::Aborted(changed_claim);
+    let changed = TargetOperation::Abort(Box::new(call.source.clone()));
+    assert!(matches!(
+        decode(&reply, &changed),
+        Err(TransportError::Authentication)
+    ));
+    let reserve = TargetOperation::Reserve(Box::new(call.source));
+    assert!(matches!(
+        decode(&reply, &reserve),
+        Err(TransportError::Authentication)
+    ));
+    let error = binding::encode_reply(&Err(CommandFailure::Unavailable), &operation, 8192).unwrap();
+    assert!(matches!(
+        decode(&error, &operation),
+        Err(TransportError::Command(CommandFailure::Unavailable))
+    ));
+}
+
+#[test]
+fn armed_reservation_retirement_requires_exact_arm_and_settlement_outcome() {
+    use crate::raft::execution::binding_seal::{
+        ExpectedSourceDecision, TargetOperation, TargetRead,
+    };
+    use crate::raft::receipts::BindingSettlementOutcome;
+    use crate::storage::raft_binding_recovery::{ClaimOutcome, ReceiptReference};
+
+    let observation = cell_observation();
+    let history = &observation.version.history;
+    let mut call = binding_source_call(history);
+    call.source.request.deadline_unix_ms = 1;
+    call.source.request.target.retry_until_ms = 2;
+    let arm = [31; 32];
+    let claim = ReceiptReference {
+        client: [32; 16],
+        sequence: 2,
+        retry_until_ms: 60_000,
+        durability: 2,
+        candidate_lost: false,
+        outcome: ClaimOutcome::RetireReservation,
+    };
+    let kind = TargetRead::RetireReservation;
+    let retiring = |arm, claim| ExpectedSourceDecision::Retiring { arm, claim };
+    call.source.request.expected = retiring(arm, claim.clone());
+    let bytes = call.encode(8192, kind).unwrap();
+    let decoded = binding::TargetCall::decode(&bytes, 8192, kind).unwrap();
+    assert!(matches!(
+        &decoded.operation,
+        TargetOperation::RetireReservation(_)
+    ));
+    assert_eq!(decoded.timeout_ms, 500);
+    assert_eq!(decoded.encode(8192).unwrap(), bytes);
+    assert!(binding::TargetCall::decode(&bytes, bytes.len() - 1, kind).is_err());
+    for other in [
+        TargetRead::Retirement,
+        TargetRead::Reservation,
+        TargetRead::Abort,
+    ] {
+        assert!(binding::TargetCall::decode(&bytes, 8192, other).is_err());
+    }
+    let mut wrong_claim = claim.clone();
+    wrong_claim.outcome = ClaimOutcome::AbortReservation;
+    for wrong in [
+        ExpectedSourceDecision::Armed(arm),
+        retiring([0; 32], claim.clone()),
+        retiring(arm, wrong_claim),
+    ] {
+        call.source.request.expected = wrong;
+        assert!(call.encode(8192, kind).is_err());
+        let mut malformed = bytes[..8].to_vec();
+        malformed.extend(serde_json::to_vec(&call).unwrap());
+        assert!(binding::TargetCall::decode(&malformed, 8192, kind).is_err());
+    }
+
+    let route = route().for_binding_retire_reservation().unwrap();
+    assert!(route.is_binding_retire_reservation() && route.requires_command_grant());
+    let auth = PeerAuth::new([17; 32], "node-1").unwrap();
+    let options = TransportOptions::default();
+    let request = RequestHead::new(route, 4, &bytes);
+    let head = request_head(&auth, &[3; 32], &request, &bytes, &options).unwrap();
+    assert!(read_request(&head, &auth, &[3; 32], &options).is_ok());
+    for purpose in [
+        "Query",
+        "BindingRetirement",
+        "BindingReservation",
+        "BindingAbort",
+    ] {
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["route"]["purpose"] = serde_json::json!(purpose);
+        let changed = FrameHead {
+            prefix: head.prefix,
+            header: serde_json::to_vec(&value).unwrap(),
+            tag: head.tag,
+            payload_len: head.payload_len,
+        };
+        assert!(read_request(&changed, &auth, &[3; 32], &options).is_err());
+    }
+
+    let keys = keys();
+    let token = keys.issue_cell(&observation, [9; 32], 1000).unwrap();
+    let operation = decoded.operation;
+    let served_by = MemberId::new(2).unwrap();
+    let decode = |bytes: &[u8], operation: &TargetOperation| {
+        binding::decode_reply(
+            bytes,
+            operation,
+            (history, [9; 32], &keys, 1000, 8192, served_by),
+        )
+    };
+    for outcome in [
+        BindingSettlementOutcome::Sealed,
+        BindingSettlementOutcome::OriginalReceipt,
+        BindingSettlementOutcome::Expired,
+    ] {
+        let reply =
+            binding::encode_observation(&token, Durability::S3, &[outcome as u8], &operation, 8192)
+                .unwrap();
+        let verified = decode(&reply, &operation).unwrap();
+        assert!(verified.kind == kind);
+        assert_eq!(verified.observation, observation);
+        assert_eq!(verified.operation_digest, operation.proof_digest().unwrap());
+
+        let mut wrong_outcome = reply.clone();
+        wrong_outcome[8 + 32 + 1] = BindingSettlementOutcome::AbortedBeforeArm as u8;
+        assert!(matches!(
+            decode(&wrong_outcome, &operation),
+            Err(TransportError::Protocol)
+        ));
+        let mut different_claim = claim.clone();
+        different_claim.sequence += 1;
+        for expected in [
+            retiring([30; 32], claim.clone()),
+            retiring(arm, different_claim),
+        ] {
+            call.source.request.expected = expected;
+            let changed = TargetOperation::RetireReservation(Box::new(call.source.clone()));
+            assert!(matches!(
+                decode(&reply, &changed),
+                Err(TransportError::Authentication)
+            ));
+        }
+    }
+
+    let failure =
+        binding::encode_reply(&Err(CommandFailure::Unavailable), &operation, 8192).unwrap();
+    assert!(matches!(
+        decode(&failure, &operation),
+        Err(TransportError::Command(CommandFailure::Unavailable))
+    ));
+    let id = CommandId::new(crate::raft::effects::system_client(history).unwrap(), 1).unwrap();
+    let mut command_reply = b"CLGCCS01".to_vec();
+    command_reply.extend_from_slice(&[0, 0, 0, durability_code(Durability::S3)]);
+    command::put_command_id(&mut command_reply, id);
+    command_reply.extend_from_slice(&60_000_u64.to_be_bytes());
+    string(&mut command_reply, token.as_str()).unwrap();
+    command_reply.extend_from_slice(&1_u32.to_be_bytes());
+    command_reply.push(BindingSettlementOutcome::Sealed as u8);
+    assert!(command::decode_reply(
+        &command_reply,
+        (id, history, Durability::S3),
+        [9; 32],
+        &keys,
+        1000,
+        8192,
+        served_by
+    )
+    .unwrap()
+    .result
+    .is_ok());
+    let mut generic_success = failure[..8 + 32].to_vec();
+    command::put_command_id(&mut generic_success, id);
+    generic_success.extend(command_reply);
+    assert!(decode(&generic_success, &operation).is_err());
 }
 
 #[test]

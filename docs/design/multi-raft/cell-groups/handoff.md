@@ -4,6 +4,28 @@
 
 Purpose: Current implementation checkpoint, evidence transfer and next executor steps.
 
+## Reserved dependent-call dispatch checkpoint
+
+The local follow-up to #281 on main `34b210fbb` connects the
+[reservation protocol](unfinished-invocations.md#increments) to ordinary
+dependent commands. The source proves prepare, reservation-open and arm
+checkpoints. The target obtains a fresh proof of that arm and uses the reserved
+receipt and client rows in the business transaction. Separate authenticated
+operations clean up an aborted reservation or retire an armed child.
+
+Isolated SQLite runs passed 11 source state-machine tests and 10 target
+receipt tests. The target tests cover full receipt and client counts,
+an SQLite page limit, rollback, duplicate results and in-place retirement.
+Two isolated wire checks passed for arm-bearing command frames and exact
+retirement observations.
+The 64 primitive coverage verifier tests passed with the SQL owner-loss
+oracle updated to expect all three source checkpoints.
+
+The next fault run needs the ordinary SDK path with both sides active,
+followed by the owner-loss cut with independently full receipt, client and
+byte budgets at the target. First-checkpoint owner capacity and large result
+pages remain separate constraints. Formal CG-17 acceptance remains **0/32**.
+
 ## Current CG-17 handoff through main `f10a22fbf940`
 
 Written on 2026-12-02 for the next session. Next focus: finish CG-17, then

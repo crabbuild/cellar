@@ -208,7 +208,9 @@ impl WriteCall {
             Self::Command(c, _) => c.request.input.len(),
             Self::Binding(call) => match call.operation.kind() {
                 crate::raft::execution::binding_seal::TargetRead::Retirement => 4096,
-                crate::raft::execution::binding_seal::TargetRead::Reservation => 8192,
+                crate::raft::execution::binding_seal::TargetRead::Reservation
+                | crate::raft::execution::binding_seal::TargetRead::Abort
+                | crate::raft::execution::binding_seal::TargetRead::RetireReservation => 8192,
             },
             Self::Enrollment(_) | Self::Probe(_) | Self::Name(_) => 0,
             Self::Receipt(c) => c.request.input.len(),
@@ -695,6 +697,10 @@ impl State {
                                 route.for_binding_retirement()?,
                             crate::raft::execution::binding_seal::TargetRead::Reservation =>
                                 route.for_binding_reservation()?,
+                            crate::raft::execution::binding_seal::TargetRead::Abort =>
+                                route.for_binding_abort()?,
+                            crate::raft::execution::binding_seal::TargetRead::RetireReservation =>
+                                route.for_binding_retire_reservation()?,
                         },
                         WriteCall::Probe(_) => route.for_command_probe()?,
                         WriteCall::Enrollment(_) => route.for_enrollment()?,
@@ -1159,7 +1165,7 @@ impl State {
                 timeout: Duration::from_millis(call.timeout_ms.min(remaining)),
                 max_attempts: 1,
             };
-            let mut invocation = gateway
+            let mut pending = gateway
                 .dispatcher
                 .prepare_command(
                     cell,
@@ -1169,7 +1175,9 @@ impl State {
                     Some(call.inputs),
                     admission,
                 )
-                .map_err(|error| invocation_failure(&error.cause, command))?
+                .map_err(|error| invocation_failure(&error.cause, command))?;
+            pending.bind_source_arm(call.binding_arm);
+            let mut invocation = pending
                 .finish()
                 .await
                 .map_err(|error| invocation_failure(&error.cause, command))?;

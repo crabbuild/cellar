@@ -295,16 +295,17 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
         )?,
         Some(SourceDecision::Claimed(reference))
     );
+    let settlement = Settlement {
+        key,
+        digest: replaced.digest,
+        candidate_lost: false,
+    };
     let attempted_release = settle(
         &db,
         &scope,
         origin,
         Durability::S3,
-        &Settlement {
-            key,
-            digest: replaced.digest,
-            candidate_lost: false,
-        },
+        &settlement,
         &maintenance(),
     )
     .unwrap_err();
@@ -314,6 +315,23 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
     );
     assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 0);
     assert!(busy(&db)?);
+    let mut proved_abort = maintenance();
+    proved_abort.operation = SETTLE_ABORT.into();
+    settle(
+        &db,
+        &scope,
+        origin,
+        Durability::S3,
+        &settlement,
+        &proved_abort,
+    )?;
+    assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 0);
+    assert!(!busy(&db)?);
+    let receipt = ReceiptReference::new(&proved_abort, false, ClaimOutcome::AbortReservation);
+    assert!(
+        read(&db, &settlement.key)?.unwrap().0.recovery
+            == Some(RecoveryReceipt::Settlement(receipt))
+    );
     db.execute_batch("ROLLBACK")?;
     Ok(())
 }

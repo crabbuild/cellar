@@ -838,6 +838,105 @@ fn binding_identity(
     }
 }
 
+/// Admit only the exact tentative child or a retained terminal result.
+/// The caller has authenticated the source arm and holds the target writer.
+pub(super) fn preflight_binding_rpc(
+    connection: &Connection,
+    request: &CommandRequest,
+    source_claim: [u8; 32],
+    limits: &ExecutionLimits,
+) -> Result<bool, ExecutionError> {
+    if !request.id.client.bytes().starts_with(b"RCB1") {
+        return Err(ExecutionError::Invalid("reserved RPC client"));
+    }
+    match binding_identity(connection, request, source_claim, limits)? {
+        BindingIdentity::Tentative => Ok(false),
+        BindingIdentity::Terminal => Ok(true),
+        BindingIdentity::Unfinished | BindingIdentity::Sealed => Err(ExecutionError::Uncertain),
+        BindingIdentity::Expired => Err(ExecutionError::Refused(CommandFailure::CommandExpired)),
+        BindingIdentity::Vacant => Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
+    }
+}
+
+pub(super) fn record_reserved_rpc_step(
+    connection: &Connection,
+    request: &CommandRequest,
+    source_claim: [u8; 32],
+    limits: &ExecutionLimits,
+    due: u64,
+) -> Result<(), ExecutionError> {
+    consume_tentative_binding(
+        connection,
+        request,
+        source_claim,
+        limits,
+        Vec::new(),
+        Some(due),
+    )
+}
+
+pub(super) fn complete_reserved_rpc(
+    connection: &Connection,
+    request: &CommandRequest,
+    source_claim: [u8; 32],
+    limits: &ExecutionLimits,
+    result: Vec<u8>,
+) -> anyhow::Result<()> {
+    consume_tentative_binding(connection, request, source_claim, limits, result, None)?;
+    crate::storage::raft_bindings::clear_resolved(connection, request.id)?;
+    Ok(())
+}
+
+/// Exchange the tentative row for the first durable checkpoint or the final
+/// receipt inside the business transaction. A rollback restores the claim.
+fn consume_tentative_binding(
+    connection: &Connection,
+    request: &CommandRequest,
+    source_claim: [u8; 32],
+    limits: &ExecutionLimits,
+    result: Vec<u8>,
+    due: Option<u64>,
+) -> Result<(), ExecutionError> {
+    if connection.is_autocommit() || !request.id.client.bytes().starts_with(b"RCB1") {
+        return Err(ExecutionError::Invalid("reserved RPC transaction/client"));
+    }
+    if result.len() > limits.max_result_bytes {
+        return Err(ExecutionError::Refused(CommandFailure::Overloaded));
+    }
+    if !matches!(
+        binding_identity(connection, request, source_claim, limits)?,
+        BindingIdentity::Tentative
+    ) {
+        return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
+    }
+    let changed = connection.execute(
+        "UPDATE __sys_raft_receipts SET result=?4,rpc_step=?5,rpc_owner=?6,rpc_due=?7,binding_claim=NULL
+         WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_claim=?3",
+        params![request.id.client.bytes().as_slice(), request.id.sequence().to_be_bytes().as_slice(),
+            source_claim.as_slice(), result, due.map(|_| 1_u64.to_be_bytes()), i64::from(due.is_some()), due],
+    ).map_err(reservation_storage)?;
+    if changed != 1 {
+        return Err(corrupt());
+    }
+    advance_tentative_binding_client(connection, request)
+}
+
+fn advance_tentative_binding_client(
+    connection: &Connection,
+    request: &CommandRequest,
+) -> Result<(), ExecutionError> {
+    let sequence = request.id.sequence();
+    let advanced = connection.execute(
+        "UPDATE __sys_raft_clients SET last_sequence=?2 WHERE client_id=?1 AND last_sequence=?3",
+        params![request.id.client.bytes().as_slice(), sequence.to_be_bytes().as_slice(),
+            (sequence - 1).to_be_bytes().as_slice()],
+    ).map_err(reservation_storage)?;
+    if advanced != 1 {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 /// A committed terminal receipt excludes future entry without inspecting the
 /// writer. An unfinished receipt or an expired floor requires the leader's SQL
 /// worker to have joined any previously entered continuation before observing
@@ -996,16 +1095,23 @@ pub(super) fn reserve_binding_sequence(
     Ok(true)
 }
 
-#[cfg(test)]
-enum BindingReservationDecision {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindingReservationDecision {
     Armed,
     AbortedBeforeArm,
 }
 
-/// Exercise the receipt and client writes of the future dedicated target
-/// proposal. Production needs a verified source decision and target turn.
-#[cfg(test)]
-fn settle_binding_reservation(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindingSettlementOutcome {
+    Sealed = 1,
+    OriginalReceipt = 2,
+    AbortedBeforeArm = 3,
+    Expired = 4,
+}
+
+/// Resolve the reserved row in its existing slot. The target turn and the
+/// exact source arm or abort are required before invoking this writer.
+pub(super) fn settle_binding_reservation(
     connection: &Connection,
     request: &CommandRequest,
     source_claim: [u8; 32],
@@ -1032,20 +1138,10 @@ fn settle_binding_reservation(
                     params![id.as_slice(), sequence.as_slice(), source_claim.as_slice()],
                 )
                 .map_err(storage)?;
-            let advanced = connection
-                .execute(
-                    "UPDATE __sys_raft_clients SET last_sequence=?2
-                 WHERE client_id=?1 AND last_sequence=?3",
-                    params![
-                        id.as_slice(),
-                        sequence.as_slice(),
-                        predecessor.to_be_bytes().as_slice()
-                    ],
-                )
-                .map_err(storage)?;
-            if changed != 1 || advanced != 1 {
+            if changed != 1 {
                 return Err(corrupt());
             }
+            advance_tentative_binding_client(connection, request)?;
             Ok(true)
         }
         (BindingReservationDecision::AbortedBeforeArm, BindingIdentity::Tentative) => {
@@ -1073,8 +1169,49 @@ fn settle_binding_reservation(
             }
             Ok(true)
         }
-        (BindingReservationDecision::Armed, BindingIdentity::Sealed)
+        (
+            BindingReservationDecision::Armed,
+            BindingIdentity::Sealed | BindingIdentity::Terminal | BindingIdentity::Expired,
+        )
         | (BindingReservationDecision::AbortedBeforeArm, BindingIdentity::Vacant) => Ok(false),
+        _ => Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
+    }
+}
+
+/// Inspect the exact result without admitting a receipt or client. The caller
+/// supplies target writer exclusion and the proof of the selected version.
+pub(super) fn observe_binding_settlement(
+    connection: &Connection,
+    request: &CommandRequest,
+    source_claim: [u8; 32],
+    decision: BindingReservationDecision,
+    limits: &ExecutionLimits,
+    cell_sequence: u64,
+) -> Result<Option<BindingSettlementOutcome>, ExecutionError> {
+    use BindingReservationDecision::{AbortedBeforeArm, Armed};
+    use BindingSettlementOutcome as Outcome;
+
+    if !request.id.client.bytes().starts_with(b"RCB1") {
+        return Err(ExecutionError::Invalid("binding settlement client"));
+    }
+    let identity = if has_receipt_schema(connection, cell_sequence)? {
+        binding_identity(connection, request, source_claim, limits)?
+    } else if request.id.sequence() == 1 {
+        BindingIdentity::Vacant
+    } else {
+        return Err(ExecutionError::Refused(CommandFailure::SequenceGap {
+            next: 1,
+        }));
+    };
+    match (decision, identity) {
+        (Armed, BindingIdentity::Sealed) => Ok(Some(Outcome::Sealed)),
+        (Armed, BindingIdentity::Terminal) => Ok(Some(Outcome::OriginalReceipt)),
+        // The source arm proves this sequence was never reusable. Past the
+        // receipt horizon the floor proves exclusion for lane cleanup only.
+        (Armed, BindingIdentity::Expired) => Ok(Some(Outcome::Expired)),
+        (Armed, BindingIdentity::Unfinished) => Err(ExecutionError::Busy),
+        (AbortedBeforeArm, BindingIdentity::Vacant) => Ok(Some(Outcome::AbortedBeforeArm)),
+        (_, BindingIdentity::Tentative) => Ok(None),
         _ => Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
     }
 }

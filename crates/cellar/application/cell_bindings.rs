@@ -8,6 +8,7 @@ use super::{consensus::*, HandlerFuture};
 use super::{Context, Storage};
 use crate::engine_api::RpcData;
 use crate::raft::cell_groups::CellRoutingLimits;
+use crate::raft::execution::binding_seal::{PrepareSource, TargetOperation};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -150,6 +151,7 @@ pub(crate) trait Host: Send + Sync {
         input: Vec<u8>,
         options: CommandOptions,
         admission: CommandAdmission,
+        arm: PrepareSource,
     ) -> HandlerFuture<CommandReceipt>;
 }
 
@@ -1112,13 +1114,42 @@ async fn run(
     io.resume_writer().await?;
     if history != intent.candidate {
         // A different existing creator needs to be recorded in the same
-        // proved checkpoint as its dispatch authorization.
+        // proved checkpoint as the reservation request.
         crate::storage::raft_bindings::select(&mut intent, &history)?;
         *command.lock().unwrap() = Some(intent.child);
     }
-    dispatch.remaining_timeout()?;
-    crate::storage::raft_bindings::authorize_dispatch(&intent, &history)?;
+    let source_schema = dispatch.source_schema()?;
+    let source_minimum = match source.durability {
+        Durability::Quorum => 1,
+        Durability::S3 => 2,
+    };
+    let prepared = crate::storage::raft_bindings::open_reservation(&dispatch, &intent, &history)?;
     storage.sync().await?;
+    log_phase("reservation-open-proven", &intent);
+    io.begin_io()?;
+    let reservation = admitted_wait(
+        signal,
+        &mut released,
+        &io,
+        source.host.binding_target(
+            history.clone(),
+            intent.route.schema,
+            TargetOperation::Reserve(Box::new(PrepareSource::new(
+                &source.history,
+                source_schema,
+                source_minimum,
+                prepared,
+            ))),
+            dispatch.remaining_timeout()?,
+        ),
+    )
+    .await?;
+    log_phase("target-reservation-proven", &intent);
+    io.resume_writer().await?;
+    let armed =
+        crate::storage::raft_bindings::arm_reservation(&dispatch, &intent, &history, &reservation)?;
+    storage.sync().await?;
+    let arm = PrepareSource::new(&source.history, source_schema, source_minimum, armed);
     log_phase("dispatch-proven", &intent);
     *selected.lock().unwrap() = Some(history.clone());
     io.begin_io()?;
@@ -1139,6 +1170,7 @@ async fn run(
                     intent.input.clone(),
                     options.clone(),
                     intent.route.admission,
+                    arm.clone(),
                 ),
             )
             .await;
@@ -1213,13 +1245,6 @@ async fn run(
                 command_error.is_some_and(|error| error.proves_interruption(intent.child));
             let known =
                 interrupted || (!uncertain && command_error.is_some_and(|error| !error.ambiguous));
-            if known && !interrupted {
-                // Non-admission did not consume the target sequence. Preserve
-                // that reservation until target reconciliation can seal it.
-                io.resume_writer().await?;
-                crate::storage::raft_bindings::refuse(&intent, &history)?;
-                storage.sync().await?;
-            }
             Err(CallError {
                 command: intent.child,
                 target: Some(history),

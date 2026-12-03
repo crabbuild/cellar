@@ -137,17 +137,22 @@ impl Cells {
                         .authority
                         .check()
                         .map_err(crate::raft::execution::authority_failure)?;
-                    if matches!(
-                        stage.attempt.request.operation.as_str(),
-                        crate::raft::execution::binding_seal::OPERATION
-                            | crate::storage::raft_binding_recovery::CLAIM
-                            | crate::storage::raft_binding_recovery::SETTLE
-                            | crate::storage::raft_binding_recovery::CONFIRM
-                            | crate::raft::receipts::SETTLE_INVOCATION
-                    ) && (self.suspended.iter().any(|rpc| rpc.belongs_to(&cell))
-                        || self.opening.iter().any(|frame| frame.cell == cell)
-                        || self.preparing.iter().any(|frame| frame.cell == cell)
-                        || self.retiring.iter().any(|frame| frame.cell == cell))
+                    // Binding settlement carries the original operation's
+                    // name. Its private callback still requires a joined writer.
+                    let requires_joined_writer =
+                        matches!(&stage.callback, Callback::BindingSettlement(_))
+                            || matches!(
+                                stage.attempt.request.operation.as_str(),
+                                crate::raft::execution::binding_seal::OPERATION
+                                    | crate::storage::raft_binding_recovery::CLAIM
+                                    | crate::storage::raft_binding_recovery::SETTLE
+                                    | crate::storage::raft_binding_recovery::SETTLE_ABORT
+                                    | crate::storage::raft_binding_recovery::SETTLE_ARMED
+                                    | crate::storage::raft_binding_recovery::CONFIRM
+                                    | crate::raft::receipts::SETTLE_INVOCATION
+                            );
+                    if requires_joined_writer
+                        && self.suspended.iter().any(|rpc| rpc.belongs_to(&cell))
                     {
                         return Err(ExecutionError::Busy);
                     }

@@ -421,44 +421,42 @@ that digest. Retirement receipts and expired-through floors have a separate
 reply format. Silence or exhausted routing leaves the original reservation
 outcome unresolved.
 
-The source now publishes the destination sequence immediately before entering
-the existing named-command path. Preparation and selection leave the counter
-untouched. An expired intent claimed before dispatch records that decision in
-its durable claim receipt. Its successor can release the lane without target
-admission. A claim after dispatch still needs the exact target retirement.
-The authenticated prepare reader requires an explicit reservation-open state.
-Ordinary preparation cannot grant a reservation that before-dispatch recovery
-would miss. A recovery claim on an open reservation records a distinct
-pre-arm abort outcome. The source refuses a renewed prepare and retains both
-the receipt pin and the busy lane. An authenticated source read can prove
-that abort only for the exact original target request and retained claim
-receipt at the required minimum. Reservation admission requires its own
-prepare proof. Ordinary settlement leaves the lane pinned.
-The reserved-command cutover still has to open this state, require the
-verified reservation to arm, and reconcile any tentative row before an abort
-releases its lane.
+The ordinary sender proves the reservation-open state after preparing and
+selecting the exact target. Opening leaves the destination counter untouched.
+After the target reserves the child identity, the source verifies the exact
+target receipt and commits the arm and destination counter together. The
+target proves that arm with a fresh source read before entering the business
+operation. Both hops use the original deadline. A business request carries the
+same identity, request digest, selected history and durability across retries.
 
 The target receipt layout can hold a tentative child at its final
 `(client, sequence)` key. A virgin lane holds a zero client watermark until
 the writer publishes a seal. This format-1 cutover changes the shared class
 digest. A tentative receipt consumes a real slot and its physical pages.
 Initial reservation admission also accounts for its outer receipt and
-maintenance client. The ordinary command writer blocks entry while that
-reservation is tentative. Storage tests exercise abort that removes the
-tentative row and releases a virgin client slot, plus an armed seal that
-changes the receipt owner and client watermark in place. Sealing keeps the
-same keys, encoded widths and index membership. Publishing either transition
-requires its dedicated owning mutation and proof path. The existing claim-only
-seal refuses a tentative row.
+maintenance client. The business writer replaces the exact tentative row on
+its first durable checkpoint or terminal commit and advances the existing
+client watermark in that transaction. A rollback preserves both the row and
+the previous watermark. A first checkpoint still requires space for its
+unfinished owner under the existing caps.
 
-Reservations, arms, abort evidence and their cleanup must survive leader
-changes, restarts and movement at the recorded minima. Define how the existing
-receipt horizon, source floor and target cleanup preserve these proofs before
-admitting this format. A compacted floor may preserve sequence exclusion.
-It cannot establish that an earlier source intent never armed. Bind reserved
-space to each live obligation and prove that its in-transaction release makes
-room for the terminal state under the existing image and receipt caps. Receipt
-counts and a one-byte result alone do not establish SQLite page-level capacity.
+Recovery claims an open reservation as a pre-arm abort and an armed
+reservation as retirement. The respective target requests prove the exact
+source claim while holding the target turn. Pre-arm abort deletes the tentative
+row and releases a virgin client slot. Armed retirement seals a tentative
+row in place, or observes the original terminal identity after the unfinished
+owner resolves it. Both target mutations use a dedicated image proposal
+without allocating a command receipt. A caller timeout leaves the bounded
+owner in charge through late apply or joined rollback. The source releases
+its lane after exact Quorum or S3 target proof at the recorded minimum.
+
+Past the original receipt horizon an authenticated armed claim can use the
+target's expired-through floor to prove sequence exclusion for lane cleanup.
+Pre-arm abort requires an exact tentative row or a still-vacant sequence.
+The floor cannot furnish an expired result. The owner-loss oracle below still
+needs to exercise these transitions through leader changes, restarts and
+movement at the recorded minima. Receipt counts and a one-byte result alone
+do not establish SQLite page-level capacity.
 
 **Fault oracle.** Fill the target's receipt, client and physical byte budgets
 independently and together, including protected latest receipts. Use the

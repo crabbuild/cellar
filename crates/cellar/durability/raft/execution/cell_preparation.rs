@@ -22,6 +22,7 @@ pub(crate) struct CellPrivatePreparation {
     stamp: Arc<()>,
     rpc_step: Option<u64>,
     rpc_prior_steps: u64,
+    binding_settlement: Option<BindingSettlement>,
 }
 
 pub(crate) enum CellStageCapture {
@@ -75,6 +76,11 @@ impl Drop for CellPrivatePrepared {
 }
 
 impl CellPrivatePreparation {
+    pub(super) fn binding_settlement(mut self, settlement: BindingSettlement) -> Self {
+        self.binding_settlement = Some(settlement);
+        self
+    }
+
     /// No SQLite connection, mutable transaction or reusable Raft authority
     /// crosses this boundary. The original owner retains its writer and bytes.
     pub(crate) fn prepare(self: Arc<Self>) -> Result<CellPrivatePrepared, ExecutionError> {
@@ -232,6 +238,7 @@ impl CellPrivateExecutor {
             stamp,
             rpc_step: None,
             rpc_prior_steps: 0,
+            binding_settlement: None,
         })
     }
 
@@ -320,6 +327,7 @@ impl CellPrivatePrepared {
             submitted: false,
             rpc_step: input.rpc_step,
             rpc_prior_steps: input.rpc_prior_steps,
+            binding_settlement: input.binding_settlement,
         })
     }
 }
