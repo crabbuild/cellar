@@ -89,7 +89,8 @@ JavaScript and 592 Python cells.
    recursion limit as the adapter library for the Axum service bound. A
    parked-callback run on that host reached the stale-context refusal, then
    returned HTTP 500 on its final public state read. The identical binary
-   passed that read on one repeat. The same hosted RF3 lifecycle test now
+   passed that read on eight further runs, four with a focused bridge trace.
+   The same hosted RF3 lifecycle test now
    runs on Node 24.13.1 and passed with the original deadlines, authority
    checks and final committed state.
    Report assembly verifies feature-specific
@@ -117,7 +118,11 @@ JavaScript and 592 Python cells.
    and replayed the original result through public ingress. The extent S3
    counterpart returned HTTP 500 in the peer-cell setup before the first
    archive observation, then recovered both cuts on one repeat with the
-   identical binary. The compiled CPython runner now accepts the unmanaged
+   identical binary. A traced recurrence returned the explicit S3 checkpoint
+   before the terminal receipt reached its separate S3 proof. The terminal
+   foreground archive job captured the cut with about 210 ms left of the
+   original five seconds. Public ingress returned the typed unknown outcome.
+   The compiled CPython runner now accepts the unmanaged
    materialized S3 retry profile with one cell per group. It binds the
    original and later archive observations to distinct voters and to the
    matching public result digests. The exact compiled driver and report
