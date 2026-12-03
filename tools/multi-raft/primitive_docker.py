@@ -22,13 +22,15 @@ import shlex
 import subprocess
 import tarfile
 import time
+from contextlib import nullcontext
 
+from primitive_control import CONTROL_ENV, REQUEST_BYTES, clock_offset, planned_voter, serve_controls
 from primitive_coverage import NODE_STORAGE_FILES
-from primitive_lab import (CPU_MILLIS, GIB, MEMORY_BYTES, RESTARTS, TLS, Operator, RunnerError, evidence,
-                           free_ports, probe_bucket, redact, require, slot_configuration)
+from primitive_lab import (CPU_MILLIS, GIB, INITIAL_VOTERS, MEMORY_BYTES, Operator, RESTARTS, RunnerError, TLS, evidence, free_ports, probe_bucket, redact, require, slot_configuration)
 
 LABEL = "io.cellar.primitive.run"
 ROLE = "io.cellar.primitive.role"
+SLOT = "io.cellar.primitive.slot"
 SLOT_ROLE = "io.cellar.primitive.slot-role"
 RUSTFS_IMAGE = ("ghcr.io/rustfs/rustfs@sha256:"
                 "bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858")
@@ -38,6 +40,8 @@ NODE_VOTER = f"/usr/local/bin/{NODE_BINARIES['voter']}"
 NODE_PREFIX = "/opt/cellar/primitive-node"
 NODE_APP = f"{NODE_PREFIX}/app"
 MANIFEST = "primitive-source.sha256"
+CLOCK_DIRECTORY = "/run/cellar-primitive-clock"
+CLOCK_SHIM = "/usr/local/lib/cellar-primitive-clock.so"
 STANDBY_ENTRYPOINT = '''
 if [ ! -f "$CELLAR_PRIMITIVE_STANDBY_FLAG" ]; then
     ready="$CELLAR_PRIMITIVE_STANDBY_FLAG.measuring"
@@ -66,6 +70,39 @@ def docker_process(container, disk, cgroup, limits, voter_sha256):
     require(cgroup.startswith("/") and container in cgroup, f"Unexpected voter cgroup {cgroup}")
     return {"id": container, "disk": disk, "cgroup": cgroup, "cpu_millis": CPU_MILLIS,
             "memory_bytes": MEMORY_BYTES, "voter_sha256": voter_sha256}
+
+
+def docker_standby(voter, initial):
+    """Reserve an expected cgroup from the initial containers' common layout."""
+    layouts = set()
+    for record in initial:
+        require(record["cgroup"].count(record["id"]) == 1, "Invalid initial cgroup layout")
+        left, right = record["cgroup"].split(record["id"])
+        layouts.add((left, right))
+    require(len(layouts) == 1, "Initial voters use different cgroup layouts")
+    left, right = layouts.pop()
+    return {**initial[0], "id": voter["container"], "disk": voter["disk"],
+            "cgroup": left + voter["container"] + right}
+
+
+class GuestMailbox:
+    """The test's private mailbox inside the guest, polled by the runner."""
+
+    def __init__(self, lab, directory):
+        self.lab, self.directory = lab, directory
+        self.lab.run(f"mkdir -m 700 {shlex.quote(directory)}", timeout=10)
+
+    def take(self):
+        path = shlex.quote(self.directory + "/request.json")
+        result = self.lab.run(f"if [ -e {path} ] || [ -L {path} ]; then "
+                              f"[ -f {path} ] && [ ! -L {path} ] || exit 1; "
+                              f"head -c {REQUEST_BYTES + 1} {path} && rm {path}; fi", timeout=10)
+        return result.encode() if result else None
+
+    def answer(self, data):
+        temporary = shlex.quote(self.directory + "/response.tmp")
+        target = shlex.quote(self.directory + "/response.json")
+        self.lab.run(f"umask 077; set -C; cat > {temporary} && mv {temporary} {target}", data, timeout=10)
 
 
 class Colima:
@@ -159,6 +196,8 @@ class Docker:
         self.report = f"{guest_root}/report"
         self.private.mkdir(parents=True)
         self.voters, self.containers, self.restarts, self.events = [], {}, {}, None
+        self.operator = None
+        self.clock_events = []
         self.networks = []
         self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
@@ -241,12 +280,19 @@ class Docker:
                                         self.address(voter["slot"], "ingress"), admin,
                                         [other["identity"] for other in voters])
             prefix = f"slot-{voter['slot']}"
+            if self.deployment.get("clock_control"):
+                clock = f"clock-{voter['slot']}"
+                voter["clock_directory"] = f"{self.root}/{clock}"
+                files[f"{clock}/offset-ms"] = (b"0\n", 0o444)
             files[f"{prefix}/config.json"] = (json.dumps(config, indent=2).encode(), 0o600)
             files[f"{prefix}/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
             files[f"{prefix}/version-key"] = ((self.secrets["version_key"] + "\n").encode(), 0o600)
             for name in ("ca.der", "server.der", "key.der"):
                 files[f"{prefix}/{name}"] = ((TLS / name).read_bytes(), 0o600)
         files["secrets/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
+        if self.deployment.get("operator_credentials"):
+            for key in ("access", "secret"):
+                files[f"secrets/rustfs-{key}"] = ((self.secrets[key] + "\n").encode(), 0o600)
         self.lab.push(self.root, files)
         self.lab.run(f"mkdir -p {' '.join(shlex.quote(voter['disk'] + '/node') for voter in voters)} "
                      f"{shlex.quote(self.root + '/cli')} && chmod 700 {shlex.quote(self.root)}/*")
@@ -309,6 +355,10 @@ class Docker:
                      "--tmpfs", "/tmp:rw,nosuid,nodev,size=134217728", "--user", self.user,
                      "--log-driver", "local", "--log-opt", "max-size=8m", "--log-opt", "max-file=2",
                      "--mount", f"type=bind,src={disk},dst={disk}"]
+        if clock := voter.get("clock_directory"):
+            environment.update(LD_PRELOAD=CLOCK_SHIM,
+                               CELLAR_PRIMITIVE_CLOCK_FILE=f"{CLOCK_DIRECTORY}/offset-ms")
+            arguments += ["--mount", f"type=bind,src={clock},dst={CLOCK_DIRECTORY},readonly"]
         arguments += ["--label", f"{SLOT_ROLE}={role}"]
         if role == "standby":
             environment["CELLAR_PRIMITIVE_STANDBY_FLAG"] = f"{disk}/start-voter"
@@ -326,7 +376,7 @@ class Docker:
         voter["container"] = self.lab.docker(*arguments, environment=environment)
         self.containers[f"slot-{slot}"] = voter["container"]
 
-    def wait(self, voter, timeout, ready):
+    def wait(self, voter, timeout, ready, restart_exits=True):
         """Wait in the guest until the voter's ingress answers, or answers 200.
 
         A container that exits first gets a retained restart: `docker start`
@@ -350,6 +400,7 @@ done'''
             result = self.lab.run(f"TOKEN={self.secrets['token']}\nREADY={'1' if ready else ''}\n{script}\n",
                                   timeout=timeout + 60).strip()
             if result == "exited":
+                require(restart_exits, f"Voter slot {voter['slot']} exited after controlled start")
                 restarts = self.restarts.get(voter["slot"], 0)
                 require(restarts < RESTARTS, f"voter slot {voter['slot']} exited during startup")
                 self.restarts[voter["slot"]] = restarts + 1
@@ -452,10 +503,13 @@ done''', timeout=20)
             for voter in initial:
                 voter["process"] = self.identity(voter, voter_sha256)
         if self.mode == "managed":
-            Operator(self.execute, self.put, f"http://{self.address(0, 'admin')}", self.secrets["token"]).provision(
-                [voter["identity"]["node"] for voter in initial], self.capacity)
-        for voter in initial:
-            self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
+            self.operator = Operator(self.execute, self.put, f"http://{self.address(0, 'admin')}",
+                                     self.secrets["token"])
+            self.operator.provision([voter["identity"]["node"] for voter in initial], self.capacity,
+                                    self.deployment.get("target", "sql"))
+        if self.feature == "native":
+            for voter in initial:
+                self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
         # A retained restart keeps the container, disk and cgroup; read the
         # record again in case startup restarted a voter.
         for voter in initial:
@@ -463,6 +517,7 @@ done''', timeout=20)
         processes = [voter["process"] for voter in self.voters]
         records = []
         for voter, process in zip(self.voters, processes):
+            voter["plan"] = process
             slot = voter["slot"]
             public = f"http://{self.address(slot, 'public')}"
             command = f"http://{self.address(slot, 'ingress')}" if self.feature == "native" else public
@@ -473,6 +528,105 @@ done''', timeout=20)
         if self.mode == "managed":
             records[0]["endpoints"]["admin"] = f"http://{self.address(0, 'admin')}"
         return processes, records, {"container": self.containers["rustfs"], **store}
+
+    def control_error(self, error):
+        return redact(str(error), self.secret_values())
+
+    def control_voter(self, action, slot, process, offset_ms=None):
+        """Check container ownership before touching physical state."""
+        voter = planned_voter(self.voters, slot, process)
+        require(re.fullmatch(r"[0-9a-f]{64}", process) is not None and voter["container"] == process,
+                "Invalid controlled container identity")
+        container, state, raw_labels = self.lab.docker(
+            "inspect", "--type", "container", "--format", "{{.Id}} {{.State.Status}} {{json .Config.Labels}}",
+            process, timeout=15).split(" ", 2)
+        owned = {LABEL: self.ident, ROLE: "voter", SLOT: str(slot)}
+        labels = json.loads(raw_labels)
+        require(container == process and isinstance(labels, dict)
+                and all(labels.get(key) == value for key, value in owned.items()),
+                "Controlled container is not an owned voter")
+        if action == "clock-offset":
+            require(state == "running", f"Slot {slot} is not running")
+            clock = voter.get("clock_directory")
+            require(clock is not None, f"Slot {slot} has no planned clock control")
+            offset = clock_offset(offset_ms)
+            require(len(self.clock_events) < 256, "Clock action budget exhausted")
+            observed = self.lab.run(f'''set -eu
+cd {shlex.quote(clock)}
+cat offset-ms
+pending=$(mktemp offset.XXXXXX)
+trap 'rm -f -- "$pending"' EXIT
+printf '%s\n' {offset} > "$pending"
+chmod 444 "$pending"
+mv -f -- "$pending" offset-ms
+cat offset-ms
+''', timeout=15).splitlines()
+            require(len(observed) == 2 and observed[1] == str(offset), f"Slot {slot} clock offset did not confirm")
+            before = clock_offset(int(observed[0]))
+            self.clock_events.append({
+                "Type": "runner-clock", "Action": "offset",
+                "Actor": {"ID": process, "Attributes": {"before": str(before), "after": str(offset)}},
+            })
+            return {"process": process, "offset_ms": offset}
+        require(offset_ms is None, "Only a clock action can set an offset")
+        if action == "start":
+            require(state in ("created", "exited"), f"Slot {slot} is not stopped")
+            if voter.get("role") == "standby" and not voter.get("admitted"):
+                require(slot == INITIAL_VOTERS and self.operator is not None, "No managed standby was reserved")
+            self.lab.docker("start", process, timeout=60)
+            record = self.identity(voter, voter["plan"]["voter_sha256"])
+            require(record == voter["plan"], f"Slot {slot} started with different effective limits or identity")
+            if voter.get("role") == "standby" and not voter.get("admitted"):
+                result = self.admit_standby(voter, record)
+                voter["admitted"] = True
+                return result
+            self.wait(voter, 120, ready=False, restart_exits=False)
+            return {"process": process}
+        if action in ("pause", "resume"):
+            pausing = action == "pause"
+            expected = "running" if pausing else "paused"
+            require(state == expected, f"Slot {slot} is not {expected}")
+            # The request can take effect even if the Docker reply is lost.
+            # Keep cleanup responsible until we confirm the process thawed.
+            voter["may_be_paused"] = True
+            self.lab.docker("pause" if pausing else "unpause", process, timeout=30)
+            state = self.lab.docker("inspect", "--format", "{{.State.Status}}", process, timeout=15)
+            valid = ("paused",) if pausing else ("running", "exited")
+            require(state in valid, f"Slot {slot} did not confirm {action}: {state}")
+            voter["may_be_paused"] = pausing
+            return {"process": process}
+        require(state == "running", f"Slot {slot} is not running")
+        if action in ("connect", "disconnect"):
+            owner = self.lab.docker("network", "inspect", "--format", "{{json .Labels}}",
+                                    self.network_name, timeout=15)
+            labels = json.loads(owner)
+            require(isinstance(labels, dict) and labels.get(LABEL) == self.ident,
+                    "Controlled network belongs to another execution")
+            address = ["--ip", self.address(slot, "public").split(":")[0]] if action == "connect" else []
+            self.lab.docker("network", action, *address, self.network_name, process, timeout=30)
+            return {"process": process}
+        require(action in ("kill", "stop"), f"Unsupported Docker control action {action}")
+        arguments = ("kill", "--signal", "KILL") if action == "kill" else ("stop", "--time", "60")
+        self.lab.docker(*arguments, process, timeout=75)
+        code = int(self.lab.docker("wait", process, timeout=20))
+        require(code == (137 if action == "kill" else 0), f"Slot {slot} exited with {code}")
+        return {"process": process, "exit_code": code}
+
+    def admit_standby(self, voter, record):
+        slot = voter["slot"]
+        require(slot == INITIAL_VOTERS and self.operator is not None, "No managed standby was reserved")
+        self.wait(voter, 120, ready=True, restart_exits=False)
+        address = self.address(slot, "ingress")
+        view = json.loads(self.lab.run(f"TOKEN={self.secrets['token']}\n"
+                                       f'curl -sf -m 10 -H "authorization: Bearer $TOKEN" http://{address}/observe',
+                                       timeout=20))
+        require(view.get("standby") is True and view.get("node") == voter["identity"]["node"]
+                and view.get("groups") == [], "The standby did not root its own empty host")
+        voter["process"] = record
+        self.operator.admit(slot, voter["identity"]["node"], self.capacity)
+        path = shlex.quote(f"{self.root}/cli/capacity-{slot}.json")
+        capacity = json.loads(self.lab.run(f"cat {path}", timeout=10))
+        return {"process": record["id"], "capacity": capacity, "admin": self.operator.admin}
 
     def run_test(self, report, ident, argv, timeout):
         """Mirror the execution into the guest, run the exact case there and copy it back."""
@@ -486,15 +640,23 @@ done''', timeout=20)
         guest = f"{self.report}/executions/{ident}"
         self.lab.push(guest, files)
         self.lab.run(f"find {shlex.quote(guest)} -name .keep -delete")
+        control, setting = nullcontext(), ""
+        if (len(self.voters) > INITIAL_VOTERS or self.deployment.get("clock_control")
+                or self.deployment.get("physical_controls")):
+            mailbox = GuestMailbox(self.lab, f"{self.root}/secrets/control")
+            control = serve_controls(self, mailbox)
+            setting = f"{CONTROL_ENV}={shlex.quote(mailbox.directory)} "
         script = (f"cd {shlex.quote(self.report)} && env CELLAR_PRIMITIVE_PLAN={shlex.quote(guest)}/plan.json "
                   f"CELLAR_PRIMITIVE_REPORT={shlex.quote(self.report)} "
                   f"CELLAR_PRIMITIVE_SECRETS={shlex.quote(self.root)}/secrets RUST_BACKTRACE=1 "
-                  f"timeout --signal=TERM --kill-after=10s {int(timeout)} "
+                  + setting
+                  + f"timeout --signal=TERM --kill-after=10s {int(timeout)} "
                   + " ".join(map(shlex.quote, argv))
                   + f" < /dev/null > {shlex.quote(self.root)}/logs/output.log"
                   + f" 2> {shlex.quote(self.root)}/logs/stderr.log; echo $?")
         self.lab.run(f"mkdir -p -m 700 {shlex.quote(self.root)}/logs")
-        code = int(self.lab.run(script, timeout=timeout + 120).strip())
+        with control:
+            code = int(self.lab.run(script, timeout=timeout + 120).strip())
         for name, data in self.lab.pull(guest).items():
             target = directory / name
             if target.exists():
@@ -523,7 +685,14 @@ done''', timeout=20)
         for voter in self.voters:
             container = voter.get("container")
             results[voter["slot"]] = None
-            if container is not None and attempt(self.lab.docker, "stop", "--time", "60", container,
+            if container is None:
+                continue
+            if voter.get("may_be_paused"):
+                state = attempt(self.lab.docker, "inspect", "--format", "{{.State.Status}}",
+                                container, timeout=15)
+                if state == "paused":
+                    attempt(self.lab.docker, "unpause", container, timeout=30)
+            if attempt(self.lab.docker, "stop", "--time", "60", container,
                                                  timeout=120) is not None:
                 code = attempt(self.lab.docker, "inspect", "--format", "{{.State.ExitCode}}", container)
                 results[voter["slot"]] = None if code is None else int(code)
@@ -548,6 +717,12 @@ done''', timeout=20)
             time.sleep(2)
             self.events.terminate()
             self.events.wait(30)
+            if self.clock_events:
+                # Runner readbacks have a distinct type and retain their own
+                # order. They do not impersonate events from the Docker daemon.
+                with self.journal_path.open("a", encoding="utf-8") as journal:
+                    for event in self.clock_events:
+                        journal.write(json.dumps(event) + "\n")
         if failures:
             results["teardown"] = failures
         return results
@@ -573,6 +748,16 @@ def check_node_image(lab, image, isolated, manifest, driver_sha256):
             "The image Node executable differs from its inventory")
 
 
+def require_lab_capacity(lab, voter_slots):
+    os_type, cgroups, cpus, memory = lab.docker(
+        "info", "--format", "{{.OSType}} {{.CgroupVersion}} {{.NCPU}} {{.MemTotal}}").split()
+    require(os_type == "linux" and cgroups == "2", "The lab needs Linux with cgroup v2")
+    required_cpus = voter_slots + 2
+    required_gib = 3 * voter_slots + 2.5
+    require(int(cpus) >= required_cpus and int(memory) >= voter_slots * MEMORY_BYTES + 2 * GIB + GIB // 2,
+            f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
+
+
 def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"):
     """Check the lab and the image before any resource exists.
 
@@ -581,13 +766,7 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
     from this committed source, and its embedded manifest matches it.
     Returns each role's executable digest inside the image.
     """
-    os_type, cgroups, cpus, memory = lab.docker(
-        "info", "--format", "{{.OSType}} {{.CgroupVersion}} {{.NCPU}} {{.MemTotal}}").split()
-    require(os_type == "linux" and cgroups == "2", "The lab needs Linux with cgroup v2")
-    required_cpus = voter_slots + 2
-    required_gib = 3 * voter_slots + 2.5
-    require(int(cpus) >= required_cpus and int(memory) >= voter_slots * MEMORY_BYTES + 2 * GIB + GIB // 2,
-            f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
+    require_lab_capacity(lab, voter_slots)
     require(not lab.docker("ps", "-q", "--filter", f"label={LABEL}"), "Another execution's container is live")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None, "Name the image by its immutable ID")
     require(lab.docker("image", "inspect", "--format",
@@ -607,6 +786,19 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
     if feature == "javascript":
         check_node_image(lab, image, isolated, manifest, digests["test"])
     return digests
+
+
+def allocate_guest_run(lab):
+    """Keep retained disks private to this invocation, including report resumes."""
+    home = Path(lab.run('printf %s "$HOME"'))
+    require(home.is_absolute(), "The Docker lab needs an absolute guest home")
+    parent = home / "cellar-primitive"
+    directory = Path(lab.run("set -eu\numask 077\n"
+                             f"mkdir -p -- {shlex.quote(str(parent))}\n"
+                             f"mktemp -d -- {shlex.quote(str(parent / 'run.XXXXXXXXXX'))}").rstrip("\n"))
+    require(directory.parent == parent and re.fullmatch(r"run\.[A-Za-z0-9]{10}", directory.name),
+            "The Docker lab returned an invalid run directory")
+    return str(directory)
 
 
 def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None):

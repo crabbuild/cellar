@@ -1,237 +1,643 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! The ordinary KV binding smoke workload on a runner-owned deployment.
-//! It carries no formal marker while the same-identity retry and revision
-//! oracles remain separate from these public binding checks.
+//! Ordinary KV bindings on the three public paths in case 26.
+// The driver loses a response and waits outside the voter runtimes.
 #![allow(clippy::disallowed_methods)]
-use super::{
-    evidence,
-    primitive_driver::{Deployment, Path},
+use super::evidence::OutcomeKind;
+use super::primitive_driver::{Deployment, FamilyDriver, Faults, Path, Phase, Record};
+use super::primitive_kv_identity::{
+    call, minority, observe, outcome, prepare, record, value, verify_minority_refusal,
+    wall_seconds, KvIdentity, LostPut,
 };
-use anyhow::{ensure, Context as _, Result};
+use super::primitive_relay::Relay;
+use anyhow::{ensure, Context, Result};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-const BUDGET: Duration = Duration::from_secs(60);
+#[path = "cell_group_primitive_kv_clock.rs"]
+mod clock;
 
-async fn enroll(deployment: &Deployment, cell: u64) -> Result<()> {
-    let response = deployment
-        .client
-        .post(format!(
-            "{}/enroll/p{cell}",
-            deployment.slots[cell as usize].command
-        ))
-        .bearer_auth(&deployment.token)
-        .header("x-creation-id", hex::encode([0x30 + cell as u8; 16]))
-        .header("x-command-timeout-ms", BUDGET.as_millis().to_string())
-        .send()
-        .await?;
-    let status = response.status();
-    ensure!(
-        status.is_success(),
-        "enroll KV probe p{cell}: {status} {}",
-        response.text().await?
-    );
-    Ok(())
+const ENTRY: &str = "kv-binding";
+const TTL: u64 = 600;
+const TEXT: &str = r#"{"title":"durable"}"#;
+const BYTES: [u8; 3] = [0, 255, 1];
+const STREAM_SIZE: usize = 1024 * 1024 + 37;
+const STREAM_FILL: u8 = 165;
+
+const OPERATIONS: &[(&str, &[&str])] = &[
+    (
+        "put-text",
+        &[
+            "cellar::sdk::Context::kv",
+            "cellar::sdk::kv",
+            "cellar::sdk::kv::Namespace",
+            "cellar::sdk::kv::Namespace::put_text",
+            "cellar::sdk::kv::PutOptions",
+            "cellar::sdk::KvLimits",
+            "cellar::sdk::limits::KvLimits",
+        ],
+    ),
+    ("put-bytes", &["cellar::sdk::kv::Namespace::put_bytes"]),
+    ("put-stream", &["cellar::sdk::kv::Namespace::put_stream"]),
+    (
+        "get",
+        &[
+            "cellar::sdk::kv::Namespace::get",
+            "cellar::sdk::kv::ReadType",
+            "cellar::sdk::kv::ReadValue",
+        ],
+    ),
+    (
+        "get-with-metadata",
+        &[
+            "cellar::sdk::kv::Namespace::get_with_metadata",
+            "cellar::sdk::kv::WithMetadata",
+        ],
+    ),
+    ("get-many", &["cellar::sdk::kv::Namespace::get_many"]),
+    (
+        "get-many-with-metadata",
+        &["cellar::sdk::kv::Namespace::get_many_with_metadata"],
+    ),
+    (
+        "list",
+        &[
+            "cellar::sdk::kv::Namespace::list",
+            "cellar::sdk::kv::ListOptions",
+            "cellar::sdk::kv::ListResult",
+            "cellar::sdk::kv::ListedKey",
+        ],
+    ),
+    ("delete", &["cellar::sdk::kv::Namespace::delete"]),
+    ("delete-many", &["cellar::sdk::kv::Namespace::delete_many"]),
+];
+
+#[derive(Default)]
+pub struct KvBinding {
+    records: BTreeMap<Path, Vec<Record>>,
+    pending_sdk: Option<LostSdkPut>,
+    pending_http: Vec<LostPut>,
 }
 
-struct Request<'a> {
+struct Command {
+    id: String,
+    horizon: u64,
+}
+
+impl Command {
+    fn new(client: [u8; 16], sequence: usize) -> Result<Self> {
+        Ok(Self {
+            id: Self::id(client, sequence),
+            horizon: u64::try_from(cellar::asyncrt::wall_ms())? + 120_000,
+        })
+    }
+
+    fn id(client: [u8; 16], sequence: usize) -> String {
+        format!("{}:{sequence}", hex::encode(client))
+    }
+
+    async fn send(
+        &self,
+        deployment: &Deployment,
+        base: &str,
+        operation: &Value,
+    ) -> Result<(u16, Value)> {
+        let name = operation["name"].as_str().context("KV SDK operation")?;
+        let response = deployment
+            .client
+            .post(format!("{base}/sdk/p0/kv-{name}"))
+            .bearer_auth(&deployment.token)
+            .header("x-command-id", &self.id)
+            .header("x-retry-until-ms", self.horizon.to_string())
+            .header("x-command-timeout-ms", "30000")
+            .json(&json!({"path":"sdk","binding":"KV0","operation":operation}))
+            .send()
+            .await?;
+        Ok((response.status().as_u16(), response.json().await?))
+    }
+
+    fn receipt(deployment: &Deployment, (status, reply): (u16, Value)) -> Result<Value> {
+        ensure!(
+            status == 200
+                && reply["durability"] == deployment.configuration.minimum
+                && reply["sequence"]
+                    .as_u64()
+                    .is_some_and(|sequence| sequence != 0),
+            "KV SDK receipt {status}: {reply}"
+        );
+        value((status, reply["result"].clone()))
+    }
+}
+
+fn client_id() -> Result<[u8; 16]> {
+    let mut client = [0u8; 16];
+    getrandom::fill(&mut client)
+        .map_err(|error| anyhow::anyhow!("KV SDK command client: {error}"))?;
+    Ok(client)
+}
+
+struct Baseline<'a> {
+    deployment: &'a Deployment,
     path: Path,
     slot: usize,
-    namespace: &'a str,
-    operation: &'a str,
-    cursor: Option<&'a str>,
+    client: [u8; 16],
+    next: usize,
+    records: Vec<Record>,
 }
 
-async fn call(deployment: &Deployment, operation: Request<'_>) -> Result<Value> {
-    let Request {
-        path,
-        slot,
-        namespace,
-        operation,
-        cursor,
-    } = operation;
-    let voter = &deployment.slots[slot % 3];
-    let body = json!({"path": path.name(), "namespace": namespace, "operation": operation, "cursor": cursor});
-    let request = match path {
-        Path::Sdk => {
-            let mut client = [0; 16];
-            getrandom::fill(&mut client)
-                .map_err(|error| anyhow::anyhow!("command identity: {error}"))?;
-            let retry_until = u64::try_from(cellar::asyncrt::wall_ms())? + 120_000;
-            deployment
-                .client
-                .post(format!("{}/sdk/p0/{operation}", voter.command))
-                .header("x-command-id", format!("{}:1", hex::encode(client)))
-                .header("x-retry-until-ms", retry_until.to_string())
-                .header("x-command-timeout-ms", BUDGET.as_millis().to_string())
-        }
-        Path::Native | Path::Axum => {
-            deployment
-                .client
-                .post(format!("{}/{}/kv/{operation}", voter.public, path.name()))
-        }
-    };
-    let response = request
-        .bearer_auth(&deployment.token)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&body)?)
-        .send()
-        .await?;
-    let status = response.status();
-    let reply: Value = response.json().await?;
-    ensure!(
-        status.is_success(),
-        "{} KV {operation} on slot {slot}: {status} {reply}",
-        path.name()
-    );
-    let result = match path {
-        Path::Sdk => &reply["result"],
-        Path::Native | Path::Axum => &reply,
-    };
-    result.get("ok").cloned().context("KV result")
-}
-
-async fn exercise(deployment: &Deployment, path: Path, slot: usize) -> Result<()> {
-    let request = |operation, step| Request {
-        path,
-        slot: slot + step,
-        namespace: "k0",
-        operation,
-        cursor: None,
-    };
-    let begin = cellar::asyncrt::wall_ms() / 1000;
-    ensure!(call(deployment, request("put_text", 0)).await? == json!({"applied": true}));
-    let end = cellar::asyncrt::wall_ms() / 1000;
-    for operation in ["put_bytes", "put_stream"] {
-        ensure!(call(deployment, request(operation, 0)).await? == json!({"applied": true}));
+impl Baseline<'_> {
+    async fn send(&mut self, operation: Value) -> Result<Value> {
+        let slot = &self.deployment.slots[self.slot];
+        self.next += 1;
+        let reply = match self.path {
+            Path::Sdk => Command::receipt(
+                self.deployment,
+                Command::new(self.client, self.next)?
+                    .send(self.deployment, &slot.command, &operation)
+                    .await?,
+            ),
+            Path::Native | Path::Axum => value(
+                call(
+                    self.deployment,
+                    &slot.public,
+                    self.path,
+                    "KV0",
+                    operation.clone(),
+                )
+                .await?,
+            ),
+            Path::Admin => anyhow::bail!("operator path cannot run a KV binding request"),
+        };
+        reply.with_context(|| {
+            let command = match self.path {
+                Path::Sdk => Command::id(self.client, self.next),
+                Path::Native | Path::Axum | Path::Admin => format!("slot {}", slot.index),
+            };
+            format!(
+                "{} KV {} (operation {}, read type {}, {command})",
+                self.path.name(),
+                operation["name"],
+                self.next,
+                operation["kind"],
+            )
+        })
     }
 
-    let key = |label| format!("{}/{label}", path.name());
-    let metadata = json!({"value": "metadata"});
-    let get = call(deployment, request("get_text", 1)).await?;
-    ensure!(
-        get == json!({"value": "one", "metadata": metadata, "cache_status": null}),
-        "KV text and metadata: {get}"
-    );
-    let bulk = call(deployment, request("get_bulk", 2)).await?;
-    ensure!(
-        bulk == json!({"keys": [key("bytes"), key("missing")], "bytes": [0,255,1], "text": "one", "metadata": metadata}),
-        "KV bulk result: {bulk}"
-    );
-
-    // Compute the digest independently of the application's streaming reader.
-    let mut expected = Sha256::new();
-    for byte in 0..17 {
-        expected.update(vec![byte; 65_536]);
+    async fn independent(&self, operation: Value) -> Result<Value> {
+        let peer = &self.deployment.slots[(self.slot + 1) % 3];
+        let (name, kind) = (
+            operation["name"].as_str().unwrap_or_default().to_owned(),
+            operation["kind"].as_str().unwrap_or_default().to_owned(),
+        );
+        let observed = call(
+            self.deployment,
+            &peer.public,
+            Path::Native,
+            "KV0",
+            operation,
+        )
+        .await
+        .and_then(value);
+        observed.with_context(|| {
+            format!(
+                "{} KV {name} (operation {}, read type {kind}) independent read on slot {}",
+                self.path.name(),
+                self.next,
+                peer.index,
+            )
+        })
     }
-    let stream = call(deployment, request("get_stream", 1)).await?;
-    ensure!(
-        stream == json!({"length": 17 * 65_536, "sha256": hex::encode(expected.finalize())}),
-        "KV stream: {stream}"
-    );
 
-    let first = call(deployment, request("list", 1)).await?;
-    let cursor = first["cursor"]
-        .as_str()
-        .filter(|cursor| !cursor.is_empty())
-        .context("first KV page cursor")?;
-    ensure!(
-        first
-            == json!({"keys": [
-        {"name": key("bytes"), "metadata": null, "expiration": null},
-        {"name": key("stream"), "metadata": null, "expiration": null}
-    ], "complete": false, "cursor": cursor, "cache_status": null}),
-        "first KV page: {first}"
-    );
-    let next = call(
-        deployment,
-        Request {
-            cursor: Some(cursor),
-            ..request("list", 2)
-        },
-    )
-    .await?;
-    let expires = next["keys"][0]["expiration"]
-        .as_i64()
-        .context("listed KV expiration")?;
-    ensure!(
-        (begin + 600..=end + 601).contains(&expires),
-        "KV TTL expiration {expires} escaped the actual write window {begin}..={end}"
-    );
-    ensure!(
-        next == json!({"keys": [
-        {"name": key("text"), "metadata": metadata, "expiration": expires},
-        {"name": key("warm"), "metadata": null, "expiration": null}
-    ], "complete": true, "cursor": null, "cache_status": null}),
-        "final KV page: {next}"
-    );
-    if deployment.configuration.occupancy == 2 {
-        let isolated = call(
-            deployment,
-            Request {
-                namespace: "k1",
-                ..request("absent", 2)
-            },
+    fn record(
+        &mut self,
+        name: &str,
+        kind: OutcomeKind,
+        expected_reply: &Value,
+        reply: &Value,
+        expected_state: &Value,
+        state: &Value,
+    ) -> Result<()> {
+        ensure!(
+            expected_reply == reply && expected_state == state,
+            "{} KV {name}: expected {expected_reply} and state {expected_state}, got {reply} and state {state}",
+            self.path.name()
+        );
+        let symbols = OPERATIONS
+            .iter()
+            .find(|op| op.0 == name)
+            .context("unclassified KV operation")?
+            .1;
+        let proof = if kind == OutcomeKind::Committed {
+            &self.deployment.configuration.minimum
+        } else {
+            "none"
+        };
+        let identity = match self.path {
+            Path::Sdk => Command::id(self.client, self.next),
+            Path::Native | Path::Axum => format!("{}/{name}/{}", self.path.name(), self.next),
+            Path::Admin => anyhow::bail!("operator path cannot record a KV binding request"),
+        };
+        let expected = outcome(kind, expected_reply, expected_state)?;
+        let observed = outcome(kind, reply, state)?;
+        self.records.extend(
+            symbols
+                .iter()
+                .map(|symbol| record(symbol, &identity, expected.clone(), observed.clone(), proof)),
+        );
+        Ok(())
+    }
+
+    async fn write(&mut self, operation: Value, check: Value, expected: Value) -> Result<()> {
+        let name = operation["name"]
+            .as_str()
+            .context("KV write operation")?
+            .to_owned();
+        let reply = self.send(operation).await?;
+        let observed = self.independent(check).await?;
+        self.record(
+            &name,
+            OutcomeKind::Committed,
+            &Value::Null,
+            &reply,
+            &expected,
+            &observed,
+        )
+    }
+
+    async fn read(&mut self, operation: Value, expected: Value) -> Result<()> {
+        let name = operation["name"]
+            .as_str()
+            .context("KV read operation")?
+            .to_owned();
+        let reply = self.send(operation.clone()).await?;
+        let observed = self.independent(operation).await?;
+        self.record(
+            &name,
+            OutcomeKind::Observed,
+            &expected,
+            &reply,
+            &expected,
+            &observed,
+        )
+    }
+
+    async fn pages(&mut self, prefix: &str, expected_keys: &[Value]) -> Result<()> {
+        let first = self
+            .send(json!({"name":"list","prefix":prefix,"limit":1}))
+            .await?;
+        let cursor = first["cursor"]
+            .as_str()
+            .filter(|cursor| !cursor.is_empty())
+            .context("first KV list cursor")?;
+        let page = |listed: &Value| {
+            json!({
+                "keys": listed["keys"], "list_complete": listed["list_complete"],
+                "has_cursor": listed["cursor"].as_str().is_some_and(|cursor| !cursor.is_empty()),
+                "cache_status": listed["cache_status"],
+            })
+        };
+        let expected_state = listing(expected_keys);
+        let state = self
+            .independent(json!({"name":"list","prefix":prefix,"limit":3}))
+            .await?;
+        self.record(
+            "list", OutcomeKind::Observed,
+            &json!({"keys":[expected_keys[0]],"list_complete":false,"has_cursor":true,"cache_status":null}),
+            &page(&first), &expected_state, &state,
+        )?;
+
+        // Resume the original opaque cursor through a different voter via
+        // the same public binding path.
+        self.slot = (self.slot + 1) % 3;
+        let last = self
+            .send(json!({"name":"list","prefix":prefix,"limit":3,"cursor":cursor}))
+            .await?;
+        let observed = self
+            .independent(json!({"name":"list","prefix":prefix,"limit":3}))
+            .await?;
+        self.record(
+            "list", OutcomeKind::Observed,
+            &json!({"keys":expected_keys[1..],"list_complete":true,"has_cursor":false,"cache_status":null}),
+            &page(&last), &expected_state, &observed,
+        )
+    }
+
+    async fn exercise(&mut self) -> Result<()> {
+        let prefix = format!("case26/ordinary/{}/", self.path.name());
+        let limits: cellar::sdk::limits::KvLimits = cellar::sdk::KvLimits::default();
+        let text = format!("{prefix}a");
+        let text = format!(
+            "{text}{}",
+            "x".repeat(
+                limits
+                    .max_key_bytes
+                    .checked_sub(text.len())
+                    .context("KV key limit")?
+            )
+        );
+        let bytes = format!("{prefix}b");
+        let stream = format!("{prefix}c");
+        let missing = format!("{prefix}missing");
+        let expiration = wall_seconds()? + TTL;
+        let metadata = json!({"title":"metadata","number":7});
+        let text_value = json!({"text":TEXT});
+        let json_value = json!({"json":{"title":"durable"}});
+        let with_metadata = |value: &Value, meta: &Value| json!({"value":value,"metadata":meta,"cache_status":null});
+        let digested =
+            |data: &[u8]| json!({"bytes":data.len(),"sha256":hex::encode(Sha256::digest(data))});
+        let text_key = json!({"name":text,"metadata":metadata,"expiration":expiration});
+        let bytes_key = json!({"name":bytes,"metadata":null,"expiration":null});
+        let stream_key = json!({"name":stream,"metadata":null,"expiration":null});
+        let bytes_value = digested(&BYTES);
+        let stream_value = digested(&vec![STREAM_FILL; STREAM_SIZE]);
+        self.write(
+            json!({"name":"put-text","key":text,"text":TEXT,"options":{"expiration":expiration,"metadata":metadata}}),
+            json!({"name":"get","key":text}),
+            text_value.clone(),
+        ).await?;
+        self.write(
+            json!({"name":"put-bytes","key":bytes,"bytes":BYTES}),
+            json!({"name":"get","key":bytes,"kind":"bytes"}),
+            bytes_value.clone(),
         )
         .await?;
-        ensure!(
-            isolated == json!({"absent": [key("bytes"), key("text"), key("stream")]}),
-            "the secondary namespace read a primary value"
-        );
+        self.write(
+            json!({"name":"put-stream","key":stream,"bytes":STREAM_SIZE,"fill":STREAM_FILL}),
+            json!({"name":"get","key":stream,"kind":"stream"}),
+            stream_value.clone(),
+        )
+        .await?;
+        self.read(
+            json!({"name":"get","key":stream,"kind":"stream"}),
+            stream_value,
+        )
+        .await?;
+        self.read(
+            json!({"name":"get","key":bytes,"kind":"bytes"}),
+            bytes_value,
+        )
+        .await?;
+        self.read(
+            json!({"name":"get","key":text,"kind":"json"}),
+            json_value.clone(),
+        )
+        .await?;
+        self.read(
+            json!({"name":"get-with-metadata","key":text,"kind":"json"}),
+            with_metadata(&json_value, &metadata),
+        )
+        .await?;
+        self.read(
+            json!({"name":"get-many","keys":[text,missing,text]}),
+            json!([[text, text_value], [missing, null]]),
+        )
+        .await?;
+        self.read(
+            json!({"name":"get-many-with-metadata","keys":[text,missing]}),
+            json!([
+                [text, with_metadata(&text_value, &metadata)],
+                [missing, with_metadata(&Value::Null, &Value::Null)]
+            ]),
+        )
+        .await?;
+        self.pages(&prefix, &[text_key.clone(), bytes_key, stream_key.clone()])
+            .await?;
+        self.write(
+            json!({"name":"delete","key":bytes}),
+            json!({"name":"list","prefix":prefix}),
+            listing(&[text_key, stream_key]),
+        )
+        .await?;
+        self.write(
+            json!({"name":"delete-many","keys":[text,stream,missing]}),
+            json!({"name":"list","prefix":prefix}),
+            listing(&[]),
+        )
+        .await
+    }
+}
+
+fn listing(keys: &[Value]) -> Value {
+    json!({"keys":keys,"list_complete":true,"cursor":null,"cache_status":null})
+}
+
+const SDK_KEY: &str = "case26/ordinary/sdk-retry";
+
+struct LostSdkPut {
+    command: Command,
+    mutation: Value,
+    state: Value,
+}
+
+async fn lose_sdk_reply(
+    deployment: &Deployment,
+    leader: Option<usize>,
+    faults: &mut Faults,
+) -> Result<LostSdkPut> {
+    let slot = leader.unwrap_or(0);
+    let source = &deployment.slots[slot].command;
+    let observer = &deployment.slots[(slot + 2) % 3].public;
+    let key = SDK_KEY;
+    let mut command = Command::new(client_id()?, 1)?;
+    if leader.is_some() {
+        command.horizon += 480_000;
+    }
+    let mutation = json!({"name":"put-text","key":key,"text":TEXT,
+        "options":{"expiration_ttl":TTL,"metadata":{"command":command.id}}});
+    ensure!(observe(deployment, observer, key).await?["value"].is_null());
+    let relay = Relay::start(
+        source
+            .strip_prefix("http://")
+            .context("KV SDK relay upstream")?
+            .parse()?,
+    )
+    .await?;
+    let before = wall_seconds()?;
+    relay.arm();
+    let response = command
+        .send(
+            deployment,
+            &format!("http://{}", relay.address()),
+            &mutation,
+        )
+        .await;
+    if let Ok((status, reply)) = response {
+        anyhow::bail!("the KV SDK reply reached the caller: {status} {reply}");
+    }
+    relay.settled(1)?;
+    let state = observe(deployment, observer, key).await?;
+    let after = wall_seconds()?;
+    let expiration = state["list"]["keys"][0]["expiration"]
+        .as_u64()
+        .context("committed KV SDK expiry")?;
+    ensure!((before + TTL..=after + TTL).contains(&expiration));
+    ensure!(
+        state
+            == json!({"value":{"text":TEXT},"list":listing(&[
+                json!({"name":key,"metadata":{"command":command.id},"expiration":expiration})
+            ])}),
+        "KV SDK write did not commit its exact value and TTL: {state}"
+    );
+    faults.push(Path::Sdk, "commit-reply-lost", &command.id);
+    Ok(LostSdkPut {
+        command,
+        mutation,
+        state,
+    })
+}
+
+async fn recover_sdk_reply(
+    deployment: &Deployment,
+    pending: LostSdkPut,
+    joined: Option<usize>,
+    faults: &mut Faults,
+) -> Result<Record> {
+    let LostSdkPut {
+        command,
+        mutation,
+        state,
+    } = pending;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let observer = &deployment.slots[joined.map_or(2, |_| 0)].public;
+    let receipt = command
+        .send(
+            deployment,
+            &deployment.slots[joined.unwrap_or(1)].command,
+            &mutation,
+        )
+        .await?;
+    let reply = Command::receipt(deployment, receipt)?;
+    ensure!(reply.is_null());
+    let replayed = observe(deployment, observer, SDK_KEY).await?;
+    ensure!(
+        replayed == state,
+        "KV SDK retry changed the original value or expiry"
+    );
+    faults.push(Path::Sdk, "same-id-reconciled", &command.id);
+    Ok(record(
+        "cellar::sdk::kv::Namespace::put_text",
+        &command.id,
+        outcome(OutcomeKind::Committed, &Value::Null, &state)?,
+        outcome(OutcomeKind::Committed, &reply, &replayed)?,
+        &deployment.configuration.minimum,
+    ))
+}
+
+impl FamilyDriver for KvBinding {
+    fn entries(&self) -> &'static [&'static str] {
+        &[ENTRY]
     }
 
-    for operation in ["delete", "delete_many"] {
-        ensure!(call(deployment, request(operation, 0)).await? == json!({"applied": true}));
+    fn coverage(&self) -> Vec<(&'static str, Vec<Path>)> {
+        OPERATIONS
+            .iter()
+            .flat_map(|(_, symbols)| symbols.iter())
+            .map(|&symbol| (symbol, Path::APPLICATION.to_vec()))
+            .collect()
     }
-    let deleted = call(deployment, request("absent", 1)).await?;
-    ensure!(deleted == json!({"absent": [key("bytes"), key("text"), key("stream")]}));
-    Ok(())
+
+    fn prepare<'a>(&'a mut self, deployment: &'a Deployment) -> BoxFuture<'a, Result<()>> {
+        Box::pin(prepare(deployment))
+    }
+
+    fn phase<'a>(
+        &'a mut self,
+        phase: Phase,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match phase {
+                Phase::Baseline => {
+                    for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
+                        let mut baseline = Baseline {
+                            deployment,
+                            path,
+                            slot,
+                            client: client_id()?,
+                            next: 0,
+                            records: Vec::new(),
+                        };
+                        baseline.exercise().await?;
+                        self.records.insert(path, baseline.records);
+                    }
+                }
+                Phase::LoseReplies { leader } => {
+                    self.pending_sdk = Some(lose_sdk_reply(deployment, leader, faults).await?);
+                    for (slot, path) in [Path::Native, Path::Axum].into_iter().enumerate() {
+                        let pending = KvIdentity::lose_reply(
+                            deployment,
+                            path,
+                            leader.unwrap_or(slot),
+                            leader.is_some(),
+                            faults,
+                        )
+                        .await?;
+                        self.pending_http.push(pending);
+                    }
+                }
+                Phase::Minority { survivor } => minority(deployment, survivor).await?,
+                Phase::Reconcile { joined } => {
+                    if let Some(slot) = joined {
+                        verify_minority_refusal(deployment, slot).await?;
+                    }
+                    let pending = self
+                        .pending_sdk
+                        .take()
+                        .context("missing ordinary KV lost SDK reply")?;
+                    self.records
+                        .get_mut(&Path::Sdk)
+                        .context("missing ordinary KV SDK baseline")?
+                        .push(recover_sdk_reply(deployment, pending, joined, faults).await?);
+                    for pending in std::mem::take(&mut self.pending_http) {
+                        pending.recover_reply(deployment, joined, faults).await?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn clock<'a>(
+        &'a mut self,
+        plan: &'a super::evidence::Plan,
+        deployment: &'a Deployment,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(clock::exercise(plan, deployment, faults, &mut self.records))
+    }
+
+    fn records(&mut self, path: Path) -> Result<Vec<Record>> {
+        self.records
+            .remove(&path)
+            .context("missing ordinary KV records")
+    }
 }
 
 pub(super) async fn probe(case: &str) -> Result<()> {
-    let Some(execution) = evidence::Execution::from_env(case)? else {
-        return Ok(());
+    let Some(execution) = super::evidence::Execution::from_env(case)? else {
+        return check_public_coverage();
     };
-    ensure!(
-        execution
-            .cells()
-            .iter()
-            .all(|cell| cell.context().entry == "kv-binding" && cell.context().scenario == "retry"),
-        "the smoke probe requires planned KV retry cells"
-    );
-    let deployment = Deployment::open(&execution)?;
-    let occupancy = deployment.configuration.occupancy;
-    ensure!(
-        (1..=2).contains(&occupancy),
-        "unsupported KV occupancy {occupancy}"
-    );
-    for index in 0..occupancy {
-        enroll(&deployment, index).await?;
-    }
-    for (index, path) in Path::ALL.into_iter().enumerate() {
-        for namespace in ["k0", "k1"].into_iter().take(occupancy as usize) {
-            let warm = call(
-                &deployment,
-                Request {
-                    path,
-                    slot: index,
-                    namespace,
-                    operation: "warm",
-                    cursor: None,
-                },
-            )
-            .await?;
-            ensure!(warm == json!({"applied": true}));
-        }
-    }
-    deployment.groups(occupancy, BUDGET).await?;
-    for (index, path) in Path::ALL.into_iter().enumerate() {
-        exercise(&deployment, path, index)
-            .await
-            .with_context(|| format!("{} KV readiness probe", path.name()))?;
-    }
+    let deployment = Deployment::open(&execution, false, false).await?;
+    let mut driver = KvBinding::default();
+    driver.prepare(&deployment).await?;
+    deployment
+        .groups(
+            &["probe", "kv"],
+            deployment.configuration.occupancy,
+            Duration::from_secs(60),
+        )
+        .await?;
+    driver
+        .phase(Phase::Baseline, &deployment, &mut Faults::default())
+        .await?;
     eprintln!("KV public binding probe checked SDK, native and Axum");
     Ok(())
+}
+
+fn check_public_coverage() -> Result<()> {
+    super::primitive_driver::check_coverage(&KvBinding::default())
 }

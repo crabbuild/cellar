@@ -8,6 +8,8 @@ use super::*;
 mod ack_recovery;
 #[path = "cell_group_event_activation.rs"]
 mod activation;
+#[path = "cell_group_event_stream_retention.rs"]
+mod retention;
 
 pub async fn qualify_ack_recovery(real: bool, minimum: Durability) -> Result<()> {
     Box::pin(ack_recovery::qualify(real, minimum)).await
@@ -15,6 +17,7 @@ pub async fn qualify_ack_recovery(real: bool, minimum: Durability) -> Result<()>
 pub use activation::qualify as qualify_retained_metadata;
 use cellar::sdk::event_stream::{self as events, BatchOptions, Event, Stream};
 use cellar::sdk::OutboxOptions;
+pub use retention::qualify as qualify_retention;
 use serde::Serialize;
 
 const SCRIPT: &str = "quorum-event-stream";
@@ -193,6 +196,7 @@ impl Cell for Caller {
                         .map(|record| &record.event)
                         .collect::<Vec<_>>())
                 }
+                "RetentionPage" => retention::read_page(&self.0, &context, &args).await?,
                 "RecoveryReady" => {
                     let mut clear = false;
                     let attempted: Result<()> = storage.transaction_sync(|tx| {
@@ -212,14 +216,18 @@ impl Cell for Caller {
                             .fetch_add(1, Ordering::AcqRel);
                     }
                     let subscription = self.0.subscription("fulfillment")?;
+                    let mut options = BatchOptions {
+                        wait_ms: 0,
+                        ..Default::default()
+                    };
+                    if let Some(limit) = args.get("max_records") {
+                        options.max_records = serde_json::from_value(limit.clone())?;
+                    }
                     let Some(batch) = subscription
                         .next_with_id(
                             &context,
                             args["fetch"].as_str().context("fetch id")?,
-                            BatchOptions {
-                                wait_ms: 0,
-                                ..Default::default()
-                            },
+                            options,
                         )
                         .await?
                     else {
@@ -252,7 +260,13 @@ impl Cell for Caller {
                             return std::future::pending().await;
                         }
                     }
-                    json!({"receipt":receipt,"expires_ms":batch.expires_at_ms,"effects":storage.get_json("effects")?,"records":batch.records.iter().map(|r|&r.event).collect::<Vec<_>>()})
+                    json!({
+                        "receipt": receipt,
+                        "expires_ms": batch.expires_at_ms,
+                        "effects": storage.get_json("effects")?,
+                        "records": batch.records.iter().map(|record| &record.event).collect::<Vec<_>>(),
+                        "encoded": batch.records.iter().map(|record| hex::encode(record.encoded())).collect::<Vec<_>>(),
+                    })
                 }
                 "Ack" => {
                     let receipt = events::Receipt::decode(args.as_str().context("receipt")?)?;
@@ -270,7 +284,10 @@ impl Cell for Caller {
                             };
                             match delivery.code {
                                 events::ErrorCode::LeaseExpired
-                                | events::ErrorCode::StaleReceipt => json!(delivery.code.as_str()),
+                                | events::ErrorCode::StaleReceipt
+                                | events::ErrorCode::SubscriptionReset => {
+                                    json!(delivery.code.as_str())
+                                }
                                 _ => return Err(error),
                             }
                         }
@@ -308,6 +325,14 @@ impl Cell for Caller {
                     )
                 }
                 "Status" => json!(self.0.subscription("fulfillment")?.status(&context).await?),
+                "PruneInbox" => json!(storage.inbox("fulfillment")?.prune_before(i64::MAX, 1)?),
+                "RetentionConfigure" => {
+                    let definition = serde_json::from_value(args["definition"].clone())?;
+                    let operation = args["operation"]
+                        .as_str()
+                        .context("configuration operation")?;
+                    json!(self.0.configure(&context, &definition, operation).await?)
+                }
                 "Configuration" => json!(self.0.configuration_status(&context).await?),
                 "Seal" => {
                     json!(storage.tx(|tx| tx.seal(&self.0, args.as_str().context("operation")?))?)
@@ -353,13 +378,13 @@ fn application() -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptio
 fn application_with_selector(
     named: bool,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    application_for_selector(named, None)
+    application_for_selector(named, None, None)
 }
 
 fn application_with_ack_cut(
     cut: Option<Arc<ack_recovery::AckCut>>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    let (app, options) = application_for_selector(false, cut)?;
+    let (app, options) = application_for_selector(false, cut, None)?;
     // Configuration validation installs the compiled stream/catalog classes,
     // exactly as in the ordinary application fixture, before resolving them.
     app.validate_configuration(&options)?;
@@ -369,6 +394,7 @@ fn application_with_ack_cut(
 fn application_for_selector(
     named: bool,
     cut: Option<Arc<ack_recovery::AckCut>>,
+    retained_definition: Option<events::Definition>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let mut class =
         RaftClass::new("Counter", 1, [171; 32])?.initializer([172; 32], |_, _| Ok(()))?;
@@ -389,11 +415,17 @@ fn application_for_selector(
         "Retry",
         "Change",
         "Effects",
+        "PruneInbox",
     ]
     .into_iter()
     .enumerate()
     {
         class = class.json_cell_rpc(name, [u8::try_from(index + 173)?; 32])?;
+    }
+    if retained_definition.is_some() {
+        class = class
+            .json_cell_rpc("RetentionPage", [231; 32])?
+            .json_cell_rpc("RetentionConfigure", [232; 32])?;
     }
     if cut.is_some() {
         class = class
@@ -447,7 +479,7 @@ fn application_for_selector(
                 }))
             })
         })
-        .raft_event_stream(definition())?
+        .raft_event_stream(retained_definition.unwrap_or_else(definition))?
         .raft_cell(class, move |context, _| {
             Ok(Arc::new(Caller(context.stream("ORDERS")?, cut.clone())))
         })?,
@@ -482,7 +514,7 @@ async fn call_options(
 ) -> Result<(CommandReceipt, CommandOptions)> {
     let readonly = matches!(
         method,
-        "Configuration" | "Read" | "Inspect" | "Effects" | "Status"
+        "Configuration" | "Read" | "RetentionPage" | "Inspect" | "Effects" | "Status"
     );
     let consumer = method == "Consume"
         && input["ack"].as_bool() == Some(false)
@@ -647,6 +679,114 @@ fn report_progress(cluster: &ManagedCluster, before: &[RaftPerformanceSnapshot],
             "saturated":before.saturated || after.saturated,"operations":operations})
         );
     }
+}
+
+async fn replay_after_pruning(
+    cluster: &ManagedCluster,
+    sink: &CellHistory,
+    sequence: &mut std::collections::BTreeMap<String, u64>,
+    identity: events::SubscriptionIdentity,
+    first: &serde_json::Value,
+) -> Result<()> {
+    let pruned = call(cluster, sink, sequence, "PruneInbox", json!(null)).await?;
+    ensure!(
+        serde_json::from_slice::<usize>(&pruned.result)? == 1,
+        "bounded pruning did not remove exactly one inbox receipt"
+    );
+
+    let reset = events::Change {
+        operation: "08080808080808080808080808080808".into(),
+        expected: identity.clone(),
+        action: events::ChangeAction::Reset {
+            cursor: events::Cursor {
+                resource: identity.resource.clone(),
+                partition: 0,
+                next: 1,
+            },
+        },
+        reason: "replay after pruning one inbox receipt".into(),
+    };
+    let reset = call(cluster, sink, sequence, "Change", json!(reset)).await?;
+    let reset: events::LifecycleReceipt = serde_json::from_slice(&reset.result)?;
+    ensure!(reset.checkpoint == 0 && reset.current.generation != identity.generation);
+    let fresh = call(
+        cluster,
+        sink,
+        sequence,
+        "Consume",
+        json!({"fetch":"09090909090909090909090909090909","ack":false,"max_records":1}),
+    )
+    .await?;
+    let fresh: serde_json::Value = serde_json::from_slice(&fresh.result)?;
+    let original = first["encoded"]
+        .as_array()
+        .filter(|records| records.len() == 2)
+        .context("two original event records")?;
+    ensure!(
+        fresh["encoded"] == json!([original[0]]) && fresh["receipt"] != first["receipt"],
+        "reset did not replay the first original record"
+    );
+    let stale = call(cluster, sink, sequence, "Ack", first["receipt"].clone()).await?;
+    ensure!(
+        serde_json::from_slice::<String>(&stale.result)? == "SubscriptionReset",
+        "the old generation could settle a replayed delivery"
+    );
+    let current = call(cluster, sink, sequence, "Status", json!(null)).await?;
+    let current: events::SubscriptionStatus = serde_json::from_slice(&current.result)?;
+    ensure!(
+        current.identity == reset.current
+            && current.checkpoint == 0
+            && current.lease.is_some_and(|lease| {
+                lease.first == 1
+                    && lease.last == 1
+                    && Some(lease.expires_ms) == fresh["expires_ms"].as_i64()
+            }),
+        "a stale acknowledgment changed the new generation's checkpoint or lease"
+    );
+    let acknowledged = call(cluster, sink, sequence, "Ack", fresh["receipt"].clone()).await?;
+    ensure!(serde_json::from_slice::<String>(&acknowledged.result)? == "Acknowledged");
+    let replay = call(cluster, sink, sequence, "Ack", fresh["receipt"].clone()).await?;
+    ensure!(serde_json::from_slice::<String>(&replay.result)? == "AlreadyAcknowledged");
+
+    let next = call(
+        cluster,
+        sink,
+        sequence,
+        "Consume",
+        json!({"fetch":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","ack":false,"max_records":1}),
+    )
+    .await?;
+    let next: serde_json::Value = serde_json::from_slice(&next.result)?;
+    ensure!(
+        next["encoded"] == json!([original[1]])
+            && next["receipt"] != fresh["receipt"]
+            && next["effects"] == 3,
+        "reset must replay the second original record and repeat exactly one pruned inbox effect"
+    );
+    let acknowledged = call(cluster, sink, sequence, "Ack", next["receipt"].clone()).await?;
+    ensure!(serde_json::from_slice::<String>(&acknowledged.result)? == "Acknowledged");
+
+    // The latest acknowledgment replaces the exact replay receipt while
+    // keeping the high-water mark that makes the earlier receipt obsolete.
+    for (receipt, expected) in [
+        (&fresh["receipt"], "Obsolete"),
+        (&next["receipt"], "AlreadyAcknowledged"),
+    ] {
+        let replay = call(cluster, sink, sequence, "Ack", receipt.clone()).await?;
+        ensure!(serde_json::from_slice::<String>(&replay.result)? == expected);
+    }
+    let current = call(cluster, sink, sequence, "Status", json!(null)).await?;
+    let current: events::SubscriptionStatus = serde_json::from_slice(&current.result)?;
+    ensure!(
+        current.identity == reset.current && current.checkpoint == 2 && current.lease.is_none(),
+        "acknowledgment receipt rollover changed the settled checkpoint or left a lease"
+    );
+    let effects = call(cluster, sink, sequence, "Effects", json!(null)).await?;
+    ensure!(
+        serde_json::from_slice::<usize>(&effects.result)? == 3,
+        "replaying an acknowledgment changed committed inbox effects"
+    );
+    Ok(())
 }
 
 pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
@@ -1038,6 +1178,14 @@ pub async fn qualify(real_rustfs: bool, external: bool) -> Result<()> {
                                 == changed
                     );
                 }
+                replay_after_pruning(
+                    &cluster,
+                    &sink,
+                    &mut sequence,
+                    serde_json::from_value(subscription_status["identity"].clone())?,
+                    &first,
+                )
+                .await?;
                 let node = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
                 let original = cluster.hosts[node].cell(source.clone())?;
                 let retry = original

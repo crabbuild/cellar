@@ -365,6 +365,8 @@ impl std::error::Error for EnrollmentReconciliationError {
 
 /// An admitted ordinary call can outlive its response. Preserve this identity
 /// when reconciling; a source failure may leave a durable, unfinished intent.
+/// A target interruption is definitive and carries the committed checkpoint
+/// count in its typed command cause.
 #[derive(Debug)]
 pub struct CallError {
     pub command: CommandId,

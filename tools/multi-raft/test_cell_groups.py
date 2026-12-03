@@ -53,7 +53,7 @@ class SqlCampaignTests(unittest.TestCase):
                                  features)
                 selection = argv[argv.index("--") + 1]
                 env = kwargs["env"]
-                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
+                if suite in ("native-docker", "controller-provider", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
                     self.assertEqual(env["CARGO_PROFILE_TEST_OPT_LEVEL"], "1")
                     self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG_ASSERTIONS"], "true")
                     self.assertEqual(env["CARGO_PROFILE_TEST_OVERFLOW_CHECKS"], "true")
@@ -68,7 +68,7 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertEqual("--nocapture" in argv,
                                      selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                                                    "rustfs_queue_four_in_flight_preserves_acknowledged_messages"))
-                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
+                if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "filesystem-conformance", "named-bindings", "workflow-deletion", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets"):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
                 if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
@@ -131,7 +131,7 @@ class SqlCampaignTests(unittest.TestCase):
                 else:
                     cell_groups.main()
             record = json.loads((output / "record.json").read_text())
-            if suite == "native-docker":
+            if suite in ("native-docker", "queue-primitives"):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
                 self.assertEqual(observed_prefixes, expected)
@@ -223,7 +223,7 @@ class LiveBindingRecoveryCampaignTests(unittest.TestCase):
 class EventStreamCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 
-    def test_events_capture_native_and_axum_cases(self):
+    def test_events_capture_native_axum_and_retention_cases(self):
         self.campaign(suite="ordinary-event-stream")
 
     def test_events_refuse_success_with_no_selected_test(self):
@@ -425,12 +425,12 @@ class PayloadLifecycleCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 
     def test_payload_and_filesystem_campaigns_capture_exact_cases(self):
-        for suite in ("ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "shared-websockets"):
+        for suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "shared-websockets"):
             with self.subTest(suite=suite):
                 self.campaign(suite=suite)
 
     def test_payload_and_filesystem_campaigns_refuse_empty_success(self):
-        for suite in ("ordinary-filesystem", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "shared-websockets"):
+        for suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "shared-websockets"):
             with self.subTest(suite=suite):
                 self.campaign("zero", suite=suite)
 

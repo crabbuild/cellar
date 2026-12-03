@@ -141,7 +141,10 @@ SQL calls from Raft cells use the durable binding protocol below, including the
 target namespace's independent minimum durability, original caller deadline,
 interrupted-call recovery and private sequence retirement. Queries use durable
 commands too, with the target namespace minimum. Sessions retain the existing
-primary bookmark behavior.
+primary bookmark behavior. Rust database and session batches check every
+prepared statement against the receiving database's canonical binding identity
+before dispatch. A foreign statement refuses the entire batch without writing
+to either database or advancing the session bookmark.
 
 The service runs each request in an owned savepoint inside its Raft command.
 Batch, exec and migration failures roll back their partial changes before the

@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! The representative application for CG-17 primitive coverage: an ordinary
-//! compiled daemon that serves the selected public binding on every public path.
+//! compiled daemon that serves the selected binding on every public path.
 //!
 //! Usage, with `CELLAR_PRIMITIVE_COVERAGE` naming the runner's configuration:
 //!
@@ -16,12 +16,13 @@ mod ingress;
 mod kv;
 mod managed;
 mod replacement;
+mod replacement_diagnostic;
 mod sql;
 
 use anyhow::{Context as _, Result};
 use cellar::sdk::{ExecutionDomain, Host};
-use cellar_primitive_coverage::{configuration, unmanaged};
-use configuration::{Config, Mode, SCRIPT, VERSION};
+use cellar_primitive_coverage::{configuration, queue, unmanaged};
+use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -48,8 +49,8 @@ fn main() -> Result<()> {
 /// Create the deployment's namespaces once, before any voter starts.
 fn provision(directory: PathBuf) -> Result<()> {
     let config = Config::from_env()?;
-    let application = application::application(config.token()?.into(), config.binding)?;
-    application.validate_deployment(&application::deployment(config.binding).primary)?;
+    let application = application::application(config.token()?.into(), config.target)?;
+    application.validate_deployment(&application::deployment(config.target).primary)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -65,7 +66,9 @@ fn provision(directory: PathBuf) -> Result<()> {
 fn serve() -> Result<()> {
     let config = Arc::new(Config::from_env()?);
     let token: Arc<str> = config.token()?.into();
-    let ingress = ingress::Ingress::new(&config, token.clone())?;
+    let observed =
+        (config.target == Target::Queue).then(|| Arc::new(queue::Observations::default()));
+    let ingress = ingress::Ingress::new(&config, token.clone(), observed.clone())?;
     // Fleet operator work and the ingress server outlive the daemon's own
     // runtime, which `run_until` owns, so they run on this one.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -77,11 +80,19 @@ fn serve() -> Result<()> {
     let servers = Arc::new(Mutex::new(Vec::new()));
     let declarations = Arc::new(Mutex::new(Vec::new()));
     let factory = token.clone();
-    let binding = config.binding;
-    let host =
-        Host::local(application::deployment(binding)).register(SCRIPT, VERSION, move || {
-            application::application(factory.clone(), binding)
+    let target = config.target;
+    let mut host =
+        Host::local(application::deployment(target)).register(SCRIPT, VERSION, move || {
+            application::application(factory.clone(), target)
         })?;
+    if let Some(observed) = observed {
+        for script in [queue::SOURCE_SCRIPT, queue::DESTINATION_SCRIPT] {
+            let observed = observed.clone();
+            host = host.register(script, VERSION, move || {
+                Ok(Arc::new(queue::broker(observed.clone())?))
+            })?;
+        }
+    }
     let prepare = {
         let (config, domain, declarations) = (config.clone(), domain.clone(), declarations.clone());
         move |native| async move {

@@ -1122,7 +1122,12 @@ item slot, within the unchanged node byte/item ceilings. Failure returns typed
 Overloaded before payload allocation; expiry, conflict and sequence gaps remain
 typed rather than becoming None. Receipt table loss remains corruption except
 for legitimate initial sequence-1 images. Empty results remain distinct from
-absence. No application callback or receipt maintenance runs during lookup.
+absence and from an interrupted invocation. An interrupted row carries the
+original command ID and a positive checkpoint count. Resends and lookup
+require proof of that terminal row, using the stored durability minimum and
+the effective request minimum. Pending invocations stay uncertain on both
+local and forwarded paths. No application callback or receipt maintenance runs
+during lookup.
 
 Before output, recheck current catalog birth and a fresh correlated quorum read's
 leader/route fence under the original deadline. The current cell cannot precede

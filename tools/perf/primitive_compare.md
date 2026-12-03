@@ -241,6 +241,10 @@ rounds and completion flags, preserving partial replies if a later probe fails.
 An unavailable verifier still produces a failed window with its producer ledger.
 Complete delivery or settlement observations cannot qualify an enqueue with an
 unknown outcome.
+Failed Queue window summaries match each unconfirmed batch to its original
+message IDs. They include matching and conflicting delivery bodies, duplicate
+counts, and metrics from the latest probe rounds. Earlier probe samples remain
+in the raw ledger.
 The controller independently rehashes the attempted message bodies and reconciles
 their identities with all three delivery observers and all 24 queue metrics at
 their completed probe rounds. Missing ledgers, stale rounds and inconsistent

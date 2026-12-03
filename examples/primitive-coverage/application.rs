@@ -2,8 +2,9 @@
 
 //! The application under test: one registered Raft class for the `sdk` path,
 //! a native fetch handler and an Axum router on the same public listener.
-use crate::configuration::{Binding, PROBE, SCRIPT};
+use crate::configuration::{worker_options, Namespace, Target, PROBE, SCRIPT};
 use crate::kv;
+use crate::queue;
 use crate::sql::{self, Request};
 use anyhow::{Context as _, Result};
 use cellar::engine_api::{HttpResponse, RpcData, WorkerConfigOptions};
@@ -21,45 +22,40 @@ use subtle::ConstantTimeEq as _;
 /// Request bodies stay small; every operation is a short scripted step.
 const MAX_BODY: usize = 16 * 1024;
 
-pub fn deployment(binding: Binding) -> DeploymentGraph {
-    let (sql_bindings, kv_bindings) = match binding {
-        Binding::Sql => (
+pub fn deployment(target: Target) -> DeploymentGraph {
+    let (sql_bindings, kv_bindings) = match target {
+        Target::Sql => (
             vec![
                 ("DB0".into(), "primitive/d0".into()),
                 ("DB1".into(), "primitive/d1".into()),
             ],
             vec![],
         ),
-        Binding::Kv => (
+        Target::Kv => (
             vec![],
             vec![
-                ("CACHE0".into(), "primitive/k0".into()),
-                ("CACHE1".into(), "primitive/k1".into()),
+                ("KV0".into(), "primitive/k0".into()),
+                ("KV1".into(), "primitive/k1".into()),
             ],
         ),
+        Target::Queue => (vec![], vec![]),
     };
-    DeploymentGraph::single(LoadedDeployment {
+    let mut graph = DeploymentGraph::single(LoadedDeployment {
         event_streams: vec![],
         native: None,
         script_name: SCRIPT.into(),
         version: crate::configuration::VERSION.into(),
         prefix: SCRIPT.into(),
         options: WorkerConfigOptions {
-            src: String::new(),
-            script_name: SCRIPT.into(),
-            do_classes: vec![PROBE.into(), binding.namespace().class().into()],
-            bindings: vec![],
-            blob_bindings: vec![],
+            do_classes: vec![PROBE.into(), target.namespace().class().into()],
             sql_bindings,
             kv_bindings,
-            queue_bindings: vec![],
-            stream_bindings: vec![],
-            queue_consumers: vec![],
-            workflow_bindings: vec![],
-            vars: vec![],
-            node: SCRIPT.into(),
-            modules: vec![],
-            compat: Default::default(),
+            queue_bindings: if target == Target::Queue {
+                queue::producer_bindings()
+            } else {
+                vec![]
+            },
+            ..worker_options(SCRIPT)
         },
         asset_binding: None,
         loader_bindings: vec![],
@@ -70,7 +66,14 @@ pub fn deployment(binding: Binding) -> DeploymentGraph {
         containers: vec![],
         fence_image: None,
         container_images: vec![],
-    })
+    });
+    if target == Target::Queue {
+        graph.cohosted = [Namespace::Queue, Namespace::DeadLetter]
+            .into_iter()
+            .map(queue::deployment)
+            .collect();
+    }
+    graph
 }
 
 fn digest(label: &str) -> [u8; 32] {
@@ -79,12 +82,13 @@ fn digest(label: &str) -> [u8; 32] {
 
 /// The `sdk` path's class: each scripted operation is a JSON cell RPC,
 /// so its result is retained in the command receipt.
-pub fn probe(binding: Binding) -> Result<RaftClass> {
+fn probe(target: Target) -> Result<RaftClass> {
     let mut class = RaftClass::new(PROBE, 1, digest("schema"))?
         .initializer(digest("initializer"), |_, _| Ok(()))?;
-    let operations: &[&str] = match binding {
-        Binding::Sql => &sql::OPERATIONS,
-        Binding::Kv => kv::OPERATIONS,
+    let operations: &[&str] = match target {
+        Target::Sql => &sql::OPERATIONS,
+        Target::Kv => &kv::OPERATIONS,
+        Target::Queue => queue::OPERATIONS,
     };
     for &operation in operations {
         class = class.json_cell_rpc(operation, digest(operation))?;
@@ -93,7 +97,7 @@ pub fn probe(binding: Binding) -> Result<RaftClass> {
 }
 
 /// A probe cell runs the same operations as the stateless handlers.
-struct Probe(Binding);
+struct Probe(Target);
 
 impl Cell for Probe {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
@@ -105,13 +109,27 @@ impl Cell for Probe {
             else {
                 anyhow::bail!("probe cells accept JSON cell RPC only")
             };
-            if self.0 == Binding::Kv {
+            if self.0 == Target::Kv {
                 let request: kv::Request = serde_json::from_str(&input)?;
-                request.validate("sdk", &method)?;
-                let result = kv::execute(&context, &request).await?;
+                anyhow::ensure!(
+                    method.strip_prefix("kv-") == Some(request.operation())
+                        && request.path == "sdk",
+                    "probe request names another operation or path"
+                );
+                let result = kv::execute(&context, request).await?;
                 return Ok(Output::Rpc(RpcData::Json(
                     json!({"ok": result}).to_string(),
                 )));
+            }
+            if self.0 == Target::Queue {
+                let request: queue::Request = serde_json::from_str(&input)?;
+                anyhow::ensure!(
+                    method.strip_prefix("queue-") == Some(request.operation.as_str())
+                        && request.path == "sdk",
+                    "probe request names another Queue operation or path"
+                );
+                let value = queue::execute(&context, request).await?;
+                return Ok(Output::Rpc(RpcData::Json(json!({"ok":value}).to_string())));
             }
             let request: Request = serde_json::from_str(&input)?;
             anyhow::ensure!(
@@ -191,19 +209,18 @@ fn path(url: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn application(token: Arc<str>, binding: Binding) -> Result<Arc<dyn Application>> {
+pub fn application(token: Arc<str>, target: Target) -> Result<Arc<dyn Application>> {
     let bearer = token.clone();
     let native = Arc::new(
         Registry::new(move |context, invocation| {
-            Box::pin(native_request(context, invocation, bearer.clone(), binding))
+            Box::pin(native_request(context, invocation, bearer.clone(), target))
         })
         .raft_primitives()?
-        .raft_cell(probe(binding)?, move |_, _| Ok(Arc::new(Probe(binding))))?,
+        .raft_cell(probe(target)?, move |_, _| Ok(Arc::new(Probe(target))))?,
     );
     let router = axum::Router::new()
         .fallback(axum_request)
-        .layer(axum::Extension(token))
-        .layer(axum::Extension(binding));
+        .layer(axum::Extension((token, target)));
     let axum = Arc::new(cellar_axum::AxumApplication::with_application(
         router,
         native.clone(),
@@ -222,46 +239,64 @@ fn authorized(headers: &[(String, String)], token: &str) -> bool {
         && bool::from(value.as_bytes().ct_eq(format!("Bearer {token}").as_bytes()))
 }
 
-/// Serve the selected binding from its native or Axum route. A typed SQL
-/// refusal returns its family, message and cause. Unresolved dispatches
-/// preserve their failure category instead of reporting a successful write.
+/// `POST /{native|axum}/{sql|kv|queue}/{operation}` exercises the selected binding.
 async fn respond(
     context: &Context,
     adapter: &str,
+    target: Target,
     url: &str,
     body: &[u8],
-    binding: Binding,
 ) -> (u16, Value) {
     let route = path(url);
-    let operation = (|| -> Result<&str> {
+    let operation = (|| {
         anyhow::ensure!(
             context.identity().is_none(),
             "bindings use the stateless entrypoint"
         );
         anyhow::ensure!(body.len() <= MAX_BODY, "request body too large");
         route
-            .strip_prefix(&format!("/{adapter}/{}/", binding.namespace().name()))
+            .strip_prefix(&format!("/{adapter}/{}/", target.namespace().name()))
             .context("unknown route")
     })();
     let operation = match operation {
         Ok(operation) => operation,
         Err(error) => return (400, json!({"error": format!("{error:#}")})),
     };
-    if binding == Binding::Kv {
-        let request = (|| -> Result<_> {
-            let request: kv::Request = serde_json::from_slice(body)?;
-            request.validate(adapter, operation)?;
-            Ok(request)
-        })();
-        return match request {
-            Err(error) => (400, json!({"error": format!("{error:#}")})),
-            Ok(request) => match kv::execute(context, &request).await {
-                Ok(value) => (200, json!({"ok": value})),
-                Err(error) => (503, json!({"unresolved": format!("{error:#}")})),
-            },
-        };
+    match target {
+        Target::Sql => respond_sql(context, adapter, operation, body).await,
+        Target::Kv => respond_kv(context, adapter, operation, body).await,
+        Target::Queue => respond_queue(context, adapter, operation, body).await,
     }
-    let result = (|| -> Result<_> {
+}
+
+async fn respond_queue(
+    context: &Context,
+    adapter: &str,
+    operation: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    let request = match serde_json::from_slice::<queue::Request>(body) {
+        Ok(request) if request.path == adapter && request.operation == operation => request,
+        _ => {
+            return (
+                400,
+                json!({"error":"request names another Queue operation or path"}),
+            )
+        }
+    };
+    match queue::execute(context, request).await {
+        Ok(value) => (200, json!({"ok":value})),
+        Err(error) => (503, json!({"unresolved":format!("{error:#}")})),
+    }
+}
+
+async fn respond_sql(
+    context: &Context,
+    adapter: &str,
+    operation: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    let result = (|| {
         let request: Request = serde_json::from_slice(body)?;
         // Any path's state may be read here, as an independent observation.
         anyhow::ensure!(
@@ -282,11 +317,37 @@ async fn respond(
     }
 }
 
+async fn respond_kv(
+    context: &Context,
+    adapter: &str,
+    operation: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    let request = (|| {
+        let request: kv::Request = serde_json::from_slice(body)?;
+        anyhow::ensure!(
+            request.operation() == operation && request.path == adapter,
+            "request names another operation or path"
+        );
+        Ok::<_, anyhow::Error>(request)
+    })();
+    match request {
+        Err(error) => (400, json!({"error": format!("{error:#}")})),
+        Ok(request) => match kv::execute(context, request).await {
+            Ok(value) => (200, json!({"ok": value})),
+            Err(error) => match kv::refusal(&error) {
+                Some(refused) => (422, json!({"refused": refused})),
+                None => (503, json!({"unresolved": format!("{error:#}")})),
+            },
+        },
+    }
+}
+
 async fn native_request(
     context: Context,
     invocation: Invocation,
     token: Arc<str>,
-    binding: Binding,
+    target: Target,
 ) -> Result<Output> {
     let Invocation::Fetch(request) = invocation else {
         anyhow::bail!("HTTP invocation required")
@@ -301,7 +362,7 @@ async fn native_request(
             .try_concat()
             .await
             .map_err(anyhow::Error::msg)?;
-        respond(&context, "native", &request.url, &body, binding).await
+        respond(&context, "native", target, &request.url, &body).await
     };
     Ok(Output::Http(HttpResponse {
         status,
@@ -316,8 +377,7 @@ async fn native_request(
 
 async fn axum_request(
     cellar_axum::CellContext(context): cellar_axum::CellContext,
-    axum::Extension(token): axum::Extension<Arc<str>>,
-    axum::Extension(binding): axum::Extension<Binding>,
+    axum::Extension((token, target)): axum::Extension<(Arc<str>, Target)>,
     method: axum::http::Method,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
@@ -332,7 +392,7 @@ async fn axum_request(
     } else if method != axum::http::Method::POST {
         (405, json!({"error": "use POST"}))
     } else {
-        respond(&context, "axum", &uri.to_string(), &body, binding).await
+        respond(&context, "axum", target, &uri.to_string(), &body).await
     };
     (
         axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),

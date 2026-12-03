@@ -196,11 +196,8 @@
         "cellar::sdk::kv::Namespace::delete",
         "cellar::sdk::kv::Namespace::delete_many",
         "cellar::sdk::kv::Namespace::list",
-        "cellar::sdk::kv::RevisionCondition",
-        "cellar::sdk::kv::RevisionCondition::validate",
         "cellar::sdk::KvLimits",
         "cellar::sdk::kv",
-        "cellar::sdk::kv::EditExpiration",
         "cellar::sdk::kv::ListOptions",
         "cellar::sdk::kv::ListResult",
         "cellar::sdk::kv::ListedKey",
@@ -242,8 +239,61 @@
       ],
       "permission": "Exact declared namespace, current invocation and original deadline; private operator authority remains separate",
       "proof": "Target quorum commit after verified immutable external-value publication; large wire arguments/replies use confirmed namespace-bound objects",
-      "ordering": "Full logical history-qualified conditional revisions, receiver-clock TTLs, list cursors and durable expiry work; Fleet decimal conditions remain unchanged",
+      "ordering": "Receiver-clock TTLs, list cursors and durable expiry work",
       "recovery": "Restore bytes and retain selected object dependencies",
+      "case": "primitives_sql_sessions_kv_ttl_and_revision_conditions",
+      "refusals": {}
+    },
+    {
+      "id": "kv-operator-revisions",
+      "family": "storage-sql-kv",
+      "symbols": [
+        "cellar::sdk::kv::RevisionCondition",
+        "cellar::sdk::kv::RevisionCondition::validate",
+        "cellar::sdk::kv::EditExpiration"
+      ],
+      "owners": [
+        "crates/cellar/application/kv/mod.rs",
+        "crates/cellar/application/kv/options.rs",
+        "crates/cellar/node/kv_operator.rs",
+        "crates/cellar/fleet/management/kv.rs"
+      ],
+      "schemas": ["KV revision and expiration conditions"],
+      "bindings": ["Authenticated KV operator"],
+      "state": "replicated",
+      "provider": "none",
+      "paths": ["admin"],
+      "permission": "Peer-authenticated operator with the exact namespace",
+      "proof": "Evaluate the conditional edit at the current namespace owner under its configured minimum",
+      "ordering": "Full logical history-qualified conditional revisions in Raft; Fleet decimal conditions remain supported",
+      "recovery": "Preserve revision and expiry through movement and retained restart",
+      "case": "primitives_sql_sessions_kv_ttl_and_revision_conditions",
+      "refusals": {}
+    },
+    {
+      "id": "kv-stateless-identity",
+      "family": "storage-sql-kv",
+      "symbols": [
+        "cellar::sdk::kv::Namespace::put_text_with_identity",
+        "cellar::sdk::kv::Namespace::raft_history",
+        "cellar::sdk::kv::PutIdentity",
+        "cellar::sdk::kv::PutIdentity::command",
+        "cellar::sdk::kv::PutIdentity::new"
+      ],
+      "owners": [
+        "crates/cellar/application/kv/mod.rs",
+        "crates/cellar/application/kv/options.rs",
+        "crates/cellar/application/consensus/group_client/sql_ingress.rs"
+      ],
+      "schemas": ["Exact KV command receipts"],
+      "bindings": ["Named KV namespace"],
+      "state": "replicated",
+      "provider": "none",
+      "paths": ["native", "axum"],
+      "permission": "Declared stateless Raft binding and enrolled target history",
+      "proof": "Original command receipt under the target namespace durability minimum",
+      "ordering": "Application client sequence, immutable input and retry horizon",
+      "recovery": "Replay the original command receipt and preserve the value, revision and expiry",
       "case": "primitives_sql_sessions_kv_ttl_and_revision_conditions",
       "refusals": {}
     },

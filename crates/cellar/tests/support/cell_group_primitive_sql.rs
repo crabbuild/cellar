@@ -20,12 +20,15 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+#[path = "cell_group_primitive_sql_child.rs"]
+mod child;
+
 const ENTRY: &str = "sql-binding";
 const PROBE: &str = "p0";
 const DATABASE: &str = "d0";
 
 /// Each scripted operation and the public symbols it exercises.
-pub const OPERATIONS: [(&str, &[&str]); 15] = [
+pub const OPERATIONS: [(&str, &[&str]); 17] = [
     (
         "migrate",
         &[
@@ -67,6 +70,25 @@ pub const OPERATIONS: [(&str, &[&str]); 15] = [
         ],
     ),
     (
+        "session_resume",
+        &[
+            "cellar::sdk::sql::Database::with_session",
+            "cellar::sdk::sql::Session::get_bookmark",
+        ],
+    ),
+    ("session_rollback", &["cellar::sdk::sql::Session::batch"]),
+    (
+        "foreign_batch",
+        &[
+            "cellar::sdk::sql::Database::batch",
+            "cellar::sdk::sql::Session::batch",
+        ],
+    ),
+    (
+        "database_isolation",
+        &["cellar::sdk::sql::ReadOnlyStatement::first"],
+    ),
+    (
         "reads",
         &[
             "cellar::sdk::sql::PreparedStatement::all",
@@ -86,22 +108,6 @@ pub const OPERATIONS: [(&str, &[&str]); 15] = [
             "cellar::sdk::sql::ReadOnlyStatement::raw",
             "cellar::sdk::sql::ReadResultSet",
             "cellar::sdk::sql::ReadMeta",
-        ],
-    ),
-    (
-        "session_resume",
-        &[
-            "cellar::sdk::sql::Database::with_session",
-            "cellar::sdk::sql::Session::prepare",
-            "cellar::sdk::sql::Session::get_bookmark",
-            "cellar::sdk::sql::PreparedStatement::all",
-        ],
-    ),
-    (
-        "database_isolation",
-        &[
-            "cellar::sdk::sql::Database::prepare_read_only",
-            "cellar::sdk::sql::ReadOnlyStatement::first",
         ],
     ),
     ("dump", &["cellar::sdk::sql::Database::dump"]),
@@ -232,6 +238,7 @@ impl Model {
                     json!({"before": null, "rows": self.rows(i64::MIN), "bookmark": "cellar:primary"}),
                 )
             }
+            "database_isolation" => observed(json!({"matching_tables": 0})),
             "session_resume" => {
                 ensure!(
                     input["bookmark"] == "cellar:primary",
@@ -243,8 +250,12 @@ impl Model {
                     "bookmark": "cellar:primary",
                 }))
             }
-            // d1 was enrolled, but no path has migrated the d0 tables there.
-            "database_isolation" => observed(json!({"matching_tables": 0})),
+            "session_rollback" => observed(json!({
+                "family": "SQL_ERROR", "duplicate": true, "bookmark": null,
+            })),
+            "foreign_batch" => observed(json!({
+                "database": "SQL_TYPE_ERROR", "session": "SQL_TYPE_ERROR", "bookmark": null,
+            })),
             "reads" => {
                 let rows = self.rows(i64::MIN);
                 let mut raw = vec![json!(["id", "v", "n"])];
@@ -366,6 +377,24 @@ struct Response {
     proof: String,
 }
 
+#[derive(Debug)]
+struct Interrupted {
+    command: String,
+    checkpoints: std::num::NonZeroU64,
+}
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "command {} ended after {} committed checkpoints",
+            self.command, self.checkpoints
+        )
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
 struct PathState {
     path: Path,
     model: Model,
@@ -378,6 +407,16 @@ struct PathState {
 pub struct SqlBinding {
     paths: Vec<PathState>,
     minimum: String,
+    pending: BTreeMap<usize, LostWrite>,
+    child: Option<child::HeldChild>,
+}
+
+struct LostWrite {
+    identity: String,
+    input: Value,
+    expected: Expected,
+    state: Value,
+    retry_until: u64,
 }
 
 /// One request, resent unchanged by a same-identity retry.
@@ -421,7 +460,9 @@ const COMMAND_BUDGET: Duration = Duration::from_secs(30);
 /// result. A stateless mutation without a key may already have committed, so
 /// it is never resent: its execution fails instead.
 fn resendable(path: Path, operation: &str) -> bool {
-    path == Path::Sdk || !mutates(operation) || matches!(operation, "write" | "batch_refused")
+    path == Path::Sdk
+        || matches!(operation, "write" | "batch_refused")
+        || (!mutates(operation) && !matches!(operation, "session_rollback" | "foreign_batch"))
 }
 
 fn address(url: &str) -> Result<std::net::SocketAddr> {
@@ -442,13 +483,20 @@ fn command_id() -> Result<String> {
 }
 
 impl SqlBinding {
-    /// Send one request through its path to `base`, a slot's endpoint or a relay.
-    async fn send_raw(
-        &self,
+    async fn send_wire(
         deployment: &Deployment,
         base: &str,
         call: &Call<'_>,
     ) -> Result<(u16, Value)> {
+        let response = Self::wire_request(deployment, base, call)?.send().await?;
+        Ok((response.status().as_u16(), response.json().await?))
+    }
+
+    fn wire_request(
+        deployment: &Deployment,
+        base: &str,
+        call: &Call<'_>,
+    ) -> Result<reqwest::RequestBuilder> {
         let Call {
             path,
             operation,
@@ -469,34 +517,59 @@ impl SqlBinding {
             Path::Native | Path::Axum => deployment
                 .client
                 .post(format!("{base}/{}/sql/{operation}", path.name())),
+            Path::Admin => anyhow::bail!("operator path cannot send a SQL binding request"),
         };
-        let response = request
+        Ok(request
             .bearer_auth(&deployment.token)
             .header("content-type", "application/json")
-            .body(serde_json::to_vec(body)?)
-            .send()
-            .await?;
-        let status = response.status().as_u16();
-        let reply: Value = response.json().await?;
-        Ok((status, reply))
+            .body(serde_json::to_vec(body)?))
     }
 
+    /// Send one request through its path to `base`, a slot's endpoint or a relay.
     async fn send(&self, deployment: &Deployment, base: &str, call: &Call<'_>) -> Result<Response> {
-        let (status, reply) = self.send_raw(deployment, base, call).await?;
         let Call {
-            path, operation, ..
+            path,
+            operation,
+            identity,
+            ..
         } = *call;
+        let (status, reply) = Self::send_wire(deployment, base, call).await?;
+        if path == Path::Sdk && status == 409 && reply["failure"] == "Interrupted" {
+            ensure!(
+                reply["command"] == identity && reply["ambiguous"] == false,
+                "interruption response changed the original identity or outcome"
+            );
+            let checkpoints = reply["checkpoints"]
+                .as_u64()
+                .and_then(std::num::NonZeroU64::new)
+                .context("interruption checkpoint count")?;
+            return Err(Interrupted {
+                command: identity.to_owned(),
+                checkpoints,
+            }
+            .into());
+        }
         let (outcome, proof) = match (path, status) {
-            (Path::Sdk, 200) => (
-                reply["result"].clone(),
-                reply["durability"]
-                    .as_str()
-                    .context("receipt durability")?
-                    .to_owned(),
-            ),
+            (Path::Sdk, 200 | 422) => {
+                ensure!(reply["sequence"]
+                    .as_u64()
+                    .is_some_and(|sequence| sequence > 0));
+                (
+                    reply["result"].clone(),
+                    reply["durability"]
+                        .as_str()
+                        .context("receipt durability")?
+                        .to_owned(),
+                )
+            }
             (Path::Native | Path::Axum, 200 | 422) => (reply, self.minimum.clone()),
             _ => bail!("{} {operation}: {status} {reply}", path.name()),
         };
+        ensure!(
+            (status == 422) == outcome.get("refused").is_some(),
+            "{} {operation}: response status {status} disagrees with {outcome}",
+            path.name()
+        );
         Ok(if let Some(refused) = outcome.get("refused") {
             let code = refused["family"]
                 .as_str()
@@ -535,6 +608,7 @@ impl SqlBinding {
         loop {
             match self.send(deployment, base, call).await {
                 Ok(response) => return Ok(response),
+                Err(error) if error.is::<Interrupted>() => return Err(error),
                 Err(error)
                     if Instant::now() < deadline && resendable(call.path, call.operation) =>
                 {
@@ -560,7 +634,6 @@ impl SqlBinding {
             &json!({"path": path.name(), "database": DATABASE, "operation": "state"}),
         )?;
         let deadline = Instant::now() + RECONCILE;
-        let slot = slot % 3;
         loop {
             let read = async {
                 let response = deployment
@@ -608,6 +681,7 @@ impl SqlBinding {
                 state.path.name(),
                 state.sequence
             ),
+            Path::Admin => anyhow::bail!("operator path cannot allocate a SQL binding identity"),
         })
     }
 
@@ -630,25 +704,6 @@ impl SqlBinding {
             .find(|(name, _)| *name == exchange.operation)
             .map(|(_, symbols)| *symbols)
             .context("unlisted operation")?;
-        ensure!(
-            exchange.observed.kind == exchange.expected.kind
-                && exchange.observed.result == exchange.expected.result
-                && exchange.observed.error.as_deref() == exchange.expected.error,
-            "{} {} returned {:?}, expected {:?}",
-            self.paths[index].path.name(),
-            exchange.operation,
-            exchange.observed,
-            exchange.expected,
-        );
-        ensure!(
-            exchange.observed_state == exchange.expected_state && exchange.duplicates == 0,
-            "{} {} read back {}, expected {}, with {} duplicate commits",
-            self.paths[index].path.name(),
-            exchange.operation,
-            exchange.observed_state,
-            exchange.expected_state,
-            exchange.duplicates,
-        );
         let proof = if exchange.expected.kind == OutcomeKind::Committed {
             exchange.observed.proof.clone()
         } else {
@@ -681,7 +736,7 @@ impl SqlBinding {
         &mut self,
         deployment: &Deployment,
         index: usize,
-        slots: [usize; 2],
+        slot: usize,
         operation: &str,
         input: Value,
     ) -> Result<()> {
@@ -692,10 +747,10 @@ impl SqlBinding {
             .expect(operation, &input, &identity)?;
         let expected_state = self.paths[index].model.state();
         let body = Self::body(path, operation, &identity, &input);
-        let [slot, observer] = slots;
         let base = match path {
-            Path::Sdk => deployment.slots[slot % 3].command.clone(),
-            Path::Native | Path::Axum => deployment.slots[slot % 3].public.clone(),
+            Path::Sdk => &deployment.slots[slot].command,
+            Path::Native | Path::Axum => &deployment.slots[slot].public,
+            Path::Admin => anyhow::bail!("operator path cannot run a SQL binding operation"),
         };
         let call = Call {
             path,
@@ -705,10 +760,16 @@ impl SqlBinding {
             retry_until: retry_until()?,
         };
         let observed = self
-            .reconcile(deployment, &base, &call)
+            .reconcile(deployment, base, &call)
             .await
             .with_context(|| format!("{} {operation}", path.name()))?;
-        let observed_state = self.state(deployment, path, observer).await?;
+        if operation == "session" {
+            let bookmark = observed.result["bookmark"]
+                .as_str()
+                .context("SQL session did not return a bookmark")?;
+            self.paths[index].bookmark = Some(bookmark.to_owned());
+        }
+        let observed_state = self.state(deployment, path, (slot + 1) % 3).await?;
         let duplicates =
             self.paths[index]
                 .model
@@ -724,51 +785,27 @@ impl SqlBinding {
                 observed_state: &observed_state,
                 duplicates,
             },
-        )?;
-        if operation == "session" {
-            self.paths[index].bookmark = Some(
-                observed.result["bookmark"]
-                    .as_str()
-                    .context("session did not return its bookmark")?
-                    .to_owned(),
-            );
-        }
-        Ok(())
+        )
     }
 
-    async fn resume_session(
+    /// Lose a successful reply and verify the commit before any retry.
+    async fn lose_reply(
         &mut self,
         deployment: &Deployment,
         index: usize,
-        slots: [usize; 2],
-    ) -> Result<()> {
-        let bookmark = self.paths[index]
-            .bookmark
-            .as_deref()
-            .context("no observed bookmark to resume")?;
-        let input = json!({"bookmark": bookmark});
-        self.operation(deployment, index, slots, "session_resume", input)
-            .await
-    }
-
-    /// Lose one committed write's reply, verify the commit independently,
-    /// then retry with the original identity through another voter.
-    async fn retry(
-        &mut self,
-        deployment: &Deployment,
-        index: usize,
+        leader: Option<usize>,
         faults: &mut Faults,
     ) -> Result<()> {
         let path = self.paths[index].path;
-        let slot = index % 3;
+        let slot = leader.unwrap_or(index);
         let upstream = match path {
             Path::Sdk => &deployment.slots[slot].command,
             Path::Native | Path::Axum => &deployment.slots[slot].public,
+            Path::Admin => anyhow::bail!("operator path cannot run a SQL binding operation"),
         };
         let relay = Relay::start(address(upstream)?).await?;
         let identity = self.identity(index, deployment, "write")?;
         let input = json!({"id": 2, "v": "two"});
-        let before = self.paths[index].model.clone();
         let expected = self.paths[index].model.expect("write", &input, &identity)?;
         let expected_state = self.paths[index].model.state();
         let body = Self::body(path, "write", &identity, &input);
@@ -778,7 +815,9 @@ impl SqlBinding {
             operation: "write",
             identity: &identity,
             body: &body,
-            retry_until: retry_until()?,
+            // The identity must remain usable throughout membership recovery.
+            // Each individual call still has the regular operation budget.
+            retry_until: retry_until()? + if leader.is_some() { 480_000 } else { 0 },
         };
         relay.arm();
         let through = format!("http://{}", relay.address());
@@ -794,6 +833,7 @@ impl SqlBinding {
             // write is resent with its original identity until one commits.
             let error = match outcome {
                 Ok(response) => bail!("the faulted write was refused: {response:?}"),
+                Err(error) if error.is::<Interrupted>() => return Err(error),
                 Err(error) => error,
             };
             ensure!(
@@ -809,31 +849,93 @@ impl SqlBinding {
         }
         relay.settled(1)?;
         // The commit is verified independently before any retry.
-        let committed = self.state(deployment, path, slot + 2).await?;
+        let committed = self.state(deployment, path, (slot + 2) % 3).await?;
         ensure!(
-            before.duplicates("write", &input, &identity, &committed) == 0
-                && committed["ops"]
-                    .as_array()
-                    .is_some_and(|ops| ops.iter().any(|op| op[0] == identity.as_str())),
-            "the write whose reply was lost did not commit: {committed}"
+            committed == expected_state,
+            "state after the lost reply does not match one write: {committed}"
         );
-        faults.push("commit-reply-lost", &identity);
+        faults.push(path, "commit-reply-lost", &identity);
+        let retry_until = call.retry_until;
+        self.pending.insert(
+            index,
+            LostWrite {
+                identity,
+                input,
+                expected,
+                state: expected_state,
+                retry_until,
+            },
+        );
+        Ok(())
+    }
+
+    async fn recover_reply(
+        &mut self,
+        deployment: &Deployment,
+        index: usize,
+        joined: Option<usize>,
+        faults: &mut Faults,
+    ) -> Result<()> {
+        let path = self.paths[index].path;
+        let LostWrite {
+            identity,
+            input,
+            expected,
+            state: expected_state,
+            retry_until,
+        } = self
+            .pending
+            .remove(&index)
+            .context("missing SQL lost reply")?;
+        let body = Self::body(path, "write", &identity, &input);
+        let call = Call {
+            path,
+            operation: "write",
+            identity: &identity,
+            body: &body,
+            retry_until,
+        };
+        let slot = joined.unwrap_or((index + 1) % 3);
+        let observer = joined.map_or((index + 2) % 3, |_| index % 2);
         let base = match path {
-            Path::Sdk => deployment.slots[(slot + 1) % 3].command.clone(),
-            Path::Native | Path::Axum => deployment.slots[(slot + 1) % 3].public.clone(),
+            Path::Sdk => &deployment.slots[slot].command,
+            Path::Native | Path::Axum => &deployment.slots[slot].public,
+            Path::Admin => anyhow::bail!("operator path cannot run a SQL binding operation"),
         };
         let observed = self
-            .reconcile(deployment, &base, &call)
+            .reconcile(deployment, base, &call)
             .await
             .with_context(|| format!("{} same-identity retry", path.name()))?;
-        let observed_state = self.state(deployment, path, slot + 2).await?;
+        let observed_state = self.state(deployment, path, observer).await?;
         ensure!(
             observed.result == expected.result,
             "the retry returned {} instead of the original {}",
             observed.result,
             expected.result
         );
-        faults.push("same-id-reconciled", &identity);
+        if path != Path::Sdk {
+            let conflicting = Self::body(path, "write", &identity, &json!({"id": 3, "v": "other"}));
+            let refused = self
+                .send(
+                    deployment,
+                    base,
+                    &Call {
+                        body: &conflicting,
+                        ..call
+                    },
+                )
+                .await?;
+            ensure!(
+                refused.kind == OutcomeKind::Refused
+                    && refused.error.as_deref() == Some("SQL_TYPE_ERROR"),
+                "stateless write accepted different input under the original key: {refused:?}"
+            );
+            ensure!(
+                self.state(deployment, path, observer).await? == expected_state,
+                "reusing the stateless key changed the original effect"
+            );
+        }
+        faults.push(path, "same-id-reconciled", &identity);
         let duplicates =
             self.paths[index]
                 .model
@@ -849,11 +951,45 @@ impl SqlBinding {
                 observed_state: &observed_state,
                 duplicates,
             },
-        )
+        )?;
+        if joined.is_some() {
+            let bookmark = self.paths[index]
+                .bookmark
+                .as_deref()
+                .context("prior bookmark")?;
+            let input = json!({"bookmark":bookmark});
+            self.operation(deployment, index, slot, "session_resume", input)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn minority(deployment: &Deployment, slot: usize) -> Result<()> {
+        // The public stateless path independently exercises the kind of read
+        // that requires a quorum. An unresolved write is checked against the
+        // recovered state by each path's original operation ledger.
+        let base = &deployment.slots[slot].public;
+        let identity = command_id()?;
+        let input = json!({"id":999,"v":"minority must refuse"});
+        let read = Self::body(Path::Native, "state", &identity, &Value::Null);
+        let write = Self::body(Path::Native, "write", &identity, &input);
+        let read_url = format!("{base}/native/sql/state");
+        let write_url = format!("{base}/native/sql/write");
+        let (read, write) = tokio::try_join!(
+            deployment.post(&read_url, &read),
+            deployment.post(&write_url, &write),
+        )?;
+        for (status, reply) in [read, write] {
+            ensure!(
+                status == 503 && reply["unresolved"].is_string(),
+                "minority SQL response: {status} {reply}"
+            );
+        }
+        Ok(())
     }
 
     async fn baseline(&mut self, deployment: &Deployment, index: usize) -> Result<()> {
-        let script: [(&str, Value); 13] = [
+        let script = [
             ("migrate", Value::Null),
             ("migrations", Value::Null),
             ("write", json!({"id": 1, "v": "one"})),
@@ -861,6 +997,9 @@ impl SqlBinding {
             ("exec", Value::Null),
             ("batch_refused", Value::Null),
             ("session", Value::Null),
+            ("session_resume", Value::Null),
+            ("session_rollback", Value::Null),
+            ("foreign_batch", Value::Null),
             ("reads", Value::Null),
             ("read_only", Value::Null),
             ("dump", Value::Null),
@@ -868,24 +1007,20 @@ impl SqlBinding {
             ("bind_values", Value::Null),
             ("limits", Value::Null),
         ];
-        for (step, (operation, input)) in script.into_iter().enumerate() {
-            let slot = index + step;
-            self.operation(deployment, index, [slot, slot + 1], operation, input)
-                .await?;
-            if operation == "session" {
-                self.resume_session(deployment, index, [slot + 1, slot + 2])
-                    .await?;
+        for (step, (operation, mut input)) in script.into_iter().enumerate() {
+            if operation == "session_resume" {
+                let bookmark = self.paths[index]
+                    .bookmark
+                    .as_deref()
+                    .context("prior bookmark")?;
+                input = json!({"bookmark": bookmark});
             }
+            self.operation(deployment, index, (index + step) % 3, operation, input)
+                .await?;
         }
         if deployment.configuration.occupancy == 2 {
-            self.operation(
-                deployment,
-                index,
-                [index, index + 1],
-                "database_isolation",
-                Value::Null,
-            )
-            .await?;
+            self.operation(deployment, index, index, "database_isolation", Value::Null)
+                .await?;
         }
         Ok(())
     }
@@ -900,6 +1035,7 @@ impl SqlBinding {
             let base = match path {
                 Path::Sdk => &deployment.slots[slot].command,
                 Path::Native | Path::Axum => &deployment.slots[slot].public,
+                Path::Admin => anyhow::bail!("Admin is not an ordinary SQL probe"),
             };
             for (operation, input) in [
                 ("state", Value::Null),
@@ -914,13 +1050,13 @@ impl SqlBinding {
                     body: &body,
                     retry_until: retry_until()?,
                 };
-                let (status, reply) = self
-                    .send_raw(deployment, base, &call)
+                let (status, reply) = Self::send_wire(deployment, base, &call)
                     .await
                     .with_context(|| format!("minority {} {operation}", path.name()))?;
                 let refused = match path {
                     Path::Sdk => matches!(status, 503 | 504) && reply["failure"].is_string(),
                     Path::Native | Path::Axum => status == 503 && reply["unresolved"].is_string(),
+                    Path::Admin => false,
                 };
                 ensure!(
                     refused,
@@ -938,16 +1074,21 @@ impl SqlBinding {
         slot: usize,
     ) -> Result<()> {
         for index in 0..self.paths.len() {
-            self.resume_session(deployment, index, [slot, slot]).await?;
+            let bookmark = self.paths[index]
+                .bookmark
+                .clone()
+                .context("prior bookmark")?;
+            self.operation(
+                deployment,
+                index,
+                slot,
+                "session_resume",
+                json!({"bookmark":bookmark}),
+            )
+            .await?;
             if deployment.configuration.occupancy == 2 {
-                self.operation(
-                    deployment,
-                    index,
-                    [slot, slot],
-                    "database_isolation",
-                    Value::Null,
-                )
-                .await?;
+                self.operation(deployment, index, slot, "database_isolation", Value::Null)
+                    .await?;
             }
         }
         Ok(())
@@ -955,30 +1096,8 @@ impl SqlBinding {
 
     /// Enroll the probe cells and create the databases the occupancy needs.
     async fn create(&mut self, deployment: &Deployment) -> Result<()> {
-        let cells = deployment.configuration.occupancy;
-        ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
-        for cell in 0..cells {
-            let mut enrolled = false;
-            for attempt in 0..30 {
-                let slot = &deployment.slots[attempt % 3];
-                let response = deployment
-                    .client
-                    .post(format!("{}/enroll/p{cell}", slot.command))
-                    .bearer_auth(&deployment.token)
-                    .header("x-creation-id", hex::encode([0x30 + cell as u8; 16]))
-                    .header(
-                        "x-command-timeout-ms",
-                        COMMAND_BUDGET.as_millis().to_string(),
-                    )
-                    .send()
-                    .await?;
-                if response.status() == 200 {
-                    enrolled = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            ensure!(enrolled, "probe cell p{cell} did not enroll");
+        deployment.enroll_probes(COMMAND_BUDGET).await?;
+        for cell in 0..deployment.configuration.occupancy {
             // A binding call creates its database cell. Reading the migration
             // ledger is idempotent, so an unresolved attempt is simply resent.
             let body = json!({"path": "native", "database": format!("d{cell}"), "operation": "migrations"});
@@ -1005,7 +1124,11 @@ impl FamilyDriver for SqlBinding {
     fn coverage(&self) -> Vec<(&'static str, Vec<Path>)> {
         OPERATIONS
             .iter()
-            .flat_map(|(_, symbols)| symbols.iter().map(|symbol| (*symbol, Path::ALL.to_vec())))
+            .flat_map(|(_, symbols)| {
+                symbols
+                    .iter()
+                    .map(|symbol| (*symbol, Path::APPLICATION.to_vec()))
+            })
             .collect()
     }
 
@@ -1017,7 +1140,7 @@ impl FamilyDriver for SqlBinding {
                 "unknown durability minimum {}",
                 self.minimum
             );
-            self.paths = Path::ALL
+            self.paths = Path::APPLICATION
                 .into_iter()
                 .map(|path| PathState {
                     path,
@@ -1041,7 +1164,16 @@ impl FamilyDriver for SqlBinding {
             for index in 0..self.paths.len() {
                 match phase {
                     Phase::Baseline => self.baseline(deployment, index).await?,
-                    Phase::Retry => self.retry(deployment, index, faults).await?,
+                    Phase::LoseReplies { leader } => {
+                        self.lose_reply(deployment, index, leader, faults).await?
+                    }
+                    Phase::Reconcile { joined } => {
+                        self.recover_reply(deployment, index, joined, faults)
+                            .await?
+                    }
+                    Phase::Minority { survivor } => {
+                        return Self::minority(deployment, survivor).await
+                    }
                 }
             }
             Ok(())
@@ -1055,5 +1187,36 @@ impl FamilyDriver for SqlBinding {
             .find(|state| state.path == path)
             .context("no records for this path")?;
         Ok(std::mem::take(&mut state.records))
+    }
+
+    fn hold_child<'a>(
+        &'a mut self,
+        deployment: &'a Deployment,
+        leader: usize,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.child = Some(child::HeldChild::start(deployment, leader, faults).await?);
+            Ok(())
+        })
+    }
+
+    fn recover_child<'a>(
+        &'a mut self,
+        deployment: &'a Deployment,
+        leader: usize,
+        faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let child = self.child.take().context("missing held SQL child")?;
+            let record = child.recover(self, deployment, leader, faults).await?;
+            self.paths
+                .iter_mut()
+                .find(|state| state.path == Path::Sdk)
+                .context("missing SDK path")?
+                .records
+                .push(record);
+            Ok(())
+        })
     }
 }

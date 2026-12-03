@@ -156,6 +156,19 @@ only after the read-only transaction closes successfully. Existing
 receipt expiry and source transfer IDs remain unchanged; an uncertain source
 must retain its original transfer identity and payload.
 
+When finite Queue retention is configured, the destination's scheduled sweep
+also expires transfer receipts. Purge leaves live receipts in place through
+their configured horizon. Once the receipt has been swept, an authenticated
+transfer under the old ID is a new enqueue and writes a new receipt. Exact
+retry of that new enqueue still creates only one message.
+
+The first native idle-expiry run stopped before the post-horizon replay.
+Its assertion waited for two Raft commits. The retained destination images
+from all three voters showed the same single maintenance command, committed
+within 100 ms of expiry, with both the receipt and its work item removed.
+The corrected fixture observes an applied advance under the same leader and
+still requires an exact post-expiry enqueue followed by a deduplicated retry.
+
 This is an internal schema cutover. Receipts without a complete binary
 fingerprint cannot prove payload identity, so their schema refuses without
 migrating or deleting stored messages. Raft namespace initialization includes

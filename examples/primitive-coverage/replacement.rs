@@ -1,218 +1,133 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Managed voter replacement controls for the primitive fixture's operator.
-use crate::configuration::{Config, INITIAL_VOTERS};
+//! Fixture operator for exact, resource-backed managed voter replacement.
+use crate::{
+    configuration::{id, Config, Namespace, INITIAL_VOTERS, TIMEOUT},
+    ingress::{bearer_matches, failure},
+};
 use anyhow::{ensure, Context as _, Result};
 use axum::{
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
-    routing::{get, post},
+    routing::post,
     Json, Router,
 };
-use cellar::sdk::{
-    consensus::{verification::cell_groups::RangeDirectory, *},
-    ExecutionDomain,
+use cellar::{
+    application::consensus::verification::cell_groups::RangeDirectory,
+    sdk::{consensus::*, ExecutionDomain},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
-use subtle::ConstantTimeEq as _;
-
-const TIMEOUT: Duration = Duration::from_secs(30);
-type Reply = (StatusCode, Json<Value>);
+use std::sync::Arc;
 
 struct Operator {
-    config: Config,
     token: String,
-    catalog: FleetCatalog,
-    directories: Vec<RangeDirectory>,
+    principal: &'static str,
+    fleet: FleetCatalog,
     observer: RaftCells,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reserve {
-    reservation: [u8; 16],
-    operation: [u8; 16],
-    source_slot: usize,
-    obsolete: u64,
-    expected_membership_revision: u64,
-    expected_fleet_revision: u64,
-    attestation: FleetResourceAttestation,
+    namespaces: &'static [Namespace],
+    directories: Vec<RangeDirectory>,
+    nodes: Vec<NodeId>,
+    standby_disk: DiskLineage,
     peak: FleetResourceBounds,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reconcile {
-    reservation: [u8; 16],
+struct Reserve {
+    namespace: String,
+    source_slot: usize,
+    removed_slot: usize,
+    reservation: String,
+    operation: String,
+    fleet_revision: u64,
+    membership_revision: u64,
     attestation: FleetResourceAttestation,
 }
 
-pub async fn router(
-    config: &Config,
-    domain: &ExecutionDomain,
-    observer: &RaftCells,
-    declarations: &[RaftNamespaceRegistration],
-) -> Result<Router> {
-    let catalog = config.fleet(domain)?;
-    let adapter = Catalog::new(config.store()?, config.catalog())?;
-    let mut directories = Vec::new();
-    for declaration in declarations {
-        directories.push(RangeDirectory::new(
-            adapter
-                .existing_namespace(declaration.namespace.clone())
-                .await?,
-            DirectoryLimits::default(),
-        )?);
-    }
-    Ok(Router::new()
-        .route(
-            "/primitive/replacement/{namespace}/membership",
-            get(membership),
-        )
-        .route("/primitive/replacement/{namespace}/reserve", post(reserve))
-        .route("/primitive/replacement/reconcile", post(reconcile))
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
-        .with_state(Arc::new(Operator {
-            config: config.clone(),
-            token: config.token()?,
-            catalog,
-            directories,
-            observer: observer.clone(),
-        })))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Advance {
+    reservation: String,
+    attestation: FleetResourceAttestation,
+    from_s3: bool,
 }
 
 impl Operator {
-    fn authorized(&self, headers: &HeaderMap) -> bool {
-        let mut credentials = headers.get_all("authorization").iter();
-        matches!((credentials.next(), credentials.next()), (Some(value), None)
-            if bool::from(value.as_bytes().ct_eq(format!("Bearer {}", self.token).as_bytes())))
-    }
-
-    fn standby(&self, attestation: &FleetResourceAttestation) -> Result<RaftPeerNode> {
-        ensure!(self.config.voters.len() > INITIAL_VOTERS, "no standby slot");
-        let peer = self.config.peer(INITIAL_VOTERS)?;
+    fn validate_standby(&self, attestation: &FleetResourceAttestation) -> Result<()> {
         ensure!(
-            attestation.boot.node == peer.node.bytes()
-                && attestation.boot.disk == peer.disk.bytes(),
-            "replacement attestation names another standby"
+            attestation.boot.node == self.nodes[INITIAL_VOTERS].bytes()
+                && attestation.boot.disk == self.standby_disk.bytes(),
+            "the attestation must identify the configured standby"
         );
-        Ok(peer)
+        Ok(())
     }
 
-    fn movement(&self, name: &str, request: Reserve) -> Result<FleetMovementRequest> {
+    fn movement(&self, request: Reserve) -> Result<FleetMovementRequest> {
+        self.validate_standby(&request.attestation)?;
         let namespace = self
-            .config
-            .namespaces()
-            .into_iter()
-            .find(|namespace| namespace.name() == name)
-            .context("unknown primitive namespace")?;
+            .namespaces
+            .iter()
+            .copied()
+            .find(|namespace| namespace.name() == request.namespace)
+            .context("unknown deployment namespace")?;
         ensure!(
-            request.source_slot < INITIAL_VOTERS,
-            "replacement source is not an initial voter"
+            request.source_slot < INITIAL_VOTERS && request.removed_slot < INITIAL_VOTERS,
+            "source and removed slots must be initial voters"
         );
-        let standby = self.standby(&request.attestation)?;
-        let source = self.config.node(request.source_slot)?;
+        let operation = id(&request.operation)?;
         Ok(FleetMovementRequest {
             resources: FleetResourceRequest {
                 identity: FleetRequestIdentity {
-                    id: request.reservation,
-                    operation: request.operation,
-                    principal: self.config.principal().into(),
-                    expected_revision: request.expected_fleet_revision,
+                    id: id(&request.reservation)?,
+                    operation,
+                    principal: self.principal.into(),
+                    expected_revision: request.fleet_revision,
                 },
                 group: namespace.group()?,
                 attestation: request.attestation,
-                peak: request.peak,
+                peak: self.peak,
             },
-            source,
+            source: self.nodes[request.source_slot],
             plan: RepairPlan {
-                id: ProposalId::new(request.operation)?,
+                id: ProposalId::new(operation)?,
                 policy_revision: 1,
-                expected_revision: LogIndex::new(request.expected_membership_revision),
-                obsolete: MemberId::new(request.obsolete)?,
+                expected_revision: LogIndex::new(request.membership_revision),
+                obsolete: MemberId::new(request.removed_slot as u64 + 1)?,
                 replacement: JoiningMember {
                     member: MemberId::new(INITIAL_VOTERS as u64 + 1)?,
-                    node: standby.node,
-                    disk: standby.disk,
+                    node: self.nodes[INITIAL_VOTERS],
+                    disk: self.standby_disk,
                 },
             },
         })
     }
 }
 
-fn refusal(status: StatusCode, error: impl std::fmt::Display) -> Reply {
-    (status, Json(json!({"error": error.to_string()})))
-}
+type Reply = (StatusCode, Json<Value>);
 
-fn catalog_refusal(error: FleetCatalogError) -> Reply {
-    let status = match error {
-        FleetCatalogError::Invalid(_) => StatusCode::BAD_REQUEST,
-        FleetCatalogError::Conflict | FleetCatalogError::PayloadConflict => StatusCode::CONFLICT,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    refusal(status, error)
-}
-
-async fn membership(
-    State(operator): State<Arc<Operator>>,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-) -> Reply {
-    if !operator.authorized(&headers) {
-        return refusal(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    let Some(namespace) = operator
-        .config
-        .namespaces()
-        .into_iter()
-        .find(|namespace| namespace.name() == name)
-    else {
-        return refusal(StatusCode::NOT_FOUND, "unknown primitive namespace");
-    };
-    let observed = async {
-        Ok::<_, anyhow::Error>(
-            operator
-                .observer
-                .group(namespace.group()?)?
-                .quorum_membership(TIMEOUT)
-                .await?,
-        )
-    }
-    .await;
-    match observed {
-        Ok(observed) => (
-            StatusCode::OK,
-            Json(json!({
-                "membership_revision": observed.membership().revision().get(),
-                "voters": &observed.configuration().voters,
-                "outgoing_voters": &observed.configuration().voters_outgoing,
-            })),
-        ),
-        Err(error) => refusal(StatusCode::SERVICE_UNAVAILABLE, error),
-    }
+fn bad_request(error: anyhow::Error) -> Reply {
+    failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false)
 }
 
 async fn reserve(
     State(operator): State<Arc<Operator>>,
-    Path(namespace): Path<String>,
     headers: HeaderMap,
     Json(request): Json<Reserve>,
 ) -> Reply {
-    if !operator.authorized(&headers) {
-        return refusal(StatusCode::UNAUTHORIZED, "unauthorized");
+    if !bearer_matches(&headers, &operator.token) {
+        return failure(StatusCode::UNAUTHORIZED, "unauthorized", false);
     }
-    let request = match operator.movement(&namespace, request) {
+    let request = match operator.movement(request) {
         Ok(request) => request,
-        Err(error) => return refusal(StatusCode::BAD_REQUEST, error),
+        Err(error) => return bad_request(error),
     };
     let result = async {
-        let snapshot = operator.catalog.read(TIMEOUT).await?;
+        let cut = operator.fleet.read(TIMEOUT).await?;
         operator
-            .catalog
+            .fleet
             .reserve_movement(
-                &snapshot,
+                &cut,
                 &request,
                 &operator.observer,
                 &operator.directories,
@@ -222,42 +137,42 @@ async fn reserve(
     }
     .await;
     match result {
-        Ok(admitted) => (
+        Ok(admission) => (
             StatusCode::OK,
             Json(json!({
-                "reservation": hex::encode(request.resources.identity.id),
-                "applied_revision": admitted.resources().applied_revision(),
+                "reservation": hex::encode(admission.resources().request()),
+                "applied_revision": admission.resources().applied_revision(),
             })),
         ),
-        Err(error) => catalog_refusal(error),
+        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), true),
     }
 }
 
-async fn reconcile(
+async fn advance(
     State(operator): State<Arc<Operator>>,
     headers: HeaderMap,
-    Json(request): Json<Reconcile>,
+    Json(request): Json<Advance>,
 ) -> Reply {
-    if !operator.authorized(&headers) {
-        return refusal(StatusCode::UNAUTHORIZED, "unauthorized");
+    if !bearer_matches(&headers, &operator.token) {
+        return failure(StatusCode::UNAUTHORIZED, "unauthorized", false);
     }
-    if let Err(error) = operator.standby(&request.attestation) {
-        return refusal(StatusCode::BAD_REQUEST, error);
-    }
-    let from_s3 = match operator.config.durability() {
-        Ok(minimum) => minimum == Durability::S3,
-        Err(error) => return refusal(StatusCode::BAD_REQUEST, error),
-    };
-    let request = FleetMovementExecutionRequest {
-        reservation: request.reservation,
-        attestation: request.attestation,
-        from_s3,
+    let execution = (|| -> Result<_> {
+        operator.validate_standby(&request.attestation)?;
+        Ok(FleetMovementExecutionRequest {
+            reservation: id(&request.reservation)?,
+            attestation: request.attestation,
+            from_s3: request.from_s3,
+        })
+    })();
+    let execution = match execution {
+        Ok(execution) => execution,
+        Err(error) => return bad_request(error),
     };
     let result = async {
-        let snapshot = operator.catalog.read(TIMEOUT).await?;
+        let cut = operator.fleet.read(TIMEOUT).await?;
         operator
-            .catalog
-            .reconcile_movement(&snapshot, &request, &operator.observer, TIMEOUT)
+            .fleet
+            .reconcile_movement(&cut, &execution, &operator.observer, TIMEOUT)
             .await
     }
     .await;
@@ -271,6 +186,47 @@ async fn reconcile(
                 "observed_revision": progress.observed_revision,
             })),
         ),
-        Err(error) => catalog_refusal(error),
+        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), true),
     }
+}
+
+pub async fn router(
+    config: &Config,
+    token: String,
+    domain: &ExecutionDomain,
+    service: &RaftCells,
+    declarations: &[RaftNamespaceRegistration],
+) -> Result<Router> {
+    if config.voters.len() == INITIAL_VOTERS {
+        return Ok(Router::new());
+    }
+    let catalog = Catalog::new(config.store()?, config.catalog())?;
+    let mut directories = Vec::with_capacity(declarations.len());
+    for registration in declarations {
+        let namespace = domain
+            .run(catalog.existing_namespace(registration.namespace.clone()))
+            .await??;
+        directories.push(RangeDirectory::new(namespace, DirectoryLimits::default())?);
+    }
+    let operator = Operator {
+        token,
+        principal: config.principal(),
+        fleet: config.fleet(domain)?,
+        observer: service.clone(),
+        namespaces: config.target.namespaces(),
+        directories,
+        nodes: (0..config.voters.len())
+            .map(|slot| config.node(slot))
+            .collect::<Result<_>>()?,
+        standby_disk: config.peer(INITIAL_VOTERS)?.disk,
+        peak: FleetResourceBounds {
+            engine_slots: 1,
+            durable_bytes: RaftHostOptions::default().images.max_bytes,
+            memory_bytes: 8 * 1024 * 1024,
+        },
+    };
+    Ok(Router::new()
+        .route("/primitive/replacement/reserve", post(reserve))
+        .route("/primitive/replacement/advance", post(advance))
+        .with_state(Arc::new(operator)))
 }

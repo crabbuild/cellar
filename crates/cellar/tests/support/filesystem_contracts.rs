@@ -14,6 +14,10 @@ use std::sync::{
     Arc,
 };
 
+#[path = "filesystem_io_contracts.rs"]
+mod io;
+pub(crate) use io::{io_and_partial_outcomes, permissions_and_sync_affinity};
+
 fn affinity(error: Error) {
     assert_eq!(
         (error.code, error.errno, error.outcome),

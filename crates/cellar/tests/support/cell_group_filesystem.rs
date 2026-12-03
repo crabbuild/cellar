@@ -3,7 +3,7 @@
 //! Filesystem isolation, transaction authority and retained RF3 recovery.
 
 use super::*;
-use cellar::sdk::filesystem::{Errno, File, Filesystem, OpenOptions, Policy};
+use cellar::sdk::filesystem::{Errno, Error as FsError, File, Filesystem, OpenOptions, Policy};
 use cellar::sdk::fleet_operations::{
     RaftFleetControl, RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetTransitionGroup,
 };
@@ -20,7 +20,7 @@ fn snapshot(storage: &Storage) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn retained_receipt(original: &CommandReceipt, replay: &CommandReceipt) -> Result<()> {
+pub(super) fn retained_receipt(original: &CommandReceipt, replay: &CommandReceipt) -> Result<()> {
     ensure!(
         replay.id == original.id && replay.result == original.result,
         "retry changed the stored command identity or result"
@@ -35,6 +35,75 @@ fn retained_receipt(original: &CommandReceipt, replay: &CommandReceipt) -> Resul
     ensure!(
         replay.witness.group == original.witness.group && replay.durability == original.durability
     );
+    Ok(())
+}
+
+fn refuse_erasure(storage: &Storage, fs: &Filesystem, stage: &str) -> Result<()> {
+    let before = (storage.get_json("value")?, fs.statvfs()?);
+    let failure = storage
+        .delete_all()
+        .err()
+        .with_context(|| format!("delete_all accepted {stage}"))?;
+    let failure = failure
+        .downcast_ref::<FsError>()
+        .context("filesystem refusal")?;
+    ensure!(
+        failure.errno == Errno::EBUSY && failure.code == "FilesystemPresent",
+        "unexpected delete_all refusal for {stage}: {failure:?}"
+    );
+    ensure!(
+        before == (storage.get_json("value")?, fs.statvfs()?),
+        "delete_all changed business or filesystem state with {stage}"
+    );
+    Ok(())
+}
+
+fn erase_quiescent_filesystem(storage: &Storage, fs: &Filesystem) -> Result<()> {
+    refuse_erasure(storage, fs, "linked entries")?;
+    ensure!(snapshot(storage)? == b"initial");
+    let root = fs.stat("/")?;
+    fs.unlink("/value")?;
+    fs.rmdir("/dir")?;
+    refuse_erasure(storage, fs, "unfinished reclamation")?;
+    ensure!(fs.collect_garbage()? > 0);
+    let quiescent = fs.statvfs()?;
+    ensure!(quiescent.inodes == 1 && quiescent.allocated_bytes == 0);
+
+    // Opening the root leaves no linked entries or garbage to explain a refusal.
+    let pinned_root = fs.opendir("/")?;
+    refuse_erasure(storage, fs, "an open root descriptor")?;
+    pinned_root.closedir()?;
+    storage.delete_all()?;
+    ensure!(storage.get_json("value")?.is_none());
+    ensure!(fs.stat("/")?.inode == root.inode && fs.statvfs()? == quiescent);
+    Ok(())
+}
+
+fn leave_unlinked_file(fs: &Filesystem) -> Result<()> {
+    const CHUNK: usize = 64 * 1024;
+    fs.write_file("/garbage", &vec![7; 3 * CHUNK])?;
+    let held = fs.open("/garbage", OpenOptions::read_write())?;
+    fs.rename("/garbage", "/rewritten")?;
+    ensure!(fs.stat("/rewritten")?.inode == held.fstat()?.inode);
+
+    // Shrinking hides two chunks. A write back into the discarded range
+    // must survive collection, and the other chunk must become a hole.
+    held.ftruncate(CHUNK as u64)?;
+    ensure!(held.pwrite(b"new", (2 * CHUNK) as u64)? == 3);
+    let allocated = fs.statvfs()?.allocated_bytes;
+    ensure!(fs.collect_garbage()? > 0);
+    ensure!(fs.statvfs()?.allocated_bytes + CHUNK as u64 == allocated);
+    let mut expected = vec![7; CHUNK];
+    expected.resize(2 * CHUNK, 0);
+    expected.extend_from_slice(b"new");
+    ensure!(fs.read_file("/rewritten")? == expected);
+
+    fs.unlink("/rewritten")?;
+    fs.collect_garbage()?;
+    ensure!(held.fstat()?.nlink == 0, "live inode was reclaimed");
+    let mut tail = [0; 3];
+    ensure!(held.pread(&mut tail, (2 * CHUNK) as u64)? == tail.len() && tail == *b"new");
+    held.close()?;
     Ok(())
 }
 
@@ -86,12 +155,11 @@ impl Cell for Files {
                     *self.escaped.lock().unwrap() = Some(file);
                 }
                 "Orphan" => {
-                    fs.write_file("/garbage", &vec![7; 3 * 64 * 1024])?;
-                    let held = fs.open("/garbage", OpenOptions::read_only())?;
-                    fs.unlink("/garbage")?;
-                    fs.collect_garbage()?;
-                    ensure!(held.fstat()?.nlink == 0, "live inode was reclaimed");
-                    held.close()?;
+                    leave_unlinked_file(&fs)?;
+                }
+                "EraseProbe" => {
+                    erase_quiescent_filesystem(&storage, &fs)?;
+                    return Ok(Output::Rpc(RpcData::Json("true".into())));
                 }
                 "Read" => (),
                 _ => anyhow::bail!("unknown filesystem operation"),
@@ -151,7 +219,12 @@ fn application(writes: Arc<AtomicUsize>) -> Result<Arc<Registry>> {
                     .is_ok(),
             )])
         })?;
-    for (method, digest) in [("Write", 155), ("Read", 156), ("Orphan", 157)] {
+    for (method, digest) in [
+        ("Write", 155),
+        ("Read", 156),
+        ("Orphan", 157),
+        ("EraseProbe", 174),
+    ] {
         class = class.json_cell_rpc(method, [digest; 32])?;
     }
     Ok(Arc::new(
@@ -345,12 +418,214 @@ async fn move_voter(cluster: &ManagedCluster, history: &CellHistory, retry: u64)
     Ok(())
 }
 
+pub async fn qualify_cold_gc(real_rustfs: bool) -> Result<()> {
+    for rooted in [false, true] {
+        for (minimum, case) in [
+            (Durability::Quorum, "filesystem-cold-gc-quorum"),
+            (Durability::S3, "filesystem-cold-gc-s3"),
+        ] {
+            let store = Arc::new(if real_rustfs {
+                catalog_fault::Store::around(rustfs::store(case, rooted)?)
+            } else {
+                catalog_fault::Store::default()
+            });
+            cold_gc(rooted, minimum, store).await.with_context(|| {
+                format!("cold filesystem GC extents={rooted} minimum={minimum:?}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn cold_gc(
+    rooted: bool,
+    minimum: Durability,
+    store: Arc<catalog_fault::Store>,
+) -> Result<()> {
+    const CHUNK: usize = 64 * 1024;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let factories = attempts.clone();
+    let class = RaftClass::new("Counter", 1, [201; 32])?
+        .filesystem(Policy::default())?
+        .initializer([202; 32], |_, transaction| {
+            let storage = transaction.storage()?;
+            let fs = storage.fs()?;
+            fs.write_file("/kept", b"keep")?;
+            fs.write_file("/orphan", &vec![7; 2 * CHUNK])?;
+            fs.unlink("/orphan")?;
+            ensure!(fs.statvfs()?.allocated_bytes == (3 * CHUNK) as u64);
+            storage.put_json("value", &json!("keep"))?;
+            Ok(())
+        })?
+        .query("Usage", [203; 32], |query, _| {
+            let storage = query.storage();
+            let fs = storage.fs()?;
+            let usage = fs.statvfs()?;
+            ensure!(fs.read_file("/kept")? == b"keep");
+            ensure!(storage.get_json("value")? == Some(json!("keep")));
+            Ok(serde_json::to_vec(&(usage.inodes, usage.allocated_bytes))?)
+        })?
+        .json_cell_rpc("Read", [204; 32])?;
+    let application = Arc::new(
+        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
+            class,
+            move |_, _| {
+                factories.fetch_add(1, Ordering::AcqRel);
+                anyhow::bail!("filesystem business constructor is unavailable")
+            },
+        )?,
+    );
+    let options = configuration::options("cold-filesystem-gc");
+    application.validate_configuration(&options)?;
+    let definition = application.resolve_raft_class("Counter")?;
+    let mut fixture =
+        Fixture::with_definition_policies(rooted, vec![(definition, minimum)], application, store)
+            .await?;
+    fixture.configuration = Some(options);
+    fixture.sql_workers = 1;
+    fixture.cell_limits.filesystem.gc_batch_chunks = 1;
+    fixture.effects = Some(RaftEffectOptions {
+        callback_timeout_ms: 5000,
+        ..Default::default()
+    });
+    let domain = fixture.domain.clone();
+    let mut cluster = Box::pin(ManagedCluster::start_with_applications(
+        fixture,
+        &[],
+        ArchiveSetup::Initialized,
+        false,
+        None,
+        FirstGroupSetup::Normal,
+    ))
+    .await?;
+    let work = domain
+        .run(async {
+            let group = cluster.history;
+            let leader = managed_fixture::leader(&cluster.hosts, group).await?;
+            let group = cluster.hosts[leader].group(group)?;
+            let before = group.observe_partition(TIMEOUT).await?;
+            ensure!(before.cells == 0);
+            let history = CellHistory {
+                cluster: cluster.history.cluster,
+                namespace: cluster.history.namespace,
+                cell: CellId::new("Counter:cold-filesystem")?,
+                incarnation: IncarnationId::new([205; 16])?,
+            };
+            let cell = cluster.hosts[leader].cell(history)?;
+            let enrollment = cell
+                .enroll(
+                    CellEnrollmentRequest {
+                        creation: ProposalId::new([206; 16])?,
+                        durability: minimum,
+                    },
+                    TIMEOUT,
+                )
+                .await?;
+            ensure!(enrollment.durability() == minimum);
+            drop(enrollment);
+
+            // Sample group metadata only. One enrollment and three reclamation
+            // batches must publish a new leaf. Each batch removes one chunk or
+            // the now-empty inode and first publishes its independent claim.
+            let target = before.workload.applied_writes + 7;
+            cellar::asyncrt::timeout(Duration::from_secs(20), async {
+                loop {
+                    ensure!(
+                        attempts.load(Ordering::Acquire) == 0,
+                        "filesystem work entered the cold business constructor"
+                    );
+                    let observed = group.observe_partition(TIMEOUT).await?;
+                    if observed.workload.applied_writes >= target {
+                        ensure!(observed.cells == 1);
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("cold filesystem reclamation did not publish its batches")??;
+
+            let usage = cell
+                .query(
+                    ProposalId::new([207; 16])?,
+                    &cell.contract("Usage")?,
+                    Vec::new(),
+                    QueryOptions::default(),
+                )
+                .await?;
+            ensure!(serde_json::from_slice::<(u64, u64)>(&usage.result)? == (2, CHUNK as u64));
+            ensure!(attempts.load(Ordering::Acquire) == 0);
+
+            // Confirm the factory would refuse an actual business command.
+            // This request is issued only after the idle-recovery oracle.
+            let command = CommandOptions {
+                durability: minimum,
+                ..CommandOptions::new(
+                    CommandId::new(ClientId::new([208; 16])?, 1)?,
+                    u64::try_from(cellar::asyncrt::wall_ms())? + 60_000,
+                )
+            };
+            ensure!(cell
+                .command(&cell.contract("Read")?, b"[]".to_vec(), command)
+                .await
+                .is_err());
+            ensure!(attempts.load(Ordering::Acquire) > 0);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(std::convert::identity);
+    let joined =
+        managed_fixture::close_group_nodes(std::mem::take(&mut cluster.nodes), &cluster.hosts)
+            .await;
+    domain.shutdown().await;
+    work?;
+    joined
+}
+
 pub async fn qualify(real_rustfs: bool) -> Result<()> {
     qualify_mode(real_rustfs, false).await
 }
 
 pub async fn qualify_lifecycle(real_rustfs: bool) -> Result<()> {
     qualify_mode(real_rustfs, true).await
+}
+
+async fn verify_erasure(
+    cluster: &ManagedCluster,
+    leader: usize,
+    minimum: Durability,
+    tag: u8,
+) -> Result<()> {
+    let group = cluster.history;
+    let cell = cluster.hosts[leader].cell(CellHistory {
+        cluster: group.cluster,
+        namespace: group.namespace,
+        cell: CellId::new(format!("Counter:filesystem-erase-{tag}"))?,
+        incarnation: IncarnationId::new([tag; 16])?,
+    })?;
+    cell.enroll(
+        CellEnrollmentRequest {
+            creation: ProposalId::new([tag; 16])?,
+            durability: minimum,
+        },
+        TIMEOUT,
+    )
+    .await?;
+    let contract = cell.contract("EraseProbe")?;
+    let options = CommandOptions {
+        durability: minimum,
+        ..CommandOptions::new(
+            CommandId::new(ClientId::new([tag; 16])?, 1)?,
+            u64::try_from(cellar::asyncrt::wall_ms())? + 60_000,
+        )
+    };
+    let receipt = cell
+        .command(&contract, b"[]".to_vec(), options.clone())
+        .await?;
+    ensure!(receipt.result == b"true" && receipt.durability == minimum);
+    let replay = cell.command(&contract, b"[]".to_vec(), options).await?;
+    retained_receipt(&receipt, &replay)
 }
 
 async fn qualify_mode(real_rustfs: bool, lifecycle: bool) -> Result<()> {
@@ -607,6 +882,8 @@ async fn qualify_mode(real_rustfs: bool, lifecycle: bool) -> Result<()> {
                         .await?;
                     ensure!(observed.result == serde_json::from_slice::<Vec<u8>>(&receipt.result)?);
                 }
+                verify_erasure(&cluster, resumed_leader, Durability::Quorum, 175).await?;
+                verify_erasure(&cluster, resumed_leader, Durability::S3, 176).await?;
                 let cell = cluster.hosts[0].cell(refusal_history)?;
                 let stopped = cluster.nodes.split_off(1);
                 for node in stopped {

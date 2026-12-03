@@ -40,6 +40,35 @@ pub enum Mode {
     Unmanaged,
 }
 
+pub const INITIAL_VOTERS: usize = 3;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Target {
+    #[default]
+    Sql,
+    Kv,
+    Queue,
+}
+
+impl Target {
+    pub fn namespace(self) -> Namespace {
+        match self {
+            Self::Sql => Namespace::Sql,
+            Self::Kv => Namespace::Kv,
+            Self::Queue => Namespace::Queue,
+        }
+    }
+
+    pub fn namespaces(self) -> &'static [Namespace] {
+        match self {
+            Self::Sql => &[Namespace::Probe, Namespace::Sql],
+            Self::Kv => &[Namespace::Probe, Namespace::Kv],
+            Self::Queue => &[Namespace::Probe, Namespace::Queue, Namespace::DeadLetter],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Voter {
@@ -77,20 +106,18 @@ pub struct Tls {
     pub key: PathBuf,
 }
 
-/// One deployment of two RF3 namespaces: the `Probe` source class and the
-/// runtime's SQL database class. Both namespaces share the image form and
-/// durability minimum the runner selected.
+/// One deployment of the probe and its selected binding namespaces. All
+/// groups share the image form and durability minimum the runner selected.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub format: u64,
     pub slot: usize,
     pub mode: Mode,
+    #[serde(default, alias = "binding")]
+    pub target: Target,
     pub image: String,
     pub minimum: String,
-    /// The service class in the second group of this isolated deployment.
-    #[serde(default)]
-    pub binding: Binding,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -102,11 +129,8 @@ pub struct Config {
     /// Set on the one managed voter that serves the fleet operator API.
     #[serde(default)]
     pub admin: Option<Admin>,
-    /// Initial voters appear first, followed by the optional standby.
     pub voters: Vec<Voter>,
 }
-
-pub const INITIAL_VOTERS: usize = 3;
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -114,10 +138,10 @@ impl Config {
         ensure!(bytes.len() <= 64 * 1024, "configuration too large");
         let config: Self = serde_json::from_slice(&bytes)?;
         ensure!(config.format == 1, "unsupported configuration format");
+        let slots = config.voters.len();
         ensure!(
-            (INITIAL_VOTERS..=INITIAL_VOTERS + 1).contains(&config.voters.len())
-                && config.slot < config.voters.len(),
-            "three initial voters and at most one standby required"
+            config.slot < slots && ((INITIAL_VOTERS..=INITIAL_VOTERS + 1).contains(&slots)),
+            "expected three voters and at most one managed standby"
         );
         config.image_storage()?;
         config.durability()?;
@@ -139,12 +163,8 @@ impl Config {
         Self::load(Path::new(&path))
     }
 
-    pub fn standby(&self) -> bool {
-        self.slot >= INITIAL_VOTERS
-    }
-
-    pub fn namespaces(&self) -> [Namespace; 2] {
-        [Namespace::Probe, self.binding.namespace()]
+    pub fn is_standby(&self) -> bool {
+        self.slot == INITIAL_VOTERS
     }
 
     pub fn image_storage(&self) -> Result<RaftImageStorage> {
@@ -289,23 +309,6 @@ impl Config {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Binding {
-    #[default]
-    Sql,
-    Kv,
-}
-
-impl Binding {
-    pub fn namespace(self) -> Namespace {
-        match self {
-            Self::Sql => Namespace::Sql,
-            Self::Kv => Namespace::Kv,
-        }
-    }
-}
-
 pub fn id(value: &str) -> Result<[u8; 16]> {
     let mut bytes = [0; 16];
     hex::decode_to_slice(value, &mut bytes).context("16-byte hex identity")?;
@@ -327,20 +330,24 @@ pub fn log_mode(data_dir: &Path) -> LogOpenMode {
     }
 }
 
-/// The deployment's two namespaces, in the order the observation reports them.
+/// Namespaces in the order the observation reports them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Namespace {
     Probe,
     Sql,
     Kv,
+    Queue,
+    DeadLetter,
 }
 
 impl Namespace {
     pub fn id(self) -> Result<NamespaceId> {
         Ok(NamespaceId::new(match self {
             Self::Probe => [2; 16],
-            // Every execution has its own catalog and selects exactly one service.
-            Self::Sql | Self::Kv => [3; 16],
+            Self::Sql => [3; 16],
+            Self::Kv => [14; 16],
+            Self::Queue => [21; 16],
+            Self::DeadLetter => [26; 16],
         })?)
     }
 
@@ -349,6 +356,14 @@ impl Namespace {
             Self::Probe => PROBE,
             Self::Sql => cellar::deploy::SQL_CLASS,
             Self::Kv => cellar::deploy::KV_CLASS,
+            Self::Queue | Self::DeadLetter => cellar::deploy::QUEUE_CLASS,
+        }
+    }
+
+    pub fn definition(self, application: &dyn cellar::sdk::Application) -> Result<Arc<RaftClass>> {
+        match self {
+            Self::Queue | Self::DeadLetter => crate::queue::definition(self),
+            _ => Ok(application.resolve_raft_class(self.class())?),
         }
     }
 
@@ -357,6 +372,8 @@ impl Namespace {
             Self::Probe => "probe",
             Self::Sql => "sql",
             Self::Kv => "kv",
+            Self::Queue => "queue",
+            Self::DeadLetter => "dlq",
         }
     }
 
@@ -364,7 +381,10 @@ impl Namespace {
     pub fn group(self) -> Result<GroupHistory> {
         let (group, incarnation) = match self {
             Self::Probe => ([5; 16], [4; 16]),
-            Self::Sql | Self::Kv => ([6; 16], [7; 16]),
+            Self::Sql => ([6; 16], [7; 16]),
+            Self::Kv => ([15; 16], [16; 16]),
+            Self::Queue => ([22; 16], [23; 16]),
+            Self::DeadLetter => ([27; 16], [28; 16]),
         };
         Ok(GroupHistory {
             cluster: cluster()?,
@@ -381,7 +401,10 @@ impl Namespace {
             epoch: RouteEpoch::new(1)?,
             creation: ProposalId::new(match self {
                 Self::Probe => [12; 16],
-                Self::Sql | Self::Kv => [13; 16],
+                Self::Sql => [13; 16],
+                Self::Kv => [17; 16],
+                Self::Queue => [24; 16],
+                Self::DeadLetter => [29; 16],
             })?,
             voters: (0..INITIAL_VOTERS)
                 .map(|index| {
@@ -396,22 +419,22 @@ impl Namespace {
     }
 }
 
-/// Bounds for two single-group namespaces of at most a few cells each.
-pub fn limits(binding: Binding) -> CellGroupNodeLimits {
+/// Bounds for the selected single-group namespaces.
+pub fn limits(target: Target) -> CellGroupNodeLimits {
+    let groups = target.namespaces().len();
     CellGroupNodeLimits {
-        payloads: (binding == Binding::Kv).then_some(CellGroupPayloadLimits {
-            // Admission retains copies across sender, commit and archive proof.
+        payloads: (target == Target::Kv).then_some(CellGroupPayloadLimits {
             max_operations: 2,
             max_retained_bytes: 600 * 1024 * 1024,
             max_payload_bytes: 64 * 1024 * 1024 + 4096,
             io_timeout: Duration::from_secs(10),
         }),
         namespaces: CellGroupHostLimits {
-            max_namespaces: 2,
+            max_namespaces: groups,
             namespace_bytes: 32 * 1024 * 1024,
         },
         controller: CellGroupControllerLimits {
-            max_groups: 2,
+            max_groups: groups,
             max_parallel_apply: 1,
             retry_interval_ms: 5,
             max_commands: 16,
@@ -455,7 +478,7 @@ pub fn limits(binding: Binding) -> CellGroupNodeLimits {
         retained_roots: 16,
         max_effect_rows: 100,
         checkpoints: Some(CellGroupCheckpointLimits {
-            max_sources: 2,
+            max_sources: groups,
             max_retained_bytes: 32 * 1024 * 1024,
             max_cells: 64,
             max_transfer_bytes: 256 * 1024 * 1024,
@@ -466,5 +489,25 @@ pub fn limits(binding: Binding) -> CellGroupNodeLimits {
             uploads: CellGroupArchiveUploadLimits::default(),
             tails: CellGroupArchiveTailLimits::default(),
         }),
+    }
+}
+
+pub fn worker_options(script: &str) -> cellar::engine_api::WorkerConfigOptions {
+    cellar::engine_api::WorkerConfigOptions {
+        src: String::new(),
+        script_name: script.into(),
+        do_classes: vec![],
+        bindings: vec![],
+        blob_bindings: vec![],
+        sql_bindings: vec![],
+        kv_bindings: vec![],
+        queue_bindings: vec![],
+        stream_bindings: vec![],
+        queue_consumers: vec![],
+        workflow_bindings: vec![],
+        vars: vec![],
+        node: script.into(),
+        modules: vec![],
+        compat: Default::default(),
     }
 }

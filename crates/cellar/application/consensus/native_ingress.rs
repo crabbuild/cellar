@@ -177,6 +177,18 @@ fn submit(
                 .get(class)
                 .copied()
         });
+        if call_scope.kv_put_identity.is_some() {
+            anyhow::ensure!(
+                context.state.raft_kv
+                    && !resource
+                    && native.is_none()
+                    && method == crate::application::kv::PUT_IDENTIFIED
+                    && scope
+                        .split_once(':')
+                        .is_some_and(|(class, _)| class == crate::deploy::KV_CLASS),
+                CommandFailure::UnsupportedCapability
+            );
+        }
         anyhow::ensure!(
             native.is_some()
                 || context.sql_bindings.values().any(|database| {

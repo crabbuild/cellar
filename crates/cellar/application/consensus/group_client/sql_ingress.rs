@@ -246,6 +246,30 @@ impl RaftCells {
             .max_input_bytes)
     }
 
+    pub(crate) async fn resolve_kv_history(
+        &self,
+        scope: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<CellHistory>> {
+        self.check_open()?;
+        let route =
+            self.handle
+                .core
+                .host
+                .sql_ingress_route(scope, "__kvPut", &self.handle.core.log)?;
+        Ok(self
+            .resolve_cell_history(
+                route.cluster,
+                route.namespace,
+                route.cell,
+                QueryOptions {
+                    timeout,
+                    ..QueryOptions::default()
+                },
+            )
+            .await?)
+    }
+
     pub(crate) fn kv_wire_store(
         &self,
         history: &CellHistory,
@@ -358,6 +382,7 @@ impl RaftCells {
         } = submission;
         let fetch = matches!(payload, Input::Fetch(_));
         let websocket = matches!(payload, Input::WebSocket(_));
+        let identified = call_scope.kv_put_identity.as_ref();
         // Only a reserved upgrade needs these to bind its claimed transport.
         let transport = match (&upgrade, &origin) {
             (Some(_), Origin::Native { configuration }) => {
@@ -444,6 +469,22 @@ impl RaftCells {
                         .sql_operator_route(&scope, &self.handle.core.log)?
                 }
             };
+            if let Some(identity) = identified {
+                anyhow::ensure!(
+                    matches!(&origin, Origin::Binding)
+                        && method == crate::application::kv::PUT_IDENTIFIED
+                        && scope
+                            .split_once(':')
+                            .is_some_and(|(class, _)| class == crate::deploy::KV_CLASS),
+                    super::super::CommandFailure::UnsupportedCapability
+                );
+                anyhow::ensure!(
+                    identity.target.cluster == route.cluster
+                        && identity.target.namespace == route.namespace
+                        && identity.target.cell == route.cell,
+                    super::super::CommandFailure::WrongIncarnation
+                );
+            }
             let inline_read = if method == "__kvGet"
                 && matches!(&origin, Origin::Binding | Origin::Native { .. })
             {
@@ -543,6 +584,11 @@ impl RaftCells {
                     route.max_input_bytes,
                     nonce,
                 )?,
+                (_, _) if identified.is_some() => native_rpc::encode_request(
+                    name.as_deref(),
+                    payload.rpc()?,
+                    route.max_input_bytes,
+                )?,
                 (_, _) => native_rpc::encode_ingress_request(
                     name.as_deref(),
                     payload.rpc()?,
@@ -557,9 +603,13 @@ impl RaftCells {
                 cell: route.cell,
                 incarnation: IncarnationId::new(incarnation)?,
             };
-            let retry_until_ms = u64::try_from(crate::asyncrt::wall_ms())?
-                .checked_add(route.max_retry_window_ms.min(60_000))
-                .ok_or(RuntimeError::DeadlineExceeded)?;
+            let retry_until_ms = if let Some(identity) = identified {
+                identity.retry_until_ms
+            } else {
+                u64::try_from(crate::asyncrt::wall_ms())?
+                    .checked_add(route.max_retry_window_ms.min(60_000))
+                    .ok_or(RuntimeError::DeadlineExceeded)?
+            };
             Ok((
                 route.admission,
                 route.schema,
@@ -579,6 +629,7 @@ impl RaftCells {
         tracing::debug!(target: "cellar::raft::sql_ingress", %method, phase = "prepared", success = prepared.is_ok());
         let owner = self.internal_observer();
         Box::pin(async move {
+            let identified = call_scope.kv_put_identity.as_ref();
             let (
                 admission,
                 schema,
@@ -681,7 +732,13 @@ impl RaftCells {
                 tracing::debug!(target: "cellar::raft::sql_ingress", %method, phase = "lane_entered");
                 // A local applied history is only a locator. Neither it nor a
                 // handed-off sequence grants execution or durability authority.
-                let (history, enrollment) = if let Some(history) = history_hint {
+                let (history, enrollment) = if let Some(identity) = identified {
+                    let history = ready_name(&owner, &candidate, deadline)
+                        .await?
+                        .filter(|history| history == &identity.target)
+                        .ok_or(super::super::CommandFailure::WrongIncarnation)?;
+                    (history, None)
+                } else if let Some(history) = history_hint {
                     (history, None)
                 } else {
                     'enrollment: loop {
@@ -853,35 +910,36 @@ impl RaftCells {
                 // The runtime-owned initializer creates an empty stream. This
                 // is a hint at the enrollment cut, never an exclusive sequence
                 // reservation: another caller can still consume it first.
-                let now = owner.handle.domain.mono_ms()?;
-                let inherited = turn.take_successor(&history, schema, now);
-                let node_hint = turn.take_node_successor(&history, schema, now);
-                // Consume every candidate even if a higher-priority hint wins.
-                // An unknown command cannot leave an older invocation hint behind.
-                let invocation_hint = call_scope.ingress_cursor.as_ref().and_then(|cursor| {
-                    cursor.take(
-                        super::super::ingress_cursor::Key::new(&history, schema),
-                        now,
-                    )
-                });
-                let next = if newly_enrolled {
-                    1
-                } else if let Some(next) = inherited.or(invocation_hint).or(node_hint) {
-                    // A previous verified receipt only supplies a candidate.
-                    // Command admission and the fresh conflict proof below are
-                    // unchanged; no read/serving authority is cached here.
-                    owner.handle.core.log.performance().increment(
-                        crate::raft::performance::Counter::CellIngressSequenceHints,
-                        1,
-                    );
-                    next
+                let id = if let Some(identity) = identified {
+                    identity.command
                 } else {
-                    observe(&cell, 0, remaining()?).await?.next
+                    let now = owner.handle.domain.mono_ms()?;
+                    let inherited = turn.take_successor(&history, schema, now);
+                    let node_hint = turn.take_node_successor(&history, schema, now);
+                    // Consume every candidate even if a higher-priority hint wins.
+                    // An unknown command cannot leave an older invocation hint behind.
+                    let invocation_hint = call_scope.ingress_cursor.as_ref().and_then(|cursor| {
+                        cursor.take(
+                            super::super::ingress_cursor::Key::new(&history, schema),
+                            now,
+                        )
+                    });
+                    let next = if newly_enrolled {
+                        1
+                    } else if let Some(next) = inherited.or(invocation_hint).or(node_hint) {
+                        owner.handle.core.log.performance().increment(
+                            crate::raft::performance::Counter::CellIngressSequenceHints,
+                            1,
+                        );
+                        next
+                    } else {
+                        observe(&cell, 0, remaining()?).await?.next
+                    };
+                    tracing::debug!(target: "cellar::raft::sql_ingress", %method,
+                        phase="sequence", next, inherited=inherited.is_some(), elapsed_ms=owner.handle.domain.mono_ms()?.saturating_sub(started));
+                    CommandId::new(sql_ingress_identity::client(), next)?
                 };
-                *command.lock().unwrap() =
-                    Some(CommandId::new(sql_ingress_identity::client(), next)?);
-                tracing::debug!(target: "cellar::raft::sql_ingress", %method,
-                    phase="sequence", next, inherited=inherited.is_some(), elapsed_ms=owner.handle.domain.mono_ms()?.saturating_sub(started));
+                *command.lock().unwrap() = Some(id);
                 let fingerprint = super::super::command_request_digest(&input);
                 let mut attempt = 0u64;
                 let receipt = loop {
@@ -912,10 +970,11 @@ impl RaftCells {
                     match result {
                         Ok(receipt) => break receipt,
                         Err(error)
-                            if matches!(
-                                error.cause.refusal(),
-                                Some(super::super::CommandFailure::CommandConflict)
-                            ) =>
+                            if identified.is_none()
+                                && matches!(
+                                    error.cause.refusal(),
+                                    Some(super::super::CommandFailure::CommandConflict)
+                                ) =>
                         {
                             // The dispatch error alone is not non-commit proof. A
                             // fresh quorum read must find a different immutable
@@ -939,6 +998,50 @@ impl RaftCells {
                                 sql_ingress_identity::client(),
                                 observed.next,
                             )?);
+                        }
+                        Err(error)
+                            if identified.is_some()
+                                && matches!(
+                                    error.cause.refusal(),
+                                    Some(super::super::CommandFailure::CommandConflict)
+                                ) =>
+                        {
+                            // A staged or forwarded refusal can carry ambiguity.
+                            // Resolve it only when a fresh read of the exact
+                            // history finds a different input at this sequence.
+                            let proof = cell
+                                .receipt_direct(
+                                    CellReceiptRequest {
+                                        id,
+                                        contract: contract.clone(),
+                                        input: input.clone(),
+                                        durability,
+                                    },
+                                    remaining()?,
+                                )
+                                .await;
+                            if proof.as_ref().err().is_some_and(|cause| {
+                                matches!(
+                                    cause.refusal(),
+                                    Some(super::super::CommandFailure::CommandConflict)
+                                )
+                            }) {
+                                uncertain.store(false, Ordering::Release);
+                                return Err(Arc::new(CellCommandError {
+                                    command: id,
+                                    ambiguous: false,
+                                    cause: Box::new(CellDispatchError::Execution(
+                                        crate::raft::execution::ExecutionError::Refused(
+                                            super::super::CommandFailure::CommandConflict,
+                                        ),
+                                    )),
+                                })
+                                .into());
+                            }
+                            return Err(dispatch_failure(error, attempt, dispatch_budget_ms)
+                                .context(
+                                    "identified KV receipt did not prove a conflicting command",
+                                ));
                         }
                         // Resolve the original identity and input for every
                         // origin. An earlier ambiguous attempt remains unknown
@@ -1041,6 +1144,9 @@ impl RaftCells {
                 if let (Some((history, id)), Some(mut turn)) = (completed, turn) {
                     let now = owner.handle.domain.mono_ms()?;
                     anyhow::ensure!(now < deadline, RuntimeError::DeadlineExceeded);
+                    if identified.is_some() {
+                        return Ok(reply);
+                    }
                     turn.acknowledged(&history, id, schema, deadline, now);
                     if let Some(cursor) = call_scope.ingress_cursor.as_ref() {
                         cursor.remember(

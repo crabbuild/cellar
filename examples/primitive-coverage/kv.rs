@@ -1,209 +1,366 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Ordinary KV operations shared by the SDK, native and Axum fixtures.
-use anyhow::{ensure, Context as _, Result};
-use cellar::engine_api::HttpChunkStream;
-use cellar::sdk::{
-    kv::{ListOptions, ListedKey, PutOptions, ReadType, ReadValue, WithMetadata},
-    Context,
+//! Scripted KV operations shared by the primitive voter application's SDK,
+//! native HTTP and Axum paths.
+use anyhow::{ensure, Result};
+use cellar::sdk::consensus::{
+    CellCommandError, CellHistory, CellId, ClusterId, CommandFailure, IncarnationId, NamespaceId,
 };
-use futures_util::TryStreamExt as _;
-use serde::Deserialize;
+use cellar::sdk::kv::{
+    ListOptions, ListedKey, PutIdentity, PutOptions, ReadType, ReadValue, WithMetadata,
+};
+use cellar::sdk::Context;
+use futures_util::{stream, TryStreamExt as _};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
-/// The final chunk crosses the KV inline-value limit.
-const CHUNK_BYTES: usize = 64 * 1024;
-const STREAM_CHUNKS: u8 = 17;
+const CHUNK_BYTES: usize = 32 * 1024;
+const STREAM_LIMIT: usize = 64 * 1024 * 1024;
 
-pub const OPERATIONS: &[&str] = &[
-    "warm",
-    "put_text",
-    "put_bytes",
-    "put_stream",
-    "get_text",
-    "get_bulk",
-    "get_stream",
-    "list",
-    "delete",
-    "delete_many",
-    "absent",
+pub const OPERATIONS: [&str; 10] = [
+    "kv-get",
+    "kv-get-with-metadata",
+    "kv-get-many",
+    "kv-get-many-with-metadata",
+    "kv-put-text",
+    "kv-put-bytes",
+    "kv-put-stream",
+    "kv-delete",
+    "kv-delete-many",
+    "kv-list",
 ];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    path: String,
-    namespace: String,
-    operation: String,
-    cursor: Option<String>,
+    pub path: String,
+    binding: Binding,
+    operation: Operation,
+}
+
+#[derive(Deserialize)]
+enum Binding {
+    #[serde(rename = "KV0")]
+    Primary,
+    #[serde(rename = "KV1")]
+    Other,
+}
+
+impl Binding {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Primary => "KV0",
+            Self::Other => "KV1",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Text,
+    Json,
+    Bytes,
+    Stream,
+}
+
+impl From<Kind> for ReadType {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Text => Self::Text,
+            Kind::Json => Self::Json,
+            Kind::Bytes => Self::Bytes,
+            Kind::Stream => Self::Stream,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Options {
+    expiration: Option<f64>,
+    expiration_ttl: Option<f64>,
+    metadata: Option<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    cluster: [u8; 16],
+    namespace: [u8; 16],
+    cell: String,
+    incarnation: [u8; 16],
+}
+
+impl From<CellHistory> for History {
+    fn from(history: CellHistory) -> Self {
+        Self {
+            cluster: history.cluster.bytes(),
+            namespace: history.namespace.bytes(),
+            cell: history.cell.as_str().into(),
+            incarnation: history.incarnation.bytes(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    target: History,
+    client: [u8; 12],
+    sequence: u64,
+    retry_until_ms: u64,
+}
+
+impl TryFrom<Identity> for PutIdentity {
+    type Error = anyhow::Error;
+
+    fn try_from(identity: Identity) -> Result<Self> {
+        let target = identity.target;
+        Self::new(
+            CellHistory {
+                cluster: ClusterId::new(target.cluster)?,
+                namespace: NamespaceId::new(target.namespace)?,
+                cell: CellId::new(&target.cell)?,
+                incarnation: IncarnationId::new(target.incarnation)?,
+            },
+            identity.client,
+            identity.sequence,
+            identity.retry_until_ms,
+        )
+    }
+}
+
+impl From<Options> for PutOptions {
+    fn from(options: Options) -> Self {
+        Self {
+            expiration: options.expiration,
+            expiration_ttl: options.expiration_ttl,
+            metadata: options.metadata,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "name", rename_all = "kebab-case", deny_unknown_fields)]
+enum Operation {
+    RaftHistory,
+    Get {
+        key: String,
+        #[serde(default)]
+        kind: Kind,
+    },
+    GetWithMetadata {
+        key: String,
+        #[serde(default)]
+        kind: Kind,
+    },
+    GetMany {
+        keys: Vec<String>,
+        #[serde(default)]
+        kind: Kind,
+    },
+    GetManyWithMetadata {
+        keys: Vec<String>,
+        #[serde(default)]
+        kind: Kind,
+    },
+    PutText {
+        key: String,
+        text: String,
+        #[serde(default)]
+        options: Options,
+        identity: Option<Identity>,
+    },
+    PutBytes {
+        key: String,
+        bytes: Vec<u8>,
+        #[serde(default)]
+        options: Options,
+    },
+    PutStream {
+        key: String,
+        bytes: usize,
+        fill: u8,
+        #[serde(default)]
+        options: Options,
+    },
+    Delete {
+        key: String,
+    },
+    DeleteMany {
+        keys: Vec<String>,
+    },
+    List {
+        prefix: String,
+        limit: Option<i64>,
+        cursor: Option<String>,
+    },
 }
 
 impl Request {
-    pub fn validate(&self, path: &str, operation: &str) -> Result<()> {
-        ensure!(
-            matches!(path, "sdk" | "native" | "axum") && self.path == path,
-            "KV request names another public path"
-        );
-        ensure!(
-            self.operation == operation && OPERATIONS.contains(&operation),
-            "KV request names another operation"
-        );
-        ensure!(
-            matches!(self.namespace.as_str(), "k0" | "k1"),
-            "unknown KV namespace"
-        );
-        ensure!(
-            self.cursor.is_none() || operation == "list",
-            "unexpected KV cursor"
-        );
-        Ok(())
-    }
-
-    fn key(&self, key: &str) -> String {
-        format!("{}/{key}", self.path)
-    }
-}
-
-fn text(value: Option<ReadValue>) -> Result<String> {
-    match value {
-        Some(ReadValue::Text(value)) => Ok(value),
-        _ => anyhow::bail!("expected a text KV value"),
-    }
-}
-
-async fn stream_receipt(value: Option<ReadValue>) -> Result<Value> {
-    let Some(ReadValue::Stream(mut input)) = value else {
-        anyhow::bail!("expected a streamed KV value");
-    };
-    let mut sha = Sha256::new();
-    let mut bytes = 0usize;
-    while let Some(chunk) = input.try_next().await.map_err(anyhow::Error::msg)? {
-        sha.update(&chunk);
-        bytes = bytes
-            .checked_add(chunk.len())
-            .context("stream length overflow")?;
-    }
-    Ok(json!({"length": bytes, "sha256": hex::encode(sha.finalize())}))
-}
-
-pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
-    let namespace = context.kv(match request.namespace.as_str() {
-        "k0" => "CACHE0",
-        "k1" => "CACHE1",
-        _ => anyhow::bail!("unknown KV namespace"),
-    })?;
-    let text_key = request.key("text");
-    let bytes_key = request.key("bytes");
-    let stream_key = request.key("stream");
-    let missing = request.key("missing");
-    match request.operation.as_str() {
-        "warm" => {
-            namespace
-                .put_text(
-                    context,
-                    &request.key("warm"),
-                    "ready",
-                    PutOptions::default(),
-                )
-                .await?
+    pub fn operation(&self) -> &'static str {
+        match self.operation {
+            Operation::RaftHistory => "raft-history",
+            Operation::Get { .. } => "get",
+            Operation::GetWithMetadata { .. } => "get-with-metadata",
+            Operation::GetMany { .. } => "get-many",
+            Operation::GetManyWithMetadata { .. } => "get-many-with-metadata",
+            Operation::PutText { .. } => "put-text",
+            Operation::PutBytes { .. } => "put-bytes",
+            Operation::PutStream { .. } => "put-stream",
+            Operation::Delete { .. } => "delete",
+            Operation::DeleteMany { .. } => "delete-many",
+            Operation::List { .. } => "list",
         }
-        "put_text" => {
-            namespace
-                .put_text(
-                    context,
-                    &text_key,
-                    "one",
-                    PutOptions {
-                        expiration_ttl: Some(600.0),
-                        metadata: Some(json!({"value": "metadata"})),
-                        ..Default::default()
+    }
+}
+
+async fn value(result: Option<ReadValue>) -> Result<Value> {
+    Ok(match result {
+        None => Value::Null,
+        Some(ReadValue::Text(text)) => json!({"text": text}),
+        Some(ReadValue::Json(value)) => json!({"json": value}),
+        Some(ReadValue::Bytes(bytes)) => {
+            json!({"sha256": hex::encode(Sha256::digest(&bytes)), "bytes": bytes.len()})
+        }
+        Some(ReadValue::Stream(bytes)) => {
+            let (len, digest) = bytes
+                .try_fold(
+                    (0usize, Sha256::new()),
+                    |(len, mut digest), chunk| async move {
+                        digest.update(&chunk);
+                        Ok((len + chunk.len(), digest))
                     },
                 )
-                .await?
+                .await
+                .map_err(anyhow::Error::msg)?;
+            json!({"sha256": hex::encode(digest.finalize()), "bytes": len})
         }
-        "put_bytes" => {
-            namespace
-                .put_bytes(context, &bytes_key, vec![0, 255, 1], PutOptions::default())
-                .await?
+    })
+}
+
+async fn with_metadata(result: WithMetadata) -> Result<Value> {
+    Ok(json!({
+        "value": value(result.value).await?,
+        "metadata": result.metadata,
+        "cache_status": result.cache_status,
+    }))
+}
+
+pub async fn execute(context: &Context, request: Request) -> Result<Value> {
+    let namespace = context.kv(request.binding.name())?;
+    match request.operation {
+        Operation::RaftHistory => Ok(serde_json::to_value(
+            namespace.raft_history(context).await?.map(History::from),
+        )?),
+        Operation::Get { key, kind } => {
+            value(namespace.get(context, &key, kind.into()).await?).await
         }
-        "put_stream" => {
-            let stream: HttpChunkStream = Box::pin(futures_util::stream::iter(
-                (0..STREAM_CHUNKS).map(|byte| Ok(vec![byte; CHUNK_BYTES])),
-            ));
-            namespace
-                .put_stream(context, &stream_key, stream, PutOptions::default())
-                .await?;
-        }
-        "get_text" => {
-            let WithMetadata {
-                value,
-                metadata,
-                cache_status,
-            } = namespace
-                .get_with_metadata(context, &text_key, ReadType::Text)
-                .await?;
-            return Ok(
-                json!({"value": text(value)?, "metadata": metadata, "cache_status": cache_status}),
-            );
-        }
-        "get_bulk" => {
-            let mut values = namespace
-                .get_many(
-                    context,
-                    &[bytes_key.clone(), missing.clone(), bytes_key.clone()],
-                    ReadType::Bytes,
-                )
-                .await?;
-            let keys = values.keys().cloned().collect::<Vec<_>>();
-            let Some(Some(ReadValue::Bytes(bytes))) = values.shift_remove(&bytes_key) else {
-                anyhow::bail!("no bytes in bulk KV response");
-            };
-            ensure!(
-                matches!(values.shift_remove(&missing), Some(None)),
-                "bulk KV read inserted a missing key"
-            );
-            let mut metadata = namespace
-                .get_many_with_metadata(
-                    context,
-                    &[text_key.clone(), missing.clone()],
-                    ReadType::Text,
-                )
-                .await?;
-            let value = metadata
-                .shift_remove(&text_key)
-                .context("no text in bulk KV response")?;
-            let missing = metadata
-                .shift_remove(&missing)
-                .context("bulk KV omitted missing key metadata")?;
-            ensure!(
-                missing.value.is_none() && missing.metadata.is_none(),
-                "missing KV key retained a value or metadata"
-            );
-            return Ok(
-                json!({"keys": keys, "bytes": bytes, "text": text(value.value)?, "metadata": value.metadata}),
-            );
-        }
-        "get_stream" => {
-            return stream_receipt(
+        Operation::GetWithMetadata { key, kind } => {
+            with_metadata(
                 namespace
-                    .get(context, &stream_key, ReadType::Stream)
+                    .get_with_metadata(context, &key, kind.into())
                     .await?,
             )
             .await
         }
-        "list" => {
-            let page = namespace
+        Operation::GetMany { keys, kind } => {
+            let values = namespace.get_many(context, &keys, kind.into()).await?;
+            let mut rows = Vec::with_capacity(values.len());
+            for (key, entry) in values {
+                rows.push(json!([key, value(entry).await?]));
+            }
+            Ok(json!(rows))
+        }
+        Operation::GetManyWithMetadata { keys, kind } => {
+            let values = namespace
+                .get_many_with_metadata(context, &keys, kind.into())
+                .await?;
+            let mut rows = Vec::with_capacity(values.len());
+            for (key, entry) in values {
+                rows.push(json!([key, with_metadata(entry).await?]));
+            }
+            Ok(json!(rows))
+        }
+        Operation::PutText {
+            key,
+            text,
+            options,
+            identity,
+        } => {
+            if let Some(identity) = identity {
+                let identity = PutIdentity::try_from(identity)?;
+                let command = identity.command();
+                namespace
+                    .put_text_with_identity(context, &key, &text, options.into(), identity)
+                    .await?;
+                return Ok(
+                    json!({"command": format!("{}:{}", hex::encode(command.client.bytes()), command.sequence())}),
+                );
+            } else {
+                namespace
+                    .put_text(context, &key, &text, options.into())
+                    .await?;
+            }
+            Ok(Value::Null)
+        }
+        Operation::PutBytes {
+            key,
+            bytes,
+            options,
+        } => {
+            namespace
+                .put_bytes(context, &key, bytes, options.into())
+                .await?;
+            Ok(Value::Null)
+        }
+        Operation::PutStream {
+            key,
+            bytes,
+            fill,
+            options,
+        } => {
+            ensure!(
+                bytes <= STREAM_LIMIT,
+                "scripted KV stream exceeds {STREAM_LIMIT} bytes"
+            );
+            let source = stream::unfold(bytes, move |remaining| async move {
+                let len = remaining.min(CHUNK_BYTES);
+                (len > 0).then(|| (Ok(vec![fill; len]), remaining - len))
+            });
+            namespace
+                .put_stream(context, &key, Box::pin(source), options.into())
+                .await?;
+            Ok(Value::Null)
+        }
+        Operation::Delete { key } => {
+            namespace.delete(context, &key).await?;
+            Ok(Value::Null)
+        }
+        Operation::DeleteMany { keys } => {
+            namespace.delete_many(context, &keys).await?;
+            Ok(Value::Null)
+        }
+        Operation::List {
+            prefix,
+            limit,
+            cursor,
+        } => {
+            let result = namespace
                 .list(
                     context,
                     ListOptions {
-                        prefix: request.key(""),
-                        limit: Some(2),
-                        cursor: request.cursor.clone(),
+                        prefix,
+                        limit,
+                        cursor,
                     },
                 )
                 .await?;
-            let keys: Vec<_> = page
+            let keys: Vec<_> = result
                 .keys
                 .into_iter()
                 .map(
@@ -216,26 +373,32 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
                     },
                 )
                 .collect();
-            return Ok(
-                json!({"keys": keys, "complete": page.list_complete, "cursor": page.cursor, "cache_status": page.cache_status}),
-            );
+            Ok(json!({
+                "keys": keys,
+                "list_complete": result.list_complete,
+                "cursor": result.cursor,
+                "cache_status": result.cache_status,
+            }))
         }
-        "delete" => namespace.delete(context, &bytes_key).await?,
-        "delete_many" => {
-            namespace
-                .delete_many(context, &[text_key, stream_key])
-                .await?
-        }
-        "absent" => {
-            let keys = [bytes_key, text_key, stream_key];
-            let values = namespace.get_many(context, &keys, ReadType::Bytes).await?;
-            ensure!(
-                values.len() == keys.len() && values.values().all(Option::is_none),
-                "KV deletions left a visible value"
-            );
-            return Ok(json!({"absent": keys}));
-        }
-        _ => anyhow::bail!("unknown KV operation"),
     }
-    Ok(json!({"applied": true}))
+}
+
+pub fn refusal(error: &anyhow::Error) -> Option<&'static str> {
+    let failure = error.downcast_ref::<CommandFailure>().or_else(|| {
+        let call = error.downcast_ref::<cellar::sdk::cells::CallError>()?;
+        if call.ambiguous {
+            return None;
+        }
+        call.cause
+            .downcast_ref::<Arc<CellCommandError>>()?
+            .cause
+            .refusal()
+    })?;
+    match failure {
+        CommandFailure::CommandConflict => Some("CommandConflict"),
+        CommandFailure::CommandExpired => Some("CommandExpired"),
+        CommandFailure::WrongIncarnation => Some("WrongIncarnation"),
+        CommandFailure::SequenceGap { .. } => Some("SequenceGap"),
+        _ => None,
+    }
 }

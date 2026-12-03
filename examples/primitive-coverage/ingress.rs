@@ -7,11 +7,10 @@
 //! reconciled by sending the same identity again, which replays the original
 //! receipt. `POST
 //! /enroll/{cell}` creates a probe cell, and `GET /observe` reports this
-//! voter's replica of each namespace group. `POST /leadership/{namespace}`
-//! asks the current leader to hand off to a caught-up incoming voter.
-//! During managed startup,
+//! voter's replica of each namespace group. During managed startup,
 //! `POST /capacity` returns this voter's capacity attestation for the limits
-//! the runner verified.
+//! the runner verified. `POST /transfer/{namespace}` requests leadership
+//! transfer in the observed term. The caller confirms the election separately.
 use crate::configuration::{Config, Namespace, PROBE, TIMEOUT};
 use axum::{
     extract::{Path, State},
@@ -22,7 +21,7 @@ use axum::{
 use cellar::sdk::consensus::*;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq as _;
 
 pub struct Ingress {
@@ -34,14 +33,31 @@ pub struct Ingress {
     token: Arc<str>,
     durability: Durability,
     slot: usize,
-    namespaces: [Namespace; 2],
+    standby: bool,
+    namespaces: &'static [Namespace],
     deployment: Value,
+    started_at: Instant,
+    queue: Option<Arc<crate::queue::Observations>>,
 }
 
 type Reply = (StatusCode, Json<Value>);
 
+pub(crate) fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
+    let mut values = headers.get_all("authorization").iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => {
+            bool::from(value.as_bytes().ct_eq(format!("Bearer {token}").as_bytes()))
+        }
+        _ => false,
+    }
+}
+
 impl Ingress {
-    pub fn new(config: &Config, token: Arc<str>) -> anyhow::Result<Arc<Self>> {
+    pub fn new(
+        config: &Config,
+        token: Arc<str>,
+        queue: Option<Arc<crate::queue::Observations>>,
+    ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             cells: Mutex::new(None),
             startup: Mutex::new(None),
@@ -49,7 +65,10 @@ impl Ingress {
             token,
             durability: config.durability()?,
             slot: config.slot,
-            namespaces: config.namespaces(),
+            standby: config.is_standby(),
+            namespaces: config.target.namespaces(),
+            started_at: Instant::now(),
+            queue,
             deployment: json!({
                 "mode": match config.mode {
                     crate::configuration::Mode::Managed => "managed",
@@ -57,21 +76,13 @@ impl Ingress {
                 },
                 "image": config.image,
                 "minimum": config.minimum,
+                "target": config.target.namespace().name(),
             }),
         }))
     }
 
     fn authorized(&self, headers: &HeaderMap) -> Result<(), Reply> {
-        let mut values = headers.get_all("authorization").iter();
-        let authorized = match (values.next(), values.next()) {
-            (Some(value), None) => bool::from(
-                value
-                    .as_bytes()
-                    .ct_eq(format!("Bearer {}", self.token).as_bytes()),
-            ),
-            _ => false,
-        };
-        authorized
+        bearer_matches(headers, &self.token)
             .then_some(())
             .ok_or_else(|| failure(StatusCode::UNAUTHORIZED, "unauthorized", false))
     }
@@ -89,11 +100,62 @@ impl Ingress {
     }
 }
 
-fn failure(status: StatusCode, message: &str, ambiguous: bool) -> Reply {
+pub(crate) fn failure(status: StatusCode, message: &str, ambiguous: bool) -> Reply {
     (
         status,
         Json(json!({"failure": message, "ambiguous": ambiguous})),
     )
+}
+
+async fn membership(
+    State(ingress): State<Arc<Ingress>>,
+    Path(namespace): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let Some(namespace) = ingress
+        .namespaces
+        .iter()
+        .copied()
+        .find(|selected| selected.name() == namespace)
+    else {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "unknown deployment namespace",
+            false,
+        );
+    };
+    let observed = async {
+        let history = namespace.group()?;
+        let proof = service.group(history)?.quorum_membership(TIMEOUT).await?;
+        let configuration = proof.configuration();
+        Ok::<_, anyhow::Error>(json!({
+            "namespace": namespace.name(),
+            "group": hex::encode(history.group.bytes()),
+            "incarnation": hex::encode(history.incarnation.bytes()),
+            "node": hex::encode(proof.replica().node.bytes()),
+            "member": proof.replica().member.get(),
+            "term": proof.barrier().term.get(),
+            "index": proof.barrier().index.get(),
+            "revision": proof.membership().revision().get(),
+            "voters": configuration.voters,
+            "outgoing": configuration.voters_outgoing,
+            "learners": configuration.learners,
+            "learners_next": configuration.learners_next,
+        }))
+    }
+    .await;
+    match observed {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{error:#}"),
+            false,
+        ),
+    }
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -180,25 +242,49 @@ async fn command(
     };
     match cell.command(&contract, body.to_vec(), options).await {
         Ok(receipt) => match serde_json::from_slice::<Value>(&receipt.result) {
-            Ok(result) => (
-                StatusCode::OK,
-                Json(json!({
-                    "result": result,
-                    "durability": durability(receipt.durability),
-                    "sequence": receipt.version.sequence.get(),
-                })),
-            ),
+            Ok(result) => {
+                // The probe records a typed refusal so the same command can
+                // replay it. A receipt for the refusal is not a successful
+                // business operation and must pass through the reply-loss relay.
+                let status = if result.get("refused").is_some() {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                } else {
+                    StatusCode::OK
+                };
+                (
+                    status,
+                    Json(json!({
+                        "result": result,
+                        "durability": durability(receipt.durability),
+                        "sequence": receipt.version.sequence.get(),
+                    })),
+                )
+            }
             Err(error) => failure(StatusCode::BAD_GATEWAY, &error.to_string(), false),
         },
-        Err(error) => failure(
-            if error.ambiguous {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            },
-            &format!("{:?}", error.cause),
-            error.ambiguous,
-        ),
+        Err(error) => match error.cause.refusal() {
+            Some(CommandFailure::Interrupted {
+                command,
+                checkpoints,
+            }) if !error.ambiguous => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "failure": "Interrupted",
+                    "ambiguous": false,
+                    "command": format!("{}:{}", hex::encode(command.client.bytes()), command.sequence()),
+                    "checkpoints": checkpoints,
+                })),
+            ),
+            _ => failure(
+                if error.ambiguous {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                &format!("{:?}", error.cause),
+                error.ambiguous,
+            ),
+        },
     }
 }
 
@@ -251,28 +337,15 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
         Err(reply) => return reply,
     };
     let mut groups = Vec::new();
-    for namespace in ingress.namespaces {
-        let observed = async {
-            let history = namespace.group()?;
-            let observed = service.group(history)?.observe(TIMEOUT).await?;
-            Ok::<_, anyhow::Error>(json!({
-                "namespace": namespace.name(),
-                "class": namespace.class(),
-                "group": hex::encode(history.group.bytes()),
-                "incarnation": hex::encode(history.incarnation.bytes()),
-                "member": observed.replica.member.get(),
-                "term": observed.status.term.get(),
-                "membership_revision": observed.membership_revision.get(),
-                "leader": observed.status.leader,
-                "ready": observed.status.ready,
-                "applied": observed.status.applied.index.get(),
-                "committed": observed.status.committed.get(),
-                "cells": observed.cells,
-            }))
-        }
-        .await;
-        match observed {
+    for &namespace in ingress.namespaces {
+        match observe_group(&service, namespace).await {
             Ok(group) => groups.push(group),
+            Err(error)
+                if ingress.standby
+                    && matches!(
+                        error.downcast_ref::<RuntimeError>(),
+                        Some(RuntimeError::NotFound)
+                    ) => {}
             Err(error) => {
                 return failure(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -286,26 +359,38 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
         StatusCode::OK,
         Json(json!({
             "slot": ingress.slot,
+            "standby": ingress.standby,
             "deployment": ingress.deployment,
             "node": hex::encode(service.identity().node.bytes()),
+            "process": hex::encode(service.identity().process.bytes()),
             "groups": groups,
         })),
     )
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TransferRequest {
-    target: u64,
-    expected_term: u64,
-    expected_revision: u64,
+async fn observe_group(service: &RaftCells, namespace: Namespace) -> anyhow::Result<Value> {
+    let history = namespace.group()?;
+    let observed = service.group(history)?.observe(TIMEOUT).await?;
+    Ok(json!({
+        "namespace": namespace.name(),
+        "class": namespace.class(),
+        "group": hex::encode(history.group.bytes()),
+        "incarnation": hex::encode(history.incarnation.bytes()),
+        "member": observed.replica.member.get(),
+        "term": observed.status.term.get(),
+        "membership_revision": observed.membership_revision.get(),
+        "leader": observed.status.leader,
+        "ready": observed.status.ready,
+        "applied": observed.status.applied.index.get(),
+        "committed": observed.status.committed.get(),
+        "cells": observed.cells,
+    }))
 }
 
-async fn transfer_leadership(
+async fn observe_namespace(
     State(ingress): State<Arc<Ingress>>,
-    Path(name): Path<String>,
+    Path(namespace): Path<String>,
     headers: HeaderMap,
-    Json(request): Json<TransferRequest>,
 ) -> Reply {
     let service = match ingress.service(&headers) {
         Ok(service) => service,
@@ -313,41 +398,91 @@ async fn transfer_leadership(
     };
     let Some(namespace) = ingress
         .namespaces
-        .into_iter()
-        .find(|namespace| namespace.name() == name)
+        .iter()
+        .copied()
+        .find(|selected| selected.name() == namespace)
     else {
-        return failure(StatusCode::NOT_FOUND, "unknown namespace", false);
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "unknown deployment namespace",
+            false,
+        );
     };
-    let Ok(target) = MemberId::new(request.target) else {
-        return failure(StatusCode::BAD_REQUEST, "invalid target member", false);
+    match observe_group(&service, namespace).await {
+        Ok(group) => (StatusCode::OK, Json(group)),
+        Err(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{error:#}"),
+            false,
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transfer {
+    member: u64,
+    term: u64,
+    revision: Option<u64>,
+}
+
+async fn transfer(
+    State(ingress): State<Arc<Ingress>>,
+    Path(namespace): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<Transfer>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
     };
-    let group = match namespace
-        .group()
-        .and_then(|history| Ok(service.group(history)?))
-    {
-        Ok(group) => group,
+    let prepared = (|| -> anyhow::Result<_> {
+        let selected = ingress
+            .namespaces
+            .iter()
+            .copied()
+            .find(|selected| selected.name() == namespace)
+            .ok_or_else(|| anyhow::anyhow!("unknown deployment namespace"))?;
+        anyhow::ensure!(request.term != 0, "term must be nonzero");
+        Ok((
+            service.group(selected.group()?)?,
+            MemberId::new(request.member)?,
+        ))
+    })();
+    let (group, target) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
+    };
+    let deadline = cellar::asyncrt::instant() + TIMEOUT;
+    let progress = match group.replication_status(TIMEOUT).await {
+        Ok(progress) => progress,
         Err(error) => {
-            return failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("{error:#}"),
-                false,
-            )
+            return failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false);
         }
     };
-    let transfer = LeadershipTransfer {
-        target,
-        expected_term: Term::new(request.expected_term),
-        expected_revision: LogIndex::new(request.expected_revision),
-    };
-    match group.transfer_leadership(transfer, TIMEOUT).await {
+    if progress.term.get() != request.term
+        || request
+            .revision
+            .is_some_and(|revision| revision != progress.membership_revision.get())
+    {
+        return failure(StatusCode::CONFLICT, "leadership term changed", false);
+    }
+    match group
+        .transfer_leadership(
+            LeadershipTransfer {
+                target,
+                expected_term: progress.term,
+                expected_revision: progress.membership_revision,
+            },
+            deadline.saturating_duration_since(cellar::asyncrt::instant()),
+        )
+        .await
+    {
         Ok(()) => (
             StatusCode::ACCEPTED,
-            Json(json!({"target": request.target})),
+            Json(json!({"term": request.term, "member": request.member})),
         ),
-        Err(
-            error @ (RuntimeError::NotLeader | RuntimeError::NotReady | RuntimeError::Invalid(_)),
-        ) => failure(StatusCode::CONFLICT, &format!("{error:?}"), false),
-        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &format!("{error:?}"), true),
+        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), true),
     }
 }
 
@@ -379,12 +514,69 @@ async fn capacity(
     }
 }
 
+async fn observe_clock(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Ok(wall) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "invalid realtime clock",
+            false,
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "slot": ingress.slot,
+            "node": hex::encode(ingress.node.bytes()),
+            "wall_ms": wall.as_millis(),
+            "monotonic_ms": ingress.started_at.elapsed().as_millis(),
+        })),
+    )
+}
+
+async fn observe_queue(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(observed) = &ingress.queue else {
+        return failure(StatusCode::NOT_FOUND, "Queue target required", false);
+    };
+    match observed.snapshot() {
+        Ok(batches) => (StatusCode::OK, Json(batches)),
+        Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
+    }
+}
+
+async fn queue_observation_action(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(observed) = &ingress.queue else {
+        return failure(StatusCode::NOT_FOUND, "Queue target required", false);
+    };
+    match observed.action(&action) {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(error) => failure(StatusCode::BAD_REQUEST, &error.to_string(), false),
+    }
+}
+
 pub fn router(ingress: Arc<Ingress>) -> Router {
     Router::new()
         .route("/sdk/{cell}/{operation}", post(command))
         .route("/enroll/{cell}", post(enroll))
         .route("/observe", get(observe))
-        .route("/leadership/{namespace}", post(transfer_leadership))
+        .route("/observe-clock", get(observe_clock))
+        .route("/observe-queue", get(observe_queue))
+        .route("/observe-queue/{action}", post(queue_observation_action))
+        .route("/observe/{namespace}", get(observe_namespace))
+        .route("/membership/{namespace}", get(membership))
+        .route("/transfer/{namespace}", post(transfer))
         .route("/capacity", post(capacity))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(ingress)

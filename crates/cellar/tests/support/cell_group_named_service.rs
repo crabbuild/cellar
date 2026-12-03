@@ -156,6 +156,20 @@ pub async fn restart_after_close(
     cluster: &mut ManagedCluster,
     closed: impl FnOnce(),
 ) -> Result<()> {
+    restart_with_probe(cluster, move |_, _| {
+        closed();
+        Box::pin(std::future::ready(Ok(())))
+    })
+    .await
+}
+
+pub async fn restart_with_probe(
+    cluster: &mut ManagedCluster,
+    probe: impl for<'a> FnOnce(
+        &'a ManagedCluster,
+        u8,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>>,
+) -> Result<()> {
     let generation = cluster
         .peers
         .first()
@@ -173,7 +187,7 @@ pub async fn restart_after_close(
     )
     .await
     .context("close retained service voters before restart")?;
-    closed();
+    probe(cluster, generation).await?;
     cluster.peers.clear();
     for (index, fixture) in cluster.fixtures.iter().enumerate() {
         let node = fixture

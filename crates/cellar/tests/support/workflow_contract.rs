@@ -49,6 +49,7 @@ pub(crate) struct Signals {
     pub(crate) hung_dropped: AtomicBool,
     pub(crate) v2_forward: AtomicUsize,
     pub(crate) v2_rollback: Mutex<Vec<(String, u64)>>,
+    pub(crate) compensation_overlap: AtomicBool,
     pub(crate) stream_runs: AtomicUsize,
     pub(crate) extra_cells: Mutex<Vec<String>>,
     pub(crate) subscribed: Notify,
@@ -235,8 +236,10 @@ pub(crate) async fn workflow(
             assert!(failure.to_string().contains("duration"));
             steps.wait_for_event("continue", "approve").await
         }
-        "rollback" | "terminate-rollback" | "rollback-failed" | "rollback-held" => {
-            let terminating = event.instance_id == "terminate-rollback";
+        "rollback" | "terminate-rollback" | "rollback-failed" | "rollback-held"
+        | "cancel-restart" => {
+            let restarting = event.instance_id == "cancel-restart";
+            let terminating = event.instance_id == "terminate-rollback" || restarting;
             let failing = event.instance_id == "rollback-failed";
             let held = event.instance_id == "rollback-held";
             for name in ["reserve", "charge"] {
@@ -256,17 +259,27 @@ pub(crate) async fn workflow(
                             let ctx = ctx.clone();
                             async move {
                                 assert_eq!(rollback.output.unwrap().to_json()?, json!(name));
-                                reverse
-                                    .v2_rollback
-                                    .lock()
-                                    .unwrap()
-                                    .push((name.into(), rollback.ctx.attempt));
+                                {
+                                    let mut observed = reverse.v2_rollback.lock().unwrap();
+                                    if restarting
+                                        && name == "reserve"
+                                        && observed.iter().any(|(step, _)| step == name)
+                                        && !reverse.hung_dropped.load(Ordering::SeqCst)
+                                    {
+                                        reverse.compensation_overlap.store(true, Ordering::SeqCst);
+                                    }
+                                    observed.push((name.into(), rollback.ctx.attempt));
+                                }
                                 if failing {
                                     return Err(
                                         StepFailure::non_retryable("refund rejected").into()
                                     );
                                 }
-                                if held && name == "charge" {
+                                if restarting && name == "reserve" {
+                                    let _owned = Dropped(reverse.clone());
+                                    reverse.rollback_started.notify_one();
+                                    reverse.release_rollback.notified().await;
+                                } else if held && name == "charge" {
                                     reverse.rollback_started.notify_one();
                                     reverse.release_rollback.notified().await;
                                 } else if name == "charge" && rollback.ctx.attempt == 1 {

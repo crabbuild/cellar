@@ -15,6 +15,38 @@ import unittest.mock
 import primitive_coverage as coverage
 
 
+def docker_event(kind, action, subject, **attributes):
+    if kind == "network":
+        actor = {"ID": "f" * 64, "Attributes": {"container": subject, **attributes}}
+    else:
+        actor = {"ID": subject, "Attributes": attributes}
+    return json.dumps({"Type": kind, "Action": action, "Actor": actor, "scope": "local",
+                       "time": 1, "timeNano": 1})
+
+
+def replacement_cuts(group, removed, joining):
+    original = group["voters"]
+    voters = [voter for voter in original if voter != removed] + [joining]
+    base = {"history": group["history"], "term": 4, "index": 21, "revision": 2}
+    return {
+        "initial": {**base, "responder": original[1], "voters": original},
+        "joined": {**base, "responder": joining, "voters": voters, "term": 5, "index": 25, "revision": 3},
+        "retained": {**base, "responder": joining, "voters": voters, "term": 6, "index": 29, "revision": 3},
+    }
+
+
+def clock_cut(before, after):
+    return {"offset_before_ms": before, "offset_after_ms": after,
+            "wall_before_ms": 25_000 + before, "wall_after_ms": 25_100 + after,
+            "mono_before_ms": 1000, "mono_after_ms": 1100}
+
+
+def fault_kinds(faults):
+    physical = [kind for kind in coverage.LEADER_FAULT_ORDER if kind in faults]
+    return sorted(set(faults) - set(physical) - {"process-resumed"}) + physical + (
+        ["process-resumed"] if "process-resumed" in faults else [])
+
+
 def leader_events(processes):
     leader, follower, _, standby = processes
     schedule = [("leader-killed", [leader]), ("quorum-refused", [leader, follower]),
@@ -76,10 +108,27 @@ class CoverageTests(unittest.TestCase):
                                "cpu_millis": 1000, "memory_bytes": 3 * 1024**3,
                                "voter_sha256": binaries["voter"]["artifact"]["sha256"]}
                               for ident in process_ids] if raft else [],
-                "events": leader_events(process_ids) if scenario == "leader" else
-                [{"sequence": number, "kind": kind, "subjects": process_ids}
-                 for number, kind in enumerate(sorted(faults), 1)],
+                "events": [{"sequence": number, "kind": kind, "subjects": {
+                    "voter-replaced": [process_ids[0], process_ids[3]],
+                    "retained-restart": [process_ids[3]],
+                }.get(kind, process_ids)} for number, kind in enumerate(fault_kinds(faults), 1)],
             }
+            if scenario == "clock":
+                for event in observations["events"]:
+                    if event["kind"] in coverage.CLOCK_DIRECTIONS:
+                        event["subjects"] = process_ids[:1]
+                        event["clock"] = clock_cut(0, -200) if event["kind"] == "clock-backward" else clock_cut(-200, 0)
+            queue = entry["id"] == "queue" and raft
+            if queue and scenario in {"retry", "clock"}:
+                observations["groups"] = [
+                    {"history": f"{name}/group-{index}/initial", "voters": process_ids[:3],
+                     "cells": config["occupancy"]}
+                    for index, name in enumerate(("probe", "queue", "dlq"))
+                ]
+            if "voter-replaced" in faults:
+                for group in observations["groups"]:
+                    group["voters"] = process_ids[:3]
+                    group["replacement"] = replacement_cuts(group, process_ids[0], process_ids[3])
             records = []
             for number, symbol in enumerate(entry["symbols"]):
                 error = entry["refusals"].get(symbol)
@@ -89,16 +138,104 @@ class CoverageTests(unittest.TestCase):
                 records.append({"symbol": symbol, "identity": f"original-{index}-{number}",
                                 "expected": recorded, "observed": recorded,
                                 "proof": config["minimum"] if durable else "none", "duplicate_commits": 0})
+            if queue and scenario == "clock":
+                delayed, lease = f"delayed-{index}", f"lease-{index}"
+                clock_rows = [("clock-delay", delayed, "cellar::sdk::queue::Producer::send", b"1")]
+                ordered = observations["events"]
+                transfer = next(n for n, event in enumerate(ordered) if event["kind"] == "clock-leader-changed")
+                complete = next(n for n, event in enumerate(ordered) if event["kind"] == "timer-recovered")
+                ordered[transfer]["subjects"] = process_ids[:2]
+                ordered[complete]["subjects"] = process_ids[1:2]
+                ordered.insert(complete, {"kind": "queue-delayed-delivered", "subjects": [delayed]})
+                if config["path"] == "sdk":
+                    ordered.insert(complete + 1, {"kind": "queue-lease-recovered", "subjects": [lease]})
+                    ordered.insert(transfer, {"kind": "queue-lease-observed", "subjects": [lease]})
+                    clock_rows.append(("clock-lease", lease, "cellar::sdk::queue::Event::ack_all",
+                                       b'{"attempts":2,"generation":2,"stale_refused":true}'))
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
+                for prefix, identity, symbol, state in clock_rows:
+                    outcome = {"outcome": "observed", "result_sha256": coverage.sha(state),
+                               "state_sha256": coverage.sha(state), "error_code": None}
+                    records.append({"symbol": symbol, "identity": f"{prefix}/{identity}/{symbol}",
+                                    "expected": outcome, "observed": outcome,
+                                    "proof": "none", "duplicate_commits": 0})
+            if (entry["id"], scenario, config["backend"]) == ("queue", "retry", "cell-group-raft"):
+                ordered = observations["events"]
+                members = ("ack-member", "retry-member")
+                if config["path"] == "sdk":
+                    for message in members:
+                        ordered.append({"kind": "queue-crash-lease", "subjects": [message]})
+                ordered.append({"kind": "leader-killed", "subjects": process_ids[:1]})
+                if config["path"] == "sdk":
+                    for member, action, result in zip(members, ("ack", "retry"), ("acknowledged", "dead-lettered")):
+                        ordered.append({"kind": "queue-crash-recovered", "subjects": [member]})
+                        symbol = f"cellar::sdk::queue::Message::{action}"
+                        state = f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}'.encode()
+                        outcome = {"outcome": "observed", "result_sha256": coverage.sha(state),
+                                   "state_sha256": coverage.sha(state), "error_code": None}
+                        records.append({"symbol": symbol, "identity": f"crash-batch/{member}/{symbol}",
+                                        "expected": outcome, "observed": outcome,
+                                        "proof": "none", "duplicate_commits": 0})
+                ordered.extend(({"kind": "queue-crash-successor", "subjects": process_ids[1:2]},
+                                {"kind": "retained-restart", "subjects": process_ids[:1]}))
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
+            if (entry["id"], scenario, config["path"]) == ("sql-binding", "leader", "sdk"):
+                parent = f"held-sql-parent-{index}"
+                interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 1,
+                               "result_sha256": coverage.sha(b""), "state_sha256": coverage.sha(b"1")}
+                records.append({"symbol": "cellar::sdk::sql::PreparedStatement::run", "identity": parent,
+                                "expected": interrupted, "observed": interrupted,
+                                "proof": config["minimum"], "duplicate_commits": 0})
+                ordered = observations["events"]
+                kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
+                ordered.insert(kill, {"kind": "dependent-commit-observed", "subjects": [parent]})
+                ordered.insert(kill + 2, {"kind": "parent-interrupted", "subjects": [parent]})
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
+            if (entry["id"], scenario, config["path"]) == ("kv-operator-revisions", "leader", "admin"):
+                revision = f"cg1:{'a' * 64}:2"
+                outcome = {"outcome": "committed", "result_sha256": "a" * 64,
+                           "state_sha256": "b" * 64, "error_code": None}
+                records.append({"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+                                "expected": outcome, "observed": outcome,
+                                "proof": config["minimum"], "duplicate_commits": 0})
+                ordered = observations["events"]
+                kill = next(n for n, event in enumerate(ordered) if event["kind"] == "leader-killed")
+                ordered.insert(kill, {"kind": "kv-edit-reply-lost", "subjects": [revision]})
+                ordered.append({"kind": "kv-revision-recovered", "subjects": [revision]})
+                for sequence, event in enumerate(ordered, 1):
+                    event["sequence"] = sequence
             ledger = {**header, "records": records,
                       "payloads": [{"expected_sha256": cls.payload["sha256"], "restored": cls.payload}]
                       if entry["family"] in ("payload", "filesystem", "container") and scenario in ("archive", "disaster")
                       else []}
             test = binaries["test"]["artifact"]["path"]
+            events = [docker_event("container", "create", process_ids[0],
+                                   **{coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
+            for event in observations["events"]:
+                kind = event["kind"]
+                if kind in coverage.CLOCK_DIRECTIONS:
+                    events.append(docker_event("runner-clock", "offset", event["subjects"][0],
+                                               before=str(event["clock"]["offset_before_ms"]),
+                                               after=str(event["clock"]["offset_after_ms"])))
+                elif kind in coverage.RUSTFS_RULES:
+                    events.append(docker_event("container", coverage.RUSTFS_RULES[kind], "9" * 64,
+                                               **{coverage.ROLE_LABEL: "rustfs"}))
+                elif kind == "voter-replaced":
+                    events.append(docker_event("container", "start", event["subjects"][1],
+                                               **{coverage.SLOT_ROLE_LABEL: "standby"}))
+                elif kind in coverage.JOURNAL_RULES:
+                    for subject in event["subjects"]:
+                        for event_type, action, attribute, values in coverage.JOURNAL_RULES[kind][0]:
+                            extras = {attribute: sorted(values)[0]} if values else {}
+                            events.append(docker_event(event_type, action, subject, **extras))
             run = {"cell": cell, "case": case, "configuration": config,
                    "binaries": {role: binary["id"] for role, binary in binaries.items()},
                    "command": {"argv": [test, case, "--exact", "--test-threads=1", "--nocapture"], "exit_code": 0},
-                   "journal": cls.put(f"journals/{index}.jsonl", cls.journal(observations)),
                    "observations": cls.put(f"observations/{index}.json", cls.encode(observations)),
+                   "journal": cls.put(f"journals/{index}.jsonl", ("\n".join(events) + "\n").encode()),
                    "ledger": cls.put(f"ledgers/{index}.json", cls.encode(ledger))}
             run["command"]["output"] = cls.put(f"logs/{index}.log", cls.pass_log(run))
             cls.runs.append(run)
@@ -106,32 +243,6 @@ class CoverageTests(unittest.TestCase):
     @staticmethod
     def encode(value):
         return json.dumps(value, separators=(",", ":")).encode()
-
-    @classmethod
-    def journal(cls, observations):
-        events = [{"Type": "container", "Action": "start", "Actor": {"ID": "a" * 64}}]
-        for process in observations["processes"][:1]:
-            events.append({"Type": "container", "Action": "create", "Actor": {
-                "ID": process["id"], "Attributes": {
-                    coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"}}})
-        for event in observations["events"]:
-            fault = event["kind"]
-            if fault in coverage.RUSTFS_RULES:
-                events.append({"Type": "container", "Action": coverage.RUSTFS_RULES[fault],
-                               "Actor": {"ID": "b" * 64, "Attributes": {coverage.ROLE_LABEL: "rustfs"}}})
-            elif fault == "voter-replaced":
-                events.append({"Type": "container", "Action": "start", "Actor": {
-                    "ID": event["subjects"][1], "Attributes": {coverage.SLOT_ROLE_LABEL: "standby"}}})
-            elif fault in coverage.JOURNAL_RULES:
-                _, alternatives = coverage.JOURNAL_RULES[fault]
-                for subject in event["subjects"]:
-                    for kind, action, attribute, values in alternatives[0]:
-                        attrs = {"container": subject, "name": "cprim-synthetic"} if kind == "network" else {}
-                        if attribute is not None:
-                            attrs[attribute] = sorted(values)[0]
-                        events.append({"Type": kind, "Action": action,
-                                       "Actor": {"ID": subject, "Attributes": attrs}})
-        return b"\n".join(map(cls.encode, events)) + b"\n"
 
     @classmethod
     def pass_log(cls, run):
@@ -176,6 +287,15 @@ class CoverageTests(unittest.TestCase):
     def test_complete_reviewed_fixture(self):
         result = self.verify(self.report())
         self.assertEqual(result["covered_cells"], len(self.expected))
+
+    def test_final_report_rejects_a_journal_that_omits_the_recorded_kill(self):
+        report = self.report()
+        run = self.edit_run(report, lambda row: "/leader/" in row["cell"])
+        journal = (self.root / run["journal"]["path"]).read_bytes().splitlines(keepends=True)
+        run["journal"] = self.put("changed-journal.jsonl", b"".join(
+            line for line in journal if json.loads(line)["Action"] != "kill"))
+        with self.assertRaisesRegex(coverage.CoverageError, "Docker journal lacks leader-killed"):
+            self.verify(report)
 
     def test_partial_inventory_cannot_qualify(self):
         contracts = dict(self.contracts)
@@ -228,6 +348,15 @@ class CoverageTests(unittest.TestCase):
         report = self.report()
         report["runs"][0]["configuration"]["backend"] = "bucket"
         with self.assertRaisesRegex(coverage.CoverageError, "Mislabeled"):
+            self.verify(report)
+
+    def test_retry_reconciliation_must_match_the_lost_reply(self):
+        report = self.report()
+        run = self.edit_run(report, lambda row: "/retry/" in row["cell"] and row["cell"].startswith("queue/"))
+        def change(value):
+            next(event for event in value["events"] if event["kind"] == "same-id-reconciled")["subjects"] = ["another-command"]
+        self.mutate_artifact(run, "observations", change)
+        with self.assertRaisesRegex(coverage.CoverageError, "preceding lost reply for the same identity"):
             self.verify(report)
 
     def test_report_and_binary_provenance_are_checked(self):
@@ -778,14 +907,20 @@ class RunCheckTests(unittest.TestCase):
         header = {"format": 1, "source_revision": self.revision, "case": case, "configuration": self.config}
         self.observations = {**header, "platform": "docker", "binaries": self.context["binaries"],
                              "processes": processes,
-                             "groups": [{"history": history, "voters": ids[:3], "cells": self.config["occupancy"]}
-                                        for history in ("range-a", "range-b")],
-                             "events": leader_events(ids)}
+                             "groups": [{"history": "range-a", "voters": ids[:3], "cells": self.config["occupancy"]},
+                                        {"history": "range-b", "voters": ids[:3], "cells": self.config["occupancy"]}],
+                             "events": [{"sequence": n, "kind": kind, "subjects": {
+                                 "voter-replaced": [ids[0], ids[3]],
+                                 "retained-restart": [ids[3]],
+                             }.get(kind, ids[:1])} for n, kind in enumerate(fault_kinds(faults), 1)]}
+        for group in self.observations["groups"]:
+            group["replacement"] = replacement_cuts(group, ids[0], ids[3])
         # Docker's own record of each physical fault, in the observed order.
         self.journal = [self.event("container", "create", ids[0], **{
             coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
-        self.journal += [line for event in self.observations["events"] for subject in event["subjects"]
-                         for line in self.actions(event["kind"], subject)]
+        self.journal += [line for event in self.observations["events"]
+                        for subject in (event["subjects"][1:] if event["kind"] == "voter-replaced" else event["subjects"])
+                        for line in self.actions(event["kind"], subject)]
         records = []
         for number, symbol in enumerate(self.entry["symbols"]):
             error = self.entry["refusals"].get(symbol)
@@ -814,7 +949,8 @@ class RunCheckTests(unittest.TestCase):
             "follower-caught-up": [("container", "start", {})],
             "leader-killed": [("container", "kill", {"signal": "9"}), ("container", "die", {"exitCode": "137"})],
             "quorum-refused": [("network", "disconnect", {})],
-            "retained-restart": [("container", "start", {})],
+            "retained-restart": [("container", "die", {"exitCode": "0"}), ("container", "start", {})],
+            "voter-replaced": [("container", "start", {coverage.SLOT_ROLE_LABEL: "standby"})],
         }
         return [self.event(kind, action, subject, **attributes)
                 for kind, action, attributes in canonical.get(fault, [])]
@@ -840,55 +976,247 @@ class RunCheckTests(unittest.TestCase):
         self.assertEqual((result["cell"], result["platform"], result["records"]),
                          (self.cell, "docker", len(self.entry["symbols"])))
 
-    def test_interrupted_partial_commit_requires_checkpoint_count_and_proof(self):
-        success = next(row for row in self.ledger["records"] if row["expected"]["outcome"] == "committed")
-        outcome = {**success["expected"], "outcome": "interrupted", "error_code": "Interrupted",
-                   "checkpoints": 1}
-        interrupted = {**success, "identity": "original-interrupted-command",
-                       "expected": outcome, "observed": dict(outcome)}
+    def test_leader_interruption_requires_matching_checkpoints_and_durable_state(self):
+        committed = next(row for row in self.ledger["records"] if row["expected"]["outcome"] == "committed")
+        interrupted = copy.deepcopy(committed)
+        interrupted["identity"] = "interrupted-rpc"
+        interrupted["expected"].update(outcome="interrupted", error_code="Interrupted",
+                                       checkpoints=2, result_sha256=coverage.sha(b""))
+        interrupted["observed"] = copy.deepcopy(interrupted["expected"])
         self.ledger["records"].append(interrupted)
-        self.check()
-
-        interrupted["observed"]["checkpoints"] = True
-        with self.assertRaisesRegex(coverage.CoverageError, "nonzero committed checkpoint count"):
-            self.check()
+        self.assertEqual(self.check()["records"], len(self.entry["symbols"]) + 1)
         interrupted["observed"]["checkpoints"] = 1
-        for count in (0, -1, 2**64):
-            interrupted["expected"]["checkpoints"] = interrupted["observed"]["checkpoints"] = count
-            with self.assertRaisesRegex(coverage.CoverageError, "nonzero committed checkpoint count"):
-                self.check()
-        interrupted["expected"]["checkpoints"] = interrupted["observed"]["checkpoints"] = 1
+        with self.assertRaisesRegex(coverage.CoverageError, "State/result"):
+            self.check()
+        interrupted["observed"]["checkpoints"] = 2.0
+        with self.assertRaisesRegex(coverage.CoverageError, "proven checkpoints"):
+            self.check()
+        interrupted["observed"]["checkpoints"] = 2
         interrupted["proof"] = "none"
         with self.assertRaisesRegex(coverage.CoverageError, "required durability proof"):
             self.check()
-
-    def test_retry_refuses_partial_commit_and_retry_and_leader_refuse_unresolved(self):
-        success = next(row for row in self.ledger["records"] if row["expected"]["outcome"] == "committed")
-        outcome = {**success["expected"], "outcome": "interrupted", "error_code": "Interrupted",
-                   "checkpoints": 1}
-        evidence = {**success, "identity": "original-interrupted-command",
-                    "expected": outcome, "observed": dict(outcome)}
-        self.ledger["records"].append(evidence)
-        def check_ledger(scenario):
-            coverage.check_ledger(self.ledger, self.entry, scenario, self.config, self.revision,
+        interrupted["proof"] = self.config["minimum"]
+        with self.assertRaisesRegex(coverage.CoverageError, "only in a replicated Raft leader scenario"):
+            coverage.check_ledger(self.ledger, self.entry, "retry", self.config, self.revision,
                                   self.context["case"], coverage.Artifacts(self.root))
-        with self.assertRaisesRegex(coverage.CoverageError, "retry scenario"):
-            check_ledger("retry")
-        outcome = {**success["expected"], "outcome": "unresolved"}
-        evidence.update(expected=outcome, observed=dict(outcome), proof="none")
-        for scenario in ("retry", "leader"):
-            with self.subTest(scenario=scenario), self.assertRaisesRegex(
-                    coverage.CoverageError, "settle the operation"):
-                check_ledger(scenario)
+        for side in ("expected", "observed"):
+            interrupted[side].update(outcome="unresolved", error_code=None)
+            del interrupted[side]["checkpoints"]
+        with self.assertRaisesRegex(coverage.CoverageError, "must settle the operation under its original identity"):
+            coverage.check_ledger(self.ledger, self.entry, "retry", self.config, self.revision,
+                                  self.context["case"], coverage.Artifacts(self.root))
 
     def test_docker_run_needs_its_docker_journal(self):
         with self.assertRaisesRegex(coverage.CoverageError, "needs its Docker event journal"):
             self.check(journal=False)
 
+    def test_queue_retry_cannot_reuse_the_source_as_the_dead_letter_history(self):
+        observations = {"groups": [{"history": name} for name in
+                                   ("probe/a/1", "queue/b/1", "dlq/c/1")]}
+        entry, config = {"id": "queue"}, {"backend": "cell-group-raft"}
+        coverage.check_queue_groups(observations, entry, "retry", config)
+        coverage.check_queue_groups(observations, entry, "clock", config)
+        observations["groups"][2]["history"] = "dlq/b/2"
+        with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
+            coverage.check_queue_groups(observations, entry, "clock", config)
+        observations["groups"].pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
+            coverage.check_queue_groups(observations, entry, "retry", config)
+
+    def test_queue_owner_loss_requires_both_original_members_and_the_original_restart(self):
+        events = [{"kind": kind, "subjects": [subject]} for kind, subject in (
+            ("queue-crash-lease", "m1"), ("queue-crash-lease", "m2"),
+            ("leader-killed", "old"),
+            ("queue-crash-recovered", "m1"), ("queue-crash-recovered", "m2"),
+            ("queue-crash-successor", "successor"), ("retained-restart", "old"),
+        )]
+        records = []
+        for member, action, result in (("m1", "ack", "acknowledged"), ("m2", "retry", "dead-lettered")):
+            symbol = f"cellar::sdk::queue::Message::{action}"
+            state = f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}'.encode()
+            records.append({"identity": f"crash-batch/{member}/{symbol}", "symbol": symbol,
+                            "observed": {"outcome": "observed", "state_sha256": coverage.sha(state)}})
+        observation = {"groups": [{"history": "queue/b/1", "voters": ["old", "successor", "third"]}],
+                       "events": events}
+        config = {"backend": "cell-group-raft", "path": "sdk"}
+
+        def check():
+            coverage.check_queue_owner_loss({"records": records}, observation, {"id": "queue"}, "retry", config)
+
+        check()
+        events[4]["subjects"] = ["m1"]
+        with self.assertRaisesRegex(coverage.CoverageError, "lost, duplicated or substituted"):
+            check()
+        events[4]["subjects"] = ["m2"]
+        events[-1]["subjects"] = ["third"]
+        with self.assertRaisesRegex(coverage.CoverageError, "restart the original owner"):
+            check()
+        events[-1]["subjects"] = ["old"]
+        records.pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks its successor settlement"):
+            check()
+
+    def test_queue_clock_binds_original_lease_and_delayed_delivery(self):
+        def event(kind, *subjects):
+            return {"kind": kind, "subjects": list(subjects)}
+
+        def row(identity, symbol, state):
+            return {"identity": f"{identity}/{symbol}", "symbol": symbol,
+                    "expected": {"outcome": "observed", "state_sha256": coverage.sha(state)}}
+
+        submit = row("clock-delay/delayed-one", "cellar::sdk::queue::Producer::send", b"1")
+        lease = row("clock-lease/original", "cellar::sdk::queue::Event::ack_all",
+                    b'{"attempts":2,"generation":2,"stale_refused":true}')
+        seen = event("queue-lease-observed", "original")
+        elected = event("clock-leader-changed", "old", "new")
+        delayed = event("queue-delayed-delivered", "delayed-one")
+        recovered = event("queue-lease-recovered", "original")
+        complete = event("timer-recovered", "new")
+        entry = {"id": "queue"}
+        config = {"backend": "cell-group-raft", "path": "sdk"}
+
+        def check(records, events, path="sdk"):
+            groups = [{"history": "queue/b/1", "voters": ["old", "new", "third"]}]
+            coverage.check_queue_clock({"records": records}, {"events": events, "groups": groups}, entry, "clock",
+                                       {**config, "path": path})
+
+        check([submit, lease], [seen, elected, delayed, recovered, complete])
+        check([submit], [elected, delayed, complete], path="axum")
+        with self.assertRaisesRegex(coverage.CoverageError, "original lease message ID"):
+            check([submit, lease], [seen, elected, delayed, event("queue-lease-recovered", "new"), complete])
+        with self.assertRaisesRegex(coverage.CoverageError, "unordered Queue timer evidence"):
+            check([submit, lease], [elected, seen, delayed, recovered, complete])
+        with self.assertRaisesRegex(coverage.CoverageError, "matching message outcome"):
+            check([lease], [seen, elected, delayed, recovered, complete])
+        with self.assertRaisesRegex(coverage.CoverageError, "successor of the original source group"):
+            check([submit, lease], [seen, elected, delayed, recovered, event("timer-recovered", "old")])
+
+    def test_kv_operator_replacement_requires_its_original_revision(self):
+        revision = f"cg1:{'a' * 64}:2"
+        record = {"symbol": "cellar::sdk::kv::EditExpiration", "identity": revision,
+                  "expected": {"outcome": "committed"}}
+        events = [{"kind": kind, "subjects": subjects} for kind, subjects in (
+            ("kv-edit-reply-lost", [revision]), ("leader-killed", ["old"]),
+            ("retained-restart", ["joined"]), ("kv-revision-recovered", [revision]))]
+
+        def check():
+            coverage.check_kv_operator_replacement({"records": [record]}, {"events": events},
+                                                   {"id": "kv-operator-revisions"}, "leader", {"path": "admin"})
+
+        check()
+        events[-1]["subjects"] = [f"cg1:{'a' * 64}:3"]
+        with self.assertRaisesRegex(coverage.CoverageError, "original qualified revision"):
+            check()
+        events[-1]["subjects"] = [revision]
+        record["symbol"] = "cellar::sdk::kv::RevisionCondition"
+        with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
+            check()
+
+    def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
+        outcome = {"outcome": "interrupted", "checkpoints": 1, "state_sha256": coverage.sha(b"1")}
+        records = [{"identity": "original-parent", "expected": outcome,
+                    "symbol": "cellar::sdk::sql::PreparedStatement::run"}]
+        events = [{"kind": "dependent-commit-observed", "subjects": ["original-parent"]},
+                  {"kind": "leader-killed", "subjects": ["owner"]},
+                  {"kind": "parent-interrupted", "subjects": ["original-parent"]}]
+
+        def check():
+            coverage.check_held_sql_child({"records": records}, {"events": events},
+                                          {"id": "sql-binding"}, "leader", {"path": "sdk"})
+
+        check()
+        events[2]["subjects"] = ["new-parent"]
+        with self.assertRaisesRegex(coverage.CoverageError, "same parent interruption"):
+            check()
+        events[2]["subjects"] = ["original-parent"]
+        events[0], events[1] = events[1], events[0]
+        with self.assertRaisesRegex(coverage.CoverageError, "same parent interruption"):
+            check()
+        events[0], events[1] = events[1], events[0]
+        outcome["state_sha256"] = coverage.sha(b"2")
+        with self.assertRaisesRegex(coverage.CoverageError, "one dependent SQL commit"):
+            check()
+        records.clear()
+        with self.assertRaisesRegex(coverage.CoverageError, "one interrupted parent"):
+            check()
+
     def test_journal_must_record_each_physical_fault(self):
         self.journal = [line for line in self.journal if json.loads(line)["Action"] != "kill"]
         with self.assertRaisesRegex(coverage.CoverageError, "lacks leader-killed"):
             self.check()
+
+    def test_journal_must_record_the_joining_process_start(self):
+        replacement = next(event for event in self.observations["events"] if event["kind"] == "voter-replaced")
+        removed, joining = replacement["subjects"]
+        self.journal = [line.replace(joining, removed) for line in self.journal]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks voter-replaced standby start"):
+            self.check()
+        replacement["subjects"] = [removed, self.observations["groups"][0]["voters"][1]]
+        with self.assertRaisesRegex(coverage.CoverageError, "add a new member"):
+            self.check()
+
+    def test_both_group_histories_need_their_own_replacement_cuts(self):
+        first, second = self.observations["groups"]
+        second["replacement"] = first["replacement"]
+        with self.assertRaisesRegex(coverage.CoverageError, "Invalid quorum membership cut"):
+            self.check()
+        del second["replacement"]
+        with self.assertRaisesRegex(coverage.CoverageError, "replicated group fields"):
+            self.check()
+
+    def test_retained_voter_must_keep_the_joined_membership(self):
+        proof = self.observations["groups"][1]["replacement"]
+        proof["retained"]["index"] = proof["joined"]["index"] - 1
+        with self.assertRaisesRegex(coverage.CoverageError, "Retained voter lacks"):
+            self.check()
+
+    def test_retained_restart_requires_the_joined_process_to_stop(self):
+        joining = self.observations["groups"][0]["replacement"]["joined"]["responder"]
+        self.journal = [line for line in self.journal if not (
+            json.loads(line)["Action"] == "die" and json.loads(line)["Actor"]["ID"] == joining)]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks retained-restart"):
+            self.check()
+
+    def test_suspension_needs_the_same_voter_in_both_observations_and_docker_events(self):
+        first, second = [process["id"] for process in self.observations["processes"][:2]]
+        events = self.observations["events"]
+        sequence = events[-1]["sequence"]
+        events += [{"sequence": sequence + 1, "kind": "process-suspended", "subjects": [first]},
+                   {"sequence": sequence + 2, "kind": "process-resumed", "subjects": [first]}]
+        pause = self.event("container", "pause", first)
+        unpause = self.event("container", "unpause", first)
+        self.journal += [pause, unpause]
+        self.check()
+
+        self.journal[-1] = self.event("container", "unpause", second)
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks process-resumed"):
+            self.check()
+        self.journal[-2:] = [unpause, pause]
+        with self.assertRaisesRegex(coverage.CoverageError, "lacks process-resumed"):
+            self.check()
+        self.journal[-2:] = [pause, unpause]
+        events[-1]["subjects"] = [second]
+        with self.assertRaisesRegex(coverage.CoverageError, "preceding suspension of the same voter"):
+            self.check()
+        events.pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "suspension has no matching resume"):
+            self.check()
+
+    def test_voter_clock_jump_requires_matching_samples_and_runner_readback(self):
+        first, second = [p["id"] for p in self.observations["processes"][:2]]
+        event = {"sequence": self.observations["events"][-1]["sequence"] + 1,
+                 "kind": "clock-forward", "subjects": [first], "clock": clock_cut(-200, 150)}
+        self.observations["events"].append(event)
+        self.journal.append(self.event("runner-clock", "offset", first, before="-200", after="150"))
+        self.check()
+        event["clock"]["wall_after_ms"] -= 350
+        with self.assertRaisesRegex(coverage.CoverageError, "prove the requested jump"):
+            self.check()
+        event["clock"] = clock_cut(-200, 150)
+        for subject, after in ((second, "150"), (first, "151")):
+            self.journal[-1] = self.event("runner-clock", "offset", subject, before="-200", after=after)
+            with self.assertRaisesRegex(coverage.CoverageError, "lacks clock-forward offset readback"):
+                self.check()
 
     def test_storage_bridge_detach_cannot_prove_a_raft_partition(self):
         self.journal = [line.replace('"cprim-synthetic"', '"cprim-synthetic-objects"')
@@ -919,7 +1247,7 @@ class RunCheckTests(unittest.TestCase):
     def test_replacement_cannot_claim_two_initial_voters(self):
         replacement = next(event for event in self.observations["events"] if event["kind"] == "voter-replaced")
         replacement["subjects"] = [process["id"] for process in self.observations["processes"][:2]]
-        with self.assertRaisesRegex(coverage.CoverageError, "one initial voter and one standby"):
+        with self.assertRaisesRegex(coverage.CoverageError, "remove an initial voter and add a new member"):
             self.check()
 
     def test_development_run_is_never_evidence(self):

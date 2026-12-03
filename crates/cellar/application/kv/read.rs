@@ -126,11 +126,7 @@ fn inline(
                     == metadata_bytes,
             CommandFailure::CorruptState
         );
-        let revision = format!(
-            "cg1:{}:{}",
-            hex::encode(history.incarnation.bytes()),
-            integer(&value, "revision")?
-        );
+        let revision = super::inspection::raft_revision(history, integer(&value, "revision")?);
         rows.push(entry(&key, &value, revision, metadata, expiration)?);
         values.push(Some((bytes.clone(), true)));
     }

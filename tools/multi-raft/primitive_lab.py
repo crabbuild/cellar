@@ -3,12 +3,13 @@
 
 """Platforms for the CG-17 primitive runner: where one execution's voters run.
 
-Both platforms deploy the same way. They start RustFS, write each slot's
-configuration, provision the namespaces with the voter's `provision` mode and
-start the voters one at a time. In managed namespaces the compiled CLI then
-admits each node's capacity and creates the first groups through the operator
-API that slot 0 serves. A voter that exits before it serves gets a retained
-restart, on the same disk and, on Docker, in the same container.
+Both platforms start RustFS, write each slot's configuration, provision the
+namespaces with the voter's `provision` mode and start the initial voters one
+at a time. In managed namespaces the compiled CLI then admits the initial
+voters' capacity and creates the first groups through the operator API that
+slot 0 serves. The development platform can reserve a managed standby and
+start and admit it separately. A voter that exits before it serves gets a
+retained restart on the same disk and, on Docker, in the same container.
 
 `primitive_docker.Docker` runs each voter in its own constrained container on
 a Colima lab and records the execution's Docker events; its runs can be
@@ -27,7 +28,9 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 
+from primitive_control import CONTROL_ENV, LocalMailbox, planned_voter, serve_controls
 import store_probe
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,10 +39,17 @@ GIB = 1024 ** 3
 # Requested voter limits. Docker enforces them; the development platform does not.
 CPU_MILLIS = 1000
 MEMORY_BYTES = 3 * GIB
+INITIAL_VOTERS = 3
 # The operator API's fleet, and each namespace's first group as
 # examples/primitive-coverage fixes them: namespace, group, incarnation.
 FLEET = "primitive"
-FIRST_GROUPS = (("02" * 16, "05" * 16, "04" * 16), ("03" * 16, "06" * 16, "07" * 16))
+PROBE_FIRST_GROUP = ("02" * 16, "05" * 16, "04" * 16)
+TARGET_FIRST_GROUPS = {
+    "sql": (("03" * 16, "06" * 16, "07" * 16),),
+    "kv": (("0e" * 16, "0f" * 16, "10" * 16),),
+    "queue": (("15" * 16, "16" * 16, "17" * 16),
+              ("1a" * 16, "1b" * 16, "1c" * 16)),
+}
 # A voter that exits before it serves is restarted on its retained disk at
 # most this many times. Its startup may refuse on an unconfirmed fleet write.
 RESTARTS = 2
@@ -108,9 +118,18 @@ def development_process(execution, slot, pid, started_ns, disk, voter_sha256):
             "memory_bytes": MEMORY_BYTES, "voter_sha256": voter_sha256}
 
 
+def development_standby(execution, voter, voter_sha256):
+    """Reserve the fourth development slot before it has a live PID."""
+    nonce = voter["identity"]["process"]
+    ident = hashlib.sha256(f"development-standby\0{execution}\0{nonce}".encode()).hexdigest()
+    return {"id": ident, "disk": str(voter["disk"]), "cgroup": f"unconstrained:reserved:{nonce}",
+            "cpu_millis": CPU_MILLIS, "memory_bytes": MEMORY_BYTES, "voter_sha256": voter_sha256}
+
+
 def slot_configuration(slot, mode, deployment, paths, store, ingress, admin, voters):
     """One voter's examples/primitive-coverage configuration."""
     config = {"format": 1, "slot": slot, "mode": mode, "image": deployment["image"],
+              "target": deployment.get("target", "sql"),
               "minimum": deployment["minimum"], "token": paths["token"], "version_key": paths["version_key"],
               "tls": {"ca": paths["ca"], "certificate": paths["certificate"], "key": paths["key"]},
               "store": store, "ingress": ingress, "voters": voters}
@@ -146,21 +165,31 @@ class Operator:
             time.sleep(min(0.5 * 2 ** attempt, 5))
         raise RunnerError(f"cellar raft fleet {' '.join(args[:2])} failed: {failure}")
 
-    def provision(self, nodes, capacity):
-        """Admit each node's capacity, then create both namespaces' first groups.
+    def admit(self, index, node, capacity):
+        """Qualify and activate an observed host, independently of group placement."""
+        status = self.call("status")
+        if self.catalog is None:
+            self.catalog = status["catalog_id"]
+        attestation = capacity(index, status["observed_revision"])
+        for offset, verb in enumerate(("qualify", "activate")):
+            revision = self.call("status")["observed_revision"]
+            self.call("nodes", verb, node, "--attestation", attestation, "--operation-id",
+                      hex16(30 + 2 * index + offset), "--expected-revision", str(revision))
+
+    def provision(self, nodes, capacity, target="sql"):
+        """Admit the three initial voters, then create both namespaces' first groups.
 
         `capacity(index, revision)` returns the path of that node's attestation.
         """
-        status = self.call("status")
-        self.catalog = status["catalog_id"]
+        require(target in TARGET_FIRST_GROUPS, f"Unknown primitive target {target}")
+        require(len(nodes) == INITIAL_VOTERS and len(set(nodes)) == INITIAL_VOTERS,
+                "First groups need exactly three distinct voters")
         for index, node in enumerate(nodes):
-            attestation = capacity(index, status["observed_revision"])
-            for offset, verb in enumerate(("qualify", "activate")):
-                revision = self.call("status")["observed_revision"]
-                self.call("nodes", verb, node, "--attestation", attestation, "--operation-id",
-                          hex16(30 + 2 * index + offset), "--expected-revision", str(revision))
+            self.admit(index, node, capacity)
         voters = [{"node_id": node, "member_id": index + 1} for index, node in enumerate(nodes)]
-        for tag, (namespace, group, incarnation) in zip((40, 50), FIRST_GROUPS):
+        first_groups = (PROBE_FIRST_GROUP, *TARGET_FIRST_GROUPS[target])
+        for index, (namespace, group, incarnation) in enumerate(first_groups):
+            tag = 40 + 10 * index
             standby = self.call("first-group", "standby", namespace)["standby"]
             revision = self.call("status")["observed_revision"]
             reservation = {"catalog_id": self.catalog, "namespace_id": namespace, "standby": standby,
@@ -190,6 +219,7 @@ class Development:
         self.mode, self.deployment = mode, deployment
         self.private.mkdir(parents=True)
         self.voters, self.store, self.restarts = [], None, {}
+        self.operator = None
         self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
 
@@ -263,7 +293,7 @@ class Development:
         log.close()
         voter["started_ns"] = time.time_ns()
 
-    def wait(self, voter, deadline, ready):
+    def wait(self, voter, deadline, ready, restart_exits=True):
         """Wait until the voter's ingress answers, or answers 200 when `ready`.
 
         A voter that exits first gets a retained restart on the same disk.
@@ -271,6 +301,7 @@ class Development:
         while True:
             code = voter["process"].poll()
             if code is not None:
+                require(restart_exits, f"Voter slot {voter['slot']} exited with {code} after controlled start")
                 restarts = self.restarts.get(voter["slot"], 0)
                 require(restarts < RESTARTS, f"voter slot {voter['slot']} exited with {code}")
                 self.restarts[voter["slot"]] = restarts + 1
@@ -307,25 +338,34 @@ class Development:
         return self.put(f"capacity-{index}.json", json.dumps(attestation).encode())
 
     def deploy(self, slots, voter_sha256, execution, timeout=600):
+        require(slots == INITIAL_VOTERS or (slots == INITIAL_VOTERS + 1 and self.mode == "managed"),
+                "Development starts three voters and can reserve one managed standby")
         store = self.start_rustfs()
         self.configure(slots, store)
         self.provision()
         deadline = time.monotonic() + timeout
+        initial = self.voters[:INITIAL_VOTERS]
         # A managed voter roots its cold boot in the fleet catalog with a
         # compare-and-swap, so voters start one at a time: each opens its
         # ingress only after its boot is rooted.
-        for voter in self.voters:
+        for voter in initial:
             self.start(voter)
             self.wait(voter, deadline, ready=False)
         if self.mode == "managed":
-            Operator(self.execute, self.put, f"http://127.0.0.1:{self.voters[0]['admin']}",
-                     self.secrets["token"]).provision([voter["identity"]["node"] for voter in self.voters],
-                                                      self.capacity)
-        for voter in self.voters:
+            self.operator = Operator(self.execute, self.put, f"http://127.0.0.1:{initial[0]['admin']}",
+                                     self.secrets["token"])
+            self.operator.provision([voter["identity"]["node"] for voter in initial],
+                                    self.capacity, self.deployment.get("target", "sql"))
+        for voter in initial:
             self.wait(voter, deadline, ready=True)
         processes = [development_process(execution, voter["slot"], voter["process"].pid, voter["started_ns"],
-                                          voter["disk"], voter_sha256) for voter in self.voters]
-        records = [{"slot": voter["slot"], "role": "voter", "process": process["id"], "endpoints": {
+                                          voter["disk"], voter_sha256) for voter in initial]
+        if slots > INITIAL_VOTERS:
+            processes.append(development_standby(execution, self.voters[INITIAL_VOTERS], voter_sha256))
+        for voter, process in zip(self.voters, processes):
+            voter["plan"] = process
+        records = [{"slot": voter["slot"], "role": "voter" if voter["slot"] < INITIAL_VOTERS else "standby",
+                    "process": process["id"], "endpoints": {
             "public": f"http://127.0.0.1:{voter['public']}",
             "command": f"http://127.0.0.1:{voter['ingress']}",
             "observation": f"http://127.0.0.1:{voter['ingress']}/observe",
@@ -334,17 +374,75 @@ class Development:
             records[0]["endpoints"]["admin"] = f"http://127.0.0.1:{self.voters[0]['admin']}"
         return processes, records, {"container": None, **store}
 
+    def start_standby(self, timeout=120):
+        """Start the reserved managed host and admit capacity before it joins a group."""
+        require(self.operator is not None and len(self.voters) == INITIAL_VOTERS + 1,
+                "No managed standby was reserved")
+        voter = self.voters[INITIAL_VOTERS]
+        require("process" not in voter, "The standby has already started")
+        self.start(voter)
+        self.wait(voter, time.monotonic() + timeout, ready=True)
+        status, view = request(f"http://127.0.0.1:{voter['ingress']}/observe", self.secrets["token"])
+        require(status == 200 and isinstance(view, dict) and view.get("standby") is True
+                and view.get("node") == voter["identity"]["node"] and view.get("groups") == [],
+                "The standby did not root its own empty host")
+        self.operator.admit(voter["slot"], voter["identity"]["node"], self.capacity)
+        return view
+
+    def control_error(self, error):
+        return redact(str(error), self.secret_values())
+
+    def control_voter(self, action, slot, process, offset_ms=None):
+        """Act only on a child owned by this exact execution."""
+        voter = planned_voter(self.voters, slot, process)
+        require(action != "clock-offset" and offset_ms is None, "Clock faults require the Docker platform")
+        child = voter.get("process")
+        if action == "start":
+            require(child is None or child.poll() is not None, f"Slot {slot} is already running")
+            if child is None:
+                require(slot == INITIAL_VOTERS, f"Initial voter slot {slot} was never started")
+                self.start_standby()
+                path = self.private / "operator" / f"capacity-{slot}.json"
+                return {"process": process, "capacity": json.loads(path.read_text()), "admin": self.operator.admin}
+            self.start(voter)
+            # Ingress opens after the boot has been rooted, even when the
+            # group still needs another voter for quorum. This sequences the
+            # fleet catalog writes without waiting for the group to serve.
+            self.wait(voter, time.monotonic() + 120, ready=False, restart_exits=False)
+            return {"process": process}
+        require(action in ("kill", "stop"), f"Unsupported development control action {action}")
+        require(child is not None and child.poll() is None, f"Slot {slot} is not running")
+        signal_number = signal.SIGKILL if action == "kill" else signal.SIGTERM
+        child.send_signal(signal_number)
+        try:
+            code = child.wait(60)
+        except subprocess.TimeoutExpired as error:
+            raise RunnerError(f"Timed out joining slot {slot} after {action}") from error
+        require(code == (-signal.SIGKILL if action == "kill" else 0), f"Slot {slot} exited with {code}")
+        return {"process": process, "exit_code": code}
+
     def run_test(self, report, ident, argv, timeout):
         """Run the exact case from the report root. Returns (stdout, stderr, exit code)."""
         secret = self.private / "secrets"
         secret.mkdir()
         (secret / "token").write_text(self.secrets["token"] + "\n")
         (secret / "token").chmod(0o600)
+        if self.deployment.get("operator_credentials"):
+            for key in ("access", "secret"):
+                fd = os.open(secret / f"rustfs-{key}", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(self.secrets[key] + "\n")
         environment = {"PATH": os.environ.get("PATH", ""), "RUST_BACKTRACE": "1",
                        "CELLAR_PRIMITIVE_PLAN": str(report / "executions" / ident / "plan.json"),
                        "CELLAR_PRIMITIVE_REPORT": str(report), "CELLAR_PRIMITIVE_SECRETS": str(secret)}
+        control = nullcontext()
+        if len(self.voters) > INITIAL_VOTERS or self.deployment.get("physical_controls"):
+            mailbox = LocalMailbox(secret / "control")
+            environment[CONTROL_ENV] = str(mailbox.directory)
+            control = serve_controls(self, mailbox)
         try:
-            completed = subprocess.run(argv, cwd=report, env=environment, capture_output=True, timeout=timeout)
+            with control:
+                completed = subprocess.run(argv, cwd=report, env=environment, capture_output=True, timeout=timeout)
             return completed.stdout, completed.stderr, completed.returncode
         except subprocess.TimeoutExpired as error:
             return error.stdout or b"", (error.stderr or b"") + b"\ntest deadline expired\n", None

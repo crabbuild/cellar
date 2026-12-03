@@ -791,6 +791,25 @@ impl NativeCellFactory {
         }
         if let Some((work, leased_until)) = work
             .as_ref()
+            .filter(|(work, _)| work.reason == "filesystem")
+        {
+            // A cold business constructor cannot prevent the storage owner
+            // from reclaiming blocks already charged to its cell.
+            let storage = crate::application::Storage::raft_command(authority);
+            let work = work.clone();
+            let leased_until = *leased_until;
+            return Ok(Box::pin(async move {
+                // Prove this exact claim before editing the retained image.
+                storage.sync().await?;
+                storage.fs()?.collect_garbage()?;
+                crate::storage::raft_native_work(|db| {
+                    super::native_work::complete(db, &work, leased_until)
+                })?;
+                Ok(vec![1])
+            }));
+        }
+        if let Some((work, leased_until)) = work
+            .as_ref()
             .filter(|(work, _)| work.reason == "sandbox-cleanup")
         {
             // Framework cleanup must survive a broken/retired business factory.
@@ -1128,13 +1147,6 @@ impl NativeCellFactory {
                     "queue" | "outbox" | "resource-reconciliation"
                 ) {
                     storage.sync().await?;
-                }
-                if work.reason == "filesystem" {
-                    storage.fs()?.collect_garbage()?;
-                    crate::storage::raft_native_work(|db| {
-                        super::native_work::complete(db, &work, leased_until)
-                    })?;
-                    return Ok(vec![1]);
                 }
                 if let Some(reason) = cellar_logic::work::Reason::parse(&work.reason) {
                     if let Some(installation) = storage.work_installation(reason)? {

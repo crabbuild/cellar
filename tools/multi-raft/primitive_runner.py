@@ -34,7 +34,7 @@ import tempfile
 import time
 
 import primitive_coverage as coverage
-from primitive_docker import Colima, Docker, preflight, stage_image
+from primitive_docker import Colima, Docker, allocate_guest_run, preflight, stage_image
 from primitive_lab import Development, RunnerError, redact, require, write_json
 
 ROOT = coverage.ROOT
@@ -53,7 +53,7 @@ PROBE_COMPLETION = {
 # Process slots and initial voters per scenario. A standby has an observed
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
-         "disaster": (6, 3), "shutdown": (3, 3)}
+         "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
 # The deployment axes every cell of an execution shares, plus the batched
 # entry, minimum and occupancy of the default batching.
 SHARED = ("backend", "feature", "image", "namespace", "minimum", "occupancy", "provider")
@@ -151,11 +151,20 @@ def execution_id(report, name, private=None):
     return ident
 
 
-def voter_deployment(execution):
-    """Select the representative service without changing the evidence axes."""
-    deployment = execution["deployment"]
-    if execution["entry"] == "kv-binding":
-        return {**deployment, "binding": "kv"}
+def voter_deployment(planned):
+    """Select the application binding without changing the evidence axes."""
+    kv_entries = {"kv-binding", "kv-operator-revisions", "kv-stateless-identity"}
+    deployment = {**planned["deployment"], "target": "kv" if planned["entry"] in kv_entries else "sql"}
+    if planned["entry"] == "queue":
+        deployment["target"] = "queue"
+    if planned["scenario"] == "clock":
+        deployment["clock_control"] = True
+    queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
+    if queue_retry:
+        deployment["physical_controls"] = True
+    if (planned["entry"] == "kv-operator-revisions" or queue_retry
+            or (planned["entry"], planned["scenario"]) == ("queue", "clock")):
+        deployment["operator_credentials"] = True
     return deployment
 
 
@@ -189,7 +198,10 @@ def execution_slots(planned):
     slots, initial = SLOTS[planned["scenario"]]
     if planned.get("diagnostic") and planned["case"] == SQL_MINORITY_PROBE:
         return initial, initial
-    require(slots == initial or (planned.get("diagnostic") and planned["case"] == SQL_REPLACEMENT_PROBE),
+    managed_leader = (planned["scenario"] == "leader"
+                      and planned["deployment"]["namespace"] == "managed"
+                      and planned["entry"] in {"sql-binding", "kv-binding", "kv-operator-revisions"})
+    require(slots == initial or managed_leader or (planned.get("diagnostic") and planned["case"] == SQL_REPLACEMENT_PROBE),
             f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
     return slots, initial
 
@@ -224,6 +236,10 @@ def write_plan(report, ident, planned, platform, revision, binaries, processes, 
             "Every executable role needs a digest")
     require(all(process["voter_sha256"] == binaries["voter"] for process in processes),
             "A process runs an unlisted voter executable")
+    require(len(slots) == len(processes) == len({slot["slot"] for slot in slots})
+            and len(processes) == len({process["id"] for process in processes})
+            and {slot["process"] for slot in slots} == {process["id"] for process in processes},
+            "Every planned process needs exactly one distinct slot")
     directory = report / "executions" / ident
     directory.mkdir(parents=True)
     contexts = []
@@ -327,8 +343,13 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout)
     """Deploy one planned execution on `platform`, run its exact case and check every cell."""
     require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
     slots, _ = execution_slots(planned)
-    ident = platform.ident
     diagnostic = planned.get("diagnostic", False)
+    entry, scenario = planned["entry"], planned["scenario"]
+    retry = scenario == "retry" and entry in {"sql-binding", "kv-binding", "kv-stateless-identity", "queue"}
+    leader = scenario == "leader" and slots == 4 and entry in {"sql-binding", "kv-binding", "kv-operator-revisions"}
+    clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
+    require(diagnostic or retry or leader or clock, f"No deployed driver for {planned['name']}")
+    ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
                "cells": [cell["cell"] for cell in planned["cells"]], "source_revision": revision,
                "dirty_source": dirty, "evidence": False, "passed": False, "diagnostic": diagnostic}
@@ -528,7 +549,7 @@ def main():
                     "the Docker platform needs --image, --colima-profile and --colima-home")
             require(not dirty, "The Docker platform runs only a committed, clean source")
             lab = Colima(args.colima_profile, args.colima_home)
-            guest = lab.run('printf %s "$HOME"') + f"/cellar-primitive/{report.name}"
+            guest = allocate_guest_run(lab)
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
             manifest = source_manifest(revision=revision)
             digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature)
@@ -544,8 +565,9 @@ def main():
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
+                deployment = voter_deployment(planned)
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
-                              voter_deployment(planned), ident, args.voter_log, package_files=package_files)
+                              deployment, ident, args.voter_log, package_files=package_files)
         else:
             require(None not in (args.voter, args.cli, args.test),
                     "the development platform needs --voter, --cli and --test")
@@ -553,8 +575,9 @@ def main():
             staged = {role: report / "binaries/native" / role for role in ("voter", "cli")}
 
             def platform(planned, ident):
+                deployment = voter_deployment(planned)
                 return Development(private / ident, staged, args.rustfs, planned["deployment"]["namespace"],
-                                   voter_deployment(planned), args.voter_log)
+                                   deployment, args.voter_log)
         failed = 0
         for planned in executions:
             ident = execution_id(report, planned["name"], private)

@@ -241,6 +241,15 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
             == body.as_ref()
     );
     drop(recovered);
+    let replacement = cluster
+        .domain
+        .run(payloads.publish(&history, body.clone(), Duration::from_secs(3)))
+        .await??;
+    ensure!(
+        replacement.reference() != &reference
+            && replacement.reference().digest() == reference.digest(),
+        "equal content must occupy separate allocation identities"
+    );
     let gate = remote.hold(payload_path.clone());
     cluster
         .domain
@@ -275,6 +284,14 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
                 local.as_ref() == body.as_ref(),
                 "retained local body changed after collection"
             );
+            let pending = payloads
+                .get(&history, replacement.reference(), Duration::from_secs(3))
+                .await?;
+            ensure!(
+                pending.as_ref() == body.as_ref(),
+                "collection of the old allocation invalidated a pending equal-content upload"
+            );
+            drop(pending);
             Ok::<_, anyhow::Error>(())
         })
         .await??;
@@ -302,6 +319,17 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
     )
     .await?;
     drop(restored_current);
+    cluster
+        .domain
+        .run(payloads.abort_upload(&replacement, Duration::from_secs(3)))
+        .await??;
+    let collected = registry
+        .collect_payloads(&cluster.domain, Default::default())
+        .await?;
+    ensure!(
+        collected.deleted_objects == 1 && collected.deleted_bytes == body.len() as u64,
+        "the now-aborted replacement did not become independently collectible"
+    );
     registry.release(&cluster.domain, &current_hold).await?;
     cluster.close().await
 }

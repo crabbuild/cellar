@@ -7,12 +7,10 @@ executions against constrained voter processes, and how their evidence becomes
 an acceptance report.
 
 Status: design for CG17-01 and CG17-08, proposed on 2026-11-30. The per-cell
-evidence library and `check-run` exist (#246). The first two increments under
-[Delivery](#delivery) are implemented: plans, `platform` and the journal check;
-then the runner's planning, plans and contexts, the development platform,
-`examples/primitive-coverage` and the SQL `retry` driver. The Docker platform,
-its provisioning and journal, and `assemble` are planned. Development runs are
-never evidence, so no cell has evidence yet. See
+evidence library and `check-run` exist (#246). The runner supports plans,
+the development platform and a SQL `retry` driver (#259), plus Docker
+provisioning, the Docker event journal and report assembly (#271). The first
+Docker SQL campaign is still due. See [Delivery](#delivery) and
 [Development status](#development-status).
 
 ## Summary
@@ -20,14 +18,14 @@ never evidence, so no cell has evidence yet. See
 On the cell-group Raft backend, the independent verifier admits a cell only from
 its exact case command, run against at least three constrained voter processes.
 The run's observations and ledger must reconcile every public symbol of the
-cell's entry. Nothing produces that today. This document defines the producer:
+cell's entry. The producer has the following components.
 
 - **Executions.** An execution runs one exact case once, on one fresh deployment,
   and covers every cell in its plan. Those cells share the case and the
   deployment axes: backend, feature, image and namespace mode. They may differ in
   entry, minimum, occupancy and path. The default batch is one entry, minimum and
-  occupancy across all of that entry's public paths. The plan has 2,920
-  executions for 6,056 listed cells, including 1,184 guest executions.
+  occupancy across all of that entry's public paths. The plan has 3,200
+  executions for 6,560 listed cells, including 1,184 guest executions.
 - **Physical facts.** The runner creates every process slot a scenario needs
   before the test starts. It starts the initial voters, checks their effective
   limits and provisions the deployment. Every process identity therefore exists
@@ -105,10 +103,10 @@ counts cover the original 4,872 cells:
 
 | Cells batched into one execution | Executions | Largest execution |
 | --- | ---: | ---: |
-| One entry, minimum and occupancy, across its paths (default) | 1,736 | 5 cells |
-| One entry, across its minima, occupancies and paths | 596 | 20 cells |
-| Every entry of the case, for one minimum and occupancy | 316 | 53 cells |
-| Every entry of the case, across all minima and occupancies | 88 | 212 cells |
+| One entry, minimum and occupancy, across its paths (default) | 2,016 | 5 cells |
+| One entry, across its minima, occupancies and paths | 668 | 20 cells |
+| Every entry of the case, for one minimum and occupancy | 316 | 56 cells |
+| Every entry of the case, across all minima and occupancies | 88 | 224 cells |
 
 The default stays per entry while families are delivered, so an unfinished
 family cannot fail another family's cells. The [language hybrid](language-adapters.md#qualification)
@@ -121,13 +119,12 @@ driver packages with language evidence.
 The plan names every process, so every slot that a scenario uses exists before
 the test starts. The runner starts the initial voters. The driver starts the
 others through the lab handle, which checks their effective limits the same way.
-
 The Docker launcher measures a standby in its own container with the daemon
 gated. The shell joins on SIGTERM after the launcher reads the effective
 cgroup limits. The launcher arms the daemon after confirming a clean exit.
 The standby keeps that container identity and disk for the driver's later
-start. Managed first groups and unmanaged birth records name the three
-initial voters.
+start. The runner rechecks measured limits before admitting capacity. Managed
+first groups and unmanaged birth records name the three initial voters.
 
 | Scenario | Slots | Initial voters |
 | --- | --- | --- |
@@ -188,6 +185,15 @@ command there and copies the directory back, checking every digest.
 Observations also gain `platform`. Acceptance and `check-run` require `docker`.
 `check-run --development` applies every other check to a development run and
 reports it as development-only. Both changes are hard cutovers at format 1.
+
+For a replacement, each group in the observations carries three quorum
+membership cuts on the original history. They record the initial voters,
+membership on the joined voter after replacement, and membership on that
+voter after a retained restart. Each cut includes the responding process,
+term, barrier index and membership revision. The verifier compares the cuts
+with the original RF3 process set and the recorded removed and joining
+processes. The Docker journal must show the joining process start and then
+exit and start again for the retained restart.
 
 ## Lab and deployment
 
@@ -278,19 +284,73 @@ contain them.
 
 The driver resolves group leadership through each slot's observation endpoint,
 which reports each group's term, leader, applied and committed indexes, and cell
-count. The plan maps a leader to its process identity.
+count. The plan maps a leader to its process identity. The fixture's
+`POST /transfer/{namespace}` uses the observed term and the leader's current
+membership revision. The driver observes the requested leader in a newer term
+before it targets a process. It samples each group separately while the
+groups have different memberships. A quorum membership read on the joined
+voter confirms the final committed voter set and absence of joint members.
 
 ## Faults
 
-The driver causes every fault at the point its oracle needs. The lab handle
-in `cell_group_primitive_lab.rs` checks the execution, role, slot and retained
-disk before it kills, starts, disconnects or reconnects a voter. A reconnect
-restores the slot's original address, and a restart checks the effective
-cgroup limits. The later fault drivers also need these controls:
+The driver places each fault at the point its oracle needs. The runner
+accepts numbered actions through the private control mailbox and checks the
+slot and owned process identity. The SQL minority and replacement
+diagnostics use a Docker lab handle that also checks the retained disk and
+effective cgroup limits. Its Raft bridge can disconnect while a separate
+storage bridge keeps the node's object-store lease reachable.
 
-- Stop a voter with SIGTERM and verify the joined exit.
-- Erase a stopped voter's disk.
-- Stop and start the execution's RustFS.
+Both platforms handle `kill`, `stop` and `start` for voter slots. Docker also
+handles `pause` and `resume` for process suspension, and `disconnect` and
+`connect` using the execution's labelled bridge
+and the slot's original IP address. Before acting it checks the container
+identity and run, role and slot labels. A kill or joined stop returns the
+measured exit code. A retained start waits for the rooted host to open its
+ingress. It can confirm the boot before the group has quorum. A successful
+first standby start returns the capacity attestation and operator endpoint
+for the membership step.
+
+A suspension leaves the voter container and its disk in place. Resume can
+thaw a process that then exits because its lease expired. A lost pause reply
+keeps cleanup responsible for checking the owned container and thawing it
+before the joined stop.
+
+The Linux qualification image also builds a test-only realtime shim. It is
+loaded explicitly into a selected process and samples an atomically replaced
+voter-local file containing an offset in signed milliseconds. Only
+`CLOCK_REALTIME` receives the offset. Other libc clocks continue normally so
+operation deadlines, waits and measurement keep their original time base.
+Unreadable or invalid offsets refuse the clock sample. An enabled voter
+receives its own read-only offset directory. The runner accepts a numbered
+`clock-offset` action only for an owned voter with this directory and
+confirms the new offset by reading back its atomic replacement. A completed
+write adds a runner offset record with the previous and current offsets for
+the selected process. The independent checker requires a matching record
+and voter samples that show the jump relative to monotonic elapsed time.
+
+The clock scenario plans 64 executions and 192 cells for KV, Queue, Workflow
+and alarms/cron. It selects the case 30 test and enables the wall-clock
+controls in its voter deployment. The Queue driver observes persisted due
+times and lease generations through the signed operator entrance. After a
+leadership transfer to an earlier clock, the original due times must remain
+unchanged. With no Queue traffic, three delayed messages must arrive once and
+the held message must be redelivered under its original ID and the next lease
+generation. The driver checks the retired SDK event before releasing the
+successor's acknowledgement. The verifier binds the delivered IDs to their
+ledger rows. Constrained Queue results and the Workflow and cron drivers
+remain open.
+
+The Queue `retry` driver also leases an SDK batch of two messages. The
+callback records an acknowledgement and a retry, then the runner kills
+the source group owner before the callback returns its decisions. The
+successor must autonomously acquire both original messages under the
+next lease generation after their stored expiry. The driver verifies
+that exactly the retried member reaches the broker-owned DLQ under its
+original ID, then restarts the original voter and reads the retained
+source and DLQ state. The verifier ties both SDK ledger records to the
+original members and checks the kill and retained start in the Docker
+journal. The destination's independently committed reply-loss cut still
+needs to be paired with this physical run.
 
 | Fault | Action | Subjects | Journal check |
 | --- | --- | --- | --- |
@@ -299,6 +359,8 @@ cgroup limits. The later fault drivers also need these controls:
 | `leader-killed` | Move the cell's group leaders to one slot, then `kill` it | Process ID | `kill` with signal 9, then `die` with exit code 137 |
 | `quorum-refused` | `disconnect` or `kill` a second voter. Minority writes and strong reads refuse. | The unavailable process IDs | `disconnect` or `die` of each |
 | `follower-caught-up` | `connect` or `start` it again. Its applied index reaches the commit index. | Process ID | `connect` or `start` |
+| `process-suspended`, `process-resumed` | `pause` then `resume` the owned voter while the test clock and deadline continue | The same process ID | `pause` then `unpause` |
+| `voter-replaced` | Replace a member with the standby through the public membership API | Removed voter, then joining process | `start` of the joining process |
 | `voter-replaced` | Replace a member with the standby through the public membership API | The removed voter and the standby | `start` of the observed container labelled `io.cellar.primitive.slot-role=standby` |
 | `retained-restart` | `start` the same container on its retained disk | Process ID | `start` |
 | `rustfs-unavailable`, `rustfs-returned` | `stop`, then `start`, the execution's RustFS container | RustFS | `die`, then `start`, of the container labelled `io.cellar.primitive.role=rustfs` |
@@ -313,6 +375,9 @@ them.
 During the execution, the runner streams `docker events` for the execution's
 label into `journal.jsonl`. `check-run --journal` refuses a run whose physical
 fault events lack their matching Docker events, each found after those of the
+fault before it. The assembled report cites the same journal by content hash.
+The independent verifier repeats the journal check against the voter processes
+and fault sequence in each cited observation.
 fault before it. A Docker run must supply its journal. The journal comes from
 the Docker daemon, not from the test, so a test cannot claim a fault that did
 not happen. The assembled report retains the hashed journal and the independent
@@ -393,11 +458,15 @@ Retry identity differs by path:
 
 - **Canonical commands.** A command keeps its command ID, and a retry replays its
   receipt.
-- **Stateless handlers.** These have no SDK request identity. The SQL binding
-  command inside the handler is minted by the host, and a lost response never
-  permits reissuing it as a fresh call. The `native` and `axum` drivers therefore
-  send an application operation key. The handler records it in the same SQL
-  batch as its effect, and a retry returns the recorded result.
+- **Stateless handlers.** The host allocates a SQL binding command's identity.
+  After a lost response, the `native` and `axum` drivers retry with the same
+  application operation key. The handler records it in the same SQL batch as
+  its effect, and a retry returns the recorded result.
+  A stateless KV text write may opt into a target command identity with
+  `PutIdentity`. The Native and Axum retry driver captures the enrolled target
+  history, loses the successful reply, and resends the same input, client,
+  sequence and horizon through another voter. Independent reads verify the
+  committed value and expiry and a changed input fails with `CommandConflict`.
 
 Whether stateless cells may satisfy `same-id-reconciled` this way is a decision
 for review.
@@ -483,7 +552,8 @@ Symbols map to operations like these:
 | `Database::batch`, `Session::batch` | An atomic commit. A failing batch is refused with its typed error and leaves the state unchanged. |
 | `PreparedStatement::all`, `first` and `raw`; `ResultSet`, `ReadMeta` | Reads observed through the command path |
 | `Database::prepare_read_only`, `ReadOnlyStatement` and its methods, `ReadResultSet` | Observed read-only queries |
-| `Database::with_session`, `Session::prepare`, `Session::get_bookmark` | Observed session reads and the primary bookmark |
+| `Database::with_session`, `Session::prepare`, `Session::get_bookmark` | Observe the primary bookmark after a session write and resume that exact bookmark through a different voter |
+| `Database::batch`, `Session::batch` | Refuse a batch containing a statement prepared for a different database. A failed session batch leaves both the rows and bookmark unchanged. |
 | `Database::exec` | A committed multi-statement execution |
 | `Database::dump` | Refused with `SQL_ERROR` |
 | `Error` and its constructors, `BindValue` and its methods, the limits and constants | Observed through the operations above: typed failures, bound values and configured limits |
@@ -596,19 +666,102 @@ resolve before its runs can pass reliably:
   boot's fleet catalog write or a provisioning catalog write came back
   unconfirmed, or a node lease expired during startup. The voter then refused
   startup, or provisioning failed, so the execution stopped before its case.
-  The example does not reconcile an unconfirmed request with its exact
-  identity, and the runner retries neither step.
+  The example now retries transient first-group startup failures against the
+  same configured physical history within the existing provisioning deadline.
+  This still needs a loaded run. Initial catalog provisioning and expired
+  node leases require their own reconciliation.
+
+For a streamed KV get that falls back to the command path, diagnose the target
+with `--voter-log 'warn,cellar::raft::sql_ingress=debug,cellar::raft::kv_payload=debug,cellar::raft::sql_publish=trace,cellar::raft::group_archive=debug'`.
+The KV payload markers share the target command ID. They separate the
+checkpoint before protection, object-store pin entry and return, and the
+resumed writer's confirmed dependency. Compare the final command result with
+archive publication to identify a remaining proof wait. Keep the original
+stateless request deadline and durable pin protocol.
+
+The local managed extent/Quorum SQL retry run reached the case without voter
+restarts. The independent state read caught that the lost SDK HTTP 200 had
+recorded a typed SQL refusal. The voter now returns HTTP 422 with the original
+refusal receipt, so the relay can forward it. The two statements in the keyed
+write batch were corrected before repeating the run. The repeat passed all
+three public path checks under `sql-binding-retry-meq1` on the development
+platform. The Docker execution is still required.
 
 These runs are never evidence, and no cell has evidence. Their results are in
 [progress](progress.md#cg-17-primitive-runner-and-development-platform).
+
+## Constrained SQL retry matrix
+
+At source `313acc57b`, all 16 Docker SQL `retry` profiles passed across
+materialized and extent images, managed and unmanaged namespaces, Quorum and
+S3 minima, and occupancies one and two. The independent checker accepted all
+48 SDK, Native HTTP and Axum cells with 60 records and two RF3 group histories
+per cell. All voter processes exited zero. The campaign used the same
+source-pinned image for the pilot and the remaining 15 profiles.
+
+The retained report has SHA-256
+`b995e93cdf1ffcdf4101c2b78c8f3fb048a8981597d44a1ef90146c11988da5f`.
+The report status is diagnostic while the remaining primitive/scenario
+matrix and inventory review are open.
+
+The first constrained KV retry pilot at the same source used managed
+extents, S3 minimum and occupancy one. The SDK streamed-value put and
+streamed read had passed when the sixth SDK binding call, a JSON read of
+inline text, returned an ambiguous HTTP 504. The SQL publication trace shows
+the preceding SDK probe sequence through five. It contains no accepted
+source publication for sequence six during the attempt. The run stopped
+before the lost-reply schedule and produced no cell evidence. All three voters
+exited zero.
+
+The retained attempt manifest has SHA-256
+`ae8eaaac92237a6b133a5b7045fd5848e6b886d0fb677f5f6999fd612d26c6f1`.
+
+The same constrained KV profile at `c06bd071b` stopped earlier. Slot 0
+reopened a retained disk from the first campaign and refused `WrongIdentity`
+on its initial boot and both retained restart attempts. Both host reports
+ended in `report`, which the old runner used as its guest directory key.
+The runner now allocates a fresh guest root per invocation. The retained
+voter log has SHA-256
+`2df1eb2dd00a3f230ece57671baf94ed0e740686ba04b2a92fa4211157769dff`.
+
+The first constrained KV clock pilot at `6dff61e55` stopped before the
+clock schedule when its three-voter run had no physical-control mailbox.
+The retained attempt manifest has SHA-256
+`2efd222f244838d2dca2ed1a1ec7f6ca4d2948f827368de13117b3a518127dda`.
+The runner now opens the mailbox for clock executions with three voters.
+The follow-up clock pilot at `c06bd071b` hit the same retained guest disk
+collision before reaching the control mailbox. Its voter log matches the
+KV retry log digest above.
+
+The constrained materialized/Quorum Queue retry pilot at `c06bd071b`
+started three voters. An SDK batch submission returned ambiguous HTTP 504
+with `Execution(Refused(Unavailable))` before the reply-loss drill. Its
+attempt manifest has SHA-256
+`cb96aadfd827a095c838df7f95e7845dbd4a0e6b73895d31c8778bd4ed8dba5c`.
+
+The managed materialized/Quorum Docker SQL leader pilot at `bfb95113b`
+observed the dependent SQL commit, killed the owning container with exit 137
+and verified the original parent's typed `Interrupted` receipt with one
+checkpoint and one retained child effect. The second voter was disconnected
+for the minority check. Its object-store node lease expired, the process
+self-fenced, and the planned bridge reconnect failed because the process
+had exited. The run stopped before replacement and produced no cell evidence.
+The attempt manifest has SHA-256
+`230b253662ab6f052caec829a6d2fcf5a5fca706efcdee53bdebf4aeafade55f`.
+
+The case 14 driver now uses the documented second-voter kill and retained
+restart for minority admission and catch-up on both platforms. The same
+minority request and applied-position checks still gate advancement. The
+SQL minority diagnostic separately isolates Raft traffic while retaining
+object-store lease access.
 
 ## Decisions for review
 
 1. **Path definitions.** Accept the definitions under [Public paths](#public-paths);
    the inventory has none.
-2. **Stateless retry identity.** Use application operation keys as described, or
-   add an SDK request identity for stateless binding calls. The second is a
-   public API change.
+2. **Stateless retry identity.** The SQL driver uses application operation keys.
+   The KV text write driver uses an opt-in SDK identity bound to the enrolled
+   incarnation.
 3. **Fault ownership.** Keep driver-caused faults checked against the runner's
    Docker journal, or build a runner-owned fault service. The journal gives
    independence with less machinery.
@@ -625,9 +778,56 @@ These runs are never evidence, and no cell has evidence. Their results are in
    the evidence library and the verifier, with refusal tests.
 2. **Runner and development platform**, implemented. Planning, contexts, the
    development platform, and the SQL `retry` driver against native processes.
-3. **Docker platform.** The image, lab, provisioning and journal. Then the first
-   SQL `retry` executions on the Docker platform, and their `check-run` results.
+3. **Docker platform.** The image, lab, provisioning and journal are implemented.
+   Run the first SQL `retry` executions on Docker and retain their `check-run` results.
 4. **SQL and KV.** The remaining SQL `retry` cells, then KV under `retry`, then
-   both under `leader`. The `leader` work reuses the daemon fixture's leader-loss
-   and quorum-loss steps.
+   both under `leader`. The voter application and both provisioning platforms
+   can select a KV target. The identified stateless text write has its own
+   Native and Axum retry cells. All 16 development deployments and their 32
+   cells passed against real RustFS. The `kv-binding` driver runs ordinary
+   puts, typed and bulk reads, cursor continuation and deletes on all three
+   public binding paths. It checks bytes, metadata, expiry and state through
+   another voter. For the SDK fault it loses the outer command reply and
+   replays that command's original receipt. The two stateless faults use
+   the identified text write. Each cell records its own lost reply and the
+   verifier matches the reconciliation to that operation's identity.
+   Revision conditions belong to the separate `kv-operator-revisions` admin
+   entry. Its managed leader driver uses the signed node entrance to check
+   create-if-absent, foreign and malformed conditions and all three
+   expiration modes. At occupancy two it uses a revision from a second
+   enrolled KV cell with the same counter. It loses a successful conditional
+   edit reply and checks the exact revision, value, metadata and absolute
+   expiry before the kill and after the replacement's retained restart.
+   Repeating the old condition must conflict, and a fresh condition must
+   advance the revision once. This lane needs a constrained result.
+   The admin `retry` lane still needs a caller-owned identity for original
+   receipt replay. The verifier rejects
+   unresolved retry ledger rows and accepts a proven interruption with a
+   matching checkpoint count and state in a Raft `leader` ledger. The SQL
+   retry driver stops resending after an interruption under the original identity.
+   The development platform can reserve an additional managed host, boot it
+   after the first groups form and admit its capacity separately. The managed
+   fixture drives the fleet reservation and reconciliation APIs with a
+   caller-retained request. A RustFS development drill confirmed that the
+   joining voter held both groups and could replay the original KV receipt
+   after a retained restart. The managed SQL and KV `leader` driver uses the
+   exact case 14 command. It aligns both leaders on the slot to kill, loses
+   each public path's successful reply, verifies the original effects and
+   observes read and write refusal with one voter. The Docker path disconnects
+   the second voter, and the development path kills it. Both paths wait for
+   catch-up before admitting the standby through the public fleet APIs. The
+   joined voter proves both memberships before and after its retained restart.
+   The original SQL writes and KV puts reconcile through that voter, and SQL
+   resumes the original session bookmark. Constrained Docker runs, unmanaged
+   replacement, and the remaining `leader` entries still need qualification.
 5. **Remaining scenarios and families**, as their CG-17 packages land.
+   The Queue voter provisions the SDK probe, source broker and dead-letter
+   broker as separate RF3 namespaces. The broker schemas bind the consumer
+   and the storage-only destination to their respective deployments. The
+   application exposes producer sends, batches and metrics through SDK,
+   Native HTTP and Axum. The case 4 retry driver checks delayed visibility,
+   partial settlement, batch retries, retired callback handles and normal
+   delivery to the DLQ. It loses a test client's successful transfer reply
+   and uses the original transfer ID to reconcile against the independent
+   destination. Constrained runs, lost replies during broker-owned transfer,
+   physical lease failover and the full receipt-retention schedule remain open.

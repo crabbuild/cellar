@@ -818,6 +818,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/cell-groups/filesystem-qualification.md",
+      "title": "Shared-group filesystem and payload qualification",
+      "summary": "Define the shared-group filesystem conformance and payload recovery gates for CG17-05.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/cell-groups/primitive-runner.md",
       "title": "CG-17 primitive runner",
       "summary": "Define how CG-17 turns primitive coverage cells into exact test executions against constrained voter processes, and how their evidence becomes an acceptance report.",

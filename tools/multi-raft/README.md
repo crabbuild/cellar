@@ -308,11 +308,15 @@ requested one-CPU and 3-GiB limits. Their plans, contexts and observations say
 ### Primitive runner Docker platform
 
 `run --platform docker` deploys each execution on a dedicated Colima lab. It
-needs the image built from the committed, clean source it runs:
+needs the image built from the committed, clean source it runs. Each invocation
+allocates a fresh private guest directory, including when it resumes a host
+report. The host report names attempts, while the guest directories retain
+the physical disks of failed attempts for diagnosis.
 
 ```sh
 revision=$(git rev-parse HEAD)
 git archive "$revision" | docker --context colima-cellar-multi-raft-p build \
+  --builder colima-cellar-multi-raft-p \
   --build-arg "SOURCE_REVISION=$revision" --build-arg BUILD_JOBS=4 \
   -f tools/multi-raft/primitive.Dockerfile -t cellar-primitive-coverage:run -
 image=$(docker --context colima-cellar-multi-raft-p image inspect --format '{{.Id}}' \
@@ -745,13 +749,15 @@ python3 tools/multi-raft/cell_groups.py --suite ordinary-event-stream \
   --output /tmp/cellar-raft-events-001 --keep-going
 ```
 
-Commit source changes before starting. Both exact cases exercise materialized
+Commit source changes before starting. The two end-to-end cases exercise materialized
 and extent images, independent source/destination durability, rollback and wire
 admission, blocked destination archive, retained restart, outbox settlement,
 inbox deduplication, lease replay/retry/extension, acknowledgement replay,
 pause/resume and terminal seals. Public reads and empty subscription polling
-run through native HTTP and Axum. Success requires each selected test's exact
-libtest result; a failed case keeps the campaign failed.
+run through native HTTP and Axum. A third case checks required-consumer
+retention, including the committed cursor floor and acknowledgement receipt
+rollover after restart. Success requires each selected test's exact libtest
+result; a failed case keeps the campaign failed.
 
 Three TLS voters share one native process. The owned RustFS container has
 1-vCPU/2-GiB limits, but this suite does not measure independent voter cgroups.
@@ -1943,6 +1949,11 @@ and uses one registered standby during replacement. `--suite filesystem-disaster
 erases all owned voter disks after contract fencing, seeds fresh RF3 histories,
 and compares restored filesystem bytes and exact command receipts. Both image
 forms run within each selected test.
+
+`--suite filesystem-conformance` runs the native filesystem assertions on
+shared RF3 storage. It covers both image forms and both namespace minima,
+including exact partial I/O outcomes, cross-cell authority, and independent
+file and business-state reads across a retained restart.
 
 `--suite ordinary-blob` reuses the native Blob provider assertions through
 explicit Raft declarations and proven source turns. A five-second single-operation

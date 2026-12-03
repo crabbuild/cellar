@@ -347,6 +347,51 @@ class ComparisonEvidenceTests(unittest.TestCase):
             self.assertEqual((folder/'windows.json').read_text(),'[]\n')
             self.assertEqual(record['status'],'FAILED')
 
+    def test_failed_queue_window_reconciles_only_current_probe_observations(self):
+        identity = 'queue.c16.15'
+        body = 'batch payload'
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        row = {
+            'family': 'queue',
+            'verified': False,
+            'errors': [{'identity': identity, 'entity': 7, 'mutation_outcome': 'unconfirmed'}],
+            'attempted_batches': {identity: [
+                {'id': f'{identity}.{index}', 'value': body} for index in range(3)
+            ]},
+            'acknowledged_message_hashes': {'acknowledged': digest},
+            'delivery_probe_round': 2,
+            'delivery_probe_complete': False,
+            'delivery_observations': {
+                '0': {'round': 2, 'messages': {f'{identity}.0': [digest, 2]}},
+                '1': {'round': 1, 'messages': {f'{identity}.1': [digest, 1],
+                                              'acknowledged': [digest, 1]}},
+                '2': {'round': 2, 'messages': {f'{identity}.2': ['other', 1]}},
+            },
+            'queue_metrics_probe_round': 3,
+            'queue_metrics_probe_complete': False,
+            'queue_metric_observations': {'7': {'round': 2, 'metrics': {'backlog': 0}}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'load.log').write_text('PRIMITIVE_COMPARE ' + json.dumps(row) + '\n')
+            record = {'status': 'FAILED'}
+            self.assertEqual(record_load_evidence(folder, record), [row])
+            self.assertEqual(record['status'], 'FAILED')
+            self.assertEqual(record['windows'][0]['queue_failure_evidence'], {
+                'observed_nodes': [1, 3],
+                'delivery_probe_complete': False,
+                'queue_metrics_probe_complete': False,
+                'acknowledged_messages_without_matching_observation': ['acknowledged'],
+                'unconfirmed_batches': [{
+                    'identity': identity, 'entity': 7, 'expected_messages': 3,
+                    'delivery_observations': [
+                        {'identity': f'{identity}.0', 'node': 1, 'body_matches': True, 'count': 2},
+                        {'identity': f'{identity}.2', 'node': 3, 'body_matches': False, 'count': 1},
+                    ],
+                    'queue_metrics': None,
+                }],
+            })
+
     def test_unready_leader_missing_replica_or_divergent_inventory_refuses(self):
         for mutation in ['leader_not_ready','follower_claims_ready','missing_node','missing_group','wrong_cells','leader_disagrees','term_disagrees','wrong_node','missing_inventory','pending_group','profile_mismatch']:
             states=topology()

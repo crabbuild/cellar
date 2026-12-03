@@ -40,6 +40,9 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/regi
     cp "$test_executable" /out/native_cell_groups_primitives && \
     cp /primitive-source.sha256 /out/
 
+RUN cc -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
+    tools/multi-raft/primitive_realtime.c -o /cellar-primitive-clock.so -ldl -pthread
+
 FROM ${NODE_IMAGE} AS node-runtime
 FROM sources AS node-build
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
@@ -72,6 +75,7 @@ ARG SOURCE_REVISION=unspecified
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
+COPY --from=build /cellar-primitive-clock.so /usr/local/lib/
 COPY LICENSE NOTICE /usr/share/doc/cellar/
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/cellar-primitive-coverage"]

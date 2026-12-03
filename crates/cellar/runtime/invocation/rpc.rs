@@ -17,6 +17,7 @@ pub(crate) struct CallScope {
     pub signal: Option<cellar_native::web::AbortSignal>,
     pub(crate) ingress_cursor:
         Option<std::sync::Arc<crate::application::consensus::ingress_cursor::Cursor>>,
+    pub(crate) kv_put_identity: Option<crate::application::kv::PutIdentity>,
     reply_limit: Option<usize>,
 }
 
@@ -40,6 +41,7 @@ impl CallScope {
             parent_cancellation: context.io.rpc_cancellation.get().cloned(),
             signal,
             ingress_cursor: None,
+            kv_put_identity: None,
             reply_limit: None,
         }
     }

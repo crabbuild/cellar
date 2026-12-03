@@ -118,17 +118,93 @@ async fn exercise(s: &mut Scenario) -> Result<()> {
     Ok(())
 }
 
+const RECEIPT_RETENTION_MS: i64 = 20_000;
+
+async fn exercise_receipt_expiry(s: &Scenario) -> Result<()> {
+    let transfer = json!({
+        "transferId":"horizon-transfer",
+        "deadLetterSource":null,
+        "entry":{"id":"horizon-message","body":[1,2,3],"contentType":"bytes","size":3}
+    });
+    let batch = json!([transfer.clone()]);
+    let earliest_expiry = cellar::asyncrt::wall_ms() + RECEIPT_RETENTION_MS;
+    accepted(&s.cluster, batch.clone(), 1).await?;
+    let latest_expiry = cellar::asyncrt::wall_ms() + RECEIPT_RETENTION_MS;
+    admin(&s.cluster, DEAD, json!({"op":"purge"})).await?;
+    accepted(&s.cluster, batch.clone(), 0).await?;
+
+    let mut changed = transfer;
+    changed["entry"]["body"] = json!([1, 2, 4]);
+    let (status, response) = submit(&s.cluster, json!([changed])).await?;
+    ensure!(
+        status == 409 && response.contains("collided"),
+        "a changed transfer retained its original identity: {status} {response}"
+    );
+    s.empty(DEAD).await?;
+
+    // In an empty destination the scheduler can sweep and complete in a
+    // single commit. Observe that advance without issuing any Queue calls.
+    let leader = managed_fixture::leader(&s.cluster.hosts, s.dead).await?;
+    let group = s.cluster.hosts[leader].group(s.dead)?;
+    let before = group.status().await?;
+    ensure!(
+        cellar::asyncrt::wall_ms() < earliest_expiry,
+        "the pre-expiry controls missed the original receipt horizon"
+    );
+    let until_expiry = latest_expiry.saturating_sub(cellar::asyncrt::wall_ms());
+    cellar::asyncrt::sleep(Duration::from_millis(u64::try_from(until_expiry.max(0))?)).await;
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        loop {
+            let after = group.status().await?;
+            ensure!(
+                after.term == before.term && after.leader == before.leader,
+                "DLQ leadership changed during the idle receipt observation"
+            );
+            if after.ready && after.applied.index > before.applied.index {
+                return Ok::<_, anyhow::Error>(());
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("destination receipt maintenance deadline")??;
+
+    // Expired deduplication has ended. The same ID may publish a new message
+    // exactly once while the newly written receipt stays live.
+    accepted(&s.cluster, batch.clone(), 1).await?;
+    accepted(&s.cluster, batch, 1).await?;
+    let dead = admin(&s.cluster, DEAD, json!({"op":"peek"})).await?;
+    let rows = dead["messages"]
+        .as_array()
+        .context("post-expiry DLQ rows")?;
+    ensure!(
+        rows.len() == 1
+            && rows[0]["id"] == "horizon-message"
+            && rows[0]["provenance"]["transferId"] == "horizon-transfer"
+            && rows[0]["bodyBase64"] == "AQID",
+        "retired transfer replay did not commit exactly the original payload: {dead}"
+    );
+    Ok(())
+}
+
+pub async fn qualify_receipt_expiry(real: bool, external: bool) -> Result<()> {
+    qualify_scenario(real, external, true).await
+}
+
 pub async fn qualify(real: bool, external: bool) -> Result<()> {
+    qualify_scenario(real, external, false).await
+}
+
+async fn qualify_scenario(real: bool, external: bool, expiry: bool) -> Result<()> {
+    let prefix = match (expiry, external) {
+        (true, true) => "queue-transfer-horizon-axum",
+        (true, false) => "queue-transfer-horizon-native",
+        (false, true) => "queue-transfer-axum",
+        (false, false) => "queue-transfer-native",
+    };
     for rooted in [false, true] {
         let store = Arc::new(if real {
-            catalog_fault::Store::around(rustfs::store(
-                if external {
-                    "queue-transfer-axum"
-                } else {
-                    "queue-transfer-native"
-                },
-                rooted,
-            )?)
+            catalog_fault::Store::around(rustfs::store(prefix, rooted)?)
         } else {
             catalog_fault::Store::default()
         });
@@ -137,23 +213,30 @@ pub async fn qualify(real: bool, external: bool) -> Result<()> {
             store,
             external,
             5000,
-            None,
+            expiry.then_some(RECEIPT_RETENTION_MS),
             2,
             Durability::Quorum.into(),
         )
         .await?;
         let domain = s.cluster.fixtures[0].domain.clone();
-        let result = domain.run(exercise(&mut s)).await;
+        let result = domain
+            .run(async {
+                if expiry {
+                    exercise_receipt_expiry(&s).await
+                } else {
+                    exercise(&mut s).await
+                }
+            })
+            .await;
         let retain = !matches!(&result, Ok(Ok(())));
         let cleanup = s.close(retain).await;
         if let Err(error) = &cleanup {
-            eprintln!("Queue transfer cleanup: {error:#}");
+            eprintln!("{prefix} cleanup: {error:#}");
         }
         result??;
         cleanup?;
-        eprintln!(
-            "QUEUE_TRANSFER_IDENTITY realRustFS={real} extents={rooted} axum={external}: PASS"
-        );
+        let case = if expiry { "HORIZON" } else { "IDENTITY" };
+        eprintln!("QUEUE_TRANSFER_{case} realRustFS={real} extents={rooted} axum={external}: PASS");
     }
     Ok(())
 }
