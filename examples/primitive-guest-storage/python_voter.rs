@@ -13,8 +13,13 @@ use sha2::{Digest, Sha256};
 fn source() -> Result<Source> {
     let mut source = Source::new(include_str!("app.py"), "app.py").events([EventKind::Fetch]);
     for class in [voter::CLASS, voter::PEER_CLASS] {
+        let events: &[EventKind] = if class == voter::CLASS {
+            &[EventKind::Fetch, EventKind::Alarm]
+        } else {
+            &[EventKind::Fetch]
+        };
         source = source
-            .cell_events(class, [EventKind::Fetch])
+            .cell_events(class, events.iter().copied())
             .cell_initial_reads(class, EventKind::Fetch, ["count", "storage-marker"])
             .shared_cell(
                 class,

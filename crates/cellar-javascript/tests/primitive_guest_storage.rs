@@ -9,6 +9,8 @@ use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, S
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 
+#[path = "support/primitive_guest_alarm.rs"]
+mod alarm;
 #[path = "support/primitive_guest_deadline.rs"]
 mod deadline;
 #[path = "support/primitive_guest_named_fetch.rs"]
@@ -27,14 +29,21 @@ fn registration(source: Source) -> Result<Source> {
     use storage_fixture::INITIALIZER;
     let mut source = source.events([EventKind::Fetch]);
     for class in ["StorageProbe", "StoragePeer"] {
-        source = source.cell_events(class, [EventKind::Fetch]).shared_cell(
-            class,
-            SharedCell {
-                schema_version: 1,
-                schema_digest: Sha256::digest(INITIALIZER.as_bytes()).into(),
-                initializer: INITIALIZER.into(),
-            },
-        )?;
+        let events: &[_] = if class == "StorageProbe" {
+            &[EventKind::Fetch, EventKind::Alarm]
+        } else {
+            &[EventKind::Fetch]
+        };
+        source = source
+            .cell_events(class, events.iter().copied())
+            .shared_cell(
+                class,
+                SharedCell {
+                    schema_version: 1,
+                    schema_digest: Sha256::digest(INITIALIZER.as_bytes()).into(),
+                    initializer: INITIALIZER.into(),
+                },
+            )?;
     }
     Ok(source)
 }
@@ -56,6 +65,12 @@ fn node_packaged_storage_survives_leader_transfer() -> Result<()> {
 #[test]
 fn node_packaged_named_fetch_survives_peer_leader_transfer() -> Result<()> {
     run_node(|app| named_fetch::run(app))
+}
+
+#[cfg(feature = "node")]
+#[test]
+fn node_packaged_alarm_survives_owner_stop() -> Result<()> {
+    run_node(|app| alarm::run(app))
 }
 
 #[cfg(feature = "node")]
@@ -102,6 +117,13 @@ fn v8_bundled_storage_survives_leader_transfer() -> Result<()> {
 #[ignore = "requires built guest application bundle"]
 fn v8_bundled_named_fetch_survives_peer_leader_transfer() -> Result<()> {
     run_v8(|app| named_fetch::run(app))
+}
+
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "requires built guest application bundle"]
+fn v8_bundled_alarm_survives_owner_stop() -> Result<()> {
+    run_v8(|app| alarm::run(app))
 }
 
 #[cfg(feature = "embed")]

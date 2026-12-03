@@ -3,6 +3,7 @@
 import asyncio
 import re
 from json import dumps
+from urllib.parse import urlsplit
 
 from cellar import Request, Response, SDKError, StreamingResponse
 
@@ -13,6 +14,7 @@ CHECKPOINT = "lifecycle-checkpoint"
 NEIGHBOR = "lifecycle-neighbor"
 FORBIDDEN = "lifecycle-forbidden"
 PROFILE = "lifecycle-profile"
+ALARM_PROBE = "alarm-probe"
 
 # The fixture arms one held callback on the process serving this cell.
 _held = None
@@ -129,6 +131,125 @@ async def lifecycle(request, ctx):
     )
 
 
+def alarm_identity(ctx):
+    identity = ctx.identity
+    if identity is None or identity.name not in ("one", "two"):
+        raise ValueError("invalid alarm probe owner")
+    return {"name": identity.name, "scope": identity.scope}
+
+
+def valid_attempt(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value) is not None
+
+
+def valid_alarm_deadline(value):
+    return type(value) is int and 0 < value <= MAX_SAFE_INTEGER
+
+
+def alarm_record(snapshot):
+    if not snapshot.present:
+        return None
+    value = snapshot.value
+    if not isinstance(value, dict) or not valid_attempt(value.get("attempt")):
+        raise ValueError("invalid stored alarm probe")
+    due_ms, fired, completed = value.get("due_ms"), value.get("fired"), value["completed"]
+    deleted = value.get("deleted")
+    if (
+        not valid_alarm_deadline(due_ms)
+        or type(deleted) is not bool
+        or fired not in ([], [due_ms])
+        or (deleted and fired)
+        or (completed is not None and (fired != [due_ms] or completed != due_ms))
+    ):
+        raise ValueError("invalid stored alarm probe")
+    return {"attempt": value["attempt"], "due_ms": due_ms, "deleted": deleted,
+            "fired": fired, "completed": completed}
+
+
+async def alarm_command(request, ctx, action):
+    if request.method != ("GET" if action == "state" else "POST"):
+        return Response.json({"error": "method not allowed"}, status=405)
+    storage = ctx.storage
+    snapshot = await storage.read_json(ALARM_PROBE)
+    original = alarm_record(snapshot)
+    if action != "state":
+        try:
+            operation = await request.json()
+        except ValueError:
+            return Response.json({"error": "invalid alarm operation"}, status=400)
+        if not isinstance(operation, dict) or not valid_attempt(operation.get("attempt")):
+            return Response.json({"error": "invalid alarm operation"}, status=400)
+        attempt = operation["attempt"]
+        conflict = {"error": "alarm occurrence conflict"}
+        if action == "arm":
+            due_ms = operation.get("due_ms")
+            if not valid_alarm_deadline(due_ms):
+                return Response.json({"error": "invalid alarm deadline"}, status=400)
+            if original is not None:
+                if (original["attempt"], original["due_ms"]) != (attempt, due_ms):
+                    return Response.json(conflict, status=409)
+            else:
+                if due_ms <= await ctx.now_ms():
+                    return Response.json({"error": "alarm deadline is not in the future"}, status=400)
+                original = {"attempt": attempt, "due_ms": due_ms, "deleted": False,
+                            "fired": [], "completed": None}
+                await storage.apply(checks={ALARM_PROBE: snapshot}, puts={ALARM_PROBE: original},
+                                    alarm_at_ms=due_ms)
+                await storage.sync()
+        else:
+            if original is None or original["attempt"] != attempt or original["fired"]:
+                return Response.json(conflict, status=409)
+            if not original["deleted"]:
+                if await storage.get_alarm() != original["due_ms"]:
+                    return Response.json(conflict, status=409)
+                original = {**original, "deleted": True}
+                await storage.apply(checks={ALARM_PROBE: snapshot}, puts={ALARM_PROBE: original},
+                                    delete_alarm=True)
+                await storage.sync()
+    if original is None:
+        original = {"attempt": None, "due_ms": None, "fired": [], "completed": None}
+    public = {field: original[field] for field in ("attempt", "due_ms", "fired", "completed")}
+    return Response.json({**alarm_identity(ctx), **public, "alarm_at_ms": await storage.get_alarm()})
+
+
+async def complete_alarm(scheduled_ms, ctx):
+    identity = alarm_identity(ctx)
+    storage = ctx.storage
+    snapshot = await storage.read_json(ALARM_PROBE)
+    original = alarm_record(snapshot)
+    if (original is None or original["deleted"] or original["due_ms"] != scheduled_ms
+            or await storage.get_alarm() is not None):
+        raise ValueError("alarm probe received an unexpected occurrence")
+    if original["completed"] == scheduled_ms:
+        return
+
+    target = await ctx.var("ALARM_OBSERVER")
+    token = await ctx.var("ALARM_OBSERVER_TOKEN")
+    address = urlsplit(target or "")
+    if (not target or any(character.isspace() for character in target) or address.scheme != "http"
+            or not address.netloc or not address.path or address.fragment
+            or not isinstance(token, str) or re.fullmatch(r"\S+", token) is None):
+        raise ValueError("invalid alarm probe observer configuration")
+
+    if not original["fired"]:
+        original = {**original, "fired": [scheduled_ms]}
+        await storage.apply(checks={ALARM_PROBE: snapshot}, puts={ALARM_PROBE: original})
+        snapshot = await storage.read_json(ALARM_PROBE)
+    await storage.sync()
+    payload = {**identity, "attempt": original["attempt"], "scheduled_ms": scheduled_ms}
+    reply = await ctx.fetch_stream(Request(
+        target, "POST", dumps(payload, separators=(",", ":")),
+        [("content-type", "application/json"), ("authorization", f"Bearer {token}")],
+    ))
+    try:
+        if reply.status != 204:
+            raise RuntimeError("alarm probe observer refused the occurrence")
+    finally:
+        await reply.cancel()
+    await storage.apply(checks={ALARM_PROBE: snapshot},
+                        puts={ALARM_PROBE: {**original, "completed": scheduled_ms}})
+
+
 def counter_value(snapshot):
     if not snapshot.present:
         return 0
@@ -210,6 +331,9 @@ def counter_reply(value, streamed):
 
 class StorageProbe:
     async def fetch(self, request, ctx):
+        alarm = re.fullmatch(r"/alarm-probe/(arm|delete|state)", request.path)
+        if alarm is not None:
+            return await alarm_command(request, ctx, alarm[1])
         if request.path.startswith("/sql-retry/"):
             return await sql_binding(request, ctx)
         if request.path.startswith("/lifecycle/"):
@@ -269,11 +393,20 @@ class StorageProbe:
         await storage.sync()
         return counter_reply(result, streamed)
 
+    async def alarm(self, scheduled_ms, ctx):
+        await complete_alarm(scheduled_ms, ctx)
+
 
 StoragePeer = StorageProbe
 
 
 async def fetch(request, ctx):
+    alarm = re.fullmatch(r"/alarm-probe/(one|two)/(arm|delete|state)", request.path)
+    if alarm is not None:
+        return await ctx.namespace("PROBES").get_by_name(alarm[1]).fetch(Request(
+            "http://storage-probe/alarm-probe/" + alarm[2], method=request.method,
+            body=request.body, headers=request.headers,
+        ))
     if request.path in ("/sql-retry/setup", "/sql-retry/state"):
         return await sql_binding(request, ctx)
     if request.path.startswith("/sql-retry/"):

@@ -347,6 +347,8 @@ class Docker:
         for profile, variable in GUEST_BINDING_ENV.items():
             if self.deployment.get(profile):
                 environment[variable] = "1"
+        if self.deployment.get("guest_alarm_probe"):
+            environment["CELLAR_PRIMITIVE_GUEST_ALARM"] = "1"
         if self.runtime == "V8":
             environment["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
         elif self.runtime == "CPython":

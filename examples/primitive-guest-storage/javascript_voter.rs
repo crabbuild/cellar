@@ -9,14 +9,21 @@ use std::time::Duration;
 pub fn register(source: Source) -> Result<Source> {
     let mut source = source.events([EventKind::Fetch]);
     for class in [CLASS, PEER_CLASS] {
-        source = source.cell_events(class, [EventKind::Fetch]).shared_cell(
-            class,
-            SharedCell {
-                schema_version: 1,
-                schema_digest: Sha256::digest(INITIALIZER.as_bytes()).into(),
-                initializer: INITIALIZER.into(),
-            },
-        )?;
+        let events: &[EventKind] = if class == CLASS {
+            &[EventKind::Fetch, EventKind::Alarm]
+        } else {
+            &[EventKind::Fetch]
+        };
+        source = source
+            .cell_events(class, events.iter().copied())
+            .shared_cell(
+                class,
+                SharedCell {
+                    schema_version: 1,
+                    schema_digest: Sha256::digest(INITIALIZER.as_bytes()).into(),
+                    initializer: INITIALIZER.into(),
+                },
+            )?;
     }
     Ok(source)
 }

@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Authenticated physical group observation for the guest storage voter.
+#[path = "guest_alarm_observe.rs"]
+mod alarm;
+
 use crate::configuration::{Config, Mode, Namespace, TIMEOUT};
 #[cfg(feature = "qualification-sql-reply-loss")]
 use crate::guest_sql_reply_loss as sql_fault;
@@ -33,6 +36,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+pub use alarm::alarm_observer_url;
 pub use archive::ArchiveLocation;
 
 /// The installed Raft host can serve capacity before its first groups start.
@@ -48,6 +52,7 @@ struct Observer {
     authorization: String,
     sql_source: Option<CellId>,
     named_cells: Option<named_receipt::Cells>,
+    alarm: Option<alarm::Collector>,
     #[cfg(feature = "qualification-sql-reply-loss")]
     sql_fault: sql_fault::Fault,
     archive: Option<ArchiveLocation>,
@@ -378,11 +383,14 @@ async fn serve(
     router: Router,
     mut stopping: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    axum::serve(tokio::net::TcpListener::from_std(listener)?, router)
-        .with_graceful_shutdown(async move {
-            let _ = stopping.wait_for(|stop| *stop).await;
-        })
-        .await
+    axum::serve(
+        tokio::net::TcpListener::from_std(listener)?,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = stopping.wait_for(|stop| *stop).await;
+    })
+    .await
 }
 
 /// The guest fixture owns its observation and operator listeners.
@@ -393,7 +401,7 @@ pub struct Server {
     task: JoinHandle<std::io::Result<()>>,
 }
 
-/// Select the fixed package fixture whose original child receipts can be read.
+/// Select the package diagnostic served by the authenticated observer.
 pub enum BindingObservation<'a> {
     Sql {
         script: &'a str,
@@ -404,6 +412,7 @@ pub enum BindingObservation<'a> {
         source: &'a str,
         peer: &'a str,
     },
+    Alarm,
 }
 
 impl Server {
@@ -413,6 +422,12 @@ impl Server {
         config: Arc<Config>,
         binding: Option<BindingObservation<'_>>,
     ) -> Result<(Self, oneshot::Sender<Ready>)> {
+        let alarm = match binding {
+            Some(BindingObservation::Alarm) if config.slot == 0 => {
+                Some(alarm::Collector::new(&config)?)
+            }
+            _ => None,
+        };
         let (sql_source, named_cells) = match binding {
             Some(BindingObservation::Sql { script, source }) => {
                 (Some(archive::probe_cell(script, source)?), None)
@@ -428,7 +443,7 @@ impl Server {
                     target: archive::probe_cell(script, peer)?,
                 }),
             ),
-            None => (None, None),
+            Some(BindingObservation::Alarm) | None => (None, None),
         };
         let ingress = listener(config.ingress)?;
         let admin = config
@@ -464,6 +479,7 @@ impl Server {
                 authorization,
                 sql_source,
                 named_cells,
+                alarm,
                 #[cfg(feature = "qualification-sql-reply-loss")]
                 sql_fault: sql_fault::Fault::default(),
                 archive,
@@ -488,6 +504,11 @@ impl Server {
                     )
                     .layer(axum::extract::DefaultBodyLimit::max(1024)),
             );
+            let router = if state.alarm.is_some() {
+                router.merge(alarm::routes())
+            } else {
+                router
+            };
             let router = router.with_state(state.clone());
             let result = if let Some(admin_listener) = admin {
                 let operate = async {

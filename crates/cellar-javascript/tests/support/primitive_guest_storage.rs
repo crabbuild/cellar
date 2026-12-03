@@ -273,10 +273,18 @@ pub(super) async fn start(
     application: Arc<dyn Application>,
     store: Option<Arc<dyn object_store::ObjectStore>>,
 ) -> Result<shared_cluster::Cluster> {
+    start_with_vars(application, store, vec![]).await
+}
+
+pub(super) async fn start_with_vars(
+    application: Arc<dyn Application>,
+    store: Option<Arc<dyn object_store::ObjectStore>>,
+    vars: Vec<(String, String)>,
+) -> Result<shared_cluster::Cluster> {
     let deployment = shared_cluster::Deployment {
         class: "StorageProbe",
         binding: "PROBES",
-        vars: vec![],
+        vars,
         image: RaftImageStorage::Materialized,
         minimum: Durability::Quorum,
         ingress: shared_cluster::Ingress::Native,

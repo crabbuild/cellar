@@ -6,6 +6,7 @@ const CHECKPOINT = "lifecycle-checkpoint";
 const NEIGHBOR = "lifecycle-neighbor";
 const FORBIDDEN = "lifecycle-forbidden";
 const PROFILE = "lifecycle-profile";
+const ALARM_PROBE = "alarm-probe";
 // Keep the original handle to test that retirement revokes its authority.
 /** @type {import("@cellar/sdk").Context["storage"] | undefined} */
 let parkedStorage;
@@ -115,6 +116,137 @@ async function lifecycleCell(operation, { storage }) {
   }
 }
 
+/** @param {import("@cellar/sdk").Context} ctx */
+function alarmIdentity(ctx) {
+  const identity = ctx.identity;
+  if (!identity || (identity.name !== "one" && identity.name !== "two"))
+    throw new Error("invalid alarm probe owner");
+  return { name: identity.name, scope: identity.scope };
+}
+
+/** @param {unknown} value @returns {value is string} */
+function validAlarmAttempt(value) {
+  return typeof value === "string" && value.length === 32 && /^[a-f0-9]+$/.test(value);
+}
+
+/** @param {import("@cellar/sdk").Snapshot} snapshot */
+function alarmRecord(snapshot) {
+  if (!snapshot.present) return null;
+  const value = snapshot.value;
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+      !validAlarmAttempt(value.attempt) ||
+      typeof value.due_ms !== "number" || !Number.isSafeInteger(value.due_ms) || value.due_ms <= 0 ||
+      typeof value.deleted !== "boolean" ||
+      !Array.isArray(value.fired) || value.fired.length > 1 ||
+      (value.fired.length !== 0 && (value.deleted || value.fired[0] !== value.due_ms)) ||
+      (value.completed !== null && (value.fired.length !== 1 || value.completed !== value.due_ms)))
+    throw new Error("invalid stored alarm probe");
+  return { attempt: value.attempt, due_ms: value.due_ms, deleted: value.deleted,
+    fired: value.fired, completed: value.completed };
+}
+
+/**
+ * @param {import("@cellar/sdk").Request} req
+ * @param {import("@cellar/sdk").Context} ctx
+ * @param {string} action
+ */
+async function alarmCommand(req, ctx, action) {
+  if (req.method !== (action === "state" ? "GET" : "POST"))
+    return jsonResponse({ error: "method not allowed" }, { status: 405 });
+  const { storage } = ctx;
+  const snapshot = await storage.read(ALARM_PROBE);
+  let original = alarmRecord(snapshot);
+  if (action !== "state") {
+    let operation;
+    try {
+      operation = req.json();
+    } catch {
+      return jsonResponse({ error: "invalid alarm operation" }, { status: 400 });
+    }
+    if (operation === null || typeof operation !== "object" || Array.isArray(operation) ||
+        !validAlarmAttempt(operation.attempt))
+      return jsonResponse({ error: "invalid alarm operation" }, { status: 400 });
+    const conflict = () => jsonResponse({ error: "alarm occurrence conflict" }, { status: 409 });
+    if (action === "arm") {
+      const { attempt, due_ms } = operation;
+      if (typeof due_ms !== "number" || !Number.isSafeInteger(due_ms) || due_ms <= 0)
+        return jsonResponse({ error: "invalid alarm deadline" }, { status: 400 });
+      if (original) {
+        if (original.attempt !== attempt || original.due_ms !== due_ms) return conflict();
+      } else {
+        if (due_ms <= await ctx.now())
+          return jsonResponse({ error: "alarm deadline is not in the future" }, { status: 400 });
+        original = { attempt, due_ms, deleted: false, fired: [], completed: null };
+        await storage.apply({
+          checks: { [ALARM_PROBE]: snapshot }, puts: { [ALARM_PROBE]: original }, alarm_at_ms: due_ms,
+        });
+        await storage.sync();
+      }
+    } else {
+      if (!original || original.attempt !== operation.attempt || original.fired.length !== 0)
+        return conflict();
+      if (!original.deleted) {
+        if (await storage.getAlarm() !== original.due_ms) return conflict();
+        original = { ...original, deleted: true };
+        await storage.apply({
+          checks: { [ALARM_PROBE]: snapshot }, puts: { [ALARM_PROBE]: original }, delete_alarm: true,
+        });
+        await storage.sync();
+      }
+    }
+  }
+  return jsonResponse({
+    ...alarmIdentity(ctx),
+    attempt: original?.attempt ?? null,
+    due_ms: original?.due_ms ?? null,
+    alarm_at_ms: await storage.getAlarm(),
+    fired: original?.fired ?? [],
+    completed: original?.completed ?? null,
+  });
+}
+
+/**
+ * @param {import("@cellar/sdk").Alarm} event
+ * @param {import("@cellar/sdk").Context} ctx
+ */
+async function completeAlarm(event, ctx) {
+  const { scheduled_ms } = event;
+  const identity = alarmIdentity(ctx);
+  const { storage } = ctx;
+  let snapshot = await storage.read(ALARM_PROBE);
+  let original = alarmRecord(snapshot);
+  if (!original || original.deleted || original.due_ms !== scheduled_ms || await storage.getAlarm() !== null)
+    throw new Error("alarm probe received an unexpected occurrence");
+  if (original.completed === scheduled_ms) return;
+
+  const target = await ctx.variable("ALARM_OBSERVER");
+  const token = await ctx.variable("ALARM_OBSERVER_TOKEN");
+  if (typeof target !== "string" || /\s/.test(target) || !/^http:\/\/[^/?#]+\/[^#]+$/.test(target) ||
+      typeof token !== "string" || token.length === 0 || /\s/.test(token))
+    throw new Error("invalid alarm probe observer configuration");
+
+  if (original.fired.length === 0) {
+    original = { ...original, fired: [scheduled_ms] };
+    await storage.apply({ checks: { [ALARM_PROBE]: snapshot }, puts: { [ALARM_PROBE]: original } });
+    snapshot = await storage.read(ALARM_PROBE);
+  }
+  await storage.sync();
+  const reply = await ctx.fetchStream(request(target, {
+    method: "POST",
+    headers: [["content-type", "application/json"], ["authorization", `Bearer ${token}`]],
+    body: JSON.stringify({ ...identity, attempt: original.attempt, scheduled_ms }),
+  }));
+  try {
+    if (reply.status !== 204) throw new Error("alarm probe observer refused the occurrence");
+  } finally {
+    await reply.cancel();
+  }
+  await storage.apply({
+    checks: { [ALARM_PROBE]: snapshot },
+    puts: { [ALARM_PROBE]: { ...original, completed: scheduled_ms } },
+  });
+}
+
 /** @param {import("@cellar/sdk").Snapshot} snapshot */
 function counterValue(snapshot) {
   if (!snapshot.present) return 0;
@@ -192,6 +324,8 @@ class StorageProbe {
     const path = pathOf(req.url);
     if (path.startsWith("/sql-retry/")) return sqlBinding(path, req, ctx);
     if (path.startsWith("/lifecycle/")) return lifecycleCell(`${req.method} ${path}`, ctx);
+    const alarm = /^\/alarm-probe\/(arm|delete|state)$/.exec(path);
+    if (alarm) return alarmCommand(req, ctx, alarm[1]);
     if (path === "/named-retry/buffered" || path === "/named-retry/stream")
       return callPeer(req, ctx, path === "/named-retry/stream");
     if (req.method === "GET") {
@@ -230,6 +364,11 @@ class StorageProbe {
     await ctx.storage.sync();
     return counterReply(result, streamed);
   }
+
+  /** @param {import("@cellar/sdk").Alarm} event @param {import("@cellar/sdk").Context} ctx */
+  async alarm(event, ctx) {
+    await completeAlarm(event, ctx);
+  }
 }
 
 export const cells = { StorageProbe, StoragePeer: StorageProbe };
@@ -240,6 +379,8 @@ export const cells = { StorageProbe, StoragePeer: StorageProbe };
  */
 export async function fetch(req, ctx) {
   const path = pathOf(req.url);
+  const alarm = /^\/alarm-probe\/(one|two)\/(arm|delete|state)$/.exec(path);
+  if (alarm) return fetchCell(req, ctx, "PROBES", alarm[1], `/alarm-probe/${alarm[2]}`);
   if (path === "/lifecycle/ready" && req.method === "GET") return jsonResponse(parkedStorage !== undefined);
   if (path === "/lifecycle/profile-ready" && req.method === "GET") return jsonResponse(releaseProfile !== undefined);
   if (path === "/lifecycle/profile-release" && req.method === "POST") {

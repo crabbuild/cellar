@@ -695,6 +695,27 @@ read then verifies the callback's completion marker and the other cell's
 deleted alarm. The hosted materialized Quorum test passed with owned RustFS
 and the development store on host `004aacbdc`.
 
+#### Packaged alarm owner loss
+
+The packaged Node, bundled V8 and CPython storage applications now arm two
+ordinary alarms and delete one through their public routes. The retained
+callback proves its fired occurrence before sending an authenticated observer
+notification, then records completion. The hosted RF3 fixture checks both
+original cell histories and verifies the exact callback before post-stop
+application ingress. All three hosted runs passed at materialized Quorum
+using the development store and a host based on `21d729087`.
+
+For independent voters, run
+`tools/multi-raft/primitive_guest_lifecycle_probe.py --alarm-leader`
+with `--runtime Node`, `V8` or `CPython` and the verified image and lab
+paths. This diagnostic uses unmanaged materialized Quorum and two cells per
+group. It kills the ready owner before the due time and verifies the process
+cut in Docker's timestamped journal. An authenticated observer identifies the
+successor by TCP peer address and records the exact expected callback before
+the driver resumes public ingress. The diagnostic also checks cancellation,
+both occupied groups and joined shutdown. Independent RustFS evidence remains
+due.
+
 `node_shared_queue_isolated_extents_s3`,
 `javascript_shared_queue_isolated_extents_s3` and
 `python_shared_queue_isolated_extents_s3` select the Queue round with

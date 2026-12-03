@@ -664,6 +664,21 @@ source revisions.
    named retry shapes for each runtime. The first independent RustFS
    diagnostics are queued on the serial lab after the SQL child reply run.
 
+The [packaged guest alarm probe](language-adapters.md#packaged-alarm-owner-loss)
+now has hosted positives for Node, V8 and CPython. Run its independent
+materialized Quorum diagnostic after the already queued child-reply and
+binding-capacity cuts. Preserve the exact callback-before-ingress witness and
+check the original and deleted alarms at the same deadline.
+
+The pinned independent Engine port campaign at `3f5f8906b` passed materialized
+Quorum fetch, leased generation and explicit close. Supervised Destroy retained
+the pending delete through an original-owner SIGKILL and a higher-term successor,
+then expired without removing the Engine resource. Leased WebSocket failed its
+close-and-remove oracle. Provider restart failed to fence the original resource,
+invocation relays timed out on a guest control request, and outbound interception
+failed the successor's preservation check. Keep these failures open while the
+serial campaign completes the other image and durability combinations.
+
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
 checkpoint and compact receipt layout at `8a191b48b`. The native binding and

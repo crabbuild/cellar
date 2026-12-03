@@ -25,7 +25,7 @@ pub const CLASS: &str = "StorageProbe";
 pub const PEER_CLASS: &str = "StoragePeer";
 const BINDING: &str = "PROBES";
 pub const INITIALIZER: &str = include_str!("schema.sql");
-fn deployment(peer_class: &str, sql_binding: bool) -> DeploymentGraph {
+fn deployment(peer_class: &str, sql_binding: bool, vars: Vec<(String, String)>) -> DeploymentGraph {
     let (bindings, sql_bindings) = if sql_binding {
         (
             vec![(BINDING.into(), CLASS.into())],
@@ -55,7 +55,7 @@ fn deployment(peer_class: &str, sql_binding: bool) -> DeploymentGraph {
             stream_bindings: vec![],
             queue_consumers: vec![],
             workflow_bindings: vec![],
-            vars: vec![],
+            vars,
             node: SCRIPT.into(),
             modules: vec![],
             compat: Default::default(),
@@ -108,6 +108,7 @@ pub struct Voter {
     provision_directory: Option<PathBuf>,
     sql_binding: bool,
     named_binding: bool,
+    alarm: bool,
 }
 
 impl Voter {
@@ -116,11 +117,16 @@ impl Voter {
         let config = Arc::new(Config::from_env()?);
         let sql_binding = probe_enabled("CELLAR_PRIMITIVE_GUEST_SQL_BINDING")?;
         let named_binding = probe_enabled("CELLAR_PRIMITIVE_GUEST_NAMED_BINDING")?;
+        let alarm = probe_enabled("CELLAR_PRIMITIVE_GUEST_ALARM")?;
         ensure!(
-            !(sql_binding && named_binding),
-            "select one guest binding diagnostic"
+            [sql_binding, named_binding, alarm]
+                .into_iter()
+                .filter(|enabled| *enabled)
+                .count()
+                <= 1,
+            "select one guest diagnostic"
         );
-        if sql_binding {
+        if sql_binding || alarm {
             ensure!(
                 config.mode == Mode::Unmanaged
                     && config.target == Target::Sql
@@ -128,7 +134,7 @@ impl Voter {
                     && config.image_storage()? == RaftImageStorage::Materialized
                     && config.durability()? == Durability::Quorum
                     && config.admin.is_none(),
-                "the guest SQL diagnostic needs unmanaged materialized Quorum voters"
+                "the guest SQL and alarm diagnostics require unmanaged materialized Quorum RF3 SQL placement"
             );
         }
         if config.mode == Mode::Managed {
@@ -144,6 +150,7 @@ impl Voter {
             provision_directory,
             sql_binding,
             named_binding,
+            alarm,
         })
     }
 
@@ -158,8 +165,19 @@ impl Voter {
             PEER_CLASS
         };
         let namespaces = [(Namespace::Probe, CLASS), (Namespace::Sql, peer)];
-        let graph = deployment(peer, self.sql_binding);
         let config = self.config;
+        let vars = if self.alarm {
+            vec![
+                (
+                    "ALARM_OBSERVER".into(),
+                    guest_storage_observe::alarm_observer_url(&config)?,
+                ),
+                ("ALARM_OBSERVER_TOKEN".into(), config.token()?),
+            ]
+        } else {
+            Vec::new()
+        };
+        let graph = deployment(peer, self.sql_binding, vars);
         if let Some(directory) = self.provision_directory {
             application.validate_deployment(&graph.primary)?;
             return tokio::runtime::Builder::new_multi_thread()
@@ -194,6 +212,8 @@ impl Voter {
                 source: CLASS,
                 peer: PEER_CLASS,
             })
+        } else if self.alarm {
+            Some(BindingObservation::Alarm)
         } else {
             None
         };

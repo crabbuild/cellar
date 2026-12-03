@@ -8,6 +8,8 @@ use cellar_python::{EventKind, Options, PythonApplication, PythonRuntime, Shared
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+#[path = "../../cellar-javascript/tests/support/primitive_guest_alarm.rs"]
+mod alarm;
 #[path = "../../cellar-javascript/tests/support/primitive_guest_named_fetch.rs"]
 mod named_fetch;
 #[path = "../../cellar-javascript/tests/support/native.rs"]
@@ -27,20 +29,27 @@ mod storage_fixture;
 const STORAGE: &str = "python_packaged_storage_survives_leader_transfer";
 const LIFECYCLE: &str = "python_packaged_storage_retires_cancelled_context";
 const DEADLINE: &str = "rustfs_python_packaged_storage_retires_expired_context";
+const ALARM: &str = "python_packaged_alarm_survives_owner_stop";
 const NAMED_FETCH: &str = "python_packaged_named_fetch_survives_peer_leader_transfer";
 
 fn qualify(case: &str) -> Result<()> {
     let lifecycle = matches!(case, LIFECYCLE | DEADLINE);
     let deadline = case == DEADLINE;
     let named = case == NAMED_FETCH;
+    let alarm = case == ALARM;
     let mut source = Source::new(
         include_str!("../../../examples/primitive-guest-storage/app.py"),
         "primitive_guest_storage.py",
     )
     .events([EventKind::Fetch]);
     for class in ["StorageProbe", "StoragePeer"] {
+        let events: &[_] = if class == "StorageProbe" {
+            &[EventKind::Fetch, EventKind::Alarm]
+        } else {
+            &[EventKind::Fetch]
+        };
         source = source
-            .cell_events(class, [EventKind::Fetch])
+            .cell_events(class, events.iter().copied())
             .cell_initial_reads(class, EventKind::Fetch, ["count", "storage-marker"])
             .shared_cell(
                 class,
@@ -58,6 +67,8 @@ fn qualify(case: &str) -> Result<()> {
                 run_lifecycle(application, deadline)
             } else if named {
                 named_fetch::run(application)
+            } else if alarm {
+                alarm::run(application)
             } else {
                 storage_fixture::run(application, true)
             }
@@ -123,6 +134,7 @@ fn main() -> Result<()> {
             (LIFECYCLE, true),
             (DEADLINE, true),
             (NAMED_FETCH, true),
+            (ALARM, true),
         ],
         qualify,
     )
