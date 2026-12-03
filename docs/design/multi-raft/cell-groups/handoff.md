@@ -13,6 +13,10 @@ Main includes the family changes in #275 and #276, private binding
 reservations in #278, and qualification fixture repairs in #280. The
 [full family priorities](#priorities-after-pr-280) account for the latest
 scoped checks. The records below retain each run's original source.
+Main includes #275 and #276 plus the private binding reservation follow-up
+in #278 at `6cf5dbcba`. The
+[current priorities](remaining-work.md#priorities-after-276) incorporate those
+changes. The scoped records below retain each run's original source.
 
 - The invocation-port campaign stopped its lab VM and released its lock. The
   VM's disk and Docker build cache were kept.
@@ -304,8 +308,7 @@ The sealed target receipt now retains the exact source claim digest. The
 target writer and its quorum read refuse a different claim while the seal
 is retained. The source only advances a destination sequence from its exact
 predecessor and verifies that the selected intent still owns the busy lane.
-The current source still publishes that sequence during preparation. Named
-binding commands use private host and peer purposes at target admission.
+Named binding commands use private host and peer purposes at target admission.
 Ordinary command and Event entry refuse a binding client identity, and the
 authorized immutable receipt path is still available. A private target command
 can now allocate a tentative child receipt and any new client row in the same
@@ -321,9 +324,28 @@ receiver runs that query under a bounded turn tied to the target term. It
 retains the turn after command admission and can read an existing reservation
 without spending another receipt. The private sender also routes and retries
 the original reservation, with a distinct authenticated reply for its proof.
-The ordinary source callback still needs to invoke that sender from its
-prepared checkpoint, publish the arm and use the dedicated target terminal
-proposal.
+The ordinary source callback now publishes its destination sequence with an
+explicit dispatch checkpoint. Expiry before that checkpoint closes the
+intent using its proven source claim without touching the target. The source
+prepare reader distinguishes this ordinary preparation from an open
+reservation attempt. Connecting the sender, durable reservation arm and
+abort, and the dedicated target terminal proposal are still due.
+
+The #281 dispatch-checkpoint runtime probe failed both selected native tests
+with `GroupQuarantined`. The second source checkpoint persisted binding phase
+6. The apply summary still accepted only phases 0 through 5, so every voter
+refused to project the image. The writer and apply summary now share a phase
+bound. Replaying the summary query against the retained voter images confirms
+that the corrected projection keeps the original pending count and wake time.
+The rebuilt ordinary named-binding RF3 case passed both image modes and
+durability minima. Its companion unused-sequence case hit the parent's
+original deadline before the test could enter recovery. Retained images
+showed the second source checkpoint, the target seal and source recovery
+confirmation. The parent remained unfinished. The binding task now returns
+an explicit capability refusal without retrying business entry. It retains
+any ambiguity and leaves the original intent for recovery. Both cases then
+passed on the rebuilt in-process RF3 executable. The revised unused-sequence
+case observed one refusing callback before autonomous retirement.
 
 ### Language adapter bindings and services checkpoint
 
@@ -431,6 +453,16 @@ the standby against the selected route. Durable standby admission, seeding,
 catch-up, promotion and retained restart remain open.
 The native directory and public primitive targets type-checked with the
 replacement preflight and target reservation.
+
+The first unmanaged operator increment can admit and abort one nonvoting
+learner through the SDK. Check the original term, membership revision,
+deadline and standby identity in the Raft owner immediately before append.
+Return the exact admission only after a fresh quorum observation. Confirm
+recovery of stable cuts containing terminal static repair records before
+exposing that operator. The current archive gate refuses those records, and
+static transport still needs to install an advisory learner route from the
+committed roster before the existing seed protocol can run. Exercise an
+old-term request and two competing requests at the same revision.
 
 The SQL probe reopens the actual returned primary bookmark through a
 different voter and checks it again after catch-up and retained restart.

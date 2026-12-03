@@ -69,17 +69,19 @@ fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
             phase != 3
         ],
     )?;
-    db.execute(
-        "INSERT INTO __sys_raft_binding_sequences VALUES(?1,0,?2,?3,?4,?5,?6)",
-        params![
-            body.epoch.as_slice(),
-            body.cluster.as_slice(),
-            body.namespace.as_slice(),
-            body.cell,
-            body.candidate.as_slice(),
-            1_u64.to_be_bytes().as_slice()
-        ],
-    )?;
+    if matches!(phase, 1 | 3 | 6) {
+        db.execute(
+            "INSERT INTO __sys_raft_binding_sequences VALUES(?1,0,?2,?3,?4,?5,?6)",
+            params![
+                body.epoch.as_slice(),
+                body.cluster.as_slice(),
+                body.namespace.as_slice(),
+                body.cell,
+                body.candidate.as_slice(),
+                1_u64.to_be_bytes().as_slice()
+            ],
+        )?;
+    }
     Ok((db, scope, origin, key))
 }
 
@@ -161,13 +163,18 @@ fn source_decision_binds_the_current_selection_and_claim() -> Result<()> {
 
     let request = claim_request(Durability::S3);
     db.execute_batch("BEGIN")?;
-    assert!(claim(&db, &scope, origin, 1000, &selected, &request)?);
+    assert_eq!(
+        claim(&db, &scope, origin, 1000, &selected, &request)?,
+        ClaimOutcome::BeforeDispatch
+    );
     db.execute_batch("COMMIT")?;
     assert_eq!(observe(&prepared, 1000, Durability::S3)?, None);
     assert_eq!(
         observe(&selected, 1000, Durability::S3)?,
         Some(SourceDecision::Claimed(ReceiptReference::new(
-            &request, false
+            &request,
+            false,
+            ClaimOutcome::BeforeDispatch
         )))
     );
 
@@ -195,14 +202,16 @@ fn source_decision_binds_the_current_selection_and_claim() -> Result<()> {
 
 #[test]
 fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
-    use crate::raft::execution::binding_seal::{PrepareRead, Request};
+    use crate::raft::execution::binding_seal::{ExpectedSourceDecision, PrepareRead, Request};
 
     let (db, scope, origin, key) = fixture(0)?;
     let pending = read(&db, &key)?.unwrap().0;
     let request = PrepareRead::from_pending(&pending)?;
     let observe = |request: &PrepareRead, now, policy| {
-        observe_target_prepare(&db, &scope, origin, now, policy, request)
+        observe_target_source(&db, &scope, origin, now, policy, request)
     };
+    assert!(!observe(&request, 999, Durability::S3)?);
+    db.execute("UPDATE __sys_raft_binding_intents SET phase=7", [])?;
     assert!(observe(&request, 999, Durability::S3)?);
     assert!(!observe(&request, 1000, Durability::S3)?);
     assert_eq!(
@@ -242,9 +251,70 @@ fn source_prepare_authorizes_only_the_exact_target_reservation() -> Result<()> {
     assert!(!observe(&request, 999, Durability::S3)?);
     let replaced = read(&db, &key)?.unwrap().0;
     let mut reselected = PrepareRead::from_pending(&replaced)?;
+    assert!(!observe(&reselected, 999, Durability::S3)?);
+    db.execute("UPDATE __sys_raft_binding_intents SET phase=7", [])?;
     assert!(observe(&reselected, 999, Durability::S3)?);
+    let opened = reselected.clone();
+    let claim_command = claim_request(Durability::S3);
+    let reference = ReceiptReference::new(&claim_command, false, ClaimOutcome::AbortReservation);
+    let mut aborted = opened.clone();
+    aborted.expected = ExpectedSourceDecision::Aborted(reference.clone());
+    assert!(!observe(&aborted, 999, Durability::S3)?);
     reselected.target = request.target;
     assert!(!observe(&reselected, 999, Durability::S3)?);
+    db.execute_batch("BEGIN")?;
+    assert_eq!(
+        claim(
+            &db,
+            &scope,
+            origin,
+            1000,
+            &replaced.claim_request(),
+            &claim_command,
+        )?,
+        ClaimOutcome::AbortReservation
+    );
+    db.execute_batch("COMMIT; BEGIN")?;
+    assert!(!observe(&opened, 999, Durability::S3)?);
+    assert!(observe(&aborted, 1000, Durability::S3)?);
+    let mut other_receipt = reference.clone();
+    other_receipt.sequence += 1;
+    aborted.expected = ExpectedSourceDecision::Aborted(other_receipt);
+    assert!(!observe(&aborted, 1000, Durability::S3)?);
+    aborted.expected = ExpectedSourceDecision::Aborted(reference.clone());
+    aborted.target = reselected.target;
+    assert!(!observe(&aborted, 1000, Durability::S3)?);
+    assert_eq!(
+        observe_source_decision(
+            &db,
+            &scope,
+            origin,
+            1000,
+            Durability::S3,
+            &replaced.claim_request()
+        )?,
+        Some(SourceDecision::Claimed(reference))
+    );
+    let attempted_release = settle(
+        &db,
+        &scope,
+        origin,
+        Durability::S3,
+        &Settlement {
+            key,
+            digest: replaced.digest,
+            candidate_lost: false,
+        },
+        &maintenance(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        attempted_release.downcast_ref::<CommandFailure>(),
+        Some(&CommandFailure::CommandConflict)
+    );
+    assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 0);
+    assert!(busy(&db)?);
+    db.execute_batch("ROLLBACK")?;
     Ok(())
 }
 
@@ -276,7 +346,10 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     changed.digest[0] ^= 1;
     assert!(claim(&db, &scope, origin, 1000, &changed, &request).is_err());
     assert!(due(&db, 1000)?.unwrap().recovery.is_none());
-    assert!(claim(&db, &scope, origin, 1000, &claim_input, &request)?);
+    assert_eq!(
+        claim(&db, &scope, origin, 1000, &claim_input, &request)?,
+        ClaimOutcome::BeforeDispatch
+    );
     assert_eq!(
         db.query_row("SELECT phase FROM __sys_raft_binding_intents", [], |r| r
             .get::<_, u8>(0))?,
@@ -317,7 +390,8 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
     assert!(
         matches!(rediscovered.recovery, Some(RecoveryReceipt::Claim(ref receipt))
         if receipt.client == request.id.client.bytes() && receipt.sequence == request.id.sequence()
-        && receipt.retry_until_ms == request.retry_until_ms && receipt.durability == 2)
+        && receipt.retry_until_ms == request.retry_until_ms && receipt.durability == 2
+        && receipt.outcome == ClaimOutcome::BeforeDispatch)
     );
     assert!(!prunable(&db, request.id.client, request.id.sequence())?);
     assert_eq!(reserved_slots(&db)?, 2);
@@ -385,7 +459,10 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
         maintenance().id.sequence()
     )?);
     assert_eq!(reserved_slots(&db)?, 1);
-    assert!(!claim(&db, &scope, origin, 1000, &claim_input, &request)?);
+    assert_eq!(
+        claim(&db, &scope, origin, 1000, &claim_input, &request)?,
+        ClaimOutcome::Gone
+    );
     assert!(matches!(
         due(&db, 1000)?.unwrap().recovery,
         Some(RecoveryReceipt::Settlement(_))
@@ -398,7 +475,7 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_unknown_input() -> 
         )?,
         0
     );
-    assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 1);
+    assert_eq!(rows(&db, "__sys_raft_binding_sequences")?, 0);
     assert_eq!(
         db.query_row("SELECT value FROM business", [], |r| r.get::<_, u64>(0))?,
         37
@@ -480,7 +557,10 @@ fn recovery_rejects_unclaimed_or_wrong_lineage_and_handles_physical_movement() -
         },
         term: 1,
     };
-    assert!(claim(&db, &scope, moved, 1000, &claim_input, &request)?);
+    assert_eq!(
+        claim(&db, &scope, moved, 1000, &claim_input, &request)?,
+        ClaimOutcome::BeforeDispatch
+    );
     assert!(busy(&db)?);
     db.execute_batch("ROLLBACK")?;
     Ok(())
@@ -488,17 +568,20 @@ fn recovery_rejects_unclaimed_or_wrong_lineage_and_handles_physical_movement() -
 
 #[test]
 fn candidate_retirement_and_outer_failure_do_not_publish_half_settlement() -> Result<()> {
-    let (db, scope, origin, key) = fixture(0)?;
+    let (db, scope, origin, key) = fixture(1)?;
     let pending = due(&db, 1000)?.unwrap();
     db.execute_batch("BEGIN")?;
-    assert!(claim(
-        &db,
-        &scope,
-        origin,
-        1000,
-        &pending.claim_request(),
-        &claim_request(Durability::S3),
-    )?);
+    assert_eq!(
+        claim(
+            &db,
+            &scope,
+            origin,
+            1000,
+            &pending.claim_request(),
+            &claim_request(Durability::S3),
+        )?,
+        ClaimOutcome::RetireChild
+    );
     db.execute_batch("COMMIT; BEGIN")?;
     let settlement = Settlement {
         key: key.clone(),
@@ -546,14 +629,17 @@ fn resolved_intents_belong_to_the_parent_and_cleanup_preserves_a_reused_lane() -
         [2_u64.to_be_bytes().as_slice()],
     )?;
     db.execute_batch("BEGIN")?;
-    assert!(!claim(
-        &db,
-        &scope,
-        origin,
-        1000,
-        &claim_input,
-        &claim_request(Durability::S3)
-    )?);
+    assert_eq!(
+        claim(
+            &db,
+            &scope,
+            origin,
+            1000,
+            &claim_input,
+            &claim_request(Durability::S3)
+        )?,
+        ClaimOutcome::Gone
+    );
     assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 1);
     crate::storage::raft_bindings::clear_resolved(
         &db,

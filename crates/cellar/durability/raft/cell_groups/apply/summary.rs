@@ -44,8 +44,9 @@ pub(super) fn read(
     } else {
         let (pending, next, invalid): (u64, Option<u64>, u64) = connection.query_row(
             "SELECT COALESCE(SUM(phase!=3),0),MIN(CASE WHEN phase!=3 THEN next_at END),
-             COALESCE(SUM(CASE WHEN typeof(format)='integer' AND format=1 AND phase BETWEEN 0 AND 5 THEN 0 ELSE 1 END),0) FROM __sys_raft_binding_intents",
-            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+             COALESCE(SUM(CASE WHEN typeof(format)='integer' AND format=1 AND typeof(phase)='integer' AND phase BETWEEN 0 AND ?1 THEN 0 ELSE 1 END),0) FROM __sys_raft_binding_intents",
+            [crate::storage::raft_bindings::MAX_INTENT_PHASE],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).map_err(storage)?;
         if invalid != 0 {
             return Err(ExecutionError::Invalid("binding intent summary state"));

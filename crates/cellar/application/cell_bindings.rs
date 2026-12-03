@@ -121,7 +121,7 @@ pub(crate) trait Host: Send + Sync {
         timeout: Duration,
     ) -> HandlerFuture<()>;
 
-    fn prove_prepare(
+    fn prove_binding_source(
         &self,
         source: crate::raft::execution::binding_seal::PrepareSource,
         timeout: Duration,
@@ -383,7 +383,10 @@ impl std::error::Error for EnrollmentReconciliationError {
 /// count in its typed command cause.
 #[derive(Debug)]
 pub struct CallError {
+    /// The proposed child identity. It is final once `target` is present.
     pub command: CommandId,
+    /// The proved dispatch target, if known. With no target, reconcile the
+    /// parent invocation instead of sending the proposed child identity.
     pub target: Option<CellHistory>,
     pub ambiguous: bool,
     pub cause: anyhow::Error,
@@ -1106,17 +1109,19 @@ async fn run(
         }
     };
     log_phase("target-resolved", &intent);
+    io.resume_writer().await?;
     if history != intent.candidate {
-        // A different existing creator needs its own durable selection before
-        // any business callback. Never retarget an unknown dispatched command.
-        io.resume_writer().await?;
+        // A different existing creator needs to be recorded in the same
+        // proved checkpoint as its dispatch authorization.
         crate::storage::raft_bindings::select(&mut intent, &history)?;
         *command.lock().unwrap() = Some(intent.child);
-        storage.sync().await?;
-        log_phase("selection-proven", &intent);
     }
-    io.begin_io()?;
+    dispatch.remaining_timeout()?;
+    crate::storage::raft_bindings::authorize_dispatch(&intent, &history)?;
+    storage.sync().await?;
+    log_phase("dispatch-proven", &intent);
     *selected.lock().unwrap() = Some(history.clone());
+    io.begin_io()?;
     log_phase("target-submitting", &intent);
     let mut options = CommandOptions::new(intent.child, intent.retry_until_ms);
     options.durability = intent.route.durability;
@@ -1145,11 +1150,17 @@ async fn run(
                 break result;
             };
             uncertain |= error.ambiguous;
-            let retry = group_client::retry_command(error)
+            // An entered callback can refuse its capability while its exact
+            // outcome still requires retirement. Return that refusal to the
+            // caller and leave the source intent pinned for recovery.
+            let retry = !matches!(
+                error.cause.refusal(),
+                Some(CommandFailure::UnsupportedCapability)
+            ) && (group_client::retry_command(error)
                 || matches!(
                     error.cause.as_ref(),
                     CellDispatchError::Runtime(RuntimeError::Overloaded)
-                );
+                ));
             if !retry || released || signal.is_some_and(|signal| signal.aborted()) {
                 break result;
             }

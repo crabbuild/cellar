@@ -34,11 +34,11 @@ pub(crate) fn prepare_query_contract() -> OperationContract {
     OperationContract {
         operation: "__sys_raft_binding_prepare_read".into(),
         kind: OperationKind::Query,
-        digest: Sha256::digest(b"cellar-binding-prepare-read-exact-target-1").into(),
+        digest: Sha256::digest(b"cellar-binding-source-read-exact-target-decision-1").into(),
     }
 }
 
-/// A prepare observation names both the original source intent and the exact
+/// A source observation names both the original source intent and the exact
 /// target request for which that intent is being read.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +47,14 @@ pub(crate) struct PrepareRead {
     pub target: Request,
     pub target_schema: [u8; 32],
     pub deadline_unix_ms: u64,
+    pub expected: ExpectedSourceDecision,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum ExpectedSourceDecision {
+    Prepared,
+    Aborted(crate::storage::raft_binding_recovery::ReceiptReference),
 }
 
 impl PrepareRead {
@@ -56,6 +64,7 @@ impl PrepareRead {
             target: Request::for_claim(pending, &pending.target_history()?)?,
             target_schema: pending.body.schema,
             deadline_unix_ms: pending.body.deadline_unix_ms,
+            expected: ExpectedSourceDecision::Prepared,
         })
     }
 }
