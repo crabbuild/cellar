@@ -81,7 +81,9 @@ JavaScript and 592 Python cells.
    recursion limit as the adapter library for the Axum service bound. A
    parked-callback run on that host reached the stale-context refusal, then
    returned HTTP 500 on its final public state read. The identical binary
-   passed that read on one repeat.
+   passed that read on one repeat. The same hosted RF3 lifecycle test now
+   runs on Node 24.13.1 and passed with the original deadlines, authority
+   checks and final committed state.
    Report assembly verifies feature-specific
    executable and package digests, with Node, V8 and CPython storage package
    checks. The hosted Node test used two independent Raft groups and passed
