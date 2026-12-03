@@ -37,6 +37,7 @@ async fn send(
                 value(call(deployment, &slot.public, path, "KV0", operation.clone()).await?)?;
             Ok((result, None))
         }
+        Path::Admin => anyhow::bail!("operator path cannot run a KV binding clock request"),
     }
 }
 
@@ -127,7 +128,7 @@ pub(super) async fn exercise(
     shift_clock(deployment, &mut lab, faults, successor, 0, -120).await?;
 
     let mut keys = Vec::new();
-    for path in Path::ALL {
+    for path in Path::APPLICATION {
         keys.push(ExpiringKey::create(deployment, path).await?);
     }
     let first_expiry = keys

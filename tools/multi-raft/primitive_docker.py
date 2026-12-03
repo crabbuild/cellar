@@ -253,7 +253,7 @@ class Docker:
             for name in ("ca.der", "server.der", "key.der"):
                 files[f"{prefix}/{name}"] = ((TLS / name).read_bytes(), 0o600)
         files["secrets/token"] = ((self.secrets["token"] + "\n").encode(), 0o600)
-        if self.deployment.get("clock_control") and self.deployment.get("target") == "queue":
+        if self.deployment.get("operator_credentials"):
             for key in ("access", "secret"):
                 files[f"secrets/rustfs-{key}"] = ((self.secrets[key] + "\n").encode(), 0o600)
         self.lab.push(self.root, files)

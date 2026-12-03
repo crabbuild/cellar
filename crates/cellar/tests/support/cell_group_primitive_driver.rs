@@ -10,7 +10,7 @@
 // Runner-owned host paths and the test process's own clock, outside every
 // node's execution domain.
 #![allow(clippy::disallowed_methods)]
-use super::{evidence, primitive_leader};
+use super::{evidence, primitive_leader, primitive_operator::Operator};
 use anyhow::{ensure, Context as _, Result};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -26,22 +26,26 @@ pub enum Path {
     Native,
     /// An `AxumApplication` handler on the same listener.
     Axum,
+    /// The peer-authenticated operator entrance on the node listener.
+    Admin,
 }
 
 impl Path {
-    pub const ALL: [Self; 3] = [Self::Sdk, Self::Native, Self::Axum];
+    pub const APPLICATION: [Self; 3] = [Self::Sdk, Self::Native, Self::Axum];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Sdk => "sdk",
             Self::Native => "native",
             Self::Axum => "axum",
+            Self::Admin => "admin",
         }
     }
 
     pub fn parse(name: &str) -> Result<Self> {
-        Self::ALL
+        Self::APPLICATION
             .into_iter()
+            .chain([Self::Admin])
             .find(|path| path.name() == name)
             .with_context(|| format!("no driver path {name}"))
     }
@@ -223,6 +227,7 @@ pub struct Deployment {
     pub client: reqwest::Client,
     pub configuration: evidence::Configuration,
     pub execution: String,
+    operator: Option<Operator>,
 }
 
 /// One replicated group as every voter observes it.
@@ -260,7 +265,11 @@ impl Deployment {
         Ok(())
     }
 
-    fn open(execution: &evidence::Execution, leader: bool) -> Result<Self> {
+    async fn open(
+        execution: &evidence::Execution,
+        leader: bool,
+        use_operator: bool,
+    ) -> Result<Self> {
         let plan = execution.plan();
         let secrets =
             std::env::var_os(evidence::SECRETS_ENV).context("primitive secrets directory")?;
@@ -300,6 +309,11 @@ impl Deployment {
                 "an execution's cells must share every axis but the path"
             );
         }
+        let operator = if use_operator {
+            Some(Operator::open(plan).await?)
+        } else {
+            None
+        };
         Ok(Self {
             slots,
             token,
@@ -311,7 +325,14 @@ impl Deployment {
                 .build()?,
             configuration: shared,
             execution: plan.execution.clone(),
+            operator,
         })
+    }
+
+    pub(super) fn operator(&self) -> Result<&Operator> {
+        self.operator
+            .as_ref()
+            .context("execution has no signed operator access")
     }
 
     pub async fn get(&self, url: &str) -> Result<(u16, Value)> {
@@ -468,7 +489,9 @@ pub async fn run_case(case: &str, mut drivers: Vec<Box<dyn FamilyDriver>>) -> Re
         check_coverage(driver.as_ref())?;
     }
     let leader = scenario == "leader";
-    let deployment = Deployment::open(&execution, leader)?;
+    let use_operator = entries.contains("kv-operator-revisions")
+        || (scenario == "clock" && entries.contains("queue"));
+    let deployment = Deployment::open(&execution, leader, use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
         driver.prepare(&deployment).await?;

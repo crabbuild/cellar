@@ -694,7 +694,16 @@ The runner now opens the mailbox for clock executions with three voters.
    the identified text write. Each cell records its own lost reply and the
    verifier matches the reconciliation to that operation's identity.
    Revision conditions belong to the separate `kv-operator-revisions` admin
-   entry and still need an admin scenario driver. The verifier rejects
+   entry. Its managed leader driver uses the signed node entrance to check
+   create-if-absent, foreign and malformed conditions and all three
+   expiration modes. At occupancy two it uses a revision from a second
+   enrolled KV cell with the same counter. It loses a successful conditional
+   edit reply and checks the exact revision, value, metadata and absolute
+   expiry before the kill and after the replacement's retained restart.
+   Repeating the old condition must conflict, and a fresh condition must
+   advance the revision once. This lane needs a constrained result.
+   The admin `retry` lane still needs a caller-owned identity for original
+   receipt replay. The verifier rejects
    unresolved retry ledger rows and accepts a proven interruption with a
    matching checkpoint count and state in a Raft `leader` ledger. The SQL
    retry driver stops resending after an interruption under the original identity.

@@ -91,9 +91,10 @@ impl Operation {
 
     fn base<'a>(&self, deployment: &'a Deployment, slot: usize) -> &'a str {
         let slot = &deployment.slots[slot];
-        match self.path {
-            Path::Sdk => &slot.command,
-            Path::Native | Path::Axum => &slot.public,
+        if self.path == Path::Sdk {
+            &slot.command
+        } else {
+            &slot.public
         }
     }
 
@@ -110,6 +111,7 @@ impl Operation {
                     .client
                     .post(format!("{base}/{}/queue/{}", self.path.name(), self.name))
             }
+            Path::Admin => anyhow::bail!("operator path cannot send a Queue binding request"),
         };
         let response = request
             .bearer_auth(&deployment.token)
@@ -456,7 +458,7 @@ impl FamilyDriver for Queue {
         [SEND, VALUE, BATCH, METRICS, DELIVERY]
             .into_iter()
             .flatten()
-            .map(|&symbol| (symbol, Path::ALL.to_vec()))
+            .map(|&symbol| (symbol, Path::APPLICATION.to_vec()))
             .collect()
     }
 
@@ -480,7 +482,7 @@ impl FamilyDriver for Queue {
         faults: &'a mut Faults,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            for (slot, path) in Path::ALL.into_iter().enumerate() {
+            for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
                 match phase {
                     Phase::Baseline => self.baseline(deployment, slot, path).await?,
                     Phase::LoseReplies { leader: None } => {

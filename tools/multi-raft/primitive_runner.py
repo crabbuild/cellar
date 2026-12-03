@@ -114,6 +114,8 @@ def voter_deployment(planned):
         deployment["target"] = "queue"
     if planned["scenario"] == "clock":
         deployment["clock_control"] = True
+    if planned["entry"] == "kv-operator-revisions" or (planned["entry"], planned["scenario"]) == ("queue", "clock"):
+        deployment["operator_credentials"] = True
     return deployment
 
 
