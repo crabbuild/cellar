@@ -787,6 +787,11 @@ async fn kv_revision_conditions_cannot_cross_cell_histories() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn public_kv_ttl_expires_at_the_owned_clock_boundary() -> Result<()> {
+    kv_bindings::ttl_boundary().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated real RustFS"]
 async fn rustfs_kv_revision_conditions_cannot_cross_cell_histories() -> Result<()> {
     kv_bindings::revision_scope(true).await

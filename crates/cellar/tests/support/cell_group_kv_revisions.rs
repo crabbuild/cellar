@@ -205,7 +205,7 @@ async fn run(rooted: bool, minimum: Durability, store: Arc<catalog_fault::Store>
             let a = get(&cluster, NAMESPACE).await?;
             let b = get(&cluster, OTHER).await?;
             ensure!(
-                a["value"] == "QQ==" && b["value"] == "Qg==",
+                a["value"] == json!([b'A']) && b["value"] == json!([b'B']),
                 "operator inspection did not observe the two public writes: {a}, {b}"
             );
             for value in [&a, &b] {

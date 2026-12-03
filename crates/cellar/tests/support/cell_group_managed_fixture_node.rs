@@ -46,6 +46,8 @@ pub struct Fixture {
     pub external_http: Option<Arc<http::Owner>>,
     /// Captured physical I/O provider for the initial node owner.
     pub filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    /// Optional wall source installed before the node's execution domain starts.
+    pub wall_clock: Option<Arc<cellar::asyncrt::WallClock>>,
     pub effects: Option<RaftEffectOptions>,
     pub cell_limits: cellar::application::limits::CellLimits,
     pub sql_workers: usize,
@@ -236,6 +238,7 @@ impl Fixture {
             cohosted: Vec::new(),
             external_http: None,
             filesystem: Arc::new(cellar_ltx::DirectFileSystem),
+            wall_clock: None,
             effects: None,
             cell_limits: Default::default(),
             sql_workers: 2,
@@ -273,6 +276,7 @@ impl Fixture {
                 cell_limits: self.cell_limits,
                 cohosted: self.cohosted.clone(),
                 blob_bucket: self.blob_bucket.clone(),
+                wall_clock: self.wall_clock.clone(),
             },
         ))
         .await
@@ -592,6 +596,7 @@ struct Frontend {
         Arc<dyn Application>,
     )>,
     blob_bucket: Option<Bucket>,
+    wall_clock: Option<Arc<cellar::asyncrt::WallClock>>,
 }
 
 async fn start_configured_node(
@@ -612,6 +617,7 @@ async fn start_configured_node(
         cell_limits,
         cohosted,
         blob_bucket,
+        wall_clock,
     } = frontend;
     let classes = vec![];
     let shutdown = ShutdownPolicy::default();
@@ -654,7 +660,7 @@ async fn start_configured_node(
     let peer_http = reqwest::Client::builder().no_proxy().build()?;
     let peer_auth = Arc::new(PeerAuth::new([11; 32], label)?);
     let services = NodeServices {
-        wall_clock: None,
+        wall_clock,
         http_client: None,
         host_executor: tokio::runtime::Handle::current(),
         core_executor: tokio::runtime::Handle::current(),
