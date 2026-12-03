@@ -745,11 +745,16 @@ refusals, deadlines and archive failures visible to the controller. Compare
 reservation-open, target reservation, arm and callback checkpoint in a single
 run before choosing a settlement fix.
 
-Restore the native build, then verify durable arm, exact child settlement and
-parent output proof with independent source and target process loss. Managed
-RustFS enrollment and activation also need a clean baseline. Capture catalog,
-lease and publication progress using the same profile and deadlines as the
-family fault drills.
+The selected native binaries built at `6e093ca88`. At that revision, the
+retained-restart capacity drill still returned an ambiguous deadline before
+the target business checkpoint. The unmanaged replacement drill reproduced
+a panic in directory inspection when called outside an execution domain.
+The preflight and begin path now poll that inspection in the owning Raft
+domain under the original deadline. Rerun replacement, then verify durable
+arm, exact child settlement and parent output proof with independent source
+and target process loss. Managed RustFS enrollment and activation also need a
+clean baseline. Capture catalog, lease and publication progress using the
+same profile and deadlines as the family fault drills.
 
 1. Reproduce Queue delivery with the production callback budget (cases 4, 24,
    28 and 30). The constrained `retry` pilot at `b16ef646a` reached the broker's
