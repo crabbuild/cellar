@@ -37,12 +37,16 @@ JavaScript and 592 Python cells.
    counts the floor against the existing client limit. Receipt-free expiry now
    preserves the packed row width by storing the exact step and original due
    time together in the terminal checkpoint. This reuses overflow pages and
-   removes the active due-index key. All 55 focused SQLite tests pass.
-   A bundled SQLite control passed 768 capped combinations at 512-byte,
-   1 KiB and 4 KiB pages. At a full 1 MiB image with 64 KiB pages, claim,
-   settlement and confirmation retained their ordinary receipts. Peak physical
-   allocation for ordinary recovery receipts, tentative child transitions and
-   independent owner loss remain due.
+   removes the active due-index key. An admitted target now also preserves
+   row width when entering or sealing its tentative receipt. Entry erases
+   the claim, while sealing retains the exact claim and original due time
+   for private reconciliation. All 56 focused SQLite tests pass. Bundled
+   SQLite controls passed 768 capped expiry cases and 1,536 capped target
+   transition cases at 512-byte, 1 KiB and 4 KiB pages. At a full 1 MiB image
+   with 64 KiB pages, claim, settlement and confirmation retained their
+   ordinary receipts. Peak allocation for ordinary recovery receipts and
+   business results, vacant target seals and independent owner loss remain
+   due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -112,7 +116,8 @@ JavaScript and 592 Python cells.
    later cuts from different voters, refused mismatched stage requests,
    and replayed the original result through public ingress. The extent S3
    counterpart returned HTTP 500 in the peer-cell setup before the first
-   archive observation. The compiled CPython runner now accepts the unmanaged
+   archive observation, then recovered both cuts on one repeat with the
+   identical binary. The compiled CPython runner now accepts the unmanaged
    materialized S3 retry profile with one cell per group. It binds the
    original and later archive observations to distinct voters and to the
    matching public result digests. The exact compiled driver and report

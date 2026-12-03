@@ -490,8 +490,11 @@ index now sorts fixed-width deadlines. Expiry keeps the original step and due
 time together in the terminal checkpoint, preserving the receipt's packed
 width and releasing only the active index entry. Tests cover rollback,
 ordering across a byte boundary and replay of the exact deadline with zero
-free pages. Byte-cap coverage for tentative child and first-checkpoint
-admission remains due.
+free pages. An admitted child can enter or seal in place with the same
+physical row width. Entry erases the tentative claim while preserving its
+due-index key. Sealing removes the active key and stores the exact claim and
+original due time together for private reconciliation. Byte-cap coverage for
+first admission, a vacant target seal and ordinary results remains due.
 
 The source has a separate byte-cap gap. Earlier fixed-page SQLite controls
 isolated the claim reference, pin insertion and rekey, the first system

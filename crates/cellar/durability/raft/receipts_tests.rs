@@ -927,9 +927,16 @@ fn binding_seal_consumes_sequence_without_success_or_business_execution() -> any
         Err(ExecutionError::Refused(CommandFailure::CommandConflict))
     ));
     assert_eq!(retained_count(&connection)?, 1);
-    assert!(connection
-        .execute("UPDATE __sys_raft_receipts SET binding_claim=NULL", [])
-        .is_err());
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE __sys_raft_receipts SET binding_reservation=NULL",
+                []
+            )
+            .unwrap_err()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
     assert!(matches!(
         lookup_identity(&connection, &original, &limits),
         Err(ExecutionError::Uncertain)
@@ -1951,5 +1958,133 @@ fn invocation_expiry_reuses_overflow_pages_and_preserves_exact_checkpoint() -> a
         Err(ExecutionError::Refused(CommandFailure::CorruptState))
     ));
     connection.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn admitted_binding_enters_and_seals_in_place_at_the_page_ceiling() -> anyhow::Result<()> {
+    for page_size in [512, 1024] {
+        let connection = Connection::open_in_memory()?;
+        connection.pragma_update(None, "page_size", page_size)?;
+        install(&connection)?;
+        let mut target = binding(1);
+        target.operation = "A".repeat(128);
+        target.durability = Durability::S3;
+        let maintenance = request(1, 2000);
+        let limits = ExecutionLimits {
+            max_client_identities: 2,
+            max_retained_receipts: 3,
+            ..Default::default()
+        };
+        connection.execute_batch("BEGIN")?;
+        assert!(reserve_binding_sequence(
+            &connection,
+            &target,
+            SOURCE_CLAIM,
+            RESERVATION_DUE,
+            maintenance.id.client,
+            &limits
+        )?);
+        record(&connection, &maintenance, vec![1])?;
+        connection.execute_batch("COMMIT")?;
+
+        let free: u32 = connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        for page in 0..free {
+            connection.execute_batch(&format!("CREATE TABLE filler_{page}(v)"))?;
+        }
+        let pages: u32 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        connection.pragma_update(None, "max_page_count", pages)?;
+        assert_eq!(
+            connection.query_row("PRAGMA freelist_count", [], |row| row.get::<_, u32>(0))?,
+            0
+        );
+        assert_eq!(client_count(&connection)?, limits.max_client_identities);
+        assert_eq!(occupied_slots(&connection)?, limits.max_retained_receipts);
+        assert!(lookup_identity(&connection, &target, &limits)?.is_none());
+
+        let reservation = || -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(connection.query_row(
+                "SELECT binding_reservation FROM __sys_raft_receipts WHERE client_id=?1",
+                [target.id.client.bytes().as_slice()],
+                |row| row.get(0),
+            )?)
+        };
+        connection.execute_batch("BEGIN")?;
+        assert!(matches!(
+            record_reserved_rpc_step(&connection, &target, [33; 32], &limits, RESERVATION_DUE),
+            Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+        ));
+        record_reserved_rpc_step(&connection, &target, SOURCE_CLAIM, &limits, RESERVATION_DUE)?;
+        assert_eq!(
+            reservation()?.as_deref(),
+            Some(ENTERED_BINDING_RESERVATION.as_slice())
+        );
+        assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+        assert!(matches!(
+            lookup_identity(&connection, &target, &limits),
+            Err(ExecutionError::Uncertain)
+        ));
+        record_rpc_step(&connection, &target, &limits, 2, RESERVATION_DUE)?;
+        assert_eq!(
+            invocation_summary(&connection, 1)?,
+            (1, Some(RESERVATION_DUE))
+        );
+        assert!(settle_binding_reservation(
+            &connection,
+            &target,
+            SOURCE_CLAIM,
+            BindingReservationDecision::Armed,
+            &limits,
+            RESERVATION_DUE,
+        )?);
+        let interrupted = lookup_identity(&connection, &target, &limits)?.unwrap();
+        assert_eq!(interrupted.minimum_durability, Durability::S3);
+        assert_eq!(interrupted.rpc, RpcReceiptState::Interrupted { step: 2 });
+        assert!(interrupted.result.is_empty());
+        assert_eq!(
+            reservation()?.as_deref(),
+            Some(ENTERED_BINDING_RESERVATION.as_slice())
+        );
+        assert_eq!(
+            connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u32>(0))?,
+            pages
+        );
+
+        connection.execute_batch("ROLLBACK; BEGIN")?;
+        assert_eq!(reservation()?.as_deref(), Some(SOURCE_CLAIM.as_slice()));
+        assert_eq!(client(&connection, target.id.client)?, Some((0, 0)));
+        assert!(lookup_identity(&connection, &target, &limits)?.is_none());
+        assert!(settle_binding_reservation(
+            &connection,
+            &target,
+            SOURCE_CLAIM,
+            BindingReservationDecision::Armed,
+            &limits,
+            RESERVATION_DUE,
+        )?);
+        assert_eq!(
+            reservation()?.as_deref(),
+            Some(sealed_binding_reservation(&SOURCE_CLAIM, RESERVATION_DUE).as_slice())
+        );
+        assert!(matches!(
+            binding_identity(&connection, &target, SOURCE_CLAIM, &limits)?,
+            BindingIdentity::Sealed
+        ));
+        assert!(matches!(
+            binding_identity(&connection, &target, [33; 32], &limits),
+            Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+        ));
+        assert!(matches!(
+            lookup_identity(&connection, &target, &limits),
+            Err(ExecutionError::Uncertain)
+        ));
+        assert_eq!(client(&connection, target.id.client)?, Some((1, 0)));
+        assert_eq!(invocation_summary(&connection, 1)?, (0, None));
+        assert_eq!(
+            connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u32>(0))?,
+            pages
+        );
+        connection.execute_batch("COMMIT")?;
+    }
     Ok(())
 }

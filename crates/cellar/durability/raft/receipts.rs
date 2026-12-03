@@ -14,6 +14,11 @@ mod tests;
 
 pub(crate) const SETTLE_INVOCATION: &str = "__sys_raft_invocation_settle";
 
+// Erase the 32-byte tentative claim on entry. In SQLite's current file format,
+// changing owner 4 to 1 also frees one packed byte, so replace both with 33
+// zero bytes. They survive running checkpoints and interruption.
+const ENTERED_BINDING_RESERVATION: [u8; 33] = [0; 33];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InvocationSettlement {
@@ -43,7 +48,7 @@ struct ReceiptMetadata {
     step: Option<Vec<u8>>,
     due: Option<u64>,
     result_size: u64,
-    binding_claim: Option<Vec<u8>>,
+    binding_reservation: Option<Vec<u8>>,
 }
 
 enum InvocationObservation {
@@ -77,7 +82,7 @@ fn read_receipt_metadata(
 ) -> Result<Option<ReceiptMetadata>, ExecutionError> {
     let row = connection.query_row(
         "SELECT operation,contract_digest,request_digest,minimum_durability,retry_until,rpc_owner,rpc_step,rpc_due,
-                CASE WHEN typeof(result)='blob' THEN length(result) ELSE -1 END,binding_claim
+                CASE WHEN typeof(result)='blob' THEN length(result) ELSE -1 END,binding_reservation
          FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
         params![id.client.bytes().as_slice(), id.sequence().to_be_bytes().as_slice()],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Vec<u8>>(2)?,
@@ -95,7 +100,7 @@ fn read_receipt_metadata(
         step,
         due,
         result_size,
-        binding_claim,
+        binding_reservation,
     )) = row
     else {
         return Ok(None);
@@ -116,7 +121,7 @@ fn read_receipt_metadata(
         step,
         due: due.map(decode_due).transpose()?,
         result_size: u64::try_from(result_size).map_err(|_| corrupt())?,
-        binding_claim,
+        binding_reservation,
     }))
 }
 
@@ -378,13 +383,17 @@ pub(crate) fn install(connection: &Connection) -> anyhow::Result<()> {
         rpc_owner INTEGER NOT NULL DEFAULT 0 CHECK(rpc_owner IN (0,1,3,4)),
         rpc_due BLOB CHECK(rpc_due IS NULL OR (typeof(rpc_due)='blob' AND length(rpc_due)=8
            AND rpc_due>X'0000000000000000' AND rpc_due<X'8000000000000000')),
-        binding_claim BLOB,
+        binding_reservation BLOB,
         binding_recovery_pin INTEGER NOT NULL DEFAULT 0
             CHECK(binding_recovery_pin IN (0,1)
                AND (binding_recovery_pin=0 OR (rpc_owner=0 AND rpc_step IS NULL))),
-        CHECK((rpc_owner IN (3,4) AND substr(client_id,1,4)=X'52434231'
-           AND typeof(binding_claim)='blob' AND length(binding_claim)=32)
-           OR (rpc_owner NOT IN (3,4) AND binding_claim IS NULL)),
+        CHECK((rpc_owner NOT IN (3,4) AND binding_reservation IS NULL)
+           OR (substr(client_id,1,4)=X'52434231' AND typeof(binding_reservation)='blob'
+               AND ((rpc_owner=4 AND length(binding_reservation)=32)
+                    OR (rpc_owner=3 AND length(binding_reservation)=40
+                        AND substr(binding_reservation,33,8)<X'8000000000000000')
+                    OR (rpc_owner IN (0,1) AND rpc_step IS NOT NULL
+                        AND binding_reservation=zeroblob(33))))),
         CHECK((rpc_owner=0 AND rpc_due IS NULL AND (rpc_step IS NULL
                    OR (length(rpc_step)=16 AND length(result)=0
                        AND substr(rpc_step,9,8)>X'0000000000000000'
@@ -926,7 +935,8 @@ pub(super) fn complete_rpc(
     }
     rpc_receipt(connection, request, limits, step)?;
     let changed = connection.execute(
-        "UPDATE __sys_raft_receipts SET result=?3,rpc_step=NULL,rpc_owner=0,rpc_due=NULL WHERE client_id=?1 AND sequence=?2 AND rpc_owner=1",
+        "UPDATE __sys_raft_receipts SET result=?3,rpc_step=NULL,rpc_owner=0,rpc_due=NULL,binding_reservation=NULL
+         WHERE client_id=?1 AND sequence=?2 AND rpc_owner=1",
         params![
             request.id.client.bytes().as_slice(),
             request.id.sequence().to_be_bytes().as_slice(),
@@ -1037,18 +1047,32 @@ fn insert_receipt(
 ) -> rusqlite::Result<()> {
     let id = request.id.client.bytes();
     let sequence = request.id.sequence().to_be_bytes();
-    let (owner, claim, due) = match binding {
+    let sealed;
+    let (owner, reservation, due) = match &binding {
         None => (0, None, None),
-        Some((BindingOwner::Sealed, claim)) => (3, Some(claim), None),
-        Some((BindingOwner::Tentative { due }, claim)) => (4, Some(claim), Some(due.to_be_bytes())),
+        Some((BindingOwner::Sealed, claim)) => {
+            sealed = sealed_binding_reservation(claim, 0);
+            (3, Some(sealed.as_slice()), None)
+        }
+        Some((BindingOwner::Tentative { due }, claim)) => {
+            (4, Some(claim.as_slice()), Some(due.to_be_bytes()))
+        }
     };
     connection.execute("INSERT INTO __sys_raft_receipts
-        (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,binding_claim,rpc_due,binding_recovery_pin)
+        (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,binding_reservation,rpc_due,binding_recovery_pin)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id.as_slice(),sequence.as_slice(),&request.operation,
         request.contract_digest.as_slice(),request.request_digest.as_slice(),result,
         if request.durability==Durability::S3 {1} else {0},request.retry_until_ms.to_be_bytes().as_slice(),
-        claim.map(|_| 1_u64.to_be_bytes()),owner,claim.as_ref().map(|claim| claim.as_slice()),due,binding_recovery_pin])?;
+        reservation.map(|_| 1_u64.to_be_bytes()),owner,reservation,due,binding_recovery_pin])?;
     Ok(())
+}
+
+// Sealing removes the due-index entry but keeps its eight bytes in the row.
+fn sealed_binding_reservation(claim: &[u8; 32], due: u64) -> [u8; 40] {
+    let mut reservation = [0; 40];
+    reservation[..32].copy_from_slice(claim);
+    reservation[32..].copy_from_slice(&due.to_be_bytes());
+    reservation
 }
 
 fn reservation_storage(error: rusqlite::Error) -> ExecutionError {
@@ -1193,7 +1217,7 @@ fn binding_identity(
             .filter(|due| *due != 0 && *due <= request.retry_until_ms)
             .ok_or_else(corrupt)?;
         if row
-            .binding_claim
+            .binding_reservation
             .map(digest)
             .transpose()?
             .ok_or_else(corrupt)?
@@ -1204,17 +1228,27 @@ fn binding_identity(
         return Ok(BindingIdentity::Tentative { due });
     }
     let state = rpc_state(row.owner, row.step, row.due, row.result_size == 0)?;
-    match (state, row.binding_claim) {
-        (RpcReceiptState::Sealed, Some(claim)) => {
-            if digest(claim)? != source_claim {
+    let reservation = row.binding_reservation.as_deref();
+    let erased = reservation == Some(ENTERED_BINDING_RESERVATION.as_slice())
+        && request.id.client.bytes().starts_with(b"RCB1");
+    match (state, reservation) {
+        (RpcReceiptState::Sealed, Some(reservation)) => {
+            let (claim, due) = reservation.split_at_checked(32).ok_or_else(corrupt)?;
+            let due = number(due)?;
+            if due > request.retry_until_ms || i64::try_from(due).is_err() {
+                return Err(corrupt());
+            }
+            if claim != source_claim {
                 return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
             }
             Ok(BindingIdentity::Sealed)
         }
-        (RpcReceiptState::Unfinished { step, due }, None) => {
+        (RpcReceiptState::Unfinished { step, due }, _) if reservation.is_none() || erased => {
             Ok(BindingIdentity::Unfinished { step, due })
         }
-        (RpcReceiptState::Interrupted { .. }, None) => Ok(BindingIdentity::Interrupted),
+        (RpcReceiptState::Interrupted { .. }, _) if reservation.is_none() || erased => {
+            Ok(BindingIdentity::Interrupted)
+        }
         (RpcReceiptState::Completed, None) => Ok(BindingIdentity::Terminal),
         _ => Err(corrupt()),
     }
@@ -1297,14 +1331,15 @@ fn consume_tentative_binding(
     let changed = match due {
         Some(due) if due == reserved_due => connection.execute(
             // Leave the indexed columns and predicate untouched.
-            "UPDATE __sys_raft_receipts SET rpc_owner=1,binding_claim=NULL
-             WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_claim=?3 AND rpc_due=?4",
-            params![id.as_slice(), sequence.as_slice(), source_claim.as_slice(), due.to_be_bytes().as_slice()],
+            "UPDATE __sys_raft_receipts SET rpc_owner=1,binding_reservation=?5
+             WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_reservation=?3 AND rpc_due=?4",
+            params![id.as_slice(), sequence.as_slice(), source_claim.as_slice(),
+                due.to_be_bytes().as_slice(), ENTERED_BINDING_RESERVATION.as_slice()],
         ),
         Some(_) => return Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
         None => connection.execute(
-            "UPDATE __sys_raft_receipts SET result=?4,rpc_step=NULL,rpc_owner=0,rpc_due=NULL,binding_claim=NULL
-             WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_claim=?3",
+            "UPDATE __sys_raft_receipts SET result=?4,rpc_step=NULL,rpc_owner=0,rpc_due=NULL,binding_reservation=NULL
+             WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_reservation=?3",
             params![id.as_slice(), sequence.as_slice(), source_claim.as_slice(), result],
         ),
     }
@@ -1549,13 +1584,14 @@ pub(super) fn settle_binding_reservation(
     let sequence = request.id.sequence().to_be_bytes();
     let predecessor = request.id.sequence() - 1;
     match (decision, identity) {
-        (BindingReservationDecision::Armed, BindingIdentity::Tentative { .. }) => {
-            // Sealing releases the preallocated due index key.
+        (BindingReservationDecision::Armed, BindingIdentity::Tentative { due }) => {
+            let reservation = sealed_binding_reservation(&source_claim, due);
             let changed = connection
                 .execute(
-                    "UPDATE __sys_raft_receipts SET rpc_owner=3,rpc_due=NULL
-                 WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_claim=?3",
-                    params![id.as_slice(), sequence.as_slice(), source_claim.as_slice()],
+                    "UPDATE __sys_raft_receipts SET rpc_owner=3,rpc_due=NULL,binding_reservation=?4
+                 WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_reservation=?3 AND rpc_due=?5",
+                    params![id.as_slice(), sequence.as_slice(), source_claim.as_slice(),
+                        reservation.as_slice(), due.to_be_bytes().as_slice()],
                 )
                 .map_err(storage)?;
             if changed != 1 {
@@ -1583,7 +1619,7 @@ pub(super) fn settle_binding_reservation(
             let changed = connection
                 .execute(
                     "DELETE FROM __sys_raft_receipts
-                 WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_claim=?3",
+                 WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_reservation=?3",
                     params![id.as_slice(), sequence.as_slice(), source_claim.as_slice()],
                 )
                 .map_err(storage)?;
