@@ -196,18 +196,33 @@ JavaScript and 592 Python cells.
    `cellar-container` build. An argument error in the shell launcher
    stopped it before voter startup. The corrected launcher reused the
    same immutable images for the 28 diagnostics.
-   The independent unmanaged materialized Quorum fetch case passed.
-   Docker killed the term-2 leader with exit 137. A term-4 successor
-   fetched through the original generation and listener. The provider
-   observed exactly two hits and public Destroy removed its resources.
-   On the same profile, the leased WebSocket, generation, close and
+   Independent unmanaged materialized fetch passed at Quorum and S3.
+   Docker killed each term-2 leader with exit 137. The term-4 Quorum and
+   term-3 S3 successors fetched through their original generation and
+   listener. Both providers observed exactly two hits and public
+   Destroy removed their resources.
+   At both materialized minima, the leased WebSocket, generation, close and
    provider-restart cases stopped before the first callback committed.
    The SDK returned an upgraded socket. The owner then logged an
-   ambiguous Raft deadline on its first Open command. The initial
-   invocation-scoped TCP and WebSocket exchange passed, and the held
+   ambiguous Raft deadline on its first Open command. The retained
+   generation probe logs show that the first ingress identity repeatedly
+   received `Execution(Uncertain)` under both minima. The initial invocation-scoped TCP
+   and WebSocket exchange passed at both minima, and the held
    invocation finished before the transfer witness. The driver now
-   retains the early HTTP status and typed failure. The remaining
-   cases continue on the same Linux images.
+   retains the early HTTP status and typed failure. At both minima,
+   outbound Start returned HTTP 504 before the interception checks.
+   Checksum-verified retained journals matched each original operation.
+   The controller recorded the outbound Create and the held
+   invocation's provider Inspect as submitted. The Docker backend
+   recorded neither operation. More than 14.6 seconds remained on each
+   Create and more than 29.7 seconds on each held Inspect even after
+   the public response and at the controller's SIGTERM. Both exceeded
+   the fixture's 10-second Docker cap. The leased Open runs also left
+   an Inspect in the controller journal with no Docker entry. Open
+   starts a new callback with the 15-second node policy.
+   The fixture now takes the Docker cap from the controller's existing
+   30-second limit. The public operation deadlines and wire transport
+   timeout still apply. The corrected images need a physical rerun.
    The driver supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
    The hosted port fixture now drops an actual completed WebSocket upgrade

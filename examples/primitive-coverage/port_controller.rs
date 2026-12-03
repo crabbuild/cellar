@@ -80,7 +80,7 @@ impl Config {
         Ok(config)
     }
 
-    fn policy(&self) -> DockerOptions {
+    fn policy(&self, limits: ExecutionControllerLimits) -> DockerOptions {
         DockerOptions {
             directory: self.state_dir.join("backend"),
             socket: self.socket.clone(),
@@ -95,7 +95,8 @@ impl Config {
             max_inflight: 8,
             max_sessions: 4,
             max_body_bytes: 4096,
-            max_operation_ms: 10_000,
+            // Docker receives the same original expiry as the controller.
+            max_operation_ms: limits.operation_timeout_ms,
             outbound: self
                 .helper_image
                 .as_ref()
@@ -274,7 +275,8 @@ async fn main() -> Result<()> {
         "port controller takes one configuration path"
     );
     let config = Config::load(Path::new(&path))?;
-    let policy = config.policy();
+    let limits = ExecutionControllerLimits::default();
+    let policy = config.policy(limits);
     policy.identity()?;
     let outbound = policy.outbound.is_some().then(|| policy.clone());
     let reopen = config.allow_reopen && config.state_dir.join("clients").try_exists()?;
@@ -319,7 +321,7 @@ async fn main() -> Result<()> {
                 directory: config.state_dir.join("controller"),
                 controller_id,
                 backend: backend.identity(),
-                limits: ExecutionControllerLimits::default(),
+                limits,
             };
             let controller = if reopen {
                 ExecutionController::open(domain.clone(), options, backend.clone()).await?
