@@ -362,7 +362,7 @@ needs to be paired with this physical run.
 | `process-suspended`, `process-resumed` | `pause` then `resume` the owned voter while the test clock and deadline continue | The same process ID | `pause` then `unpause` |
 | `voter-replaced` | Replace a member with the standby through the public membership API | Removed voter, then joining process | `start` of the joining process |
 | `voter-replaced` | Replace a member with the standby through the public membership API | The removed voter and the standby | `start` of the observed container labelled `io.cellar.primitive.slot-role=standby` |
-| `retained-restart` | `start` the same container on its retained disk | Process ID | `start` |
+| `retained-restart` | `start` the same container on its retained disk | Process ID | `die` followed by `start`. An earlier verified leader kill on that container supplies the exit for its first subsequent start. |
 | `rustfs-unavailable`, `rustfs-returned` | `stop`, then `start`, the execution's RustFS container | RustFS | `die`, then `start`, of the container labelled `io.cellar.primitive.role=rustfs` |
 | `old-writers-fenced` | Revoke the source generation, remove its containers and probe restarts through the [CG-13 launcher](../../../../tools/multi-raft/group_fence.py) | Every source process ID | `destroy` of each |
 | `voter-disk-erased` | `erase` each fenced slot's disk | Every source process ID | The runner finds each disk absent |
