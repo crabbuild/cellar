@@ -334,6 +334,16 @@ and hashed language SDK sources. The full listed matrix has 6,056 required
 cells across 2,920 executions. Deploying the language packages and producing
 their ledgers remain open.
 
+Follower-routed adapter admission now preserves a typed overload through
+the command wire. An overloaded command keeps its unknown mutation outcome,
+including after earlier checkpoints. The V8 fixture holds the guest permits
+across the follower route and observes joined close. The new standalone
+[JavaScript storage package](../../../../examples/primitive-guest-storage/README.md)
+uses the same SDK application on Node and V8. It exercises two independently
+named cells, application operation-ID replay, and leader transfer. The
+package type checks and both guest artifact forms pass local behavior smoke
+checks. The RF3 fixture run and physical runner integration are still due.
+
 ### Runner verification checkpoint
 
 Assembled reports bind and replay the raw Docker journal as part of final
@@ -368,6 +378,16 @@ public fleet APIs. It restarts and requalifies the killed voter after the
 first stable roster changes, so settlement can observe that retained seed
 owner. Neither probe emits an acceptance marker. The managed movement still
 needs its physical run, and unmanaged replacement remains open.
+
+The SQL probe reopens the actual returned primary bookmark through a
+different voter and checks it again after catch-up and retained restart.
+With occupancy two it compares the original database with an independently
+enrolled neighbor. The runner can also provision a KV namespace and run the
+`kv-public-binding` diagnostic. It checks SDK, native and Axum operations,
+including pagination, metadata, a streamed value over 1 MiB and the declared
+TTL window. The diagnostic checks are excluded from acceptance assembly.
+Focused planning and verifier tests passed. The SQL additions and KV probe
+still need their Rust runtime results.
 
 ### Remaining work, in the user's order
 
