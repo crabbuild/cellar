@@ -969,6 +969,12 @@ and repeat both RustFS startup paths within their original deadlines.
    deadline before deciding whether the step timed out. The public fixture
    commits an event before expiry, delays its callback past the deadline,
    and checks the original payload and one completion after replay.
+   The step-result receiver now rechecks continuation authority before
+   resuming the handler. Restart, termination or pause can win while an
+   older step is running or its proof yields the writer. Compensation
+   checks the same control cut before settling a returned failure, so a
+   committed pause defers the recorded outcome to resume. The native
+   fixtures exercise both cuts and verify no extra compensation attempt.
 5. Prove public recovery of an older payload cut (cases 8, 25 and 27).
    The filesystem fixture at `0dbd70d78` restored file and business bytes
    from the older archive in both native image modes under the two-receipt

@@ -335,11 +335,19 @@ impl Step {
         }));
         drop(state);
         self.0.wake.wake();
+        let shared = self.0.clone();
         Box::pin(async move {
-            match receive.await {
-                Ok(result) => result,
-                Err(_) => futures_util::future::pending().await,
+            if let Ok(result) = receive.await {
+                // A checkpoint can yield the writer to restart, terminate or
+                // pause. Recheck at delivery, even if the step already sent
+                // its result before another parallel step yielded.
+                if shared.current()? {
+                    return result;
+                }
+                shared.state.lock().unwrap().pause = true;
+                shared.wake.wake();
             }
+            futures_util::future::pending().await
         })
     }
 

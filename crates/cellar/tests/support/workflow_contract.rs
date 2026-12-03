@@ -50,6 +50,8 @@ pub(crate) struct Signals {
     pub(crate) race_started: Notify,
     pub(crate) release_race: Notify,
     pub(crate) race_calls: AtomicUsize,
+    pub(crate) race_continuations: AtomicUsize,
+    pub(crate) race_exits: AtomicUsize,
     pub(crate) hung_started: Notify,
     pub(crate) hung_dropped: AtomicBool,
     pub(crate) v2_forward: AtomicUsize,
@@ -285,12 +287,17 @@ pub(crate) async fn workflow(
             assert!(failure.to_string().contains("duration"));
             steps.wait_for_event("continue", "approve").await
         }
-        "rollback" | "terminate-rollback" | "rollback-failed" | "rollback-held"
+        "rollback"
+        | "terminate-rollback"
+        | "rollback-failed"
+        | "rollback-held"
+        | "rollback-held-failure"
         | "cancel-restart" => {
             let restarting = event.instance_id == "cancel-restart";
             let terminating = event.instance_id == "terminate-rollback" || restarting;
             let failing = event.instance_id == "rollback-failed";
-            let held = event.instance_id == "rollback-held";
+            let held_failure = event.instance_id == "rollback-held-failure";
+            let held = event.instance_id == "rollback-held" || held_failure;
             for name in ["reserve", "charge"] {
                 let forward = signals.clone();
                 let reverse = signals.clone();
@@ -348,6 +355,12 @@ pub(crate) async fn workflow(
                                 } else if held && name == "charge" {
                                     reverse.rollback_started.notify_one();
                                     reverse.release_rollback.notified().await;
+                                    if held_failure {
+                                        return Err(StepFailure::non_retryable(
+                                            "held refund failed",
+                                        )
+                                        .into());
+                                    }
                                 } else if name == "charge" && rollback.ctx.attempt == 1 {
                                     return Err(anyhow!("retry refund"));
                                 }
@@ -601,6 +614,13 @@ pub(crate) async fn workflow(
             StructuredValue::from_json(json!("timeout caught"))
         }
         "race" => {
+            struct RecordExit(Arc<Signals>);
+            impl Drop for RecordExit {
+                fn drop(&mut self) {
+                    self.0.race_exits.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let _exit = RecordExit(signals.clone());
             let counted = signals.clone();
             steps
                 .run("held", move |_| async move {
@@ -610,6 +630,7 @@ pub(crate) async fn workflow(
                     Ok(StructuredValue::undefined())
                 })
                 .await?;
+            signals.race_continuations.fetch_add(1, Ordering::SeqCst);
             steps.wait_for_event("gate", "approve").await
         }
         "hung" => {

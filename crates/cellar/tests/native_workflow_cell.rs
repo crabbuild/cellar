@@ -621,6 +621,23 @@ async fn run() -> Result<()> {
         signals.v2_rollback.lock().unwrap().last().unwrap().0,
         "reserve"
     );
+    call(&runtime, "create", "rollback-held-failure").await?;
+    fire(&runtime, "rollback-held-failure", 180).await?;
+    let driving = runtime.clone();
+    let held =
+        cellar::asyncrt::spawn(async move { fire(&driving, "rollback-held-failure", 181).await });
+    signals.rollback_started.notified().await;
+    call(&runtime, "pause", "rollback-held-failure").await?;
+    state(&runtime, "rollback-held-failure", State::WaitingForPause).await?;
+    signals.release_rollback.notify_one();
+    held.await??;
+    state(&runtime, "rollback-held-failure", State::Paused).await?;
+    call(&runtime, "resume", "rollback-held-failure").await?;
+    fire(&runtime, "rollback-held-failure", 182).await?;
+    state(&runtime, "rollback-held-failure", State::Errored).await?;
+    let failed = call(&runtime, "status", "rollback-held-failure").await?;
+    assert_eq!(failed["rollback"]["outcome"], "failed");
+    assert_eq!(failed["rollback"]["error"]["message"], "held refund failed");
     call(&runtime, "create", "stream").await?;
     call(&runtime, "create", "bad-delay").await?;
     fire(&runtime, "bad-delay", 129).await?;
@@ -814,6 +831,8 @@ async fn run() -> Result<()> {
     concurrent.await??;
     assert_eq!(signals.race_calls.load(Ordering::SeqCst), 1);
     state(&runtime, "race", State::Waiting).await?;
+    let continuations = signals.race_continuations.load(Ordering::SeqCst);
+    assert!(continuations > 0);
     call(&runtime, "terminate", "race").await?;
     state(&runtime, "race", State::Terminated).await?;
     call(&runtime, "restart", "race").await?;
@@ -829,6 +848,11 @@ async fn run() -> Result<()> {
         signals.race_calls.load(Ordering::SeqCst),
         2,
         "an older drive cannot overwrite a restarted and terminated generation"
+    );
+    assert_eq!(
+        signals.race_continuations.load(Ordering::SeqCst),
+        continuations,
+        "the retired handler resumed after its step returned"
     );
     call(&runtime, "create", "hung").await?;
     let fired = runtime.clone();
@@ -1059,6 +1083,7 @@ async fn run() -> Result<()> {
         "rollback",
         "rollback-failed",
         "rollback-held",
+        "rollback-held-failure",
         "bad-delay",
         "terminate-rollback",
         "stream",

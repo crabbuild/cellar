@@ -451,6 +451,7 @@ enum Scenario {
     Clock,
     EventDeadline,
     Deletion,
+    ContinuationFence,
     Compensation(compensation::Cut),
 }
 
@@ -475,6 +476,60 @@ pub async fn deletion_progress(real: bool, external: bool) -> Result<()> {
                 format!("Workflow deletion RustFS={real} Axum={external} extents={extents}")
             })?;
     }
+    Ok(())
+}
+
+pub async fn continuation_fence(real: bool) -> Result<()> {
+    for extents in [false, true] {
+        Box::pin(case(real, false, extents, Scenario::ContinuationFence))
+            .await
+            .with_context(|| {
+                format!("Workflow continuation fence RustFS={real} extents={extents}")
+            })?;
+    }
+    Ok(())
+}
+
+async fn exercise_continuation_fence(
+    cluster: &ManagedCluster,
+    signals: &contract::Signals,
+) -> Result<()> {
+    call(cluster, "create", "race").await?;
+    cellar::asyncrt::timeout(TIMEOUT, signals.race_started.notified()).await?;
+    call(cluster, "restart", "race").await?;
+    call(cluster, "terminate", "race").await?;
+    state(cluster, "race", "terminated").await?;
+    ensure!(signals.race_exits.load(Ordering::SeqCst) == 0);
+    signals.release_race.notify_one();
+    cellar::asyncrt::timeout(TIMEOUT, async {
+        while signals.race_exits.load(Ordering::SeqCst) == 0 {
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the released old Workflow drive did not retire")?;
+    ensure!(
+        signals.race_calls.load(Ordering::SeqCst) == 1
+            && signals.race_continuations.load(Ordering::SeqCst) == 0,
+        "the retired handler resumed after its step returned"
+    );
+
+    let id = "rollback-held-failure";
+    call(cluster, "create", id).await?;
+    cellar::asyncrt::timeout(TIMEOUT, signals.rollback_started.notified()).await?;
+    call(cluster, "pause", id).await?;
+    state(cluster, id, "waitingForPause").await?;
+    signals.release_rollback.notify_one();
+    state(cluster, id, "paused").await?;
+    let attempts = signals.v2_rollback.lock().unwrap().len();
+    call(cluster, "resume", id).await?;
+    let failed = state(cluster, id, "errored").await?;
+    ensure!(failed["rollback"]["outcome"] == "failed");
+    ensure!(failed["rollback"]["error"]["message"] == "held refund failed");
+    ensure!(
+        signals.v2_rollback.lock().unwrap().len() == attempts,
+        "resume re-executed a recorded compensation failure"
+    );
     Ok(())
 }
 
@@ -630,6 +685,8 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     "workflow-absolute-sleep"
                 } else if matches!(scenario, Scenario::EventDeadline) {
                     "workflow-event-deadline"
+                } else if matches!(scenario, Scenario::ContinuationFence) {
+                    "workflow-continuation-fence"
                 } else if let Scenario::Compensation(cut) = scenario {
                     match cut {
                         compensation::Cut::RetainedRestart => "workflow-compensation",
@@ -767,6 +824,9 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
             if matches!(scenario, Scenario::Deletion) {
                 deletion::exercise(&mut cluster, &signals).await?;
                 return Ok(());
+            }
+            if matches!(scenario, Scenario::ContinuationFence) {
+                return exercise_continuation_fence(&cluster, &signals).await;
             }
             if let Scenario::Compensation(cut) = scenario {
                 let provider = provider

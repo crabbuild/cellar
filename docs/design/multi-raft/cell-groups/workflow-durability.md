@@ -51,7 +51,11 @@ that resumes after its deadline can consume an event recorded before that
 deadline. An event recorded at or after the deadline remains queued and
 cannot satisfy that wait.
 Late completion cannot clear a replacement installation or write another
-Workflow generation's journal. Retained startup rediscovers work without client
+Workflow generation's journal. Step results recheck generation and control
+state before resuming the handler, including when a proof had yielded the
+writer. A compensation failure returned after a pause retains its attempt
+record. Resume settles that failure without running the attempt again.
+Retained startup rediscovers work without client
 traffic when the persisted installation becomes due. A claimed installation
 keeps its original lease across restart, and the pending Workflow journal
 entry keeps its logical attempt. Raft alarm visibility hides only the active
