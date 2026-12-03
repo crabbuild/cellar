@@ -2,6 +2,7 @@
 
 """Port fault proof and SDK choreography without Docker or RustFS."""
 
+from concurrent.futures import Future
 import hashlib
 import json
 from pathlib import Path
@@ -694,6 +695,14 @@ class FakeInvocationRelayLab(FakeLeasedLab):
 
 
 class InvocationRelayTests(unittest.TestCase):
+    def test_pending_relay_cut_preserves_an_early_public_refusal(self):
+        pending = Future()
+        pending.set_result((504, {"failure": "DeadlineExceeded", "ambiguous": True}))
+        lab = Mock()
+        with self.assertRaisesRegex(RunnerError, "HTTP 504, failure 'DeadlineExceeded', ambiguous True"):
+            probe.wait_relays(lab, "resource", 2, probe.time.monotonic() + 1, pending=pending)
+        lab.relays.assert_not_called()
+
     def test_term_change_ends_both_relays_with_every_process_alive(self):
         lab, record = FakeInvocationRelayLab(), {}
         probe.exercise_invocation_relays(lab, lab.processes, record)

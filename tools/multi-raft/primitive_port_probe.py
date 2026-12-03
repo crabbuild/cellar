@@ -68,8 +68,9 @@ class PortLab(Docker):
     """Attach the independent controller before the inherited voter provision."""
 
     def __init__(self, lab, voter_image, controller_image, scaffold_image, guest, private, ident, *,
-                 deployment, helper_image=None, allow_reopen=False):
-        super().__init__(lab, voter_image, guest, private, deployment["namespace"], deployment, ident)
+                 deployment, helper_image=None, allow_reopen=False, voter_log="warn"):
+        super().__init__(lab, voter_image, guest, private, deployment["namespace"], deployment, ident,
+                         log=voter_log)
         self.controller_image = controller_image
         self.scaffold_image = scaffold_image
         self.helper_image = helper_image
@@ -476,16 +477,18 @@ def socket_state(lab, slot, timeout, *, allow_unavailable=False):
 
 def wait_frames(lab, leader, socket, frames):
     deadline = time.monotonic() + 15
+    opened = None
     while time.monotonic() < deadline:
         state = socket_state(lab, leader, min(5, deadline - time.monotonic()))
         if state is not None:
             require(state["id"] == socket and not state["closes"], "The leased socket changed or closed")
             require(state["frames"] == frames[:len(state["frames"])],
                     f"The socket frames were duplicated or reordered: {state['frames']}")
-            if state["opened"] is True and state["frames"] == frames:
+            opened = state["opened"]
+            if opened is True and state["frames"] == frames:
                 return state
         time.sleep(0.1)
-    raise RunnerError(f"The public leased socket did not commit frames {frames}")
+    raise RunnerError(f"The public leased socket did not commit frames {frames}, last opened state {opened}")
 
 
 def await_owner_close(lab, leader, socket, expected_frames, endpoint, expected_relay, deadline):
@@ -782,10 +785,19 @@ def exercise_leased_close(lab, processes, record):
     record.update(destroyed=True, voters=after)
 
 
+def require_invocation_pending(pending):
+    if pending.done():
+        status, body = pending.result()
+        raise RunnerError(
+            f"Held invocation finished before leadership transfer, HTTP {status}, "
+            f"failure {body.get('failure')!r}, ambiguous {body.get('ambiguous')!r}"
+        )
+
+
 def wait_relays(lab, resource, count, deadline, *, pending=None, upgrades=None):
     while (remaining := deadline - time.monotonic()) > 0:
         if pending is not None:
-            require(not pending.done(), "The held invocation finished before leadership transfer")
+            require_invocation_pending(pending)
         relays = lab.relays(resource, min(3, remaining))
         require(len(relays) <= 2, "Unexpected additional invocation relays")
         if len(relays) == count:
@@ -824,9 +836,11 @@ def exercise_invocation_relays(lab, processes, record):
         target = (leader + 1) % INITIAL_VOTERS
         owner, opening = settled(lab, slots, deadline=deadline, transfer_target=target)
         remaining = deadline - time.monotonic()
+        require_invocation_pending(pending)
         require(owner == leader and opening[owner]["term"] == views[leader]["term"] and remaining > 0
-                and lab.relays(resource, min(3, remaining)) == relays and not pending.done(),
+                and lab.relays(resource, min(3, remaining)) == relays,
                 "The original term, relays, or invocation changed before the cut")
+        require_invocation_pending(pending)
         record["before"] = {"voters": opening, "endpoint": before, "listener": listener,
                             "relays": relays, "exchange": initial}
         successor, moved = transfer(lab, slots, leader, opening, target, deadline=deadline)
@@ -959,6 +973,7 @@ def main():
     parser.add_argument("--egress-helper-image", help="immutable offline egress helper image for outbound")
     parser.add_argument("--image-storage", choices=("materialized", "extents"), default=DEPLOYMENT["image"])
     parser.add_argument("--minimum", choices=("quorum", "s3"), default=DEPLOYMENT["minimum"])
+    parser.add_argument("--voter-log", default="warn", help="RUST_LOG filter for the voter processes")
     parser.set_defaults(case="fetch")
     args = parser.parse_args()
     if (args.case == "outbound") != (args.egress_helper_image is not None):
@@ -968,7 +983,7 @@ def main():
     created_report = False
     deployment = {**DEPLOYMENT, "image": args.image_storage, "minimum": args.minimum}
     record = {"format": 1, "scope": "diagnostic", "configuration": deployment, "status": "failed",
-              "case": args.case}
+              "case": args.case, "voter_log": args.voter_log}
     try:
         require(not private.is_relative_to(report) and not report.is_relative_to(private),
                 "Keep private state and the report in separate roots")
@@ -1000,7 +1015,7 @@ def main():
         stage_image(lab, args.voter_image, report, f"{guest}/report", digests, voter_only=True)
         platform = PortLab(lab, args.voter_image, args.controller_image, args.scaffold_image,
                            guest, private, ident, deployment=deployment, helper_image=args.egress_helper_image,
-                           allow_reopen=args.case == "provider-restart")
+                           allow_reopen=args.case == "provider-restart", voter_log=args.voter_log)
         record["run"] = ident
         processes, _, rustfs = platform.deploy(INITIAL_VOTERS, digests["voter"], ident)
         record.update(voters=processes, rustfs=rustfs)

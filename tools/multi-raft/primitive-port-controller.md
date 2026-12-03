@@ -145,6 +145,11 @@ successor exchanges bytes through fresh relays on the same container
 generation and listener. The server records one WebSocket handshake per
 invocation.
 
+Use `--voter-log 'warn,cellar::raft::sql_ingress=debug,cellar::websocket::shared=debug'`
+to trace the command stages when a public upgrade succeeds and its Open
+callback misses the deadline. An invocation relay that finishes before
+transfer records its HTTP status and public failure in the report.
+
 For outbound interception, build the helper and curl scaffold from the same
 revision in the dedicated lab.
 

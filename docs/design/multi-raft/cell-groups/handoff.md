@@ -191,11 +191,23 @@ JavaScript and 592 Python cells.
    check and the append. On macOS, the failing downstream Axum mount and
    `cellar-container` passed at their existing recursion limits. The Linux
    rebuild for `3fbadecee` ran out of time waiting for the shared lab
-   before it could start Docker. The replacement acquired the same lab
-   lock and started building its Linux voter image at `cf0e63611`.
-   It plans 28 diagnostics across both image forms and both minima.
-   It starts with materialized Quorum, then also checks generation
-   replacement, clean close and provider restart.
+   before it could start Docker. The replacement built both Linux port
+   images at `cf0e63611`, including the previously failing
+   `cellar-container` build. An argument error in the shell launcher
+   stopped it before voter startup. The corrected launcher reused the
+   same immutable images for the 28 diagnostics.
+   The independent unmanaged materialized Quorum fetch case passed.
+   Docker killed the term-2 leader with exit 137. A term-4 successor
+   fetched through the original generation and listener. The provider
+   observed exactly two hits and public Destroy removed its resources.
+   On the same profile, the leased WebSocket, generation, close and
+   provider-restart cases stopped before the first callback committed.
+   The SDK returned an upgraded socket. The owner then logged an
+   ambiguous Raft deadline on its first Open command. The initial
+   invocation-scoped TCP and WebSocket exchange passed, and the held
+   invocation finished before the transfer witness. The driver now
+   retains the early HTTP status and typed failure. The remaining
+   cases continue on the same Linux images.
    The driver supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
    The hosted port fixture now drops an actual completed WebSocket upgrade
