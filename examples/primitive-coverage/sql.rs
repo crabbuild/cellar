@@ -14,6 +14,7 @@ use cellar::sdk::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// One operation request. `path` names the public path, so each path owns its
 /// own tables and migration ledger in the shared database.
@@ -398,9 +399,8 @@ pub fn classify(error: sql::Error) -> Failure {
 }
 
 /// Whether a consensus or dispatch failure in the error's source chain left
-/// the call's outcome unknown. A failed binding call holds its command error
-/// behind an `Arc`, so match the call itself: otherwise a commit whose reply
-/// was lost reads as a typed SQL refusal.
+/// the call's outcome unknown. Both a named binding call and a shared ingress
+/// route can retain the failure behind an `Arc`.
 fn unresolved(error: &sql::Error) -> bool {
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
@@ -409,6 +409,7 @@ fn unresolved(error: &sql::Error) -> bool {
             || cause.is::<RuntimeError>()
             || cause.is::<CommandFailure>()
             || cause.is::<CellDispatchError>()
+            || cause.is::<Arc<CellDispatchError>>()
             || cause.is::<CellCommandError>()
         {
             return true;
@@ -422,7 +423,6 @@ fn unresolved(error: &sql::Error) -> bool {
 mod tests {
     use super::*;
     use cellar::sdk::consensus::{ClientId, CommandId};
-    use std::sync::Arc;
 
     /// A binding call that lost its leader after submitting the command, so
     /// the command may have committed, in the shape the host returns it.
@@ -444,9 +444,14 @@ mod tests {
 
     #[test]
     fn only_host_failures_leave_a_call_unresolved() -> anyhow::Result<()> {
+        let deadline = CellDispatchError::Runtime(RuntimeError::DeadlineExceeded);
+        let same_message = sql::Error::from_message(deadline.to_string());
+        let host_failure = sql::Error::from_error(anyhow::Error::new(Arc::new(deadline)));
         let answer = anyhow::anyhow!("SQL_ERROR: no such table: missing");
         for (error, expected) in [
             (lost_reply()?, true),
+            (host_failure, true),
+            (same_message, false),
             (sql::Error::from_error(answer), false),
         ] {
             anyhow::ensure!(unresolved(&error) == expected, "{error}");
