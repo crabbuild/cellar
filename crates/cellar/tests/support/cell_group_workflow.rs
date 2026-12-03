@@ -499,6 +499,12 @@ pub async fn schedules(real: bool, external: bool) -> Result<()> {
 }
 
 pub async fn status_progress(real: bool) -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     for extents in [false, true] {
         Box::pin(case(real, false, extents, Scenario::Status))
             .await
@@ -742,7 +748,9 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     }
                 })
                 .await?;
-                state(&cluster, "stream", "waiting").await?;
+                state(&cluster, "stream", "waiting")
+                    .await
+                    .context("observe the first stream checkpoint sequence")?;
                 let before = stream_version(&cluster, group, 96).await?;
                 ensure!(
                     call(&cluster, "read-stream", "stream").await? == json!(2 * 1024 * 1024 + 17)
@@ -756,14 +764,18 @@ async fn case(real: bool, external: bool, extents: bool, scenario: Scenario) -> 
                     call(&cluster, "event", "stream").await?;
                     state(&cluster, "stream", "complete").await?;
                     call(&cluster, "select-stream-wait", "stream").await?;
-                    state(&cluster, "stream", "waiting").await?;
+                    state(&cluster, "stream", "waiting")
+                        .await
+                        .context("observe the selected restart preserving the stream")?;
                     ensure!(signals.stream_runs.load(Ordering::SeqCst) == 1);
                     ensure!(
                         call(&cluster, "read-stream", "stream").await?
                             == json!(2 * 1024 * 1024 + 17)
                     );
                     call(&cluster, "restart", "stream").await?;
-                    state(&cluster, "stream", "waiting").await?;
+                    state(&cluster, "stream", "waiting")
+                        .await
+                        .context("observe the full restart rebuilding the stream")?;
                     ensure!(signals.stream_runs.load(Ordering::SeqCst) == 2);
                     ensure!(
                         call(&cluster, "read-stream", "stream").await?
