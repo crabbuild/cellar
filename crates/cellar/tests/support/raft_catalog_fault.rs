@@ -103,6 +103,16 @@ tokio::task_local! {
     static DENIED_ARCHIVE_CREATION: (&'static str, std::cell::Cell<bool>);
     static DIRECTORY_CONFIRMATION: std::cell::Cell<DirectoryConfirmation>;
     static GROUP_BIRTH_CONFIRMATION: std::cell::Cell<DirectoryConfirmation>;
+    static FLEET_PAGE_WRITES: std::sync::Arc<tokio::sync::Barrier>;
+}
+
+/// Hold this commit's immutable fleet pages until the test observes the root.
+#[allow(dead_code)]
+pub async fn gate_fleet_pages<T>(
+    gate: std::sync::Arc<tokio::sync::Barrier>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    FLEET_PAGE_WRITES.scope(gate, work).await
 }
 
 /// Lose this caller's confirmation after a real group birth-decision create.
@@ -576,6 +586,11 @@ impl ObjectStore for Store {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if path.as_ref().contains("/fleet/objects/") {
+            if let Ok(gate) = FLEET_PAGE_WRITES.try_with(Clone::clone) {
+                gate.wait().await;
+            }
+        }
         if path.as_ref().contains("/cell-group-archives/")
             && self.group_archive_puts_hang.load(Ordering::Acquire)
         {

@@ -766,6 +766,16 @@ and target process loss. Managed RustFS enrollment and activation also need a
 clean baseline. Capture catalog, lease and publication progress using the
 same profile and deadlines as the family fault drills.
 
+A loopback HTTP timing probe at `6e093ca88` captured the EventStream startup
+deadline during an outstanding RustFS PUT. Most catalog reads returned in
+under a millisecond. One completed write took 1.5 s, and several others took
+hundreds of milliseconds. The Workflow repeat progressed past startup and
+later hit its public status deadline while waiting for the stream step.
+Fleet catalog commits now prepare immutable journal and table pages
+concurrently after recording the exact request. Both paths and the existing
+authority check precede the single root CAS. Run the held-page regression
+and repeat both RustFS startup paths within their original deadlines.
+
 1. Reproduce Queue delivery with the production callback budget (cases 4, 24,
    28 and 30). The constrained `retry` pilot at `b16ef646a` reached the broker's
    ordinary DLQ transfer and recorded a definite `Routing(InvalidRequest)`
