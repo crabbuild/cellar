@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! CG-15 transition history qualification on the managed RF3 fixture.
+//! CG-15 transition history and owned process-kill qualification.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+// Other native targets select the shared transition fixture entry points.
+#[allow(dead_code)]
 #[path = "support/cell_group_transition_context.rs"]
 mod bootstrap;
 #[path = "support/cell_group_managed_fixture.rs"]
@@ -31,7 +33,7 @@ pub use source_fixture::rustfs;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_split_history_rejects_cross_cell_loss() -> Result<()> {
     for rooted in [false, true] {
-        Box::pin(bootstrap::transition::restart::qualify_corrupt_history(
+        Box::pin(bootstrap::transition::restart::qualify(
             rooted,
             Arc::new(fault::Store::default()),
         ))

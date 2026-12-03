@@ -19,24 +19,13 @@ struct Schedule {
 }
 
 pub(crate) async fn qualify(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
-    verify_schedule(rooted, store, false).await
-}
-
-pub(crate) async fn qualify_corrupt_history(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
-    verify_schedule(rooted, store, true).await
-}
-
-async fn verify_schedule(rooted: bool, store: Arc<fault::Store>, corrupt: bool) -> Result<()> {
     SCHEDULE
         .scope(RefCell::new(Schedule::default()), async {
             Box::pin(run_plan(rooted, store, Decision::Authorize)).await?;
             SCHEDULE.with(|state| {
                 let state = state.borrow();
                 history::verify(&state.observed)?;
-                if corrupt {
-                    history::refuse_corruption(&state.observed)?;
-                }
-                Ok(())
+                history::refuse_corruption(&state.observed)
             })
         })
         .await
