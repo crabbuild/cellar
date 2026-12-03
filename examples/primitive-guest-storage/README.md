@@ -65,8 +65,31 @@ commit and the archive hash. The final report verifier checks the archive's
 runtime files against the verified inputs for that commit and requires a
 separate voter executable for the Node storage case.
 
-The [primitive runner](../../tools/multi-raft/README.md) still needs a language
-voter that loads the staged Node package, V8 and CPython staging, and the Docker
-fault driver that loses a response to the original committed invocation. These
-development fixtures exercise application operation-ID replay after a leadership
-transfer in one process.
+### Packaged Node voter
+
+The [Node voter example](node_voter.rs) serves one unmanaged `StorageProbe`
+namespace. It uses the ordinary native daemon and Raft startup APIs. The same
+[initializer](schema.sql) is compiled into this voter and the development
+fixture. Set `CELLAR_NODE_INVENTORY` when building to a [Node runtime inventory](../../crates/cellar-javascript/README.md)
+for the absolute runtime prefix on the voter. Its executable must be Node 24 or
+later, and its entry must be the extracted archive's `app.mjs`. Include the
+other extracted runtime files under the same prefix. The voter checks the
+compiled file inventory before importing the module.
+
+```sh
+CELLAR_NODE_INVENTORY=/absolute/node-inventory.json \
+  cargo build --locked --config build.incremental=true -p cellar-javascript \
+  --features node --example cellar-primitive-node-storage
+```
+
+Set `CELLAR_PRIMITIVE_COVERAGE` to the same unmanaged per-voter configuration
+used by the [primitive lab](../primitive-coverage/README.md). Run the voter's
+`provision` mode once with an absolute private directory, then start each voter
+with its persistent data directory and public and internal listeners. All three
+voters use the same compiled inventory and a fresh, isolated catalog.
+
+The [primitive runner](../../tools/multi-raft/README.md) still needs to build and
+mount that runtime closure from the staged archive, verify the running voter
+and package, and drive the two-group Docker fault scenario. V8 and CPython
+staging also remain pending. The development fixtures exercise application
+operation-ID replay after a leadership transfer in one process.

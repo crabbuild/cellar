@@ -63,6 +63,8 @@ cellar-axum = { path = "crates/cellar-axum", version = "=0.1.1" }
 cellar-logic = { path = "crates/cellar-logic", version = "=0.1.1" }
 cellar-ltx = { path = "crates/cellar-ltx", version = "=0.1.1" }
 cellar-native = { path = "crates/cellar-native", version = "=0.1.1" }
+# Shared test-only voter configuration; the native package remains engine-free.
+cellar-primitive-coverage = { path = "examples/primitive-coverage" }
 cellar-python = { path = "crates/cellar-python", version = "=0.1.1" }
 cellar-guest = { path = "crates/cellar-guest", version = "=0.1.1" }
 cellar-container = { path = "crates/cellar-container", version = "=0.1.1" }

@@ -12,7 +12,8 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub const INITIALIZER: &str = "CREATE TABLE updates (id TEXT PRIMARY KEY, delta INTEGER NOT NULL);";
+pub const INITIALIZER: &str =
+    include_str!("../../../../examples/primitive-guest-storage/schema.sql");
 
 async fn expect(request: RequestBuilder, status: StatusCode, expected: Value) -> Result<()> {
     let response = request.send().await?;

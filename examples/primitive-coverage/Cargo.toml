@@ -9,6 +9,9 @@ license = "Apache-2.0"
 publish = false
 description = "Representative CG-17 voter application for the primitive coverage runner"
 
+[lib]
+path = "lib.rs"
+
 [[bin]]
 name = "cellar-primitive-coverage"
 path = "main.rs"
