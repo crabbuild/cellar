@@ -1150,11 +1150,17 @@ async fn run(
                 break result;
             };
             uncertain |= error.ambiguous;
-            let retry = group_client::retry_command(error)
+            // An entered callback can refuse its capability while its exact
+            // outcome still requires retirement. Return that refusal to the
+            // caller and leave the source intent pinned for recovery.
+            let retry = !matches!(
+                error.cause.refusal(),
+                Some(CommandFailure::UnsupportedCapability)
+            ) && (group_client::retry_command(error)
                 || matches!(
                     error.cause.as_ref(),
                     CellDispatchError::Runtime(RuntimeError::Overloaded)
-                );
+                ));
             if !retry || released || signal.is_some_and(|signal| signal.aborted()) {
                 break result;
             }

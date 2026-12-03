@@ -333,7 +333,14 @@ with `GroupQuarantined`. The second source checkpoint persisted binding phase
 refused to project the image. The writer and apply summary now share a phase
 bound. Replaying the summary query against the retained voter images confirms
 that the corrected projection keeps the original pending count and wake time.
-The public native RF3 rerun remains due.
+The rebuilt ordinary named-binding RF3 case passed both image modes and
+durability minima. Its companion unused-sequence case hit the parent's
+original deadline before the test could enter recovery. Retained images
+showed the second source checkpoint, the target seal and source recovery
+confirmation. The parent remained unfinished. The binding task now returns
+an explicit capability refusal without retrying business entry. It retains
+any ambiguity and leaves the original intent for recovery. The revised
+unused-sequence case requires one refusing callback and still needs its rerun.
 
 ### Language adapter bindings and services checkpoint
 
