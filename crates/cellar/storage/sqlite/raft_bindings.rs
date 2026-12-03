@@ -4,9 +4,13 @@
 
 use super::*;
 use crate::application::cell_bindings::{Intent, Route, Source};
-use crate::application::consensus::{CellHistory, ClientId, CommandId};
+use crate::application::consensus::{CellHistory, ClientId, CommandFailure, CommandId};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+#[path = "raft_bindings_tests.rs"]
+mod tests;
 
 pub(crate) fn install(connection: &Connection) -> Result<()> {
     as_framework_sql(|| {
@@ -99,12 +103,14 @@ pub(crate) fn prepare<T>(
         }
         let (lane, sequence) = available.ok_or(crate::application::consensus::CommandFailure::Overloaded)?;
         let mut intent = Intent::prepare(source, route, input, ordinal, lane, sequence)?;
-        let target_sequence = reserve_sequence(connection, &intent, &intent.candidate)?;
-        intent.child = CommandId::new(intent.child.client, target_sequence)?;
-        connection.execute(
+        let destination = DestinationSequence::tentative(connection, epoch, lane, &intent.candidate)?;
+        intent.child = CommandId::new(intent.child.client, destination.next)?;
+        destination.advance(connection)?;
+        let claimed = connection.execute(
             "INSERT INTO __sys_raft_binding_lanes VALUES(?1,?2,?3,1) ON CONFLICT(epoch,lane) DO UPDATE SET sequence=excluded.sequence,busy=1 WHERE busy=0",
             rusqlite::params![epoch.as_slice(), lane, sequence.to_be_bytes().as_slice()],
         )?;
+        ensure!(claimed == 1, CommandFailure::CommandConflict);
         let body = wire(&intent)?;
             connection.execute(
                 "INSERT INTO __sys_raft_binding_intents(parent_client,parent_sequence,ordinal,format,fingerprint,body,args,phase,selected,result_digest,next_at) VALUES(?1,?2,?3,1,?4,?5,?6,0,NULL,NULL,?7)",
@@ -137,14 +143,18 @@ pub(crate) fn select(intent: &mut Intent, history: &CellHistory) -> Result<()> {
     let result = command::with(|connection| as_framework_sql(|| {
         control(connection, "SAVEPOINT __sys_raft_binding_select")?;
         let result = (|| {
-            let sequence = reserve_sequence(connection, intent, history)?;
-            intent.child = CommandId::new(intent.child.client, sequence)?;
+            let destination = DestinationSequence::tentative(connection, intent.epoch, intent.lane, history)?;
+            intent.child = CommandId::new(intent.child.client, destination.next)?;
+            destination.advance(connection)?;
             let changed = connection.execute(
-                "UPDATE __sys_raft_binding_intents SET selected=?5,phase=2,body=?6 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=0",
+                "UPDATE __sys_raft_binding_intents SET selected=?5,phase=2,body=?6
+                 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND format=1 AND phase=0
+                 AND EXISTS (SELECT 1 FROM __sys_raft_binding_lanes WHERE epoch=?7 AND lane=?8 AND sequence=?9 AND busy=1)",
                 rusqlite::params![intent.parent.client.bytes().as_slice(), intent.parent.sequence().to_be_bytes().as_slice(),
-                    intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice(), wire(intent)?],
+                    intent.ordinal.to_be_bytes().as_slice(), intent.fingerprint.as_slice(), history.incarnation.bytes().as_slice(),
+                    wire(intent)?, intent.epoch.as_slice(), intent.lane, intent.serial.to_be_bytes().as_slice()],
             )?;
-            ensure!(changed == 1, "cell binding selection is stale");
+            ensure!(changed == 1, CommandFailure::CommandConflict);
             // The original candidate never received a business command. Its
             // provisional counter must not accumulate one row per failed creator.
             if intent.enroll && intent.candidate != *history && prior.sequence() == 1 {
@@ -323,38 +333,89 @@ fn control(connection: &Connection, statement: &'static str) -> rusqlite::Result
 
 const MAX_DESTINATION_LANES: u64 = 65_536;
 
-fn reserve_sequence(
-    connection: &Connection,
-    intent: &Intent,
-    history: &CellHistory,
-) -> Result<u64> {
-    let prior: Option<Vec<u8>> = connection.query_row(
-        "SELECT sequence FROM __sys_raft_binding_sequences WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6",
-        rusqlite::params![intent.epoch.as_slice(), intent.lane, history.cluster.bytes().as_slice(), history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice()],
-        |row| row.get(0),
-    ).optional()?;
-    let sequence = match prior {
-        Some(bytes) => u64::from_be_bytes(bytes.as_slice().try_into()?)
-            .checked_add(1)
-            .ok_or(crate::application::consensus::CommandFailure::Overloaded)?,
-        None => {
+struct DestinationSequence<'a> {
+    epoch: [u8; 16],
+    lane: u64,
+    history: &'a CellHistory,
+    previous: Option<[u8; 8]>,
+    next: u64,
+}
+
+impl<'a> DestinationSequence<'a> {
+    /// Identify the next destination sequence without publishing it.
+    fn tentative(
+        connection: &Connection,
+        epoch: [u8; 16],
+        lane: u64,
+        history: &'a CellHistory,
+    ) -> Result<Self> {
+        let previous: Option<Vec<u8>> = connection.query_row(
+            "SELECT sequence FROM __sys_raft_binding_sequences
+             WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6",
+            rusqlite::params![epoch.as_slice(), lane, history.cluster.bytes().as_slice(),
+                history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice()],
+            |row| row.get(0),
+        ).optional()?;
+        let previous: Option<[u8; 8]> = previous
+            .map(|bytes| bytes.try_into().map_err(|_| CommandFailure::CorruptState))
+            .transpose()?;
+        let next = match previous {
+            Some(bytes) => {
+                let prior = u64::from_be_bytes(bytes);
+                ensure!(prior != 0, CommandFailure::CorruptState);
+                prior.checked_add(1).ok_or(CommandFailure::Overloaded)?
+            }
+            None => 1,
+        };
+        Ok(Self {
+            epoch,
+            lane,
+            history,
+            previous,
+            next,
+        })
+    }
+
+    /// Publish the exact successor in the same source write transaction as
+    /// its owning intent. A stale selection cannot consume or regress a floor.
+    fn advance(self, connection: &Connection) -> Result<()> {
+        ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+        let history = self.history;
+        let epoch = self.epoch;
+        let lane = self.lane;
+        let next = self.next.to_be_bytes();
+        let changed = if let Some(previous) = self.previous {
+            connection.execute(
+                "UPDATE __sys_raft_binding_sequences SET sequence=?7
+                 WHERE epoch=?1 AND lane=?2 AND cluster=?3 AND namespace=?4 AND cell=?5 AND incarnation=?6 AND sequence=?8",
+                rusqlite::params![epoch.as_slice(), lane, history.cluster.bytes().as_slice(),
+                    history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice(),
+                    next.as_slice(), previous.as_slice()],
+            )?
+        } else {
             let count: u64 = connection.query_row(
                 "SELECT COUNT(*) FROM __sys_raft_binding_sequences",
                 [],
                 |row| row.get(0),
             )?;
-            ensure!(
-                count < MAX_DESTINATION_LANES,
-                crate::application::consensus::CommandFailure::Overloaded
-            );
-            1
-        }
-    };
-    connection.execute(
-        "INSERT INTO __sys_raft_binding_sequences VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(epoch,lane,cluster,namespace,cell,incarnation) DO UPDATE SET sequence=excluded.sequence",
-        rusqlite::params![intent.epoch.as_slice(), intent.lane, history.cluster.bytes().as_slice(), history.namespace.bytes().as_slice(), history.cell.as_str(), history.incarnation.bytes().as_slice(), sequence.to_be_bytes().as_slice()],
-    )?;
-    Ok(sequence)
+            ensure!(count < MAX_DESTINATION_LANES, CommandFailure::Overloaded);
+            connection.execute(
+                "INSERT INTO __sys_raft_binding_sequences VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(epoch,lane,cluster,namespace,cell,incarnation) DO NOTHING",
+                rusqlite::params![
+                    epoch.as_slice(),
+                    lane,
+                    history.cluster.bytes().as_slice(),
+                    history.namespace.bytes().as_slice(),
+                    history.cell.as_str(),
+                    history.incarnation.bytes().as_slice(),
+                    next.as_slice()
+                ],
+            )?
+        };
+        ensure!(changed == 1, CommandFailure::CommandConflict);
+        Ok(())
+    }
 }
 
 fn wire(intent: &Intent) -> Result<Vec<u8>> {
