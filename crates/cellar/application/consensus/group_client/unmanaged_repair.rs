@@ -1,12 +1,12 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Whole-group static learner admission and abort, backed by a quorum read.
+//! Whole-group static replacement backed by durable apply and a quorum read.
 use super::membership::{CellGroupControlError, Change as MembershipChange};
 use super::*;
 use crate::raft::{
     catalog::CatalogError,
     completion::RuntimeError,
-    member_state::{RepairPhase, RepairPlan},
+    member_state::{RepairPhase, RepairPlan, RepairStep},
     transport::RaftTransport,
 };
 use cellar_logic::{
@@ -38,9 +38,10 @@ pub(super) enum Change {
         standby_engine: EngineInstanceId,
         standby_revision: u64,
     },
-    Abort {
+    Advance {
         plan: RepairPlan,
         started_at: LogIndex,
+        step: RepairStep,
     },
 }
 
@@ -53,33 +54,51 @@ impl Change {
         if !observed.root().is_active() || observed.membership().fleet_status().is_some() {
             return Err(RuntimeError::Invalid("unmanaged replacement source".into()));
         }
-        let (plan, wanted) = match self {
+        let (plan, started_at, wanted) = match self {
             Self::Start { plan, route, .. } => {
                 if route.as_ref() != observed.root().route() {
                     return Err(RuntimeError::StaleCompletion);
                 }
-                (plan, RepairPhase::Seeding)
+                (plan, None, RepairPhase::Seeding)
             }
-            Self::Abort { plan, .. } => (plan, RepairPhase::Aborted),
+            Self::Advance {
+                plan,
+                started_at,
+                step,
+            } => {
+                let wanted = match step {
+                    RepairStep::AbortLearner => RepairPhase::Aborted,
+                    RepairStep::PromoteAndRemove => RepairPhase::Joint,
+                    RepairStep::FinishJoint => RepairPhase::Complete,
+                };
+                (plan, Some(*started_at), wanted)
+            }
         };
-        let Some(repair) = observed.membership().repair_status()? else {
-            return Ok(false);
+        let Some(repair) = observed
+            .membership()
+            .repair_status()?
+            .filter(|repair| repair.plan.id == plan.id)
+        else {
+            return if started_at.is_none() {
+                Ok(false)
+            } else {
+                Err(RuntimeError::StaleCompletion)
+            };
         };
-        if repair.plan.id != plan.id {
-            return Ok(false);
-        }
-        if repair.plan != *plan
-            || matches!(self, Self::Abort { started_at, .. } if *started_at != repair.started_at)
-        {
+        if repair.plan != *plan || started_at.is_some_and(|at| at != repair.started_at) {
             return Err(RuntimeError::StaleCompletion);
         }
-        if repair.phase != wanted {
-            if wanted == RepairPhase::Aborted && repair.phase == RepairPhase::Seeding {
-                return Ok(false);
-            }
-            return Err(RuntimeError::StaleCompletion);
+        if repair.phase == wanted {
+            return Ok(admitted.is_none_or(|position| position.index == repair.changed_at));
         }
-        Ok(admitted.is_none_or(|position| position.index == repair.changed_at))
+        match (repair.phase, wanted) {
+            (RepairPhase::Seeding, RepairPhase::Aborted | RepairPhase::Joint)
+            | (RepairPhase::Joint, RepairPhase::Complete) => Ok(false),
+            // A fresh observation of the same completed repair also reconciles
+            // a lost promotion reply. A new proposal still proves its index.
+            (RepairPhase::Complete, RepairPhase::Joint) => Ok(admitted.is_none()),
+            _ => Err(RuntimeError::StaleCompletion),
+        }
     }
 
     pub(super) fn prepare(
@@ -122,15 +141,23 @@ impl Change {
                     deadline,
                 )?
             }
-            Self::Abort { plan, started_at } => {
-                if observed.membership().revision() != *started_at {
-                    return Err(RuntimeError::StaleCompletion);
-                }
-                CellGroupMembershipChange::unmanaged_repair_abort(
+            Self::Advance {
+                plan,
+                started_at,
+                step,
+            } => {
+                let standby = if *step == RepairStep::PromoteAndRemove {
+                    Some(transport.unmanaged_learner_endpoint(observed, &plan.replacement)?)
+                } else {
+                    None
+                };
+                CellGroupMembershipChange::unmanaged_repair_step(
                     observed,
                     plan,
                     *started_at,
+                    *step,
                     transport.clone(),
+                    standby,
                     deadline,
                 )?
             }
@@ -259,7 +286,55 @@ impl RaftGroupHandle {
         timeout: Duration,
     ) -> impl Future<Output = Result<CellGroupQuorumMembership, CellGroupControlError>> + Send + 'static
     {
-        self.unmanaged_repair_change(Change::Abort { plan, started_at }, timeout)
+        self.unmanaged_repair_change(
+            Change::Advance {
+                plan,
+                started_at,
+                step: RepairStep::AbortLearner,
+            },
+            timeout,
+        )
+    }
+
+    /// Enter joint consensus for the exact admitted repair. `started_at` is
+    /// the durable learner admission revision. The owner checks the current
+    /// learner's physical binding and requires live Raft progress through the
+    /// current committed index. A fresh quorum proves the resulting phase.
+    pub fn promote_unmanaged_repair(
+        &self,
+        plan: RepairPlan,
+        started_at: LogIndex,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<CellGroupQuorumMembership, CellGroupControlError>> + Send + 'static
+    {
+        self.unmanaged_repair_change(
+            Change::Advance {
+                plan,
+                started_at,
+                step: RepairStep::PromoteAndRemove,
+            },
+            timeout,
+        )
+    }
+
+    /// Finish the exact joint repair and observe its durable stable roster. If
+    /// finish removes the local leader before it can return a quorum proof,
+    /// retry the same plan and learner admission revision on a surviving voter.
+    pub fn finish_unmanaged_repair(
+        &self,
+        plan: RepairPlan,
+        started_at: LogIndex,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<CellGroupQuorumMembership, CellGroupControlError>> + Send + 'static
+    {
+        self.unmanaged_repair_change(
+            Change::Advance {
+                plan,
+                started_at,
+                step: RepairStep::FinishJoint,
+            },
+            timeout,
+        )
     }
 
     fn unmanaged_repair_change(

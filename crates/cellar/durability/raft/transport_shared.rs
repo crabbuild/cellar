@@ -113,6 +113,7 @@ pub(crate) struct UnmanagedStandby {
     pub(crate) revision: u64,
     route: Weak<PhysicalRoute>,
     local_engine: EngineInstanceId,
+    pub(crate) learner: Option<MemberId>,
 }
 
 fn unmanaged_replacement_view<'a>(
@@ -121,10 +122,14 @@ fn unmanaged_replacement_view<'a>(
     engine: EngineInstanceId,
     node: NodeId,
     disk: DiskLineage,
+    learner: Option<MemberId>,
 ) -> Result<&'a NodeView, RuntimeError> {
-    if route
+    let mut existing = route
         .peers
         .iter()
+        .filter(|peer| Some(peer.replica.member) != learner);
+    if existing
+        .clone()
         .any(|peer| peer.replica.node == node || peer.replica.disk == disk)
     {
         return Err(RuntimeError::Invalid(
@@ -143,9 +148,18 @@ fn unmanaged_replacement_view<'a>(
             "unmanaged replacement standby identity".into(),
         ));
     }
-    if route
-        .peers
-        .iter()
+    if let Some(member) = learner {
+        if route
+            .peers
+            .iter()
+            .find(|peer| peer.replica.member == member)
+            .is_none_or(|peer| !standby.peer().same_host(peer))
+        {
+            return Err(RuntimeError::StaleCompletion);
+        }
+    }
+    if existing
+        .clone()
         .any(|peer| peer.replica.process == standby.peer().process)
     {
         return Err(RuntimeError::Invalid(
@@ -153,7 +167,7 @@ fn unmanaged_replacement_view<'a>(
         ));
     }
     if standby.storage_instance() == engine
-        || route.peers.iter().any(|peer| {
+        || existing.any(|peer| {
             registry
                 .node_views
                 .get(&peer.replica.node)
@@ -175,6 +189,38 @@ impl RaftTransport {
         &self,
         observed: &CellGroupQuorumMembership,
         replacement: &JoiningMember,
+    ) -> Result<(Arc<PhysicalRoute>, UnmanagedStandby), RuntimeError> {
+        self.unmanaged_endpoints(observed, replacement, None)
+    }
+
+    /// Match the already committed nonvoting learner to the currently accepted
+    /// physical standby before taking the process-local promotion fence.
+    pub(crate) fn unmanaged_learner_endpoint(
+        &self,
+        observed: &CellGroupQuorumMembership,
+        replacement: &JoiningMember,
+    ) -> Result<UnmanagedStandby, RuntimeError> {
+        if !observed
+            .configuration()
+            .learners
+            .contains(&replacement.member.get())
+            || observed
+                .membership()
+                .joined(replacement.member)?
+                .is_none_or(|(binding, _)| binding != *replacement)
+        {
+            return Err(RuntimeError::StaleCompletion);
+        }
+        let (_, standby) =
+            self.unmanaged_endpoints(observed, replacement, Some(replacement.member))?;
+        Ok(standby)
+    }
+
+    fn unmanaged_endpoints(
+        &self,
+        observed: &CellGroupQuorumMembership,
+        replacement: &JoiningMember,
+        learner: Option<MemberId>,
     ) -> Result<(Arc<PhysicalRoute>, UnmanagedStandby), RuntimeError> {
         self.with_unmanaged_repair(None, |registry| {
             let route = registry
@@ -202,6 +248,7 @@ impl RaftTransport {
                 local_engine,
                 replacement.node,
                 replacement.disk,
+                learner,
             )?;
             Ok((
                 route.clone(),
@@ -217,6 +264,7 @@ impl RaftTransport {
                     // A queued change must not retain a superseded peer roster.
                     route: Arc::downgrade(route),
                     local_engine,
+                    learner,
                 },
             ))
         })
@@ -257,6 +305,7 @@ impl RaftTransport {
                 expected.local_engine,
                 expected.identity.node,
                 expected.identity.disk,
+                expected.learner,
             )?;
             if standby.peer().process != expected.identity.process
                 || standby.storage_instance() != expected.engine

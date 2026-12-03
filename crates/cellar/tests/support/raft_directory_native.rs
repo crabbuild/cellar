@@ -206,7 +206,7 @@ impl Cluster {
             managed.enroll(&cluster.peers).await?;
         }
         for (index, bound) in bound.into_iter().enumerate() {
-            cluster.start_service(index, bound, false).await?;
+            cluster.start_service(index, bound, false, None).await?;
         }
         if let Some(managed) = &cluster.managed {
             Box::pin(managed.attach(&cluster)).await?;
@@ -232,6 +232,7 @@ impl Cluster {
         index: usize,
         listeners: NodeRaftListeners,
         resume: bool,
+        retained_learner: Option<GroupHistory>,
     ) -> Result<()> {
         let node = self.nodes[index].as_ref().context("missing node")?;
         let peer = &self.peers[index];
@@ -277,7 +278,7 @@ impl Cluster {
                 })
             })
             .collect::<Result<_>>()?;
-        let groups = if index < VOTERS && (managed.is_none() || resume) {
+        let mut groups = if index < VOTERS && (managed.is_none() || resume) {
             self.births
                 .iter()
                 .map(|birth| RaftGroupAssignment {
@@ -288,6 +289,13 @@ impl Cluster {
         } else {
             vec![]
         };
+        if let Some(history) = retained_learner {
+            ensure!(resume && index >= VOTERS && managed.is_none());
+            groups.push(RaftGroupAssignment {
+                history,
+                placement: RaftGroupPlacement::Replica,
+            });
+        }
         let mut log = ReplicaLogOptions::new(
             node.info().data_dir.join("raft"),
             peer.node,
@@ -531,6 +539,14 @@ impl Cluster {
     }
 
     async fn restart(&mut self, index: usize) -> Result<()> {
+        self.restart_with_assignment(index, None).await
+    }
+
+    async fn restart_with_assignment(
+        &mut self,
+        index: usize,
+        retained_learner: Option<GroupHistory>,
+    ) -> Result<()> {
         let bound = listeners().await?;
         self.stop_node(index).await?;
         let peer = &mut self.peers[index];
@@ -546,7 +562,8 @@ impl Cluster {
             )
             .await?,
         );
-        self.start_service(index, bound, true).await
+        self.start_service(index, bound, true, retained_learner)
+            .await
     }
 
     async fn close(mut self) -> Result<()> {
@@ -855,6 +872,266 @@ async fn native_unmanaged_replacement_seeds_and_catches_up_the_exact_learner() -
         ensure!(replayed.membership().repair_status()? == Some(proof));
         ensure!(receipt.result == 7i64.to_be_bytes());
         ensure!(cluster.read(1, 0, &after_seed).await?.result == 12i64.to_be_bytes());
+        Ok(())
+    }
+    .await;
+    result.and(cluster.close().await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() -> Result<()> {
+    let mut cluster = Cluster::open_with_standby(false, true).await?;
+    let result = async {
+        let before_seed = cluster.write(0, 1, 7).await?;
+        let leader = cluster.leader(0).await?;
+        let obsolete = MemberId::new(((leader + 1) % VOTERS + 1) as u64)?;
+        let history = cluster.births[0].history;
+        let group = cluster.service(leader)?.group(history)?;
+        let before = group.quorum_membership(TIMEOUT).await?;
+        let peer = &cluster.peers[VOTERS];
+        let plan = RepairPlan {
+            id: ProposalId::new([101; 16])?,
+            policy_revision: 1,
+            expected_revision: before.membership().revision(),
+            obsolete,
+            replacement: JoiningMember {
+                member: MemberId::new(4)?,
+                node: peer.node,
+                disk: peer.disk,
+            },
+        };
+        drop(before);
+        let deadline = Instant::now() + TIMEOUT;
+        let preflight = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                remaining.as_millis() > 0,
+                "standby directory view was not observed"
+            );
+            match group
+                .preflight_unmanaged_replacement(plan.clone(), remaining)
+                .await
+            {
+                Err(RuntimeError::NotReady) => tokio::time::sleep(Duration::from_millis(10)).await,
+                result => break result?,
+            }
+        };
+        let admitted = group
+            .begin_unmanaged_repair(preflight.clone(), TIMEOUT)
+            .await?;
+        let receipt = admitted
+            .membership()
+            .repair_status()?
+            .context("learner admission")?;
+        ensure!(receipt.plan == plan && receipt.phase == RepairPhase::Seeding);
+        let started_at = receipt.started_at;
+        drop(admitted);
+        ensure!(matches!(
+            group
+                .finish_unmanaged_repair(plan.clone(), started_at, TIMEOUT)
+                .await,
+            Err(CellGroupControlError::Refused(
+                RuntimeError::StaleCompletion
+            ))
+        ));
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                remaining.as_millis() > 0,
+                "learner advice never reached the leader"
+            );
+            match group
+                .promote_unmanaged_repair(plan.clone(), started_at, remaining)
+                .await
+            {
+                Err(CellGroupControlError::Unconfirmed(RuntimeError::NotReady)) => break,
+                Err(CellGroupControlError::Refused(
+                    RuntimeError::NotReady | RuntimeError::StaleCompletion,
+                )) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                outcome => anyhow::bail!(
+                    "promotion without installed seed returned {}",
+                    outcome
+                        .err()
+                        .map_or_else(|| "success".into(), |error| error.to_string())
+                ),
+            }
+        }
+        let replication = group.replication_status(TIMEOUT).await?;
+        ensure!(replication.membership_revision == started_at);
+        ensure!(replication.members.iter().any(|member| {
+            member.member == plan.replacement.member && !member.voter && member.matched < started_at
+        }));
+        let activation = LearnerActivation {
+            member: plan.replacement.member,
+            source: MemberId::new(leader as u64 + 1)?,
+            source_node: cluster.peers[leader].node,
+            from_s3: false,
+            timeout: TIMEOUT,
+        };
+        activate_static_learner(
+            cluster.service(VOTERS)?,
+            &preflight,
+            started_at,
+            activation.clone(),
+        )
+        .await?;
+        let after_seed = cluster.write(0, 2, 5).await?;
+        let through = after_seed.witness.position.index;
+        ensure!(before_seed.witness.position.index < started_at && started_at < through);
+        let target = cluster.service(VOTERS)?.group(history)?;
+        let local = target.quorum_membership_after(through, TIMEOUT).await?;
+        ensure!(
+            local.replica().node_identity() == preflight.standby
+                && local.engine() == preflight.standby_engine
+        );
+        ensure!(
+            local.replica().member == plan.replacement.member
+                && local.membership().repair_status()? == Some(receipt)
+        );
+        drop(local);
+
+        let deadline = Instant::now() + TIMEOUT;
+        let joint = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                remaining.as_millis() > 0,
+                "learner did not catch up for promotion"
+            );
+            let progress = group.replication_status(remaining).await?;
+            ensure!(progress.membership_revision == started_at && progress.committed >= through);
+            let matched = progress
+                .members
+                .iter()
+                .find(|member| member.member == plan.replacement.member)
+                .context("learner replication progress")?;
+            ensure!(!matched.voter);
+            if matched.matched < through || !matched.recent_active {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            match group
+                .promote_unmanaged_repair(plan.clone(), started_at, remaining)
+                .await
+            {
+                Err(CellGroupControlError::Unconfirmed(RuntimeError::NotReady)) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                outcome => break outcome?,
+            }
+        };
+        let phase = joint
+            .membership()
+            .repair_status()?
+            .context("joint repair")?;
+        let voters: Vec<_> = (1..=4).filter(|member| *member != obsolete.get()).collect();
+        ensure!(
+            phase.plan == plan && phase.phase == RepairPhase::Joint && phase.changed_at > through
+        );
+        ensure!(joint.configuration().voters == voters);
+        ensure!(joint.configuration().voters_outgoing == vec![1, 2, 3]);
+        ensure!(joint.configuration().learners.is_empty() && !joint.configuration().auto_leave);
+        drop(joint);
+        ensure!(matches!(
+            group
+                .abort_unmanaged_repair(plan.clone(), started_at, TIMEOUT)
+                .await,
+            Err(CellGroupControlError::Refused(
+                RuntimeError::StaleCompletion
+            ))
+        ));
+        let complete = group
+            .finish_unmanaged_repair(plan.clone(), started_at, TIMEOUT)
+            .await?;
+        let proof = complete
+            .membership()
+            .repair_status()?
+            .context("stable repair")?;
+        ensure!(
+            proof.plan == plan
+                && proof.phase == RepairPhase::Complete
+                && proof.changed_at > phase.changed_at
+        );
+        ensure!(
+            complete.configuration().voters == voters
+                && complete.configuration().voters_outgoing.is_empty()
+        );
+        ensure!(complete.configuration().learners.is_empty());
+        drop(complete);
+        let replay = group
+            .finish_unmanaged_repair(plan.clone(), started_at, TIMEOUT)
+            .await?;
+        ensure!(replay.membership().repair_status()? == Some(proof.clone()));
+        drop(replay);
+        let removed = cluster
+            .service((obsolete.get() - 1) as usize)?
+            .group(history)?;
+        ensure!(matches!(
+            removed
+                .quorum_membership_after(proof.changed_at, Duration::from_millis(600))
+                .await,
+            Err(RuntimeError::DeadlineExceeded
+                | RuntimeError::NotReady
+                | RuntimeError::NotFound
+                | RuntimeError::NotLeader)
+        ));
+        let settled = target
+            .quorum_membership_after(proof.changed_at, TIMEOUT)
+            .await?;
+        ensure!(settled.membership().repair_status()? == Some(proof.clone()));
+        drop(settled);
+
+        // Explicit static assignment resumes the promoted member's permanent
+        // engine claim with a new process and newly bound listeners.
+        cluster
+            .restart_with_assignment(VOTERS, Some(history))
+            .await?;
+        ensure!(matches!(
+            cluster
+                .service(VOTERS)?
+                .activate_unmanaged_learner_group(preflight.clone(), started_at, activation)
+                .await,
+            Err(CellGroupStartupError::Refused(
+                CellGroupControllerError::Invalid("unmanaged learner owner")
+            ))
+        ));
+        let target = cluster.service(VOTERS)?.group(history)?;
+        let resumed = target
+            .quorum_membership_after(proof.changed_at, TIMEOUT)
+            .await?;
+        ensure!(resumed.replica().member == plan.replacement.member);
+        ensure!(
+            resumed.replica().node == preflight.standby.node
+                && resumed.replica().disk == preflight.standby.disk
+        );
+        ensure!(
+            resumed.replica().process != preflight.standby.process
+                && resumed.engine() == preflight.standby_engine
+        );
+        ensure!(resumed.membership().repair_status()? == Some(proof));
+        ensure!(
+            resumed.configuration().voters == voters
+                && resumed.configuration().voters_outgoing.is_empty()
+        );
+        let expected = resumed.replica().node_identity();
+        drop(resumed);
+        let cell = cluster.cell(VOTERS, 0)?;
+        let value = cell
+            .query(
+                ProposalId::new([102; 16])?,
+                &cell.contract("Get")?,
+                vec![],
+                QueryOptions {
+                    consistency: QueryConsistency::AtLeast(after_seed.version_token),
+                    routing: QueryRouting::Local,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(value.result == 12i64.to_be_bytes());
+        ensure!(value.served_by == plan.replacement.member && value.served_by_node == expected);
         Ok(())
     }
     .await;

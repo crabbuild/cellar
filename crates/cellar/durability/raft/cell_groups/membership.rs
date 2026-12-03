@@ -224,6 +224,7 @@ impl CellGroupMembershipChange {
         deadline: u64,
     ) -> Result<Self, LogError> {
         if standby.history != observed.replica().scope
+            || standby.learner.is_some()
             || standby.identity.node != plan.replacement.node
             || standby.identity.disk != plan.replacement.disk
         {
@@ -243,17 +244,26 @@ impl CellGroupMembershipChange {
         Ok(change)
     }
 
-    pub(crate) fn unmanaged_repair_abort(
+    pub(crate) fn unmanaged_repair_step(
         observed: &CellGroupQuorumMembership,
         plan: &RepairPlan,
-        expected: LogIndex,
+        started_at: LogIndex,
+        step: RepairStep,
         transport: RaftTransport,
+        standby: Option<UnmanagedStandby>,
         deadline: u64,
     ) -> Result<Self, LogError> {
         let repair = observed.membership().repair_status()?.ok_or_else(invalid)?;
         if repair.plan != *plan
-            || repair.started_at != expected
-            || observed.membership().revision() != expected
+            || repair.started_at != started_at
+            || observed.membership().revision() != repair.changed_at
+            || (step == RepairStep::PromoteAndRemove) != standby.is_some()
+            || standby.as_ref().is_some_and(|standby| {
+                standby.history != observed.replica().scope
+                    || standby.learner != Some(plan.replacement.member)
+                    || standby.identity.node != plan.replacement.node
+                    || standby.identity.disk != plan.replacement.disk
+            })
         {
             return Err(invalid());
         }
@@ -262,11 +272,11 @@ impl CellGroupMembershipChange {
             &mut change,
             observed.configuration(),
             plan.id,
-            RepairStep::AbortLearner,
+            step,
         )?;
         let mut change = Self::wrap(observed.root().route(), change)?;
         change.unmanaged = Some(Box::new(UnmanagedRepairAppend::for_observation(
-            observed, transport, None, deadline,
+            observed, transport, standby, deadline,
         )?));
         Ok(change)
     }
