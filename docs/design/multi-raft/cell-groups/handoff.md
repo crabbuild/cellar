@@ -760,6 +760,12 @@ three dispatcher byte reservations against its namespace limit. The capacity
 fixture keeps two ordinary slots at each admission point. The isolated
 dispatcher checks held both ordinary slots and one complete local proof
 while admitting a complete forwarded proof and target route.
+The in-memory `547c47c83` run reached the target checkpoint and resolved
+the source after retained restart. Its final probe then used the receipt
+slot released by completing the original reservation. All three retained
+target images showed 12 receipts and 3 client identities after that probe.
+The fixture now uses a zero-delta command to fill the released slot and
+requires the following ordinary command to refuse.
 Run the physical fixture on both minima and rerun EventStream Ack with the
 existing deadlines and independent source proofs. The unmanaged replacement
 drill reproduced
@@ -848,6 +854,11 @@ and repeat both RustFS startup paths within their original deadlines.
    expired while another batch was in flight remains available for sweeping.
    The source includes its retention deadline when scheduling maintenance,
    even while a later retry is held by an earlier claim.
+   At `576c567c7`, the managed extent/S3 Queue clock profile passed on SDK,
+   Native HTTP and Axum. The attempt manifest has SHA-256
+   `603984762904701bc308d995eb8e420e6cd050fa123e969c128f124db0c069ca`.
+   The in-memory `547c47c83` public redrive test reached the operator but
+   returned HTTP 503 after `UnsupportedCapability` during target dispatch.
 2. Resolve EventStream's startup and recovery failures (cases 5, 24 and 28).
    At `d6d1b1664`, the standalone Ack drill passed three of four in-memory
    Quorum profiles. Materialized live transfer failed during initial catalog
@@ -906,7 +917,9 @@ and repeat both RustFS startup paths within their original deadlines.
    The exact-boundary native TTL fixture stopped before serving because it
    omitted the node payload bank required by the ordinary KV class. The
    fixture now uses the same payload limits as the other public KV drills.
-   Include cross-voter SQL bookmarks, rollback and history-qualified KV
+   At `547c47c83` startup still refused before a public request. The fixture
+   also needs the other KV drills' 16 KiB input limit to admit the host's
+   8 KiB external-wire descriptor contract. Include cross-voter SQL bookmarks, rollback and history-qualified KV
    revisions. Carry absolute TTL and a rearmed value across clock rollback,
    replacement and retained restart. The managed materialized/Quorum clock
    pilot at `c06bd071b` stopped with all three voters self-fenced on node lease
@@ -989,7 +1002,9 @@ and repeat both RustFS startup paths within their original deadlines.
    under a fresh generation. RF3 retention and restart remain due.
    Restart now keeps selected streams and reclaims discarded chunks in
    bounded alarm turns before re-entering the Workflow. The cursor and byte
-   accounting commit with the deletions. The isolated SQLite checks used
+   accounting commit with the deletions. The restart command pages through
+   selected step results and drops the old generation by key range. A full
+   restart can retire the generation without decoding any of its payloads. The isolated SQLite checks used
    the production collector and clone codec to cover rollback, reopen,
    retained chunks and a second restart that discards previously kept data.
    Native and RF3 restart checks still need to run.
@@ -1009,6 +1024,10 @@ and repeat both RustFS startup paths within their original deadlines.
    deadline before deciding whether the step timed out. The public fixture
    commits an event before expiry, delays its callback past the deadline,
    and checks the original payload and one completion after replay.
+   On `547c47c83`, the materialized event test encountered
+   `Transport(Authentication)` while polling status after the handoff.
+   The materialized sleep test observed the original voter's clock sample
+   where it expected the successor's. Both tests need a current-source run.
    The step-result receiver now rechecks continuation authority before
    resuming the handler. Restart, termination or pause can win while an
    older step is running or its proof yields the writer. Compensation
