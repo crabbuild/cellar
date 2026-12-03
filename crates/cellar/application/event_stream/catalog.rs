@@ -4,7 +4,7 @@ use super::{
     authority::{Action, Authority},
     broker,
     error::{error, ErrorCode},
-    store, Definition,
+    store, Definition, Resource,
 };
 use crate::application::storage::{SqlRow, SqlValue};
 use crate::application::{Cell, Context, HandlerFuture, Invocation, Output, Result, Storage};
@@ -569,6 +569,77 @@ pub(crate) fn provision(context: &Context, definition: &Definition, operation: &
     )
 }
 
+/// Exact IDs take precedence over the live-name index. A retired ID and a
+/// different current ID may coexist under one name.
+fn configuration_resource(db: &Storage, resource: &Resource) -> Result<Option<SqlRow>> {
+    let row = db
+        .system_sql(
+            "SELECT * FROM __sys_event_catalog
+             WHERE id=?1 OR (name=?2 AND lifecycle!='deleted')
+             ORDER BY (id=?1) DESC LIMIT 1",
+            &[resource.id.clone().into(), resource.name.clone().into()],
+        )?
+        .into_iter()
+        .next();
+    if let Some(row) = &row {
+        if store::text(row, "id")? != resource.id {
+            return Err(error(
+                ErrorCode::ConfigConflict,
+                "catalog name belongs to a different incarnation",
+            ));
+        }
+    }
+    Ok(row)
+}
+
+fn create_configuration(
+    db: &Storage,
+    caller: &Authority,
+    definition: &Definition,
+    operation: &str,
+    digest: &str,
+    now_ms: i64,
+) -> Result<()> {
+    caller.require_provisioning()?;
+    store::authorize(definition, caller, Action::Configure, None)?;
+    if definition.revision != 1 {
+        return Err(error(
+            ErrorCode::ConfigConflict,
+            "catalog creation requires revision one",
+        ));
+    }
+    let counts = db.system_sql("SELECT count(*) AS n FROM __sys_event_catalog", &[])?;
+    if store::number(&counts[0], "n")? >= 100_000 {
+        return Err(error(
+            ErrorCode::ConfigConflict,
+            "catalog identity history is full",
+        ));
+    }
+    let live = db.system_sql(
+        "SELECT count(*) AS n FROM __sys_event_catalog WHERE lifecycle!='deleted'",
+        &[],
+    )?;
+    if store::number(&live[0], "n")? >= 10_000 {
+        return Err(error(
+            ErrorCode::ConfigConflict,
+            "catalog live-resource limit reached",
+        ));
+    }
+    let authority = serde_json::to_string(caller)?;
+    db.system_sql(
+        "INSERT INTO __sys_event_catalog(id,name,lifecycle,tenant,application,family,desired_revision,pending_definition,pending_authority,operation,digest,operation_authority,retry_at_ms)
+         VALUES(?,?,'creating',?,?,?,?,?,?,?,?,?,?)",
+        &[
+            definition.resource.id.clone().into(), definition.resource.name.clone().into(),
+            definition.resource.tenant.clone().into(), definition.resource.application.clone().into(),
+            definition.resource.family.clone().into(), definition.revision.into(),
+            serde_json::to_string(definition)?.into(), authority.clone().into(),
+            operation.into(), digest.into(), authority.into(), now_ms.into(),
+        ],
+    )?;
+    insert_receipt(db, caller, operation, "configure", digest)
+}
+
 /// Creation records the trusted intent and its autonomous work in one private
 /// enrollment transaction. No RPC, task or broker mutation runs here.
 pub(crate) fn provision_storage(
@@ -579,24 +650,24 @@ pub(crate) fn provision_storage(
     now_ms: i64,
 ) -> Result<()> {
     open(db)?;
+    // Existing factories, including historical receipt readers, use the
+    // exact-ID fast path without opening a configuration transaction.
     if !db
         .system_sql(
-            "SELECT id FROM __sys_event_catalog WHERE id=?",
+            "SELECT 1 AS present FROM __sys_event_catalog WHERE id=?",
             &[definition.resource.id.clone().into()],
         )?
         .is_empty()
     {
         return Ok(());
     }
-    caller.require_provisioning()?;
-    store::authorize(definition, caller, Action::Configure, None)?;
-    let encoded = serde_json::to_string(definition)?;
-    use sha2::{Digest, Sha256};
-    let digest = hex::encode(Sha256::digest(encoded.as_bytes()));
-    let authority = serde_json::to_string(caller)?;
     db.tx(|tx| {
-        tx.system_sql("INSERT INTO __sys_event_catalog(id,name,lifecycle,tenant,application,family,desired_revision,pending_definition,pending_authority,operation,digest,operation_authority,retry_at_ms) VALUES(?,?,'creating',?,?,?,?,?,?,?,?,?,?)",&[definition.resource.id.clone().into(),definition.resource.name.clone().into(),definition.resource.tenant.clone().into(),definition.resource.application.clone().into(),definition.resource.family.clone().into(),definition.revision.into(),encoded.clone().into(),authority.clone().into(),operation.into(),digest.clone().into(),authority.clone().into(),now_ms.into()])?;
-        insert_receipt(tx,caller,operation,"configure",&digest)?;
+        if configuration_resource(tx, &definition.resource)?.is_some() {
+            return Ok(());
+        }
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(definition)?));
+        create_configuration(tx, caller, definition, operation, &digest, now_ms)?;
         schedule(tx)
     })
 }
@@ -630,10 +701,8 @@ async fn configure(context: &Context, body: &Value) -> Result<Value> {
         return reconcile(context, &desired.resource.id).await;
     }
     db.tx(|tx| {
-        let rows=tx.system_sql("SELECT * FROM __sys_event_catalog WHERE id=? OR (name=? AND lifecycle!='deleted')",
-            &[desired.resource.id.clone().into(),desired.resource.name.clone().into()])?;
-        if let Some(prior)=rows.first() {
-            if store::text(prior,"id")?!=desired.resource.id { return Err(error(ErrorCode::ConfigConflict,"catalog name belongs to a different incarnation")); }
+        if let Some(prior)=configuration_resource(tx, &desired.resource)? {
+            let prior = &prior;
             if store::text(prior,"lifecycle")?=="deleted" { return Err(error(ErrorCode::DestinationDeleted,"catalog incarnation is retired")); }
             if store::text(prior,"operation")?==operation && store::text(prior,"digest")?==digest {
                 let original:Authority=serde_json::from_str(&store::text(prior,"operation_authority")?)?;
@@ -652,20 +721,10 @@ async fn configure(context: &Context, body: &Value) -> Result<Value> {
             }
             tx.system_sql("UPDATE __sys_event_catalog SET pending_definition=?,desired_revision=?,pending_authority=?,operation=?,digest=?,operation_authority=?,lifecycle='updating',retry_at_ms=? WHERE id=?",
                 &[serde_json::to_string(&desired)?.into(),desired.revision.into(),serde_json::to_string(&caller)?.into(),operation.into(),digest.clone().into(),serde_json::to_string(&caller)?.into(),crate::asyncrt::wall_ms().into(),desired.resource.id.clone().into()])?;
+            insert_receipt(tx,&caller,operation,"configure",&digest)?;
         } else {
-            caller.require_provisioning()?;
-            store::authorize(&desired,&caller,Action::Configure,None)?;
-            if desired.revision!=1 { return Err(error(ErrorCode::ConfigConflict,"catalog creation requires revision one")); }
-            let counts=tx.system_sql("SELECT count(*) AS n FROM __sys_event_catalog",&[])?;
-            if store::number(&counts[0],"n")?>=100_000 { return Err(error(ErrorCode::ConfigConflict,"catalog identity history is full")); }
-            let live=tx.system_sql("SELECT count(*) AS n FROM __sys_event_catalog WHERE lifecycle!='deleted'",&[])?;
-            if store::number(&live[0],"n")?>=10_000 { return Err(error(ErrorCode::ConfigConflict,"catalog live-resource limit reached")); }
-            tx.system_sql("INSERT INTO __sys_event_catalog(id,name,lifecycle,tenant,application,family,desired_revision,pending_definition,pending_authority,operation,digest,operation_authority,retry_at_ms)
-                VALUES(?,?,'creating',?,?,?,?,?,?,?,?,?,?)",
-                &[desired.resource.id.clone().into(),desired.resource.name.clone().into(),desired.resource.tenant.clone().into(),desired.resource.application.clone().into(),desired.resource.family.clone().into(),desired.revision.into(),serde_json::to_string(&desired)?.into(),
-                    serde_json::to_string(&caller)?.into(),operation.into(),digest.clone().into(),serde_json::to_string(&caller)?.into(),crate::asyncrt::wall_ms().into()])?;
+            create_configuration(tx, &caller, &desired, operation, &digest, crate::asyncrt::wall_ms())?;
         }
-        insert_receipt(tx,&caller,operation,"configure",&digest)?;
         schedule(tx)
     })?;
     reconcile(context, &desired.resource.id).await
