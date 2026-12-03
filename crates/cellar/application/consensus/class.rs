@@ -2602,7 +2602,7 @@ impl RaftClass {
         let mut hash = Sha256::new();
         hash.update(b"cellar-cell-class-call-schedule-1");
         hash.update(self.base_schema_digest);
-        hash.update(b"raft-receipt-owner-target-reservation-1");
+        hash.update(b"raft-receipt-owner-reserved-due-index-1");
         if self.uses_cell_factory() {
             hash.update(crate::raft::receipts::SETTLE_INVOCATION.as_bytes());
             hash.update(b"raft-invocation-owner-admission-1");

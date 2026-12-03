@@ -26,7 +26,7 @@ pub(crate) fn reservation_contract() -> OperationContract {
     OperationContract {
         operation: RESERVE.into(),
         kind: OperationKind::Command,
-        digest: Sha256::digest(b"cellar-binding-reservation-deadline-1").into(),
+        digest: Sha256::digest(b"cellar-binding-reservation-due-index-1").into(),
     }
 }
 
@@ -416,9 +416,9 @@ pub(crate) fn reserve(
     let request: ReservationRequest = serde_json::from_slice(input)?;
     let (original, source_claim) =
         admitted_original(class, target, maintenance, durability, &request.target)?;
+    let due = request.deadline_unix_ms.min(original.retry_until_ms);
     anyhow::ensure!(
-        transaction.inputs().now_unix_millis
-            < request.deadline_unix_ms.min(original.retry_until_ms),
+        transaction.inputs().now_unix_millis < due,
         CommandFailure::CommandExpired
     );
     let connection = transaction.framework()?;
@@ -426,6 +426,7 @@ pub(crate) fn reserve(
         &connection,
         &original,
         source_claim,
+        due,
         maintenance.client,
         &limits,
     )?;

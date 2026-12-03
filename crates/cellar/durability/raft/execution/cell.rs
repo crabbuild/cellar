@@ -26,7 +26,7 @@ pub(crate) use checkpoint::{CellCheckpointGrant, CellCheckpointPrepared};
 mod rpc;
 pub(crate) use rpc::{
     CellCheckpointRetired, CellCheckpointRetirement, CellRpcDispatch, CellRpcEnvironment,
-    CellRpcStart, CellRpcTurn,
+    CellRpcStart, CellRpcTurn, ReservedBinding,
 };
 
 /// A receipt proven against the exact committed cell image. This is not S3 coverage.

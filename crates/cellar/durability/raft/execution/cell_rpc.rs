@@ -54,10 +54,16 @@ pub(crate) struct CellRpcDispatch {
     pub max_unfinished_invocations: usize,
 }
 
+/// The exact source arm and the deadline already indexed by the target.
+#[derive(Clone, Copy)]
+pub(crate) struct ReservedBinding {
+    pub source_claim: [u8; 32],
+    pub due: u64,
+}
+
 pub(crate) struct CellRpcEnvironment<'a> {
     pub admission: CommandAdmission,
-    /// The source claim after the target authenticates its durable arm.
-    pub reserved_binding: Option<[u8; 32]>,
+    pub reserved_binding: Option<ReservedBinding>,
     pub activation: &'a mut Option<crate::application::consensus::CellRpcActivation>,
     pub reserve: &'a mut dyn FnMut() -> Result<(), ExecutionError>,
     pub dispatch: Option<CellRpcDispatch>,
@@ -177,7 +183,9 @@ impl CellPrivateExecutor {
         independent: bool,
         environment: CellRpcEnvironment<'_>,
     ) -> Result<CellRpcStart, ExecutionError> {
-        let reserved_binding = environment.reserved_binding;
+        let reserved_binding = environment
+            .reserved_binding
+            .map(|binding| binding.source_claim);
         if reserved_binding.is_some() != environment.admission.is_binding() {
             return Err(ExecutionError::Refused(
                 CommandFailure::UnsupportedCapability,
@@ -196,12 +204,14 @@ impl CellPrivateExecutor {
             StageAdmission::Duplicate(receipt) => return Ok(CellRpcStart::Duplicate(receipt)),
             StageAdmission::New(preparation) => preparation,
         };
-        let due = environment
+        let dispatch_due = environment
             .dispatch
             .as_ref()
             .map(|dispatch| RaftDispatchContext::wall_deadline(&dispatch.domain, dispatch.deadline))
             .transpose()
             .map_err(private_failure)?;
+        let reserved_due = environment.reserved_binding.map(|binding| binding.due);
+        let due = reserved_due.or(dispatch_due);
         if let Some(dispatch) = environment.dispatch.as_ref() {
             let connection = self
                 .working
@@ -267,7 +277,8 @@ impl CellPrivateExecutor {
                                 retry_until_ms: attempt.request.retry_until_ms,
                                 now_unix_millis: attempt.inputs.now_unix_millis,
                                 durability: attempt.request.durability,
-                                deadline_unix_ms: due,
+                                deadline_unix_ms: dispatch_due
+                                    .map(|deadline| deadline.min(reserved_due.unwrap_or(deadline))),
                                 hint: Default::default(),
                             }
                         })

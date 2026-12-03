@@ -14,7 +14,7 @@ use crate::application::consensus::CommandAdmission;
 use crate::raft::host_sql::cell_groups::{CellSqlReconciliationObservation, SqlCapacityWait};
 use crate::raft::{
     cell_groups::CellSqlStageMode,
-    execution::{binding_seal, CommandAttempt, CommandRequest},
+    execution::{binding_seal, CommandAttempt, CommandRequest, ReservedBinding},
 };
 use crate::storage::CommandInputs;
 use cellar_logic::cell_group::CellVersion;
@@ -682,7 +682,7 @@ impl CellCommandInvocation {
         &self,
         authority: &CellExecutionAuthority,
         deadline: u64,
-    ) -> Result<Option<[u8; 32]>, CellDispatchError> {
+    ) -> Result<Option<ReservedBinding>, CellDispatchError> {
         let Some(source) = &self.binding_arm else {
             return Ok(None);
         };
@@ -720,7 +720,13 @@ impl CellCommandInvocation {
         authority.check().map_err(CellDispatchError::Runtime)?;
         // The worker's activation fence carries this same target term across
         // writer acquisition. Receipt admission then checks the exact row.
-        Ok(Some(source.request.target.source_claim))
+        Ok(Some(ReservedBinding {
+            source_claim: source.request.target.source_claim,
+            due: source
+                .request
+                .deadline_unix_ms
+                .min(source.request.target.retry_until_ms),
+        }))
     }
 
     async fn prepare_at(
