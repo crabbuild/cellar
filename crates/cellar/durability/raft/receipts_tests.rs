@@ -1856,3 +1856,100 @@ fn private_floor_cannot_enter_binding_and_keeps_its_first_consumed_sequence() ->
     assert_eq!(client(&connection, owner)?, Some((1, 0)));
     Ok(())
 }
+
+#[test]
+fn invocation_expiry_reuses_overflow_pages_and_preserves_exact_checkpoint() -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "page_size", 512)?;
+    install(&connection)?;
+    let mut invocation = request(1, 1000);
+    invocation.operation = "A".repeat(128);
+    invocation.durability = Durability::S3;
+    let mut earlier = request(1, 1000);
+    earlier.id = CommandId::new(ClientId::new([7; 16])?, 1)?;
+    let limits = ExecutionLimits::default();
+    record_rpc_step(&connection, &invocation, &limits, 1, 256)?;
+    record_rpc_step(&connection, &earlier, &limits, 1, 255)?;
+    assert_eq!(invocation_summary(&connection, 2)?, (2, Some(255)));
+    assert!(due_invocation(&connection, 254)?.is_none());
+    let (earlier_selection, earlier_minimum) = due_invocation(&connection, 256)?.unwrap();
+    assert_eq!(earlier_selection.command()?, earlier.id);
+    connection.execute_batch("BEGIN")?;
+    assert!(settle_invocation(
+        &connection,
+        earlier_selection,
+        earlier_minimum,
+        256
+    )?);
+    connection.execute_batch("COMMIT")?;
+    assert_eq!(invocation_summary(&connection, 2)?, (1, Some(256)));
+
+    // Receipt and index creation can leave reusable pages. Give them to the
+    // application before setting the physical ceiling.
+    let free: u32 = connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    for page in 0..free {
+        connection.execute_batch(&format!("CREATE TABLE filler_{page}(v)"))?;
+    }
+    assert_eq!(
+        connection.query_row("PRAGMA freelist_count", [], |row| row.get::<_, u32>(0))?,
+        0
+    );
+    let pages: u32 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    connection.pragma_update(None, "max_page_count", pages)?;
+    let (selection, minimum) = due_invocation(&connection, 256)?.unwrap();
+    let staged = stage_invocation_expiry(&connection, selection, minimum, 256)?.unwrap();
+    assert_eq!(staged.original().id, invocation.id);
+    connection.execute_batch("BEGIN")?;
+    assert!(staged.apply(&connection, 256)?);
+    assert_eq!(
+        staged.observe(&connection)?,
+        Some(BindingSettlementOutcome::Interrupted)
+    );
+    assert_eq!(invocation_summary(&connection, 2)?, (0, None));
+    assert_eq!(
+        connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u32>(0))?,
+        pages
+    );
+    connection.execute_batch("ROLLBACK; BEGIN")?;
+    assert_eq!(invocation_summary(&connection, 2)?, (1, Some(256)));
+    assert_eq!(staged.observe(&connection)?, None);
+    assert!(staged.apply(&connection, 256)?);
+    connection.execute_batch("COMMIT")?;
+
+    let receipt = lookup_identity(&connection, &invocation, &limits)?.unwrap();
+    assert!(receipt.result.is_empty());
+    assert_eq!(receipt.minimum_durability, Durability::S3);
+    assert_eq!(
+        receipt.interruption(),
+        Some(CommandFailure::Interrupted {
+            command: invocation.id,
+            checkpoints: 1,
+        })
+    );
+    let different_deadline = InvocationSettlement {
+        due: 257,
+        ..selection
+    };
+    let stale = StagedInvocationExpiry {
+        selection: different_deadline,
+        original: invocation.clone(),
+    };
+    assert_eq!(stale.observe(&connection)?, None);
+    assert!(connection
+        .execute(
+            "UPDATE __sys_raft_receipts SET binding_recovery_pin=1 WHERE client_id=?1",
+            [invocation.id.client.bytes().as_slice()],
+        )
+        .is_err());
+    connection.execute_batch("PRAGMA ignore_check_constraints=ON; BEGIN")?;
+    connection.execute(
+        "UPDATE __sys_raft_receipts SET rpc_step=zeroblob(16) WHERE client_id=?1",
+        [invocation.id.client.bytes().as_slice()],
+    )?;
+    assert!(matches!(
+        lookup_identity(&connection, &invocation, &limits),
+        Err(ExecutionError::Refused(CommandFailure::CorruptState))
+    ));
+    connection.execute_batch("ROLLBACK")?;
+    Ok(())
+}

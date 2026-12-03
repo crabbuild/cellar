@@ -34,12 +34,15 @@ JavaScript and 592 Python cells.
    checkpoint now reserves the exact system client row in the same transaction.
    Its first private receipt consumes the floor. Settling the final obligation
    releases an unused floor. This cuts over the shared client layout and
-   counts the floor against the existing client limit. All 54 focused SQLite
-   tests pass. At a full 1 MiB image with 64 KiB pages, claim, settlement and
-   confirmation retained their ordinary receipts. A separate 512-byte control
-   exhausted SQLite on receipt-free expiry before releasing the owner floor.
-   Physical funding for peak receipt allocation and independent owner loss
-   remain due.
+   counts the floor against the existing client limit. Receipt-free expiry now
+   preserves the packed row width by storing the exact step and original due
+   time together in the terminal checkpoint. This reuses overflow pages and
+   removes the active due-index key. All 55 focused SQLite tests pass.
+   A bundled SQLite control passed 768 capped combinations at 512-byte,
+   1 KiB and 4 KiB pages. At a full 1 MiB image with 64 KiB pages, claim,
+   settlement and confirmation retained their ordinary receipts. Peak physical
+   allocation for ordinary recovery receipts, tentative child transitions and
+   independent owner loss remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -76,8 +79,9 @@ JavaScript and 592 Python cells.
    nested refusal and HTTP 503 with `x-cellar-overload`, then verified no
    active invocations after shutdown. The fixture needed the same Rust
    recursion limit as the adapter library for the Axum service bound. A
-   parked-callback rerun on that host reached the stale-context refusal, then
-   returned HTTP 500 on the final public state read.
+   parked-callback run on that host reached the stale-context refusal, then
+   returned HTTP 500 on its final public state read. The identical binary
+   passed that read on one repeat.
    Report assembly verifies feature-specific
    executable and package digests, with Node, V8 and CPython storage package
    checks. The hosted Node test used two independent Raft groups and passed

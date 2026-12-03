@@ -115,7 +115,7 @@ fn unfinished_parent_contributes_a_wake_deadline_without_a_pending_child() -> an
             retry_until,rpc_step,rpc_owner,rpc_due,binding_claim
          ) VALUES
         (zeroblob(16),x'0000000000000001','call',zeroblob(32),zeroblob(32),x'',0,
-         x'0000000000001000',x'0000000000000001',1,4000,NULL);
+         x'0000000000001000',x'0000000000000001',1,x'0000000000000FA0',NULL);
         CREATE TABLE __sys_raft_binding_intents(format,phase,next_at);
         INSERT INTO __sys_raft_binding_intents VALUES(1,3,2000);",
     )?;

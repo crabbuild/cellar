@@ -100,14 +100,14 @@ impl Files {
         }
         let first = 1u64.to_be_bytes();
         let receipt = db.query_row(
-            "SELECT count(*),min(minimum_durability),min(rpc_due_at) FROM __sys_raft_receipts
-             WHERE operation='__sys_raft_native_work' AND rpc_step=?1",
+            "SELECT count(*),min(minimum_durability),min(rpc_due) FROM __sys_raft_receipts
+             WHERE operation='__sys_raft_native_work' AND rpc_owner=1 AND rpc_step=?1",
             [first.as_slice()],
             |r| {
                 Ok((
                     r.get::<_, u64>(0)?,
                     r.get::<_, Option<u8>>(1)?,
-                    r.get::<_, Option<u64>>(2)?,
+                    r.get::<_, Option<[u8; 8]>>(2)?,
                 ))
             },
         )?;
@@ -123,7 +123,7 @@ impl Files {
             db.query_row(
                 "SELECT count(*), max(i.next_at) FROM __sys_raft_binding_intents i JOIN __sys_raft_receipts r
              ON i.parent_client=r.client_id AND i.parent_sequence=r.sequence
-             WHERE r.operation='__sys_raft_native_work' AND r.rpc_step=?1 AND i.phase=0",
+             WHERE r.operation='__sys_raft_native_work' AND r.rpc_owner=1 AND r.rpc_step=?1 AND i.phase=0",
                 [first.as_slice()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
@@ -139,7 +139,7 @@ impl Files {
             intents,
             reserved,
             minimum: receipt.1.context("work receipt minimum")?,
-            deadline: receipt.2.context("checkpoint invocation deadline")?,
+            deadline: u64::from_be_bytes(receipt.2.context("checkpoint invocation deadline")?),
             last_child_deadline,
         }))
     }
@@ -290,8 +290,9 @@ pub fn qualify_observer() -> Result<()> {
         INSERT INTO __sys_outbox_lanes VALUES(0,0,0);
         CREATE TABLE __sys_raft_native_work(reason,claimed);
         INSERT INTO __sys_raft_native_work VALUES('outbox',1);
-        CREATE TABLE __sys_raft_receipts(operation,rpc_step,minimum_durability,rpc_due_at);
-        INSERT INTO __sys_raft_receipts VALUES('__sys_raft_native_work',x'0000000000000001',0,500);",
+        CREATE TABLE __sys_raft_receipts(operation,rpc_step,minimum_durability,rpc_due,rpc_owner);
+        INSERT INTO __sys_raft_receipts
+        VALUES('__sys_raft_native_work',x'0000000000000001',0,x'00000000000001F4',1);",
     )?;
     drop(db);
     let bytes = DirectFileSystem.read(&fixture)?;

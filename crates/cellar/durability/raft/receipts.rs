@@ -27,6 +27,13 @@ impl InvocationSettlement {
     fn command(self) -> anyhow::Result<CommandId> {
         Ok(CommandId::new(ClientId::new(self.client)?, self.sequence)?)
     }
+
+    fn interrupted_checkpoint(self) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&self.step.to_be_bytes());
+        bytes[8..].copy_from_slice(&self.due.to_be_bytes());
+        bytes
+    }
 }
 
 /// Original receipt identity and state, without loading the business result.
@@ -75,7 +82,7 @@ fn read_receipt_metadata(
         params![id.client.bytes().as_slice(), id.sequence().to_be_bytes().as_slice()],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Vec<u8>>(2)?,
              row.get::<_, i64>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, i64>(5)?,
-             row.get::<_, Option<Vec<u8>>>(6)?, row.get::<_, Option<u64>>(7)?, row.get::<_, i64>(8)?,
+             row.get::<_, Option<Vec<u8>>>(6)?, row.get::<_, Option<[u8; 8]>>(7)?, row.get::<_, i64>(8)?,
              row.get::<_, Option<Vec<u8>>>(9)?)),
     ).optional().map_err(storage)?;
     let Some((
@@ -107,7 +114,7 @@ fn read_receipt_metadata(
         },
         owner,
         step,
-        due,
+        due: due.map(decode_due).transpose()?,
         result_size: u64::try_from(result_size).map_err(|_| corrupt())?,
         binding_claim,
     }))
@@ -130,17 +137,22 @@ pub(super) fn invocation_summary(
     }
     // The schema requires a due key for both unfinished and tentative rows.
     // Only the former count as active owners.
-    let (count, due, invalid): (u64, Option<u64>, u64) = connection.query_row(
-        "SELECT count(*),min(rpc_due),coalesce(sum(CASE WHEN typeof(rpc_due)='integer' AND rpc_due>0 THEN 0 ELSE 1 END),0)
-         FROM (SELECT rpc_due FROM __sys_raft_receipts
+    let (count, due, invalid): (u64, Option<[u8; 8]>, u64) = connection
+        .query_row(
+            "SELECT count(*),min(due),count(*)-count(due)
+         FROM (SELECT CASE WHEN typeof(rpc_due)='blob' AND length(rpc_due)=8
+                           AND rpc_due>X'0000000000000000' AND rpc_due<X'8000000000000000'
+                           THEN rpc_due END AS due
+               FROM __sys_raft_receipts
                WHERE rpc_owner=1 AND rpc_due IS NOT NULL ORDER BY rpc_due LIMIT ?1)",
-        [limit.saturating_add(1)],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).map_err(storage)?;
+            [limit.saturating_add(1)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(storage)?;
     if count > limit as u64 || invalid != 0 {
         return Err(ExecutionError::Invalid("unfinished invocation summary"));
     }
-    Ok((count, due))
+    Ok((count, due.map(decode_due).transpose()?))
 }
 
 fn durability(value: i64) -> Result<Durability, ExecutionError> {
@@ -168,7 +180,7 @@ pub(super) fn due_invocation(
          ORDER BY r.rpc_due,r.client_id,r.sequence LIMIT 1"
     );
     let mut rows = connection.prepare(&sql)?;
-    let mut rows = rows.query([now])?;
+    let mut rows = rows.query([now.to_be_bytes().as_slice()])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -176,14 +188,14 @@ pub(super) fn due_invocation(
         .get::<_, Vec<u8>>(0)?
         .try_into()
         .map_err(|_| corrupt())?;
-    let sequence = number(row.get(1)?)?;
+    let sequence = number(row.get::<_, [u8; 8]>(1)?)?;
     CommandId::new(ClientId::new(client)?, sequence)?;
     Ok(Some((
         InvocationSettlement {
             client,
             sequence,
-            step: number(row.get(2)?)?,
-            due: row.get(3)?,
+            step: number(row.get::<_, [u8; 8]>(2)?)?,
+            due: decode_due(row.get::<_, [u8; 8]>(3)?)?,
         },
         durability(row.get(4)?)?,
     )))
@@ -266,9 +278,11 @@ impl StagedInvocationExpiry {
         if !row.matches(&self.original) {
             return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
         }
+        let exact_checkpoint =
+            row.step.as_deref() == Some(self.selection.interrupted_checkpoint().as_slice());
         Ok(
             match rpc_state(row.owner, row.step, row.due, row.result_size == 0)? {
-                RpcReceiptState::Interrupted { step } if step == self.selection.step => {
+                RpcReceiptState::Interrupted { .. } if exact_checkpoint => {
                     Some(Outcome::Interrupted)
                 }
                 RpcReceiptState::Completed => Some(Outcome::OriginalReceipt),
@@ -298,8 +312,11 @@ impl StagedInvocationExpiry {
             }
         }
         let minimum = i64::from(request.durability == Durability::S3);
+        // Exchange the two eight-byte fields for the same sixteen bytes in
+        // the terminal checkpoint. SQLite can overwrite the receipt's existing
+        // overflow pages while deleting the old due-index key.
         let changed = connection.execute(
-            "UPDATE __sys_raft_receipts SET rpc_owner=2,rpc_due=NULL
+            "UPDATE __sys_raft_receipts SET rpc_owner=0,rpc_due=NULL,rpc_step=?10
              WHERE client_id=?1 AND sequence=?2 AND rpc_owner=1 AND rpc_step=?3 AND rpc_due=?4
              AND operation=?5 AND contract_digest=?6 AND request_digest=?7
              AND minimum_durability=?8 AND retry_until=?9 AND length(result)=0",
@@ -307,12 +324,13 @@ impl StagedInvocationExpiry {
                 selection.client.as_slice(),
                 sequence.as_slice(),
                 step.as_slice(),
-                selection.due,
+                selection.due.to_be_bytes().as_slice(),
                 request.operation,
                 request.contract_digest.as_slice(),
                 request.request_digest.as_slice(),
                 minimum,
-                request.retry_until_ms.to_be_bytes().as_slice()
+                request.retry_until_ms.to_be_bytes().as_slice(),
+                selection.interrupted_checkpoint().as_slice(),
             ],
         )?;
         if changed == 0 {
@@ -355,18 +373,24 @@ pub(crate) fn install(connection: &Connection) -> anyhow::Result<()> {
         result BLOB NOT NULL CHECK(typeof(result)='blob'),
         minimum_durability INTEGER NOT NULL CHECK(minimum_durability IN (0,1)),
         retry_until BLOB NOT NULL CHECK(typeof(retry_until)='blob' AND length(retry_until)=8),
-        rpc_step BLOB CHECK(rpc_step IS NULL OR (typeof(rpc_step)='blob' AND length(rpc_step)=8 AND rpc_step>X'0000000000000000')),
-        rpc_owner INTEGER NOT NULL DEFAULT 0 CHECK(rpc_owner IN (0,1,2,3,4)),
-        rpc_due INTEGER CHECK(rpc_due IS NULL OR (typeof(rpc_due)='integer' AND rpc_due>0)),
+        rpc_step BLOB CHECK(rpc_step IS NULL OR (typeof(rpc_step)='blob'
+           AND length(rpc_step) IN (8,16) AND substr(rpc_step,1,8)>X'0000000000000000')),
+        rpc_owner INTEGER NOT NULL DEFAULT 0 CHECK(rpc_owner IN (0,1,3,4)),
+        rpc_due BLOB CHECK(rpc_due IS NULL OR (typeof(rpc_due)='blob' AND length(rpc_due)=8
+           AND rpc_due>X'0000000000000000' AND rpc_due<X'8000000000000000')),
         binding_claim BLOB,
         binding_recovery_pin INTEGER NOT NULL DEFAULT 0
-            CHECK(binding_recovery_pin IN (0,1) AND (binding_recovery_pin=0 OR rpc_owner=0)),
+            CHECK(binding_recovery_pin IN (0,1)
+               AND (binding_recovery_pin=0 OR (rpc_owner=0 AND rpc_step IS NULL))),
         CHECK((rpc_owner IN (3,4) AND substr(client_id,1,4)=X'52434231'
            AND typeof(binding_claim)='blob' AND length(binding_claim)=32)
            OR (rpc_owner NOT IN (3,4) AND binding_claim IS NULL)),
-        CHECK((rpc_owner=0 AND rpc_step IS NULL AND rpc_due IS NULL)
-           OR (rpc_owner=1 AND rpc_step IS NOT NULL AND rpc_due IS NOT NULL AND length(result)=0)
-           OR (rpc_owner=2 AND rpc_step IS NOT NULL AND rpc_due IS NULL AND length(result)=0)
+        CHECK((rpc_owner=0 AND rpc_due IS NULL AND (rpc_step IS NULL
+                   OR (length(rpc_step)=16 AND length(result)=0
+                       AND substr(rpc_step,9,8)>X'0000000000000000'
+                       AND substr(rpc_step,9,8)<X'8000000000000000')))
+           OR (rpc_owner=1 AND rpc_step IS NOT NULL AND length(rpc_step)=8
+               AND rpc_due IS NOT NULL AND length(result)=0)
            OR (rpc_owner IN (3,4) AND rpc_step IS NOT NULL AND rpc_step=X'0000000000000001'
                AND (rpc_due IS NOT NULL)=(rpc_owner=4) AND length(result)=0)),
         PRIMARY KEY(client_id,sequence)
@@ -380,8 +404,18 @@ fn corrupt() -> ExecutionError {
     ExecutionError::Refused(CommandFailure::CorruptState)
 }
 
-fn number(bytes: Vec<u8>) -> Result<u64, ExecutionError> {
-    Ok(u64::from_be_bytes(bytes.try_into().map_err(|_| corrupt())?))
+fn number(bytes: impl AsRef<[u8]>) -> Result<u64, ExecutionError> {
+    Ok(u64::from_be_bytes(
+        bytes.as_ref().try_into().map_err(|_| corrupt())?,
+    ))
+}
+
+fn decode_due(bytes: impl AsRef<[u8]>) -> Result<u64, ExecutionError> {
+    let due = number(bytes)?;
+    if due == 0 || i64::try_from(due).is_err() {
+        return Err(corrupt());
+    }
+    Ok(due)
 }
 
 fn digest(bytes: Vec<u8>) -> Result<[u8; 32], ExecutionError> {
@@ -741,7 +775,7 @@ fn inspect_identity_state(
             params![request.id.client.bytes().as_slice(),sequence.to_be_bytes().as_slice()],|r|
                 Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,
                     r.get::<_,Vec<u8>>(3)?,r.get::<_,i64>(4)?,r.get::<_,Vec<u8>>(5)?,
-                    r.get::<_,Option<Vec<u8>>>(6)?,r.get::<_,i64>(7)?,r.get::<_,Option<u64>>(8)?)))
+                    r.get::<_,Option<Vec<u8>>>(6)?,r.get::<_,i64>(7)?,r.get::<_,Option<[u8; 8]>>(8)?)))
             .map_err(storage)?;
         let contract = digest(row.1)?;
         let request_digest = digest(row.2)?;
@@ -752,7 +786,12 @@ fn inspect_identity_state(
             return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
         }
         let minimum_durability = durability(row.4)?;
-        let rpc = rpc_state(row.7, row.6, row.8, row.3.is_empty())?;
+        let rpc = rpc_state(
+            row.7,
+            row.6,
+            row.8.map(decode_due).transpose()?,
+            row.3.is_empty(),
+        )?;
         if matches!(
             rpc,
             RpcReceiptState::Unfinished { .. } | RpcReceiptState::Sealed
@@ -788,12 +827,20 @@ fn rpc_state(
     due: Option<u64>,
     empty_result: bool,
 ) -> Result<RpcReceiptState, ExecutionError> {
+    if let (0, Some(checkpoint), None, true) = (owner, step.as_deref(), due, empty_result) {
+        let (step, due) = checkpoint.split_at_checked(8).ok_or_else(corrupt)?;
+        let step = number(step)?;
+        if step == 0 {
+            return Err(corrupt());
+        }
+        decode_due(due)?;
+        return Ok(RpcReceiptState::Interrupted { step });
+    }
     match (owner, step.map(number).transpose()?, due, empty_result) {
         (0, None, None, _) => Ok(RpcReceiptState::Completed),
         (1, Some(step @ 1..), Some(due @ 1..), true) => {
             Ok(RpcReceiptState::Unfinished { step, due })
         }
-        (2, Some(step @ 1..), None, true) => Ok(RpcReceiptState::Interrupted { step }),
         (3, Some(1), None, true) => Ok(RpcReceiptState::Sealed),
         _ => Err(corrupt()),
     }
@@ -859,7 +906,7 @@ pub(super) fn record_rpc_step(
             request.id.client.bytes().as_slice(),
             request.id.sequence().to_be_bytes().as_slice(),
             step.to_be_bytes().as_slice(),
-            due
+            due.to_be_bytes().as_slice()
         ],
     )?;
     anyhow::ensure!(changed == 1, "RPC checkpoint receipt missing");
@@ -938,7 +985,7 @@ pub(crate) fn release_binding_recovery_pin(
     let changed = connection.execute(
         "UPDATE __sys_raft_receipts SET binding_recovery_pin=0
          WHERE client_id=?1 AND sequence=?2 AND minimum_durability=?3 AND retry_until=?4
-         AND operation=?5 AND request_digest=?6 AND result=?7 AND rpc_owner=0 AND binding_recovery_pin=1",
+         AND operation=?5 AND request_digest=?6 AND result=?7 AND rpc_owner=0 AND rpc_step IS NULL AND binding_recovery_pin=1",
         params![reference.client.as_slice(), reference.sequence.to_be_bytes().as_slice(),
             minimum, reference.retry_until_ms.to_be_bytes().as_slice(), operation,
             request_digest.as_slice(), [result].as_slice()],
@@ -993,7 +1040,7 @@ fn insert_receipt(
     let (owner, claim, due) = match binding {
         None => (0, None, None),
         Some((BindingOwner::Sealed, claim)) => (3, Some(claim), None),
-        Some((BindingOwner::Tentative { due }, claim)) => (4, Some(claim), Some(due)),
+        Some((BindingOwner::Tentative { due }, claim)) => (4, Some(claim), Some(due.to_be_bytes())),
     };
     connection.execute("INSERT INTO __sys_raft_receipts
         (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,binding_claim,rpc_due,binding_recovery_pin)
@@ -1252,7 +1299,7 @@ fn consume_tentative_binding(
             // Leave the indexed columns and predicate untouched.
             "UPDATE __sys_raft_receipts SET rpc_owner=1,binding_claim=NULL
              WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4 AND binding_claim=?3 AND rpc_due=?4",
-            params![id.as_slice(), sequence.as_slice(), source_claim.as_slice(), due],
+            params![id.as_slice(), sequence.as_slice(), source_claim.as_slice(), due.to_be_bytes().as_slice()],
         ),
         Some(_) => return Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
         None => connection.execute(

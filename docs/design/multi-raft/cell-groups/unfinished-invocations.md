@@ -484,8 +484,14 @@ first unfinished due-index entry grew a ten-page image to twelve pages with
 row and the original sequence floor. In a separate four-page image with 31
 retained system receipts, an ordinary expiry attempted to append a new system
 receipt and rolled back. Exact armed retirement committed the original
-checkpoint as `Interrupted` at the same page limit. General invocation
-expiry and first-checkpoint index admission still need byte-cap coverage.
+checkpoint as `Interrupted` at the same page limit. Receipt-free expiry in a
+512-byte image with overflow pages required a further layout cutover. The due
+index now sorts fixed-width deadlines. Expiry keeps the original step and due
+time together in the terminal checkpoint, preserving the receipt's packed
+width and releasing only the active index entry. Tests cover rollback,
+ordering across a byte boundary and replay of the exact deadline with zero
+free pages. Byte-cap coverage for tentative child and first-checkpoint
+admission remains due.
 
 The source has a separate byte-cap gap. Earlier fixed-page SQLite controls
 isolated the claim reference, pin insertion and rekey, the first system
@@ -493,8 +499,10 @@ client watermark, and the ordinary receipt that commits the transition.
 Storing the pin on the ordinary receipt removed the separate index operations.
 The compact reference removes claim and settlement growth in the intent row.
 Inserting the ordinary receipt can fail after the settlement update succeeds
-and roll back the entire transition. First-time system client insertion,
-ordinary receipt insertion and cleanup rebalancing still need room to grow.
+and roll back the entire transition. The first durable checkpoint reserves
+a real row for the history's system client while the command can still roll
+back. Ordinary recovery receipt insertion and cleanup rebalancing still need
+room to grow.
 
 A control with 64 KiB pages used all sixteen pages of a 1 MiB image and
 retained all three ordinary recovery receipts without extending the file.
@@ -656,12 +664,14 @@ toward capacity and can reclaim a different client's eligible prefix in the
 same transaction.
 
 **Receipt admission.** The first checkpoint charges its own receipt and one
-slot for settlement against the retained-receipt limit. It also leaves room
-for the cell's private owner identity if the owner has yet to issue a command.
-Subsequent admissions account for these reservations. Completing or pruning
-the parent releases its slot. The owner can use it for its maintenance
-receipt when the same transaction changes the parent to *Interrupted*.
-A stale selection that leaves the parent *Unfinished* cannot spend the slot.
+slot for settlement against the retained-receipt limit. When the private
+owner has yet to issue a command, the checkpoint also reserves its exact
+system client floor. The first private receipt consumes the floor. If the
+last durable obligation settles without a private receipt, the transaction
+releases the unused floor. Completing, interrupting or pruning the parent
+releases its reserved settlement slot. An expiry of the original receipt
+publishes the exact terminal checkpoint without allocating a command
+receipt. A stale selection leaves these reservations in place.
 The target of a dependent call owns its own receipt budget, and the namespace's
 byte quota also applies to recovery.
 
