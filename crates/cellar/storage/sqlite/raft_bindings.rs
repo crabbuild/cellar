@@ -35,7 +35,6 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
             OR (phase NOT IN(7,8) AND reservation_arm IS NULL)),
           PRIMARY KEY(parent_client,parent_sequence,ordinal)) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS __sys_raft_binding_due ON __sys_raft_binding_intents(next_at,parent_client,parent_sequence,ordinal);
-         CREATE INDEX IF NOT EXISTS __sys_raft_binding_receipt_pin ON __sys_raft_binding_intents(recovery_client,recovery_sequence) WHERE phase IN(4,5);
          CREATE TABLE IF NOT EXISTS __sys_raft_binding_lanes(
           epoch BLOB NOT NULL,lane INTEGER NOT NULL CHECK(lane BETWEEN 0 AND 63),
           sequence BLOB NOT NULL,busy INTEGER NOT NULL CHECK(busy IN(0,1)),

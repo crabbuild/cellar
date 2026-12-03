@@ -2385,6 +2385,9 @@ impl RaftClass {
                     &serde_json::from_slice(input)?,
                     request,
                 )?;
+                if claimed != crate::storage::raft_binding_recovery::ClaimOutcome::Gone {
+                    transaction.pin_binding_receipt(request.id)?;
+                }
                 return Ok(vec![claimed as u8]);
             }
             if contract.operation == crate::storage::raft_binding_recovery::CONFIRM {
@@ -2398,14 +2401,16 @@ impl RaftClass {
                 return Ok(vec![1]);
             }
             let settlement = serde_json::from_slice(input)?;
-            crate::storage::raft_binding_recovery::settle(
+            if crate::storage::raft_binding_recovery::settle(
                 &connection,
                 scope,
                 origin,
                 request.durability,
                 &settlement,
                 request,
-            )?;
+            )? {
+                transaction.pin_binding_receipt(request.id)?;
+            }
             return Ok(vec![1]);
         }
         self.invoke_registered_command(
@@ -2588,6 +2593,7 @@ impl RaftClass {
         hash.update(b"cellar-cell-class-call-schedule-1");
         hash.update(self.base_schema_digest);
         hash.update(b"raft-receipt-owner-reserved-due-index-1");
+        hash.update(b"raft-binding-recovery-receipt-pin-1");
         if self.uses_cell_factory() {
             hash.update(b"raft-invocation-receipt-free-expiry-1");
             hash.update(b"raft-invocation-owner-admission-1");

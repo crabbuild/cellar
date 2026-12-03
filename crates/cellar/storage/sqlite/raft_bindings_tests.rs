@@ -248,7 +248,8 @@ fn arm_at_page_capacity(predecessor: u64) -> Result<()> {
     use cellar_logic::consensus::{LogIndex, LogPosition, Term};
 
     let db = Connection::open_in_memory()?;
-    let (mut intent, source, origin, maintenance) = source_intent(&db)?;
+    crate::raft::receipts::install(&db)?;
+    let (mut intent, source, origin, mut maintenance) = source_intent(&db)?;
     db.execute_batch("CREATE TABLE pressure(payload BLOB); BEGIN")?;
     if predecessor != 0 {
         advance_destination(&db, intent.epoch, intent.lane, &intent.candidate)?;
@@ -341,7 +342,17 @@ fn arm_at_page_capacity(predecessor: u64) -> Result<()> {
         pages,
     );
     db.pragma_update(None, "max_page_count", original_limit)?;
-    let claim = || recovery::claim(&db, &source, origin, 1000, &opened.intent, &maintenance);
+    maintenance.request_digest =
+        crate::application::consensus::command_request_digest(&serde_json::to_vec(&opened.intent)?);
+    let claim = || {
+        let outcome = recovery::claim(&db, &source, origin, 1000, &opened.intent, &maintenance)?;
+        crate::raft::receipts::record_pinned_binding_recovery(
+            &db,
+            &maintenance,
+            vec![outcome as u8],
+        )?;
+        Ok::<_, anyhow::Error>(outcome)
+    };
     assert_eq!(claim()?, ClaimOutcome::RetireReservation);
     assert!(!observe(&proved)?);
     assert_eq!(next()?.next, predecessor + 2);
@@ -352,20 +363,25 @@ fn arm_at_page_capacity(predecessor: u64) -> Result<()> {
     assert!(try_arm(999, &receipt).is_err());
     assert_eq!(next()?.next, predecessor + 1);
     let pending = recovery::due(&db, 1000)?.unwrap();
+    let settlement = recovery::Settlement {
+        key: pending.key,
+        digest: pending.digest,
+        candidate_lost: false,
+    };
     let mut aborted = maintenance;
+    aborted.id = CommandId::new(aborted.id.client, 2)?;
     aborted.operation = recovery::SETTLE_ABORT.into();
-    recovery::settle(
+    aborted.request_digest =
+        crate::application::consensus::command_request_digest(&serde_json::to_vec(&settlement)?);
+    assert!(recovery::settle(
         &db,
         &source,
         origin,
         Durability::Quorum,
-        &recovery::Settlement {
-            key: pending.key,
-            digest: pending.digest,
-            candidate_lost: false,
-        },
+        &settlement,
         &aborted,
-    )?;
+    )?);
+    crate::raft::receipts::record_pinned_binding_recovery(&db, &aborted, vec![1])?;
     assert_eq!(
         next()?.previous,
         (predecessor != 0).then_some(predecessor.to_be_bytes())

@@ -336,7 +336,7 @@ impl ReceiptMetadata {
     }
 }
 
-pub(super) fn install(connection: &Connection) -> anyhow::Result<()> {
+pub(crate) fn install(connection: &Connection) -> anyhow::Result<()> {
     connection.execute_batch("CREATE TABLE IF NOT EXISTS __sys_raft_clients (
         client_id BLOB PRIMARY KEY CHECK(typeof(client_id)='blob' AND length(client_id)=16),
         last_sequence BLOB NOT NULL CHECK(typeof(last_sequence)='blob' AND length(last_sequence)=8),
@@ -357,6 +357,8 @@ pub(super) fn install(connection: &Connection) -> anyhow::Result<()> {
         rpc_owner INTEGER NOT NULL DEFAULT 0 CHECK(rpc_owner IN (0,1,2,3,4)),
         rpc_due INTEGER CHECK(rpc_due IS NULL OR (typeof(rpc_due)='integer' AND rpc_due>0)),
         binding_claim BLOB,
+        binding_recovery_pin INTEGER NOT NULL DEFAULT 0
+            CHECK(binding_recovery_pin IN (0,1) AND (binding_recovery_pin=0 OR rpc_owner=0)),
         CHECK((rpc_owner IN (3,4) AND substr(client_id,1,4)=X'52434231'
            AND typeof(binding_claim)='blob' AND length(binding_claim)=32)
            OR (rpc_owner NOT IN (3,4) AND binding_claim IS NULL)),
@@ -795,12 +797,61 @@ pub(super) fn complete_rpc(
     Ok(())
 }
 
-pub(super) fn record(
+pub(crate) fn record(
     connection: &Connection,
     request: &CommandRequest,
     result: Vec<u8>,
 ) -> anyhow::Result<()> {
-    record_row(connection, request, result, None)
+    record_row(connection, request, result, None, false)
+}
+
+/// Insert the ordinary result and its recovery retention bit together. The
+/// caller has staged the exact source transition in the same transaction.
+pub(crate) fn record_pinned_binding_recovery(
+    connection: &Connection,
+    request: &CommandRequest,
+    result: Vec<u8>,
+) -> anyhow::Result<()> {
+    use crate::storage::raft_binding_recovery::{
+        ClaimOutcome, CLAIM, SETTLE, SETTLE_ABORT, SETTLE_ARMED,
+    };
+    let pin = match request.operation.as_str() {
+        CLAIM => {
+            ClaimOutcome::from_result(&result).is_some_and(|outcome| outcome != ClaimOutcome::Gone)
+        }
+        SETTLE | SETTLE_ABORT | SETTLE_ARMED => result == [1],
+        _ => false,
+    };
+    anyhow::ensure!(
+        pin && !connection.is_autocommit(),
+        CommandFailure::CorruptState
+    );
+    record_row(connection, request, result, None, true)
+}
+
+/// Release the exact previously proven ordinary receipt. The source phase
+/// transition and this fixed-width change commit in the same transaction.
+pub(crate) fn release_binding_recovery_pin(
+    connection: &Connection,
+    reference: &crate::storage::raft_binding_recovery::ReceiptReference,
+    operation: &str,
+    request_digest: [u8; 32],
+    result: u8,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+    let minimum = i64::from(
+        crate::storage::raft_binding_recovery::durability(reference.durability)? == Durability::S3,
+    );
+    let changed = connection.execute(
+        "UPDATE __sys_raft_receipts SET binding_recovery_pin=0
+         WHERE client_id=?1 AND sequence=?2 AND minimum_durability=?3 AND retry_until=?4
+         AND operation=?5 AND request_digest=?6 AND result=?7 AND rpc_owner=0 AND binding_recovery_pin=1",
+        params![reference.client.as_slice(), reference.sequence.to_be_bytes().as_slice(),
+            minimum, reference.retry_until_ms.to_be_bytes().as_slice(), operation,
+            request_digest.as_slice(), [result].as_slice()],
+    )?;
+    anyhow::ensure!(changed == 1, CommandFailure::CorruptState);
+    Ok(())
 }
 
 fn record_row(
@@ -808,6 +859,7 @@ fn record_row(
     request: &CommandRequest,
     result: Vec<u8>,
     sealed_claim: Option<[u8; 32]>,
+    binding_recovery_pin: bool,
 ) -> anyhow::Result<()> {
     let id = request.id.client.bytes();
     let sequence = request.id.sequence().to_be_bytes();
@@ -825,6 +877,7 @@ fn record_row(
         request,
         result,
         sealed_claim.map(|claim| (BindingOwner::Sealed, claim)),
+        binding_recovery_pin,
     )?;
     Ok(())
 }
@@ -839,6 +892,7 @@ fn insert_receipt(
     request: &CommandRequest,
     result: Vec<u8>,
     binding: Option<(BindingOwner, [u8; 32])>,
+    binding_recovery_pin: bool,
 ) -> rusqlite::Result<()> {
     let id = request.id.client.bytes();
     let sequence = request.id.sequence().to_be_bytes();
@@ -848,11 +902,11 @@ fn insert_receipt(
         Some((BindingOwner::Tentative { due }, claim)) => (4, Some(claim), Some(due)),
     };
     connection.execute("INSERT INTO __sys_raft_receipts
-        (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,binding_claim,rpc_due)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![id.as_slice(),sequence.as_slice(),&request.operation,
+        (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,binding_claim,rpc_due,binding_recovery_pin)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id.as_slice(),sequence.as_slice(),&request.operation,
         request.contract_digest.as_slice(),request.request_digest.as_slice(),result,
         if request.durability==Durability::S3 {1} else {0},request.retry_until_ms.to_be_bytes().as_slice(),
-        claim.map(|_| 1_u64.to_be_bytes()),owner,claim.as_ref().map(|claim| claim.as_slice()),due])?;
+        claim.map(|_| 1_u64.to_be_bytes()),owner,claim.as_ref().map(|claim| claim.as_slice()),due,binding_recovery_pin])?;
     Ok(())
 }
 
@@ -889,7 +943,7 @@ pub(super) fn prune(
     let retained: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts
-        WHERE client_id=?1 AND sequence<=?2 AND retry_until>=?3)",
+        WHERE client_id=?1 AND sequence<=?2 AND (retry_until>=?3 OR binding_recovery_pin=1))",
             params![
                 id.bytes().as_slice(),
                 through.to_be_bytes().as_slice(),
@@ -919,17 +973,13 @@ pub(super) fn prune(
 }
 
 /// A contiguous prefix is eligible only if its receipts no longer own live
-/// payloads or stand in for an unconfirmed binding settlement.
+/// payloads. Receipt deadlines and binding pins are checked in the prefix itself.
 pub(super) fn dependents_prunable(
     connection: &Connection,
     id: ClientId,
     through: u64,
 ) -> Result<bool, ExecutionError> {
-    Ok(
-        crate::storage::raft_payloads::prunable(connection, id, through).map_err(storage)?
-            && crate::storage::raft_binding_recovery::prunable(connection, id, through)
-                .map_err(storage)?,
-    )
+    crate::storage::raft_payloads::prunable(connection, id, through).map_err(storage)
 }
 
 /// Consume an unused outgoing-binding sequence without invoking application
@@ -1230,7 +1280,7 @@ pub(super) fn seal_binding_sequence(
             original_limits.max_client_identities.saturating_sub(1);
     }
     preflight_identity(connection, request, &original_limits, None)?;
-    record_row(connection, request, Vec::new(), Some(source_claim)).map_err(storage)?;
+    record_row(connection, request, Vec::new(), Some(source_claim), false).map_err(storage)?;
     Ok(BindingSequenceState::SealedUnused)
 }
 
@@ -1290,6 +1340,7 @@ pub(super) fn reserve_binding_sequence(
         request,
         Vec::new(),
         Some((BindingOwner::Tentative { due }, source_claim)),
+        false,
     )
     .map_err(reservation_storage)?;
     if limits.receipt_reserve_bytes != 0 {

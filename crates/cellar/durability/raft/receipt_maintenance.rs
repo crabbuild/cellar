@@ -200,7 +200,7 @@ pub(super) fn plan(
         }
         let maximum = older.min((limits.max_rows_per_command - plan.rows_scanned) as u64) as usize;
         let mut statement = connection.prepare(
-            "SELECT sequence,retry_until FROM __sys_raft_receipts WHERE client_id=?1 AND sequence>?2 AND sequence<?3 ORDER BY sequence LIMIT ?4"
+            "SELECT sequence,retry_until,binding_recovery_pin FROM __sys_raft_receipts WHERE client_id=?1 AND sequence>?2 AND sequence<?3 ORDER BY sequence LIMIT ?4"
         ).map_err(storage)?;
         let mut rows = statement
             .query(params![
@@ -216,12 +216,13 @@ pub(super) fn plan(
         while let Some(row) = rows.next().map_err(storage)? {
             let sequence = number(row.get(0).map_err(storage)?)?;
             let deadline = number(row.get(1).map_err(storage)?)?;
+            let pinned: bool = row.get(2).map_err(storage)?;
             if through.checked_add(1) != Some(sequence) {
                 return Err(corrupt());
             }
             plan.rows_scanned += 1;
             visited += 1;
-            if deadline >= now {
+            if deadline >= now || pinned {
                 retained = true;
                 break;
             }

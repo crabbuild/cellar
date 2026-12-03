@@ -3,7 +3,9 @@
 //! Recovery operates on committed identities, never by replaying a native frame.
 
 use super::{as_framework_sql, raft_bindings::IntentWire};
-use crate::application::consensus::{CellHistory, CommandFailure, Durability, GroupHistory};
+use crate::application::consensus::{
+    command_request_digest, CellHistory, CommandFailure, Durability, GroupHistory,
+};
 use crate::raft::execution::CommandRequest;
 use anyhow::{ensure, Result};
 use cellar_logic::{
@@ -567,6 +569,8 @@ pub(crate) fn claim(
     })
 }
 
+/// A new phase-5 reference needs the pin on its ordinary command receipt.
+/// Absent or already settled intents have no new pin to install.
 pub(crate) fn settle(
     connection: &Connection,
     history: &CellHistory,
@@ -574,11 +578,11 @@ pub(crate) fn settle(
     policy: Durability,
     settlement: &Settlement,
     request: &CommandRequest,
-) -> Result<()> {
+) -> Result<bool> {
     as_framework_sql(|| {
         ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
         let Some((pending, phase)) = read(connection, &settlement.key)? else {
-            return Ok(());
+            return Ok(false);
         };
         validate_source(&pending, history, origin, policy)?;
         ensure!(
@@ -603,8 +607,11 @@ pub(crate) fn settle(
                 pending.recovery == Some(RecoveryReceipt::Settlement(reference)),
                 CommandFailure::CommandConflict
             );
-            return Ok(());
+            return Ok(false);
         }
+        let Some(RecoveryReceipt::Claim(prior)) = &pending.recovery else {
+            anyhow::bail!(CommandFailure::CorruptState);
+        };
         let body = &pending.body;
         if outcome == ClaimOutcome::AbortReservation {
             super::raft_bindings::reserved_destination(
@@ -631,7 +638,14 @@ pub(crate) fn settle(
         let count=connection.execute("UPDATE __sys_raft_binding_intents SET phase=5,args=X'',recovery_receipt=?5,recovery_client=?6,recovery_sequence=?7 WHERE parent_client=?1 AND parent_sequence=?2 AND ordinal=?3 AND fingerprint=?4 AND phase=4",
             params![settlement.key.client.as_slice(),settlement.key.sequence.to_be_bytes().as_slice(),settlement.key.ordinal.to_be_bytes().as_slice(),settlement.key.fingerprint.as_slice(),encoded,reference.client.as_slice(),reference.sequence.to_be_bytes().as_slice()])?;
         ensure!(count == 1, CommandFailure::CorruptState);
-        Ok(())
+        crate::raft::receipts::release_binding_recovery_pin(
+            connection,
+            prior,
+            CLAIM,
+            command_request_digest(&serde_json::to_vec(&pending.claim_request())?),
+            prior.outcome as u8,
+        )?;
+        Ok(true)
     })
 }
 
@@ -656,22 +670,19 @@ pub(crate) fn confirm(
                 && matches!(pending.recovery, Some(RecoveryReceipt::Settlement(ref receipt)) if receipt == &confirmation.receipt),
             CommandFailure::CommandConflict
         );
+        let settlement = Settlement {
+            key: confirmation.key.clone(),
+            digest: confirmation.digest,
+            candidate_lost: confirmation.receipt.candidate_lost,
+        };
+        crate::raft::receipts::release_binding_recovery_pin(
+            connection,
+            &confirmation.receipt,
+            confirmation.receipt.outcome.settlement_operation(),
+            command_request_digest(&serde_json::to_vec(&settlement)?),
+            1,
+        )?;
         remove(connection, &confirmation.key)
-    })
-}
-
-/// The current recovery phase owns its exact receipt after the retry horizon.
-/// Advancing the phase releases that pin after the owner has proven the output.
-pub(crate) fn prunable(
-    connection: &Connection,
-    client: cellar_logic::consensus::ClientId,
-    through: u64,
-) -> Result<bool> {
-    as_framework_sql(|| {
-        if !present(connection)? {
-            return Ok(true);
-        }
-        Ok(!connection.query_row("SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE phase IN(4,5) AND recovery_client=?1 AND recovery_sequence<=?2)", params![client.bytes().as_slice(),through.to_be_bytes().as_slice()], |row| row.get::<_,bool>(0))?)
     })
 }
 

@@ -8,7 +8,15 @@ use cellar_logic::{
 };
 
 fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
-    let db = Connection::open_in_memory()?;
+    fixture_on(Connection::open_in_memory()?, phase, 256 * 1024)
+}
+
+fn fixture_on(
+    db: Connection,
+    phase: u8,
+    input_bytes: usize,
+) -> Result<(Connection, CellHistory, Origin, Key)> {
+    crate::raft::receipts::install(&db)?;
     super::super::raft_bindings::install(&db)?;
     db.execute_batch("CREATE TABLE business(value); INSERT INTO business VALUES(37)")?;
     let scope = CellHistory {
@@ -34,7 +42,7 @@ fn fixture(phase: u8) -> Result<(Connection, CellHistory, Origin, Key)> {
     };
     let mut child_client = [8; 16];
     child_client[..4].copy_from_slice(b"RCB1");
-    let args = vec![0x91; 256 * 1024];
+    let args = vec![0x91; input_bytes];
     let body = IntentWire {
         epoch: scope.incarnation.bytes(),
         lane: 0,
@@ -125,6 +133,52 @@ fn claim_request(durability: Durability) -> CommandRequest {
     request.operation = CLAIM.into();
     request.durability = durability;
     request
+}
+
+fn claim(
+    db: &Connection,
+    scope: &CellHistory,
+    origin: Origin,
+    now: u64,
+    claim: &Claim,
+    request: &CommandRequest,
+) -> Result<ClaimOutcome> {
+    let mut request = request.clone();
+    request.request_digest = command_request_digest(&serde_json::to_vec(claim)?);
+    let outcome = super::claim(db, scope, origin, now, claim, &request)?;
+    if outcome != ClaimOutcome::Gone {
+        crate::raft::receipts::record_pinned_binding_recovery(db, &request, vec![outcome as u8])?;
+    }
+    Ok(outcome)
+}
+
+fn settle(
+    db: &Connection,
+    scope: &CellHistory,
+    origin: Origin,
+    policy: Durability,
+    settlement: &Settlement,
+    request: &CommandRequest,
+) -> Result<bool> {
+    let mut request = request.clone();
+    request.request_digest = command_request_digest(&serde_json::to_vec(settlement)?);
+    let changed = super::settle(db, scope, origin, policy, settlement, &request)?;
+    if changed {
+        crate::raft::receipts::record_pinned_binding_recovery(db, &request, vec![1])?;
+    }
+    Ok(changed)
+}
+
+fn pinned(db: &Connection, id: CommandId) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts
+         WHERE client_id=?1 AND sequence=?2 AND binding_recovery_pin=1)",
+        params![
+            id.client.bytes().as_slice(),
+            id.sequence().to_be_bytes().as_slice()
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 fn busy(db: &Connection) -> Result<bool> {
@@ -482,7 +536,7 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
         && receipt.retry_until_ms == request.retry_until_ms && receipt.durability == 2
         && receipt.outcome == ClaimOutcome::BeforeDispatch)
     );
-    assert!(!prunable(&db, request.id.client, request.id.sequence())?);
+    assert!(pinned(&db, request.id)?);
     assert_eq!(reserved_slots(&db)?, 2);
     let mut successor_claim = request.clone();
     successor_claim.id = CommandId::new(request.id.client, 2)?;
@@ -541,12 +595,8 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
         anyhow::bail!("expected the settlement's receipt pin");
     };
     assert_eq!(reference.client, maintenance().id.client.bytes());
-    assert!(prunable(&db, request.id.client, request.id.sequence())?);
-    assert!(!prunable(
-        &db,
-        maintenance().id.client,
-        maintenance().id.sequence()
-    )?);
+    assert!(!pinned(&db, request.id)?);
+    assert!(pinned(&db, maintenance().id)?);
     assert_eq!(reserved_slots(&db)?, 1);
     assert_eq!(
         claim(&db, &scope, origin, 1000, &claim_input, &request)?,
@@ -574,15 +624,16 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
         "UPDATE __sys_raft_binding_lanes SET sequence=?1,busy=1",
         [2_u64.to_be_bytes().as_slice()],
     )?;
-    settle(
+    assert!(!settle(
         &db,
         &scope,
         origin,
         Durability::S3,
         &settlement,
         &maintenance(),
-    )?;
+    )?);
     assert!(busy(&db)?);
+    assert!(pinned(&db, maintenance().id)?);
     let mut confirmation = Confirmation {
         key: key.clone(),
         digest: waiting.digest,
@@ -595,14 +646,120 @@ fn recovery_claim_and_exact_settlement_preserve_business_and_original_identity()
     confirm(&db, &scope, origin, Durability::S3, &confirmation)?;
     assert!(busy(&db)?, "confirmation GC released a reused lane");
     assert_eq!(rows(&db, "__sys_raft_binding_intents")?, 0);
-    assert!(prunable(
-        &db,
-        maintenance().id.client,
-        maintenance().id.sequence()
-    )?);
+    assert!(!pinned(&db, maintenance().id)?);
     assert_eq!(reserved_slots(&db)?, 0);
     confirm(&db, &scope, origin, Durability::S3, &confirmation)?;
     db.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+#[test]
+fn source_recovery_keeps_ordinary_receipt_pins_at_the_large_page_ceiling() -> Result<()> {
+    use crate::raft::receipts;
+    let db = Connection::open_in_memory()?;
+    db.pragma_update(None, "page_size", 65_536)?;
+    let (db, scope, origin, key) = fixture_on(db, 0, 64)?;
+    db.execute_batch("CREATE TABLE pressure(payload BLOB)")?;
+    db.pragma_update(None, "max_page_count", 16)?;
+    let pages = || db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0));
+    while pages()? < 16 {
+        db.execute("INSERT INTO pressure VALUES(zeroblob(65536))", [])?;
+    }
+    assert_eq!(pages()?, 16);
+    assert_eq!(
+        db.pragma_query_value(None, "freelist_count", |row| row.get::<_, u32>(0))?,
+        0
+    );
+    assert_eq!(
+        db.execute("INSERT INTO pressure VALUES(zeroblob(1048576))", [])
+            .unwrap_err()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull),
+    );
+
+    let pending = due(&db, 1000)?.unwrap();
+    let claim = pending.claim_request();
+    let mut claimant = claim_request(Durability::S3);
+    claimant.request_digest = command_request_digest(&serde_json::to_vec(&claim)?);
+    db.execute_batch("BEGIN")?;
+    let outcome = super::claim(&db, &scope, origin, 1000, &claim, &claimant)?;
+    assert_eq!(outcome, ClaimOutcome::BeforeDispatch);
+    let reference = ReceiptReference::new(&claimant, false, outcome);
+    assert!(due(&db, 1000)?.unwrap().recovery == Some(RecoveryReceipt::Claim(reference)));
+    assert!(!pinned(&db, claimant.id)?);
+    receipts::record_pinned_binding_recovery(&db, &claimant, vec![outcome as u8])?;
+    db.execute_batch("COMMIT")?;
+    assert!(pinned(&db, claimant.id)?);
+
+    let settlement = Settlement {
+        key: key.clone(),
+        digest: pending.digest,
+        candidate_lost: false,
+    };
+    let mut settler = maintenance();
+    settler.request_digest = command_request_digest(&serde_json::to_vec(&settlement)?);
+    db.execute_batch("BEGIN")?;
+    assert!(super::settle(
+        &db,
+        &scope,
+        origin,
+        Durability::S3,
+        &settlement,
+        &settler
+    )?);
+    assert!(!pinned(&db, claimant.id)?);
+    assert!(!pinned(&db, settler.id)?);
+    db.execute_batch(
+        "CREATE TEMP TRIGGER refuse_recovery_receipt BEFORE INSERT ON __sys_raft_receipts
+         BEGIN SELECT RAISE(ABORT, 'injected receipt insert failure'); END",
+    )?;
+    let error = receipts::record_pinned_binding_recovery(&db, &settler, vec![1]).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("injected receipt insert failure"));
+    db.execute_batch("ROLLBACK; BEGIN")?;
+    assert!(pinned(&db, claimant.id)?);
+    assert!(busy(&db)?);
+    assert_eq!(read(&db, &key)?.unwrap().1, 4);
+    assert!(settle(
+        &db,
+        &scope,
+        origin,
+        Durability::S3,
+        &settlement,
+        &settler
+    )?);
+    db.execute_batch("COMMIT")?;
+    assert!(!pinned(&db, claimant.id)?);
+    assert!(pinned(&db, settler.id)?);
+
+    let confirmation = Confirmation {
+        key: key.clone(),
+        digest: pending.digest,
+        receipt: ReceiptReference::new(&settler, false, outcome),
+    };
+    let mut confirmer = settler.clone();
+    confirmer.id = CommandId::new(settler.id.client, 3)?;
+    confirmer.operation = CONFIRM.into();
+    confirmer.request_digest = command_request_digest(&serde_json::to_vec(&confirmation)?);
+    db.execute_batch("BEGIN")?;
+    confirm(&db, &scope, origin, Durability::S3, &confirmation)?;
+    assert!(!pinned(&db, settler.id)?);
+    db.execute_batch("ROLLBACK; BEGIN")?;
+    assert!(pinned(&db, settler.id)?);
+    assert_eq!(read(&db, &key)?.unwrap().1, 5);
+    confirm(&db, &scope, origin, Durability::S3, &confirmation)?;
+    receipts::record(&db, &confirmer, vec![1])?;
+    db.execute_batch("COMMIT")?;
+    assert_eq!(pages()?, 16);
+    assert!(!pinned(&db, settler.id)?);
+    assert!(!pinned(&db, confirmer.id)?);
+    assert!(read(&db, &key)?.is_none());
+    let results: Vec<Vec<u8>> = db
+        .prepare("SELECT result FROM __sys_raft_receipts ORDER BY sequence")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(results, [vec![outcome as u8], vec![1], vec![1]]);
     Ok(())
 }
 

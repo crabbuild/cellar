@@ -449,9 +449,13 @@ Recovery claims an open reservation as a pre-arm abort and an armed
 reservation as retirement. The claim discards the stored input in the same
 transaction that fences dispatch. The original identity and request digest
 remain available for recovery proof. The target requests prove the exact source
-claim while holding the target turn. Pre-arm abort deletes the tentative row
-and releases a virgin client slot. Armed retirement seals a tentative
-row in place. For an unfinished child, the joined target writer can settle
+claim while holding the target turn. Each claim or settlement retains its normal
+command receipt when the source phase and that receipt commit together. The
+source intent carries the exact reference used to rediscover the receipt and
+prove its durability. A flag on the linked receipt prevents pruning until
+the next source phase releases it in the same transaction. Pre-arm abort
+deletes the tentative row and releases a virgin client slot. Armed retirement
+seals a tentative row in place. For an unfinished child, the joined target writer can settle
 the original due checkpoint in place after checking for unfinished descendants.
 An already-terminal child supplies its existing receipt. Target mutations
 use a dedicated image proposal and allocate zero command receipts. A caller
@@ -476,10 +480,10 @@ receipt and rolled back. Exact armed retirement committed the original
 checkpoint as `Interrupted` at the same page limit. General invocation
 expiry and first-checkpoint index admission still need byte-cap coverage.
 
-The source has a separate byte-cap gap. Fixed-page SQLite controls isolated
-five allocations: the claim reference, insertion into the recovery pin
-index, a same-width rekey of that index at settlement, the first system
+The source has a separate byte-cap gap. Earlier fixed-page SQLite controls
+isolated the claim reference, pin insertion and rekey, the first system
 client watermark, and the ordinary receipt that commits the transition.
+Storing the pin on the ordinary receipt removed the separate index operations.
 Inserting the ordinary receipt can fail after the settlement update succeeds
 and roll back the entire transition. Releasing the stored input at claim
 helps when pages are available, but a completely full image can still

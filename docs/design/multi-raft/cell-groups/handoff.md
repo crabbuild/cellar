@@ -26,9 +26,13 @@ JavaScript and 592 Python cells.
    fresh and existing destinations. A successor now releases stored input
    in the transaction that claims an invocation and preserves the exact
    target proof. The fixed-cap SQLite check passed with one spare page for
-   a 256 KiB input. With no spare pages the claim still fails. Physical
-   funding for the source claim and settlement receipts and independent
-   owner loss remain due.
+   a 256 KiB input. The source now pins the ordinary recovery receipt at
+   insertion and clears the prior pin in the same transaction that advances
+   the intent. This removes the separate pin index and cuts over the shared
+   receipt layout. At a full 1 MiB image with 64 KiB pages, claim, settlement
+   and confirmation retained their ordinary receipts. Other page layouts
+   can still refuse a claim or settlement when the image is full. Physical
+   funding for peak allocation and independent owner loss remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and
@@ -55,6 +59,9 @@ JavaScript and 592 Python cells.
    lifecycle fixture checks same-cell writes after the guest parks and context
    revocation on cancellation. The hosted V8 fixture passed the same-cell
    writer check and retired the parked context after a higher-term election.
+   A separate V8 overload probe reached its five-second ingress deadline
+   and returned `Ambiguous` on the unchanged fixture and after parking
+   the held writer. Its typed overload result remains unverified.
    Report assembly verifies feature-specific
    executable and package digests, with Node, V8 and CPython storage package
    checks. The hosted Node test used two independent Raft groups and passed

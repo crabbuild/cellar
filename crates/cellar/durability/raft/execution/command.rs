@@ -143,7 +143,12 @@ pub(super) fn record(
         return Err(anyhow::Error::new(CommandFailure::Overloaded));
     }
     let connection = transaction.framework()?;
-    receipts::record(&connection, &attempt.request, result)?;
+    if let Some(id) = transaction.binding_receipt_pin() {
+        anyhow::ensure!(id == attempt.request.id, CommandFailure::CorruptState);
+        receipts::record_pinned_binding_recovery(&connection, &attempt.request, result)?;
+    } else {
+        receipts::record(&connection, &attempt.request, result)?;
+    }
     check_capacity(limits, &connection)
 }
 
