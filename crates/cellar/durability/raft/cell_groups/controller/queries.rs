@@ -4,6 +4,7 @@
 use super::admission::Retention;
 use super::calls::Delivery;
 use super::*;
+use crate::raft::cell_groups::dispatch::QueryControllerAdmission;
 use crate::raft::cell_groups::{
     CellDispatchError, CellQueryInvocation, CellQueryResponse, CellSqlOptions,
 };
@@ -46,13 +47,21 @@ impl CellGroupController {
         let bytes = bytes
             .checked_add(commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?)
             .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
-        let permit = shared.commands.acquire(bytes).ok_or_else(|| {
+        let (budget, lane) = match invocation.controller_lane() {
+            QueryControllerAdmission::Ordinary => (&shared.commands, "ordinary"),
+            QueryControllerAdmission::BindingProof => (&shared.binding_proofs, "binding-proof"),
+            QueryControllerAdmission::ForwardedBindingProof => {
+                (&shared.forwarded_binding_proofs, "forwarded-binding-proof")
+            }
+        };
+        let permit = budget.acquire(bytes).ok_or_else(|| {
             tracing::debug!(
                 target: "cellar::raft::dispatch_admission",
+                lane,
                 bytes,
-                usage = ?shared.commands.usage(),
-                limits = ?shared.commands.capacity(),
-                "query refused by the controller command budget"
+                usage = ?budget.usage(),
+                limits = ?budget.capacity(),
+                "query refused by the controller budget"
             );
             CellDispatchError::Runtime(RuntimeError::Overloaded)
         })?;

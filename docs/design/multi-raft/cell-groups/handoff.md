@@ -752,8 +752,12 @@ target reservation and source arm committed in the native run, but the
 target's armed-source read repeatedly returned `Runtime(Overloaded)`. The
 same refusal blocked EventStream Ack after retained restart. Both commands
 can retain the two ordinary controller slots while the proof read asks that
-budget for a third. Record controller admission alongside the proof before
-assigning its capacity. The unmanaged replacement drill reproduced
+budget for a third. Private source proofs now have separate controller limits
+for locally initiated and forwarded reads. Forwarded proofs can still enter
+while outbound proofs wait. The capacity fixture keeps exactly two ordinary
+slots. Run it on both minima and rerun EventStream Ack without changing the
+existing deadlines or independent source proofs. The unmanaged replacement
+drill reproduced
 a panic in directory inspection when called outside an execution domain.
 The preflight and begin path now poll that inspection in the owning Raft
 domain under the original deadline. Rerun replacement, then verify durable

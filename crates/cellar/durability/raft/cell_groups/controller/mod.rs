@@ -72,12 +72,14 @@ pub struct CellGroupControllerLimits {
     pub max_parallel_apply: usize,
     /// One node timer backs off transient SQL admission, never one timer per cell.
     pub retry_interval_ms: u64,
-    /// Shared by commands, queries, enrollments and registrations, including queued work, resolution
-    /// and unconsumed responses.
+    /// Ordinary commands, queries, enrollments and registrations, including
+    /// queued work and unconsumed responses. Also bounds each independent
+    /// S3 settlement and binding proof lane.
     pub max_commands: usize,
-    /// Invocation/input/options retention. S3 settlement and the single native
-    /// callback lane each have this byte ceiling: reserve three times this
-    /// value. SQL capture/apply/results retain separate SQL pool admission.
+    /// Invocation, input and option retention. Ordinary calls, S3 settlement,
+    /// native callbacks, and each of the two binding proof lanes have this
+    /// byte ceiling. Reserve five times this value. SQL captures, apply and
+    /// query results retain separate SQL pool admission.
     pub max_command_bytes: usize,
     /// Native callbacks (Queue deliveries, alarms, outbox and other leader-side
     /// work) admitted concurrently on this node, each on a distinct cell, within
@@ -123,6 +125,8 @@ impl From<RuntimeError> for CellGroupControllerError {
 pub struct CellGroupControllerUsage {
     pub ordinary: super::CellGroupAdmissionUsage,
     pub archive_settlement: super::CellGroupAdmissionUsage,
+    pub binding_proofs: super::CellGroupAdmissionUsage,
+    pub forwarded_binding_proofs: super::CellGroupAdmissionUsage,
     /// `max_callbacks` bounded internal callbacks can wait for ordinary child commands independently.
     pub callbacks: super::CellGroupAdmissionUsage,
     pub groups: usize,
@@ -177,6 +181,8 @@ struct Shared {
     limits: CellGroupControllerLimits,
     domain: crate::asyncrt::DomainToken,
     commands: Arc<crate::raft::budget::Budget>,
+    binding_proofs: Arc<crate::raft::budget::Budget>,
+    forwarded_binding_proofs: Arc<crate::raft::budget::Budget>,
     callbacks: Arc<crate::raft::budget::Budget>,
     callback_cells: Arc<admission::CallbackCells>,
     binding_turns: Arc<admission::CallbackCells>,
@@ -349,8 +355,11 @@ impl CellGroupController {
         }
         runtime.admit()?;
         let domain = runtime.log().domain();
+        // Both proof lanes can queue while ordinary commands and callbacks
+        // retain their slots. Forwarded proofs cannot wait on other forwarding
+        // requests to release the receiving node's admission.
         let (requests, receiver) =
-            tokio::sync::mpsc::channel(limits.max_commands + limits.max_callbacks);
+            tokio::sync::mpsc::channel(3 * limits.max_commands + limits.max_callbacks);
         let shared = Arc::new(Shared {
             admission_configuration: Mutex::new(()),
             public: OnceLock::new(),
@@ -361,6 +370,8 @@ impl CellGroupController {
             limits,
             domain: domain.clone(),
             commands: commands::budget(limits),
+            binding_proofs: commands::budget(limits),
+            forwarded_binding_proofs: commands::budget(limits),
             callbacks: crate::raft::budget::Budget::new(
                 limits.max_command_bytes,
                 limits.max_callbacks,
@@ -496,6 +507,10 @@ impl CellGroupController {
         CellGroupControllerUsage {
             ordinary: super::CellGroupAdmissionUsage::read(&shared.commands),
             archive_settlement: super::CellGroupAdmissionUsage::read(&shared.s3),
+            binding_proofs: super::CellGroupAdmissionUsage::read(&shared.binding_proofs),
+            forwarded_binding_proofs: super::CellGroupAdmissionUsage::read(
+                &shared.forwarded_binding_proofs,
+            ),
             callbacks: super::CellGroupAdmissionUsage::read(&shared.callbacks),
             active_effects: shared.active_effects.load(Ordering::Acquire),
             effect_turns: shared.effect_turns.load(Ordering::Relaxed),

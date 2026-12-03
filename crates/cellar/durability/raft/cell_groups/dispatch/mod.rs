@@ -523,7 +523,23 @@ pub struct CellQueryInvocation {
     _admission: Arc<Permit>,
 }
 
+pub(super) enum QueryControllerAdmission {
+    Ordinary,
+    BindingProof,
+    ForwardedBindingProof,
+}
+
 impl CellQueryInvocation {
+    pub(super) fn controller_lane(&self) -> QueryControllerAdmission {
+        match self.admission {
+            QueryAdmission::BindingPrepare(_) if self.remote_route.is_some() => {
+                QueryControllerAdmission::ForwardedBindingProof
+            }
+            QueryAdmission::BindingPrepare(_) => QueryControllerAdmission::BindingProof,
+            _ => QueryControllerAdmission::Ordinary,
+        }
+    }
+
     pub(crate) fn controller_admission(
         &self,
         domain: &DomainToken,
