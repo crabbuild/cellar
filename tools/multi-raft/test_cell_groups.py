@@ -222,7 +222,7 @@ class LiveBindingRecoveryCampaignTests(unittest.TestCase):
 class EventStreamCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 
-    def test_events_capture_native_and_axum_cases(self):
+    def test_events_capture_native_axum_and_retention_cases(self):
         self.campaign(suite="ordinary-event-stream")
 
     def test_events_refuse_success_with_no_selected_test(self):

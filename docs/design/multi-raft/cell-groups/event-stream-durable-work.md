@@ -417,6 +417,15 @@ RustFS backend. The campaign records exact native and Axum cases and both image
 forms. Its three TLS voters share one host-native process; this does not prove
 independent voter cgroup limits or host failure domains.
 
+The broker retention case uses a required consumer and a short configured
+record age. Both original records must remain readable while unacknowledged.
+After the first acknowledgement, its old cursor must return `CursorExpired`
+at the exact new floor, and the earlier continuation must still return the
+second record byte for byte. A retained restart must preserve the pruned
+frontier, both inbox effects and the difference between the superseded and
+latest Ack receipts. This covers logical cursor continuation. An in-flight
+physical reader across image reclamation remains a separate gate.
+
 Name-only selectors, operator catalog inventory/retirement proof routing,
 cross-deployment grant changes, movement/wake, sustained capacity and all-voter
 disk loss retain separate implementation or qualification gates. The

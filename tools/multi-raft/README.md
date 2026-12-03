@@ -727,13 +727,15 @@ python3 tools/multi-raft/cell_groups.py --suite ordinary-event-stream \
   --output /tmp/cellar-raft-events-001 --keep-going
 ```
 
-Commit source changes before starting. Both exact cases exercise materialized
+Commit source changes before starting. The two end-to-end cases exercise materialized
 and extent images, independent source/destination durability, rollback and wire
 admission, blocked destination archive, retained restart, outbox settlement,
 inbox deduplication, lease replay/retry/extension, acknowledgement replay,
 pause/resume and terminal seals. Public reads and empty subscription polling
-run through native HTTP and Axum. Success requires each selected test's exact
-libtest result; a failed case keeps the campaign failed.
+run through native HTTP and Axum. A third case checks required-consumer
+retention, including the committed cursor floor and acknowledgement receipt
+rollover after restart. Success requires each selected test's exact libtest
+result; a failed case keeps the campaign failed.
 
 Three TLS voters share one native process. The owned RustFS container has
 1-vCPU/2-GiB limits, but this suite does not measure independent voter cgroups.
