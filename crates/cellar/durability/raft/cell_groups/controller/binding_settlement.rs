@@ -1,16 +1,20 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Own target reservation settlement through acknowledgement or late apply.
+//! Own receipt-free settlement through acknowledgement or late apply.
 use super::*;
 use crate::raft::cell_groups::{
     BindingTargetProof, CellDispatchError, CellExecutionAuthority, CellGroupDispatcher,
     CellSqlOptions,
 };
-use crate::raft::execution::{binding_seal, BindingSettlement, CommandAttempt};
-use crate::raft::host_sql::cell_groups::{
-    CellSqlBindingReconciliation, CellSqlBindingSettlement, CellSqlSubmission,
+use crate::raft::execution::{
+    binding_seal, CommandAttempt, ReceiptSettlement, ReceiptSettlementWork,
 };
-use crate::raft::receipts::BindingReservationDecision;
+use crate::raft::host_sql::cell_groups::{
+    CellSqlReceiptReconciliation, CellSqlReceiptSettlement, CellSqlSubmission,
+};
+use crate::raft::receipts::{
+    BindingReservationDecision, BindingSettlementOutcome, StagedInvocationExpiry,
+};
 use cellar_logic::{
     cell_group::{CellHistory, GroupHistory},
     consensus::CommandFailure,
@@ -22,11 +26,153 @@ pub(super) struct Request {
     pub options: CellSqlOptions,
     pub authority: CellExecutionAuthority,
     pub attempt: CommandAttempt,
-    pub settlement: BindingSettlement,
-    pub original: binding_seal::Request,
+    pub settlement: ReceiptSettlement,
     pub deadline: u64,
-    pub reply: oneshot::Sender<Result<BindingTargetProof, CellDispatchError>>,
+    pub reply: Reply,
     pub retention: admission::Retention,
+}
+
+pub(super) enum Reply {
+    Binding {
+        original: binding_seal::Request,
+        reply: oneshot::Sender<Result<BindingTargetProof, CellDispatchError>>,
+    },
+    Invocation(oneshot::Sender<Result<(), CellDispatchError>>),
+}
+
+impl Reply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Binding { reply, .. } => reply.is_closed(),
+            Self::Invocation(reply) => reply.is_closed(),
+        }
+    }
+
+    fn send(self, result: Result<Option<BindingTargetProof>, CellDispatchError>) {
+        match self {
+            Self::Binding { reply, .. } => {
+                let _ = reply.send(result.and_then(|proof| {
+                    proof.ok_or(CellDispatchError::Invalid(
+                        "binding settlement proof missing",
+                    ))
+                }));
+            }
+            Self::Invocation(reply) => {
+                let _ = reply.send(result.map(drop));
+            }
+        }
+    }
+}
+
+pub(super) async fn expire_invocation(
+    shared: &Shared,
+    dispatcher: &CellGroupDispatcher,
+    mut options: CellSqlOptions,
+    discovered: &CellExecutionAuthority,
+    staged: StagedInvocationExpiry,
+    deadline: u64,
+) -> Result<(), CellDispatchError> {
+    let cell = discovered.cell().version.history.clone();
+    let route = discovered.route();
+    let work = shared
+        .registration()
+        .map_err(CellDispatchError::Runtime)?
+        .work
+        .take();
+    let turn = shared
+        .binding_turns
+        .acquire(&cell)
+        .map_err(CellDispatchError::Runtime)?;
+    let authority = shared
+        .runtime
+        .independent_cell_authority(route.history, cell.clone())
+        .await
+        .map_err(CellDispatchError::Runtime)?;
+    if authority.route() != route
+        || authority.term() != discovered.term()
+        || expired(shared, deadline)?
+    {
+        return Err(CellDispatchError::Runtime(RuntimeError::NotReady));
+    }
+    let option_bytes =
+        super::commands::option_bytes(&mut options).map_err(CellDispatchError::Runtime)?;
+    let permit = option_bytes
+        .checked_add(4096)
+        .and_then(|bytes| shared.commands.acquire(bytes))
+        .ok_or(CellDispatchError::Runtime(RuntimeError::Overloaded))?;
+    use rand::RngCore as _;
+    let mut rng = crate::asyncrt::rng("invocation-receipt-settlement");
+    let mut proposal = [0; 16];
+    let mut preview = [0; 16];
+    let mut random = [0; 32];
+    rng.fill_bytes(&mut proposal);
+    rng.fill_bytes(&mut preview);
+    rng.fill_bytes(&mut random);
+    let attempt = CommandAttempt {
+        request: staged.original().clone(),
+        proposal: cellar_logic::consensus::ProposalId::new(proposal)
+            .map_err(|_| CellDispatchError::Invalid("invocation settlement proposal"))?,
+        preview: cellar_ltx::generation::ImageId::new(preview)
+            .map_err(|_| CellDispatchError::Invalid("invocation settlement image"))?,
+        inputs: crate::storage::CommandInputs {
+            now_unix_millis: u64::try_from(crate::asyncrt::wall_ms())
+                .map_err(|_| CellDispatchError::Invalid("invocation settlement clock"))?,
+            random,
+        },
+    };
+    let settlement = ReceiptSettlement {
+        target_history: crate::raft::cell_groups::cell_image_history_digest(&cell),
+        target_term: authority.term(),
+        work: ReceiptSettlementWork::Invocation(staged),
+    };
+    let (reply, receiver) = oneshot::channel();
+    shared
+        .requests
+        .try_send(requests::Request::ReceiptSettlement(Box::new(Request {
+            dispatcher: dispatcher.clone(),
+            options,
+            authority,
+            attempt,
+            settlement,
+            deadline,
+            reply: Reply::Invocation(reply),
+            retention: admission::Retention {
+                _permit: permit,
+                _work: work,
+                _callback: None,
+                binding_turn: Some(turn),
+            },
+        })))
+        .map_err(|error| {
+            CellDispatchError::Runtime(match error {
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
+                tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
+            })
+        })?;
+    tokio::pin!(receiver);
+    loop {
+        if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CellDispatchError::Runtime(RuntimeError::Closed));
+        }
+        let now = shared
+            .domain
+            .mono_ms()
+            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+        if now >= deadline {
+            return Err(CellDispatchError::Runtime(RuntimeError::DeadlineExceeded));
+        }
+        // Shutdown joins effects before retiring the controller's SQL producers.
+        // Dropping this waiter leaves the admitted proposal owned by the controller.
+        let timer = shared
+            .domain
+            .sleep_until(now.saturating_add(100).min(deadline))
+            .map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?;
+        crate::asyncrt::select_biased! {
+            "invocation settlement effect deadline and shutdown";
+            _ = timer => (),
+            result = &mut receiver => return result.map_err(|_| CellDispatchError::Runtime(RuntimeError::Closed))?,
+        }
+    }
 }
 
 pub(super) struct Unresolved {
@@ -49,14 +195,13 @@ impl Request {
             authority,
             attempt,
             settlement,
-            original,
             deadline,
             reply,
             retention,
         } = self;
         let cell = authority.cell().version.history.clone();
         let route = authority.route().clone();
-        let kind = observation_kind(settlement.decision);
+        let work = settlement.work.clone();
         let mut unresolved = false;
         let result = async {
             if reply.is_closed() || expired(shared, deadline)? {
@@ -76,17 +221,37 @@ impl Request {
                 &mut unresolved,
             )
             .await?;
-            dispatcher
-                .observe_binding_target(
-                    &runtime,
-                    &sql,
-                    options,
-                    &cell,
-                    (&route, deadline),
-                    (&original, kind),
-                )
-                .await?
-                .ok_or(CellDispatchError::Runtime(RuntimeError::NotReady))
+            match (&reply, work) {
+                (
+                    Reply::Binding { original, .. },
+                    ReceiptSettlementWork::Binding { decision, .. },
+                ) => dispatcher
+                    .observe_binding_target(
+                        &runtime,
+                        &sql,
+                        options,
+                        &cell,
+                        (&route, deadline),
+                        (original, observation_kind(decision)),
+                    )
+                    .await?
+                    .map(Some)
+                    .ok_or(CellDispatchError::Runtime(RuntimeError::NotReady)),
+                (Reply::Invocation(_), ReceiptSettlementWork::Invocation(staged)) => {
+                    dispatcher
+                        .prove_invocation_expiry(
+                            &runtime,
+                            &sql,
+                            options,
+                            &cell,
+                            (&route, deadline),
+                            staged,
+                        )
+                        .await?;
+                    Ok(None)
+                }
+                _ => Err(CellDispatchError::Invalid("receipt settlement output kind")),
+            }
         }
         .await;
         if unresolved {
@@ -100,16 +265,16 @@ impl Request {
                 }
                 _ => CellGroupControllerError::Invalid("unresolved binding settlement producer"),
             };
-            let _ = reply.send(Err(CellDispatchError::Runtime(
+            reply.send(Err(CellDispatchError::Runtime(
                 RuntimeError::GroupQuarantined,
             )));
-            requests::Completed::BindingSettlement(Box::new(Unresolved {
+            requests::Completed::ReceiptSettlement(Box::new(Unresolved {
                 group: route.history,
                 failure,
                 _retention: retention,
             }))
         } else {
-            let _ = reply.send(result);
+            reply.send(result);
             requests::Completed::Query
         }
     }
@@ -135,23 +300,23 @@ async fn settle(
     options: CellSqlOptions,
     authority: CellExecutionAuthority,
     attempt: CommandAttempt,
-    settlement: BindingSettlement,
+    settlement: ReceiptSettlement,
     deadline: u64,
-    reply: &oneshot::Sender<Result<BindingTargetProof, CellDispatchError>>,
+    reply: &Reply,
     unresolved: &mut bool,
 ) -> Result<(), CellDispatchError> {
     let cell: CellHistory = authority.cell().version.history.clone();
     let route = authority.route().clone();
     let proposal = attempt.proposal;
-    let kind = observation_kind(settlement.decision);
+    let work = settlement.work.clone();
     let prepared = match sql
-        .stage_binding_settlement(options, authority, attempt, settlement, deadline)
+        .stage_receipt_settlement(options, authority, attempt, settlement, deadline)
         .await
     {
-        Ok(CellSqlBindingSettlement::Observed(result)) => {
-            return check_observation(kind, result.result())
+        Ok(CellSqlReceiptSettlement::Observed(result)) => {
+            return check_observation(&work, result.result())
         }
-        Ok(CellSqlBindingSettlement::Prepared(prepared)) => prepared,
+        Ok(CellSqlReceiptSettlement::Prepared(prepared)) => prepared,
         Err(error) if error.unresolved => {
             *unresolved = true;
             sql.resume(cell.clone(), proposal)
@@ -215,10 +380,10 @@ async fn settle(
                 && authority.term() == prepared.term()
                 && authority.check_committed_entry(prepared.bytes()).is_ok()
             {
-                match sql.finish_binding_settlement(authority).await {
+                match sql.finish_receipt_settlement(authority).await {
                     Ok(result) => {
                         *unresolved = false;
-                        return check_observation(kind, result.result());
+                        return check_observation(&work, result.result());
                     }
                     Err(ExecutionError::Busy | ExecutionError::Uncertain) => (),
                     Err(error) => return Err(CellDispatchError::Execution(error)),
@@ -230,18 +395,18 @@ async fn settle(
             .await;
         match observed {
             Ok(authority) if authority.route() == &route => {
-                match sql.reconcile_binding_settlement(proposal, authority).await {
-                    Ok(CellSqlBindingReconciliation::Observed(result)) => {
+                match sql.reconcile_receipt_settlement(proposal, authority).await {
+                    Ok(CellSqlReceiptReconciliation::Observed(result)) => {
                         *unresolved = false;
-                        return check_observation(kind, result.result());
+                        return check_observation(&work, result.result());
                     }
-                    Ok(CellSqlBindingReconciliation::Excluded) => {
+                    Ok(CellSqlReceiptReconciliation::Excluded) => {
                         *unresolved = false;
                         return Err(CellDispatchError::Execution(ExecutionError::Refused(
                             CommandFailure::Unavailable,
                         )));
                     }
-                    Ok(CellSqlBindingReconciliation::Pending)
+                    Ok(CellSqlReceiptReconciliation::Pending)
                     | Err(ExecutionError::Busy | ExecutionError::Uncertain) => (),
                     Err(error) => return Err(CellDispatchError::Execution(error)),
                 }
@@ -274,10 +439,18 @@ fn observation_kind(decision: BindingReservationDecision) -> binding_seal::Targe
 }
 
 fn check_observation(
-    kind: binding_seal::TargetRead,
+    work: &ReceiptSettlementWork,
     observed: &[u8],
 ) -> Result<(), CellDispatchError> {
-    if !kind.accepts_observation(observed) {
+    let matches = match work {
+        ReceiptSettlementWork::Binding { decision, .. } => {
+            observation_kind(*decision).accepts_observation(observed)
+        }
+        ReceiptSettlementWork::Invocation(_) => {
+            BindingSettlementOutcome::accepts_invocation(observed)
+        }
+    };
+    if !matches {
         return Err(CellDispatchError::Invalid("binding settlement proof"));
     }
     Ok(())

@@ -574,11 +574,13 @@ impl CellGroupController {
                 random,
             },
         };
-        let settlement = crate::raft::execution::BindingSettlement {
+        let settlement = crate::raft::execution::ReceiptSettlement {
             target_history: original.target_history,
             target_term: term,
-            source_claim: original.source_claim,
-            decision,
+            work: crate::raft::execution::ReceiptSettlementWork::Binding {
+                source_claim: original.source_claim,
+                decision,
+            },
         };
         let timeout = shared
             .domain
@@ -588,16 +590,15 @@ impl CellGroupController {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         shared
             .requests
-            .try_send(requests::Request::BindingSettlement(Box::new(
+            .try_send(requests::Request::ReceiptSettlement(Box::new(
                 binding_settlement::Request {
                     dispatcher: dispatcher.clone(),
                     options,
                     authority,
                     attempt,
                     settlement,
-                    original,
                     deadline,
-                    reply,
+                    reply: binding_settlement::Reply::Binding { original, reply },
                     retention: admission::Retention {
                         _permit: permit,
                         _work: work,

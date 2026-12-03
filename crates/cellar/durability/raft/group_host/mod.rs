@@ -587,10 +587,7 @@ pub(crate) async fn start(
                     .or_else(|| {
                         (namespace.class.has_binding_maintenance()
                             || namespace.class.has_native_callbacks()
-                            || namespace
-                                .class
-                                .system_contract(crate::raft::receipts::SETTLE_INVOCATION)
-                                .is_some())
+                            || namespace.class.has_invocation_expiry())
                         .then(crate::raft::effects::RaftEffectOptions::default)
                     })
                     .ok_or_else(|| anyhow::anyhow!("effects require a scheduler"))?;

@@ -23,6 +23,7 @@ pub(super) enum Error {
     BindingRetirement(anyhow::Error),
     BindingAllocator(Box<crate::raft::cell_groups::CellDispatchError>),
     BindingReceipt(Box<crate::raft::cell_groups::CellDispatchError>),
+    InvocationSettlement(Box<crate::raft::cell_groups::CellDispatchError>),
     Effect(CommandFailure),
     Invalid(&'static str),
 }
@@ -36,6 +37,7 @@ impl std::fmt::Display for Error {
             Self::BindingRetirement(e) => write!(f, "binding retirement: {e:#}"),
             Self::BindingAllocator(e) => write!(f, "binding settlement allocator: {e}"),
             Self::BindingReceipt(e) => write!(f, "binding recovery receipt: {e}"),
+            Self::InvocationSettlement(e) => write!(f, "invocation expiry: {e}"),
             Self::Effect(e) => std::fmt::Display::fmt(e, f),
             Self::Invalid(e) => f.write_str(e),
         }
@@ -142,6 +144,13 @@ fn native_callback_only(class: &RaftClass, effects: EffectSummary) -> bool {
         && effects.pending_inbox == 0
 }
 
+fn wraps_effect_cursor(after: Option<&CellId>, cell: &CellHistory) -> bool {
+    use crate::application::consensus::cell_routing_key;
+    after.is_some_and(|after| {
+        cell_routing_key(cell.namespace, &cell.cell) <= cell_routing_key(cell.namespace, after)
+    })
+}
+
 pub(super) async fn run(
     group: GroupHistory,
     after: Option<CellId>,
@@ -149,11 +158,12 @@ pub(super) async fn run(
     shared: &Arc<Shared>,
     reservation: crate::raft::budget::Permit,
     cursor: &mut Option<CellId>,
+    invocation_first: &mut bool,
 ) -> Result<bool, Error> {
     open(shared)?;
     let Some(execution) = shared
         .runtime
-        .next_effect(group, wall()?, after)
+        .next_effect(group, wall()?, after.clone())
         .await
         .map_err(Error::Runtime)?
     else {
@@ -163,6 +173,11 @@ pub(super) async fn run(
         return Err(Error::Invalid("effect group schema"));
     }
     let cell = execution.cell().version.history.clone();
+    // Toggle only when this group wraps its cell cursor. An invocation that
+    // updates its original receipt leaves the latest system receipt unchanged.
+    if wraps_effect_cursor(after.as_ref(), &cell) {
+        *invocation_first = !*invocation_first;
+    }
     *cursor = Some(cell.cell.clone());
     // One physically retained callback already excludes another native work
     // command for this cell, and admission refuses while every node callback
@@ -246,6 +261,7 @@ pub(super) async fn run(
             authority,
             registration.class.clone(),
             wall()?,
+            *invocation_first,
             reservation,
         )
         .await
@@ -256,9 +272,32 @@ pub(super) async fn run(
         _reservation: metadata,
         ..
     } = *scan.into_scan();
-    let Some(mut due) = due else {
-        return Ok(false);
+    let mut due = match due {
+        Some(DueEffect::Invocation(staged)) => {
+            use crate::raft::cell_groups::CellDispatchError;
+            let expiry_deadline = clock(shared)?
+                .checked_add(registration.options.operation_timeout_ms)
+                .ok_or(Error::Invalid("invocation expiry deadline"))?;
+            super::super::binding_settlement::expire_invocation(
+                shared,
+                &registration.dispatcher,
+                options,
+                &execution,
+                staged,
+                expiry_deadline,
+            )
+            .await
+            .map_err(|error| match error {
+                CellDispatchError::Runtime(error) => Error::Runtime(error),
+                CellDispatchError::Execution(error) => Error::Execution(error),
+                other => Error::InvocationSettlement(Box::new(other)),
+            })?;
+            return Ok(true);
+        }
+        Some(due) => due,
+        None => return Ok(false),
     };
+    let next = next.ok_or(Error::Invalid("effect system command ID missing"))?;
     if let DueEffect::Binding(pending) = &due {
         if let Some(reference) = &pending.recovery {
             super::binding_receipts::resume(
@@ -366,10 +405,13 @@ pub(super) async fn run(
             .await?;
             Ok(true)
         }
-        DueEffect::Alarm(_) | DueEffect::Work { .. } | DueEffect::Invocation { .. } => {
+        DueEffect::Alarm(_) | DueEffect::Work { .. } => {
             check_result(receipt.result())?;
             Ok(true)
         }
+        DueEffect::Invocation(_) => Err(Error::Invalid(
+            "invocation expiry used the system command path",
+        )),
         DueEffect::Delivery {
             selected,
             definition,

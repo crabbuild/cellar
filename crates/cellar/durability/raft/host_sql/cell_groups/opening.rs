@@ -140,7 +140,7 @@ impl Cells {
                     // Binding settlement carries the original operation's
                     // name. Its private callback still requires a joined writer.
                     let requires_joined_writer =
-                        matches!(&stage.callback, Callback::BindingSettlement(_))
+                        matches!(&stage.callback, Callback::ReceiptSettlement(_))
                             || matches!(
                                 stage.attempt.request.operation.as_str(),
                                 crate::raft::execution::binding_seal::OPERATION

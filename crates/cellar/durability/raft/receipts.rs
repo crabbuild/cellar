@@ -23,6 +23,96 @@ pub(crate) struct InvocationSettlement {
     due: u64,
 }
 
+impl InvocationSettlement {
+    fn command(self) -> anyhow::Result<CommandId> {
+        Ok(CommandId::new(ClientId::new(self.client)?, self.sequence)?)
+    }
+}
+
+/// Original receipt identity and state, without loading the business result.
+struct ReceiptMetadata {
+    request: CommandRequest,
+    owner: i64,
+    step: Option<Vec<u8>>,
+    due: Option<u64>,
+    result_size: u64,
+    binding_claim: Option<Vec<u8>>,
+}
+
+enum InvocationObservation {
+    Retained(ReceiptMetadata),
+    Expired,
+    Absent,
+}
+
+fn observe_invocation(
+    connection: &Connection,
+    id: CommandId,
+) -> Result<InvocationObservation, ExecutionError> {
+    if !has_table(connection, "__sys_raft_receipts").map_err(storage)? {
+        return Ok(InvocationObservation::Absent);
+    }
+    let (last, floor) = client(connection, id.client)?.unwrap_or((0, 0));
+    if id.sequence() <= floor {
+        return Ok(InvocationObservation::Expired);
+    }
+    if id.sequence() > last {
+        return Ok(InvocationObservation::Absent);
+    }
+    read_receipt_metadata(connection, id)?
+        .map(InvocationObservation::Retained)
+        .ok_or_else(corrupt)
+}
+
+fn read_receipt_metadata(
+    connection: &Connection,
+    id: CommandId,
+) -> Result<Option<ReceiptMetadata>, ExecutionError> {
+    let row = connection.query_row(
+        "SELECT operation,contract_digest,request_digest,minimum_durability,retry_until,rpc_owner,rpc_step,rpc_due,
+                CASE WHEN typeof(result)='blob' THEN length(result) ELSE -1 END,binding_claim
+         FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
+        params![id.client.bytes().as_slice(), id.sequence().to_be_bytes().as_slice()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Vec<u8>>(2)?,
+             row.get::<_, i64>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, i64>(5)?,
+             row.get::<_, Option<Vec<u8>>>(6)?, row.get::<_, Option<u64>>(7)?, row.get::<_, i64>(8)?,
+             row.get::<_, Option<Vec<u8>>>(9)?)),
+    ).optional().map_err(storage)?;
+    let Some((
+        operation,
+        contract,
+        input,
+        durability_code,
+        retry_until,
+        owner,
+        step,
+        due,
+        result_size,
+        binding_claim,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    if operation.is_empty() || operation.len() > 128 {
+        return Err(corrupt());
+    }
+    Ok(Some(ReceiptMetadata {
+        request: CommandRequest {
+            id,
+            operation,
+            contract_digest: digest(contract)?,
+            request_digest: digest(input)?,
+            durability: durability(durability_code)?,
+            retry_until_ms: number(retry_until)?,
+        },
+        owner,
+        step,
+        due,
+        result_size: u64::try_from(result_size).map_err(|_| corrupt())?,
+        binding_claim,
+    }))
+}
+
 fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -106,51 +196,144 @@ pub(crate) fn settle_invocation(
     now: u64,
 ) -> anyhow::Result<bool> {
     anyhow::ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
-    let parent = CommandId::new(ClientId::new(settlement.client)?, settlement.sequence)?;
-    if settlement.due == 0 || settlement.due > now || settlement.step == 0 {
-        return Ok(false);
-    }
-    let step = settlement.step.to_be_bytes();
-    let sequence = settlement.sequence.to_be_bytes();
-    let stored = connection
-        .query_row(
-            "SELECT minimum_durability FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2
-         AND rpc_owner=1 AND rpc_step=?3 AND rpc_due=?4",
-            params![
-                settlement.client.as_slice(),
-                sequence.as_slice(),
-                step.as_slice(),
-                settlement.due
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(stored) = stored else {
+    let Some(staged) = stage_invocation_expiry(connection, settlement, minimum, now)? else {
         return Ok(false);
     };
+    staged.apply(connection, now)
+}
+
+/// One observed due checkpoint, bound to its full original receipt identity.
+/// A caller must still exclude the live writer before using the mutation.
+#[derive(Clone)]
+pub(crate) struct StagedInvocationExpiry {
+    selection: InvocationSettlement,
+    original: CommandRequest,
+}
+
+pub(super) fn stage_invocation_expiry(
+    connection: &Connection,
+    settlement: InvocationSettlement,
+    minimum: Durability,
+    now: u64,
+) -> anyhow::Result<Option<StagedInvocationExpiry>> {
+    let parent = settlement.command()?;
+    if settlement.due == 0 || settlement.due > now || settlement.step == 0 {
+        return Ok(None);
+    }
+    let InvocationObservation::Retained(observed) = observe_invocation(connection, parent)? else {
+        return Ok(None);
+    };
+    let state = rpc_state(
+        observed.owner,
+        observed.step,
+        observed.due,
+        observed.result_size == 0,
+    )?;
+    if state
+        != (RpcReceiptState::Unfinished {
+            step: settlement.step,
+            due: settlement.due,
+        })
+    {
+        return Ok(None);
+    }
     anyhow::ensure!(
-        minimum >= durability(stored)?,
+        minimum >= observed.request.durability,
         CommandFailure::UnsupportedCapability
     );
-    if has_table(connection, "__sys_raft_binding_intents")? {
-        let unsettled: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE
-             parent_client=?1 AND parent_sequence=?2 AND (phase!=3 OR format!=1))",
-            params![settlement.client.as_slice(), sequence.as_slice()],
-            |row| row.get(0),
-        )?;
-        if unsettled {
+    Ok(Some(StagedInvocationExpiry {
+        selection: settlement,
+        original: observed.request,
+    }))
+}
+
+impl StagedInvocationExpiry {
+    pub(crate) fn original(&self) -> &CommandRequest {
+        &self.original
+    }
+
+    pub(crate) fn observe(
+        &self,
+        connection: &Connection,
+    ) -> Result<Option<BindingSettlementOutcome>, ExecutionError> {
+        use BindingSettlementOutcome as Outcome;
+
+        let row = match observe_invocation(connection, self.original.id)? {
+            InvocationObservation::Retained(row) => row,
+            InvocationObservation::Expired => return Ok(Some(Outcome::Expired)),
+            InvocationObservation::Absent => return Ok(None),
+        };
+        if !row.matches(&self.original) {
+            return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
+        }
+        Ok(
+            match rpc_state(row.owner, row.step, row.due, row.result_size == 0)? {
+                RpcReceiptState::Interrupted { step } if step == self.selection.step => {
+                    Some(Outcome::Interrupted)
+                }
+                RpcReceiptState::Completed => Some(Outcome::OriginalReceipt),
+                _ => None,
+            },
+        )
+    }
+
+    pub(super) fn apply(&self, connection: &Connection, now: u64) -> anyhow::Result<bool> {
+        anyhow::ensure!(!connection.is_autocommit(), CommandFailure::CorruptState);
+        let request = &self.original;
+        let selection = self.selection;
+        if now < selection.due {
             return Ok(false);
         }
+        let step = selection.step.to_be_bytes();
+        let sequence = selection.sequence.to_be_bytes();
+        if has_table(connection, "__sys_raft_binding_intents")? {
+            let unsettled: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_raft_binding_intents WHERE
+                 parent_client=?1 AND parent_sequence=?2 AND (phase!=3 OR format!=1))",
+                params![selection.client.as_slice(), sequence.as_slice()],
+                |row| row.get(0),
+            )?;
+            if unsettled {
+                return Ok(false);
+            }
+        }
+        let minimum = i64::from(request.durability == Durability::S3);
+        let changed = connection.execute(
+            "UPDATE __sys_raft_receipts SET rpc_owner=2,rpc_due=NULL
+             WHERE client_id=?1 AND sequence=?2 AND rpc_owner=1 AND rpc_step=?3 AND rpc_due=?4
+             AND operation=?5 AND contract_digest=?6 AND request_digest=?7
+             AND minimum_durability=?8 AND retry_until=?9 AND length(result)=0",
+            params![
+                selection.client.as_slice(),
+                sequence.as_slice(),
+                step.as_slice(),
+                selection.due,
+                request.operation,
+                request.contract_digest.as_slice(),
+                request.request_digest.as_slice(),
+                minimum,
+                request.retry_until_ms.to_be_bytes().as_slice()
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        anyhow::ensure!(changed == 1, CommandFailure::CorruptState);
+        crate::storage::raft_payloads::retire(connection, request.id)?;
+        crate::storage::raft_bindings::clear_resolved(connection, request.id)?;
+        Ok(true)
     }
-    crate::storage::raft_payloads::retire(connection, parent)?;
-    crate::storage::raft_bindings::clear_resolved(connection, parent)?;
-    let changed = connection.execute(
-        "UPDATE __sys_raft_receipts SET rpc_owner=2,rpc_due=NULL WHERE client_id=?1 AND sequence=?2",
-        params![settlement.client.as_slice(), sequence.as_slice()],
-    )?;
-    anyhow::ensure!(changed == 1, CommandFailure::CorruptState);
-    Ok(true)
+}
+
+impl ReceiptMetadata {
+    fn matches(&self, expected: &CommandRequest) -> bool {
+        self.request.id == expected.id
+            && self.request.operation == expected.operation
+            && self.request.contract_digest == expected.contract_digest
+            && self.request.request_digest == expected.request_digest
+            && self.request.durability == expected.durability
+            && self.request.retry_until_ms == expected.retry_until_ms
+    }
 }
 
 pub(super) fn install(connection: &Connection) -> anyhow::Result<()> {
@@ -793,48 +976,40 @@ fn binding_identity(
     }
     // Retirement only proves consumption. In particular it never allocates a
     // child result from the retained image to prove an already consumed ID.
-    let row = connection.query_row(
-        "SELECT operation,contract_digest,request_digest,minimum_durability,retry_until,rpc_step,rpc_owner,rpc_due,
-                CASE WHEN typeof(result)='blob' THEN length(result) ELSE -1 END,binding_claim
-         FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
-        params![request.id.client.bytes().as_slice(), sequence.to_be_bytes().as_slice()],
-        |r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,
-            r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,Option<Vec<u8>>>(5)?,
-            r.get::<_,i64>(6)?,r.get::<_,Option<u64>>(7)?,r.get::<_,i64>(8)?,r.get::<_,Option<Vec<u8>>>(9)?)),
-    ).optional().map_err(storage)?;
-    let Some(row) = row else {
+    let Some(row) = read_receipt_metadata(connection, request.id)? else {
         return if after_last {
             Ok(BindingIdentity::Vacant)
         } else {
             Err(corrupt())
         };
     };
-    if row.8 < 0 || row.8 as u64 > limits.max_result_bytes as u64 {
+    if row.result_size > limits.max_result_bytes as u64 {
         return Err(corrupt());
     }
-    if row.0 != request.operation
-        || digest(row.1)? != request.contract_digest
-        || digest(row.2)? != request.request_digest
-        || durability(row.3)? != request.durability
-        || number(row.4)? != request.retry_until_ms
-    {
+    if !row.matches(request) {
         return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
     }
     if after_last {
-        if row.6 != 4 || row.8 != 0 || row.5.map(number).transpose()? != Some(1) {
+        if row.owner != 4 || row.result_size != 0 || row.step.map(number).transpose()? != Some(1) {
             return Err(corrupt());
         }
         let due = row
-            .7
+            .due
             .filter(|due| *due != 0 && *due <= request.retry_until_ms)
             .ok_or_else(corrupt)?;
-        if row.9.map(digest).transpose()?.ok_or_else(corrupt)? != source_claim {
+        if row
+            .binding_claim
+            .map(digest)
+            .transpose()?
+            .ok_or_else(corrupt)?
+            != source_claim
+        {
             return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
         }
         return Ok(BindingIdentity::Tentative { due });
     }
-    let state = rpc_state(row.6, row.5, row.7, row.8 == 0)?;
-    match (state, row.9) {
+    let state = rpc_state(row.owner, row.step, row.due, row.result_size == 0)?;
+    match (state, row.binding_claim) {
         (RpcReceiptState::Sealed, Some(claim)) => {
             if digest(claim)? != source_claim {
                 return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
@@ -1086,7 +1261,9 @@ pub(super) fn reserve_binding_sequence(
         ));
     }
     match binding_identity(connection, request, source_claim, limits)? {
-        BindingIdentity::Tentative { due: reserved_due } if due == reserved_due => return Ok(false),
+        BindingIdentity::Tentative { due: reserved_due } if due == reserved_due => {
+            return Ok(false)
+        }
         BindingIdentity::Vacant => {}
         _ => return Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
     }
@@ -1142,6 +1319,12 @@ pub(crate) enum BindingSettlementOutcome {
     AbortedBeforeArm = 3,
     Expired = 4,
     Interrupted = 5,
+}
+
+impl BindingSettlementOutcome {
+    pub(crate) fn accepts_invocation(result: &[u8]) -> bool {
+        matches!(result, [state] if [Self::Interrupted as u8, Self::OriginalReceipt as u8, Self::Expired as u8].contains(state))
+    }
 }
 
 /// Resolve the reserved row in its existing slot. The target turn and the

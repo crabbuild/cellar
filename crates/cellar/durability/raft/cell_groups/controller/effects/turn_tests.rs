@@ -3,6 +3,32 @@
 use super::*;
 
 #[test]
+fn invocation_preference_wraps_in_manifest_routing_order() -> anyhow::Result<()> {
+    use crate::application::consensus::cell_routing_key;
+    use cellar_logic::consensus::IncarnationId;
+    let namespace = NamespaceId::new([13; 16])?;
+    let mut cells = (0..16)
+        .map(|index| CellId::new(&format!("Counter:{index:02}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    cells.sort_by_key(|cell| cell_routing_key(namespace, cell));
+    let history = |cell: &CellId| -> anyhow::Result<CellHistory> {
+        Ok(CellHistory {
+            cluster: ClusterId::new([11; 16])?,
+            namespace,
+            cell: cell.clone(),
+            incarnation: IncarnationId::new([12; 16])?,
+        })
+    };
+    assert!(cells.windows(2).any(|pair| pair[0] > pair[1]));
+    for pair in cells.windows(2) {
+        assert!(!wraps_effect_cursor(Some(&pair[0]), &history(&pair[1])?));
+    }
+    assert!(wraps_effect_cursor(cells.last(), &history(&cells[0])?));
+    assert!(wraps_effect_cursor(cells.first(), &history(&cells[0])?));
+    Ok(())
+}
+
+#[test]
 fn independent_work_keeps_discovery_behind_an_owned_callback() -> anyhow::Result<()> {
     let class = RaftClass::new("Counter", 1, [1; 32])?.durable_callbacks()?;
     let callback = EffectSummary {

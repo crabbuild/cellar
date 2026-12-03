@@ -164,6 +164,7 @@ impl CellGroupController {
 pub(super) struct Manager {
     group: Option<GroupHistory>,
     cells: BTreeMap<GroupHistory, CellId>,
+    invocation_first: BTreeSet<GroupHistory>,
     hints: BTreeMap<GroupHistory, (LogIndex, Option<u64>)>,
     waiting: BTreeSet<(u64, GroupHistory)>,
     /// Groups whose last turn found them not ready, and the wall time of their
@@ -180,6 +181,7 @@ pub(super) struct Manager {
 pub(super) struct Completed {
     pub(super) group: GroupHistory,
     cell: Option<CellId>,
+    invocation_first: bool,
     interval: u64,
     result: Result<bool, turn::Error>,
 }
@@ -279,6 +281,7 @@ impl Manager {
 
     pub fn remove(&mut self, group: &GroupHistory) {
         self.cells.remove(group);
+        self.invocation_first.remove(group);
         self.ready.remove(group);
         if let Some((_, Some(at))) = self.hints.remove(group) {
             self.waiting.remove(&(at, *group));
@@ -362,6 +365,7 @@ impl Manager {
             let work = admission.work.take();
             let group = *group;
             let after = self.cells.get(&group).cloned();
+            let mut invocation_first = self.invocation_first.contains(&group);
             let registration = registration.clone();
             drop(admission);
             let shared = shared.clone();
@@ -376,6 +380,7 @@ impl Manager {
                     &shared,
                     reservation,
                     &mut cell,
+                    &mut invocation_first,
                 ))
                 .catch_unwind()
                 .await
@@ -383,6 +388,7 @@ impl Manager {
                 Completed {
                     group,
                     cell,
+                    invocation_first,
                     interval: registration.options.interval_ms,
                     result,
                 }
@@ -440,10 +446,21 @@ impl Manager {
 
     pub fn complete(&mut self, completed: Completed, shared: &Shared) {
         let now = shared.domain.mono_ms().unwrap_or(u64::MAX);
+        let next = turn::after_turn(&completed.result);
+        if completed.cell.is_some()
+            && next != turn::AfterTurn::Defer
+            && self.hints.contains_key(&completed.group)
+        {
+            if completed.invocation_first {
+                self.invocation_first.insert(completed.group);
+            } else {
+                self.invocation_first.remove(&completed.group);
+            }
+        }
         self.schedule(
             completed.group,
             completed.cell,
-            turn::after_turn(&completed.result),
+            next,
             (now, turn::wall().ok()),
             completed.interval,
         );
