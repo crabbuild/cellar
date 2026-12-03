@@ -21,10 +21,17 @@ retirement observations.
 The 64 primitive coverage verifier tests passed with the SQL owner-loss
 oracle updated to expect all three source checkpoints.
 
-The next fault run needs the ordinary SDK path with both sides active,
-followed by the owner-loss cut with independently full receipt, client and
-byte budgets at the target. First-checkpoint owner capacity and large result
-pages remain separate constraints. Formal CG-17 acceptance remains **0/32**.
+The follow-up also reserves the unfinished owner's logical slot on the
+tentative row. An isolated SQLite control reproduced the new maintenance
+receipt exhausting the page limit and confirmed that exact armed retirement
+can interrupt the original due child in place at that limit. The added
+retained-restart RF3 case fills the target's receipt and client budgets and
+asserts the original parent outcome and child business state.
+
+Native integration and the independent process-kill cut at full target
+capacity remain due. First-checkpoint due-index growth, large result pages
+and general invocation expiry still need physical byte-cap coverage.
+Formal CG-17 acceptance remains **0/32**.
 
 ## Current CG-17 handoff through main `f10a22fbf940`
 

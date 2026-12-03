@@ -73,6 +73,7 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         ordinary_admission: f.ordinary_admission,
         max_pending_transactions: f.max_pending_transactions,
         max_client_identities: f.max_client_identities,
+        max_retained_receipts: f.max_retained_receipts,
         max_input_bytes: f.max_input_bytes,
         stale_source_timeout_ms: f.stale_source_timeout_ms,
         small_segments: f.small_segments,

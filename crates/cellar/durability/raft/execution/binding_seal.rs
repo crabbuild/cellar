@@ -169,6 +169,7 @@ impl TargetRead {
                 outcome == [BindingSettlementOutcome::Sealed as u8]
                     || outcome == [BindingSettlementOutcome::OriginalReceipt as u8]
                     || outcome == [BindingSettlementOutcome::Expired as u8]
+                    || outcome == [BindingSettlementOutcome::Interrupted as u8]
             }
         }
     }

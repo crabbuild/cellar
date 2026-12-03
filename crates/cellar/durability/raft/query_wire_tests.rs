@@ -2146,6 +2146,7 @@ fn armed_reservation_retirement_requires_exact_arm_and_settlement_outcome() {
         BindingSettlementOutcome::Sealed,
         BindingSettlementOutcome::OriginalReceipt,
         BindingSettlementOutcome::Expired,
+        BindingSettlementOutcome::Interrupted,
     ] {
         let reply =
             binding::encode_observation(&token, Durability::S3, &[outcome as u8], &operation, 8192)

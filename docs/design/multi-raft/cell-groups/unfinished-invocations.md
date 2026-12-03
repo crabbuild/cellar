@@ -436,17 +436,20 @@ digest. A tentative receipt consumes a real slot and its physical pages.
 Initial reservation admission also accounts for its outer receipt and
 maintenance client. The business writer replaces the exact tentative row on
 its first durable checkpoint or terminal commit and advances the existing
-client watermark in that transaction. A rollback preserves both the row and
-the previous watermark. A first checkpoint still requires space for its
-unfinished owner under the existing caps.
+client watermark in that transaction. The tentative row holds one extra
+receipt slot for the unfinished owner. The first checkpoint carries that
+slot forward, and completion, seal or abort releases it. A rollback preserves
+the row, slot and previous watermark.
 
 Recovery claims an open reservation as a pre-arm abort and an armed
 reservation as retirement. The respective target requests prove the exact
 source claim while holding the target turn. Pre-arm abort deletes the tentative
 row and releases a virgin client slot. Armed retirement seals a tentative
-row in place, or observes the original terminal identity after the unfinished
-owner resolves it. Both target mutations use a dedicated image proposal
-without allocating a command receipt. A caller timeout leaves the bounded
+row in place. For an unfinished child, the joined target writer can settle
+the original due checkpoint in place after checking for unfinished descendants.
+An already-terminal child supplies its existing receipt. Target mutations
+use a dedicated image proposal and allocate zero command receipts. A caller
+timeout leaves the bounded
 owner in charge through late apply or joined rollback. The source releases
 its lane after exact Quorum or S3 target proof at the recorded minimum.
 
@@ -457,6 +460,15 @@ The floor cannot furnish an expired result. The owner-loss oracle below still
 needs to exercise these transitions through leader changes, restarts and
 movement at the recorded minima. Receipt counts and a one-byte result alone
 do not establish SQLite page-level capacity.
+
+Two SQLite controls distinguish the remaining byte limits. Inserting the
+first unfinished due-index entry grew a ten-page image to twelve pages with
+110 earlier unfinished rows. At the ten-page limit SQLite kept the tentative
+row and the original sequence floor. In a separate four-page image with 31
+retained system receipts, an ordinary expiry attempted to append a new system
+receipt and rolled back. Exact armed retirement committed the original
+checkpoint as `Interrupted` at the same page limit. General invocation
+expiry and first-checkpoint index admission still need byte-cap coverage.
 
 **Fault oracle.** Fill the target's receipt, client and physical byte budgets
 independently and together, including protected latest receipts. Use the

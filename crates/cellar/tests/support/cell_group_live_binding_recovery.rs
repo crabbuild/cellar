@@ -46,6 +46,7 @@ async fn run_case(
         store,
         checkpoint.clone(),
         Some(observer.clone()),
+        None,
     ))
     .await?;
     let domain = cluster.fixtures[0].domain.clone();

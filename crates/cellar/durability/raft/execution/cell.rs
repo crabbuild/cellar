@@ -571,6 +571,7 @@ impl CellPrivateExecutor {
                     settlement.source_claim,
                     settlement.decision,
                     &limits,
+                    attempt.inputs.now_unix_millis,
                 )?;
                 anyhow::ensure!(applied, CommandFailure::CorruptState);
                 command::check_capacity(limits, &connection)

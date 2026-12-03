@@ -245,14 +245,13 @@ pub(super) fn retained_count(connection: &Connection) -> Result<usize, Execution
         .map_err(storage)
 }
 
-/// An unfinished parent owns a slot for its eventual maintenance receipt.
-/// Settlement changes the original row in place and uses that slot for the
-/// command that publishes the change.
+/// Tentative children and unfinished invocations each own a settlement slot.
+/// The first checkpoint carries it forward from the tentative reservation.
 pub(super) fn occupied_slots(connection: &Connection) -> Result<usize, ExecutionError> {
     let invocation_slots: usize = connection
         .query_row(
             "SELECT (SELECT count(*) FROM __sys_raft_receipts) +
-                    (SELECT count(*) FROM __sys_raft_receipts WHERE rpc_owner=1)",
+                    (SELECT count(*) FROM __sys_raft_receipts WHERE rpc_owner IN (1,4))",
             [],
             |row| row.get(0),
         )
@@ -757,7 +756,8 @@ pub(super) enum BindingSequenceState {
 enum BindingIdentity {
     Vacant,
     Tentative,
-    Unfinished,
+    Unfinished { step: u64, due: u64 },
+    Interrupted,
     Terminal,
     Sealed,
     Expired,
@@ -830,10 +830,11 @@ fn binding_identity(
             }
             Ok(BindingIdentity::Sealed)
         }
-        (RpcReceiptState::Unfinished { .. }, None) => Ok(BindingIdentity::Unfinished),
-        (RpcReceiptState::Completed | RpcReceiptState::Interrupted { .. }, None) => {
-            Ok(BindingIdentity::Terminal)
+        (RpcReceiptState::Unfinished { step, due }, None) => {
+            Ok(BindingIdentity::Unfinished { step, due })
         }
+        (RpcReceiptState::Interrupted { .. }, None) => Ok(BindingIdentity::Interrupted),
+        (RpcReceiptState::Completed, None) => Ok(BindingIdentity::Terminal),
         _ => Err(corrupt()),
     }
 }
@@ -851,8 +852,10 @@ pub(super) fn preflight_binding_rpc(
     }
     match binding_identity(connection, request, source_claim, limits)? {
         BindingIdentity::Tentative => Ok(false),
-        BindingIdentity::Terminal => Ok(true),
-        BindingIdentity::Unfinished | BindingIdentity::Sealed => Err(ExecutionError::Uncertain),
+        BindingIdentity::Terminal | BindingIdentity::Interrupted => Ok(true),
+        BindingIdentity::Unfinished { .. } | BindingIdentity::Sealed => {
+            Err(ExecutionError::Uncertain)
+        }
         BindingIdentity::Expired => Err(ExecutionError::Refused(CommandFailure::CommandExpired)),
         BindingIdentity::Vacant => Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
     }
@@ -954,10 +957,12 @@ pub(super) fn observe_binding_retirement(
     }
     Ok(
         match binding_identity(connection, request, source_claim, limits)? {
-            BindingIdentity::Terminal | BindingIdentity::Sealed => {
+            BindingIdentity::Terminal | BindingIdentity::Interrupted | BindingIdentity::Sealed => {
                 Some(BindingSequenceState::Retained)
             }
-            BindingIdentity::Unfinished if writer_idle => Some(BindingSequenceState::Retained),
+            BindingIdentity::Unfinished { .. } if writer_idle => {
+                Some(BindingSequenceState::Retained)
+            }
             BindingIdentity::Expired if writer_idle => Some(BindingSequenceState::Expired),
             _ => None,
         },
@@ -1001,7 +1006,10 @@ pub(super) fn seal_binding_sequence(
             // longer retains input/result identity. Report that weaker fact.
             return Ok(BindingSequenceState::Expired);
         }
-        BindingIdentity::Unfinished | BindingIdentity::Terminal | BindingIdentity::Sealed => {
+        BindingIdentity::Unfinished { .. }
+        | BindingIdentity::Interrupted
+        | BindingIdentity::Terminal
+        | BindingIdentity::Sealed => {
             return Ok(BindingSequenceState::Retained);
         }
         BindingIdentity::Tentative => {
@@ -1030,7 +1038,7 @@ pub(super) fn seal_binding_sequence(
     Ok(BindingSequenceState::SealedUnused)
 }
 
-/// Reserve the final receipt and a new client's physical floor together.
+/// Reserve the final receipt, its unfinished owner slot and the client floor.
 /// The caller holds the target reservation turn, proves the exact current
 /// source prepare, and publishes the outer reservation receipt in the same
 /// transaction. The final image check includes the outer receipt.
@@ -1059,7 +1067,7 @@ pub(super) fn reserve_binding_sequence(
     let new_child = client(connection, request.id.client)?.is_none();
     let new_maintenance = client(connection, maintenance)?.is_none();
     if occupied_slots(connection)?
-        .checked_add(2)
+        .checked_add(3)
         .is_none_or(|count| count > limits.max_retained_receipts)
         || client_count(connection)?
             .checked_add(usize::from(new_child) + usize::from(new_maintenance))
@@ -1107,6 +1115,7 @@ pub(crate) enum BindingSettlementOutcome {
     OriginalReceipt = 2,
     AbortedBeforeArm = 3,
     Expired = 4,
+    Interrupted = 5,
 }
 
 /// Resolve the reserved row in its existing slot. The target turn and the
@@ -1117,6 +1126,7 @@ pub(super) fn settle_binding_reservation(
     source_claim: [u8; 32],
     decision: BindingReservationDecision,
     limits: &ExecutionLimits,
+    now: u64,
 ) -> Result<bool, ExecutionError> {
     if connection.is_autocommit() || !request.id.client.bytes().starts_with(b"RCB1") {
         return Err(ExecutionError::Invalid(
@@ -1143,6 +1153,21 @@ pub(super) fn settle_binding_reservation(
             }
             advance_tentative_binding_client(connection, request)?;
             Ok(true)
+        }
+        (BindingReservationDecision::Armed, BindingIdentity::Unfinished { step, due }) => {
+            let selection = InvocationSettlement {
+                client: id,
+                sequence: request.id.sequence(),
+                step,
+                due,
+            };
+            if settle_invocation(connection, selection, request.durability, now)
+                .map_err(super::execution::private_failure)?
+            {
+                Ok(true)
+            } else {
+                Err(ExecutionError::Busy)
+            }
         }
         (BindingReservationDecision::AbortedBeforeArm, BindingIdentity::Tentative) => {
             let changed = connection
@@ -1171,7 +1196,10 @@ pub(super) fn settle_binding_reservation(
         }
         (
             BindingReservationDecision::Armed,
-            BindingIdentity::Sealed | BindingIdentity::Terminal | BindingIdentity::Expired,
+            BindingIdentity::Sealed
+            | BindingIdentity::Terminal
+            | BindingIdentity::Interrupted
+            | BindingIdentity::Expired,
         )
         | (BindingReservationDecision::AbortedBeforeArm, BindingIdentity::Vacant) => Ok(false),
         _ => Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
@@ -1206,10 +1234,11 @@ pub(super) fn observe_binding_settlement(
     match (decision, identity) {
         (Armed, BindingIdentity::Sealed) => Ok(Some(Outcome::Sealed)),
         (Armed, BindingIdentity::Terminal) => Ok(Some(Outcome::OriginalReceipt)),
+        (Armed, BindingIdentity::Interrupted) => Ok(Some(Outcome::Interrupted)),
         // The source arm proves this sequence was never reusable. Past the
         // receipt horizon the floor proves exclusion for lane cleanup only.
         (Armed, BindingIdentity::Expired) => Ok(Some(Outcome::Expired)),
-        (Armed, BindingIdentity::Unfinished) => Err(ExecutionError::Busy),
+        (Armed, BindingIdentity::Unfinished { .. }) => Ok(None),
         (AbortedBeforeArm, BindingIdentity::Vacant) => Ok(Some(Outcome::AbortedBeforeArm)),
         (_, BindingIdentity::Tentative) => Ok(None),
         _ => Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
