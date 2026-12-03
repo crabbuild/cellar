@@ -383,7 +383,10 @@ impl std::error::Error for EnrollmentReconciliationError {
 /// count in its typed command cause.
 #[derive(Debug)]
 pub struct CallError {
+    /// The proposed child identity. It is final once `target` is present.
     pub command: CommandId,
+    /// The proved dispatch target, if known. With no target, reconcile the
+    /// parent invocation instead of sending the proposed child identity.
     pub target: Option<CellHistory>,
     pub ambiguous: bool,
     pub cause: anyhow::Error,
@@ -1117,8 +1120,8 @@ async fn run(
     crate::storage::raft_bindings::authorize_dispatch(&intent, &history)?;
     storage.sync().await?;
     log_phase("dispatch-proven", &intent);
-    io.begin_io()?;
     *selected.lock().unwrap() = Some(history.clone());
+    io.begin_io()?;
     log_phase("target-submitting", &intent);
     let mut options = CommandOptions::new(intent.child, intent.retry_until_ms);
     options.durability = intent.route.durability;
