@@ -3,6 +3,7 @@
 //! An unmanaged Raft voter for the inventory-bound Node storage guest.
 #![allow(clippy::disallowed_methods)]
 
+mod javascript_voter;
 mod voter;
 
 use anyhow::{Context as _, Result};
@@ -14,12 +15,14 @@ fn main() -> Result<()> {
     let (node, inventory) = NodeOptions::packaged()?
         .context("Node storage voter requires a build-bound CELLAR_NODE_INVENTORY")?;
     NodeRuntime::run(
-        voter::options(),
+        javascript_voter::options(),
         node,
-        voter::register(Source::module())?,
+        javascript_voter::register(Source::module())?,
         move |application| {
+            let stop = application.clone();
             voter.run(application, move |host| {
-                host.runtime_inventory(FEATURE_NODE_V1, inventory)
+                host.runtime_inventory(FEATURE_NODE_V1, inventory)?
+                    .run_until(async move { stop.stopped().await })
             })
         },
     )

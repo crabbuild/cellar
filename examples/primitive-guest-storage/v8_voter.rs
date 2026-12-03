@@ -3,6 +3,7 @@
 //! An unmanaged Raft voter for the digest-bound V8 storage guest.
 #![allow(clippy::disallowed_methods)]
 
+mod javascript_voter;
 mod voter;
 
 use anyhow::{ensure, Context as _, Result};
@@ -23,12 +24,15 @@ fn source() -> Result<Source> {
         "V8 storage bundle SHA-256 does not match this voter"
     );
     let code = String::from_utf8(bytes).context("V8 storage bundle must be UTF-8")?;
-    voter::register(Source::new(code, "primitive-guest-storage.bundle.js"))
+    javascript_voter::register(Source::new(code, "primitive-guest-storage.bundle.js"))
 }
 
 fn main() -> Result<()> {
     let voter = voter::Voter::from_env("V8")?;
-    JavaScriptRuntime::run(voter::options(), source()?, move |application| {
-        voter.run(application, Ok)
+    JavaScriptRuntime::run(javascript_voter::options(), source()?, move |application| {
+        let stop = application.clone();
+        voter.run(application, |host| {
+            host.run_until(async move { stop.stopped().await })
+        })
     })
 }

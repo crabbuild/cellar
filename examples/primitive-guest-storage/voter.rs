@@ -6,41 +6,18 @@ use cellar::{
     fleet::LoadedDeployment,
     sdk::{Application, DeploymentGraph, Host},
 };
-use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
 use cellar_primitive_coverage::{
     configuration::{Config, Mode, Namespace},
     unmanaged,
 };
-use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
 const SCRIPT: &str = "primitive-guest-storage";
 const VERSION: &str = "1";
-const CLASS: &str = "StorageProbe";
+pub const CLASS: &str = "StorageProbe";
 const BINDING: &str = "PROBES";
-const INITIALIZER: &str = include_str!("schema.sql");
+pub const INITIALIZER: &str = include_str!("schema.sql");
 const NAMESPACES: [(Namespace, &str); 1] = [(Namespace::Probe, CLASS)];
-
-pub fn register(source: Source) -> Result<Source> {
-    source
-        .events([EventKind::Fetch])
-        .cell_events(CLASS, [EventKind::Fetch])
-        .shared_cell(
-            CLASS,
-            SharedCell {
-                schema_version: 1,
-                schema_digest: Sha256::digest(INITIALIZER.as_bytes()).into(),
-                initializer: INITIALIZER.into(),
-            },
-        )
-}
-
-pub fn options() -> Options {
-    Options {
-        turn_timeout: Duration::from_secs(2),
-        ..Options::default()
-    }
-}
 
 fn deployment() -> DeploymentGraph {
     DeploymentGraph::single(LoadedDeployment {
@@ -114,8 +91,8 @@ impl Voter {
 
     pub fn run(
         self,
-        application: Arc<JavaScriptApplication>,
-        configure_host: impl FnOnce(Host) -> Result<Host>,
+        application: Arc<dyn Application>,
+        start_host: impl FnOnce(Host) -> Result<()>,
     ) -> Result<()> {
         let graph = deployment();
         let config = self.config;
@@ -132,8 +109,7 @@ impl Voter {
                     &NAMESPACES,
                 ));
         }
-        let stop = application.clone();
-        configure_host(Host::local(graph))?
+        let host = Host::local(graph)
             .register(SCRIPT, VERSION, move || Ok(application.clone()))?
             .raft_cells(
                 SCRIPT,
@@ -141,7 +117,7 @@ impl Voter {
                     unmanaged::prepare_namespaces(config, native, &NAMESPACES).await
                 },
                 |_| Ok(()),
-            )?
-            .run_until(async move { stop.stopped().await })
+            )?;
+        start_host(host)
     }
 }
