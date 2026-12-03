@@ -1,0 +1,411 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Private, fresh recovery of the guest retry fixture's archived SQLite state.
+use crate::configuration::{limits, Config, Namespace, TIMEOUT};
+use anyhow::{ensure, Context as _, Result};
+use cellar::application::consensus::verification::cell_groups::{
+    CellGroupApplyImages, CellGroupArchiveCheckpointReceiver, CellGroupArchiveError,
+    CellGroupArchiveHold, CellGroupArchiveIntent, CellGroupArchivePool, CellGroupArchiveRegistry,
+    CellGroupArchiveStore, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellId, CellImagePin,
+    GroupManifest, GroupRoute, ManifestPageStore, RangeDirectory,
+};
+use cellar::sdk::{
+    consensus::{Catalog, RaftCells, RaftImageStorage},
+    ExecutionDomain,
+};
+use cellar_ltx::{
+    generation::{open_immutable, GenerationStore, ReadServices},
+    internal::{open_extent_image, CacheLimits, NodeExtentStore, EXTENT_BYTES},
+    stream_snapshot::{ScratchLimits, ScratchPool},
+};
+use rand::RngCore as _;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const MAX_INTENT_BYTES: u64 = 16 * 1024;
+
+/// The retained voter owns the intent directory. The fixture chooses the
+/// namespace and cell at boot, independently of the observer's HTTP caller.
+#[derive(Clone)]
+pub struct ArchiveLocation {
+    directory: PathBuf,
+    cell: CellId,
+}
+
+impl ArchiveLocation {
+    pub fn new(data_dir: PathBuf, script: &str, class: &str) -> Result<Self> {
+        // Unreserved classes use the deployment-specific named-cell key.
+        let key = format!("cells:v1:{}:{script}:{class}", script.len());
+        let names = cellar_native::cell_id::Namespace::new(class, key);
+        Ok(Self {
+            directory: data_dir.join("guest-archive-observer"),
+            cell: CellId::new(names.id_from_name("one").scope())?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Stage {
+    Original,
+    Later,
+}
+
+impl Stage {
+    fn rows(self) -> &'static [(&'static str, i64)] {
+        match self {
+            Self::Original => &[("original", 2)],
+            Self::Later => &[("next", 4), ("original", 2)],
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Evidence {
+    slot: usize,
+    stage: Stage,
+    cell: String,
+    group: String,
+    incarnation: String,
+    index: u64,
+    term: u64,
+    membership_revision: u64,
+    cut_sha256: String,
+    image: &'static str,
+    cells: u32,
+    count: i64,
+    writes: usize,
+}
+
+/// Select a fresh local quorum cut after the guest response, hold that exact
+/// archive publication, independently replay it, and inspect only fixture rows.
+pub(super) async fn observe(
+    domain: &ExecutionDomain,
+    config: &Config,
+    service: &RaftCells,
+    location: &ArchiveLocation,
+    stage: Stage,
+) -> Result<Evidence> {
+    let history = Namespace::Probe.group()?;
+    let selected = service.group(history)?.quorum_membership(TIMEOUT).await?;
+    let local = config.peer(config.slot)?;
+    let replica = selected.replica();
+    ensure!(
+        (replica.node, replica.disk, replica.process) == (local.node, local.disk, local.process),
+        "archive observation selected another process"
+    );
+    let cut = selected.root().clone();
+    drop(selected);
+    let bounds = limits(config.target);
+    let archive = bounds.archive.context("missing archive limits")?;
+    let catalog = Catalog::new(config.store()?, config.catalog())?;
+    let namespace = config.namespace(history.namespace, cut.route().schema_digest)?;
+    let layout = namespace.image_storage;
+    let directory = RangeDirectory::new(
+        domain.run(catalog.existing_namespace(namespace)).await??,
+        bounds.directory,
+    )?;
+    let birth = domain
+        .run(directory.materialize_selected_history(history))
+        .await??;
+    ensure!(birth.route() == cut.route(), "archive group route changed");
+    let pool = CellGroupArchivePool::new(archive.io)?;
+    let registry = directory.open_group_archive(domain, &pool, &birth).await?;
+    let path = location.directory.clone();
+    let journal = path.join("held-cut.intent");
+    let hold = acquire_hold(domain, &registry, &path, &journal).await?;
+    let verified = async {
+        require_cut(hold.marker(), &cut)?;
+        let tails = CellGroupArchiveTailPool::new(archive.tails)?;
+        let (receiver, scratch, private) =
+            receiver(domain, &path, cut.route().clone(), layout).await?;
+        let cache = private.path().join("sql-cache");
+        let logical = async {
+            let recovered = registry
+                .verify_hold(domain, &hold, &tails, receiver)
+                .await?;
+            require_cut(recovered.marker(), &cut)?;
+            let (_, image) = recovered
+                .recovery()
+                .manifest()
+                .pin_cell(&location.cell)
+                .context("archive cut lacks the named guest cell")?;
+            domain
+                .blocking(move || check_image(image, cache, scratch, stage))?
+                .await?
+        }
+        .await;
+        domain.blocking(move || private.close())?.await??;
+        let (image, count, writes) = logical?;
+        ensure!(
+            image == config.image,
+            "archive image storage differs from the guest deployment"
+        );
+        Ok::<_, anyhow::Error>(Evidence {
+            slot: config.slot,
+            stage,
+            cell: location.cell.as_str().to_owned(),
+            group: hex::encode(history.group.bytes()),
+            incarnation: hex::encode(history.incarnation.bytes()),
+            index: cut.position().index.get(),
+            term: cut.position().term.get(),
+            membership_revision: cut.membership_revision(),
+            cut_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&cut)?)),
+            image,
+            cells: cut.root().cells(),
+            count,
+            writes,
+        })
+    }
+    .await;
+    // Retain the persisted intent across any ambiguous acquire/release. Upon
+    // replay it can identify only the original hold, never a new publication.
+    registry.release(domain, &hold).await?;
+    remove_intent(domain, journal).await?;
+    verified
+}
+
+async fn acquire_hold(
+    domain: &ExecutionDomain,
+    registry: &CellGroupArchiveRegistry,
+    path: &Path,
+    journal: &Path,
+) -> Result<CellGroupArchiveHold> {
+    for _ in 0..8 {
+        let intent = acquire_intent(domain, registry, path, journal).await?;
+        match registry.acquire(domain, &intent).await {
+            Ok(hold) => return Ok(hold),
+            Err(CellGroupArchiveError::Expired) => {
+                // Only definite fencing allows a fresh allocation. The caller
+                // still compares the final held publication to its first cut.
+                remove_intent(domain, journal.to_owned()).await?;
+            }
+            Err(CellGroupArchiveError::Conflict | CellGroupArchiveError::Unconfirmed) => {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("cannot acquire the archive hold")
+}
+
+async fn acquire_intent(
+    domain: &ExecutionDomain,
+    registry: &CellGroupArchiveRegistry,
+    path: &Path,
+    journal: &Path,
+) -> Result<CellGroupArchiveIntent> {
+    let read = journal.to_owned();
+    match domain
+        .blocking(move || {
+            let mut bytes = Vec::new();
+            std::fs::File::open(read)?
+                .take(MAX_INTENT_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            Ok::<_, std::io::Error>(bytes)
+        })?
+        .await?
+    {
+        Ok(bytes) => {
+            ensure!(
+                bytes.len() as u64 <= MAX_INTENT_BYTES,
+                "archive intent is too large"
+            );
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let intent = registry.prepare_acquire(domain).await?;
+            let (path, journal, bytes) = (
+                path.to_owned(),
+                journal.to_owned(),
+                serde_json::to_vec(&intent)?,
+            );
+            domain
+                .blocking(move || -> Result<()> {
+                    ensure!(
+                        bytes.len() as u64 <= MAX_INTENT_BYTES,
+                        "archive intent is too large"
+                    );
+                    cellar_ltx::host::create_dir_all_durable(
+                        cellar::asyncrt::fs().as_ref(),
+                        &path,
+                    )?;
+                    let mut file = tempfile::NamedTempFile::new_in(&path)?;
+                    file.write_all(&bytes)?;
+                    file.as_file().sync_all()?;
+                    file.persist_noclobber(journal)?;
+                    std::fs::File::open(path)?.sync_all()?;
+                    Ok(())
+                })?
+                .await??;
+            Ok(intent)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn require_cut(actual: &GroupManifest, expected: &GroupManifest) -> Result<()> {
+    ensure!(
+        actual == expected,
+        "archive publication differs from the selected quorum cut"
+    );
+    Ok(())
+}
+
+async fn remove_intent(domain: &ExecutionDomain, journal: PathBuf) -> Result<()> {
+    domain
+        .blocking(move || -> Result<()> {
+            std::fs::remove_file(&journal)?;
+            std::fs::File::open(journal.parent().context("archive intent parent")?)?.sync_all()?;
+            Ok(())
+        })?
+        .await?
+}
+
+fn read_services() -> ReadServices {
+    ReadServices {
+        now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
+        fill_random: Arc::new(|bytes| {
+            cellar::asyncrt::rng("guest-archive-observer").fill_bytes(bytes)
+        }),
+    }
+}
+
+fn cache_limits() -> CacheLimits {
+    CacheLimits {
+        max_cached_bytes: EXTENT_BYTES,
+        max_cached_extents: 1,
+    }
+}
+
+async fn receiver(
+    domain: &ExecutionDomain,
+    base: &Path,
+    route: GroupRoute,
+    layout: RaftImageStorage,
+) -> Result<(
+    CellGroupArchiveCheckpointReceiver,
+    ScratchPool,
+    tempfile::TempDir,
+)> {
+    let base = base.to_owned();
+    let bounds = limits(crate::configuration::Target::Sql);
+    domain
+        .blocking(move || {
+            let private = tempfile::tempdir_in(base)?;
+            let path = private.path();
+            let filesystem = cellar::asyncrt::fs();
+            let scratch = ScratchPool::new(ScratchLimits {
+                max_bytes: 32 * 1024 * 1024,
+                max_files: 8,
+            })?;
+            let images = match layout {
+                RaftImageStorage::Materialized => CellGroupApplyImages::Materialized {
+                    images: GenerationStore::open(
+                        path.join("images"),
+                        filesystem.clone(),
+                        Default::default(),
+                    )?,
+                    services: read_services(),
+                },
+                RaftImageStorage::Extents => CellGroupApplyImages::Extents {
+                    images: NodeExtentStore::open(
+                        path.join("extents"),
+                        filesystem.clone(),
+                        Default::default(),
+                    )?,
+                    services: read_services(),
+                    limits: Default::default(),
+                    cache_directory: path.join("apply-cache"),
+                    cache_pool: scratch.clone(),
+                    cache: cache_limits(),
+                },
+            };
+            let store = CellGroupArchiveStore::new(
+                route,
+                ManifestPageStore::open(
+                    &path.join("pages"),
+                    filesystem,
+                    bounds.manifest_pages,
+                    bounds.manifest_bytes,
+                    bounds.retained_roots,
+                )?,
+                images,
+                bounds.manifest,
+                bounds.entries,
+                bounds.max_effect_rows,
+            )?;
+            let receiver = CellGroupCheckpointPool::new(
+                bounds.checkpoints.context("missing checkpoint limits")?,
+            )?
+            .receive_archive(store, scratch.clone(), path.to_owned())?;
+            Ok((receiver, scratch, private))
+        })?
+        .await?
+}
+
+fn check_image(
+    image: CellImagePin,
+    cache: PathBuf,
+    scratch: ScratchPool,
+    stage: Stage,
+) -> Result<(&'static str, i64, usize)> {
+    let (layout, database) = match image {
+        CellImagePin::Materialized(pin) => ("materialized", open_immutable(pin, read_services())?),
+        CellImagePin::Extents(pin) => (
+            "extents",
+            open_extent_image(
+                pin.view().image(cache, scratch, cache_limits())?,
+                read_services(),
+            )?,
+        ),
+        CellImagePin::Empty => anyhow::bail!("guest cell has no archived image"),
+    };
+    let (count, writes) = check_rows(database.connection(), stage)?;
+    Ok((layout, count, writes))
+}
+
+fn check_rows(database: &Connection, stage: Stage) -> Result<(i64, usize)> {
+    let mut statement = database.prepare("SELECT id, delta FROM updates ORDER BY id LIMIT 3")?;
+    let mut rows = statement.query([])?;
+    let expected = stage.rows();
+    let mut count = 0;
+    for &(id, delta) in expected {
+        let row = rows.next()?.context("missing archived operation")?;
+        ensure!(
+            row.get_ref(0)?.as_str()? == id && row.get::<_, i64>(1)? == delta,
+            "archived operation or delta differs"
+        );
+        count += delta;
+    }
+    ensure!(rows.next()?.is_none(), "extra archived operation");
+    Ok((count, expected.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archived_rows_require_the_exact_stage_and_operation_ids() -> Result<()> {
+        let database = Connection::open_in_memory()?;
+        database.execute_batch(
+            "CREATE TABLE updates (id TEXT PRIMARY KEY, delta INTEGER NOT NULL);
+             INSERT INTO updates VALUES ('original', 2);",
+        )?;
+        assert_eq!(check_rows(&database, Stage::Original)?, (2, 1));
+        assert!(check_rows(&database, Stage::Later).is_err());
+        database.execute("INSERT INTO updates VALUES ('next', 4)", [])?;
+        assert_eq!(check_rows(&database, Stage::Later)?, (6, 2));
+        assert!(check_rows(&database, Stage::Original).is_err());
+        database.execute("UPDATE updates SET id = 'same-delta' WHERE id = 'next'", [])?;
+        assert!(check_rows(&database, Stage::Later).is_err());
+        Ok(())
+    }
+}

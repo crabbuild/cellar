@@ -22,7 +22,7 @@ path = "port_controller.rs"
 required-features = ["port-controller"]
 
 [features]
-port-controller = ["dep:rand", "dep:rcgen"]
+port-controller = ["dep:rcgen"]
 
 [dependencies]
 anyhow.workspace = true
@@ -31,16 +31,20 @@ cellar.workspace = true
 cellar-admin.workspace = true
 cellar-axum.workspace = true
 cellar-container.workspace = true
+cellar-ltx.workspace = true
+cellar-native.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 object_store = { workspace = true, features = ["aws"] }
-rand = { workspace = true, optional = true }
+rand.workspace = true
 rcgen = { workspace = true, optional = true }
+rusqlite.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+tempfile.workspace = true
 tikv-jemallocator.workspace = true
 tokio = { workspace = true, features = ["full"] }
 

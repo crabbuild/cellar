@@ -4,13 +4,16 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::{
     engine_api::WorkerConfigOptions,
     fleet::LoadedDeployment,
-    sdk::{Application, DeploymentGraph, Host},
+    sdk::{consensus::Durability, Application, DeploymentGraph, Host},
 };
 use cellar_primitive_coverage::{
     configuration::{Config, Mode, Namespace},
     guest_storage_observe, unmanaged,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
 const SCRIPT: &str = "primitive-guest-storage";
 const VERSION: &str = "1";
@@ -116,17 +119,32 @@ impl Voter {
                 ));
         }
         let (server, bind) = guest_storage_observe::Server::prepare(config.clone())?;
+        let archive = Arc::new(OnceLock::new());
+        let prepare_archive = archive.clone();
         let host = Host::local(graph)
             .register(SCRIPT, VERSION, move || Ok(application.clone()))?
             .raft_cells(
                 SCRIPT,
                 move |native| async move {
+                    if config.durability()? == Durability::S3 {
+                        let location = guest_storage_observe::ArchiveLocation::new(
+                            native.data_dir.clone(),
+                            SCRIPT,
+                            CLASS,
+                        )?;
+                        ensure!(
+                            prepare_archive.set(location).is_ok(),
+                            "guest archive observer already prepared"
+                        );
+                    }
                     unmanaged::prepare_namespaces(config, native, &NAMESPACES).await
                 },
                 move |service| {
-                    bind.send(service).map_err(|_| {
-                        anyhow::anyhow!("guest storage observer stopped during startup")
+                    bind.send(guest_storage_observe::Ready {
+                        service,
+                        archive: archive.get().cloned(),
                     })
+                    .map_err(|_| anyhow::anyhow!("guest storage observer stopped during startup"))
                 },
             )?;
         let result = start_host(host);

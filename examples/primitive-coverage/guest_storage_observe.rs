@@ -2,18 +2,53 @@
 
 //! Authenticated physical group observation for the guest storage voter.
 use crate::configuration::{Config, Namespace, TIMEOUT};
+use crate::guest_storage_archive as archive;
 use anyhow::Result;
-use axum::{extract::State, http::HeaderMap, http::StatusCode, routing::get, Json, Router};
-use cellar::sdk::consensus::RaftCells;
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use cellar::sdk::{consensus::RaftCells, ExecutionDomain};
 use serde::Serialize;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq as _;
-use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
+use tokio::{
+    runtime::Runtime,
+    sync::{oneshot, Mutex},
+    task::JoinHandle,
+};
+
+pub use archive::ArchiveLocation;
+
+/// Supplied only after the fixture's host has opened its retained group.
+pub struct Ready {
+    pub service: RaftCells,
+    pub archive: Option<ArchiveLocation>,
+}
 
 struct Observer {
     config: Arc<Config>,
     service: RaftCells,
     authorization: String,
+    archive: Option<ArchiveLocation>,
+    archive_owner: Arc<ExecutionDomain>,
+    archive_admission: Arc<Mutex<()>>,
+}
+
+impl Observer {
+    fn authorize(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let mut supplied = headers.get_all("authorization").iter();
+        match (supplied.next(), supplied.next()) {
+            (Some(value), None)
+                if bool::from(value.as_bytes().ct_eq(self.authorization.as_bytes())) =>
+            {
+                Ok(())
+            }
+            _ => Err(StatusCode::UNAUTHORIZED),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -36,12 +71,7 @@ async fn observe(
     State(observer): State<Arc<Observer>>,
     headers: HeaderMap,
 ) -> Result<Json<Observation>, StatusCode> {
-    let mut supplied = headers.get_all("authorization").iter();
-    if !matches!((supplied.next(), supplied.next()), (Some(value), None)
-        if bool::from(value.as_bytes().ct_eq(observer.authorization.as_bytes())))
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    observer.authorize(&headers)?;
     let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
     let local = observer
         .config
@@ -83,6 +113,46 @@ async fn observe(
     }))
 }
 
+async fn observe_archive(
+    State(observer): State<Arc<Observer>>,
+    Path(stage): Path<archive::Stage>,
+    headers: HeaderMap,
+) -> Result<Json<archive::Evidence>, StatusCode> {
+    observer.authorize(&headers)?;
+    let location = observer.archive.clone().ok_or(StatusCode::NOT_FOUND)?;
+    let permit = observer
+        .archive_admission
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let owner = observer.archive_owner.clone();
+    let task = observer
+        .archive_owner
+        .spawn({
+            let observer = observer.clone();
+            async move {
+                // A disconnected caller cannot start another acquisition. The
+                // observer owns the entered work and joins it on shutdown.
+                let _permit = permit;
+                archive::observe(
+                    &owner,
+                    &observer.config,
+                    &observer.service,
+                    &location,
+                    stage,
+                )
+                .await
+            }
+        })
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let evidence = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(evidence))
+}
+
 /// The fixture's observer owns its listener and accepted connections.
 pub struct Server {
     runtime: Runtime,
@@ -93,7 +163,7 @@ pub struct Server {
 impl Server {
     /// Reserve the listener before starting the host. The host supplies the
     /// service when its Raft startup hook runs.
-    pub fn prepare(config: Arc<Config>) -> Result<(Self, oneshot::Sender<RaftCells>)> {
+    pub fn prepare(config: Arc<Config>) -> Result<(Self, oneshot::Sender<Ready>)> {
         let listener = std::net::TcpListener::bind(config.ingress)?;
         listener.set_nonblocking(true)?;
         let authorization = format!("Bearer {}", config.token()?);
@@ -104,7 +174,7 @@ impl Server {
         let (bind, ready) = oneshot::channel();
         let (stop, mut stopping) = oneshot::channel();
         let task = runtime.spawn(async move {
-            let service = tokio::select! {
+            let Ready { service, archive } = tokio::select! {
                 result = ready => match result {
                     Ok(service) => service,
                     Err(_) => return Ok(()),
@@ -112,19 +182,30 @@ impl Server {
                 _ = &mut stopping => return Ok(()),
             };
             let listener = tokio::net::TcpListener::from_std(listener)?;
+            let archive_owner = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
+            let archive_admission = Arc::new(Mutex::new(()));
             let state = Arc::new(Observer {
                 config,
                 service,
                 authorization,
+                archive,
+                archive_owner: archive_owner.clone(),
+                archive_admission: archive_admission.clone(),
             });
             let router = Router::new()
                 .route("/observe", get(observe))
+                .route("/observe/archive/{stage}", post(observe_archive))
                 .with_state(state);
-            axum::serve(listener, router)
+            let result = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = stopping.await;
                 })
-                .await
+                .await;
+            // Entered verification must release its hold and private stores
+            // even if the authenticated HTTP caller left or timed out.
+            let _archive = archive_admission.lock().await;
+            archive_owner.shutdown().await;
+            result
         });
         Ok((
             Self {

@@ -94,11 +94,19 @@ JavaScript and 592 Python cells.
    JavaScript or nine CPython storage symbols. Eight V8 and CPython verifier
    runs passed against local fixture endpoints. Node's profile selection and
    joined shutdown evidence checks pass in the runner tests. The hosted
-   CPython extent test passed
-   with two occupied cells per group and a real leadership transfer. The
-   S3 profiles still need a held archive cut tied to the original receipt
-   and later state. Constrained Docker executions, other language fault
-   drivers and forwarded Queue at extent/S3 remain due. The original hosted Node extent/S3 diagnostic at `bf85192ce`
+   CPython extent Quorum test passed with two occupied cells per group and
+   a real leadership transfer. The private guest archive observer now holds the
+   exact cut selected by the local quorum proof and restores it in separate
+   storage before reading the named cell. Hosted CPython with real RustFS
+   passed a materialized S3 lost-reply run. It recovered the original and
+   later cuts from different voters, refused mismatched stage requests,
+   and replayed the original result through public ingress. The extent S3
+   counterpart returned HTTP 500 in the peer-cell setup before the first
+   archive observation. The runner
+   still gates S3 cells pending integration of these observations into its
+   report. Constrained Docker executions, other language fault drivers and
+   forwarded Queue at extent/S3 remain due. The original hosted Node
+   extent/S3 diagnostic at `bf85192ce`
    stopped in SQL setup. With the unrelated setup, cron and fetch checks
    isolated, the diagnostic started the `queue.send` source checkpoint with
    65 ms left in the same five-second ingress budget. The request expired
