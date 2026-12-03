@@ -5,7 +5,7 @@
 
 use super::{call, client_id, listing, observe, outcome, record, value, Command, TEXT};
 use crate::{
-    evidence::{OutcomeKind, Plan, Platform},
+    evidence::{KvTtlReadback, OutcomeKind, Plan, Platform},
     primitive_driver::{Deployment, Faults, Path, Record, Slot},
     primitive_lab::{observe_clock, shift_clock, Action, Lab},
     primitive_leader::{select_leader, settled, view},
@@ -95,7 +95,7 @@ impl ExpiringKey {
         })
     }
 
-    async fn verify_transfer(&self, deployment: &Deployment, successor: &Slot) -> Result<()> {
+    async fn verify_transfer(&self, deployment: &Deployment, successor: &Slot) -> Result<Value> {
         if let Some(original) = &self.receipt {
             let (_, replay) =
                 send(deployment, successor, self.path, &self.command, &self.put).await?;
@@ -111,7 +111,7 @@ impl ExpiringKey {
             "{} state changed after transfer: {state}",
             self.key
         );
-        Ok(())
+        Ok(state)
     }
 }
 
@@ -162,7 +162,17 @@ pub(super) async fn exercise(
     lab.action(Action::Resume, follower.index as u64).await?;
     faults.physical("process-resumed", &[follower]);
     for key in &keys {
-        key.verify_transfer(deployment, successor).await?;
+        let readback = key.verify_transfer(deployment, successor).await?;
+        records
+            .get_mut(&key.path)
+            .context("missing KV baseline")?
+            .push(record(
+                "cellar::sdk::kv::Namespace::get",
+                &format!("original/{}", key.key),
+                outcome(OutcomeKind::Observed, &key.state["value"], &key.state)?,
+                outcome(OutcomeKind::Observed, &readback["value"], &readback)?,
+                "none",
+            ));
     }
     shift_clock(deployment, &mut lab, faults, successor, -120, 200).await?;
 
@@ -204,6 +214,7 @@ pub(super) async fn exercise(
         shift_clock(deployment, &mut lab, faults, slot, previous, rewind_ms).await?;
     }
     for key in &keys {
+        let before = observe_clock(deployment, successor).await?;
         let (reply, _) = send(
             deployment,
             successor,
@@ -212,8 +223,9 @@ pub(super) async fn exercise(
             &json!({"name":"get","key":key.key}),
         )
         .await?;
+        let readback = observe_clock(deployment, successor).await?;
         ensure!(
-            observe_clock(deployment, successor).await?.wall_ms < first_expiry,
+            readback.wall_ms < first_expiry,
             "rewind window elapsed before {} readback",
             key.key
         );
@@ -222,7 +234,20 @@ pub(super) async fn exercise(
             "{} resurrected after the wall-clock rewind: {reply}",
             key.key
         );
-        faults.push(key.path, "kv-ttl-absent", &key.key);
+        faults.kv_ttl(
+            key.path,
+            "kv-ttl-absent",
+            &key.key,
+            KvTtlReadback {
+                voter: successor.process.clone(),
+                wall_before_ms: before.wall_ms,
+                wall_after_ms: readback.wall_ms,
+                mono_before_ms: before.monotonic_ms,
+                mono_after_ms: readback.monotonic_ms,
+                old_expiry_floor_ms: key.expiry_floor_ms,
+                new_expiry_floor_ms: None,
+            },
+        );
         let absent = outcome(OutcomeKind::Observed, &Value::Null, &Value::Null)?;
         records
             .get_mut(&key.path)
@@ -243,7 +268,7 @@ pub(super) async fn exercise(
         let fresh = ExpiringKey::create(deployment, successor, key.path, REARMED).await?;
         ensure!(fresh.key == key.key && fresh.expiry_floor_ms > last_expiry);
         faults.push(key.path, "kv-ttl-rearmed", &fresh.key);
-        rearmed.push(fresh);
+        rearmed.push((key.expiry_floor_ms, fresh));
     }
     let now = observe_clock(deployment, successor).await?.wall_ms;
     let forward_ms = rewind_ms + (last_expiry + 1_000 - now).max(1_000);
@@ -257,7 +282,8 @@ pub(super) async fn exercise(
             && crossed.history() == elected.history(),
         "KV group changed owners during the second crossing"
     );
-    for key in rearmed {
+    for (old_expiry_floor_ms, key) in rearmed {
+        let before = observe_clock(deployment, successor).await?;
         let (reply, _) = send(
             deployment,
             successor,
@@ -267,9 +293,9 @@ pub(super) async fn exercise(
         )
         .await?;
         let current = observe(deployment, &old.public, &key.key).await?;
-        let now = observe_clock(deployment, successor).await?.wall_ms;
+        let readback = observe_clock(deployment, successor).await?;
         ensure!(
-            (last_expiry..key.expiry_floor_ms).contains(&now),
+            last_expiry <= before.wall_ms && readback.wall_ms < key.expiry_floor_ms,
             "{} readback missed the interval between the old and new expiries",
             key.key
         );
@@ -278,7 +304,20 @@ pub(super) async fn exercise(
             "old expiry changed the newer value, metadata or TTL for {}: {current}",
             key.key
         );
-        faults.push(key.path, "kv-ttl-survived", &key.key);
+        faults.kv_ttl(
+            key.path,
+            "kv-ttl-survived",
+            &key.key,
+            KvTtlReadback {
+                voter: successor.process.clone(),
+                wall_before_ms: before.wall_ms,
+                wall_after_ms: readback.wall_ms,
+                mono_before_ms: before.monotonic_ms,
+                mono_after_ms: readback.monotonic_ms,
+                old_expiry_floor_ms,
+                new_expiry_floor_ms: Some(key.expiry_floor_ms),
+            },
+        );
         records
             .get_mut(&key.path)
             .context("missing KV baseline")?

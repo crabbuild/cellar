@@ -360,13 +360,31 @@ pub(super) struct ClockCut {
     pub mono_after_ms: u64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct KvTtlReadback {
+    pub voter: String,
+    pub wall_before_ms: i64,
+    pub wall_after_ms: i64,
+    pub mono_before_ms: u64,
+    pub mono_after_ms: u64,
+    pub old_expiry_floor_ms: i64,
+    pub new_expiry_floor_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum EventEvidence {
+    Clock { clock: ClockCut },
+    KvTtl { kv_ttl: KvTtlReadback },
+}
+
 #[derive(Debug, Serialize)]
 struct Event {
     sequence: u64,
     kind: String,
     subjects: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    clock: Option<ClockCut>,
+    #[serde(flatten)]
+    evidence: Option<EventEvidence>,
 }
 
 #[derive(Serialize)]
@@ -634,14 +652,14 @@ impl Evidence {
 
     /// Append one fault the run actually caused or observed, in order.
     pub fn event(&mut self, kind: &str, subjects: &[&str]) -> Result<()> {
-        self.event_with_clock(kind, subjects, None)
+        self.event_with_evidence(kind, subjects, None)
     }
 
-    pub(super) fn event_with_clock(
+    pub(super) fn event_with_evidence(
         &mut self,
         kind: &str,
         subjects: &[&str],
-        clock: Option<ClockCut>,
+        evidence: Option<EventEvidence>,
     ) -> Result<()> {
         ensure!(!subjects.is_empty(), "fault event without subjects");
         self.events.push(Event {
@@ -651,7 +669,7 @@ impl Evidence {
                 .iter()
                 .map(|subject| (*subject).to_owned())
                 .collect(),
-            clock,
+            evidence,
         });
         Ok(())
     }
