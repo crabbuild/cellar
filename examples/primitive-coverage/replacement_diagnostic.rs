@@ -104,8 +104,10 @@ impl Operator {
     fn movement(&self, name: &str, request: Reserve) -> Result<FleetMovementRequest> {
         let namespace = self
             .config
+            .target
             .namespaces()
-            .into_iter()
+            .iter()
+            .copied()
             .find(|namespace| namespace.name() == name)
             .context("unknown primitive namespace")?;
         ensure!(
@@ -165,8 +167,10 @@ async fn membership(
     }
     let Some(namespace) = operator
         .config
+        .target
         .namespaces()
-        .into_iter()
+        .iter()
+        .copied()
         .find(|namespace| namespace.name() == name)
     else {
         return refusal(StatusCode::NOT_FOUND, "unknown primitive namespace");
