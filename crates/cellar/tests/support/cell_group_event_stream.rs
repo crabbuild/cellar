@@ -8,6 +8,8 @@ use super::*;
 mod ack_recovery;
 #[path = "cell_group_event_activation.rs"]
 mod activation;
+#[path = "cell_group_event_stream_retention.rs"]
+mod retention;
 
 pub async fn qualify_ack_recovery(real: bool, minimum: Durability) -> Result<()> {
     Box::pin(ack_recovery::qualify(real, minimum)).await
@@ -15,6 +17,7 @@ pub async fn qualify_ack_recovery(real: bool, minimum: Durability) -> Result<()>
 pub use activation::qualify as qualify_retained_metadata;
 use cellar::sdk::event_stream::{self as events, BatchOptions, Event, Stream};
 use cellar::sdk::OutboxOptions;
+pub use retention::qualify as qualify_retention;
 use serde::Serialize;
 
 const SCRIPT: &str = "quorum-event-stream";
@@ -193,6 +196,7 @@ impl Cell for Caller {
                         .map(|record| &record.event)
                         .collect::<Vec<_>>())
                 }
+                "RetentionPage" => retention::read_page(&self.0, &context, &args).await?,
                 "RecoveryReady" => {
                     let mut clear = false;
                     let attempted: Result<()> = storage.transaction_sync(|tx| {
@@ -367,13 +371,13 @@ fn application() -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptio
 fn application_with_selector(
     named: bool,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    application_for_selector(named, None)
+    application_for_selector(named, None, None)
 }
 
 fn application_with_ack_cut(
     cut: Option<Arc<ack_recovery::AckCut>>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
-    let (app, options) = application_for_selector(false, cut)?;
+    let (app, options) = application_for_selector(false, cut, None)?;
     // Configuration validation installs the compiled stream/catalog classes,
     // exactly as in the ordinary application fixture, before resolving them.
     app.validate_configuration(&options)?;
@@ -383,6 +387,7 @@ fn application_with_ack_cut(
 fn application_for_selector(
     named: bool,
     cut: Option<Arc<ack_recovery::AckCut>>,
+    retained_definition: Option<events::Definition>,
 ) -> Result<(Arc<Registry>, cellar::engine_api::WorkerConfigOptions)> {
     let mut class =
         RaftClass::new("Counter", 1, [171; 32])?.initializer([172; 32], |_, _| Ok(()))?;
@@ -409,6 +414,9 @@ fn application_for_selector(
     .enumerate()
     {
         class = class.json_cell_rpc(name, [u8::try_from(index + 173)?; 32])?;
+    }
+    if retained_definition.is_some() {
+        class = class.json_cell_rpc("RetentionPage", [231; 32])?;
     }
     if cut.is_some() {
         class = class
@@ -462,7 +470,7 @@ fn application_for_selector(
                 }))
             })
         })
-        .raft_event_stream(definition())?
+        .raft_event_stream(retained_definition.unwrap_or_else(definition))?
         .raft_cell(class, move |context, _| {
             Ok(Arc::new(Caller(context.stream("ORDERS")?, cut.clone())))
         })?,
@@ -497,7 +505,7 @@ async fn call_options(
 ) -> Result<(CommandReceipt, CommandOptions)> {
     let readonly = matches!(
         method,
-        "Configuration" | "Read" | "Inspect" | "Effects" | "Status"
+        "Configuration" | "Read" | "RetentionPage" | "Inspect" | "Effects" | "Status"
     );
     let consumer = method == "Consume"
         && input["ack"].as_bool() == Some(false)

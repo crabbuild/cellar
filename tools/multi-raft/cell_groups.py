@@ -320,12 +320,14 @@ SUITES = {
     "ordinary-event-stream": (
         "native_cell_groups_primitives",
         ("rustfs_event_stream_publication_subscriptions_and_outbox_recover_through_quorum",
-         "rustfs_axum_event_stream_publication_subscriptions_and_outbox_recover_through_quorum"),
+         "rustfs_axum_event_stream_publication_subscriptions_and_outbox_recover_through_quorum",
+         "rustfs_event_stream_prunes_only_the_acknowledged_prefix"),
         "EventStream publishing, leased subscriptions and autonomous outbox/inbox recovery",
         "Materialized and extent images, Quorum source commands and S3 destination minima, "
         "atomic business/outbox rollback, bounded wire admission, distinct logical source lanes, "
         "blocked destination archive followed by retained restart, inbox deduplication, "
-        "lease replay/retry/extension, acknowledgement replay, pause/resume, terminal seals, "
+        "lease replay/retry/extension, acknowledgement replay, required-prefix pruning with cursor "
+        "continuation and receipt rollover after retained restart, pause/resume, terminal seals, "
         "native HTTP/Axum reads and empty polling, and quorum refusal. Three host-native TLS "
         "voters share a process. No operator CLI, name-only selectors, cross-deployment "
         "grant changes, movement/wake, independent voter limits, sustained load or "
