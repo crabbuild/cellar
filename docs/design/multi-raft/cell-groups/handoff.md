@@ -107,7 +107,12 @@ JavaScript and 592 Python cells.
    and stored bytes remained identical, and a same-ID retry observed
    definitive `Interrupted` with one checkpoint. Hosted materialized and
    extent Quorum cases passed with the development store. The routed
-   dependent path still needs this cut.
+   materialized Quorum case passed on the same type of store. It reached
+   the original child's capture attempt and resolved both original
+   identities as `Interrupted`. The target advanced exactly three versions
+   for reservation, the first child checkpoint and retirement. The oversized
+   final turn made no commit, and the target retained its original seeded
+   data and first checkpoint.
    Independent voter loss still needs coverage.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
@@ -206,6 +211,13 @@ JavaScript and 592 Python cells.
    hosted port target passed Rust metadata checks. Five bounded wire controls
    passed against the fixture script. Both updated drivers need a real
    Engine run.
+   A separate RustFS port case holds archive PUTs from an inbound WebSocket
+   callback in both S3 image modes. It checks a public committed read while
+   the gate is closed, observes no write for the original provider session,
+   and resumes the same socket to receive the peer's exact confirmation.
+   The hosted Docker target passed metadata checks and the peer script
+   accepted the requested frame and refused changed bytes. Runtime evidence
+   against Linux Docker and RustFS remains due.
    The outbound probe has dedicated image targets for the Linux egress helper
    and curl scaffold. The probe configures the remote controller and checks
    HTTP and HTTPS through the public SDK before and
@@ -334,6 +346,22 @@ JavaScript and 592 Python cells.
    observed one cancellation and joined its callback, and a fresh call
    returned the expected bytes. The hosted materialized Quorum case passed
    with the development store and independently with local RustFS.
+   The `javascript-named-service-cancellation` suite uses the same native
+   caller and checks exact V8 and Node guest cleanup while a real loopback
+   HTTP response is held. Each guest observed one typed
+   `ContextExpired/unknown` from the held SDK operation and ran its cleanup.
+   The origin connection closed before a fresh request succeeded. Native
+   V8, Node through Axum and the Python regression all passed against
+   local RustFS at materialized Quorum.
+   The packaged SQL diagnostic now selects Node, V8 or CPython for
+   unmanaged materialized Quorum. An ordinary guest cell calls
+   `Context.sql("DB").query` against a separate reserved SQL group.
+   A real dropped success response is followed by independent readback,
+   a later write, replay of the original application key and rejection of
+   changed input. Node and V8 each passed with three independent local
+   voters and RustFS. CPython passed metadata and its SDK-and-SQLite control.
+   The retry proof covers the application key. The formal SQL retry cell
+   also needs the framework child's command identity.
 
 Pinned Rust metadata checks passed for Cellar and its downstream admin crate
 after breaking the archive client type cycle and with both the resolved-target
