@@ -689,6 +689,7 @@ async fn run(real: bool, rooted: bool) -> Result<()> {
 }
 
 pub async fn qualify(real: bool) -> Result<()> {
+    ack_recovery::install_trace();
     for rooted in [false, true] {
         Box::pin(run(real, rooted))
             .await

@@ -29,11 +29,31 @@ impl AckCut {
     }
 }
 
+pub(super) fn install_trace() {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
+}
+
+fn recovery_count(snapshot: &RaftPerformanceSnapshot, name: &str) -> u64 {
+    snapshot
+        .counters
+        .iter()
+        .find(|counter| counter.name == name)
+        .map_or(0, |counter| counter.value)
+}
+
 pub(super) async fn wait_for_settlement(
     cluster: &ManagedCluster,
     initial: &[RaftPerformanceSnapshot],
     retained: bool,
 ) -> Result<()> {
+    const CLAIMS: &str = "cell_binding_recovery_claims";
+    const SETTLEMENTS: &str = "cell_binding_recovery_settlements";
+    ensure!(initial.len() == cluster.hosts.len());
     // No application request or receipt lookup may drive recovery here.
     cellar::asyncrt::timeout(Duration::from_secs(60), async {
         loop {
@@ -46,17 +66,10 @@ pub(super) async fn wait_for_settlement(
                 if !retained {
                     ensure!(before.source == after.source, "a live voter restarted");
                 }
-                let count = |snapshot: &RaftPerformanceSnapshot| {
-                    snapshot
-                        .counters
-                        .iter()
-                        .find(|c| c.name == "cell_binding_recovery_settlements")
-                        .map_or(0, |c| c.value)
-                };
                 settled |= if retained {
-                    count(&after) > 0
+                    recovery_count(&after, SETTLEMENTS) > 0
                 } else {
-                    count(&after) > count(before)
+                    recovery_count(&after, SETTLEMENTS) > recovery_count(before, SETTLEMENTS)
                 };
             }
             if settled {
@@ -66,10 +79,31 @@ pub(super) async fn wait_for_settlement(
         }
     })
     .await
-    .context("autonomous Ack obligation settlement without traffic")?
+    .with_context(|| {
+        let observations = cluster
+            .hosts
+            .iter()
+            .zip(initial)
+            .enumerate()
+            .map(|(voter, (host, before))| {
+                let after = host.performance();
+                format!(
+                    "voter {voter}: claims {} to {}, settlements {} to {}, restarted {}",
+                    recovery_count(before, CLAIMS),
+                    recovery_count(&after, CLAIMS),
+                    recovery_count(before, SETTLEMENTS),
+                    recovery_count(&after, SETTLEMENTS),
+                    before.source != after.source,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!("autonomous Ack obligation settlement without traffic ({observations})")
+    })?
 }
 
 pub(super) async fn qualify(real: bool, minimum: Durability) -> Result<()> {
+    install_trace();
     let mut failures = Vec::new();
     for rooted in [false, true] {
         for retained in [false, true] {
