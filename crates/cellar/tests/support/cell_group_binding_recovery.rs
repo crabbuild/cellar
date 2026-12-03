@@ -605,28 +605,8 @@ async fn verify_full_image(
     former_term: Option<Term>,
     rooted: bool,
 ) -> Result<()> {
-    // This source starts with no outgoing lanes. Its first binding owns
-    // lane zero and the first sequence on the pre-enrolled target.
-    let mut identity = Sha256::new();
-    identity.update(b"cellar-native-binding-client-1");
-    identity.update(cell_image_history_digest(source));
-    identity.update(0_u64.to_be_bytes());
-    let mut client: [u8; 16] = identity.finalize()[..16].try_into()?;
-    client[..4].copy_from_slice(b"RCB1");
-    let id = CommandId::new(ClientId::new(client)?, 1)?;
-    // The receipt API takes the original named native RPC argument bytes.
-    let mut input = b"CRPC\x01\x01\x01".to_vec();
-    input.extend_from_slice(&11_u32.to_le_bytes());
-    input.extend_from_slice(b"held-target");
-    input.push(1);
-    input.extend_from_slice(&2_u32.to_le_bytes());
-    input.extend_from_slice(b"{}");
-    let request = CellReceiptRequest {
-        id,
-        contract: target.contract("Hold")?,
-        input,
-        durability,
-    };
+    let request = first_binding_receipt(target, source, "held-target", "Hold", durability)?;
+    let id = request.id;
     ensure!(
         interrupted_receipt(target, &request).await?
             == (CommandFailure::Interrupted {
@@ -661,6 +641,36 @@ async fn verify_full_image(
         );
     }
     Ok(())
+}
+
+pub(super) fn first_binding_receipt(
+    target: &RaftCellHandle,
+    source: &CellHistory,
+    name: &str,
+    operation: &str,
+    durability: Durability,
+) -> Result<CellReceiptRequest> {
+    // These fixtures use the first outgoing lane of a fresh source and the
+    // first destination sequence on its pre-enrolled target.
+    let mut identity = Sha256::new();
+    identity.update(b"cellar-native-binding-client-1");
+    identity.update(cell_image_history_digest(source));
+    identity.update(0_u64.to_be_bytes());
+    let mut client: [u8; 16] = identity.finalize()[..16].try_into()?;
+    client[..4].copy_from_slice(b"RCB1");
+    let id = CommandId::new(ClientId::new(client)?, 1)?;
+    let mut input = b"CRPC\x01\x01\x01".to_vec();
+    input.extend_from_slice(&u32::try_from(name.len())?.to_le_bytes());
+    input.extend_from_slice(name.as_bytes());
+    input.push(1);
+    input.extend_from_slice(&2_u32.to_le_bytes());
+    input.extend_from_slice(b"{}");
+    Ok(CellReceiptRequest {
+        id,
+        contract: target.contract(operation)?,
+        input,
+        durability,
+    })
 }
 
 async fn verify_target_at_capacity(

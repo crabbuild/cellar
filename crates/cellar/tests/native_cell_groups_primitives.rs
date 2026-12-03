@@ -1002,6 +1002,11 @@ async fn extent_wal_capture_ceiling_preserves_the_original_checkpoint() -> Resul
     capture_ceiling::qualify(true).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dependent_wal_capture_ceiling_preserves_the_original_child() -> Result<()> {
+    capture_ceiling::qualify_binding().await
+}
+
 #[path = "support/cell_group_s3_foreground.rs"]
 mod s3_foreground;
 
