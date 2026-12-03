@@ -79,9 +79,9 @@ JavaScript and 592 Python cells.
    executions, other language fault drivers and forwarded Queue at extent/S3
    remain due. The original hosted Node extent/S3 diagnostic at `bf85192ce`
    stopped in SQL setup. With the unrelated setup, cron and fetch checks
-   isolated, the diagnostic reached `queue.send` with 69 ms left in the
-   same five-second ingress budget. Its source checkpoint started and the
-   request expired before proving Queue submission. The materialized Quorum
+   isolated, the diagnostic started the `queue.send` source checkpoint with
+   65 ms left in the same five-second ingress budget. The request expired
+   before proving Queue submission. The materialized Quorum
    control reached the forwarded SQL callback and broker settlement, then
    failed its public state readback.
 
