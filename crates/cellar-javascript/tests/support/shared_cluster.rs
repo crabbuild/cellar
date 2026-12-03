@@ -596,8 +596,10 @@ impl Cluster {
     pub async fn close(self) -> Result<()> {
         let mut failures = Vec::new();
         for node in self.nodes {
-            if let Err(error) = node.shutdown(ShutdownMode::Preserve).await {
-                failures.push(format!("node shutdown: {error:#}"));
+            match node.shutdown(ShutdownMode::Preserve).await {
+                Ok(NodeOutcome::Stopped(_)) => (),
+                Ok(other) => failures.push(format!("node shutdown outcome: {other:?}")),
+                Err(error) => failures.push(format!("node shutdown: {error:#}")),
             }
         }
         for cells in self.cells {

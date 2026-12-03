@@ -400,7 +400,16 @@ impl CellPrivateExecutor {
                 .ok_or(ExecutionError::RebuildRequired)?
                 .database_mut()
                 .settle(transaction, result)
-                .map_err(private_failure)?;
+                .map_err(|error| {
+                    // This is adapter admission, not a SQL bank refusal. The
+                    // result classifies the failure without settling earlier
+                    // checkpoints or permitting the caller to replay.
+                    if error.is::<crate::application::ApplicationOverloaded>() {
+                        ExecutionError::Refused(CommandFailure::ApplicationOverloaded)
+                    } else {
+                        private_failure(error)
+                    }
+                })?;
         }
         Ok(self
             .capture_stage_input(

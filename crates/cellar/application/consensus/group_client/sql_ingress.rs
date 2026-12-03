@@ -1176,23 +1176,31 @@ fn dispatch_failure(error: Arc<CellCommandError>, attempt: u64, budget_ms: u128)
 
 /// Whether a failed command may be retried under its identity: its
 /// outcome is unknown, or a leadership or readiness refusal proves that this
-/// attempt did not commit. Overload still fails, so a session is shed.
+/// attempt did not commit. Adapter saturation returns immediately, including
+/// when earlier checkpoints leave the command's outcome unknown.
 pub(crate) fn retry_command(error: &CellCommandError) -> bool {
-    !matches!(
+    let refusal = error.cause.refusal();
+    if matches!(
         error.cause.as_ref(),
         CellDispatchError::Transport(crate::raft::transport::TransportError::CommandOriginRefused)
-    ) && (error.ambiguous
+    ) || matches!(
+        refusal,
+        Some(super::super::CommandFailure::ApplicationOverloaded)
+    ) {
+        return false;
+    }
+    error.ambiguous
         || matches!(
             error.cause.as_ref(),
             CellDispatchError::Runtime(RuntimeError::NotLeader)
         )
         || matches!(
-            error.cause.refusal(),
+            refusal,
             Some(
                 super::super::CommandFailure::Unavailable
                     | super::super::CommandFailure::NotLeader { .. }
             )
-        ))
+        )
 }
 
 pub(super) fn retry_unsubmitted_enrollment(error: &CellEnrollmentError) -> bool {
@@ -1278,6 +1286,7 @@ mod tests {
             ),
             (CellDispatchError::Runtime(RuntimeError::Overloaded), false),
             (refused(CommandFailure::Overloaded), false),
+            (refused(CommandFailure::ApplicationOverloaded), false),
             (refused(CommandFailure::UnsupportedCapability), false),
             (
                 CellDispatchError::Runtime(RuntimeError::DeadlineExceeded),
@@ -1293,6 +1302,10 @@ mod tests {
             )?),
             "an unknown outcome is resolved by its own identity"
         );
+        assert!(!retry_command(&error(
+            true,
+            refused(CommandFailure::ApplicationOverloaded)
+        )?));
         Ok(())
     }
 

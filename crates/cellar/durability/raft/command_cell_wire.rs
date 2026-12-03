@@ -330,6 +330,12 @@ pub(in crate::raft) fn encode_reply(
             put_command_id(&mut body, *command);
             body.extend_from_slice(&checkpoints.to_be_bytes());
         }
+        Err(CommandFailure::ApplicationOverloaded) => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            body.push(16);
+        }
         Err(error) => body.push(failure_code(error)),
     }
     if body.len() > limit {
@@ -414,6 +420,12 @@ pub(in crate::raft) fn decode_reply(
                 status == 15,
                 expected.0,
             )?)
+        }
+        16 => {
+            if disposition != MutationDisposition::AdmittedOrUnknown {
+                return Err(TransportError::Protocol);
+            }
+            Err(CommandFailure::ApplicationOverloaded)
         }
         status => Err(decode_failure(status)?),
     };

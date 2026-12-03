@@ -472,9 +472,11 @@ impl CellCommandInvocation {
     fn error(&self, cause: CellDispatchError) -> CellCommandError {
         let interrupted = matches!(cause.refusal(), Some(CommandFailure::Interrupted { command, .. })
             if *command == self.request.id);
+        let application_overloaded =
+            matches!(cause.refusal(), Some(CommandFailure::ApplicationOverloaded));
         CellCommandError {
             command: self.request.id,
-            ambiguous: self.ambiguous && !interrupted,
+            ambiguous: application_overloaded || (self.ambiguous && !interrupted),
             cause: Box::new(cause),
         }
     }

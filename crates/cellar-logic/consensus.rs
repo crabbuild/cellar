@@ -329,6 +329,9 @@ pub enum CommandFailure {
     },
     Unavailable,
     Overloaded,
+    /// A guest adapter exhausted its invocation budget. A callback may have
+    /// committed earlier checkpoints before propagating this refusal.
+    ApplicationOverloaded,
     /// SQLite refused private execution for lack of storage. No proposal was
     /// submitted; free capacity before retrying this command identity.
     StorageFull,

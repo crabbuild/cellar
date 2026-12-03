@@ -166,6 +166,33 @@ fn invocation_failures_bind_identity_and_cannot_claim_rejection() {
 }
 
 #[test]
+fn application_overload_preserves_unknown_disposition() {
+    let result = Err(CommandFailure::ApplicationOverloaded);
+    let mut encoded =
+        encode_reply(&result, MutationDisposition::AdmittedOrUnknown, None, 4096).unwrap();
+    let reply = decode(&encoded, 4096).unwrap();
+    assert_eq!(
+        reply.result.err(),
+        Some(CommandFailure::ApplicationOverloaded)
+    );
+    assert_eq!(reply.disposition, MutationDisposition::AdmittedOrUnknown);
+    encoded[8] = 1;
+    assert!(matches!(
+        decode(&encoded, 4096),
+        Err(TransportError::Protocol)
+    ));
+    assert!(matches!(
+        encode_reply(
+            &result,
+            MutationDisposition::RejectedBeforeAdmission,
+            None,
+            4096
+        ),
+        Err(TransportError::Protocol)
+    ));
+}
+
+#[test]
 fn probe_carries_actual_term_and_configuration_without_inventing_a_lease() {
     for leader in [false, true] {
         for observation in [None, Some(advice())] {

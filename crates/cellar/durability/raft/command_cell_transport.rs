@@ -1231,7 +1231,9 @@ impl State {
             disposition = MutationDisposition::Applied;
         } else if matches!(
             result,
-            Err(CommandFailure::Interrupted { .. } | CommandFailure::Ambiguous { .. })
+            Err(CommandFailure::Interrupted { .. }
+                | CommandFailure::Ambiguous { .. }
+                | CommandFailure::ApplicationOverloaded)
         ) {
             disposition = MutationDisposition::AdmittedOrUnknown;
         }
