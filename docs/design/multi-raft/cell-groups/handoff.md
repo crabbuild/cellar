@@ -500,6 +500,13 @@ JavaScript and 592 Python cells.
    retired Storage handle with `ContextMismatch/not_committed`, retained
    both markers and accepted a fresh write in the same term. Both runtimes
    joined with no live bridge permits or retained bytes.
+   The same fixtures now measure park and resume counters around one
+   successful packaged guest invocation. It checkpoints a marker, waits for
+   an explicit guest release and commits a final mutation after reacquiring
+   the writer. An independent same-cell read checks the first marker while
+   the callback is parked. That read and the stateless release take no
+   checkpoints of their own. Pinned metadata and the JavaScript package
+   build passed. Live counter measurements remain due.
    The hosted `python-axum-websockets` suite passed on owned RustFS with
    host `004aacbdc` at materialized Quorum. The ordinary Axum `CellarService`
    preserved the surviving Python Room sessions, their ordered frames and

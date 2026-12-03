@@ -128,6 +128,7 @@ async fn exercise(app: &JavaScriptApplication, cluster: &Cluster) -> Result<()> 
     )
     .await?;
     expect(state(owner), StatusCode::OK, checkpoint).await?;
+    storage_fixture::exercise_writer_parking(cluster, &client, leader).await?;
     let after = group.status().await?;
     ensure!(
         after.ready && after.leader == member && after.term == original.term,

@@ -5,9 +5,12 @@ import { jsonResponse, request, response } from "@cellar/sdk";
 const CHECKPOINT = "lifecycle-checkpoint";
 const NEIGHBOR = "lifecycle-neighbor";
 const FORBIDDEN = "lifecycle-forbidden";
+const PROFILE = "lifecycle-profile";
 // Keep the original handle to test that retirement revokes its authority.
 /** @type {import("@cellar/sdk").Context["storage"] | undefined} */
 let parkedStorage;
+/** @type {(() => void) | undefined} */
+let releaseProfile;
 
 /** @param {string} url */
 function pathOf(url) {
@@ -88,6 +91,19 @@ async function lifecycleCell(operation, { storage }) {
       await storage.sync();
       return jsonResponse(checkpoint.value);
     }
+    case "POST /lifecycle/profile": {
+      const original = await storage.read(PROFILE);
+      if (original.present) return jsonResponse({ error: "profile already used" }, { status: 409 });
+      await storage.apply({ checks: { [PROFILE]: original }, puts: { [PROFILE]: "parked" } });
+      await storage.sync();
+      await new Promise((resolve) => {
+        releaseProfile = () => resolve(undefined);
+      });
+      await storage.apply({ puts: { [PROFILE]: "resumed" } });
+      return jsonResponse("resumed");
+    }
+    case "GET /lifecycle/profile":
+      return jsonResponse((await storage.read(PROFILE)).value);
     case "GET /lifecycle/state":
       return jsonResponse({
         checkpoint: (await storage.read(CHECKPOINT)).value,
@@ -186,6 +202,13 @@ export const cells = { StorageProbe, StoragePeer: StorageProbe };
 export async function fetch(req, ctx) {
   const path = pathOf(req.url);
   if (path === "/lifecycle/ready" && req.method === "GET") return jsonResponse(parkedStorage !== undefined);
+  if (path === "/lifecycle/profile-ready" && req.method === "GET") return jsonResponse(releaseProfile !== undefined);
+  if (path === "/lifecycle/profile-release" && req.method === "POST") {
+    const release = releaseProfile;
+    releaseProfile = undefined;
+    release?.();
+    return jsonResponse(release !== undefined);
+  }
   if (path === "/lifecycle/try-retired-write" && req.method === "POST") {
     const retired = parkedStorage;
     if (!retired) return jsonResponse({ error: "no parked callback" }, { status: 409 });

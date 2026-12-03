@@ -3,14 +3,14 @@
 //! Common native RF3 HTTP and leader-transfer checks for guest storage.
 
 use super::shared_cluster;
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use cellar::sdk::{
     consensus::{Durability, RaftImageStorage},
     Application,
 };
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 #[path = "../../../cellar/tests/support/cell_group_primitive_relay.rs"]
 mod primitive_relay;
@@ -35,6 +35,97 @@ pub(super) async fn expect(
         actual == expected,
         "{url}: expected {expected}, got {actual}"
     );
+    Ok(())
+}
+
+/// Measure one invocation with its guest gate held open between a proven
+/// checkpoint and the final mutation. The stateless gate and the concurrent
+/// same-cell read run no checkpoints of their own.
+pub(super) async fn exercise_writer_parking(
+    cluster: &shared_cluster::Cluster,
+    client: &reqwest::Client,
+    leader: usize,
+) -> Result<()> {
+    use cellar::sdk::consensus::RaftCells;
+
+    fn counts(cells: &RaftCells) -> Result<(u64, u64)> {
+        let snapshot = cells.performance();
+        let counter = |name| {
+            snapshot
+                .counters
+                .iter()
+                .find(|counter| counter.name == name)
+                .map(|counter| counter.value)
+                .with_context(|| format!("missing invocation counter {name}"))
+        };
+        Ok((
+            counter("sql_invocation_writer_parks")?,
+            counter("sql_invocation_writer_resumes")?,
+        ))
+    }
+
+    let cells = &cluster.cells[leader];
+    let owner = &cluster.urls[leader];
+    let peer = &cluster.urls[(leader + 1) % cluster.urls.len()];
+    let (base_parks, base_resumes) = counts(cells)?;
+    let delta = || -> Result<(u64, u64)> {
+        let (parks, resumes) = counts(cells)?;
+        Ok((
+            parks
+                .checked_sub(base_parks)
+                .context("park counter decreased")?,
+            resumes
+                .checked_sub(base_resumes)
+                .context("resume counter decreased")?,
+        ))
+    };
+
+    let held = expect(
+        client.post(format!("{owner}/lifecycle/profile")),
+        StatusCode::OK,
+        json!("resumed"),
+    );
+    tokio::pin!(held);
+    let while_parked = tokio::select! {
+        biased;
+        result = &mut held => bail!("profile invocation returned before release: {result:?}"),
+        sampled = async {
+            loop {
+                let ready = client.get(format!("{peer}/lifecycle/profile-ready"))
+                    .send().await?.error_for_status()?.json::<bool>().await?;
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            expect(
+                client.get(format!("{peer}/lifecycle/profile")),
+                StatusCode::OK,
+                json!("parked"),
+            ).await?;
+            let (parks, resumes) = delta()?;
+            ensure!(parks == resumes + 1, "held guest: {parks} parks, {resumes} resumes");
+            Ok::<_, anyhow::Error>((parks, resumes))
+        } => sampled?,
+    };
+    let release = expect(
+        client.post(format!("{peer}/lifecycle/profile-release")),
+        StatusCode::OK,
+        json!(true),
+    );
+    tokio::try_join!(held, release)?;
+    let (parks, resumes) = delta()?;
+    ensure!(
+        parks >= while_parked.0 && resumes >= while_parked.0 && parks == resumes,
+        "completed guest: {parks} parks, {resumes} resumes after held sample {while_parked:?}"
+    );
+    expect(
+        client.get(format!("{peer}/lifecycle/profile")),
+        StatusCode::OK,
+        json!("resumed"),
+    )
+    .await?;
+    eprintln!("guest writer transitions: held={while_parked:?}, completed=({parks}, {resumes})");
     Ok(())
 }
 

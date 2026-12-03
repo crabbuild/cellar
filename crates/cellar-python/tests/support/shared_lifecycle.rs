@@ -126,6 +126,7 @@ async fn expired_writer(application: &PythonApplication, cluster: &Cluster) -> R
     );
     ensure!(response(&client, Method::GET, owner, "/cells/one").await? == fresh);
     check_checkpoint(&client, owner).await?;
+    super::storage_fixture::exercise_writer_parking(cluster, &client, leader).await?;
     let after = group.status().await?;
     ensure!(
         after.ready && after.leader == member && after.term == original.term,

@@ -11,9 +11,11 @@ MARKER = "storage-marker"
 CHECKPOINT = "lifecycle-checkpoint"
 NEIGHBOR = "lifecycle-neighbor"
 FORBIDDEN = "lifecycle-forbidden"
+PROFILE = "lifecycle-profile"
 
 # The fixture arms one held callback on the process serving this cell.
 _held = None
+_profile_release = None
 
 
 async def sql_binding(request, ctx):
@@ -50,7 +52,7 @@ async def sql_binding(request, ctx):
 
 
 async def lifecycle_cell(request, ctx):
-    global _held
+    global _held, _profile_release
     route = request.method, request.path
     storage = ctx.storage
     if route == ("POST", "/lifecycle/hold"):
@@ -71,6 +73,22 @@ async def lifecycle_cell(request, ctx):
                             puts={NEIGHBOR: "published"})
         await storage.sync()
         return Response.json(marker.value)
+    if route == ("POST", "/lifecycle/profile"):
+        original = await storage.read_json(PROFILE)
+        if original.present:
+            return Response.json({"error": "profile already used"}, status=409)
+        await storage.apply(checks={PROFILE: original}, puts={PROFILE: "parked"})
+        await storage.sync()
+        release = asyncio.Event()
+        _profile_release = release
+        try:
+            await release.wait()
+        finally:
+            _profile_release = None
+        await storage.put_json(PROFILE, "resumed")
+        return Response.json("resumed")
+    if route == ("GET", "/lifecycle/profile"):
+        return Response.json((await storage.read_json(PROFILE)).value)
     if route == ("GET", "/lifecycle/state"):
         values = await storage.read_json_many([CHECKPOINT, NEIGHBOR, FORBIDDEN])
         return Response.json({
@@ -86,6 +104,13 @@ async def lifecycle(request, ctx):
     route = request.method, request.path
     if route == ("GET", "/lifecycle/ready"):
         return Response.json(_held is not None and not _held[0].done())
+    if route == ("GET", "/lifecycle/profile-ready"):
+        return Response.json(_profile_release is not None)
+    if route == ("POST", "/lifecycle/profile-release"):
+        release = _profile_release
+        if release is not None:
+            release.set()
+        return Response.json(release is not None)
     if route == ("POST", "/lifecycle/cancel"):
         return Response.json(_held is not None and _held[0].cancel())
     if route == ("POST", "/lifecycle/try-retired-write"):
