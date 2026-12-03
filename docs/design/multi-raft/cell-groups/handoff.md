@@ -880,6 +880,13 @@ and repeat both RustFS startup paths within their original deadlines.
    the combined retention drill in both image modes. The three RustFS tests
    at the same revision stopped at catalog admission, initial resource
    activation or voter startup. None reached the Ack or retention fault.
+   A later RustFS retention attempt refused while reserving named service
+   group zero under the five-second fixture budget, before EventStream
+   activation. First-group admission now overlaps the three immutable-root
+   voter capacity proofs and still requires every proof before claiming
+   a group identity or committing the fleet root. Use
+   `RUST_LOG=cellar::raft::first_group_admission=debug` to identify the
+   stage of any repeat refusal under the original budget.
    Isolate initial enrollment before the next replay run. Then join broker
    reply loss and a leader kill with one destination effect, byte-identical
    replay, slow-consumer retention and the subscription generation fence.
