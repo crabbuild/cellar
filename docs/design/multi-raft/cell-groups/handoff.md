@@ -1028,7 +1028,9 @@ and repeat both RustFS startup paths within their original deadlines.
    registration. The combined run also injected both faults, so restoring
    foreground reads alone could leave its archive owner stopped. Continue to
    capture per-voter publisher status and stages to determine the exact cause.
-   Run the public refusal and positive older-cut tests in independent fleets.
+   The `public-kv-payload-recovery` RustFS suite runs the public refusal and
+   positive older-cut tests in independent fleets. The runner checks all six
+   image and durability outcomes before crediting both cases.
    The older-cut test covers both image modes and both durability minima,
    replaces the live value and verifies the original allocation after
    collection. It hides only that allocation from the restored row's reader

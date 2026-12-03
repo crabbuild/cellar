@@ -146,6 +146,18 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
         .run(async {
             let pool = CellGroupPayloadPool::new(Default::default())?;
             let remote = Arc::new(object_store::memory::InMemory::new());
+            let metrics = crate::raft::performance::Registry::new(
+                crate::asyncrt::services().domain_token().unwrap(),
+            );
+            let reads = || {
+                metrics
+                    .snapshot()
+                    .operations
+                    .into_iter()
+                    .find(|operation| operation.name == "object_get")
+                    .unwrap()
+                    .started
+            };
             let history = CellHistory {
                 cluster: ClusterId::new([2; 16])?,
                 namespace: NamespaceId::new([3; 16])?,
@@ -153,7 +165,7 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
                 incarnation: IncarnationId::new([4; 16])?,
             };
             let store = pool.bind(
-                remote.clone(),
+                crate::raft::object_metrics::wrap(remote.clone(), metrics.clone()),
                 Path::from("namespace"),
                 history.cluster,
                 history.namespace,
@@ -210,6 +222,7 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
             store
                 .adopt_command(published.reference(), [6; 32], timeout)
                 .await?;
+            let before_pending = reads();
             store
                 .retire_archive_roots(
                     root.scope,
@@ -221,12 +234,18 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
                 )
                 .await?;
             assert_eq!(
+                reads() - before_pending,
+                1,
+                "pending root should need only the inventory read"
+            );
+            assert_eq!(
                 store
                     .collect(Default::default(), timeout)
                     .await?
                     .protected_objects,
                 1
             );
+            let before_retirement = reads();
             store
                 .retire_archive_roots(
                     root.scope,
@@ -237,6 +256,11 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
                     timeout,
                 )
                 .await?;
+            assert_eq!(
+                reads() - before_retirement,
+                2,
+                "eligible root must be read again before its conditional update"
+            );
             assert_eq!(
                 store
                     .collect(Default::default(), timeout)
@@ -301,6 +325,19 @@ async fn incomplete_inventory_and_corrupt_protected_bytes_refuse_before_delete(
                 .publish(&history, bytes::Bytes::from_static(b"protected"), timeout)
                 .await?;
             store.retain(&protected, [5; 32], timeout).await?;
+            assert!(matches!(
+                store
+                    .retire_archive_roots(
+                        [7; 32],
+                        3,
+                        &BTreeSet::new(),
+                        &BTreeSet::new(),
+                        1,
+                        timeout,
+                    )
+                    .await,
+                Err(CellGroupPayloadError::Overloaded)
+            ));
             assert!(matches!(
                 store
                     .collect(

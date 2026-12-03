@@ -159,6 +159,8 @@ marks selected roots, retained recovery cuts and pending parents, then retires
 only that registry's older unselected pins. Concurrent newer or pending
 generations and other registries' pins survive. Dropping a coverage handle
 never releases its durable hold.
+Root retirement validates the complete bounded inventory and rereads only the
+records with eligible roots before their conditional updates.
 
 `CellGroupArchiveRegistry::collect_payloads` explicitly runs this retirement and
 `CellGroupPayloadStore::collect` reclaims unprotected bytes. Persistent readers

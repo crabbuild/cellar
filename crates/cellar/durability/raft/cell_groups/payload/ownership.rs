@@ -549,25 +549,32 @@ impl CellGroupPayloadStore {
         crate::asyncrt::timeout_at(deadline, async {
             let prefix = self.prefix.child("ownership");
             let mut objects = self.store.list(Some(&prefix));
+            let reclaimable = |root: &PayloadRootOwner| {
+                root.generation >= 2
+                    && root.scope == scope
+                    && root.generation <= watermark
+                    && !pending.contains(&root.generation)
+                    && !protected.contains(&(root.generation, root.identity))
+            };
             // Complete bounded inventory; a partial scan cannot retire roots.
-            let mut references = Vec::new();
+            let mut candidates = Vec::new();
+            let mut scanned = 0;
             while let Some(object) = objects.try_next().await? {
-                if references.len() == max_objects {
+                if scanned == max_objects {
                     return Err(CellGroupPayloadError::Overloaded);
                 }
+                scanned += 1;
                 let (state, _) = self.load_ownership_at(&object.location).await?;
-                references.push(state.reference);
+                if state.roots.iter().any(&reclaimable) {
+                    candidates.push(state.reference);
+                }
             }
-            for reference in references {
+            // Recheck candidates under CAS. New pins on other records can
+            // remain protected until another complete inventory.
+            for reference in candidates {
                 self.change_ownership(&reference, |state| {
                     let before = state.roots.len();
-                    state.roots.retain(|root| {
-                        root.generation < 2
-                            || root.scope != scope
-                            || root.generation > watermark
-                            || pending.contains(&root.generation)
-                            || protected.contains(&(root.generation, root.identity))
-                    });
+                    state.roots.retain(|root| !reclaimable(root));
                     Ok(before != state.roots.len())
                 })
                 .await?;
