@@ -25,6 +25,7 @@ pub const CLASS: &str = "StorageProbe";
 pub const PEER_CLASS: &str = "StoragePeer";
 const BINDING: &str = "PROBES";
 pub const INITIALIZER: &str = include_str!("schema.sql");
+
 fn deployment(peer_class: &str, sql_binding: bool, vars: Vec<(String, String)>) -> DeploymentGraph {
     let (bindings, sql_bindings) = if sql_binding {
         (

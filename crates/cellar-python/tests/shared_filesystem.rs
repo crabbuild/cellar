@@ -26,6 +26,7 @@ use shared_filesystem::CLASS;
 const DEV: &str = "python_shared_filesystem_recovers_after_leader_stop";
 const RUSTFS: &str = "rustfs_python_shared_filesystem_recovers_after_leader_stop";
 const CASES: [(&str, bool); 2] = [(DEV, false), (RUSTFS, true)];
+
 fn qualify(case: &str) -> Result<()> {
     let real_rustfs = case == RUSTFS;
     let source = Source::new(include_str!("shared_filesystem.py"), "shared_filesystem.py")

@@ -23,6 +23,7 @@ use cellar::sdk::{
     },
     ExecutionDomain,
 };
+use futures_util::future::{select, Either};
 use serde::Serialize;
 use std::{
     net::{SocketAddr, TcpListener},
@@ -461,16 +462,16 @@ impl Server {
         let (bind, ready) = oneshot::channel();
         let (stop, mut stopping) = watch::channel(false);
         let task = runtime.spawn(async move {
-            let Ready {
-                service,
-                archive,
-                declarations,
-            } = tokio::select! {
-                result = ready => match result {
-                    Ok(service) => service,
-                    Err(_) => return Ok(()),
-                },
-                _ = stopping.changed() => return Ok(()),
+            let Either::Left((
+                Ok(Ready {
+                    service,
+                    archive,
+                    declarations,
+                }),
+                _,
+            )) = select(ready, Box::pin(stopping.changed())).await
+            else {
+                return Ok(());
             };
             let archive_admission = Arc::new(Mutex::new(()));
             let state = Arc::new(Observer {

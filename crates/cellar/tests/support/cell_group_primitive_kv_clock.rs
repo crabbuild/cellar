@@ -19,6 +19,7 @@ const GROUP: &str = "kv";
 const VOTERS: &[usize] = &[0, 1, 2];
 const TTL_SECONDS: i64 = 120;
 const REWIND_WINDOW_MS: i64 = 2_500;
+
 // Keep the backward step within the measured clock profile's lease budget.
 const MAX_REWIND_MS: i64 = 5_500;
 const REARMED: &str = "rearmed";
