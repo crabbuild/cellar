@@ -172,6 +172,13 @@ and VM and released its lock. The original logs, executable and helper source
 hashes and run record are in `cg17-outbound-callback.mahwc1mf` on the workspace
 volume. This is scoped development evidence. Independent failure, broader
 public-path coverage and formal acceptance remain open.
+
+The Docker operation journal now records whether an outbound `Configure` can
+have reached the helper. Reopen durably refuses the original operation if its
+entry marker is still present. An operation whose entry was admitted retains
+its pending outcome until authority can reconcile it. The focused journal
+test exercises both durable cuts. Physical owner-kill evidence remains due.
+
 The [volume recovery design](provider-volume-recovery.md#transferring-the-retention-hold)
 now specifies when the provider can release an upload hold to the archive
 owner, how an original operation survives a term change or lost reply, and how

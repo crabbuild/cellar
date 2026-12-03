@@ -125,6 +125,7 @@ pub(super) async fn fixture_in_domain(domain: Arc<ExecutionDomain>) -> Result<Fi
                 claim: op.claim.clone(),
                 operation: op.operation.clone(),
                 outcome,
+                awaiting_outbound_entry: false,
             },
         )
     })
@@ -491,6 +492,7 @@ async fn durable_reservation_rechecks_the_current_claim() -> Result<()> {
                 1,
             )?,
             outcome: None,
+            awaiting_outbound_entry: false,
         };
         let error = f
             .backend
@@ -523,6 +525,7 @@ async fn duplicate_reservation_cannot_erase_original_outcome() -> Result<()> {
             claim: f.known.claim.clone(),
             operation: f.known.operation.clone(),
             outcome: None,
+            awaiting_outbound_entry: false,
         };
         let error = f
             .backend

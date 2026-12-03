@@ -343,6 +343,13 @@ command or write. Unknown mutations block new mutations. An authoritative
 a missing response or missing receipt does not prove refusal. Read/Inspect kinds
 must be enforced as observations by the backend.
 
+The Docker backend journals an outbound `Configure` reservation before it can
+reach its helper. A synced transition clears that reservation marker at helper
+entry. Reopening the original journal under its exclusive lock seals an
+operation with the marker still present as `Refused`. An unresolved operation
+past that transition retains its uncertain outcome and blocks admission. The
+internal Docker journal format requires the new entry marker on each operation.
+
 ## Disaster recovery and shutdown
 
 `recover_history` authorizes one exact old-to-new incarnation transition with an

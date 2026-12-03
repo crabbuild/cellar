@@ -97,6 +97,13 @@ impl Job {
                     let target = policy.target(&configuration)?;
                     let (_, state) = service.engine.resource(claim).await?;
                     let run = service.engine.require_network(claim, &state).await?;
+                    let original_claim = claim.clone();
+                    let original_operation = operation.clone();
+                    service
+                        .update(move |state| {
+                            state.enter_outbound(&original_claim, &original_operation)
+                        })
+                        .await?;
                     service.check_operation(claim, operation)?;
                     run.install(
                         operation.id,

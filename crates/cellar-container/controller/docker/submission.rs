@@ -185,6 +185,7 @@ impl DockerBackend {
             claim: claim.clone(),
             operation: operation.clone(),
             outcome: None,
+            awaiting_outbound_entry: matches!(&request, Work::Outbound(_)),
         };
         self.update(move |state| {
             // Another binding's physical write may have occupied the writer

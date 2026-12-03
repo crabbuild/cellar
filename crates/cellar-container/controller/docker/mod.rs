@@ -411,14 +411,23 @@ impl DockerBackend {
         outcome: ExecutionOutcome,
     ) -> Result<()> {
         self.update(move |state| {
-            state
+            let operation = state
                 .slots
                 .get_mut(&key)
                 .context("Docker fence missing")?
                 .operations
                 .get_mut(&id)
-                .context("Docker operation missing")?
-                .outcome = Some(outcome);
+                .context("Docker operation missing")?;
+            ensure!(
+                !operation.awaiting_outbound_entry
+                    || matches!(
+                        outcome,
+                        ExecutionOutcome::Refused | ExecutionOutcome::ExpiredBeforeSubmission
+                    ),
+                ExecutionControllerFailure::RecoveryPending
+            );
+            operation.awaiting_outbound_entry = false;
+            operation.outcome = Some(outcome);
             Ok(())
         })
         .await
@@ -669,6 +678,7 @@ impl DockerBackend {
                         claim: original.claim,
                         operation: original.operation,
                         outcome: Some(outcome.clone()),
+                        awaiting_outbound_entry: false,
                     },
                 );
             // A delayed execute must encounter this exact immutable receipt.
