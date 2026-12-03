@@ -117,10 +117,15 @@ source revisions.
    could report a stale cut during receipt settlement as a lost SQL pool.
    A stale cut now retains the admitted producer for fresh reconciliation.
    A closed SQL pool or storage engine triggers node-wide failure. The
-   independent rerun will check source settlement after this change. The
-   first run used native fixture `ac2928a0a` and verifier
-   `3f84e4f3`. It leaves independent S3, receipt-byte and WAL capture limits
-   open.
+   first run used native fixture `ac2928a0a` and verifier `3f84e4f3`.
+   The independent rerun at `aaf73768` reached a higher term after SIGKILL
+   and returned the exact two-checkpoint parent and one-checkpoint child
+   receipts through both surviving voters. It verified the unchanged
+   128 KiB target and replayed an original prefill receipt. The next
+   fresh-client probe received HTTP 504 with an ambiguous flag around
+   the typed overload. The refused admission and released-slot checks
+   remain open. Independent S3, receipt-byte and WAL capture limits
+   also remain open.
    A separate direct SDK test now exercises the WAL capture limit. It
    rewrites already allocated SQLite pages against a 32-page fixture
    limit, with a small command result and unchanged image size. A bundled
@@ -670,6 +675,12 @@ materialized Quorum diagnostic after the already queued child-reply and
 binding-capacity cuts. Preserve the exact callback-before-ingress witness and
 check the original and deleted alarms at the same deadline.
 
+The separate hosted writer fixture at `07f5b814` passed on Node, V8
+and CPython with owned RustFS. Each sampled one parked writer before
+release and one resume after completion. The separate callback
+expired under the configured five-second deadline while the group
+kept its original leader term.
+
 The independent Engine port campaign at `3f5f8906b` sealed 28 reports.
 Fetch, leased generation and explicit close passed across both image
 forms and durability minima. Leased owner-loss cleanup and provider
@@ -687,8 +698,9 @@ relay observation completed and sample the verified Engine resource before
 teardown. The provider restart path stopped and joined the original
 scaffold, then started it again while reasserting the saved running claim.
 Controller recovery now restores that fence with the scaffold stopped.
-Normal activation and a term move of a running scaffold still use their
-existing transition. The WebSocket fallback now counts the exchange time
+The scoped fake Engine regression passed stopped readback, fresh
+activation, live term transfer and Delete after a second reopen.
+The WebSocket fallback now counts the exchange time
 inside each retry interval. With a 60-second initial delay and three
 five-second exchanges, the third result formerly arrived at 95 seconds.
 The corrected cadence gives an 85-second budget for those steps. Rerun
