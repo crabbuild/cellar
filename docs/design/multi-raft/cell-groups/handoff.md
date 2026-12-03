@@ -780,6 +780,11 @@ failed baseline so each family drill can establish that it reached its fault.
    force retirement of the whole resource across broker and catalog leader
    changes. Same-name resource recreation still needs a compatible provisioning
    transition over the retained catalog contract.
+   Append capacity refusals now retain bounded pruning progress for a batch
+   that can fit the stream. The focused SQLite test shows a one-row sweep
+   surviving `StreamFull`, the producer prefix staying at its original
+   sequence, and the same batch succeeding on retry. Repeat that cut across
+   independent voters before qualifying replay and pruning.
 3. Complete increment 4 and close the signed KV retry gap (cases 2, 22, 26
    and 30). Preserve the 48 constrained SQL retry cells from `313acc57b`.
    Constrained pilots also passed managed materialized/Quorum SQL `leader` at
@@ -797,10 +802,15 @@ failed baseline so each family drill can establish that it reached its fault.
    list results. The signed operator path has an opt-in edit identity bound
    to the target history, client,
    sequence and retry horizon. It reconstructs the original input and checks
-   for a durable receipt before publishing external bytes. Qualify the
-   same-identity response and conflicting-input refusal after a lost reply
-   and voter replacement. The focused envelope reconstruction test passed
-   at `d3d52fea6`.
+   for a durable receipt before publishing external bytes. The constrained
+   Docker/RustFS `kv-operator-revisions-leader-mmq2` pilot at `d3d52fea6`
+   passed the signed admin path at managed materialized/Quorum occupancy two.
+   It checked the same-identity result and conflicting-input refusal after a
+   lost reply, voter replacement and retained restart. The independent verifier
+   admitted one cell with four ledger records, two groups and eight fault
+   observations. The attempt manifest has SHA-256
+   `8b0cdad8726cd85da803db6f00280b310611931f362ac6328ee0b96c7303cb78`.
+   The other profiles and the separate admin retry driver remain due.
 4. Qualify Workflow's external boundary (cases 6, 23, 24, 29 and 30). At
    `ef6931a71`, real RustFS passed live transfer and retained restart in both
    image modes for pending compensation, callback fencing and refusal of a
