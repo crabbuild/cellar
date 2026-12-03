@@ -327,18 +327,15 @@ identity and input ([qualification](qualification.md#shared-execution-and-proof-
 
 #### Vacant target sequence admission
 
-The current protocol keeps the source lane busy when the target has no
-receipt or floor for the sequence and cannot admit a seal. Source expiry
-allows recovery to claim its local intent. It does not fence the target
-writer. An older request may already hold target admission or be waiting in
-transport or the target SQL queue. A quorum absence read proves what was in
-one committed image. It leaves that delayed request eligible under the current
-protocol, and neither fills the sequence gap nor authorizes different input
-at the same identity.
+The earlier protocol kept the source lane busy when the target had no
+receipt or floor for the sequence and could not admit a seal. Source expiry
+allowed recovery to claim its local intent while a delayed request could still
+hold admission or be waiting for the target writer. A quorum absence read
+proved the state of one committed image. A reservation and source arm now
+bind every business request to the exact target admission.
 
-**Proposed cutover.** Introduce a target reservation and an explicit source
-arming step for ordinary dependent commands. This is new admission authority
-on both groups.
+**Reservation and arm.** Ordinary dependent commands obtain admission
+authority from both groups.
 
 1. The source proves a prepared intent identifying the tentative next lane
    sequence, exact target history, contract, input digest, minimum and original
@@ -532,9 +529,12 @@ The capacity calculation has to account for B-tree headroom and the
 separate capture limits on dirty pages.
 
 Independent owner loss still needs qualification with full receipt count,
-client count and physical bytes. Initial intent and destination admission,
-vacant target seals and variable business results can need new pages. The
-separate dirty-page capture limit still needs coverage.
+client count and physical bytes. Initial intent and destination admission
+and variable business results can need new pages. Authenticated pre-arm
+abort already proves a vacant sequence without a write. Armed retirement
+refuses vacancy and keeps the original identity unresolved. A focused test
+exercises both outcomes at concurrent receipt, client and byte ceilings.
+The separate dirty-page capture limit still needs coverage.
 
 **Fault oracle.** Fill the target's receipt, client and physical byte budgets
 independently and together, including protected latest receipts. Use the
@@ -695,10 +695,11 @@ byte quota also applies to recovery.
 A pending child intent reserves three source slots for claim, settlement and
 confirmation. Each committed transition exchanges one reservation for its
 maintenance receipt. A retention hold protects the current proof across
-target outages. A vacant target sequence still needs a write under the target
-writer's admission check. An absent row gives no evidence about delayed
-target admission and must keep the source lane reserved when the target
-cannot admit the seal.
+target outages. With a proved pre-arm abort, vacancy completes cleanup
+without allocating a target row. An armed vacancy keeps the source lane and
+original identity unresolved. The private retirement operation can still
+report retained receipts and expired floors, including receipts sealed by
+the armed reservation path.
 
 **Deadlines, clocks and cancellation.** The due time is the original wall
 deadline, pinned once. A wall-clock jump moves only this hint: a backward jump

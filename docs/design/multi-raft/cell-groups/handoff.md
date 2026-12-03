@@ -64,8 +64,11 @@ JavaScript and 592 Python cells.
    transition. All 73 focused receipt, capacity and effect tests passed.
    Cellar and its downstream admin crate passed metadata checks on `3520d2ebb`.
    Initial destination preparation and ordinary business results still
-   need space. Vacant target seals, WAL capture ceilings and
-   independent owner-loss evidence remain due.
+   need space. At full receipt, client and byte limits, a proved pre-arm
+   abort observes vacancy without allocating a target row. Armed vacancy
+   refuses and preserves the original obligation. Legacy retirement can
+   still prove an existing receipt or an expired floor. WAL capture ceilings
+   and independent owner-loss evidence remain due.
 2. Extend the 48 Docker SQL `retry` cells to cover public SQL and KV recovery.
    Main can begin, seed and abort unmanaged replacement. The follow-up adds
    SDK promotion and finish and a fixture that checks the stable roster and

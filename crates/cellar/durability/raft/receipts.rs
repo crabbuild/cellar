@@ -1017,7 +1017,7 @@ pub(crate) fn record(
     request: &CommandRequest,
     result: Vec<u8>,
 ) -> anyhow::Result<()> {
-    record_row(connection, request, result, None, false)
+    record_row(connection, request, result, false)
 }
 
 /// Insert the ordinary result and its recovery retention bit together. The
@@ -1041,7 +1041,7 @@ pub(crate) fn record_pinned_binding_recovery(
         pin && !connection.is_autocommit(),
         CommandFailure::CorruptState
     );
-    record_row(connection, request, result, None, true)
+    record_row(connection, request, result, true)
 }
 
 /// Release the exact previously proven ordinary receipt. The source phase
@@ -1084,7 +1084,6 @@ fn record_row(
     connection: &Connection,
     request: &CommandRequest,
     result: Vec<u8>,
-    sealed_claim: Option<[u8; 32]>,
     binding_recovery_pin: bool,
 ) -> anyhow::Result<()> {
     let compact = source_receipt_bank::record(connection, request, &result, binding_recovery_pin)?;
@@ -1101,41 +1100,23 @@ fn record_row(
         ],
     )?;
     if !compact {
-        insert_receipt(
-            connection,
-            request,
-            result,
-            sealed_claim.map(|claim| (BindingOwner::Sealed, claim)),
-            binding_recovery_pin,
-        )?;
+        insert_receipt(connection, request, result, None, binding_recovery_pin)?;
     }
     Ok(())
-}
-
-enum BindingOwner {
-    Sealed,
-    Tentative { due: u64 },
 }
 
 fn insert_receipt(
     connection: &Connection,
     request: &CommandRequest,
     result: Vec<u8>,
-    binding: Option<(BindingOwner, [u8; 32])>,
+    binding: Option<([u8; 32], u64)>,
     binding_recovery_pin: bool,
 ) -> rusqlite::Result<()> {
     let id = request.id.client.bytes();
     let sequence = request.id.sequence().to_be_bytes();
-    let sealed;
     let (owner, reservation, due) = match &binding {
         None => (0, None, None),
-        Some((BindingOwner::Sealed, claim)) => {
-            sealed = sealed_binding_reservation(claim, 0);
-            (3, Some(sealed.as_slice()), None)
-        }
-        Some((BindingOwner::Tentative { due }, claim)) => {
-            (4, Some(claim.as_slice()), Some(due.to_be_bytes()))
-        }
+        Some((claim, due)) => (4, Some(claim.as_slice()), Some(due.to_be_bytes())),
     };
     connection.execute("INSERT INTO __sys_raft_receipts
         (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,binding_reservation,rpc_due,binding_recovery_pin)
@@ -1252,7 +1233,6 @@ pub(super) fn dependents_prunable(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum BindingSequenceState {
-    SealedUnused = 0,
     Retained = 1,
     Expired = 2,
 }
@@ -1483,7 +1463,11 @@ pub(super) fn observe_binding_retirement(
     writer_idle: bool,
 ) -> Result<Option<BindingSequenceState>, ExecutionError> {
     if !has_receipt_schema(connection, cell_sequence)? {
-        return Ok(None);
+        return Err(ExecutionError::Refused(if request.id.sequence() == 1 {
+            CommandFailure::CommandConflict
+        } else {
+            CommandFailure::SequenceGap { next: 1 }
+        }));
     }
     Ok(
         match binding_identity(connection, request, source_claim, limits)? {
@@ -1494,6 +1478,9 @@ pub(super) fn observe_binding_retirement(
                 Some(BindingSequenceState::Retained)
             }
             BindingIdentity::Expired if writer_idle => Some(BindingSequenceState::Expired),
+            BindingIdentity::Vacant => {
+                return Err(ExecutionError::Refused(CommandFailure::CommandConflict));
+            }
             _ => None,
         },
     )
@@ -1531,41 +1518,19 @@ pub(super) fn seal_binding_sequence(
         return Err(ExecutionError::Invalid("binding seal transaction/client"));
     }
     match binding_identity(connection, request, source_claim, limits)? {
-        BindingIdentity::Expired => {
-            // The replicated non-reusable floor proves consumption, but no
-            // longer retains input/result identity. Report that weaker fact.
-            return Ok(BindingSequenceState::Expired);
-        }
+        // The expired floor proves consumption after the original receipt
+        // and output have been removed.
+        BindingIdentity::Expired => Ok(BindingSequenceState::Expired),
         BindingIdentity::Unfinished { .. }
         | BindingIdentity::Interrupted
         | BindingIdentity::Terminal
-        | BindingIdentity::Sealed => {
-            return Ok(BindingSequenceState::Retained);
-        }
-        BindingIdentity::Tentative { .. } => {
-            // Only the reserved writer path can present the source's arm.
-            return Err(ExecutionError::Refused(
-                CommandFailure::UnsupportedCapability,
-            ));
-        }
-        BindingIdentity::Vacant => {}
+        | BindingIdentity::Sealed => Ok(BindingSequenceState::Retained),
+        // Only the reservation settlement path can present a source arm.
+        BindingIdentity::Tentative { .. } => Err(ExecutionError::Refused(
+            CommandFailure::UnsupportedCapability,
+        )),
+        BindingIdentity::Vacant => Err(ExecutionError::Refused(CommandFailure::CommandConflict)),
     }
-    // The outer maintenance command also needs a receipt. The ordinary command
-    // preflight reserved only that outer row, not this second retained identity.
-    if occupied_slots(connection)?
-        .checked_add(2)
-        .is_none_or(|count| count > limits.max_retained_receipts)
-    {
-        return Err(ExecutionError::Refused(CommandFailure::Overloaded));
-    }
-    let mut original_limits = *limits;
-    if client(connection, maintenance)?.is_none() {
-        original_limits.max_client_identities =
-            original_limits.max_client_identities.saturating_sub(1);
-    }
-    preflight_identity(connection, request, &original_limits, None)?;
-    record_row(connection, request, Vec::new(), Some(source_claim), false).map_err(storage)?;
-    Ok(BindingSequenceState::SealedUnused)
 }
 
 /// Reserve the final receipt, its unfinished owner slot, the due index key and
@@ -1623,7 +1588,7 @@ pub(super) fn reserve_binding_sequence(
         connection,
         request,
         Vec::new(),
-        Some((BindingOwner::Tentative { due }, source_claim)),
+        Some((source_claim, due)),
         false,
     )
     .map_err(reservation_storage)?;

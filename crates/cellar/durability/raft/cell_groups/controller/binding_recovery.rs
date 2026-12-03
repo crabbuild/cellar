@@ -320,10 +320,7 @@ impl CellGroupController {
                 |failure| CellDispatchError::Execution(ExecutionError::Refused(failure)),
             )
         })?;
-        if response.result().len() != 1
-            || response.result()[0] > 2
-            || response.durability() < minimum
-        {
+        if !matches!(response.result(), [1 | 2]) || response.durability() < minimum {
             return Err(CellDispatchError::Invalid("binding retirement proof"));
         }
         Ok(BindingTargetProof::Command(response))

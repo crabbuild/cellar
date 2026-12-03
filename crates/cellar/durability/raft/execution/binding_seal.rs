@@ -18,7 +18,7 @@ pub(crate) fn contract() -> OperationContract {
     OperationContract {
         operation: OPERATION.into(),
         kind: OperationKind::Command,
-        digest: Sha256::digest(b"cellar-binding-sequence-seal-exact-claim-1").into(),
+        digest: Sha256::digest(b"cellar-binding-sequence-retirement-consumed-1").into(),
     }
 }
 
@@ -454,10 +454,8 @@ pub(crate) fn execute(
         maintenance.client,
         &limits,
     )?;
-    // 0: unused sequence consumed without business execution; 1: an exact
-    // complete/partial/sealed receipt already consumed it. Neither is a child
-    // business result. 2 reports only a replicated expired-through floor.
-    // Normal lookup of a partial/sealed receipt stays unknown.
+    // 1 reports the existing exact receipt. 2 reports only its replicated
+    // expired-through floor. Normal lookup of a partial/sealed receipt stays unknown.
     Ok(vec![state as u8])
 }
 

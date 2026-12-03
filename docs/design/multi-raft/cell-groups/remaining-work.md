@@ -152,7 +152,7 @@ against main `2deb5128d`.
 
 | Order | Current progress | Highest-value remaining check |
 | --- | --- | --- |
-| P0. Settle the exact child at capacity | Exact source reservation, target proof, and in-place intent changes preserve the original child identity. The first checkpoint reserves the private system client floor. Preparing each intent reserves fixed-width rows for its remaining source receipts. Expiry and tentative child entry and sealing preserve row width at capped 512-byte pages. | Close vacant target seals and ordinary result capacity. Saturate receipt, client and byte limits on independent voters. Lose reservation and business replies in separate runs and kill the relevant owner. Require proof of the original child and the original parent result or typed `Interrupted`. |
+| P0. Settle the exact child at capacity | Exact source reservation, target proof, and in-place intent changes preserve the original child identity. The first checkpoint reserves the private system client floor. Preparing each intent funds fixed-width source receipts. A proved pre-arm abort needs no allocation on a vacant target. | Close ordinary result capacity and saturate receipt, client and byte limits on independent voters. Lose reservation and business replies in separate runs and kill the relevant owner. Require proof of the original child and the original parent result or typed `Interrupted`. |
 | P0. Make SQL and KV reusable for public fault runs | The constrained SQL `retry` slice passed 48 cells at `313acc57b`. SDK promote and finish now cover unmanaged replacement. | Use public sessions, transactions, bookmarks, revisions, TTLs and large values through SDK, native and Axum. Check leader loss, minority refusal with node leases intact, catch-up, measured replacement and retained restart on real RustFS. Close the intermittent SQL and EventStream activation failures within their original deadlines. |
 | P0. Qualify provider, network and language owners | The independent port drivers and proposed volume design are available. Node, V8 and CPython share a compiled storage retry driver. A hosted V8 test proved typed overload and joined shutdown. | Run the independent port probes in generation, lease, invocation and outbound order. Finish provider capture and fenced restore, and exercise HTTP, RPC and WebSockets after cancellation and owner loss. Trace Queue delivery through guest entry, SQL and broker settlement in each runtime. Prove held S3 recovery and run all 1,184 planned language cells. |
 | P1. Close the rest of the public surface | Public Queue, EventStream, Workflow, schedules, filesystem and Blob have scoped evidence and open recovery checks. Auxiliary APIs still have unclassified exports and open lifecycle contracts. | Reuse the SQL and KV fault controls to verify Queue leases and DLQ, EventStream replay and outbox/inbox, Workflow compensation, alarm and cron restart, and payload recovery and collection. Close the declared durability, recovery or ephemeral contract for each auxiliary API. |
@@ -181,12 +181,12 @@ limits, including when the child request lost its reply.
 The target retirement path can now prove an exact terminal receipt using a
 private linearizable read, with independent archive coverage at the S3
 minimum. That path consumes no receipt or client slot. Unfinished checkpoints
-and expired-through floors still go through writer exclusion. An untouched
-sequence needs a durable seal so a delayed request can never enter. That
-transition needs space for its receipt and any client row, including when a
-dependent request was delayed before target admission. The retirement request
-now binds the target cell history and the exact source claim input. That
-identity is a prerequisite for carrying the reservation across group movement.
+and expired-through floors still go through writer exclusion. The exact
+source arm and target reservation fence delayed requests. A proved pre-arm
+abort can observe vacancy without allocating a receipt or client slot. Under
+an arm, vacancy is a refusal that preserves the original obligation. The
+retirement request binds the target cell history and the exact source claim
+input across group movement.
 Test full count and byte quotas with independent source and target outages
 before accepting the owner.
 
