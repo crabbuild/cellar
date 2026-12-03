@@ -144,7 +144,7 @@ JavaScript and 592 Python cells.
    checks each concurrent public read against its own original expiry. The
    original receipt replay and request deadlines still apply. Retained
    timing shows serial peer confirmations consumed 2,051 ms. The corrected
-   Quorum and S3 reruns are pinned to `3fbadecee` behind the port campaign.
+   Quorum and S3 reruns are pinned to `3fbadecee` on the same shared lab.
    A separate Linux run on `33531a087` missed the native absent read on
    extent S3 and completed a materialized Quorum read after the original
    expiry. The corrected fixture's source is still queued.
@@ -179,8 +179,11 @@ JavaScript and 592 Python cells.
    The original routing mutex still covers standby validation, the deadline
    check and the append. On macOS, the failing downstream Axum mount and
    `cellar-container` passed at their existing recursion limits. The Linux
-   rebuild and sixteen diagnostics are queued on `3fbadecee`. The first
-   profile is materialized Quorum.
+   rebuild for `3fbadecee` ran out of time waiting for the shared lab
+   before it could start Docker. The replacement is queued on the same
+   lock at `cf0e63611`. It plans 28 diagnostics across both image forms
+   and both minima. It starts with materialized Quorum, then also checks
+   generation replacement, clean close and provider restart.
    The driver supports both image forms and durability minima, verifies the profile
    with every voter and requires matching SDK receipts.
    The hosted port fixture now drops an actual completed WebSocket upgrade
