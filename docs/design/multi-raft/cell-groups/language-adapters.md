@@ -717,13 +717,14 @@ pending. The higher-term successor preserved both writes in the original
 cell and read back the second group's unchanged value. Docker custody,
 deadline expiry and the full lifecycle matrix remain due.
 
-The `python-filesystem-leader` suite uses the ordinary CPython filesystem
-and Storage APIs through Axum. It commits a checked file and application
-state, renames the open inode, and then stops the leader. Both surviving
-ingresses return identical file bytes, inode, stat fields and application
-state. The retired descriptor refuses a write with zero bytes completed.
-The hosted materialized Quorum case passed with owned RustFS and the
-development store on host `004aacbdc`.
+The `python-filesystem-leader` and `javascript-filesystem-leader` suites
+exercise ordinary filesystem and Storage APIs through Axum for CPython,
+V8 and Node. Each commits a checked file and application state, renames
+the open inode, and then stops the leader. Both surviving ingresses return
+identical file bytes, inode, stat fields and application state. The retired
+descriptor refuses a write with zero bytes completed. All three hosted
+materialized Quorum cases passed with owned RustFS and the development
+store on host `004aacbdc`.
 
 ## Qualification
 

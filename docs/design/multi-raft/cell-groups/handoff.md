@@ -420,6 +420,13 @@ JavaScript and 592 Python cells.
    8,195 bytes, file and directory stat fields, cell history and business
    marker. Writing through the retired descriptor returned
    `ContextExpired/not_committed` with zero completed bytes.
+   The `javascript-filesystem-leader` suite passed the same Axum
+   readback on owned RustFS for V8 and Node. Both retained the inode
+   and exact bytes after member 2 stopped in term 2 and member 1
+   became leader in term 3. JavaScript's retired descriptor returned
+   `ContextMismatch/not_committed` with zero completed bytes. All three
+   runtimes passed with the shared filesystem test oracle at hosted
+   materialized Quorum.
    The hosted `python-cron-leader` suite passed on owned RustFS at
    materialized Quorum with host `004aacbdc`. It stopped the voter owning
    the armed cron occurrence. A successor held the same cron cell and

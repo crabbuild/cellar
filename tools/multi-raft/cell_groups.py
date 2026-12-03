@@ -698,6 +698,17 @@ SUITES = {
         "the owner. A retired descriptor refuses a write with no completed bytes. The voters "
         "share one host process.",
     ),
+    "javascript-filesystem-leader": (
+        "shared_filesystem",
+        (
+            "rustfs_javascript_axum_shared_filesystem_recovers_after_leader_stop",
+            "rustfs_node_axum_shared_filesystem_recovers_after_leader_stop",
+        ),
+        "V8 and Node filesystem and Storage state after the shared-group leader stops",
+        "Materialized Quorum through Axum. Check exact bytes, inode and metadata after "
+        "renaming an open file and stopping the owner. The retired descriptor refuses a "
+        "write with no completed bytes. Each runtime hosts three voters in one process.",
+    ),
     "filesystem-conformance": (
         "native_cell_groups_primitives",
         ("rustfs_filesystem_native_conformance_uses_shared_group_storage",),
@@ -1296,6 +1307,7 @@ ADAPTER_PACKAGES = {
     "python-cron-leader": ("cellar-python", "embed"),
     "python-alarm-leader": ("cellar-python", "embed"),
     "python-filesystem-leader": ("cellar-python", "embed"),
+    "javascript-filesystem-leader": ("cellar-javascript", "embed,node"),
     "javascript-queue-s3": ("cellar-javascript", "embed,node"),
     "python-queue-s3": ("cellar-python", "embed"),
     "python-named-service-cancellation": ("cellar-python", "embed"),
@@ -1893,6 +1905,7 @@ def main():
                                                    "python-axum-websockets",
                                                    "javascript-axum-websockets",
                                                    "python-filesystem-leader",
+                                                   "javascript-filesystem-leader",
                                                ) else 2)}), flush=True)
 
 
